@@ -25,6 +25,15 @@ pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
         .new_agent()
 }
 
+pub(crate) fn small_agent(timeout: Duration) -> ureq::Agent {
+    net_trust::agent_config()
+        .timeout_connect(Some(timeout))
+        .timeout_recv_response(Some(timeout))
+        .timeout_recv_body(Some(timeout))
+        .build()
+        .new_agent()
+}
+
 /// Downloads `release` into `partial` (resuming with HTTP `Range` when bytes already exist),
 /// calls `on_progress(downloaded, total)`, and verifies exact byte size and SHA-256.
 /// On hash/size corruption deletes `partial`; on transient interruption keeps `partial` for resume.
@@ -55,7 +64,15 @@ pub(crate) fn fetch_archive(
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
         }
-        let resp = req.call().map_err(|e| request_fault(&release.url, e))?;
+        let resp = match req.call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::StatusCode(416)) if have > 0 => {
+                drop(file);
+                std::fs::remove_file(partial).ok();
+                return Err(Fault::Corrupt);
+            }
+            Err(e) => return Err(request_fault(&release.url, e)),
+        };
         let status = resp.status().as_u16();
         let resumed = have > 0 && status == 206;
         if !resumed && have > 0 {

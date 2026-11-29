@@ -88,13 +88,20 @@ fn run_stdio() -> Result<(), String> {
                 match write_frame(&mut out, &resp, &payload) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        if let Response::Copied { doc_id, sheet, ticket, .. } = resp {
-                            let fallback = Response::Copied {
+                        let fallback = match resp {
+                            Response::Copied { doc_id, sheet, ticket, .. } => Some(Response::Copied {
                                 doc_id,
                                 sheet,
                                 ticket,
                                 copy: Err("Selection is too large to copy".to_owned()),
-                            };
+                            }),
+                            Response::Opened { doc_id, .. } => Some(Response::Failed {
+                                doc_id,
+                                error: "Document metadata is too large to open".to_owned(),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(fallback) = fallback {
                             if write_frame(&mut out, &fallback, &[]).is_err() {
                                 std::process::exit(1);
                             }

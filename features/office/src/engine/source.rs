@@ -157,9 +157,9 @@ pub(crate) fn latest() -> Result<Release, Fault> {
         return Err(Fault::Untrusted(Distrust::Rule));
     }
     let resolved = resolve(source, url);
-    // Never let a remote HTTP/HTTPS index redirect an archive download to a local file:/UNC path,
-    // and enforce the same scheme/locality rule on the resolved archive URL.
-    if resolved.starts_with("file:") && !source.starts_with("file:") {
+    // Never let a remote HTTP/HTTPS index redirect an archive download to a local file:/UNC or
+    // loopback URL, and enforce the same scheme/locality rule on the resolved archive URL.
+    if (resolved.starts_with("file:") && !source.starts_with("file:")) || (!is_local(source) && is_local(&resolved)) {
         return Err(Fault::Untrusted(Distrust::Rule));
     }
     if !allowed_url(&resolved, &trust) {
@@ -270,7 +270,7 @@ fn fetch_small(url: &str) -> Result<Vec<u8>, Fault> {
         std::fs::File::open(path).and_then(|f| f.take(1 << 20).read_to_end(&mut body)).map_err(|_| Fault::NotPublished)?;
         return Ok(body);
     }
-    let agent = super::download::agent(Duration::from_secs(15));
+    let agent = super::download::small_agent(Duration::from_secs(15));
     let mut resp = agent.get(url).call().map_err(|e| super::download::request_fault(url, e))?;
     resp.body_mut().as_reader().take(1 << 20).read_to_end(&mut body).map_err(|e| super::download::io_fault(url, &e))?;
     Ok(body)

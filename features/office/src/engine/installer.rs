@@ -247,13 +247,18 @@ pub(crate) fn sweep_staging(root: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = name.starts_with('.') && (name.contains(".staging-") || name.contains(".old-"));
-        if !ours {
+        let is_dir = name.starts_with('.') && (name.contains(".staging-") || name.contains(".old-"));
+        let is_part = name.starts_with('.') && name.ends_with(".part");
+        if !is_dir && !is_part {
             continue;
         }
         let path = entry.path();
         if !is_reparse_or_symlink(&path) {
-            std::fs::remove_dir_all(path).ok();
+            if is_part {
+                std::fs::remove_file(path).ok();
+            } else {
+                std::fs::remove_dir_all(path).ok();
+            }
         }
     }
 }
