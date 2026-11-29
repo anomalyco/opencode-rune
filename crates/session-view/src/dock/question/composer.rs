@@ -57,7 +57,6 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let n = list.len();
     let picks = s.dock().picks.get(&k).cloned().unwrap_or_default();
     let total = f.fields.len();
-    let d = s.dock();
     let active = active_option(s, &f, tab, n, editing_here);
     let fade = || face_transition(s.knobs());
     let max = s.dock_pane_h().map(|h| (h - PANE_GAP).max(MIN_H));
@@ -131,7 +130,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             let prev_picked = i > 0 && picks.contains(&list[i - 1].0);
             let next_picked = i + 1 < n && picks.contains(&list[i + 1].0);
             let is_active = active == Some(i);
-            let row_el = option_row(p, picked, is_active, prev_picked, next_picked, d.keyboard, desc.is_empty())
+            let row_el = option_row(p, picked, is_active, prev_picked, next_picked, desc.is_empty())
                 .key(format!("q-opt-{i}"))
                 .role("option")
                 .label(label.clone())
@@ -309,8 +308,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
 
 /// Option row styling in composer mode (`question-answer-composer.css:50-137`): borderless,
 /// flat highlight on `layer-01` / `layer-02`, and adjacent picked rows round outer corners only.
-#[allow(clippy::too_many_arguments)]
-fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picked: bool, _keyboard: bool, single_line: bool) -> El {
+fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picked: bool, single_line: bool) -> El {
     let top_r = if picked && prev_picked { 0.0 } else { 6.0 };
     let bot_r = if picked && next_picked { 0.0 } else { 6.0 };
     let bg = match (picked, active) {
@@ -327,8 +325,7 @@ fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picke
         .gap(10.0)
         .corners([top_r, top_r, bot_r, bot_r])
         .fill(bg)
-        .motion(Spring::NONE)
-        .hover_motion(Anim::INSTANT, Anim::INSTANT);
+        .motion(Spring::NONE);
     if single_line { r.center_y() } else { r.items_start() }
 }
 
