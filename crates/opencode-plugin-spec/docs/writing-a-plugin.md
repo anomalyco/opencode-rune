@@ -80,6 +80,35 @@ end)
 - Each `ctx:Add*` call adds a [contribution](api.md#contributions). The host withdraws it when the half goes away.
 - The halves share values through [`Contracts`](api.md#contracts): `Contracts:Provide("my-plugin", api)` in one, `Contracts:Use("my-plugin")` in the other.
 
+### Porting an Electron GUI plugin
+
+Electron loads the `./gui-experimental` export from an npm package. Rune discovers desktop UI contributions in a [Luau plugin folder](#8-run-and-install-it). If your package also extends the OpenCode server, keep that part in your server plugin and ship the Rune window half alongside it.
+
+For example, put this in `init.luau` next to the `plugin.toml` from step 1. In a session, choosing `/plugin-check` or clicking the **Check plugin** pill shows the same toast.
+
+```luau
+--!strict
+local plugin = require("@opencode/plugin")
+
+return plugin.defineWindow(function(ctx)
+    local Toast = ctx:GetService("Toast")
+    local function check()
+        Toast:Info("The Rune plugin is running")
+    end
+
+    ctx:AddCommand({ id = "check", title = "Check plugin", slash = { name = "plugin-check" }, run = check })
+    ctx:AddComposerPill({
+        id = "check",
+        show = function()
+            return { label = "Check plugin" }
+        end,
+        run = check,
+    })
+end)
+```
+
+If your plugin rewrites prompts in place, the current [Composer API](api.md#composer) exposes the selected model and workspace directory, but has no methods to read or replace draft text. For a workflow that starts a new draft with prepared text, use [`Layout:NewDraft(directory, prompt)`](api.md#layout).
+
 ## 3. Build UI with `ui.*`
 
 ```luau
