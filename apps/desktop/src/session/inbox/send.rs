@@ -67,7 +67,15 @@ impl App {
                 && let Route::Session { id, .. } = (*self.route).clone()
                 && self.busy(&id)
             {
-                tx.instant();
+                if session_view::TimelineHost::smooth_timeline(self)
+                    && let Some(qid) = self.inboxes.get(&id).and_then(|i| i.queued().next()).map(|item| item.id.clone())
+                {
+                    tx.follow_edge();
+                    tx.unclipped_flights();
+                    tx.launch(format!("queued-{qid}"), format!("u-{qid}/bubble"));
+                } else {
+                    tx.instant();
+                }
                 self.steer_first_queued(&id);
             }
             return;
@@ -165,6 +173,9 @@ impl App {
             opencode_kit::mention::set_user_path_attachments(&local, prompt.attachments.clone());
             self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
             if queue {
+                if session_view::TimelineHost::smooth_timeline(self) {
+                    tx.follow_edge();
+                }
                 if crate::view::shows_whole_prompt() {
                     tx.launch("prompt", format!("queued-{local}"));
                 }

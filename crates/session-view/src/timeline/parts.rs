@@ -254,9 +254,15 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         // a run's earlier prompts.
         None => {
             let mut room = el().key("meta-room").w_full().h(if below { 0.0 } else { 28.0 });
-            if !pending && s.smooth_timeline() { room = room.child_exit(rune::Transition::opacity()); }
+            if s.smooth_timeline() { room = room.child_exit(rune::Transition::opacity()); }
             if pending && !below {
-                room = room.child(pending_label(p).key("pending").pin(None, Some(9.0), Some(0.0), None).a11y_hidden().transition(rune::Transition::none()));
+                let lbl = pending_label(p).key("pending").pin(None, Some(9.0), Some(0.0), None).a11y_hidden();
+                let lbl = if s.smooth_timeline() {
+                    lbl.matched(format!("pending-{session}")).transition(rune::Transition::opacity())
+                } else {
+                    lbl.transition(rune::Transition::none())
+                };
+                room = room.child(lbl);
             }
             c.child(room)
         }

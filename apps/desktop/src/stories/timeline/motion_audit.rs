@@ -25,7 +25,7 @@
 //! 11. Retry and interrupted: a retry countdown that clears, an aborted step's divider, and a
 //!     step that fails with an error row.
 
-use rune::Play;
+use rune::{Play, TextEdit};
 use serde_json::{Value, json};
 
 use crate::App;
@@ -46,6 +46,7 @@ pub const VARIANTS: &[(&str, usize)] = &[
     ("Turn actions step and turn end", 18), ("Turn actions step and turn end, plain", 19),
     ("Empty text", 20), ("Empty text, plain", 21),
     ("Retry and interrupted", 22), ("Retry and interrupted, plain", 23),
+    ("User sends & queue", 24), ("User sends & queue, plain", 25),
 ];
 
 type Ev = (f64, &'static str, Value);
@@ -454,6 +455,9 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     let v = *s.fixture_run.variant;
     s.settings.smooth_timeline = Some(v % 2 == 0);
     let id = sid(s);
+    if v / 2 == 12 {
+        return open_sends_gauntlet(s, tx, id);
+    }
     s.running.insert(id.clone());
     let base_ms = *s.now_ms as f64 + 300.0;
     let events = match v / 2 {
@@ -484,6 +488,115 @@ fn open(s: &mut App, tx: &mut Play<App>) {
         _ => {}
     }
     s.wake_at_playback();
+}
+
+/// Drives real composer sends, stacked steers (joined bubble edges), queued prompts, promote-to-steer,
+/// queue-to-timeline delivery handoff, and multi-line prompts so every composer-to-timeline flight
+/// and joined-edge transition can be inspected at 60 fps.
+fn open_sends_gauntlet(s: &mut App, tx: &mut Play<App>, id: String) {
+    use crate::session::inbox::send::SubmitMode;
+    // Clear the fixture's auto-reply script so we control exact turn/delivery timings deterministically.
+    s.fixture_run.fixture["reply"] = json!([]);
+    s.running.remove(&id);
+
+    let type_and_send = |tx: &mut Play<App>, t_type: f64, t_send: f64, msg: &'static str, mode: SubmitMode| {
+        tx.after(t_type, move |s, tx| { tx.animated(); tx.follow_edge(); *s.composer = TextEdit::new(msg); });
+        tx.after(t_send, move |s, tx| { tx.animated(); s.submit_mode(mode, tx); });
+    };
+
+    // 1. Idle short send (t=0.6s) -> flies from composer into timeline; run starts at 0.7s.
+    type_and_send(tx, 0.2, 0.6, "Can we add a quick retry test?", SubmitMode::Default);
+    let id1 = id.clone();
+    tx.after(0.75, move |s, _| {
+        let at = *s.clock;
+        s.running.insert(id1.clone());
+        s.schedule(at, "session.execution.started", json!({ "sessionID": id1, "assistantMessageID": M[0] }));
+        s.wake_at_playback();
+    });
+
+    // 2. Steer #1 while busy (t=1.8s) -> flies from composer, stacks under User #1 (joined edges!)
+    type_and_send(tx, 1.3, 1.8, "Make sure it uses the fake clock", SubmitMode::Default);
+
+    // 3. Steer #2 while busy (t=3.0s) -> triple-stacked joined user bubbles!
+    type_and_send(tx, 2.5, 3.0, "And cap backoff at 30s", SubmitMode::Default);
+
+    // 4. Queue #1 while busy (t=4.4s) -> launches from composer into Queue tray above composer!
+    type_and_send(tx, 3.9, 4.4, "Then update the changelog", SubmitMode::Alternate);
+
+    // 5. Queue #2 while busy (t=5.8s) -> Queue tray grows for 2nd queued row!
+    type_and_send(tx, 5.3, 5.8, "Also run the full suite before PR", SubmitMode::Alternate);
+
+    // 6. Assistant replies to Turn 1 & delivers the waiting steers (t=6.8s..9.4s)
+    let id2 = id.clone();
+    tx.after(6.8, move |s, _| {
+        let at = *s.clock;
+        let mut evs = Vec::new();
+        begin(&mut evs, M[0], 0.0);
+        let t = words(&mut evs, M[0], "Adding the fake-clock backoff test with a 30s cap.", 0.1, 0.06);
+        evs.push((t + 0.15, "session.step.ended", on(M[0], json!({ "reason": "stop" }))));
+        // Deliver both steers simultaneously at the turn boundary (joined pair crossing into the transcript!)
+        let steers: Vec<String> = s.inboxes.get(&id2).map(|i| i.steering().map(|x| x.id.clone()).collect()).unwrap_or_default();
+        for sid_item in steers {
+            evs.push((t + 0.45, "session.inbox.delivered", json!({ "inboxID": sid_item })));
+        }
+        for (dt, ty, mut d) in evs {
+            d["sessionID"] = id2.clone().into();
+            s.schedule(at + dt, ty, d);
+        }
+        s.wake_at_playback();
+    });
+
+    // 7. Promote Queue #1 to Steer while empty composer (t=10.2s) -> leaves Queue tray, lands in timeline!
+    tx.after(10.2, |s, tx| { tx.animated(); s.submit_mode(SubmitMode::Alternate, tx); });
+
+    // 8. Assistant finishes Turn 1 & Queue #2 hands off from Queue tray -> Timeline (t=11.4s..13.8s)
+    let id3 = id.clone();
+    tx.after(11.4, move |s, _| {
+        let at = *s.clock;
+        let mut evs = Vec::new();
+        begin(&mut evs, M[1], 0.0);
+        let t = words(&mut evs, M[1], "Done. Changelog updated and tests pass.", 0.1, 0.05);
+        evs.push((t + 0.15, "session.step.ended", on(M[1], json!({ "reason": "stop" }))));
+        // Deliver promoted steer + remaining queued item!
+        let remaining: Vec<String> = s.inboxes.get(&id3).map(|i| i.steering().chain(i.queued()).map(|x| x.id.clone()).collect()).unwrap_or_default();
+        for (k, item_id) in remaining.into_iter().enumerate() {
+            evs.push((t + 0.4 + k as f64 * 0.55, "session.inbox.delivered", json!({ "inboxID": item_id })));
+        }
+        evs.push((t + 1.5, "session.execution.succeeded", json!({})));
+        for (dt, ty, mut d) in evs {
+            d["sessionID"] = id3.clone().into();
+            s.schedule(at + dt, ty, d);
+        }
+        s.wake_at_playback();
+    });
+
+    // 9. Idle multi-line 3-line send (t=14.6s -> 15.2s) -> composer grows taller, then launches bubble!
+    type_and_send(
+        tx,
+        14.6,
+        15.2,
+        "Now let's also check multi-line prompts:\n1. Does the bubble fly cleanly from a taller composer?\n2. Do joined corners morph smoothly on the next send?",
+        SubmitMode::Default,
+    );
+
+    // 10. Immediate back-to-back follow-up user send (t=16.5s -> 17.0s) -> joins bottom edge of multi-line bubble!
+    type_and_send(tx, 16.5, 17.0, "One more quick note right underneath it", SubmitMode::Default);
+
+    // 11. Final assistant reply streams under the joined pair (t=17.8s..19.4s)
+    let id4 = id.clone();
+    tx.after(17.8, move |s, _| {
+        let at = *s.clock;
+        let mut evs = Vec::new();
+        begin(&mut evs, M[2], 0.0);
+        let t = words(&mut evs, M[2], "All checked and verified.", 0.1, 0.05);
+        evs.push((t + 0.15, "session.step.ended", on(M[2], json!({ "reason": "stop" }))));
+        evs.push((t + 0.25, "session.execution.succeeded", json!({})));
+        for (dt, ty, mut d) in evs {
+            d["sessionID"] = id4.clone().into();
+            s.schedule(at + dt, ty, d);
+        }
+        s.wake_at_playback();
+    });
 }
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [

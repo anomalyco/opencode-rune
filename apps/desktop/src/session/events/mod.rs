@@ -259,16 +259,28 @@ impl App {
             // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise.
             let smooth = session_view::TimelineHost::smooth_timeline(self);
             let item = &e.data["item"];
+            let queue_open = ty == "session.inbox.enqueued" && e.done.inbox && !e.done.transcript && item["type"] == "user" && item["delivery"] == "queue";
             let animate = smooth
-                && ((ty == "session.inbox.enqueued" && e.done.inbox && !e.done.transcript && item["type"] == "user" && item["delivery"] == "queue")
+                && (queue_open
+                    || e.done.queued_delivery
                     || (ty == "session.text.delta" && e.done.transcript && self.opens_text_block(id, &e.data))
                     || (e.done.transcript
                         && matches!(ty, "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
             if animate {
                 tx.animated();
             }
-            // A queued delivery leaves the tray for the transcript: its row takes the tray's room.
+            if smooth && (queue_open || e.done.queued_delivery) {
+                tx.follow_edge();
+            }
+            if smooth && e.done.inbox {
+                tx.unclipped_flights();
+            }
+            // A queued delivery launches out of the tray into its new bubble while the tray
+            // collapses smoothly in lockstep with the timeline.
             let from = if smooth && e.done.queued_delivery {
+                if let Some(qid) = e.data["inboxID"].as_str() {
+                    tx.launch(format!("queued-{qid}"), format!("u-{qid}/bubble"));
+                }
                 e.data["inboxID"].as_str().map(|id| format!("u-{id}"))
             } else {
                 None

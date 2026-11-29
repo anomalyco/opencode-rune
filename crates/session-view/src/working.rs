@@ -264,13 +264,12 @@ pub fn row<S: TimelineHost>(s: &S, p: &Pal, session: &str, live: bool, words: &'
     };
     let pad = 4.0;
     let slot_w = width(current).max(outgoing.map_or(0.0, width));
-    let ink = if on { colors(p).0 } else { p.muted };
     let prev = outgoing.unwrap_or("");
     let out = rune::row()
         .key("out")
         .w(if prev.is_empty() { 0.0 } else { width(prev) })
         .h(LINE)
-        .child(text(prev).key("a").font(UI).color(ink))
+        .child(if prev.is_empty() { text("").key("a").font(UI) } else { label(s, p, session, on, prev) })
         .absolute(0.0, 0.0)
         .live_offset(m.out_offset())
         .live_opacity(m.out_opacity());

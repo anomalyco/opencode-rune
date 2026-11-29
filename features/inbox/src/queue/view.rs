@@ -369,7 +369,12 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
         .radius(4.0)
         .hover(p.hover)
         .press(p.pressed)
-        .on_press(move |s: &mut H| super::steer_queued(s, &ss, &is))
+        .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+            tx.follow_edge();
+            tx.unclipped_flights();
+            tx.launch(format!("queued-{is}"), format!("u-{is}/bubble"));
+            super::steer_queued(s, &ss, &is);
+        })
         .child(icon(&ic::ARROW_UP, 16.0).color(p.icon_muted))
         .child(text(steer_label).font(UI_MED).color(p.faint));
     // Its tooltip shows only while the turn runs (`inactive={!working}`); row 0 also shows the
