@@ -635,8 +635,9 @@ jobs:
           check=$(mktemp -d)
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$check/dmg" "$dmg"
           /usr/bin/ditto -x -k "$zip" "$check/update"
-          if zstd -dc "$tar_zst" | /usr/bin/tar -tvf - | awk '{print substr($1,1,1)}' | sort -u | grep -qvE '^[-dl]$'; then
-            echo "::error::$tar_zst contains disallowed tar entry types (only -, d, l are permitted)." >&2
+          tar_types=$(zstd -dc "$tar_zst" | /usr/bin/tar -tvf - | awk '{print substr($1,1,1)}' | sort -u)
+          if [ -z "$tar_types" ] || printf '%s\n' "$tar_types" | grep -qvE '^[-dl]$'; then
+            echo "::error::$tar_zst contains empty or disallowed tar entry types (only -, d, l are permitted): $tar_types" >&2
             exit 1
           fi
           mkdir -p "$check/zst"

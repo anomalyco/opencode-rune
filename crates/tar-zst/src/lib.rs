@@ -163,7 +163,7 @@ pub fn unpack<R: BufRead>(reader: R, dest: &Path, policy: Policy) -> Result<(), 
         }
     }
 
-    symlinks.validate_chains()
+    symlinks.validate_chains(dest)
 }
 
 #[cfg(unix)]
@@ -174,9 +174,15 @@ mod symlink_support {
     use super::{Policy, make_dir, normalize_rel_path};
 
     const MAX_SYMLINK_HOPS: usize = 40;
+    const MAX_LINK_BYTES: usize = 1024;
+    const MAX_CHAIN_STEPS: usize = 2048;
+
+    fn folded_key(segments: &[String]) -> String {
+        segments.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>().join("/")
+    }
 
     pub(super) struct SymlinkTracker {
-        links: HashMap<PathBuf, String>,
+        links: HashMap<String, (PathBuf, String)>,
     }
 
     impl SymlinkTracker {
@@ -197,6 +203,11 @@ mod symlink_support {
             }
             let rel = normalize_rel_path(raw_path, false)?.ok_or_else(|| "archive contains empty symlink path".to_owned())?;
             validate_single_symlink(&rel, raw_link)?;
+            let segments: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let key = folded_key(&segments);
+            if self.links.contains_key(&key) {
+                return Err(format!("archive contains duplicate symlink entry {}", rel.display()));
+            }
             let path = dest.join(&rel);
             let parent = path.parent().ok_or_else(|| "archive symlink has no parent directory".to_owned())?;
             make_dir(parent, made_dirs)?;
@@ -204,21 +215,31 @@ mod symlink_support {
                 return Err(format!("archive contains duplicate entry {}", rel.display()));
             }
             std::os::unix::fs::symlink(raw_link, &path).map_err(|e| format!("could not create symlink {}: {e}", rel.display()))?;
-            self.links.insert(rel, raw_link.to_owned());
+            self.links.insert(key, (rel, raw_link.to_owned()));
             Ok(())
         }
 
-        /// Resolves every extracted symlink through the full symlink table, rejecting cycles
-        /// (above `MAX_SYMLINK_HOPS`) and any multi-hop chain that escapes the archive root.
-        pub(super) fn validate_chains(&self) -> Result<(), String> {
-            for start_rel in self.links.keys() {
+        /// Resolves every extracted symlink through the case-folded symlink table (and checks
+        /// OS-canonicalized targets on disk), rejecting cycles and multi-hop escapes on both
+        /// case-sensitive and case-insensitive (APFS) filesystems.
+        pub(super) fn validate_chains(&self, dest: &Path) -> Result<(), String> {
+            if self.links.is_empty() {
+                return Ok(());
+            }
+            let canon_dest = std::fs::canonicalize(dest).map_err(|e| format!("could not canonicalize unpack root: {e}"))?;
+            for (start_rel, _) in self.links.values() {
                 let mut pending: VecDeque<String> = start_rel
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
                 let mut resolved: Vec<String> = Vec::new();
                 let mut hops: usize = 0;
+                let mut steps: usize = 0;
                 while let Some(seg) = pending.pop_front() {
+                    steps += 1;
+                    if steps > MAX_CHAIN_STEPS {
+                        return Err(format!("archive symlink chain exceeds step limit: {}", start_rel.display()));
+                    }
                     match seg.as_str() {
                         "" | "." => continue,
                         ".." => {
@@ -229,8 +250,8 @@ mod symlink_support {
                         }
                         _ => resolved.push(seg),
                     }
-                    let current: PathBuf = resolved.iter().collect();
-                    if let Some(target) = self.links.get(&current) {
+                    let key = folded_key(&resolved);
+                    if let Some((_, target)) = self.links.get(&key) {
                         hops += 1;
                         if hops > MAX_SYMLINK_HOPS {
                             return Err(format!("archive symlink chain exceeds hop limit: {}", start_rel.display()));
@@ -241,13 +262,23 @@ mod symlink_support {
                         }
                     }
                 }
+                if let Ok(canon_target) = std::fs::canonicalize(dest.join(start_rel))
+                    && !canon_target.starts_with(&canon_dest)
+                {
+                    return Err(format!("archive symlink escapes root on disk: {}", start_rel.display()));
+                }
             }
             Ok(())
         }
     }
 
     fn validate_single_symlink(entry_rel: &Path, raw_link: &str) -> Result<(), String> {
-        if raw_link.is_empty() || raw_link.starts_with('/') || raw_link.contains(['\0', '\\']) || raw_link.chars().any(char::is_control) {
+        if raw_link.is_empty()
+            || raw_link.len() > MAX_LINK_BYTES
+            || raw_link.starts_with('/')
+            || raw_link.contains(['\0', '\\'])
+            || raw_link.chars().any(char::is_control)
+        {
             return Err(format!("archive contains unsafe symlink target: {raw_link:?}"));
         }
         let mut depth: isize = entry_rel.parent().map_or(0, |p| p.components().count() as isize);
@@ -292,7 +323,7 @@ mod symlink_support {
             Err(format!("archive contains unsupported symlink entry: {raw_path}"))
         }
 
-        pub(super) fn validate_chains(&self) -> Result<(), String> {
+        pub(super) fn validate_chains(&self, _dest: &Path) -> Result<(), String> {
             Ok(())
         }
     }
