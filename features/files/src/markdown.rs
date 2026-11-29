@@ -335,8 +335,7 @@ pub fn rendered<H: FilesHost + 'static>(
             .radius(8.0)
             .fill(p.bg_base)
             .elevate(p.raised)
-            .clip_rounded(8.0)
-            .child(scroll)
+            .child(col().w_full().grow(1.0).min_h(0.0).clip_rounded(8.0).child(scroll))
             // The ring paints above the text and the bar, as `document-surface.css`'s `::after` does.
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).border(0.5, p.border));
         // `[data-document-surface-inset]`: 1 pt above keeps the raised shadow's top edge.

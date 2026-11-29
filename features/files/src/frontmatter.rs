@@ -182,6 +182,7 @@ pub fn view<H: FilesHost + 'static>(p: &Pal, sid: &str, path: &str, all: &[Prope
     let key_w = list.iter().map(|e| rune::text::measure(&e.key, &[], PROP, None).0.ceil()).fold(0.0, f32::max).min(KEY_MAX);
     let rows = list.iter().map(|e| {
         row()
+            .role("listitem")
             .w_full()
             .items_start()
             .gap(24.0)
