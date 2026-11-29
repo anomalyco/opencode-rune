@@ -465,12 +465,10 @@ impl Icons {
     /// through an icon's transparent margin as a halo. A lit finish's light lies over the image.
     fn picture(&self, pal: &Palette, img: &Image, variant: Option<usize>, size_pt: f32) -> El {
         let radius = size_pt * styles::RADIUS;
-        let clear = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
-        let (bg, border) = variant.map_or((clear, clear), |v| pal.avatars[v]);
+        let (bg, border) = variant.map_or((Color::TRANSPARENT, Color::TRANSPARENT), |v| pal.avatars[v]);
         let pic = el().key("image").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
         let top = self.top(size_pt, true, border);
-        let tile = el().size(size_pt, size_pt).radius(radius);
-        let tile = if variant.is_some() { tile.fill(bg) } else { tile };
+        let tile = el().size(size_pt, size_pt).radius(radius).fill(bg);
         let tile = if self.finish().lit() { tile.child(pic).child(top) } else { tile.child(top).child(pic) };
         self.lift(pal, tile, size_pt)
     }

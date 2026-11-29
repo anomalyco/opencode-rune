@@ -28,7 +28,6 @@ pub struct Removed {
 pub struct RestoreTask {
     session: String,
     id: String,
-    body: Value,
     removed: Removed,
 }
 
@@ -51,24 +50,24 @@ pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
         apply_restored(host, session, &id, Err(None), None, removed);
         return;
     }
+    host.spawn_queue_job(QueueJob::Restore(RestoreTask { session: session.to_owned(), id, removed }));
+}
+
+/// Runs a [`RestoreTask`] against `srv` off the UI thread.
+pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
+    let RestoreTask { session, id, removed } = task;
     let body = match &removed.payload {
-        Some(payload) => opencode_kit::client::rewrite::readmission(session, payload, removed.delivery.as_str()),
+        Some(payload) => opencode_kit::client::rewrite::readmission(&session, payload, removed.delivery.as_str()),
         None => {
             let prompt = Prompt { text: removed.text.clone(), files: opencode_kit::prompt::attachment_inputs(&removed.files), ..Default::default() };
             let mut body = prompt.body();
-            body["sessionID"] = session.into();
+            body["sessionID"] = session.as_str().into();
             body["delivery"] = removed.delivery.as_str().into();
             body["resume"] = false.into();
             body
         }
     };
-    host.spawn_queue_job(QueueJob::Restore(RestoreTask { session: session.to_owned(), id, body, removed }));
-}
-
-/// Runs a [`RestoreTask`] against `srv` off the UI thread.
-pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
-    let RestoreTask { session, id, body, removed } = task;
-    let result = srv.restore_queued(&session, &id, &body, removed.at, &mut |_| {});
+    let result = srv.restore_queued(&session, &id, &body, removed.at);
     let listed = srv.inbox_items(&session).ok();
     QueueReply::Restored { session, id, result: result.map_err(Some), listed, removed }
 }
