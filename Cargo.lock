@@ -4012,6 +4012,7 @@ dependencies = [
  "win-install",
  "windows-registry",
  "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]
@@ -4125,6 +4126,7 @@ version = "0.0.1"
 dependencies = [
  "win-install",
  "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]

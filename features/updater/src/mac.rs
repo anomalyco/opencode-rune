@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::engine::{self, Engine, Facts};
 use super::feed;
 use super::platform::Platform;
+use super::protocol::ArchiveFormat;
 
 /// Team release bundle ID installed from the release feed (the dev channel's, the only one).
 pub const TEAM_BUNDLE_ID: &str = "anomaly.opencode-rune";
@@ -185,12 +186,19 @@ impl Platform for Mac {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not create stage dir: {e}"))?;
         let result = (|| {
-            let zip = dir.join("update.zip");
-            let found = self.engine.download(&zip, progress)?;
+            let ext = match found.target.format {
+                ArchiveFormat::TarZst => "tar.zst",
+                ArchiveFormat::Zip => "zip",
+            };
+            let archive = dir.join(format!("update.{ext}"));
+            let found = self.engine.download(&archive, progress)?;
             let unpacked = dir.join("unpacked");
             std::fs::create_dir_all(&unpacked).map_err(|e| format!("could not create unpack dir: {e}"))?;
-            let app = unpack_zip(&zip, &unpacked)?;
-            std::fs::remove_file(&zip).ok();
+            let app = match found.target.format {
+                ArchiveFormat::TarZst => unpack_tar_zst(&archive, &unpacked)?,
+                ArchiveFormat::Zip => unpack_zip(&archive, &unpacked)?,
+            };
+            std::fs::remove_file(&archive).ok();
             verify_bundle(&app, &self.bundle.id, self.check_team.as_deref(), self.check_gatekeeper)?;
             first_run(&app.join(&self.exe_rel));
             Ok(Staged { version: found.version, dir: dir.clone(), app, sha256: found.target.sha256 })
@@ -415,11 +423,20 @@ fn first_run(exe: &Path) {
     }
 }
 
+fn unpack_tar_zst(archive: &Path, into: &Path) -> Result<PathBuf, String> {
+    super::archive::unpack_tar_zst_file(archive, into)?;
+    find_app_bundle(into)
+}
+
 fn unpack_zip(zip: &Path, into: &Path) -> Result<PathBuf, String> {
     let out = Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(into).output().map_err(|e| format!("failed to run ditto: {e}"))?;
     if !out.status.success() {
         return Err(format!("could not unpack update archive: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
+    find_app_bundle(into)
+}
+
+fn find_app_bundle(into: &Path) -> Result<PathBuf, String> {
     let entries = std::fs::read_dir(into).map_err(|e| format!("could not read unpacked dir: {e}"))?;
     let mut apps: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app")).collect();
     if apps.len() != 1 {

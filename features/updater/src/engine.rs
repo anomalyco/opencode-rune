@@ -130,14 +130,21 @@ impl Engine {
     }
 
     /// The release to install, or `None` when a valid manifest for this platform names no newer
-    /// build to install. Any missing, unreachable or malformed manifest, or one without an entry
-    /// for `target_name`, fails the check instead of claiming the install is up to date.
+    /// build to install. Prefers the `<target>-zst` (`.tar.zst`) entry when published and falls
+    /// back to `<target>` (`.zip`). Any missing, unreachable or malformed manifest, or one without
+    /// a matching target, fails the check instead of claiming the install is up to date.
     pub fn check(&self) -> Result<Option<String>, String> {
-        Ok(self.check_target(feed::target_name())?.map(|f| f.version))
+        let targets = feed::preferred_targets();
+        Ok(self.check_targets(&targets)?.map(|f| f.version))
     }
 
-    /// [`Engine::check`] for release target `target_name`.
+    /// [`Engine::check`] for a single exact release target `target_name`.
     pub fn check_target(&self, target_name: &str) -> Result<Option<Found>, String> {
+        self.check_targets(&[target_name])
+    }
+
+    /// [`Engine::check`] selecting the first present target in `target_names`.
+    pub fn check_targets(&self, target_names: &[&str]) -> Result<Option<Found>, String> {
         let url = protocol::manifest_url(&self.facts.service, &self.facts.channel);
         let fail = |why: &str| -> String {
             eprintln!("updater: check failed ({url}): {why}");
@@ -147,12 +154,15 @@ impl Engine {
             return Err(fail("refusing insecure manifest URL"));
         }
         let text = self.fetch_manifest(&url).map_err(|e| fail(&e))?;
-        let manifest = protocol::parse_manifest(&text, &url, target_name).map_err(|e| fail(&e))?;
+        let manifest = protocol::parse_manifest_targets(&text, &url, target_names).map_err(|e| fail(&e))?;
         let installed = read_installed_sha(&self.facts.version);
         let decision = protocol::decide(&manifest, &self.facts.channel, &self.facts.version, installed.as_deref(), self.rollout_bucket).map_err(|e| fail(&e))?;
         let found = match decision {
             Decision::Install { version, target } => Some(Found { version, target }),
-            Decision::NoTarget => return Err(fail(&format!("manifest for {} has no target {target_name}", manifest.release.version))),
+            Decision::NoTarget => {
+                let wanted = target_names.join(" or ");
+                return Err(fail(&format!("manifest for {} has no target {wanted}", manifest.release.version)));
+            }
             Decision::UpToDate | Decision::RolloutDeferred { .. } => None,
         };
         if let Ok(mut slot) = self.found.lock() {

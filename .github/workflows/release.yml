@@ -375,11 +375,11 @@ jobs:
         with:
           pattern: sign-opencode-rune-windows-app
           digests: sign-opencode-rune-windows-app=${{ needs.sign-windows.outputs.digest }}
-      - name: Build the setup around the signed zip
+      - name: Build the setup around the signed tar.zst
         shell: pwsh
         run: |
-          $zip = "$env:RUNNER_TEMP/in/sign-opencode-rune-windows-app/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-${{ matrix.arch }}.zip"
-          apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/setup" -Arch ${{ matrix.arch }} -Payload $zip
+          $archive = "$env:RUNNER_TEMP/in/sign-opencode-rune-windows-app/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-${{ matrix.arch }}.tar.zst"
+          apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/setup" -Arch ${{ matrix.arch }} -Payload $archive
       # Not build-opencode-rune-windows-*: that pattern names the unsigned builds.
       - id: upload
         uses: ./.github/release/upload
@@ -479,12 +479,18 @@ jobs:
         name: Check the signatures
         shell: pwsh
         run: .github/release/opencode-rune-verify-windows.ps1 -Folders "$env:RUNNER_TEMP/work"
-      - name: Zip the signed install folders
+      - name: Archive the signed install folders (.zip and .tar.zst)
         shell: pwsh
         run: |
+          $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/out" | Out-Null
           foreach ($arch in $env:ARCHES -split ' ') {
-            Compress-Archive -Path "$env:RUNNER_TEMP/work/windows-$arch/*" -DestinationPath "$env:RUNNER_TEMP/out/OpenCode-Rune-$env:VERSION-windows-$arch.zip"
+            $dir = "$env:RUNNER_TEMP/work/windows-$arch"
+            $stem = "$env:RUNNER_TEMP/out/OpenCode-Rune-$env:VERSION-windows-$arch"
+            Compress-Archive -Path "$dir/*" -DestinationPath "$stem.zip"
+            $entries = @(Get-ChildItem -LiteralPath $dir | Sort-Object Name | ForEach-Object Name)
+            & $tarExe --format ustar --zstd --options 'zstd:compression-level=19,zstd:threads=0' -cf "$stem.tar.zst" -C $dir @entries
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create $stem.tar.zst." }
           }
       - id: upload
         uses: ./.github/release/upload
@@ -529,7 +535,7 @@ jobs:
       - name: Gather the release files
         run: |
           temp=$(cygpath -u "$RUNNER_TEMP")
-          mkdir -p "$temp/out" && cp "$temp"/work/*.exe "$temp"/app/sign-opencode-rune-windows-app/*.zip "$temp/out/"
+          mkdir -p "$temp/out" && cp "$temp"/work/*.exe "$temp"/app/sign-opencode-rune-windows-app/*.zip "$temp"/app/sign-opencode-rune-windows-app/*.tar.zst "$temp/out/"
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -617,25 +623,34 @@ jobs:
         with:
           pattern: sign-opencode-rune-macos-${{ matrix.arch }}
           digests: sign-opencode-rune-macos-${{ matrix.arch }}=${{ needs.sign-macos.outputs[format('digest-{0}', matrix.arch)] }}
-      - name: Verify signed app, updater zip, and DMG
+      - name: Verify signed app, updater archives (.tar.zst and .zip), and DMG
         run: |
           stem="$RUNNER_TEMP/in/sign-opencode-rune-macos-${{ matrix.arch }}/OpenCode-Rune-$OPENCODE_RUNE_VERSION-macos-${{ matrix.arch }}"
           dmg="$stem.dmg"
           zip="$stem.zip"
+          tar_zst="$stem.tar.zst"
+          [ -f "$tar_zst" ] || { echo "::error::Missing $tar_zst." >&2; exit 1; }
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
           check=$(mktemp -d)
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$check/dmg" "$dmg"
           /usr/bin/ditto -x -k "$zip" "$check/update"
+          mkdir -p "$check/zst"
+          zstd -dc "$tar_zst" | /usr/bin/tar -xf - -C "$check/zst"
           apps/desktop/scripts/validate-app.sh "$check/dmg/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
           apps/desktop/scripts/validate-app.sh "$check/update/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
+          apps/desktop/scripts/validate-app.sh "$check/zst/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
           xcrun stapler validate "$check/update/OpenCode (Rune).app"
+          xcrun stapler validate "$check/zst/OpenCode (Rune).app"
           codesign --verify --deep --strict -R="$(cat apps/desktop/update-requirement.txt)" "$check/update/OpenCode (Rune).app"
+          codesign --verify --deep --strict -R="$(cat apps/desktop/update-requirement.txt)" "$check/zst/OpenCode (Rune).app"
           spctl --assess --type execute --verbose=2 "$check/dmg/OpenCode (Rune).app"
+          spctl --assess --type execute --verbose=2 "$check/zst/OpenCode (Rune).app"
           diff -qr "$check/dmg/OpenCode (Rune).app" "$check/update/OpenCode (Rune).app"
+          diff -qr "$check/dmg/OpenCode (Rune).app" "$check/zst/OpenCode (Rune).app"
           OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$check/dmg/OpenCode (Rune).app"
           hdiutil detach -quiet "$check/dmg" || hdiutil detach -force -quiet "$check/dmg"
-          codesign -dv "$check/update/OpenCode (Rune).app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer)' >> "$GITHUB_STEP_SUMMARY"
+          codesign -dv "$check/zst/OpenCode (Rune).app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer)' >> "$GITHUB_STEP_SUMMARY"
 
   # The publisher every signed file carries must be the one the updater checks, read from the app.
   verify-windows:
@@ -666,17 +681,30 @@ jobs:
           $in = "$env:RUNNER_TEMP/in/sign-opencode-rune-windows"
           $publisher = [regex]::Match((Get-Content -Raw features/updater/src/windows.rs), 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)";').Groups[1].Value
           if (-not $publisher) { throw 'Could not read EXPECTED_PUBLISHER from features/updater/src/windows.rs.' }
+          $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
           foreach ($arch in $env:ARCHES -split ' ') {
-            foreach ($name in "OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.zip", "OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch-setup.exe") {
+            foreach ($name in "OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.zip", "OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.tar.zst", "OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch-setup.exe") {
               if (-not (Test-Path -LiteralPath "$in/$name")) { throw "The signed artifact has no $name." }
             }
           }
           .github/release/opencode-rune-verify-windows.ps1 -Folders $in -Publisher $publisher
-          $app = Join-Path $env:RUNNER_TEMP 'x64'
-          Expand-Archive -LiteralPath "$in/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-x64.zip" -DestinationPath $app
+          foreach ($arch in $env:ARCHES -split ' ') {
+            $zipDir = Join-Path $env:RUNNER_TEMP "verify-zip-$arch"
+            $zstDir = Join-Path $env:RUNNER_TEMP "verify-zst-$arch"
+            New-Item -ItemType Directory -Force -Path $zipDir, $zstDir | Out-Null
+            Expand-Archive -LiteralPath "$in/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.zip" -DestinationPath $zipDir
+            & $tarExe -xf "$in/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.tar.zst" -C $zstDir
+            if ($LASTEXITCODE -ne 0) { throw "Could not unpack windows-$arch tar.zst." }
+            $zipTree = @(Get-ChildItem -LiteralPath $zipDir -Recurse -File | ForEach-Object { "$($_.FullName.Substring($zipDir.Length + 1).Replace('\', '/')):$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash)" } | Sort-Object)
+            $zstTree = @(Get-ChildItem -LiteralPath $zstDir -Recurse -File | ForEach-Object { "$($_.FullName.Substring($zstDir.Length + 1).Replace('\', '/')):$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash)" } | Sort-Object)
+            if (($zipTree -join "`n") -ne ($zstTree -join "`n")) {
+              throw "windows-$arch .tar.zst contents differ from .zip."
+            }
+          }
+          $app = Join-Path $env:RUNNER_TEMP 'verify-zst-x64'
           $reported = (& "$app/opencode-desktop.exe" --version | Out-String).Trim()
           if ($reported -ne "opencode-rune $env:OPENCODE_RUNE_VERSION ($env:OPENCODE_RUNE_BUILD_CHANNEL)") { throw "opencode-desktop --version reported '$reported'." }
-          "Windows: every program, library and setup is signed by $publisher ($reported)." >> $env:GITHUB_STEP_SUMMARY
+          "Windows: every program, library, tar.zst, zip and setup is signed by $publisher ($reported)." >> $env:GITHUB_STEP_SUMMARY
 
   # ---- Browser engine: build (no environment, secrets, or id-token) ----------
   # Builds only when plan finds the live stable.json lacks this commit's <cef>-<rev>
@@ -1306,8 +1334,8 @@ jobs:
             mac="$RUNNER_TEMP/macos/sign-opencode-rune-macos-$arch/OpenCode-Rune-$VERSION-macos-$arch"
             win="$RUNNER_TEMP/windows/sign-opencode-rune-windows/OpenCode-Rune-$VERSION-windows-$arch"
             linux="$RUNNER_TEMP/linux/build-opencode-rune-linux-$arch/OpenCode-Rune-$VERSION-linux-$arch"
-            targets+=(--target "macos-$arch=$mac.zip" --target "macos-$arch-dmg=$mac.dmg")
-            targets+=(--target "windows-$arch=$win.zip" --target "windows-$arch-setup=$win-setup.exe")
+            targets+=(--target "macos-$arch=$mac.zip" --target "macos-$arch-zst=$mac.tar.zst" --target "macos-$arch-dmg=$mac.dmg")
+            targets+=(--target "windows-$arch=$win.zip" --target "windows-$arch-zst=$win.tar.zst" --target "windows-$arch-setup=$win-setup.exe")
             for ext in AppImage deb rpm; do
               targets+=(--target "linux-$arch-${ext,,}=$linux.$ext")
             done

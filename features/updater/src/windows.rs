@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::engine::{Engine, Facts};
 use super::feed;
 use super::platform::Platform;
+use super::protocol::ArchiveFormat;
 
 pub const EXE: &str = "opencode-desktop.exe";
 
@@ -209,11 +210,18 @@ impl Platform for Windows {
         let unpack = beside(&self.root, &format!("staging-{}-{seq}", std::process::id()));
         let result: Result<Staged, String> = (|| {
             std::fs::create_dir_all(&download).map_err(|e| format!("could not create download dir: {e}"))?;
-            let zip = download.join("update.zip");
-            let found = self.engine.download(&zip, progress)?;
+            let ext = match found.target.format {
+                ArchiveFormat::TarZst => "tar.zst",
+                ArchiveFormat::Zip => "zip",
+            };
+            let archive = download.join(format!("update.{ext}"));
+            let found = self.engine.download(&archive, progress)?;
             log(&format!("updater: downloaded {} ({} bytes, SHA-256 {} matches)", found.version, found.target.size, found.target.sha256));
             std::fs::create_dir_all(&unpack).map_err(|e| format!("could not create unpack dir: {e}"))?;
-            unpack_zip(&zip, &unpack)?;
+            match found.target.format {
+                ArchiveFormat::TarZst => super::archive::unpack_tar_zst_file(&archive, &unpack)?,
+                ArchiveFormat::Zip => unpack_zip(&archive, &unpack)?,
+            }
             let app = locate(&unpack)?;
             self.verify(&app)?;
             // Always stage into a PID-tagged sibling directory so another profile sharing this

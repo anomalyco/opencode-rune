@@ -34,6 +34,8 @@ extern crate ureq_web as ureq;
 
 #[cfg(windows)]
 pub mod apply;
+#[cfg(any(target_os = "macos", windows))]
+mod archive;
 pub mod dialog;
 pub mod engine;
 mod feed;
