@@ -32,6 +32,9 @@ pub struct Release {
     pub rollout_percent: u8,
     pub required: bool,
     pub target: Option<Target>,
+    /// Secondary target for the same release (e.g. legacy `.zip` alongside `.tar.zst`) used for
+    /// runtime fallback if the primary target fails to download, unpack, or verify.
+    pub fallback: Option<Target>,
     /// SHA-256 digests of fallback targets for the same release (e.g. legacy `.zip` alongside
     /// `.tar.zst`) so an install already running this release from another archive format is
     /// recognized as up to date.
@@ -52,7 +55,7 @@ pub enum Decision {
     UpToDate,
     NoTarget,
     RolloutDeferred { version: String },
-    Install { version: String, target: Target },
+    Install { version: String, target: Target, fallback: Option<Target> },
 }
 
 pub fn manifest_url(service_base: &str, channel: &str) -> String {
@@ -137,21 +140,30 @@ pub fn parse_manifest_targets(text: &str, manifest_url: &str, preferred_targets:
         _ => return Err("manifest release.required must be a boolean".into()),
     };
     let notes_url = rel.get("notes_url").and_then(Value::as_str).map(str::to_owned);
+    let parse_target = |candidate: &str, t: &Value| -> Result<Target, String> {
+        let raw_url = str_field(t, "url")?;
+        let url = resolve_target_url(manifest_url, &raw_url)?;
+        let size = t.get("size").and_then(Value::as_u64).ok_or_else(|| "target missing size".to_owned())?;
+        let sha256 = str_field(t, "sha256")?.to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("target sha256 must be 64 hex chars".into());
+        }
+        let format = archive_format(candidate, &url);
+        Ok(Target { url, size, sha256, format })
+    };
     let mut target = None;
+    let mut fallback = None;
     let mut alternate_sha256s = Vec::new();
     if let Some(targets) = rel.get("targets") {
         for &candidate in preferred_targets {
             let Some(t) = targets.get(candidate) else { continue };
             if target.is_none() {
-                let raw_url = str_field(t, "url")?;
-                let url = resolve_target_url(manifest_url, &raw_url)?;
-                let size = t.get("size").and_then(Value::as_u64).ok_or_else(|| "target missing size".to_owned())?;
-                let sha256 = str_field(t, "sha256")?.to_ascii_lowercase();
-                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("target sha256 must be 64 hex chars".into());
-                }
-                let format = archive_format(candidate, &url);
-                target = Some(Target { url, size, sha256, format });
+                target = Some(parse_target(candidate, t)?);
+            } else if fallback.is_none()
+                && let Ok(fb) = parse_target(candidate, t)
+            {
+                alternate_sha256s.push(fb.sha256.clone());
+                fallback = Some(fb);
             } else if let Some(sha) = t.get("sha256").and_then(Value::as_str)
                 && sha.len() == 64
                 && sha.bytes().all(|b| b.is_ascii_hexdigit())
@@ -165,7 +177,7 @@ pub fn parse_manifest_targets(text: &str, manifest_url: &str, preferred_targets:
         artifact,
         channel,
         sequence,
-        release: Release { version, notes_url, rollout_percent, required, target, alternate_sha256s },
+        release: Release { version, notes_url, rollout_percent, required, target, fallback, alternate_sha256s },
     })
 }
 
@@ -203,5 +215,9 @@ pub fn decide(
     {
         return Ok(Decision::RolloutDeferred { version: manifest.release.version.clone() });
     }
-    Ok(Decision::Install { version: manifest.release.version.clone(), target: target.clone() })
+    Ok(Decision::Install {
+        version: manifest.release.version.clone(),
+        target: target.clone(),
+        fallback: manifest.release.fallback.clone(),
+    })
 }

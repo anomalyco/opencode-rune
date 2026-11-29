@@ -330,7 +330,7 @@ jobs:
         with:
           path: ~/AppData/Local/seer/ghostty-vt/zig-*-${{ steps.zig.outputs.version }}
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
-      - name: Build the setup and the update zip
+      - name: Build the setup and the update archives
         shell: pwsh
         run: apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/windows" -Arch ${{ matrix.arch }}
       - id: upload
@@ -489,7 +489,7 @@ jobs:
             $stem = "$env:RUNNER_TEMP/out/OpenCode-Rune-$env:VERSION-windows-$arch"
             Compress-Archive -Path "$dir/*" -DestinationPath "$stem.zip"
             $entries = @(Get-ChildItem -LiteralPath $dir | Sort-Object Name | ForEach-Object Name)
-            & $tarExe --format ustar --zstd --options 'zstd:compression-level=19,zstd:threads=0' -cf "$stem.tar.zst" -C $dir @entries
+            & $tarExe --format paxr --zstd --options 'zstd:compression-level=19,zstd:threads=0' -cf "$stem.tar.zst" -C $dir -- @entries
             if ($LASTEXITCODE -ne 0) { throw "Failed to create $stem.tar.zst." }
           }
       - id: upload
@@ -519,7 +519,7 @@ jobs:
           digests: >-
             setup-opencode-rune-windows-x64=${{ needs.package-windows.outputs.digest-x64 }}
             setup-opencode-rune-windows-arm64=${{ needs.package-windows.outputs.digest-arm64 }}
-      - name: Download the signed zips
+      - name: Download the signed archives
         uses: ./.github/release/download
         with:
           pattern: sign-opencode-rune-windows-app
@@ -635,6 +635,10 @@ jobs:
           check=$(mktemp -d)
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$check/dmg" "$dmg"
           /usr/bin/ditto -x -k "$zip" "$check/update"
+          if zstd -dc "$tar_zst" | /usr/bin/tar -tvf - | awk '{print substr($1,1,1)}' | sort -u | grep -qvE '^[-dl]$'; then
+            echo "::error::$tar_zst contains disallowed tar entry types (only -, d, l are permitted)." >&2
+            exit 1
+          fi
           mkdir -p "$check/zst"
           zstd -dc "$tar_zst" | /usr/bin/tar -xf - -C "$check/zst"
           apps/desktop/scripts/validate-app.sh "$check/dmg/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
@@ -689,11 +693,20 @@ jobs:
           }
           .github/release/opencode-rune-verify-windows.ps1 -Folders $in -Publisher $publisher
           foreach ($arch in $env:ARCHES -split ' ') {
+            $zstPath = "$in/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.tar.zst"
+            $tarList = @(& $tarExe -tvf $zstPath)
+            if ($LASTEXITCODE -ne 0 -or $tarList.Count -eq 0) { throw "Could not inspect windows-$arch tar.zst." }
+            foreach ($line in $tarList) {
+              $modeChar = if ($line.Length -gt 0) { $line.Substring(0, 1) } else { '' }
+              if ($modeChar -ne '-' -and $modeChar -ne 'd') {
+                throw "windows-$arch .tar.zst contains disallowed tar entry type '$modeChar': $line"
+              }
+            }
             $zipDir = Join-Path $env:RUNNER_TEMP "verify-zip-$arch"
             $zstDir = Join-Path $env:RUNNER_TEMP "verify-zst-$arch"
             New-Item -ItemType Directory -Force -Path $zipDir, $zstDir | Out-Null
             Expand-Archive -LiteralPath "$in/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.zip" -DestinationPath $zipDir
-            & $tarExe -xf "$in/OpenCode-Rune-$env:OPENCODE_RUNE_VERSION-windows-$arch.tar.zst" -C $zstDir
+            & $tarExe -xf $zstPath -C $zstDir
             if ($LASTEXITCODE -ne 0) { throw "Could not unpack windows-$arch tar.zst." }
             $zipTree = @(Get-ChildItem -LiteralPath $zipDir -Recurse -File | ForEach-Object { "$($_.FullName.Substring($zipDir.Length + 1).Replace('\', '/')):$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash)" } | Sort-Object)
             $zstTree = @(Get-ChildItem -LiteralPath $zstDir -Recurse -File | ForEach-Object { "$($_.FullName.Substring($zstDir.Length + 1).Replace('\', '/')):$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash)" } | Sort-Object)
@@ -704,7 +717,7 @@ jobs:
           $app = Join-Path $env:RUNNER_TEMP 'verify-zst-x64'
           $reported = (& "$app/opencode-desktop.exe" --version | Out-String).Trim()
           if ($reported -ne "opencode-rune $env:OPENCODE_RUNE_VERSION ($env:OPENCODE_RUNE_BUILD_CHANNEL)") { throw "opencode-desktop --version reported '$reported'." }
-          "Windows: every program, library, tar.zst, zip and setup is signed by $publisher ($reported)." >> $env:GITHUB_STEP_SUMMARY
+          "Windows: every program and library in the tar.zst and zip, and the setup, is signed by $publisher ($reported)." >> $env:GITHUB_STEP_SUMMARY
 
   # ---- Browser engine: build (no environment, secrets, or id-token) ----------
   # Builds only when plan finds the live stable.json lacks this commit's <cef>-<rev>

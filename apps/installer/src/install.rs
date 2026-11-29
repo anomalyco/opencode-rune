@@ -133,9 +133,11 @@ pub fn install(p: &Product, root: &Path, desktop_shortcut: bool, log: &dyn Fn(&s
 /// `.tar.zst` payloads stream directly from memory via libzstd; legacy `.zip` payloads fall back
 /// to Windows' own bsdtar on standard input (no path in argv, avoiding ANSI code-page corruption).
 fn unpack(staging: &Path) -> Result<PathBuf, String> {
+    // Clear any leftover directory from an earlier crashed process that happened to share this PID.
+    win_install::remove_dir(staging);
     std::fs::create_dir_all(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    if crate::unpack::is_zstd(PAYLOAD) {
-        crate::unpack::tar_zst(PAYLOAD, staging)?;
+    if tar_zst::is_zstd(PAYLOAD) {
+        tar_zst::unpack_slice(PAYLOAD, staging, tar_zst::Policy { symlinks: false })?;
     } else {
         let zip = staging.join("payload.zip");
         std::fs::write(&zip, PAYLOAD).map_err(|e| format!("couldn't write the app: {e}"))?;

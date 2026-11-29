@@ -86,7 +86,7 @@ rm -f "$zip" "$tar_zst" "$dmg"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 # Strip macOS extended attributes / AppleDouble ._ files so codesign --verify --deep --strict
 # and xcrun stapler validate stay identical across .tar.zst, .zip, and .dmg.
-COPYFILE_DISABLE=1 /usr/bin/tar --format ustar --no-xattrs --no-mac-metadata -C "$work/unpacked" -cf - "$app_name.app" | zstd -T0 -19 -q -o "$tar_zst"
+COPYFILE_DISABLE=1 /usr/bin/tar --format paxr --no-xattrs --no-mac-metadata -C "$work/unpacked" -cf - "$app_name.app" | zstd -T0 -19 -q -o "$tar_zst"
 
 mkdir "$work/staging"
 /usr/bin/ditto "$app" "$work/staging/$app_name.app"

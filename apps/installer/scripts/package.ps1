@@ -10,9 +10,9 @@
 # -Arch defaults to this machine's. Another arch cross-builds (`--target`), and the app's
 # `--version` check is skipped, because this machine can't run it.
 #
-# -Payload builds only the setup, around a zip built before: the release workflow's
-# package-windows job wraps the zip of the install folder that sign-windows signed, so the setup
-# installs the same signed files the updater downloads. It writes the setup alone.
+# -Payload builds only the setup, around an archive (.tar.zst or .zip) built before: the release
+# workflow's package-windows job wraps the .tar.zst of the install folder that sign-windows signed,
+# so the setup installs the same signed files the updater downloads. It writes the setup alone.
 #
 # Environment, as the macOS build reads it (every artifact of a build gets the same):
 #   OPENCODE_RUNE_VERSION, OPENCODE_RUNE_BUILD_CHANNEL   required; `opencode-desktop --version` must report them
@@ -24,8 +24,9 @@
 #
 # .github/workflows/release.yml runs this script in build-windows (x64 and arm64;
 # the unsigned setups go to the rolling GitHub pre-release), signs the install folder through
-# Azure Artifact Signing, runs it again with -Payload around the signed zip, signs that setup,
-# and publishes the zip as target windows-<arch> and the setup as windows-<arch>-setup.
+# Azure Artifact Signing, runs it again with -Payload around the signed .tar.zst, signs that setup,
+# and publishes the .tar.zst as windows-<arch>-zst, legacy .zip as windows-<arch>, and setup as
+# windows-<arch>-setup.
 param(
     [Parameter(Mandatory)] [string] $Out,
     [ValidateSet('release', 'dev')] [string] $Profile = 'release',
@@ -117,7 +118,7 @@ if ($Payload) {
     $tarZst = Join-Path $Out "$stem.tar.zst"
     Remove-Item -Force $tarZst -ErrorAction SilentlyContinue
     $entries = @(Get-ChildItem -LiteralPath $stage | Sort-Object Name | ForEach-Object Name)
-    & "$env:SystemRoot\System32\tar.exe" --format ustar --zstd --options 'zstd:compression-level=19,zstd:threads=0' -cf $tarZst -C $stage @entries
+    & "$env:SystemRoot\System32\tar.exe" --format paxr --zstd --options 'zstd:compression-level=19,zstd:threads=0' -cf $tarZst -C $stage -- @entries
     if ($LASTEXITCODE -ne 0) { throw "creating $tarZst failed" }
     $embed = $tarZst
     Remove-Item -Recurse -Force $stage
