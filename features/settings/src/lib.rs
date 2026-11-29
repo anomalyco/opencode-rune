@@ -268,9 +268,9 @@ impl Settings {
         self.tab_groups.unwrap_or(false)
     }
 
-    /// Experimental › Smooth timeline (deliveries, text reveals, rolling counts): on unless turned off.
+    /// Experimental › Smooth timeline (deliveries, text reveals, rolling counts): off unless turned on.
     pub fn smooth_timeline(&self) -> bool {
-        self.smooth_timeline.unwrap_or(true)
+        self.smooth_timeline.unwrap_or(false)
     }
 
     fn to_json_base(&self) -> Value {
