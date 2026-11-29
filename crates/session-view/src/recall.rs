@@ -6,7 +6,7 @@
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{El, Live};
@@ -126,8 +126,7 @@ impl Marks {
             let cut = whens.len() - ROWS_KEPT;
             let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
             let oldest_kept = *oldest_kept;
-            let shown: HashSet<&str> = visible.iter().map(String::as_str).collect();
-            rows.retain(|k, (_, when)| *when >= oldest_kept || shown.contains(k.as_str()));
+            rows.retain(|_, (_, when)| *when >= oldest_kept);
         }
     }
 }

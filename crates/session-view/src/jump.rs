@@ -459,11 +459,10 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
                 s.focus_composer(tx);
             }
         });
-    // Hidden, it leaves the Tab order and the accessibility tree (`inert`); [`far`] builds this
-    // view again whenever it shows or hides. Not `El::inert`, which would also take the press
-    // from a button fading back in. A drawn-out button takes no pointer press already.
+    // Hidden, it leaves the Tab order, accessibility tree and hit testing (`inert`), so clicks
+    // pass through to the timeline while fading out; [`far`] rebuilds when `shown` flips back.
     if !shown {
-        button = button.focusable(false).a11y_hidden();
+        button = button.inert();
     }
     let button = el().key("jump-rise").live_offset(look.rise_in.smooth_with(enter)).child(button);
     // A pill's height whatever shows, so the 28 pt button sits where it does beside the 32 pt

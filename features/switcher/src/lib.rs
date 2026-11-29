@@ -744,19 +744,18 @@ pub(crate) fn row_pointer_move(host: &mut dyn SwitcherHost, key: &str, ev: Point
 /// Prefetches session `id`, the lit row's, once while it stays lit: the keys, the pointer and
 /// the dialog's view all ask, and every view the list's scroll runs asks again.
 pub(crate) fn prefetch(host: &dyn SwitcherHost, id: &str) {
-    {
-        let mut last = host.switcher().prefetched.borrow_mut();
-        if last.as_deref() == Some(id) {
-            return;
-        }
-        *last = Some(id.to_owned());
+    let mut last = host.switcher().prefetched.borrow_mut();
+    if last.as_deref() == Some(id) {
+        return;
     }
+    *last = Some(id.to_owned());
+    drop(last);
     host.prefetch_session(id);
 }
 
 pub(crate) fn row_drag(host: &mut dyn SwitcherHost, id: &str, phase: Phase) {
     if phase == Phase::Down {
-        host.prefetch_session(id);
+        prefetch(host, id);
     }
 }
 
