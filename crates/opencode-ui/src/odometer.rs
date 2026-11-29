@@ -13,7 +13,7 @@ use rune_kit::RollingText;
 
 /// The roll and the width's ease: quick, with no overshoot, about SwiftUI's
 /// `.snappy(duration: 0.25)` without its bounce.
-pub const SPRING: Spring = Spring::new(0.30, 0.0);
+pub const SPRING: Spring = Spring::new(0.3, 0.0);
 
 /// `text`, showing the number `value`, keyed `key` (unique in the window and stable between
 /// builds), in `font` with tabular digits. It widens to the right.
@@ -27,6 +27,11 @@ pub fn odometer_end(key: impl Into<String>, text: impl Into<String>, value: f64,
     build(RollingText::new(key, text).trailing(), value, font, color)
 }
 
+/// [`odometer`] with its digits rolling a moment apart, as Smooth timeline's counts do.
+pub fn odometer_staggered(key: impl Into<String>, text: impl Into<String>, value: f64, font: TextStyle, color: Color) -> El {
+    build(RollingText::new(key, text).stagger(0.01), value, font, color)
+}
+
 fn build(label: RollingText, value: f64, font: TextStyle, color: Color) -> El {
-    label.value(value).font(font.features("\"tnum\"")).color(color).spring(SPRING).stagger(0.01).build(crate::palette::kit(crate::palette::pal(true)))
+    label.value(value).font(font.features("\"tnum\"")).color(color).spring(SPRING).build(crate::palette::kit(crate::palette::pal(true)))
 }

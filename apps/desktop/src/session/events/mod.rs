@@ -16,6 +16,7 @@ use crate::{App, Route, Source, pickers, servers};
 
 pub mod incoming;
 pub mod stream;
+mod text_block;
 
 /// The latest uninterrupted run of stream writes to one transcript. Bulk loads, clears,
 /// other transcript writers and server swaps need no bookkeeping: the cell and both ends of
@@ -188,6 +189,8 @@ pub struct Done {
     pub inbox: bool,
     /// The delivered item occupied the queue, not a Pending row in the transcript.
     pub queued_delivery: bool,
+    /// The delivered item was a Pending steer under the run's tail.
+    pub steer_delivery: bool,
     /// A revert's mark moved.
     pub revert: bool,
     /// The session's agent or model, archive or metadata.
@@ -263,6 +266,8 @@ impl App {
             let animate = smooth
                 && (queue_open
                     || e.done.queued_delivery
+                    // A delivered steer's Pending fades as its prompt lands.
+                    || e.done.steer_delivery
                     || (ty == "session.text.delta" && e.done.transcript && self.opens_text_block(id, &e.data))
                     || (e.done.transcript
                         && matches!(ty, "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
@@ -295,45 +300,6 @@ impl App {
         self.react(e)
     }
 
-    /// Whether the text delta `data` in session `sid`, already applied, starts a block of its
-    /// part or completes a line inside an open ```mermaid fence (so `rune-mermaid` draws each
-    /// new node and edge on instead of snapping on `Commit::Unprompted`).
-    fn opens_text_block(&self, sid: &str, data: &Value) -> bool {
-        use opencode_kit::model::{Message, Part};
-        let (Some(id), Some(delta)) = (data["assistantMessageID"].as_str(), data["delta"].as_str()) else { return false };
-        let Some(t) = self.transcripts.get(sid) else { return false };
-        let Some(Message::Assistant(a)) = t.messages.iter().rev().take(8).find(|m| m.id() == id) else { return false };
-        let last = a.parts.iter().rev().find_map(|p| match p {
-            Part::Text { text } => Some(text),
-            _ => None,
-        });
-        let Some(before) = last.and_then(|text| text.strip_suffix(delta)) else { return false };
-        if delta.contains('\n') && Self::in_mermaid_fence(before) {
-            return true;
-        }
-        if delta.trim().is_empty() {
-            return false;
-        }
-        before.trim().is_empty() || before.ends_with('\n') || delta.trim_end_matches('\n').contains('\n')
-    }
-
-    fn in_mermaid_fence(src: &str) -> bool {
-        let (mut open_mermaid, mut open_other) = (false, false);
-        for line in src.lines() {
-            let t = line.trim();
-            if t.starts_with("```") {
-                if open_mermaid || open_other {
-                    (open_mermaid, open_other) = (false, false);
-                } else if t.trim_start_matches('`').trim().eq_ignore_ascii_case("mermaid") {
-                    open_mermaid = true;
-                } else {
-                    open_other = true;
-                }
-            }
-        }
-        open_mermaid
-    }
-
     fn showing_here(&self, sid: &str) -> bool {
         matches!(&*self.route, Route::Session { server, id } if id == sid && *server == servers::runtime::current())
     }
@@ -355,7 +321,8 @@ impl App {
     pub(crate) fn finish_tail_change(&mut self, tx: &mut Tx) {
         let TailChange::Live { route, from } = std::mem::take(self.kernel.slots.get_mut(&TAIL_CHANGE)) else { return };
         let Route::Session { id, .. } = &route else { return };
-        let has_gap = self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(id);
+        // Only a step the drop left open is a gap: `UNSEEN` alone marks none yet.
+        let has_gap = self.kernel.slots.untracked(&STREAM_GAPS).0.get(id).is_some_and(|g| g.iter().any(|s| s != opencode_kit::model::UNSEEN));
         if *self.route != route || !self.timeline_fx.ends.at_end(id) || self.timeline_fx.ends.due(id) || has_gap { return; }
         let stack = format!("scroll-{id}/timeline");
         if !session_view::TimelineHost::smooth_timeline(self) {
@@ -375,8 +342,10 @@ impl App {
         let running_child = ty == "session.execution.succeeded" && self.has_running_child(&sid);
         let mut done = Done { status: self.apply_status(ty, data, &sid), running_child, ..Done::default() };
         if ty.starts_with("session.inbox.") && !sid.is_empty() {
-            done.queued_delivery = ty == "session.inbox.delivered" && data["inboxID"].as_str().is_some_and(|id|
-                self.inboxes.get(&sid).is_some_and(|i| i.queued().any(|item| item.id == id)));
+            let delivered = |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered"
+                && data["inboxID"].as_str().is_some_and(|id| self.inboxes.get(&sid).is_some_and(|i| of(i, id)));
+            done.queued_delivery = delivered(|i, id| i.queued().any(|item| item.id == id));
+            done.steer_delivery = delivered(|i, id| i.steering().any(|item| item.id == id));
             done.inbox = self.apply_inbox(ty, data, &sid);
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() {

@@ -249,7 +249,8 @@ fn message_hash(m: &Message, edits: bool, script_diffs: bool, trailing_from: Opt
                         metadata["status"].as_str(),
                         metadata["exit"].as_i64(),
                         metadata["loaded"].as_array().map(Vec::len),
-                        metadata["files"].as_array().map(Vec::len),
+                        // The group's label names up to two edited files (`activity::label`).
+                        metadata["files"].as_array().map(|f| (f.len(), f.first().and_then(|x| x["file"].as_str()), f.get(1).and_then(|x| x["file"].as_str()))),
                     )
                         .hash(&mut h);
                     // A script's changes name the group as they arrive; progress that adds

@@ -137,6 +137,8 @@ struct Global {
     fold_user: bool,
     viewport: u32,
     revert: Option<String>,
+    /// The Sources experiment, whose chip leads finished turns' footers (`RowContent::TurnFooter`).
+    sources: bool,
     /// The device scale the rows were spaced at (`rhythm::prose_insets`): a projection filled
     /// before a window's first view spaced them at 1, so the view that knows the scale respaces.
     scale: u32,
@@ -228,6 +230,7 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
         fold_user,
         viewport: crate::fold::place(s, &t.session)("").viewport.to_bits(),
         revert: inp.revert.map(str::to_owned),
+        sources: s.knobs().get(&crate::knobs::SOURCES_ENABLED) > 0.5,
         scale: crate::scroller::device_scale().to_bits(),
     };
     let tail = tail_of(s, t, &inp);

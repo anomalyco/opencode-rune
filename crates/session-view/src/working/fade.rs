@@ -249,12 +249,14 @@ impl Fade {
     pub fn binding(&self) -> rune::live::Binding<f32> {
         self.opacity.smooth_with(Curve::tween(FADE, Easing::EASE_OUT)).rest_with(Curve::ease_in_out(FADE))
     }
-    /// [`Self::binding`], fading in only once another fade has had time to go out: a finished
-    /// turn's Copy, which shares its place with Working's first letter.
+    /// [`Self::binding`], fading in as another fade is nearly out: a finished turn's Copy, which
+    /// shares its place with Working's first letter. It starts three quarters into Working's
+    /// [`FADE`] (Working's ease-in-out is under a sixth by then) and takes 100 ms, so the lane is
+    /// never empty and done by 220 ms.
     pub fn binding_after_fade(&self) -> rune::live::Binding<f32> {
         use rune::AnimExt as _;
-        let tween = Curve::tween(FADE, Easing::EASE_OUT);
-        self.opacity.smooth_with(tween.delay(FADE)).rest_with(tween)
+        let tween = Curve::tween(FADE * 0.625, Easing::EASE_OUT);
+        self.opacity.smooth_with(tween.delay(FADE * 0.75)).rest_with(tween)
     }
     fn leaving_until(&self) -> Option<f64> {
         match self.state.borrow().phase {

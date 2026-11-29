@@ -107,7 +107,7 @@ fn atx_heading(line: &str) -> Option<rune::TextStyle> {
 /// fenced block), matching `text-box: trim-both text` (`timeline-next.css:425-428`).
 pub(crate) fn prose_top_inset(body: &str) -> f32 {
     let first = body.trim().lines().next().unwrap_or("");
-    if first.starts_with("```") { 0.0 } else { line_insets(atx_heading(first).unwrap_or(crate::style::MD)).0 }
+    if first.starts_with("```") || first.starts_with("~~~") { 0.0 } else { line_insets(atx_heading(first).unwrap_or(crate::style::MD)).0 }
 }
 
 /// Bottom half-leading of `body`'s last line in points when it ends in text (rather than a
@@ -196,7 +196,7 @@ fn edges_of(t: &Transcript, row: &RowContent) -> Option<Edges> {
         },
         RowContent::Turn { edges, .. } => *edges,
         // The running turn's tail spaces itself; a finished one holds its footer.
-        RowContent::TurnFooter { reply, .. } => footer_edges(reply.and_then(|i| super::parts::last_reply_text(&t.messages[i])), false),
+        RowContent::TurnFooter { reply, sources, .. } => footer_edges(reply.and_then(|i| super::parts::last_reply_text(&t.messages[i])), *sources),
         _ => return None,
     })
 }

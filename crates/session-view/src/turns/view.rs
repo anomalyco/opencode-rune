@@ -262,7 +262,7 @@ fn rolling_count<S: TimelineHost>(s: &S, p: &Pal, key: &str, slot: &str, words: 
         return None;
     }
     let n = words.split_whitespace().next()?.parse::<f64>().ok()?;
-    Some(crate::odometer::odometer(format!("odo-{key}-{slot}"), words.to_owned(), n, UI, p.text))
+    Some(crate::odometer::odometer_staggered(format!("odo-{key}-{slot}"), words.to_owned(), n, UI, p.text))
 }
 
 /// "Used 2 Thoughts" or "Updates" (`UsedTitle`).

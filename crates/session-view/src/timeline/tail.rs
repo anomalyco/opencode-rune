@@ -19,10 +19,11 @@ use crate::style::{INSTANT, UI, interrupted_label};
 use crate::working::{COPY, COPY_AT, COPY_GLYPH};
 
 /// The run's turn's tail (`StatusLane`): the status line while it runs (`busy`; Working, or what
-/// it waits on, `working::status`), then reply `reply`'s Copy footer in the same lane. `turn`:
-/// the turn's prompt, which keys its fades so a new turn's lane lands at once.
+/// it waits on, `working::status`), then reply `reply`'s Copy footer in the same lane. `run_key`:
+/// the run's first prompt, which keys its fades, so a new run's lane lands at once and a steer
+/// delivered mid-run leaves them be.
 #[allow(clippy::too_many_arguments)]
-pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, turn: &str, reply: Option<usize>, anchor: usize, busy: bool, tail_extra: f32) -> El {
+pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, run_key: &str, reply: Option<usize>, anchor: usize, busy: bool, tail_extra: f32) -> El {
     let session = t.session.as_str();
     let anchor_msg = &t.messages[anchor];
     // Copy and Working share a footprint: Copy waits for Working to fade out, since a crossfade
@@ -31,10 +32,10 @@ pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, turn: &str, re
     let has_text = reply.is_some();
     let copy_id = t.messages[reply.unwrap_or(anchor)].id();
     // The active session's lane fades Working, Interrupted and Copy on their own tracks
-    // (`working::Fades`), keyed per turn so a new prompt's lane lands at once with no ghost Copy
-    // from the previous turn.
+    // (`working::Fades`), keyed per run so a new run's lane lands at once with no ghost Copy
+    // from the last, and a steer delivered mid-run doesn't snap Working.
     let fades = (s.active_session_id() == Some(session)).then(|| &s.working_state().fades);
-    let tk = format!("{session}\u{0}{turn}");
+    let tk = format!("{session}\u{0}{run_key}");
     // What the tail shows, from the one read of the session's run every part of it goes by.
     let run = s.run_state(session);
     let tail_state = TurnTailState::of(run, busy, anchor_msg);
@@ -65,13 +66,7 @@ pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, turn: &str, re
     // turn ends: a jump not copied here.
     let copy_y = footer_top(last_text, false);
     let chip_y = footer_top(last_text, true);
-    let footer = if !(has_text || interrupted) {
-        0.0
-    } else if sources.is_some() && !interrupted {
-        chip_y + COPY
-    } else {
-        copy_y + COPY
-    };
+    let footer = lane_footer(last_text, has_text, interrupted, sources.is_some());
     // Thinking takes the status line where thoughts group (`turns::thinking_in_slot`); where they
     // stand apart, the thought's own row stands in for it. A wait ("Waiting for approval")
     // always shows, so the user sees what to act on (`message-timeline.tsx:491-496`).
@@ -80,7 +75,7 @@ pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, turn: &str, re
     // A retry the server waits on counts down beside the status line, in the lane's room: no row
     // comes for it or goes when the step starts again.
     let retry = match tail_state {
-        TurnTailState::Live(LiveActivity::Retrying { .. }) => t.open_reply().and_then(|a| a.retry.as_ref()).map(|r| retry_note(s, p, r)),
+        TurnTailState::Live(LiveActivity::Retrying) => crate::run_state::open_retry(t, s.session_revert(session)).map(|r| retry_note(s, p, r)),
         _ => None,
     };
     // "Move to background" shows while the run blocks on a call, and dissolves cleanly on the
@@ -125,15 +120,24 @@ pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, turn: &str, re
         .children((!items.is_empty()).then(|| meta_row(p, items).absolute(x + COPY + 4.0, y)))
 }
 
+/// How tall the footer a run's lane holds stands: none with no reply or interruption, else Copy
+/// under the reply's last words, or the Sources chip's row (`sources`). Changed files under the
+/// lane (`span`) read the same.
+pub(super) fn lane_footer(last_text: Option<&str>, has_text: bool, interrupted: bool, sources: bool) -> f32 {
+    if !(has_text || interrupted) { 0.0 } else { footer_top(last_text, sources && !interrupted) + COPY }
+}
+
 /// A finished turn's tail under its reply's words (`text-part-copy-wrapper`): 8 under them
 /// (lower by the prose's trimmed half-leading, and past a closing code block), 20 tall, Copy
 /// then "Model · 1s", with Interrupted at the end edge of a stopped turn's. On the latest finished
 /// turn (`keep_copy`) Copy stays in view and the meta waits for the pointer or keyboard focus;
 /// earlier turns show the whole footer only then (anomalyco/opencode#64640). It shares its hover
-/// with the words it ends (`parts::reply_hover`).
-pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Option<usize>, anchor: usize, interrupted: bool, keep_copy: bool) -> El {
+/// with the words it ends (`parts::reply_hover`). `sources`: it leads with the Sources chip, as
+/// its row was spaced (`RowContent::TurnFooter`).
+#[allow(clippy::too_many_arguments)]
+pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Option<usize>, anchor: usize, interrupted: bool, sources: bool, keep_copy: bool) -> El {
     let last_text = reply.and_then(|i| last_reply_text(&t.messages[i]));
-    let sources = reply.filter(|_| !interrupted).and_then(|i| sources_of(s, t, i));
+    let sources = reply.filter(|_| sources && !interrupted).and_then(|i| sources_of(s, t, i));
     let items = reply.map_or_else(Vec::new, |i| reply_meta(s, t, i));
     let hover_id = t.messages[reply.unwrap_or(anchor)].id();
     let button = reply.map(|i| copy_button(s, p, &t.session, t.messages[i].id(), true));

@@ -3,7 +3,7 @@
 //! keeping its own busy, stopped and blocking predicates, so they never disagree. A stopped run
 //! can't show Move to background, and a finished one can't show Working.
 
-use opencode_kit::model::{Message, Part, ToolStatus};
+use opencode_kit::model::{Message, Part, Retry, ToolStatus, Transcript};
 
 use crate::TimelineHost;
 use crate::working::Waiting;
@@ -20,8 +20,6 @@ pub enum SessionRunState {
     Stopping,
     /// The run was stopped.
     Interrupted,
-    /// The run ended on an error.
-    Failed,
 }
 
 /// What a running turn is doing, as its status line says.
@@ -44,8 +42,8 @@ pub enum LiveActivity {
     WaitingSubagents { count: usize },
     /// The run waits on the user (a permission or a question).
     WaitingUser(Waiting),
-    /// The server will try the failed step again at `retry_at_ms` (epoch milliseconds).
-    Retrying { attempt: u32, retry_at_ms: i64 },
+    /// The server will try the failed step again (`open_retry`).
+    Retrying,
 }
 
 impl LiveActivity {
@@ -61,7 +59,7 @@ impl LiveActivity {
             LiveActivity::WaitingShell => opencode_i18n::t!("session.timeline.status.waitingShell"),
             LiveActivity::WaitingSubagents { count: 1 } => opencode_i18n::t!("rune.session.status.waitingSubagent"),
             LiveActivity::WaitingSubagents { count: 2.. } => opencode_i18n::t!("rune.session.status.waitingSubagents"),
-            LiveActivity::Working | LiveActivity::WaitingScript | LiveActivity::WaitingSubagents { count: 0 } | LiveActivity::Retrying { .. } => {
+            LiveActivity::Working | LiveActivity::WaitingScript | LiveActivity::WaitingSubagents { count: 0 } | LiveActivity::Retrying => {
                 opencode_i18n::t!("session.timeline.status.working")
             }
         }
@@ -99,8 +97,7 @@ impl TurnTailState {
         if busy {
             return TurnTailState::Live(run.activity().unwrap_or(LiveActivity::Working));
         }
-        let aborted = matches!(message, Message::Assistant(a) if a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind)));
-        if aborted || run.stopped() { TurnTailState::Interrupted } else { TurnTailState::Completed }
+        if aborted(message) || run.stopped() { TurnTailState::Interrupted } else { TurnTailState::Completed }
     }
     /// The status line's activity while it shows: not while a thought's own row stands in for
     /// it (`in_slot` false, thoughts placed apart), where Thinking takes the line otherwise.
@@ -111,6 +108,21 @@ impl TurnTailState {
             _ => None,
         }
     }
+}
+
+/// Whether `message` is a step the user stopped (`timeline::interrupted`).
+pub fn aborted(message: &Message) -> bool {
+    matches!(message, Message::Assistant(a) if a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind)))
+}
+
+/// The retry the server waits on: the last step shown before a staged revert (`revert`), still
+/// open, and waiting to try again.
+pub fn open_retry<'a>(t: &'a Transcript, revert: Option<&str>) -> Option<&'a Retry> {
+    let visible = &t.messages[..t.visible_len(revert)];
+    visible.iter().rev().find_map(|m| match m {
+        Message::Assistant(a) => Some(a),
+        _ => None,
+    }).filter(|a| a.completed.is_none()).and_then(|a| a.retry.as_ref())
 }
 
 /// [`TimelineHost::run_state`] from what any host knows: whether the session is live and
@@ -125,18 +137,11 @@ pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
         return SessionRunState::Running(activity(s, session));
     }
     let revert = s.session_revert(session);
-    let failure = s.with_transcript(session, |t| {
+    let stopped = s.with_transcript(session, |t| {
         let visible = &t.messages[..t.visible_len(revert)];
-        match visible.iter().rev().find(|m| !matches!(m, Message::Notice(_))) {
-            Some(Message::Assistant(a)) => a.failure.as_ref().map(|f| crate::timeline::interrupted(&f.kind)).or(a.error.as_ref().map(|_| false)),
-            _ => None,
-        }
-    }).flatten();
-    match failure {
-        Some(true) => SessionRunState::Interrupted,
-        Some(false) => SessionRunState::Failed,
-        None => SessionRunState::Idle,
-    }
+        visible.iter().rev().find(|m| !matches!(m, Message::Notice(_))).is_some_and(aborted)
+    });
+    if stopped == Some(true) { SessionRunState::Interrupted } else { SessionRunState::Idle }
 }
 
 /// What a live session's turn is doing.
@@ -150,23 +155,8 @@ fn activity<S: TimelineHost>(s: &S, session: &str) -> LiveActivity {
     let revert = s.session_revert(session);
     // Rate-limit / provider retries beat Thinking so a reasoning step waiting to retry always
     // shows its countdown beside Working.
-    if let Some((attempt, retry_at_ms)) = s
-        .with_transcript(session, |t| {
-            let visible = &t.messages[..t.visible_len(revert)];
-            visible
-                .iter()
-                .rev()
-                .find_map(|m| match m {
-                    Message::Assistant(a) => Some(a),
-                    _ => None,
-                })
-                .filter(|a| a.completed.is_none())
-                .and_then(|a| a.retry.as_ref())
-                .map(|r| (r.attempt, r.at))
-        })
-        .flatten()
-    {
-        return LiveActivity::Retrying { attempt, retry_at_ms };
+    if s.with_transcript(session, |t| open_retry(t, revert).is_some()) == Some(true) {
+        return LiveActivity::Retrying;
     }
     if crate::working::thinking(s, session) {
         return LiveActivity::Thinking;
