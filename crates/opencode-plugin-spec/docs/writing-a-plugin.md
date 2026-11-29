@@ -82,7 +82,7 @@ end)
 
 ### Porting an Electron GUI plugin
 
-Electron loads the `./gui-experimental` export from an npm package. Rune discovers desktop UI contributions in a [Luau plugin folder](#8-run-and-install-it). If your package also extends the OpenCode server, keep that part in your server plugin and ship the Rune window half alongside it.
+The OpenCode Electron client loads a plugin's `./gui-experimental` export from its npm package. To provide the same UI in Rune, install the Luau plugin folder separately under `<data>/plugins/<id>/`, or point `--plugin-dir` at the folder during development. If your package also extends the OpenCode server, keep that part in your server plugin. See [Run and install it](#8-run-and-install-it) for platform paths.
 
 For example, put this in `init.luau` next to the `plugin.toml` from step 1. In a session, choosing `/plugin-check` or clicking the **Check plugin** pill shows the same toast.
 
