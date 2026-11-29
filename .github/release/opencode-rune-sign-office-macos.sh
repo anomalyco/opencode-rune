@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # opencode-rune-sign-office-macos.sh <unsigned.zip> <out dir> [arch]:
-# Verifies an unsigned `OpenCode Office Engine.app` bundle against a strict 1-binary Mach-O
-# allowlist, signs it with Anomaly's Developer ID identity (hardened runtime, secure timestamp),
-# notarizes and staples it, and writes:
+# Verifies an unsigned `OpenCode Office Engine.app` bundle against an exact regular-file and
+# Mach-O allowlist, signs it with Anomaly's Developer ID identity (hardened runtime, secure
+# timestamp), notarizes and staples it, and writes:
 #   <out dir>/OpenCode-Office-Engine-<OFFICE_VERSION>-macos-<arch>.zip
 . "$(dirname "$0")/lib.sh"
 
@@ -32,9 +32,21 @@ plist="$app/Contents/Info.plist"
   die "$plist has unexpected CFBundleExecutable."
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$OFFICE_VERSION" ] ||
   die "$plist CFBundleShortVersionString is not $OFFICE_VERSION."
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "$OFFICE_VERSION" ] ||
+  die "$plist CFBundleVersion is not $OFFICE_VERSION."
 
 special=$(find "$app" ! -type d ! -type f)
 [ -z "$special" ] || die "Bundle contains unexpected links or special files: $special"
+
+expected_files=$(printf '%s\n' 'Contents/Info.plist' 'Contents/MacOS/opencode-office-engine' | LC_ALL=C sort)
+found_files=$(
+  cd "$app" || exit 1
+  find . -type f -print | sed 's|^\./||' | LC_ALL=C sort
+)
+if [ "$found_files" != "$expected_files" ]; then
+  diff_out=$(diff <(printf '%s\n' "$expected_files") <(printf '%s\n' "$found_files") || true)
+  die "Unexpected file set in OpenCode Office Engine.app: $diff_out"
+fi
 
 expected_macho="Contents/MacOS/opencode-office-engine"
 found_macho=$(
@@ -48,7 +60,7 @@ found_macho=$(
 [ "$found_macho" = "$expected_macho" ] || die "Unexpected Mach-O code in OpenCode Office Engine.app: $found_macho"
 actual_cpu=$(lipo -archs "$app/$expected_macho")
 [ "$actual_cpu" = "$expected_cpu" ] || die "$expected_macho has arch '$actual_cpu', expected '$expected_cpu'."
-echo "ok - verified OpenCode Office Engine.app $OFFICE_VERSION ($arch)"
+echo "ok - verified OpenCode Office Engine.app $OFFICE_VERSION ($arch; 2 allowlisted files, 1 Mach-O)"
 
 [ -n "${SEER_KEYCHAIN:-}" ] || die "SEER_KEYCHAIN is required to sign the macOS office engine."
 [ -n "${SEER_SIGNING_IDENTITY:-}" ] || die "SEER_SIGNING_IDENTITY is required to sign the macOS office engine."

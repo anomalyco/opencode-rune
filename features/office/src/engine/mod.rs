@@ -1,7 +1,7 @@
-//! Explicit state machine and process-global manager for the lazy-downloaded opencode-office-engine.
+//! Explicit state machine and process-global manager for the lazy-downloaded `opencode-office-engine`.
 //!
 //! Zero I/O, zero network, and zero threads run at desktop startup: nothing happens until a user
-//! opens their first .docx, .xlsx, or .pptx file (or runs --office-check).
+//! opens their first `.docx`, `.xlsx`, or `.pptx` file (or runs `--office-check`).
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
@@ -14,12 +14,16 @@ mod trust;
 #[cfg(not(target_arch = "wasm32"))]
 mod unpack;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use office_protocol::{Request, Response};
 
-pub use installer::{Distrust, Fault, Installed, Net, OFFICE_ENGINE_REVISION, Version, installed, set_home};
+pub use installer::{Distrust, Fault, Net, OFFICE_ENGINE_REVISION, Version};
+#[cfg(not(target_arch = "wasm32"))]
+pub use installer::{Installed, installed, set_home};
 
 /// Availability state of the lazy-downloaded office engine.
 ///
@@ -34,20 +38,18 @@ pub enum EngineStatus {
     Failed(Fault),
 }
 
-/// Notifications pushed to the Office registry when engine status or sidecar messages arrive.
 pub(crate) enum EngineEvent {
     StatusChanged(EngineStatus),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Message(Box<Response>, Vec<u8>),
 }
 
 enum State {
     Idle,
+    #[cfg(not(target_arch = "wasm32"))]
     Working { status: EngineStatus, generation: u64 },
-    Ready {
-        #[cfg(not(target_arch = "wasm32"))]
-        sidecar: process::Sidecar,
-        generation: u64,
-    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Ready { sidecar: process::Sidecar, generation: u64 },
     Failed { fault: Fault, generation: u64 },
 }
 
@@ -84,7 +86,9 @@ pub fn status() -> EngineStatus {
     let guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
     match &*guard {
         State::Idle => EngineStatus::Idle,
+        #[cfg(not(target_arch = "wasm32"))]
         State::Working { status, .. } => status.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
         State::Ready { .. } => EngineStatus::Ready,
         State::Failed { fault, .. } => EngineStatus::Failed(fault.clone()),
     }
@@ -106,9 +110,8 @@ pub fn is_installed() -> bool {
 /// Ensures the office engine is downloaded (if needed) and running. Safe to call repeatedly.
 pub fn ensure_started() {
     let mut guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
-    match &*guard {
-        State::Ready { .. } | State::Working { .. } | State::Failed { .. } => return,
-        State::Idle => {}
+    if !matches!(&*guard, State::Idle) {
+        return;
     }
     start_transition(&mut guard);
 }
@@ -116,9 +119,8 @@ pub fn ensure_started() {
 /// Retries downloading or starting the engine after a failure.
 pub fn retry() {
     let mut guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
-    match &*guard {
-        State::Ready { .. } | State::Working { .. } => return,
-        State::Idle | State::Failed { .. } => {}
+    if !matches!(&*guard, State::Idle | State::Failed { .. }) {
+        return;
     }
     start_transition(&mut guard);
 }
@@ -126,14 +128,15 @@ pub fn retry() {
 fn start_transition(guard: &mut State) {
     let next_gen = match guard {
         State::Idle => 1,
-        State::Working { generation, .. } | State::Ready { generation, .. } | State::Failed { generation, .. } => *generation + 1,
+        #[cfg(not(target_arch = "wasm32"))]
+        State::Working { generation, .. } | State::Ready { generation, .. } => *generation + 1,
+        State::Failed { generation, .. } => *generation + 1,
     };
 
     #[cfg(target_arch = "wasm32")]
     {
         *guard = State::Failed { fault: Fault::NotPublished, generation: next_gen };
         emit(EngineEvent::StatusChanged(EngineStatus::Failed(Fault::NotPublished)));
-        return;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -143,13 +146,17 @@ fn start_transition(guard: &mut State) {
         } else {
             EngineStatus::Downloading { downloaded_bytes: 0, total_bytes: None }
         };
-        *guard = State::Working { status: initial.clone(), generation: next_gen };
-        emit(EngineEvent::StatusChanged(initial));
-
-        std::thread::Builder::new()
-            .name("office-engine-boot".into())
-            .spawn(move || boot_worker(next_gen))
-            .ok();
+        match std::thread::Builder::new().name("office-engine-boot".into()).spawn(move || boot_worker(next_gen)) {
+            Ok(_) => {
+                *guard = State::Working { status: initial.clone(), generation: next_gen };
+                emit(EngineEvent::StatusChanged(initial));
+            }
+            Err(e) => {
+                let fault = Fault::Launch(format!("could not spawn boot thread: {e}"));
+                *guard = State::Failed { fault: fault.clone(), generation: next_gen };
+                emit(EngineEvent::StatusChanged(EngineStatus::Failed(fault)));
+            }
+        }
     }
 }
 
@@ -184,14 +191,20 @@ fn boot_worker(generation: u64) {
         Err(fault) => return fail_boot(generation, fault),
     };
 
-    {
+    let still_current = {
         let mut guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
-        let still_current = matches!(&*guard, State::Working { generation: cur, .. } if *cur == generation);
-        if !still_current {
+        let ok = matches!(&*guard, State::Working { generation: cur, .. } if *cur == generation);
+        if ok {
+            *guard = State::Ready { sidecar, generation };
+            true
+        } else {
+            drop(guard);
             sidecar.shutdown();
-            return;
+            false
         }
-        *guard = State::Ready { sidecar, generation };
+    };
+    if !still_current {
+        return;
     }
     emit(EngineEvent::StatusChanged(EngineStatus::Ready));
 
@@ -238,11 +251,18 @@ fn fail_boot(generation: u64, fault: Fault) {
 
 /// Sends a request to the running sidecar. Returns false when the engine is not Ready.
 pub(crate) fn send(req: Request, payload: Vec<u8>) -> bool {
-    let guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
-    match &*guard {
-        #[cfg(not(target_arch = "wasm32"))]
-        State::Ready { sidecar, .. } => sidecar.send(req, payload),
-        _ => false,
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (req, payload);
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            State::Ready { sidecar, .. } => sidecar.send(req, payload),
+            _ => false,
+        }
     }
 }
 
@@ -259,13 +279,19 @@ pub(crate) fn drain_events() -> Vec<EngineEvent> {
     out
 }
 
-/// Stops the running sidecar cleanly when the desktop app quits.
+/// Stops the running sidecar cleanly when the desktop app quits. Releases the manager lock
+/// before shutting down the child process so reader threads can never deadlock.
 pub fn quit() {
-    let mut guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = {
+        let mut guard = manager().state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, State::Idle)
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    if let State::Ready { sidecar, .. } = std::mem::replace(&mut *guard, State::Idle) {
+    if let State::Ready { sidecar, .. } = previous {
         sidecar.shutdown();
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = previous;
 }
 
 /// Blocking check for opencode-desktop --office-check: if an engine is already installed, spawns

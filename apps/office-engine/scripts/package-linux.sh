@@ -66,7 +66,7 @@ name="OpenCode-Office-Engine-$version-linux-$arch.tar.zst"
 archive="$out/$name"
 rm -f "$archive"
 tar --format=ustar --numeric-owner --owner=0 --group=0 --mtime='UTC 2020-01-01' \
-  -C "$work" -cf - "OpenCode Office Engine/opencode-office-engine" | zstd -19 -T0 -o "$archive"
+  -C "$work" -cf - "OpenCode Office Engine/opencode-office-engine" | zstd -19 -T2 -o "$archive"
 
 size=$(stat -c %s "$archive")
 sha=$(sha256sum "$archive" | awk '{print $1}')

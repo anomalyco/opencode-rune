@@ -2,8 +2,11 @@
 //! version compatibility (`OFFICE_ENGINE_REVISION`), and failure types.
 //! Mirrors `crates/browser-pane/src/installer.rs`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The office engine revision this build speaks to. An engine's version is BetterOffice's semver
@@ -24,25 +27,33 @@ pub const ENGINE_BIN_REL: &str = "opencode-office-engine.exe";
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub const ENGINE_BIN_REL: &str = "opencode-office-engine";
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TRUST_MARKER: &str = "trust";
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NO_DIRS: &str = "the OS has no folder for the office engine's data";
 
+#[cfg(not(target_arch = "wasm32"))]
 static HOME: OnceLock<rune::dirs::AppDirs> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 static DISCARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the engine's home directories once at app startup (matching `browser-pane::installer::set_home`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn set_home(dirs: rune::dirs::AppDirs) {
     HOME.set(dirs).ok();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn engine_dirs() -> Option<rune::dirs::AppDirs> {
     HOME.get().cloned().or_else(|| rune::dirs::AppDirs::new("co.anomaly.opencode"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn try_engines_root() -> Option<PathBuf> {
     Some(engine_dirs()?.state().join("office-engine"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn dev_override(name: &str) -> Option<std::ffi::OsString> {
     cfg!(debug_assertions)
@@ -112,6 +123,8 @@ pub enum Fault {
     Corrupt,
     Untrusted(Distrust),
     DiskFull,
+    NoMemory,
+    Busy,
     Write(String),
     Dirs(&'static str),
     Launch(String),
@@ -124,6 +137,7 @@ impl Fault {
         !matches!(self, Self::NotPublished)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn host(url: &str) -> String {
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
         rest.split(['/', '?', '#']).next().unwrap_or_default().to_owned()
@@ -145,6 +159,8 @@ impl std::fmt::Display for Fault {
             Self::Untrusted(Distrust::Unsigned { file }) => write!(f, "{file} has no valid code signature."),
             Self::Untrusted(Distrust::Rule) => write!(f, "The Office engine archive isn't trusted by this build."),
             Self::DiskFull => write!(f, "The disk is full."),
+            Self::NoMemory => write!(f, "Not enough memory to install the Office viewer engine."),
+            Self::Busy => write!(f, "Another OpenCode window is installing the Office viewer engine. Try again in a moment."),
             Self::Write(why) => write!(f, "Couldn't write the Office engine files: {why}"),
             Self::Dirs(what) => write!(f, "{what}"),
             Self::Launch(why) => write!(f, "Couldn't start the Office engine: {why}"),
@@ -158,6 +174,7 @@ impl std::fmt::Display for Fault {
 }
 
 /// An installed office engine on disk.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub version: Option<Version>,
@@ -166,6 +183,7 @@ pub struct Installed {
 
 /// Finds the office engine to start: debug `OPENCODE_OFFICE_ENGINE_BIN` override first, then
 /// the newest complete trusted version in `<state>/office-engine/` matching `OFFICE_ENGINE_REVISION`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn installed() -> Option<Installed> {
     if let Some(bin) = dev_override("OPENCODE_OFFICE_ENGINE_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(Installed { version: None, bin });
@@ -181,6 +199,7 @@ pub fn installed() -> Option<Installed> {
         .map(|version| Installed { version: Some(version), bin: bin_in(&root.join(version.to_string())) })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_complete(version_dir: &Path) -> bool {
     if is_reparse_or_symlink(version_dir) || is_reparse_or_symlink(&version_dir.join(ENGINE_BUNDLE_NAME)) {
         return false;
@@ -189,15 +208,19 @@ pub(crate) fn is_complete(version_dir: &Path) -> bool {
     !is_reparse_or_symlink(&bin) && bin.is_file()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn bin_in(version_dir: &Path) -> PathBuf {
     version_dir.join(ENGINE_BUNDLE_NAME).join(ENGINE_BIN_REL)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn installed_versions(root: &Path) -> Vec<Version> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     entries.flatten().filter_map(|e| e.file_name().to_str().and_then(Version::parse)).collect()
 }
 
+/// Called only while holding the inter-process install lock (`unpack::install`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn remove_old(root: &Path, keep: Version) {
     let versions = installed_versions(root);
     let newest_of = |revision: u32| versions.iter().filter(|v| v.revision == revision).max().copied();
@@ -218,6 +241,7 @@ pub(crate) fn remove_old(root: &Path, keep: Version) {
     sweep_staging(root);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sweep_staging(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for entry in entries.flatten() {
@@ -234,6 +258,7 @@ pub(crate) fn sweep_staging(root: &Path) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn err_write(err: &std::io::Error) -> Fault {
     #[cfg(windows)]
     let full = matches!(err.raw_os_error(), Some(39 | 112));
@@ -248,6 +273,7 @@ pub(crate) fn err_write(err: &std::io::Error) -> Fault {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
     if meta.file_type().is_symlink() {

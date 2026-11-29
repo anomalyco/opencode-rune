@@ -1,23 +1,24 @@
-//! Spawns and communicates with the standalone opencode-office-engine --stdio sidecar process.
+//! Spawns and communicates with the standalone `opencode-office-engine --stdio` sidecar process.
 //!
-//! Uses binary-framed stdio (office-protocol) so there are no socket path limits or stale socket
-//! files. On Windows, assigns the child to a Job Object with KILL_ON_JOB_CLOSE and spawns with
-//! CREATE_NO_WINDOW so no console window flashes and the engine never orphans on crash.
-
-#![allow(unsafe_code)]
+//! Uses binary-framed stdio (`office-protocol`) with a 10-second `Hello` handshake deadline, RAII
+//! child cleanup on any early failure, lock-free `kill()`/`wait()`, and lossy non-UTF-8 stderr
+//! capture. On Windows, assigns the child to a Job Object with `KILL_ON_JOB_CLOSE` and spawns with
+//! `CREATE_NO_WINDOW`.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, BufWriter};
+use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use office_protocol::{PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
 
 use super::installer::Fault;
 
-/// Events sent from the sidecar reader thread back to the engine manager.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) enum SidecarEvent {
     Message(Box<Response>, Vec<u8>),
     Exited { stderr: Option<String> },
@@ -28,6 +29,24 @@ pub(crate) struct Sidecar {
     child: Arc<Mutex<Option<Child>>>,
     #[cfg(windows)]
     _job: Option<WinJob>,
+}
+
+/// Ensures a freshly spawned child is killed and reaped on any early-return error during `spawn()`.
+struct SpawnGuard(Option<Child>);
+
+impl SpawnGuard {
+    fn disarm(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    }
 }
 
 impl Sidecar {
@@ -42,45 +61,89 @@ impl Sidecar {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd.spawn().map_err(|e| Fault::Launch(e.to_string()))?;
+        let spawned = cmd.spawn().map_err(|e| Fault::Launch(e.to_string()))?;
+        let mut guard = SpawnGuard(Some(spawned));
+        let child_ref = guard.0.as_mut().ok_or_else(|| Fault::Launch("child unavailable".to_owned()))?;
 
         #[cfg(windows)]
-        let job = WinJob::attach(&child);
+        let job = WinJob::attach(child_ref);
 
-        let stdin = child.stdin.take().ok_or_else(|| Fault::Launch("stdin pipe unavailable".to_owned()))?;
-        let stdout = child.stdout.take().ok_or_else(|| Fault::Launch("stdout pipe unavailable".to_owned()))?;
-        let stderr = child.stderr.take();
+        let stdin = child_ref.stdin.take().ok_or_else(|| Fault::Launch("stdin pipe unavailable".to_owned()))?;
+        let stdout = child_ref.stdout.take().ok_or_else(|| Fault::Launch("stdout pipe unavailable".to_owned()))?;
+        let stderr = child_ref.stderr.take();
 
+        // Capture last 8 lines of stderr lossily so non-UTF-8 bytes never break the stderr pipe.
         let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(8)));
         if let Some(err_pipe) = stderr {
             let tail = stderr_tail.clone();
             std::thread::Builder::new()
                 .name("office-engine-stderr".into())
                 .spawn(move || {
-                    for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
-                        if let Ok(mut guard) = tail.lock() {
-                            if guard.len() >= 8 {
-                                guard.pop_front();
+                    for line in BufReader::new(err_pipe).split(b'\n').map_while(Result::ok) {
+                        let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_owned();
+                        if let Ok(mut g) = tail.lock() {
+                            if g.len() >= 8 {
+                                g.pop_front();
                             }
-                            guard.push_back(line);
+                            g.push_back(text);
                         }
                     }
                 })
                 .ok();
         }
 
-        let mut reader = BufReader::new(stdout);
-        let hello = read_frame::<_, Response>(&mut reader).map_err(|e| Fault::Launch(format!("handshake read failed: {e}")))?;
-        match hello {
-            Some((Response::Hello { protocol, .. }, _)) if protocol == PROTOCOL_VERSION => {}
-            Some((Response::Hello { protocol, .. }, _)) => {
-                child.kill().ok();
+        // Disarm SpawnGuard into shared Mutex ONLY once stdout reader + stdin writer are live;
+        // meanwhile read the initial Hello frame on the stdout thread with a bounded 10s deadline.
+        let (hello_tx, hello_rx) = mpsc::channel::<Result<Option<Response>, String>>();
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let reader_child = child_slot.clone();
+        let reader_tail = stderr_tail.clone();
+
+        std::thread::Builder::new()
+            .name("office-engine-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let first = read_frame::<_, Response>(&mut reader)
+                    .map(|opt| opt.map(|(resp, _)| resp))
+                    .map_err(|e| format!("handshake read failed: {e}"));
+                let ok = matches!(&first, Ok(Some(Response::Hello { protocol, .. })) if *protocol == PROTOCOL_VERSION);
+                hello_tx.send(first).ok();
+                if !ok {
+                    return;
+                }
+                while let Ok(Some((resp, payload))) = read_frame::<_, Response>(&mut reader) {
+                    if events.send(SidecarEvent::Message(Box::new(resp), payload)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+                // Release mutex BEFORE calling wait() so quit()/shutdown() can never deadlock.
+                let proc = reader_child.lock().ok().and_then(|mut g| g.take());
+                if let Some(mut p) = proc {
+                    p.kill().ok();
+                    p.wait().ok();
+                }
+                events.send(SidecarEvent::Exited { stderr: drain_stderr(&reader_tail) }).ok();
+                wake();
+            })
+            .map_err(|e| Fault::Launch(e.to_string()))?;
+
+        match hello_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
+            Ok(Ok(Some(Response::Hello { protocol, .. }))) if protocol == PROTOCOL_VERSION => {}
+            Ok(Ok(Some(Response::Hello { protocol, .. }))) => {
                 return Err(Fault::ProtocolMismatch { expected: PROTOCOL_VERSION, got: protocol });
             }
-            _ => {
-                child.kill().ok();
-                let msg = drain_stderr(&stderr_tail);
-                return Err(Fault::Stopped { stderr: msg });
+            Ok(Ok(_)) => {
+                return Err(Fault::Stopped { stderr: drain_stderr(&stderr_tail) });
+            }
+            Ok(Err(why)) => {
+                return Err(Fault::Launch(why));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(Fault::Launch("office engine timed out during startup handshake".to_owned()));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Fault::Stopped { stderr: drain_stderr(&stderr_tail) });
             }
         }
 
@@ -90,33 +153,20 @@ impl Sidecar {
             .spawn(move || {
                 let mut writer = BufWriter::new(stdin);
                 while let Ok((req, payload)) = req_rx.recv() {
-                    if write_frame(&mut writer, &req, &payload).is_err() {
-                        break;
+                    match write_frame(&mut writer, &req, &payload) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            eprintln!("office: dropped oversized request to sidecar: {e}");
+                        }
+                        Err(_) => break,
                     }
                 }
             })
             .map_err(|e| Fault::Launch(e.to_string()))?;
 
-        let child_slot = Arc::new(Mutex::new(Some(child)));
-        let reader_child = child_slot.clone();
-        std::thread::Builder::new()
-            .name("office-engine-stdout".into())
-            .spawn(move || {
-                while let Ok(Some((resp, payload))) = read_frame::<_, Response>(&mut reader) {
-                    if events.send(SidecarEvent::Message(Box::new(resp), payload)).is_err() {
-                        return;
-                    }
-                    wake();
-                }
-                if let Ok(mut guard) = reader_child.lock()
-                    && let Some(mut proc) = guard.take()
-                {
-                    proc.wait().ok();
-                }
-                events.send(SidecarEvent::Exited { stderr: drain_stderr(&stderr_tail) }).ok();
-                wake();
-            })
-            .map_err(|e| Fault::Launch(e.to_string()))?;
+        if let Ok(mut slot) = child_slot.lock() {
+            *slot = guard.disarm();
+        }
 
         Ok(Self {
             requests: req_tx,
@@ -132,11 +182,10 @@ impl Sidecar {
 
     pub(crate) fn shutdown(&self) {
         self.requests.send((Request::Shutdown, Vec::new())).ok();
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut proc) = guard.take()
-        {
-            proc.kill().ok();
-            proc.wait().ok();
+        let proc = self.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut p) = proc {
+            p.kill().ok();
+            p.wait().ok();
         }
     }
 }
@@ -158,16 +207,19 @@ struct WinJob(windows::Win32::Foundation::HANDLE);
 
 // SAFETY: A Windows Job Object handle is process-wide and safe to drop from any thread.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 unsafe impl Send for WinJob {}
 // SAFETY: Handle is never mutated after creation.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 unsafe impl Sync for WinJob {}
 
 #[cfg(windows)]
 impl WinJob {
+    #[allow(unsafe_code)]
     fn attach(child: &Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -178,7 +230,7 @@ impl WinJob {
         let job = unsafe { CreateJobObjectW(None, None) }.ok()?;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: info is valid for the size passed to SetInformationJobObject.
+        // SAFETY: `info` is valid for the size passed to `SetInformationJobObject`.
         let configured = unsafe {
             SetInformationJobObject(
                 job,
@@ -191,16 +243,16 @@ impl WinJob {
         if !configured {
             // SAFETY: closes the job handle we just created.
             unsafe {
-                windows::Win32::Foundation::CloseHandle(job).ok();
+                CloseHandle(job).ok();
             }
             return None;
         }
         let proc_handle = HANDLE(child.as_raw_handle());
-        // SAFETY: job and proc_handle are both live handles.
+        // SAFETY: `job` and `proc_handle` are both live handles.
         if unsafe { AssignProcessToJobObject(job, proc_handle) }.is_err() {
             // SAFETY: closes the job handle we just created.
             unsafe {
-                windows::Win32::Foundation::CloseHandle(job).ok();
+                CloseHandle(job).ok();
             }
             return None;
         }
@@ -210,8 +262,9 @@ impl WinJob {
 
 #[cfg(windows)]
 impl Drop for WinJob {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: self.0 was created by CreateJobObjectW and owned exclusively by this struct.
+        // SAFETY: `self.0` was created by `CreateJobObjectW` and owned exclusively by this struct.
         unsafe {
             windows::Win32::Foundation::CloseHandle(self.0).ok();
         }

@@ -2,13 +2,22 @@
 //! release sets, [`SOURCE`] and [`TRUST`], and the release this platform picks from the source's
 //! index. Mirrors `crates/browser-pane/src/source.rs`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::installer::{Distrust, Fault, OFFICE_ENGINE_REVISION, TRUST_MARKER, Version};
+
+/// Maximum accepted archive byte size (512 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The index's URL: `https://`, `http://` (loopback only, unless the trust rule is a publisher or
 /// hashes), or `file:`. Set when the app is built (`OPENCODE_OFFICE_ENGINE_SOURCE`).
@@ -18,11 +27,9 @@ pub const SOURCE: &str = match option_env!("OPENCODE_OFFICE_ENGINE_SOURCE") {
 };
 
 /// Which archives install (`OPENCODE_OFFICE_ENGINE_TRUST`, set when the app is built):
-/// - `publisher:<name>`: every program and library in it is signed by `<name>` (Windows: a
-///   trusted Authenticode signature; macOS: the Developer ID team).
+/// - `publisher:<name>`: every program and library in it is signed by `<name>`.
 /// - `sha256:<hex>[,<hex>...]`: the archive is one of these.
-/// - `local`: whatever a loopback or `file:` source lists, checked against the index's size and
-///   SHA-256 (a development build serving its own package).
+/// - `local`: whatever a loopback or `file:` source lists, checked against size and SHA-256.
 pub const TRUST: &str = match option_env!("OPENCODE_OFFICE_ENGINE_TRUST") {
     Some(t) => t,
     None => DEV_TRUST,
@@ -31,37 +38,31 @@ pub const TRUST: &str = match option_env!("OPENCODE_OFFICE_ENGINE_TRUST") {
 #[cfg(any(all(windows, not(debug_assertions)), target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 const RELEASE_SOURCE: &str = "https://anoma.ly/release/opencode-rune/office-engine/stable.json";
 
-/// Windows debug builds read the local dev package server (`bun apps/office-engine/scripts/serve.ts`).
 #[cfg(all(windows, debug_assertions))]
 const DEV_SOURCE: &str = "http://127.0.0.1:47982/index.json";
 #[cfg(all(windows, debug_assertions))]
 const DEV_TRUST: &str = "local";
 
-/// Windows release builds verify the engine executable against Anomaly's Authenticode signer.
 #[cfg(all(windows, not(debug_assertions)))]
 const DEV_SOURCE: &str = RELEASE_SOURCE;
 #[cfg(all(windows, not(debug_assertions)))]
 const DEV_TRUST: &str = "publisher:Anomaly Innovations, Inc https://anoma.ly/";
 
-/// macOS (arm64 and x64) verifies the engine bundle against the Developer ID team (`SEER_TEAM_ID`).
 #[cfg(target_os = "macos")]
 const DEV_SOURCE: &str = RELEASE_SOURCE;
 #[cfg(target_os = "macos")]
 const DEV_TRUST: &str = "publisher:5NZ4Q7NXJ4";
 
-/// Linux x86_64 archives are unsigned; release CI pins `OPENCODE_OFFICE_ENGINE_TRUST=sha256:<hex>`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DEV_SOURCE: &str = RELEASE_SOURCE;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DEV_TRUST: &str = "";
 
-/// Linux aarch64 archives are unsigned; release CI pins `OPENCODE_OFFICE_ENGINE_TRUST=sha256:<hex>`.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const DEV_SOURCE: &str = RELEASE_SOURCE;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const DEV_TRUST: &str = "";
 
-/// Targets without a published office engine.
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
 const DEV_SOURCE: &str = "";
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
@@ -84,7 +85,7 @@ const TARGET: &str = if cfg!(all(windows, target_arch = "aarch64")) {
     "unsupported"
 };
 
-/// How an archive earns its install.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Trust {
     Local,
@@ -92,7 +93,7 @@ pub(crate) enum Trust {
     Publisher(String),
 }
 
-/// The release the index offers this platform.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub(crate) struct Release {
     pub version: Version,
@@ -122,7 +123,7 @@ pub fn source_url() -> String {
     inputs().0
 }
 
-/// Reads the index and picks this platform's release: one the build accepts from a trusted source.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn latest() -> Result<Release, Fault> {
     let (source, trust) = inputs();
     let source = source.trim();
@@ -130,7 +131,7 @@ pub(crate) fn latest() -> Result<Release, Fault> {
         return Err(Fault::NotPublished);
     }
     let trust = parse_trust(&trust).ok_or(Fault::Untrusted(Distrust::Rule))?;
-    if trust == Trust::Local && !is_local(source) {
+    if !allowed_url(source, &trust) {
         return Err(Fault::Untrusted(Distrust::Rule));
     }
     let index: Value = serde_json::from_slice(&fetch_small(source)?).map_err(|_| Fault::Unexpected { host: Fault::host(source) })?;
@@ -140,6 +141,9 @@ pub(crate) fn latest() -> Result<Release, Fault> {
     let (Some(url), Some(size), Some(sha256)) = (target["url"].as_str(), target["size"].as_u64(), target["sha256"].as_str()) else {
         return Err(Fault::NotPublished);
     };
+    if size == 0 || size > MAX_ARCHIVE_BYTES {
+        return Err(Fault::Corrupt);
+    }
     if !version.accepted() {
         return Err(Fault::Incompatible { expected: OFFICE_ENGINE_REVISION, served: version });
     }
@@ -152,9 +156,27 @@ pub(crate) fn latest() -> Result<Release, Fault> {
     {
         return Err(Fault::Untrusted(Distrust::Rule));
     }
-    Ok(Release { version, url: resolve(source, url), size, sha256, trust })
+    let resolved = resolve(source, url);
+    // Never let a remote HTTP/HTTPS index redirect an archive download to a local file:/UNC path,
+    // and enforce the same scheme/locality rule on the resolved archive URL.
+    if resolved.starts_with("file:") && !source.starts_with("file:") {
+        return Err(Fault::Untrusted(Distrust::Rule));
+    }
+    if !allowed_url(&resolved, &trust) {
+        return Err(Fault::Untrusted(Distrust::Rule));
+    }
+    Ok(Release { version, url: resolved, size, sha256, trust })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn allowed_url(url: &str, trust: &Trust) -> bool {
+    match trust {
+        Trust::Local => is_local(url),
+        Trust::Sha256(_) | Trust::Publisher(_) => url.starts_with("https://") || is_local(url),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn marker(trust: &Trust, sha256: &str) -> String {
     match trust {
         Trust::Local => "local".to_owned(),
@@ -163,6 +185,7 @@ pub(crate) fn marker(trust: &Trust, sha256: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn accepts_install(version_dir: &std::path::Path) -> bool {
     let Some(trust) = parse_trust(&inputs().1) else { return false };
     let marker = std::fs::read_to_string(version_dir.join(TRUST_MARKER)).ok();
@@ -174,6 +197,7 @@ pub(crate) fn accepts_install(version_dir: &std::path::Path) -> bool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_trust(rule: &str) -> Option<Trust> {
     let rule = rule.trim();
     if rule == "local" {
@@ -186,6 +210,7 @@ fn parse_trust(rule: &str) -> Option<Trust> {
     rule.strip_prefix("publisher:").map(str::trim).filter(|p| !p.is_empty()).map(|p| Trust::Publisher(p.to_owned()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_local(url: &str) -> bool {
     if url.starts_with("file:") {
         return true;
@@ -196,6 +221,7 @@ fn is_local(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve(index: &str, url: &str) -> String {
     if url.contains("://") || url.starts_with("file:") {
         return url.to_owned();
@@ -209,6 +235,7 @@ fn resolve(index: &str, url: &str) -> String {
     format!("{dir}{url}")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn file_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file:")?;
     let rest = rest.strip_prefix("//").unwrap_or(rest);
@@ -216,6 +243,7 @@ pub(crate) fn file_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(percent_decode(rest)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -235,6 +263,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_small(url: &str) -> Result<Vec<u8>, Fault> {
     let mut body = Vec::new();
     if let Some(path) = file_path(url) {

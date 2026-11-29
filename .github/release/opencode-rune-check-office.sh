@@ -141,15 +141,89 @@ resolve_url() {
 check_source_rs() {
   local file=$1
   [ -f "$file" ] || die "Missing source.rs at $file."
-  grep -Fq "const RELEASE_SOURCE: &str = \"$DEFAULT_INDEX_URL\";" "$file" ||
-    die "$file RELEASE_SOURCE does not match $DEFAULT_INDEX_URL."
-  grep -Fq "const DEV_TRUST: &str = \"$EXPECTED_WIN_TRUST\";" "$file" ||
-    die "$file missing Windows publisher trust $EXPECTED_WIN_TRUST."
-  grep -Fq "const DEV_TRUST: &str = \"$EXPECTED_MAC_TRUST\";" "$file" ||
-    die "$file missing macOS publisher trust $EXPECTED_MAC_TRUST."
-  for t in "${ENGINE_TARGETS[@]}"; do
-    grep -Fq "\"$t\"" "$file" || die "$file TARGET missing $t."
-  done
+  awk \
+    -v expected="$DEFAULT_INDEX_URL" \
+    -v win_trust="$EXPECTED_WIN_TRUST" \
+    -v mac_trust="$EXPECTED_MAC_TRUST" \
+    -v debug_loopback="http://127.0.0.1:47982/index.json" \
+    '
+    BEGIN {
+      cfg = ""; release_source = ""; in_target = 0; err = ""
+      has_win = 0; has_mac_arm64 = 0; has_mac_x64 = 0; has_linux_x64 = 0; has_linux_arm64 = 0
+      has_win_trust = 0; has_mac_arm64_trust = 0; has_mac_x64_trust = 0
+      has_t_win_x64 = 0; has_t_win_arm64 = 0; has_t_mac_arm64 = 0; has_t_mac_x64 = 0; has_t_linux_x64 = 0; has_t_linux_arm64 = 0
+    }
+    {
+      line = $0; sub(/\r$/, "", line); gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "" || line ~ /^\/\//) next
+      if (in_target) {
+        if (line ~ /"windows-x64"/) has_t_win_x64 = 1
+        if (line ~ /"windows-arm64"/) has_t_win_arm64 = 1
+        if (line ~ /"macos-arm64"/) has_t_mac_arm64 = 1
+        if (line ~ /"macos-x64"/) has_t_mac_x64 = 1
+        if (line ~ /"linux-x64"/) has_t_linux_x64 = 1
+        if (line ~ /"linux-arm64"/) has_t_linux_arm64 = 1
+        if (line ~ /^};$/) in_target = 0
+        next
+      }
+      if (line ~ /^const[[:space:]]+TARGET[[:space:]]*:[[:space:]]*&str[[:space:]]*=/) { in_target = 1; cfg = ""; next }
+      if (line ~ /^#\[cfg\(/) { cfg = line; next }
+      if (line ~ /^(pub[[:space:]]+)?const[[:space:]]+[A-Z0-9_]*SOURCE[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*/) {
+        name = line; sub(/^(pub[[:space:]]+)?const[[:space:]]+/, "", name); sub(/[[:space:]]*:.*/, "", name)
+        rhs = line; sub(/^[^=]*=[[:space:]]*/, "", rhs); sub(/[[:space:]]*;[[:space:]]*$/, "", rhs)
+        if (name == "SOURCE" && rhs == "match option_env!(\"OPENCODE_OFFICE_ENGINE_SOURCE\") {") { cfg = ""; next }
+        if (rhs ~ /^".*"$/) val = substr(rhs, 2, length(rhs) - 2)
+        else if (rhs == "RELEASE_SOURCE" && release_source != "") val = release_source
+        else { err = err "unsupported SOURCE expression for " name ": " rhs "\n"; cfg = ""; next }
+        if (name == "RELEASE_SOURCE") {
+          if (val != expected) err = err "RELEASE_SOURCE is \"" val "\", expected \"" expected "\"\n"
+          else release_source = val
+          cfg = ""; next
+        }
+        if (val != "" && val != expected) {
+          if (!(cfg == "#[cfg(all(windows, debug_assertions))]" && val == debug_loopback)) {
+            err = err name " under " (cfg == "" ? "<unconditional>" : cfg) " is \"" val "\", expected \"" expected "\"\n"
+          }
+        }
+        if (name == "DEV_SOURCE") {
+          if (cfg == "#[cfg(all(windows, not(debug_assertions)))]" && val == expected) has_win = 1
+          else if (cfg == "#[cfg(target_os = \"macos\")]" && val == expected) { has_mac_arm64 = 1; has_mac_x64 = 1 }
+          else if (cfg == "#[cfg(all(target_os = \"linux\", target_arch = \"x86_64\"))]" && val == expected) has_linux_x64 = 1
+          else if (cfg == "#[cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))]" && val == expected) has_linux_arm64 = 1
+        }
+        cfg = ""; next
+      }
+      if (line ~ /^(pub[[:space:]]+)?const[[:space:]]+DEV_TRUST[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*".*";$/) {
+        rhs = line; sub(/^[^=]*=[[:space:]]*"/, "", rhs); sub(/";$/, "", rhs)
+        if (cfg == "#[cfg(all(windows, not(debug_assertions)))]") {
+          if (rhs == win_trust) has_win_trust = 1
+          else err = err "windows release DEV_TRUST is \"" rhs "\", expected \"" win_trust "\"\n"
+        } else if (cfg == "#[cfg(target_os = \"macos\")]") {
+          if (rhs == mac_trust) { has_mac_arm64_trust = 1; has_mac_x64_trust = 1 }
+          else err = err "macos DEV_TRUST is \"" rhs "\", expected \"" mac_trust "\"\n"
+        }
+        cfg = ""; next
+      }
+      if (line !~ /^#\[/) cfg = ""
+    }
+    END {
+      if (!has_win) err = err "missing windows release DEV_SOURCE == " expected "\n"
+      if (!has_mac_arm64) err = err "missing macos arm64 DEV_SOURCE == " expected "\n"
+      if (!has_mac_x64) err = err "missing macos x64 DEV_SOURCE == " expected "\n"
+      if (!has_linux_x64) err = err "missing linux x86_64 DEV_SOURCE == " expected "\n"
+      if (!has_linux_arm64) err = err "missing linux aarch64 DEV_SOURCE == " expected "\n"
+      if (!has_win_trust) err = err "missing windows release DEV_TRUST == " win_trust "\n"
+      if (!has_mac_arm64_trust) err = err "missing macos arm64 DEV_TRUST == " mac_trust "\n"
+      if (!has_mac_x64_trust) err = err "missing macos x64 DEV_TRUST == " mac_trust "\n"
+      if (!has_t_win_x64) err = err "TARGET missing windows-x64\n"
+      if (!has_t_win_arm64) err = err "TARGET missing windows-arm64\n"
+      if (!has_t_mac_arm64) err = err "TARGET missing macos-arm64\n"
+      if (!has_t_mac_x64) err = err "TARGET missing macos-x64\n"
+      if (!has_t_linux_x64) err = err "TARGET missing linux-x64\n"
+      if (!has_t_linux_arm64) err = err "TARGET missing linux-arm64\n"
+      if (err != "") { printf "%s", err > "/dev/stderr"; exit 1 }
+    }
+    ' "$file" || die "$file does not configure the required release office engine defaults for all six targets."
 }
 
 case "$mode" in

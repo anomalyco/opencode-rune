@@ -35,6 +35,19 @@ function Assert-CleanBundle([string]$StageRoot) {
   if (($rels -join "`n") -ne ($ExpectedPE -join "`n")) {
     throw "Office engine file allowlist mismatch in ${app}. Expected: [$($ExpectedPE -join ', ')]. Found: [$($rels -join ', ')]."
   }
+  $exePath = Join-Path $app 'opencode-office-engine.exe'
+  $peBytes = [IO.File]::ReadAllBytes($exePath)
+  if ($peBytes.Length -lt 0x100) { throw "$exePath is too small to be a valid PE image." }
+  $peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+  $machine = [BitConverter]::ToUInt16($peBytes, $peOff + 4)
+  $expectedMachine = if ($Arch -eq 'arm64') { [uint16]0xAA64 } else { [uint16]0x8664 }
+  if ($machine -ne $expectedMachine) {
+    throw "$exePath has PE Machine 0x$($machine.ToString('x4')), expected 0x$($expectedMachine.ToString('x4')) for windows-$Arch."
+  }
+  $optMagic = [BitConverter]::ToUInt16($peBytes, $peOff + 24)
+  if ($optMagic -ne 0x20B) {
+    throw "Unexpected PE optional header magic 0x$($optMagic.ToString('x')) in $exePath."
+  }
   return $app
 }
 

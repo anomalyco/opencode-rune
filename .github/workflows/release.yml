@@ -1355,9 +1355,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: arm64, host: blacksmith-6vcpu-macos-26 }
-          - { arch: x64, host: macos-26-intel }
+        arch: [arm64, x64]
     runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 60
     outputs: *arch-digests
@@ -1511,9 +1509,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: arm64, host: blacksmith-6vcpu-macos-26 }
-          - { arch: x64, host: macos-26-intel }
+        arch: [arm64, x64]
     runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 60
     environment: release
@@ -1633,9 +1629,15 @@ jobs:
           trap 'rm -rf "$check"' EXIT
           /usr/bin/ditto -x -k "$zip" "$check"
           app="$check/OpenCode Office Engine.app"
+          [ -x "$app/Contents/MacOS/opencode-office-engine" ] || { echo "::error::Missing office engine executable in $app." >&2; exit 1; }
+          expected_cpu=$([ "${{ matrix.arch }}" = arm64 ] && echo arm64 || echo x86_64)
+          actual_cpu=$(lipo -archs "$app/Contents/MacOS/opencode-office-engine")
+          [ "$actual_cpu" = "$expected_cpu" ] || { echo "::error::$app arch is '$actual_cpu', expected '$expected_cpu'." >&2; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$OFFICE_VERSION" ] || { echo "::error::$app CFBundleShortVersionString is not $OFFICE_VERSION." >&2; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$OFFICE_VERSION" ] || { echo "::error::$app CFBundleVersion is not $OFFICE_VERSION." >&2; exit 1; }
           xcrun stapler validate "$app"
           spctl --assess --type execute --verbose=2 "$app"
-          codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$SEER_TEAM_ID\" and notarized" "$app"
+          codesign --verify --deep --strict -R="anchor apple generic and identifier \"co.anomaly.opencode.office-engine\" and certificate leaf[subject.OU] = \"$SEER_TEAM_ID\" and notarized" "$app"
           "$app/Contents/MacOS/opencode-office-engine" --self-check
 
   publish-office:
@@ -1662,6 +1664,8 @@ jobs:
       RELEASE: ${{ needs.plan.outputs.service }}
       OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
       OFFICE_RELEASE_VERSION: ${{ needs.plan.outputs.office-release-version }}
+      LINUX_X64_SHA256: ${{ needs.build-office-linux.outputs.sha256-x64 }}
+      LINUX_ARM64_SHA256: ${{ needs.build-office-linux.outputs.sha256-arm64 }}
       NOTES_URL: https://github.com/${{ github.repository }}/commit/${{ github.sha }}
     steps:
       - *checkout-release
@@ -1690,8 +1694,19 @@ jobs:
           win_arm64="$RUNNER_TEMP/win/sign-office-windows/OpenCode-Office-Engine-$OFFICE_VERSION-windows-arm64.tar.zst"
           mac_arm64="$RUNNER_TEMP/mac/sign-office-macos-arm64/OpenCode-Office-Engine-$OFFICE_VERSION-macos-arm64.zip"
           mac_x64="$RUNNER_TEMP/mac/sign-office-macos-x64/OpenCode-Office-Engine-$OFFICE_VERSION-macos-x64.zip"
-          linux_x64="$RUNNER_TEMP/linux/build-office-linux-x64/OpenCode-Office-Engine-$OFFICE_VERSION-linux-x64.tar.zst"
-          linux_arm64="$RUNNER_TEMP/linux/build-office-linux-arm64/OpenCode-Office-Engine-$OFFICE_VERSION-linux-arm64.tar.zst"
+          linux_x64_name="OpenCode-Office-Engine-$OFFICE_VERSION-linux-x64.tar.zst"
+          linux_x64="$RUNNER_TEMP/linux/build-office-linux-x64/$linux_x64_name"
+          linux_arm64_name="OpenCode-Office-Engine-$OFFICE_VERSION-linux-arm64.tar.zst"
+          linux_arm64="$RUNNER_TEMP/linux/build-office-linux-arm64/$linux_arm64_name"
+          check_linux_sha() {
+            local arch=$1 name=$2 expected=$3 sums=$4 actual
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid office LINUX_${arch}_SHA256 '$expected'." >&2; exit 1; }
+            actual=$(awk -v f="$name" 'substr($0, 67) == f { print $1 }' "$sums")
+            [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Missing SHA256SUMS entry for $name." >&2; exit 1; }
+            [ "$actual" = "$expected" ] || { echo "::error::Linux $arch office engine SHA256SUMS '$actual' != '$expected'." >&2; exit 1; }
+          }
+          check_linux_sha x64 "$linux_x64_name" "$LINUX_X64_SHA256" "$RUNNER_TEMP/linux/build-office-linux-x64/SHA256SUMS"
+          check_linux_sha arm64 "$linux_arm64_name" "$LINUX_ARM64_SHA256" "$RUNNER_TEMP/linux/build-office-linux-arm64/SHA256SUMS"
           bash .github/release/opencode-rune-check-office.sh --assert-not-complete --version "$OFFICE_RELEASE_VERSION"
           jq -n \
             --arg version "$OFFICE_RELEASE_VERSION" \
@@ -1736,9 +1751,19 @@ jobs:
       - name: Verify live office engine index and Linux pins
         env:
           OFFICE_RELEASE_VERSION: ${{ needs.plan.outputs.office-release-version }}
+          EXPECTED_LINUX_X64_SHA256: ${{ needs.plan.outputs.build-office-engine == 'true' && needs.build-office-linux.outputs.sha256-x64 || needs.plan.outputs.office-linux-x64-sha256 }}
           PINNED_LINUX_X64_SHA256: ${{ needs.build-linux.outputs.linux-x64-office-sha256 }}
+          EXPECTED_LINUX_ARM64_SHA256: ${{ needs.plan.outputs.build-office-engine == 'true' && needs.build-office-linux.outputs.sha256-arm64 || needs.plan.outputs.office-linux-arm64-sha256 }}
           PINNED_LINUX_ARM64_SHA256: ${{ needs.build-linux.outputs.linux-arm64-office-sha256 }}
         run: |
+          check_pin() {
+            local arch=$1 expected=$2 pinned=$3
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid office EXPECTED_LINUX_${arch}_SHA256 '$expected'." >&2; exit 1; }
+            [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid office PINNED_LINUX_${arch}_SHA256 '$pinned'." >&2; exit 1; }
+            [ "$pinned" = "$expected" ] || { echo "::error::Linux $arch app office pin '$pinned' != expected '$expected'." >&2; exit 1; }
+          }
+          check_pin x64 "$EXPECTED_LINUX_X64_SHA256" "$PINNED_LINUX_X64_SHA256"
+          check_pin arm64 "$EXPECTED_LINUX_ARM64_SHA256" "$PINNED_LINUX_ARM64_SHA256"
           bash .github/release/opencode-rune-check-office.sh \
             --assert-published \
             --version "$OFFICE_RELEASE_VERSION" \

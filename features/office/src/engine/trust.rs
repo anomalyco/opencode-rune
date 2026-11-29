@@ -1,5 +1,5 @@
 //! Verifies the unpacked office engine bundle against the build's trust rule before it moves into
-//! place or executes. Mirrors crates/browser-pane/src/trust.rs.
+//! place or executes. Mirrors `crates/browser-pane/src/trust.rs`.
 
 use std::path::Path;
 
@@ -58,11 +58,17 @@ fn verify_windows(_bundle: &Path, _expected_publisher: &str) -> Result<(), Fault
 
 #[cfg(target_os = "macos")]
 fn verify_macos(bundle: &Path, team: &str) -> Result<(), Fault> {
-    let requirement = format!("=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
-    let ok = std::process::Command::new("/usr/bin/codesign")
+    use std::process::{Command, Stdio};
+    let requirement = format!(
+        "=anchor apple generic and identifier \"co.anomaly.opencode.office-engine\" and certificate leaf[subject.OU] = \"{team}\""
+    );
+    let ok = Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict", "-R"])
         .arg(requirement)
         .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if ok {

@@ -3,6 +3,7 @@
 //! scenes per page so zooming re-rasterizes immediately without re-translating display lists.
 
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,10 +16,8 @@ use vello::Scene;
 
 use crate::raster::RasterJob;
 
-/// Cached translated page scenes per document (instant re-rasterize on zoom).
 const SCENE_CACHE_CAP: usize = 8;
 
-/// Commands routed to one document's thread.
 pub enum DocJob {
     Reopen { cjk_dir: Option<PathBuf>, now_serial: Option<f64> },
     RenderPage { page: usize, pixel_width: u32, pixel_height: u32, ticket: u64 },
@@ -48,11 +47,24 @@ pub fn spawn(
     out: Sender<(Response, Vec<u8>)>,
 ) -> Option<DocHandle> {
     let (tx, rx) = mpsc::channel();
-    // 8 MiB stack: Word's parser recurses up to 64 levels (~40 KB per level).
     std::thread::Builder::new()
         .name(format!("office-doc-{doc_id}"))
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run(doc_id, kind, bytes, cjk_dir, now_serial, &rx, &raster, &out))
+        .spawn(move || {
+            let err_out = out.clone();
+            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                run(doc_id, kind, bytes, cjk_dir, now_serial, &rx, &raster, &out);
+            })) {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    format!("document worker panicked: {s}")
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    format!("document worker panicked: {s}")
+                } else {
+                    "document worker panicked".to_owned()
+                };
+                err_out.send((Response::Failed { doc_id, error: msg }, Vec::new())).ok();
+            }
+        })
         .ok()?;
     Some(DocHandle { jobs: tx })
 }
@@ -105,11 +117,13 @@ fn run(
                         Some(hit) => Ok(hit),
                         None => document.scene(page).map(|p| {
                             let arc = Arc::new(p.scene);
+                            let w = finite_dim(p.width);
+                            let h = finite_dim(p.height);
                             if cache.len() >= SCENE_CACHE_CAP {
                                 cache.pop_front();
                             }
-                            cache.push_back(CachedPage { page, scene: arc.clone(), width: p.width, height: p.height });
-                            (arc, p.width, p.height)
+                            cache.push_back(CachedPage { page, scene: arc.clone(), width: w, height: h });
+                            (arc, w, h)
                         }),
                     };
                     match resolved {
@@ -136,20 +150,22 @@ fn run(
                 }
                 DocJob::RenderFrame { ticket, .. } if Some(ticket) != newest_frame => {}
                 DocJob::RenderFrame { sheet, viewport, ratio, pixel_width, pixel_height, ticket } => {
-                    match excel(&mut document).and_then(|x| x.frame(sheet, viewport[0], viewport[1], viewport[2], viewport[3], ratio).map_err(|e| e.to_string())) {
+                    let vp = viewport.map(finite_coord);
+                    let r = if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 };
+                    match excel(&mut document).and_then(|x| x.frame(sheet, vp[0], vp[1], vp[2], vp[3], r).map_err(|e| e.to_string())) {
                         Ok(frame) => {
                             let job = RasterJob::Frame {
                                 doc_id,
                                 sheet,
                                 ticket,
                                 scene: Arc::new(frame.page.scene),
-                                css_width: frame.page.width,
-                                css_height: frame.page.height,
+                                css_width: finite_dim(frame.page.width),
+                                css_height: finite_dim(frame.page.height),
                                 pixel_width,
                                 pixel_height,
                                 grid: convert_grid(frame.grid),
                                 links: frame.links.into_iter().map(convert_link).collect(),
-                                viewport,
+                                viewport: vp,
                             };
                             if raster.send(job).is_err() {
                                 return;
@@ -184,7 +200,8 @@ fn run(
                     }
                 }
                 DocJob::Position { sheet, cell, ticket } => {
-                    let rect = excel(&mut document).and_then(|x| x.position(sheet, cell[0], cell[1]).map_err(|e| e.to_string()));
+                    let rect = excel(&mut document)
+                        .and_then(|x| x.position(sheet, cell[0], cell[1]).map(|r| r.map(finite_coord)).map_err(|e| e.to_string()));
                     if out.send((Response::Position { doc_id, sheet, ticket, rect }, Vec::new())).is_err() {
                         return;
                     }
@@ -192,6 +209,18 @@ fn run(
             }
         }
     }
+}
+
+fn finite_dim(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
+
+fn finite_coord(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
 }
 
 fn open_doc(
@@ -202,7 +231,8 @@ fn open_doc(
     now_serial: Option<f64>,
     out: &Sender<(Response, Vec<u8>)>,
 ) -> Option<Document> {
-    match Document::open(kind, bytes, &FontPacks::new(cjk_dir.as_deref()), now_serial) {
+    let serial = now_serial.filter(|v| v.is_finite());
+    match Document::open(kind, bytes, &FontPacks::new(cjk_dir.as_deref()), serial) {
         Ok(document) => {
             let sheets = match &document {
                 Document::Excel(x) => x.sheets.clone(),
@@ -211,7 +241,7 @@ fn open_doc(
             let pages = document
                 .pages()
                 .into_iter()
-                .map(|p| PageInfo { width: p.width, height: p.height, hidden: p.hidden, notes: p.notes })
+                .map(|p| PageInfo { width: finite_dim(p.width), height: finite_dim(p.height), hidden: p.hidden, notes: p.notes })
                 .collect();
             let opened = Opened { pages, sheets, wants_cjk: document.wants_cjk() };
             out.send((Response::Opened { doc_id, opened }, Vec::new())).ok()?;
@@ -241,12 +271,12 @@ fn to_preview_kind(kind: Kind) -> PreviewKind {
 
 fn convert_layout(l: office_preview::xlsx::SheetLayout) -> SheetLayout {
     SheetLayout {
-        width: l.width,
-        height: l.height,
+        width: finite_coord(l.width).max(0.0),
+        height: finite_coord(l.height).max(0.0),
         frozen_rows: l.frozen_rows,
         frozen_cols: l.frozen_cols,
-        scroll_x: l.scroll_x,
-        scroll_y: l.scroll_y,
+        scroll_x: finite_coord(l.scroll_x),
+        scroll_y: finite_coord(l.scroll_y),
         used: l.used,
         merges: l.merges,
         hidden_rows: l.hidden_rows,
@@ -258,8 +288,8 @@ fn convert_grid(g: office_preview::xlsx::GridMeta) -> GridMeta {
     GridMeta {
         start_row: g.start_row,
         start_col: g.start_col,
-        row_offsets: g.row_offsets,
-        col_offsets: g.col_offsets,
+        row_offsets: g.row_offsets.into_iter().map(finite_f32).collect(),
+        col_offsets: g.col_offsets.into_iter().map(finite_f32).collect(),
         row_indices: g.row_indices,
         col_indices: g.col_indices,
     }

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cjk;
 mod links;
 
 use std::io::{self, Read, Write};
@@ -20,9 +21,9 @@ pub use links::{HyperlinkRegion, link_location, link_url};
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Maximum JSON header payload accepted in one frame (16 MiB).
-const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum binary payload accepted in one frame (256 MiB: covers 4096x4096 RGBA8 bitmaps and large OOXML files).
-const MAX_BIN_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_BIN_BYTES: usize = 256 * 1024 * 1024;
 
 /// A range of cells, zero-based and inclusive: top, left, bottom, right.
 pub type Range = [u32; 4];
@@ -187,10 +188,12 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<Op
     let mut header = [0u8; 8];
     let mut filled = 0;
     while filled < header.len() {
-        match reader.read(&mut header[filled..])? {
-            0 if filled == 0 => return Ok(None),
-            0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated office frame header")),
-            n => filled += n,
+        match reader.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated office frame header")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
     let json_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;

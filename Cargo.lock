@@ -3275,6 +3275,7 @@ dependencies = [
  "libc",
  "net-trust",
  "office-protocol",
+ "opencode-i18n",
  "opencode-kernel",
  "opencode-ui",
  "rune",

@@ -2,11 +2,14 @@
 //! into tightly packed `Rgba8Unorm` pixels ready for upload on the host GPU.
 //!
 //! Lazily initializes `wgpu` on the first render so `--version` and document parsing never touch a
-//! GPU driver. Prefers a hardware adapter and falls back to a software adapter (`WARP` / `llvmpipe`)
-//! and `use_cpu: true` compute paths when needed.
+//! GPU driver. Tries hardware adapter + device + Vello renderer first, then falls back cleanly to
+//! a software adapter (`WARP` / `llvmpipe`) and `use_cpu: true` compute paths. Wraps every job
+//! in `catch_unwind` and resets the GPU device on panics or uncaptured GPU errors.
 
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use office_protocol::{GridMeta, HyperlinkRegion, Response};
@@ -14,10 +17,8 @@ use vello::kurbo::Affine;
 use vello::peniko::Color;
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene, wgpu};
 
-/// Hard pixel ceiling per rendered page/frame (same 4K-doubled cap as the host compositor).
 const MAX_PIXELS: f64 = 4096.0 * 4096.0;
 
-/// A rasterization job submitted by a document worker thread.
 pub enum RasterJob {
     Page {
         doc_id: u64,
@@ -44,7 +45,6 @@ pub enum RasterJob {
     },
 }
 
-/// Starts the single dedicated rasterizer thread, forwarding completed bitmaps to `out`.
 pub fn start(out: Sender<(Response, Vec<u8>)>) -> Option<Sender<RasterJob>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -55,33 +55,55 @@ pub fn start(out: Sender<(Response, Vec<u8>)>) -> Option<Sender<RasterJob>> {
 }
 
 fn run(jobs: &Receiver<RasterJob>, out: &Sender<(Response, Vec<u8>)>) {
-    let mut gpu: Option<Result<Gpu, String>> = None;
+    let mut gpu: Option<Gpu> = None;
     while let Ok(first) = jobs.recv() {
-        // Coalesce queued renders: keep only the newest ticket for each (doc_id, page) or sheet.
         let mut batch = vec![first];
         batch.extend(jobs.try_iter());
         let batch = coalesce(batch);
         for job in batch {
-            let state = gpu.get_or_insert_with(Gpu::init);
+            // Reset device if a previous uncaptured GPU error was recorded.
+            if gpu.as_ref().is_some_and(Gpu::is_faulted) {
+                gpu = None;
+            }
+            let init_err = if gpu.is_none() {
+                match catch_job(Gpu::init) {
+                    Ok(g) => {
+                        gpu = Some(g);
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            } else {
+                None
+            };
+
             match job {
                 RasterJob::Page { doc_id, page, ticket, scene, css_width, css_height, pixel_width, pixel_height } => {
-                    let reply = match state.as_mut() {
-                        Ok(g) => match g.render(&scene, css_width, css_height, pixel_width, pixel_height) {
+                    let reply = if let Some(reason) = init_err {
+                        (Response::PageFailed { doc_id, page, ticket, error: reason }, Vec::new())
+                    } else if let Some(g) = gpu.as_mut() {
+                        match catch_job(|| g.render(&scene, css_width, css_height, pixel_width, pixel_height)) {
                             Ok((w, h, rgba)) => (
                                 Response::Page { doc_id, page, ticket, css_width, css_height, pixel_width: w, pixel_height: h },
                                 rgba,
                             ),
-                            Err(error) => (Response::PageFailed { doc_id, page, ticket, error }, Vec::new()),
-                        },
-                        Err(reason) => (Response::PageFailed { doc_id, page, ticket, error: reason.clone() }, Vec::new()),
+                            Err(error) => {
+                                gpu = None;
+                                (Response::PageFailed { doc_id, page, ticket, error }, Vec::new())
+                            }
+                        }
+                    } else {
+                        (Response::PageFailed { doc_id, page, ticket, error: "GPU renderer unavailable".to_owned() }, Vec::new())
                     };
                     if out.send(reply).is_err() {
                         return;
                     }
                 }
                 RasterJob::Frame { doc_id, sheet, ticket, scene, css_width, css_height, pixel_width, pixel_height, grid, links, viewport } => {
-                    let reply = match state.as_mut() {
-                        Ok(g) => match g.render(&scene, css_width, css_height, pixel_width, pixel_height) {
+                    let reply = if let Some(reason) = init_err {
+                        (Response::FrameFailed { doc_id, sheet, ticket, error: reason }, Vec::new())
+                    } else if let Some(g) = gpu.as_mut() {
+                        match catch_job(|| g.render(&scene, css_width, css_height, pixel_width, pixel_height)) {
                             Ok((w, h, rgba)) => (
                                 Response::Frame {
                                     doc_id,
@@ -97,9 +119,13 @@ fn run(jobs: &Receiver<RasterJob>, out: &Sender<(Response, Vec<u8>)>) {
                                 },
                                 rgba,
                             ),
-                            Err(error) => (Response::FrameFailed { doc_id, sheet, ticket, error }, Vec::new()),
-                        },
-                        Err(reason) => (Response::FrameFailed { doc_id, sheet, ticket, error: reason.clone() }, Vec::new()),
+                            Err(error) => {
+                                gpu = None;
+                                (Response::FrameFailed { doc_id, sheet, ticket, error }, Vec::new())
+                            }
+                        }
+                    } else {
+                        (Response::FrameFailed { doc_id, sheet, ticket, error: "GPU renderer unavailable".to_owned() }, Vec::new())
                     };
                     if out.send(reply).is_err() {
                         return;
@@ -107,6 +133,20 @@ fn run(jobs: &Receiver<RasterJob>, out: &Sender<(Response, Vec<u8>)>) {
                 }
             }
         }
+    }
+}
+
+fn catch_job<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(panic_message(p)))
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("rasterizer panicked: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("rasterizer panicked: {s}")
+    } else {
+        "rasterizer panicked".to_owned()
     }
 }
 
@@ -132,6 +172,7 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    faulted: Arc<AtomicBool>,
     target: Option<Target>,
     staging: Option<Staging>,
 }
@@ -147,41 +188,83 @@ struct Staging {
     size: u64,
 }
 
+/// Ensures `staging.buffer.unmap()` always runs once `map_async` succeeded.
+struct UnmapGuard<'a>(&'a wgpu::Buffer);
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
 impl Gpu {
+    fn is_faulted(&self) -> bool {
+        self.faulted.load(Ordering::Acquire)
+    }
+
     fn init() -> Result<Self, String> {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(request_adapter(&instance, false))
-            .or_else(|| pollster::block_on(request_adapter(&instance, true)))
-            .ok_or_else(|| "no compatible GPU or software rasterizer adapter was found".to_owned())?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("office-engine"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(|e| format!("could not create GPU device: {e}"))?;
-
         let force_cpu = force_cpu_env();
-        let make_renderer = |use_cpu: bool| {
-            Renderer::new(
-                &device,
-                RendererOptions {
-                    use_cpu,
-                    antialiasing_support: AaSupport::area_only(),
-                    num_init_threads: NonZeroUsize::new(2),
-                    pipeline_cache: None,
-                },
-            )
-            .map_err(|e| e.to_string())
-        };
-        let renderer = if force_cpu {
-            make_renderer(true)?
-        } else {
-            make_renderer(false).or_else(|_| make_renderer(true))?
-        };
-        Ok(Self { device, queue, renderer, target: None, staging: None })
+        let mut last_err = "no compatible GPU or software rasterizer adapter was found".to_owned();
+
+        // Try hardware adapter first, then software fallback adapter (WARP / llvmpipe).
+        for fallback in [false, true] {
+            let Some(adapter) = pollster::block_on(request_adapter(&instance, fallback)) else {
+                continue;
+            };
+            let limits = adapter.limits();
+            let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("office-engine"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+            })) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    last_err = format!("could not create GPU device (fallback={fallback}): {e}");
+                    continue;
+                }
+            };
+
+            let faulted = Arc::new(AtomicBool::new(false));
+            let err_flag = faulted.clone();
+            device.on_uncaptured_error(Arc::new(move |err| {
+                eprintln!("opencode-office-engine: uncaptured GPU error: {err}");
+                err_flag.store(true, Ordering::Release);
+            }));
+
+            let make_renderer = |use_cpu: bool| {
+                Renderer::new(
+                    &device,
+                    RendererOptions {
+                        use_cpu,
+                        antialiasing_support: AaSupport::area_only(),
+                        num_init_threads: NonZeroUsize::new(2),
+                        pipeline_cache: None,
+                    },
+                )
+                .map_err(|e| e.to_string())
+            };
+            let renderer = if force_cpu {
+                make_renderer(true)
+            } else {
+                make_renderer(false).or_else(|_| make_renderer(true))
+            };
+            match renderer {
+                Ok(renderer) if !faulted.load(Ordering::Acquire) => {
+                    return Ok(Self { device, queue, renderer, faulted, target: None, staging: None });
+                }
+                Ok(_) => {
+                    last_err = format!("GPU device reported uncaptured error during init (fallback={fallback})");
+                }
+                Err(e) => {
+                    last_err = format!("could not initialize Vello renderer (fallback={fallback}): {e}");
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn render(&mut self, page_scene: &Scene, css_width: f64, css_height: f64, req_w: u32, req_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -210,8 +293,10 @@ impl Gpu {
             return Err("render target unavailable".to_owned());
         };
 
+        let css_w = if css_width.is_finite() && css_width > 0.0 { css_width } else { 1.0 };
+        let css_h = if css_height.is_finite() && css_height > 0.0 { css_height } else { 1.0 };
         let mut scaled = Scene::new();
-        let transform = Affine::scale_non_uniform(f64::from(width) / css_width.max(1.0), f64::from(height) / css_height.max(1.0));
+        let transform = Affine::scale_non_uniform(f64::from(width) / css_w, f64::from(height) / css_h);
         scaled.append(page_scene, Some(transform));
 
         let params = RenderParams {
@@ -272,14 +357,19 @@ impl Gpu {
             .map_err(|_| "GPU readback channel closed".to_owned())?
             .map_err(|e| format!("GPU buffer map failed: {e}"))?;
 
+        let _unmap = UnmapGuard(&staging.buffer);
         let mapped = slice.get_mapped_range().map_err(|e| format!("GPU mapped range failed: {e}"))?;
-        let mut rgba = Vec::with_capacity((unpadded_row as usize) * (height as usize));
+        let byte_count = (unpadded_row as usize).checked_mul(height as usize).ok_or_else(|| "bitmap size overflow".to_owned())?;
+        let mut rgba = Vec::with_capacity(byte_count);
         for row in 0..height as usize {
             let start = row * padded_row as usize;
             rgba.extend_from_slice(&mapped[start..start + unpadded_row as usize]);
         }
         drop(mapped);
-        staging.buffer.unmap();
+        drop(_unmap);
+        if self.is_faulted() {
+            return Err("GPU device encountered an uncaptured error".to_owned());
+        }
         Ok((width, height, rgba))
     }
 }

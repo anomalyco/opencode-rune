@@ -61,26 +61,36 @@ office_revision=$(sed -n 's/^pub const OFFICE_ENGINE_REVISION: u32 = \([0-9][0-9
 office_version="$bo_ver.$office_revision"
 office_release_version="$bo_ver-$office_revision"
 
-# Query the live browser-engine index
-engine_state=$(bash "$release_dir/opencode-rune-check-engine.sh" --plan-state --version "$engine_release_version")
-engine_complete=$(sed -n 's/^complete=//p' <<< "$engine_state")
-live_linux_x64_sha256=$(sed -n 's/^linux_x64_sha256=//p' <<< "$engine_state")
-live_linux_arm64_sha256=$(sed -n 's/^linux_arm64_sha256=//p' <<< "$engine_state")
-[[ "$engine_complete" = true || "$engine_complete" = false ]] || die "Unexpected browser engine index state '$engine_complete'."
-if [ "$engine_complete" = true ]; then
-  [[ "$live_linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-x64 sha256 '$live_linux_x64_sha256' from browser engine index."
-  [[ "$live_linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-arm64 sha256 '$live_linux_arm64_sha256' from browser engine index."
+# Query the live browser-engine index unless this is an office-engine-only dispatch.
+engine_complete=true
+live_linux_x64_sha256=""
+live_linux_arm64_sha256=""
+if [ "$CHANNEL" != office-engine ]; then
+  engine_state=$(bash "$release_dir/opencode-rune-check-engine.sh" --plan-state --version "$engine_release_version")
+  engine_complete=$(sed -n 's/^complete=//p' <<< "$engine_state")
+  live_linux_x64_sha256=$(sed -n 's/^linux_x64_sha256=//p' <<< "$engine_state")
+  live_linux_arm64_sha256=$(sed -n 's/^linux_arm64_sha256=//p' <<< "$engine_state")
+  [[ "$engine_complete" = true || "$engine_complete" = false ]] || die "Unexpected browser engine index state '$engine_complete'."
+  if [ "$engine_complete" = true ]; then
+    [[ "$live_linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-x64 sha256 '$live_linux_x64_sha256' from browser engine index."
+    [[ "$live_linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-arm64 sha256 '$live_linux_arm64_sha256' from browser engine index."
+  fi
 fi
 
-# Query the live office-engine index
-office_state=$(bash "$release_dir/opencode-rune-check-office.sh" --plan-state --version "$office_release_version")
-office_complete=$(sed -n 's/^complete=//p' <<< "$office_state")
-live_office_linux_x64_sha256=$(sed -n 's/^linux_x64_sha256=//p' <<< "$office_state")
-live_office_linux_arm64_sha256=$(sed -n 's/^linux_arm64_sha256=//p' <<< "$office_state")
-[[ "$office_complete" = true || "$office_complete" = false ]] || die "Unexpected office engine index state '$office_complete'."
-if [ "$office_complete" = true ]; then
-  [[ "$live_office_linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-x64 sha256 '$live_office_linux_x64_sha256' from office engine index."
-  [[ "$live_office_linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-arm64 sha256 '$live_office_linux_arm64_sha256' from office engine index."
+# Query the live office-engine index unless this is a browser-engine-only dispatch.
+office_complete=true
+live_office_linux_x64_sha256=""
+live_office_linux_arm64_sha256=""
+if [ "$CHANNEL" != engine ]; then
+  office_state=$(bash "$release_dir/opencode-rune-check-office.sh" --plan-state --version "$office_release_version")
+  office_complete=$(sed -n 's/^complete=//p' <<< "$office_state")
+  live_office_linux_x64_sha256=$(sed -n 's/^linux_x64_sha256=//p' <<< "$office_state")
+  live_office_linux_arm64_sha256=$(sed -n 's/^linux_arm64_sha256=//p' <<< "$office_state")
+  [[ "$office_complete" = true || "$office_complete" = false ]] || die "Unexpected office engine index state '$office_complete'."
+  if [ "$office_complete" = true ]; then
+    [[ "$live_office_linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-x64 sha256 '$live_office_linux_x64_sha256' from office engine index."
+    [[ "$live_office_linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-arm64 sha256 '$live_office_linux_arm64_sha256' from office engine index."
+  fi
 fi
 
 reason=""

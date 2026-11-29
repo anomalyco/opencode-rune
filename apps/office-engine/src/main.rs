@@ -6,7 +6,7 @@ mod raster;
 mod worker;
 
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::mpsc;
 
@@ -77,15 +77,32 @@ fn self_check(path: Option<String>) {
 fn run_stdio() -> Result<(), String> {
     let (out_tx, out_rx) = mpsc::channel::<(Response, Vec<u8>)>();
 
-    // Dedicated stdout writer thread so document workers and rasterizer never block on I/O.
-    let writer = std::thread::Builder::new()
+    // Dedicated stdout writer thread. Handles oversized Copied replies cleanly and terminates the
+    // process on broken stdout so the host never hangs waiting for a dead writer.
+    std::thread::Builder::new()
         .name("office-stdout".into())
         .spawn(move || {
-            let stdout = std::io::stdout().lock();
+            let stdout = io::stdout().lock();
             let mut out = BufWriter::new(stdout);
             while let Ok((resp, payload)) = out_rx.recv() {
-                if write_frame(&mut out, &resp, &payload).is_err() {
-                    break;
+                match write_frame(&mut out, &resp, &payload) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        if let Response::Copied { doc_id, sheet, ticket, .. } = resp {
+                            let fallback = Response::Copied {
+                                doc_id,
+                                sheet,
+                                ticket,
+                                copy: Err("Selection is too large to copy".to_owned()),
+                            };
+                            if write_frame(&mut out, &fallback, &[]).is_err() {
+                                std::process::exit(1);
+                            }
+                        } else {
+                            eprintln!("opencode-office-engine: dropped oversized response: {e}");
+                        }
+                    }
+                    Err(_) => std::process::exit(1),
                 }
             }
         })
@@ -97,7 +114,7 @@ fn run_stdio() -> Result<(), String> {
         .send((Response::Hello { protocol: PROTOCOL_VERSION, engine_version: ENGINE_VERSION.to_owned() }, Vec::new()))
         .map_err(|_| "stdout writer closed before hello".to_owned())?;
 
-    let stdin = std::io::stdin().lock();
+    let stdin = io::stdin().lock();
     let mut reader = BufReader::new(stdin);
     let mut docs: HashMap<u64, DocHandle> = HashMap::new();
 
@@ -110,7 +127,6 @@ fn run_stdio() -> Result<(), String> {
             }
         };
         let Some((req, payload)) = frame else {
-            // Clean EOF: host closed stdin.
             break;
         };
         match req {
@@ -163,9 +179,7 @@ fn run_stdio() -> Result<(), String> {
         }
     }
 
-    drop(docs);
-    drop(raster);
-    drop(out_tx);
-    writer.join().ok();
-    Ok(())
+    // Exit immediately once stdin closes or Shutdown arrives so in-flight GPU/parser threads
+    // never keep an orphan process alive.
+    std::process::exit(0);
 }

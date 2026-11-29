@@ -19,8 +19,8 @@ use super::sheet::state::{Ask, Grid, Read, UiEffect};
 /// Effect-slot marks of Office pages share this upper half; the lower half numbers the slot.
 const MARK_TAG: u32 = 0x4F46 << 16;
 
-/// Pages either side of the ones on screen that keep their bitmaps (Desktop's keptAround).
-const KEPT_AROUND: usize = 10;
+/// Pages either side of the visible viewport that keep their RGBA bitmaps in host RAM.
+const KEPT_AROUND: usize = 2;
 
 thread_local! {
     pub(super) static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
@@ -44,8 +44,16 @@ pub(super) enum Target {
     Sheet,
 }
 
+static NEXT_BITMAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_bitmap_seq() -> u64 {
+    NEXT_BITMAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One rendered page or sheet bitmap received from opencode-office-engine.
 pub struct Bitmap {
+    /// Monotonic sequence number so texture cache keys never suffer allocator pointer ABA reuse.
+    pub seq: u64,
     pub css_width: f64,
     pub css_height: f64,
     pub pixel_width: u32,
@@ -76,10 +84,7 @@ impl PageDraw {
     }
 
     pub fn version(&self) -> u64 {
-        match self {
-            PageDraw::Page(bmp) => Arc::as_ptr(bmp) as u64,
-            PageDraw::Sheet(frame) => Arc::as_ptr(frame) as u64,
-        }
+        self.bitmap().seq
     }
 }
 
@@ -182,6 +187,14 @@ pub fn now_serial() -> Option<f64> {
 /// placeholder document if the office engine must download first, so the view shows live download
 /// progress and retry controls).
 pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>, done: impl FnOnce(OpenAnswer) + 'static) {
+    if bytes.len() > office_protocol::MAX_BIN_BYTES {
+        done(OpenAnswer {
+            size,
+            document: None,
+            error: Some("This Office file is too large to preview.".to_owned()),
+        });
+        return;
+    }
     if let (Some(w), Ok(mut all)) = (waker, WAKERS.lock()) {
         all.push(w);
     }
@@ -394,12 +407,19 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) {
             open.bitmaps.clear();
             open.sheet.frame = None;
             open.sheet.asked = None;
+            if doc.kind == Kind::Spreadsheet && !open.sheets.is_empty() {
+                engine::send(Request::Layout { doc_id: id, sheet: open.sheet.index }, Vec::new());
+            }
+        }
+        (State::Open(_), Response::Failed { error, .. }) => {
+            eprintln!("office: document worker failed: {error}");
+            doc.state = State::RenderFailed(error);
         }
         (State::Open(open), Response::Page { page, ticket, css_width, css_height, pixel_width, pixel_height, .. }) => {
             if let Some(slot) = open.bitmaps.get_mut(&page)
                 && slot.ticket == ticket
             {
-                slot.bitmap = Some(Arc::new(Bitmap { css_width, css_height, pixel_width, pixel_height, rgba: payload }));
+                slot.bitmap = Some(Arc::new(Bitmap { seq: next_bitmap_seq(), css_width, css_height, pixel_width, pixel_height, rgba: payload }));
                 slot.failed = false;
             }
         }
@@ -433,7 +453,7 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) {
             if sheet == open.sheet.index && ticket == open.sheet.ticket =>
         {
             open.sheet.frame = Some(Arc::new(SheetFrame {
-                bitmap: Bitmap { css_width, css_height, pixel_width, pixel_height, rgba: payload },
+                bitmap: Bitmap { seq: next_bitmap_seq(), css_width, css_height, pixel_width, pixel_height, rgba: payload },
                 grid,
                 links,
                 viewport,
@@ -624,7 +644,7 @@ pub fn reopen_all() {
     REGISTRY.with_borrow_mut(|r| {
         let cjk_dir = super::cjk::pack_dir().map(|p| p.to_string_lossy().into_owned());
         for (id, doc) in &r.docs {
-            if matches!(doc.state, State::Open(_)) {
+            if doc.kind != Kind::Spreadsheet && matches!(doc.state, State::Open(_)) {
                 engine::send(Request::Reopen { doc_id: *id, cjk_dir: cjk_dir.clone(), now_serial: now_serial() }, Vec::new());
             }
         }

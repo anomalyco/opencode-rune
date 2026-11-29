@@ -94,7 +94,8 @@ impl OfficeCompositor {
         };
         gpu.targets.retain(|m, _| slots.iter().any(|(s, _)| s == m));
 
-        let max = f64::from(device.limits().max_texture_dimension_2d);
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let max = f64::from(max_dim);
         let blit = &gpu.blit;
         for (mark, rect) in &slots {
             let (w, h) = (f64::from(rect[2]).max(1.0), f64::from(rect[3]).max(1.0));
@@ -105,12 +106,17 @@ impl OfficeCompositor {
             let Some(draw) = registry::bitmap(*mark) else { continue };
             let bmp = draw.bitmap();
             registry::drawn_at(*mark, f64::from(want[0]) / bmp.css_width.max(1.0));
-            let size = [bmp.pixel_width.max(1), bmp.pixel_height.max(1)];
-            let version = draw.version();
-            if gpu.targets.get(mark).is_some_and(|t| t.size == size && t.version == version) {
+            let size = [bmp.pixel_width, bmp.pixel_height];
+            if size[0] == 0 || size[1] == 0 || size[0] > max_dim || size[1] > max_dim {
                 continue;
             }
-            if bmp.rgba.len() != (size[0] as usize) * (size[1] as usize) * 4 {
+            let Some(bytes_per_row) = size[0].checked_mul(4) else { continue };
+            let Some(expected_len) = (bytes_per_row as usize).checked_mul(size[1] as usize) else { continue };
+            if bmp.rgba.len() != expected_len {
+                continue;
+            }
+            let version = draw.version();
+            if gpu.targets.get(mark).is_some_and(|t| t.size == size && t.version == version) {
                 continue;
             }
             let existing = gpu.targets.remove(mark).filter(|t| t.size == size);
@@ -126,7 +132,7 @@ impl OfficeCompositor {
                     &bmp.rgba,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(size[0] * 4),
+                        bytes_per_row: Some(bytes_per_row),
                         rows_per_image: Some(size[1]),
                     },
                     wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
