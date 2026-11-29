@@ -21,9 +21,9 @@ pub const NEW_LINE_REVEAL: Knob = Knob::choice("New line reveal", &["Clip", "Gro
     .about("How streamed text shows each new line")
     .hints(&["Row clips its words as it opens", "Words come once the line is open", "Clip edge fades while it moves", "A line of room under the reply"]);
 /// The row taking a new line, as a spring's duration in milliseconds.
-pub const LINE_GROW: Knob = Knob::new("Line grow", 40.0, 240.0, 80.0).step(5.0).about("Milliseconds streaming text takes to open a line");
+pub const LINE_GROW: Knob = Knob::new("Line grow", 40.0, 240.0, 150.0).step(5.0).about("Milliseconds streaming text takes to open a line");
 /// Soft edge's fade, in points.
-pub const SOFT_EDGE: Knob = Knob::new("Soft edge", 2.0, 24.0, 8.0).step(1.0).about("Points the soft clip edge fades over");
+pub const SOFT_EDGE: Knob = Knob::new("Soft edge", 2.0, 32.0, 20.0).step(1.0).about("Points the soft clip edge fades over");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reveal {

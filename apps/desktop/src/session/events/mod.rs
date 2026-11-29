@@ -200,6 +200,22 @@ pub struct Done {
     pub project: bool,
 }
 
+/// A session-scoped live event that changes what the open timeline shows, its tail included: a
+/// step's words and tools, a run's start and end, a retry, a compaction, the inbox, a prompt, and
+/// the notices a turn records (`session.synthetic` among them). Nothing global — another
+/// project, a picker's list — opts a tail in.
+fn tail_event(ty: &str) -> bool {
+    ty.starts_with("session.text.")
+        || ty.starts_with("session.reasoning.")
+        || ty.starts_with("session.tool.")
+        || ty.starts_with("session.step.")
+        || ty.starts_with("session.execution.")
+        || ty.starts_with("session.compaction.")
+        || ty.starts_with("session.inbox.")
+        || matches!(ty, "session.retry.scheduled" | "session.user.message" | "session.prompted")
+        || opencode_kit::model::is_notice_event(ty)
+}
+
 impl App {
     /// A stream message into the server's copy, once (`windows::peer::heard`).
     pub(crate) fn apply_shared(&mut self, m: Incoming) -> Heard {
@@ -227,27 +243,37 @@ impl App {
     }
 
     /// Only live deliveries opt in, never a history page, replay on open, or reconnect read.
-    pub(crate) fn live_event(&mut self, ty: String, data: Value) -> bool {
+    pub(crate) fn live_event(&mut self, ty: String, data: Value, tx: &mut Tx) -> bool {
         let Heard::Event(e) = self.apply_shared(Incoming::Event { ty, data }) else { return false };
-        self.react_live(&e)
+        self.react_live(&e, tx)
     }
 
-    pub(crate) fn react_live(&mut self, e: &StreamEvent) -> bool {
+    pub(crate) fn react_live(&mut self, e: &StreamEvent, tx: &mut Tx) -> bool {
         let ty = e.ty.as_str();
         if !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Page)
             && let Some(id) = e.data["sessionID"].as_str()
             && self.showing_here(id)
         {
+            // Opt Smooth timeline commits into motion when they open the queued-prompt tray, start
+            // a new streamed text block (linear reveal mask), or update tool-call counts (rolling
+            // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise.
+            let smooth = session_view::TimelineHost::smooth_timeline(self);
+            let item = &e.data["item"];
+            let animate = smooth
+                && ((ty == "session.inbox.enqueued" && e.done.inbox && !e.done.transcript && item["type"] == "user" && item["delivery"] == "queue")
+                    || (ty == "session.text.delta" && e.done.transcript && self.opens_text_block(id, &e.data))
+                    || (e.done.transcript
+                        && matches!(ty, "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
+            if animate {
+                tx.animated();
+            }
             // A queued delivery leaves the tray for the transcript: its row takes the tray's room.
-            let from = if self.settings.smooth_timeline && e.done.queued_delivery {
+            let from = if smooth && e.done.queued_delivery {
                 e.data["inboxID"].as_str().map(|id| format!("u-{id}"))
             } else {
                 None
             };
-            let live = (e.done.transcript || e.done.inbox)
-                && (ty.starts_with("session.text.") || ty.starts_with("session.reasoning.") || ty.starts_with("session.tool.")
-                    || matches!(ty, "session.synthetic" | "session.user.message" | "session.prompted" | "session.inbox.delivered")
-                    || (ty == "session.inbox.enqueued" && self.waiting_finish(id, &e.data)));
+            let live = (e.done.transcript || e.done.inbox || e.done.status) && tail_event(ty);
             let is_none = !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Live { .. } | TailChange::Page);
             if from.is_some() || (live && is_none) {
                 let route = (*self.route).clone();
@@ -257,18 +283,57 @@ impl App {
         self.react(e)
     }
 
+    /// Whether the text delta `data` in session `sid`, already applied, starts a block of its
+    /// part or completes a line inside an open ```mermaid fence (so `rune-mermaid` draws each
+    /// new node and edge on instead of snapping on `Commit::Unprompted`).
+    fn opens_text_block(&self, sid: &str, data: &Value) -> bool {
+        use opencode_kit::model::{Message, Part};
+        let (Some(id), Some(delta)) = (data["assistantMessageID"].as_str(), data["delta"].as_str()) else { return false };
+        let Some(t) = self.transcripts.get(sid) else { return false };
+        let Some(Message::Assistant(a)) = t.messages.iter().rev().take(8).find(|m| m.id() == id) else { return false };
+        let last = a.parts.iter().rev().find_map(|p| match p {
+            Part::Text { text } => Some(text),
+            _ => None,
+        });
+        let Some(before) = last.and_then(|text| text.strip_suffix(delta)) else { return false };
+        if delta.contains('\n') && Self::in_mermaid_fence(before) {
+            return true;
+        }
+        if delta.trim().is_empty() {
+            return false;
+        }
+        before.trim().is_empty() || before.ends_with('\n') || delta.trim_end_matches('\n').contains('\n')
+    }
+
+    fn in_mermaid_fence(src: &str) -> bool {
+        let (mut open_mermaid, mut open_other) = (false, false);
+        for line in src.lines() {
+            let t = line.trim();
+            if t.starts_with("```") {
+                if open_mermaid || open_other {
+                    (open_mermaid, open_other) = (false, false);
+                } else if t.trim_start_matches('`').trim().eq_ignore_ascii_case("mermaid") {
+                    open_mermaid = true;
+                } else {
+                    open_other = true;
+                }
+            }
+        }
+        open_mermaid
+    }
+
     fn showing_here(&self, sid: &str) -> bool {
         matches!(&*self.route, Route::Session { server, id } if id == sid && *server == servers::runtime::current())
     }
 
-    fn waiting_finish(&self, sid: &str, data: &Value) -> bool {
-        use session_view::TimelineHost as _;
-        use session_view::detail::{Placement, notice_placement};
-        let Some(id) = data["inboxID"].as_str() else { return false };
-        self.session_revert(sid).is_none()
-            && self.inboxes.get(sid).is_some_and(|i| i.waiting_notices().any(|n| n.id == id
-                && matches!(n.kind, opencode_kit::model::NoticeKind::Finished(_) | opencode_kit::model::NoticeKind::Job { script: Some(_), .. })
-                && notice_placement(n, &self.timeline_detail()) != Placement::Hidden))
+    /// The shown session's tail changes without a stream event: Stop turns a run's actions back
+    /// to Send, and a resumed run turns them around again. Opt the tail in as a stream event does,
+    /// so the resized row glides on its springs instead of snapping.
+    pub(crate) fn tail_moves(&mut self, sid: &str) {
+        if !self.showing_here(sid) { return; }
+        if matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Live { .. } | TailChange::Page) { return; }
+        let route = (*self.route).clone();
+        *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from: None };
     }
 
     pub(crate) fn tail_page(&mut self, sid: &str) {
@@ -286,7 +351,9 @@ impl App {
             tx.grow_visible_tail(stack);
             return;
         }
-        if let Some(from) = from { tx.grow_visible_tail_from(stack.clone(), from, "dock/queue-room"); }
+        // The tray's room is keyed inside the composer's region: the handoff names both, or
+        // Rune's key path finds no such panel and the row grows against a snapping viewport.
+        if let Some(from) = from { tx.grow_visible_tail_from(stack.clone(), from, "composer-dock/queue-room"); }
         tx.grow_visible_tail_with_ink(stack);
     }
 
