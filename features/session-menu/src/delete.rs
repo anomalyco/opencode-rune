@@ -230,6 +230,7 @@ fn dispatch(host: &mut dyn SessionMenuHost, event: Event, tx: &mut Tx) {
                         sessions.retain(|s| !ids.contains(&s.id));
                     }
                 });
+                host.on_sessions_hidden(&server, &ids, tx);
             }
             Effect::Defer { server, session, hidden } => {
                 host.offer_delete_undo(opencode_i18n::t!("rune.undo.sessionDeleted"), server, session, hidden);

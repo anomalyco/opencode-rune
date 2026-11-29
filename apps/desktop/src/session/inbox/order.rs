@@ -187,10 +187,7 @@ impl App {
             return None;
         }
         let (shown_key, shown_keys) = self.sidebar_inbox.shown.as_ref()?;
-        let is_gone = |k: &str| {
-            let (s, id) = self.inbox_target(k);
-            s == *server && gone.iter().any(|g| g == &id)
-        };
+        let is_gone = |k: &str| gone.iter().any(|g| crate::tabs::session_uid(server, g) == k);
         if !is_gone(shown_key) {
             return None;
         }

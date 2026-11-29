@@ -306,6 +306,11 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     /// Snapshots the inbox's visible row order before a delete hides or removes sessions
     /// (`packages/app/src/shell/titlebar/inbox.tsx:212-248`, `opencode#66558`).
     fn record_inbox_shown(&mut self) {}
+    /// Navigates away from hidden sessions in Inbox layout when a confirmed delete hides the open
+    /// session before the undo toast expires (`Effect::Hide`).
+    fn on_sessions_hidden(&mut self, server: &ServerKey, gone: &[String], tx: &mut Tx) {
+        let _ = (server, gone, tx);
+    }
     /// Cleans up tabs, navigation history, closed tabs, and active route after `server` confirms
     /// sessions `gone` were deleted (the session list itself has already been pruned).
     fn on_sessions_removed(&mut self, server: &ServerKey, gone: &[String], tx: &mut Tx) {

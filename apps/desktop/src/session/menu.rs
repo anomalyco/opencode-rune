@@ -297,6 +297,24 @@ impl SessionMenuHost for App {
         App::record_inbox_shown(self);
     }
 
+    fn on_sessions_hidden(&mut self, server: &ServerKey, gone: &[String], tx: &mut Tx) {
+        if self.tab_layout() != crate::layout_state::TabLayout::Inbox {
+            return;
+        }
+        let open_gone = matches!(
+            &*self.route,
+            Route::Session { id: open, server: on }
+                if on == server && (gone.contains(open) || gone.iter().any(|g| g == self.root_of(open)))
+        );
+        if open_gone {
+            if let Some(next) = self.pick_inbox_successor(server, gone) {
+                self.open_inbox_session(&next, tx);
+            } else {
+                self.go_home(tx);
+            }
+        }
+    }
+
     fn on_sessions_removed(&mut self, server: &ServerKey, gone: &[String], tx: &mut Tx) {
         for sid in gone {
             self.close_browser_tabs_for_session(sid);
