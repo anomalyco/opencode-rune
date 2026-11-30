@@ -373,10 +373,14 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // One shape whether the foot holds anything or not: a plugin filling its slot at idle (after
     // the first frames) mustn't move the window's tree under a new path, which mounts every
     // element afresh and puts each scroll view back on its start or end.
+    // Floating windows have rounded outer corners on Linux; maximized and full-screen windows stay flush.
+    let corner_radius = if cfg!(target_os = "linux") && !cx.is_maximized() && !cx.is_full_screen() { 12.0 } else { 0.0 };
     let window = col()
         .key("window-column")
         .w_full()
         .h_full()
+        .radius(corner_radius)
+        .clip_rounded(corner_radius)
         .fill(p.bg_deep)
         .child(el().key("window-main").w_full().grow(1.0).min_h(0.0).child(root))
         .children((!bottom.is_empty()).then(|| col().key("plugin-window-bottom").w_full().children(bottom)))
