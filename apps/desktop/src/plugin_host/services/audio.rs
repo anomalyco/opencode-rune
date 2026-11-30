@@ -1,5 +1,4 @@
-//! `Audio` service: cross-platform OS text-to-speech synthesis, audio clip playback, and
-//! clipboard image reads into the plugin's `Images` store.
+//! `Audio` service: cross-platform OS text-to-speech synthesis and audio clip playback.
 
 use std::rc::Rc;
 
@@ -9,26 +8,27 @@ use rune_luau::{Completer, Data, Host};
 
 use super::video::{ResolvedMedia, resolve_media};
 use super::{async_method, method, with_app};
-use crate::plugin_host::cx::{self, Request};
+use crate::plugin_host::cx;
 use crate::plugin_host::plugin::Half;
 use crate::plugin_host::vm::Vmx;
 
 pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     async_method(lua, vmx, t, "SpeakAsync", "Audio.SpeakAsync")?;
-    method(lua, t, "StopSpeaking", |_, ()| {
+    let plugin = vmx.half.id.clone();
+    method(lua, t, "StopSpeaking", move |_, ()| {
         with_app("Audio:StopSpeaking", |app| {
-            app.plugins.shared.audio.borrow_mut().stop_speaking();
+            app.plugins.shared.audio.borrow_mut().stop_speaking(&plugin);
             Ok(())
         })
     })?;
     async_method(lua, vmx, t, "PlayFileAsync", "Audio.PlayFileAsync")?;
-    method(lua, t, "Stop", |_, ()| {
+    let plugin = vmx.half.id.clone();
+    method(lua, t, "Stop", move |_, ()| {
         with_app("Audio:Stop", |app| {
-            app.plugins.shared.audio.borrow_mut().stop();
+            app.plugins.shared.audio.borrow_mut().stop(&plugin);
             Ok(())
         })
-    })?;
-    async_method(lua, vmx, t, "ClipboardImageAsync", "Audio.ClipboardImageAsync")
+    })
 }
 
 pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
@@ -41,12 +41,11 @@ pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
     t.raw_set(
         "Audio.PlayFileAsync",
         host.async_function("Audio:PlayFileAsync", move |lua, a, done| play_file(lua, a, done, &play_half))?,
-    )?;
-    let clip_half = half.clone();
-    t.raw_set(
-        "Audio.ClipboardImageAsync",
-        host.async_function("Audio:ClipboardImageAsync", move |_, _, done| clipboard_image(done, &clip_half))?,
     )
+}
+
+fn current_vm(lua: &Lua, half: &Rc<Half>) -> Option<u64> {
+    lua.app_data_ref::<Rc<Vmx>>().map(|v| v.vm.get()).or_else(|| half.adopted_vm.get())
 }
 
 fn speak(lua: &Lua, a: MultiValue, done: Completer, half: &Rc<Half>) -> mlua::Result<()> {
@@ -60,7 +59,7 @@ fn speak(lua: &Lua, a: MultiValue, done: Completer, half: &Rc<Half>) -> mlua::Re
         rate = data.get("rate").as_f64();
     }
     let plugin = half.id.clone();
-    let vm = half.adopted_vm.get();
+    let vm = current_vm(lua, half);
     cx::with_app(|app| {
         app.plugins.shared.audio.borrow_mut().speak(&plugin, vm, text, voice, rate, done);
     })
@@ -75,15 +74,16 @@ fn play_file(lua: &Lua, a: MultiValue, done: Completer, half: &Rc<Half>) -> mlua
         && !opts.is_nil()
     {
         let data = Data::from_lua(opts, lua)?;
-        if let Some(v) = data.get("volume").as_f64() {
+        if let Some(v) = data.get("volume").as_f64().filter(|v| v.is_finite()) {
             volume = (v as f32).clamp(0.0, 1.0);
         }
     }
     let plugin = half.id.clone();
-    let vm = half.adopted_vm.get();
+    let vm = current_vm(lua, half);
     cx::with_app(|app| {
         let source = match resolve_media(app, &plugin, &src) {
             ResolvedMedia::Url(u) => AudioSource::Url(u),
+            #[cfg(not(target_arch = "wasm32"))]
             ResolvedMedia::File(p) => AudioSource::File(p),
             #[cfg(not(target_arch = "wasm32"))]
             ResolvedMedia::AuthServer { server, path, ext } => AudioSource::AuthServer { server, path, ext },
@@ -92,13 +92,5 @@ fn play_file(lua: &Lua, a: MultiValue, done: Completer, half: &Rc<Half>) -> mlua
         app.plugins.shared.audio.borrow_mut().play_file(&plugin, vm, source, volume, done);
     })
     .ok_or_else(|| mlua::Error::runtime("Audio:PlayFileAsync needs a window"))?;
-    Ok(())
-}
-
-fn clipboard_image(done: Completer, half: &Rc<Half>) -> mlua::Result<()> {
-    if cx::with_app(|_| ()).is_none() {
-        return Err(mlua::Error::runtime("Audio:ClipboardImageAsync needs a window"));
-    }
-    cx::ask(&half.id, Request::ReadClipboardImage { done });
     Ok(())
 }

@@ -378,10 +378,12 @@ export type UiEvent = {
     width: number?,
     --- Surface height in logical points.
     height: number?,
-    --- Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `none`).
+    --- Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`).
     button: string?,
-    --- Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward).
+    --- Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other).
     buttons: number?,
+    --- True when the surface pointer/scroll point falls inside the fitted image content rect.
+    inside: boolean?,
     --- Control key was held.
     ctrl: boolean?,
     --- Meta (Command on macOS, Super/Win elsewhere) was held.
@@ -1252,21 +1254,25 @@ export type UiVideoProps = {
 
 --- Pointer event delivered by `ui.surface` (`onPointerDown`, `onPointerMove`, `onPointerUp`).
 export type SurfacePointerEvent = {
+    --- `pointer-down`, `pointer-move`, or `pointer-up`.
+    kind: UiEventKind,
     --- Pointer x in logical element points.
     x: number,
     --- Pointer y in logical element points.
     y: number,
-    --- Normalized horizontal coordinate in `[0, 1]`.
+    --- Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect.
     nx: number,
-    --- Normalized vertical coordinate in `[0, 1]`.
+    --- Normalized vertical coordinate in `[0, 1]` within the fitted image content rect.
     ny: number,
+    --- True when the point falls inside the fitted image content rect (false in letterbox margins).
+    inside: boolean,
     --- Surface width in logical points.
     width: number,
     --- Surface height in logical points.
     height: number,
-    --- Button name (`left`, `right`, `middle`, `back`, `forward`, `none`).
+    --- Button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`).
     button: string,
-    --- Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward).
+    --- Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other).
     buttons: number,
     --- Shift was held.
     shift: boolean,
@@ -1276,18 +1282,24 @@ export type SurfacePointerEvent = {
     alt: boolean,
     --- Meta (Command on macOS, Super/Win elsewhere) was held.
     meta: boolean,
+    --- The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held.
+    mod: boolean,
 }
 
 --- Wheel or trackpad scroll event delivered by `ui.surface` (`onScroll`).
 export type SurfaceScrollEvent = {
+    --- `scroll`.
+    kind: UiEventKind,
     --- Pointer x in logical element points.
     x: number,
     --- Pointer y in logical element points.
     y: number,
-    --- Normalized horizontal coordinate in `[0, 1]`.
+    --- Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect.
     nx: number,
-    --- Normalized vertical coordinate in `[0, 1]`.
+    --- Normalized vertical coordinate in `[0, 1]` within the fitted image content rect.
     ny: number,
+    --- True when the point falls inside the fitted image content rect.
+    inside: boolean,
     --- Surface width in logical points.
     width: number,
     --- Surface height in logical points.
@@ -1306,10 +1318,14 @@ export type SurfaceScrollEvent = {
     alt: boolean,
     --- Meta (Command on macOS, Super/Win elsewhere) was held.
     meta: boolean,
+    --- The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held.
+    mod: boolean,
 }
 
 --- Keyboard event delivered by `ui.surface` (`onKeyDown`, `onKeyUp`).
 export type SurfaceKeyEvent = {
+    --- `key-down` or `key-up`.
+    kind: UiEventKind,
     --- Logical key name (e.g. `Enter`, `ArrowUp`, `Escape`, `a`, ` `).
     key: string,
     --- Inserted text for printable keys, if any.
@@ -1322,6 +1338,8 @@ export type SurfaceKeyEvent = {
     alt: boolean,
     --- Meta (Command on macOS, Super/Win elsewhere) was held.
     meta: boolean,
+    --- The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held.
+    mod: boolean,
 }
 
 --- `ui.surface` props: an interactive GPU media/framebuffer surface for live `Images:UpdateRgba` streams, simulators, VNC clients, and custom canvases.
@@ -6246,6 +6264,8 @@ export type AppService = {
 export type SystemService = {
     --- Puts text on the clipboard.
     CopyText: (self: SystemService, text: string) -> (),
+    --- Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image. Window half only. Yields: call it from a handler, a task or a signal callback.
+    ClipboardImageAsync: (self: SystemService) -> ClipboardImageResult?,
     --- Opens a URL in the system's browser.
     OpenExternal: (self: SystemService, url: string) -> (),
     --- Shows a path in the system's file manager.
@@ -6448,8 +6468,8 @@ export type ImagesService = {
 
 --- Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads. The window half only: `ctx:GetService("Video")`.
 export type VideoService = {
-    --- Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle.
-    Open: (self: VideoService, src: string, opts: VideoOpenOptions?) -> VideoId,
+    --- Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle, or nil when the per-plugin handle cap is reached.
+    Open: (self: VideoService, src: string, opts: VideoOpenOptions?) -> VideoId?,
     --- Starts or resumes playback.
     Play: (self: VideoService, video: VideoId) -> (),
     --- Pauses playback.
@@ -6470,18 +6490,16 @@ export type VideoService = {
     Changed: Signal<VideoId>,
 }
 
---- Audio clip playback, cross-platform system text-to-speech synthesis, and clipboard image reads. The window half only: `ctx:GetService("Audio")`.
+--- Audio clip playback and cross-platform system text-to-speech synthesis. The window half only: `ctx:GetService("Audio")`.
 export type AudioService = {
     --- Speaks `text` using the OS speech synthesizer (macOS `say`, Windows `System.Speech`, Linux `spd-say`/`espeak-ng`). Cancels any prior utterance. Returns true if speech completed, false if cancelled or unavailable. Yields: call it from a handler, a task or a signal callback.
     SpeakAsync: (self: AudioService, text: string, opts: AudioSpeakOptions?) -> boolean,
-    --- Immediately stops any in-progress speech utterance.
+    --- Immediately stops any in-progress speech utterance started by this plugin.
     StopSpeaking: (self: AudioService) -> (),
     --- Plays an audio clip from an `http:`/`https:` URL, server path, plugin-relative file, or workspace-confined file until it ends or is stopped. Returns true if playback completed. Yields: call it from a handler, a task or a signal callback.
     PlayFileAsync: (self: AudioService, src: string, opts: AudioPlayOptions?) -> boolean,
-    --- Immediately stops any active audio clip playback.
+    --- Immediately stops any active audio clip playback started by this plugin.
     Stop: (self: AudioService) -> (),
-    --- Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image. Yields: call it from a handler, a task or a signal callback.
-    ClipboardImageAsync: (self: AudioService) -> ClipboardImageResult?,
 }
 
 --- The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format. Both halves: `ctx:GetService("I18n")`.

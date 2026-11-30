@@ -193,7 +193,7 @@ string_enum! {
         Images = "Images",
         /// Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads.
         Video = "Video",
-        /// Audio clip playback, cross-platform system text-to-speech synthesis, and clipboard image reads.
+        /// Audio clip playback and cross-platform system text-to-speech synthesis.
         Audio = "Audio",
         /// The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.
         I18n = "I18n",
@@ -263,7 +263,7 @@ impl ServiceName {
             Self::Commands => &["Run", "Keybind"],
             Self::Theme => &["Current", "IsDark", "Resolve", "Font", "Changed"],
             Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "LocaleChanged"],
-            Self::System => &["CopyText", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId"],
+            Self::System => &["CopyText", "ClipboardImageAsync", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId"],
             Self::Notifications => &["Notify"],
             Self::Workspace => &["ReadFileAsync", "SaveDownloadAsync", "OpenDocument", "OpenTree", "OpenInApps", "OpenIn", "Relative", "OpenFile", "FileChanged"],
             Self::Diff => &["Open", "Mode", "SetMode"],
@@ -278,7 +278,7 @@ impl ServiceName {
             Self::Askpass => &["Listen"],
             Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
             Self::Video => &["Open", "Play", "Pause", "Seek", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
-            Self::Audio => &["SpeakAsync", "StopSpeaking", "PlayFileAsync", "Stop", "ClipboardImageAsync"],
+            Self::Audio => &["SpeakAsync", "StopSpeaking", "PlayFileAsync", "Stop"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
         }
     }

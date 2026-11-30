@@ -181,8 +181,10 @@ pub enum Dep {
     Image(Rc<str>, u32),
     /// Whether a plugin's inline video (`ui.video` with `src`) can play, by its source string.
     Video(Rc<str>, String),
-    /// A managed plugin video handle's playback state and metadata (`Video:State`, `ui.video`).
+    /// A managed plugin video handle's discrete playback state and metadata (`Video:State`, `ui.video`).
     VideoHandle(Rc<str>, u32),
+    /// A managed plugin video handle's 4 Hz controls time tick (only read by `ui.video({ controls = true })`).
+    VideoControls(Rc<str>, u32),
     /// The active composer's visibility, workspace folder and selected model (`Composer`).
     Composer,
 }

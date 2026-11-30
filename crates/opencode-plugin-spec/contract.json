@@ -510,8 +510,9 @@
       { "name": "ny", "type": "number?", "since": "1.14", "doc": "Normalized vertical surface coordinate in `[0, 1]`." },
       { "name": "width", "type": "number?", "since": "1.14", "doc": "Surface width in logical points." },
       { "name": "height", "type": "number?", "since": "1.14", "doc": "Surface height in logical points." },
-      { "name": "button", "type": "string?", "since": "1.14", "doc": "Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `none`)." },
-      { "name": "buttons", "type": "integer?", "since": "1.14", "doc": "Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward)." },
+      { "name": "button", "type": "string?", "since": "1.14", "doc": "Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`)." },
+      { "name": "buttons", "type": "integer?", "since": "1.14", "doc": "Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other)." },
+      { "name": "inside", "type": "boolean?", "since": "1.14", "doc": "True when the surface pointer/scroll point falls inside the fitted image content rect." },
       { "name": "ctrl", "type": "boolean?", "since": "1.14", "doc": "Control key was held." },
       { "name": "meta", "type": "boolean?", "since": "1.14", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." },
       { "name": "dx", "type": "number?", "since": "1.14", "doc": "Horizontal scroll delta in logical points." },
@@ -662,24 +663,29 @@
       { "name": "poster", "type": "string?", "since": "1.14", "doc": "Optional poster image source (`Images:Load`) shown until the video renders or if it fails." }
     ] },
     { "name": "SurfacePointerEvent", "kind": "record", "doc": "Pointer event delivered by `ui.surface` (`onPointerDown`, `onPointerMove`, `onPointerUp`).", "fields": [
+      { "name": "kind", "type": "UiEventKind", "doc": "`pointer-down`, `pointer-move`, or `pointer-up`." },
       { "name": "x", "type": "number", "doc": "Pointer x in logical element points." },
       { "name": "y", "type": "number", "doc": "Pointer y in logical element points." },
-      { "name": "nx", "type": "number", "doc": "Normalized horizontal coordinate in `[0, 1]`." },
-      { "name": "ny", "type": "number", "doc": "Normalized vertical coordinate in `[0, 1]`." },
+      { "name": "nx", "type": "number", "doc": "Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect." },
+      { "name": "ny", "type": "number", "doc": "Normalized vertical coordinate in `[0, 1]` within the fitted image content rect." },
+      { "name": "inside", "type": "boolean", "doc": "True when the point falls inside the fitted image content rect (false in letterbox margins)." },
       { "name": "width", "type": "number", "doc": "Surface width in logical points." },
       { "name": "height", "type": "number", "doc": "Surface height in logical points." },
-      { "name": "button", "type": "string", "doc": "Button name (`left`, `right`, `middle`, `back`, `forward`, `none`)." },
-      { "name": "buttons", "type": "integer", "doc": "Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward)." },
+      { "name": "button", "type": "string", "doc": "Button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`)." },
+      { "name": "buttons", "type": "integer", "doc": "Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other)." },
       { "name": "shift", "type": "boolean", "doc": "Shift was held." },
       { "name": "ctrl", "type": "boolean", "doc": "Control was held." },
       { "name": "alt", "type": "boolean", "doc": "Alt (Option) was held." },
-      { "name": "meta", "type": "boolean", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." }
+      { "name": "meta", "type": "boolean", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." },
+      { "name": "mod", "type": "boolean", "doc": "The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held." }
     ] },
     { "name": "SurfaceScrollEvent", "kind": "record", "doc": "Wheel or trackpad scroll event delivered by `ui.surface` (`onScroll`).", "fields": [
+      { "name": "kind", "type": "UiEventKind", "doc": "`scroll`." },
       { "name": "x", "type": "number", "doc": "Pointer x in logical element points." },
       { "name": "y", "type": "number", "doc": "Pointer y in logical element points." },
-      { "name": "nx", "type": "number", "doc": "Normalized horizontal coordinate in `[0, 1]`." },
-      { "name": "ny", "type": "number", "doc": "Normalized vertical coordinate in `[0, 1]`." },
+      { "name": "nx", "type": "number", "doc": "Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect." },
+      { "name": "ny", "type": "number", "doc": "Normalized vertical coordinate in `[0, 1]` within the fitted image content rect." },
+      { "name": "inside", "type": "boolean", "doc": "True when the point falls inside the fitted image content rect." },
       { "name": "width", "type": "number", "doc": "Surface width in logical points." },
       { "name": "height", "type": "number", "doc": "Surface height in logical points." },
       { "name": "dx", "type": "number", "doc": "Horizontal scroll delta in logical points." },
@@ -688,15 +694,18 @@
       { "name": "shift", "type": "boolean", "doc": "Shift was held." },
       { "name": "ctrl", "type": "boolean", "doc": "Control was held." },
       { "name": "alt", "type": "boolean", "doc": "Alt (Option) was held." },
-      { "name": "meta", "type": "boolean", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." }
+      { "name": "meta", "type": "boolean", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." },
+      { "name": "mod", "type": "boolean", "doc": "The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held." }
     ] },
     { "name": "SurfaceKeyEvent", "kind": "record", "doc": "Keyboard event delivered by `ui.surface` (`onKeyDown`, `onKeyUp`).", "fields": [
+      { "name": "kind", "type": "UiEventKind", "doc": "`key-down` or `key-up`." },
       { "name": "key", "type": "string", "doc": "Logical key name (e.g. `Enter`, `ArrowUp`, `Escape`, `a`, ` `)." },
       { "name": "text", "type": "string?", "doc": "Inserted text for printable keys, if any." },
       { "name": "shift", "type": "boolean", "doc": "Shift was held." },
       { "name": "ctrl", "type": "boolean", "doc": "Control was held." },
       { "name": "alt", "type": "boolean", "doc": "Alt (Option) was held." },
-      { "name": "meta", "type": "boolean", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." }
+      { "name": "meta", "type": "boolean", "doc": "Meta (Command on macOS, Super/Win elsewhere) was held." },
+      { "name": "mod", "type": "boolean", "doc": "The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held." }
     ] },
     { "name": "UiSurfaceProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.surface` props: an interactive GPU media/framebuffer surface for live `Images:UpdateRgba` streams, simulators, VNC clients, and custom canvases.", "fields": [
       { "name": "image", "type": "ImageId?", "since": "1.14", "doc": "An image or live surface ID from `Images` (`CreateSurface`, `FromRgba`, `Load`)." },
@@ -2003,6 +2012,7 @@
     ] },
     { "name": "System", "halves": ["window", "app"], "doc": "The clipboard, the system browser and file manager, and the clock.", "members": [
       { "name": "CopyText", "kind": "method", "sig": "(text: string) -> ()", "doc": "Puts text on the clipboard." },
+      { "name": "ClipboardImageAsync", "kind": "method", "since": "1.14", "yields": true, "halves": ["window"], "sig": "() -> ClipboardImageResult?", "doc": "Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image. Window half only." },
       { "name": "OpenExternal", "kind": "method", "sig": "(url: string) -> ()", "doc": "Opens a URL in the system's browser." },
       { "name": "Reveal", "kind": "method", "sig": "(path: string) -> ()", "doc": "Shows a path in the system's file manager." },
       { "name": "Now", "kind": "method", "sig": "() -> number", "doc": "The wall clock in milliseconds since the Unix epoch." },
@@ -2104,7 +2114,7 @@
       { "name": "Release", "kind": "method", "sig": "(image: ImageId) -> ()", "doc": "Frees an image once nothing draws it." }
     ] },
     { "name": "Video", "halves": ["window"], "since": "1.14", "doc": "Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads.", "members": [
-      { "name": "Open", "kind": "method", "since": "1.14", "sig": "(src: string, opts: VideoOpenOptions?) -> VideoId", "doc": "Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle." },
+      { "name": "Open", "kind": "method", "since": "1.14", "sig": "(src: string, opts: VideoOpenOptions?) -> VideoId?", "doc": "Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle, or nil when the per-plugin handle cap is reached." },
       { "name": "Play", "kind": "method", "since": "1.14", "sig": "(video: VideoId) -> ()", "doc": "Starts or resumes playback." },
       { "name": "Pause", "kind": "method", "since": "1.14", "sig": "(video: VideoId) -> ()", "doc": "Pauses playback." },
       { "name": "Seek", "kind": "method", "since": "1.14", "sig": "(video: VideoId, seconds: number) -> ()", "doc": "Seeks playback to `seconds`." },
@@ -2115,12 +2125,11 @@
       { "name": "Release", "kind": "method", "since": "1.14", "sig": "(video: VideoId) -> ()", "doc": "Stops and releases a video handle immediately." },
       { "name": "Changed", "kind": "signal", "since": "1.14", "payload": "VideoId", "doc": "Fires with the handle ID whenever an open video's playback state or metadata changes." }
     ] },
-    { "name": "Audio", "halves": ["window"], "since": "1.14", "doc": "Audio clip playback, cross-platform system text-to-speech synthesis, and clipboard image reads.", "members": [
+    { "name": "Audio", "halves": ["window"], "since": "1.14", "doc": "Audio clip playback and cross-platform system text-to-speech synthesis.", "members": [
       { "name": "SpeakAsync", "kind": "method", "since": "1.14", "yields": true, "sig": "(text: string, opts: AudioSpeakOptions?) -> boolean", "doc": "Speaks `text` using the OS speech synthesizer (macOS `say`, Windows `System.Speech`, Linux `spd-say`/`espeak-ng`). Cancels any prior utterance. Returns true if speech completed, false if cancelled or unavailable." },
-      { "name": "StopSpeaking", "kind": "method", "since": "1.14", "sig": "() -> ()", "doc": "Immediately stops any in-progress speech utterance." },
+      { "name": "StopSpeaking", "kind": "method", "since": "1.14", "sig": "() -> ()", "doc": "Immediately stops any in-progress speech utterance started by this plugin." },
       { "name": "PlayFileAsync", "kind": "method", "since": "1.14", "yields": true, "sig": "(src: string, opts: AudioPlayOptions?) -> boolean", "doc": "Plays an audio clip from an `http:`/`https:` URL, server path, plugin-relative file, or workspace-confined file until it ends or is stopped. Returns true if playback completed." },
-      { "name": "Stop", "kind": "method", "since": "1.14", "sig": "() -> ()", "doc": "Immediately stops any active audio clip playback." },
-      { "name": "ClipboardImageAsync", "kind": "method", "since": "1.14", "yields": true, "sig": "() -> ClipboardImageResult?", "doc": "Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image." }
+      { "name": "Stop", "kind": "method", "since": "1.14", "sig": "() -> ()", "doc": "Immediately stops any active audio clip playback started by this plugin." }
     ] },
     { "name": "I18n", "halves": ["window", "app"], "doc": "The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.", "members": [
       { "name": "T", "kind": "method", "sig": "(key: string, args: { [string]: any }?) -> string", "doc": "Message `key` in the interface language, else in `locales/en.json`, else the key itself. `{{name}}` placeholders take `args`, and a missing one reads empty. With a number `args.count`, the form `key.<category>` for the count's plural category is used when the catalog has it, else `key.other`, else `key`." },

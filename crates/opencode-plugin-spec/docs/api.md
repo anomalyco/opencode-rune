@@ -351,6 +351,7 @@ The clipboard, the system browser and file manager, and the clock. Halves: windo
 | Member | Type | Description |
 |---|---|---|
 | `:CopyText` | `(text: string) -> ()` | Puts text on the clipboard. |
+| `:ClipboardImageAsync` | `() -> ClipboardImageResult?` | Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image. Window half only. Yields. Since 1.14. |
 | `:OpenExternal` | `(url: string) -> ()` | Opens a URL in the system's browser. |
 | `:Reveal` | `(path: string) -> ()` | Shows a path in the system's file manager. |
 | `:Now` | `() -> number` | The wall clock in milliseconds since the Unix epoch. |
@@ -522,7 +523,7 @@ Native hardware-accelerated video playback controllers for `ui.video`. Handles a
 
 | Member | Type | Description |
 |---|---|---|
-| `:Open` | `(src: string, opts: VideoOpenOptions?) -> VideoId` | Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle. Since 1.14. |
+| `:Open` | `(src: string, opts: VideoOpenOptions?) -> VideoId?` | Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle, or nil when the per-plugin handle cap is reached. Since 1.14. |
 | `:Play` | `(video: VideoId) -> ()` | Starts or resumes playback. Since 1.14. |
 | `:Pause` | `(video: VideoId) -> ()` | Pauses playback. Since 1.14. |
 | `:Seek` | `(video: VideoId, seconds: number) -> ()` | Seeks playback to `seconds`. Since 1.14. |
@@ -535,15 +536,14 @@ Native hardware-accelerated video playback controllers for `ui.video`. Handles a
 
 ### Audio
 
-Audio clip playback, cross-platform system text-to-speech synthesis, and clipboard image reads. Halves: window. Since 1.14.
+Audio clip playback and cross-platform system text-to-speech synthesis. Halves: window. Since 1.14.
 
 | Member | Type | Description |
 |---|---|---|
 | `:SpeakAsync` | `(text: string, opts: AudioSpeakOptions?) -> boolean` | Speaks `text` using the OS speech synthesizer (macOS `say`, Windows `System.Speech`, Linux `spd-say`/`espeak-ng`). Cancels any prior utterance. Returns true if speech completed, false if cancelled or unavailable. Yields. Since 1.14. |
-| `:StopSpeaking` | `() -> ()` | Immediately stops any in-progress speech utterance. Since 1.14. |
+| `:StopSpeaking` | `() -> ()` | Immediately stops any in-progress speech utterance started by this plugin. Since 1.14. |
 | `:PlayFileAsync` | `(src: string, opts: AudioPlayOptions?) -> boolean` | Plays an audio clip from an `http:`/`https:` URL, server path, plugin-relative file, or workspace-confined file until it ends or is stopped. Returns true if playback completed. Yields. Since 1.14. |
-| `:Stop` | `() -> ()` | Immediately stops any active audio clip playback. Since 1.14. |
-| `:ClipboardImageAsync` | `() -> ClipboardImageResult?` | Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image. Yields. Since 1.14. |
+| `:Stop` | `() -> ()` | Immediately stops any active audio clip playback started by this plugin. Since 1.14. |
 
 ### I18n
 
@@ -1533,8 +1533,9 @@ What a handler receives.
 | `ny` | `number?` | Normalized vertical surface coordinate in `[0, 1]`. Since 1.14. |
 | `width` | `number?` | Surface width in logical points. Since 1.14. |
 | `height` | `number?` | Surface height in logical points. Since 1.14. |
-| `button` | `string?` | Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `none`). Since 1.14. |
-| `buttons` | `number?` | Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward). Since 1.14. |
+| `button` | `string?` | Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`). Since 1.14. |
+| `buttons` | `number?` | Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other). Since 1.14. |
+| `inside` | `boolean?` | True when the surface pointer/scroll point falls inside the fitted image content rect. Since 1.14. |
 | `ctrl` | `boolean?` | Control key was held. Since 1.14. |
 | `meta` | `boolean?` | Meta (Command on macOS, Super/Win elsewhere) was held. Since 1.14. |
 | `dx` | `number?` | Horizontal scroll delta in logical points. Since 1.14. |
@@ -1758,18 +1759,21 @@ Pointer event delivered by `ui.surface` (`onPointerDown`, `onPointerMove`, `onPo
 
 | Field | Type | Description |
 |---|---|---|
+| `kind` | `UiEventKind` | `pointer-down`, `pointer-move`, or `pointer-up`. |
 | `x` | `number` | Pointer x in logical element points. |
 | `y` | `number` | Pointer y in logical element points. |
-| `nx` | `number` | Normalized horizontal coordinate in `[0, 1]`. |
-| `ny` | `number` | Normalized vertical coordinate in `[0, 1]`. |
+| `nx` | `number` | Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect. |
+| `ny` | `number` | Normalized vertical coordinate in `[0, 1]` within the fitted image content rect. |
+| `inside` | `boolean` | True when the point falls inside the fitted image content rect (false in letterbox margins). |
 | `width` | `number` | Surface width in logical points. |
 | `height` | `number` | Surface height in logical points. |
-| `button` | `string` | Button name (`left`, `right`, `middle`, `back`, `forward`, `none`). |
-| `buttons` | `number` | Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward). |
+| `button` | `string` | Button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`). |
+| `buttons` | `number` | Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other). |
 | `shift` | `boolean` | Shift was held. |
 | `ctrl` | `boolean` | Control was held. |
 | `alt` | `boolean` | Alt (Option) was held. |
 | `meta` | `boolean` | Meta (Command on macOS, Super/Win elsewhere) was held. |
+| `mod` | `boolean` | The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held. |
 
 ### SurfaceScrollEvent
 
@@ -1777,10 +1781,12 @@ Wheel or trackpad scroll event delivered by `ui.surface` (`onScroll`).
 
 | Field | Type | Description |
 |---|---|---|
+| `kind` | `UiEventKind` | `scroll`. |
 | `x` | `number` | Pointer x in logical element points. |
 | `y` | `number` | Pointer y in logical element points. |
-| `nx` | `number` | Normalized horizontal coordinate in `[0, 1]`. |
-| `ny` | `number` | Normalized vertical coordinate in `[0, 1]`. |
+| `nx` | `number` | Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect. |
+| `ny` | `number` | Normalized vertical coordinate in `[0, 1]` within the fitted image content rect. |
+| `inside` | `boolean` | True when the point falls inside the fitted image content rect. |
 | `width` | `number` | Surface width in logical points. |
 | `height` | `number` | Surface height in logical points. |
 | `dx` | `number` | Horizontal scroll delta in logical points. |
@@ -1790,6 +1796,7 @@ Wheel or trackpad scroll event delivered by `ui.surface` (`onScroll`).
 | `ctrl` | `boolean` | Control was held. |
 | `alt` | `boolean` | Alt (Option) was held. |
 | `meta` | `boolean` | Meta (Command on macOS, Super/Win elsewhere) was held. |
+| `mod` | `boolean` | The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held. |
 
 ### SurfaceKeyEvent
 
@@ -1797,12 +1804,14 @@ Keyboard event delivered by `ui.surface` (`onKeyDown`, `onKeyUp`).
 
 | Field | Type | Description |
 |---|---|---|
+| `kind` | `UiEventKind` | `key-down` or `key-up`. |
 | `key` | `string` | Logical key name (e.g. `Enter`, `ArrowUp`, `Escape`, `a`, ` `). |
 | `text` | `string?` | Inserted text for printable keys, if any. |
 | `shift` | `boolean` | Shift was held. |
 | `ctrl` | `boolean` | Control was held. |
 | `alt` | `boolean` | Alt (Option) was held. |
 | `meta` | `boolean` | Meta (Command on macOS, Super/Win elsewhere) was held. |
+| `mod` | `boolean` | The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held. |
 
 ### UiSurfaceProps
 

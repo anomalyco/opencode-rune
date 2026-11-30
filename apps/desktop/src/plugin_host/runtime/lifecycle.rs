@@ -96,6 +96,7 @@ fn start_loaded(app: &mut App, i: usize) {
     let vm = script.vm_id();
     let adopted = half.adopt(vm);
     services::reap(&half, vm);
+    app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
@@ -200,6 +201,7 @@ fn stop(app: &mut App, i: usize, script: Script) {
     app.plugins.shared.images.borrow_mut().forget(&half.id);
     app.plugins.shared.videos.borrow_mut().forget(&half.id);
     app.plugins.shared.audio.borrow_mut().forget(&half.id);
+    app.plugins.shared.surface_sizes.borrow_mut().retain(|(p, _), _| p != &*half.id);
     crate::plugin_host::icons::clear_plugin(&half.id);
     app.plugins.overlay.close_for(&half.id);
     if app.plugins.dialog.as_ref().is_some_and(|d| d.plugin == half.id) {
@@ -283,6 +285,7 @@ fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>) {
     let id = app.plugins.list[i].manifest.id.clone();
     let half = app.plugins.list[i].half.clone();
     services::reap(&half, vm);
+    app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);

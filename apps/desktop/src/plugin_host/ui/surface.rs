@@ -1,11 +1,11 @@
 //! `ui.surface`: interactive GPU media/framebuffer surface for live `Images:UpdateRgba` streams
-//! (iOS Simulator, VNC, screen capture, custom renderers) with exact logical + normalized `[0..1]`
-//! pointer, scroll, and keyboard events.
+//! (iOS Simulator, VNC, screen capture, custom renderers) with exact logical + content-rect
+//! normalized `[0..1]` pointer, scroll, and keyboard events.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
-use rune::{Drag, El, Key, KeyEvent, Mods, Phase, PointerButton, PointerEvent, SurfaceFit, Transition, Tx, WheelEvent, el};
+use rune::{
+    Drag, El, Key, KeyEvent, MediaKey, Modifier, Mods, Phase, PointerButton, PointerEvent, SurfaceFit, Transition, Tx,
+    WheelEvent, el,
+};
 use rune_luau::{Data, NodeArgs};
 
 use crate::App;
@@ -13,12 +13,41 @@ use crate::plugin_host::cx::{self, Dep};
 use crate::plugin_host::images::load::Load;
 use crate::plugin_host::services::images::load_src;
 
-fn norm(pos: f32, extent: f32) -> f64 {
-    if extent > 0.0 && pos.is_finite() {
-        f64::from((pos / extent).clamp(0.0, 1.0))
-    } else {
-        0.0
+#[derive(Clone, Copy)]
+enum FitMode {
+    Contain,
+    Cover,
+    Fill,
+}
+
+/// Computes `(nx, ny, inside)` against the fitted image content rect inside a `[w, h]` box.
+fn map_content_coords(x: f32, y: f32, w: f32, h: f32, image_size: Option<[u32; 2]>, fit: FitMode) -> (f64, f64, bool) {
+    if w <= 0.0 || h <= 0.0 || !x.is_finite() || !y.is_finite() {
+        return (0.0, 0.0, false);
     }
+    let (ox, oy, dw, dh) = match (fit, image_size) {
+        (FitMode::Fill, _) | (_, None) => (0.0, 0.0, w, h),
+        (FitMode::Contain, Some([iw, ih])) if iw > 0 && ih > 0 => {
+            let (iw, ih) = (iw as f32, ih as f32);
+            let scale = (w / iw).min(h / ih);
+            let (dw, dh) = (iw * scale, ih * scale);
+            ((w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
+        }
+        (FitMode::Cover, Some([iw, ih])) if iw > 0 && ih > 0 => {
+            let (iw, ih) = (iw as f32, ih as f32);
+            let scale = (w / iw).max(h / ih);
+            let (dw, dh) = (iw * scale, ih * scale);
+            ((w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
+        }
+        _ => (0.0, 0.0, w, h),
+    };
+    if dw <= 0.0 || dh <= 0.0 {
+        return (0.0, 0.0, false);
+    }
+    let raw_nx = (x - ox) / dw;
+    let raw_ny = (y - oy) / dh;
+    let inside = (0.0..=1.0).contains(&raw_nx) && (0.0..=1.0).contains(&raw_ny) && (0.0..=w).contains(&x) && (0.0..=h).contains(&y);
+    (f64::from(raw_nx.clamp(0.0, 1.0)), f64::from(raw_ny.clamp(0.0, 1.0)), inside)
 }
 
 fn button_info(button: PointerButton) -> (&'static str, i64) {
@@ -32,22 +61,27 @@ fn button_info(button: PointerButton) -> (&'static str, i64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pointer_fields(
     kind: &'static str,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+    image_size: Option<[u32; 2]>,
+    fit: FitMode,
     button: &'static str,
     buttons: i64,
     mods: Mods,
 ) -> Vec<(&'static str, Data)> {
+    let (nx, ny, inside) = map_content_coords(x, y, w, h, image_size, fit);
     vec![
         ("kind", Data::String(kind.into())),
         ("x", Data::Number(f64::from(x))),
         ("y", Data::Number(f64::from(y))),
-        ("nx", Data::Number(norm(x, w))),
-        ("ny", Data::Number(norm(y, h))),
+        ("nx", Data::Number(nx)),
+        ("ny", Data::Number(ny)),
+        ("inside", Data::Bool(inside)),
         ("width", Data::Number(f64::from(w))),
         ("height", Data::Number(f64::from(h))),
         ("button", Data::String(button.into())),
@@ -60,14 +94,16 @@ fn pointer_fields(
     ]
 }
 
-fn scroll_fields(ev: WheelEvent, size: [f32; 2]) -> Vec<(&'static str, Data)> {
+fn scroll_fields(ev: WheelEvent, size: [f32; 2], image_size: Option<[u32; 2]>, fit: FitMode) -> Vec<(&'static str, Data)> {
     let [w, h] = size;
+    let (nx, ny, inside) = map_content_coords(ev.x, ev.y, w, h, image_size, fit);
     vec![
         ("kind", Data::String("scroll".into())),
         ("x", Data::Number(f64::from(ev.x))),
         ("y", Data::Number(f64::from(ev.y))),
-        ("nx", Data::Number(norm(ev.x, w))),
-        ("ny", Data::Number(norm(ev.y, h))),
+        ("nx", Data::Number(nx)),
+        ("ny", Data::Number(ny)),
+        ("inside", Data::Bool(inside)),
         ("width", Data::Number(f64::from(w))),
         ("height", Data::Number(f64::from(h))),
         ("dx", Data::Number(f64::from(ev.dx))),
@@ -79,6 +115,31 @@ fn scroll_fields(ev: WheelEvent, size: [f32; 2]) -> Vec<(&'static str, Data)> {
         ("meta", Data::Bool(ev.mods.logo)),
         ("mod", Data::Bool(ev.mods.cmd)),
     ]
+}
+
+fn modifier_name(m: Modifier) -> &'static str {
+    match m {
+        Modifier::ShiftLeft | Modifier::ShiftRight => "Shift",
+        Modifier::ControlLeft | Modifier::ControlRight => "Control",
+        Modifier::AltLeft | Modifier::AltRight => "Alt",
+        Modifier::SuperLeft | Modifier::SuperRight => "Meta",
+        Modifier::Fn => "Fn",
+        _ => "Unidentified",
+    }
+}
+
+fn media_key_name(m: MediaKey) -> &'static str {
+    match m {
+        MediaKey::PlayPause => "MediaPlayPause",
+        MediaKey::Play => "MediaPlay",
+        MediaKey::Pause => "MediaPause",
+        MediaKey::Next => "MediaTrackNext",
+        MediaKey::Previous => "MediaTrackPrevious",
+        MediaKey::Stop => "MediaStop",
+        MediaKey::FastForward => "MediaFastForward",
+        MediaKey::Rewind => "MediaRewind",
+        _ => "Unidentified",
+    }
 }
 
 fn key_name_and_text(ev: &KeyEvent) -> (String, Option<String>) {
@@ -104,10 +165,16 @@ fn key_name_and_text(ev: &KeyEvent) -> (String, Option<String>) {
         Key::Command(c) => (c.to_string(), None),
         Key::Function(n) => (format!("F{n}"), None),
         Key::ContextMenu => ("ContextMenu".into(), None),
-        Key::Modifier { modifier, .. } => (format!("{modifier:?}"), None),
-        Key::Media(m) => (format!("{m:?}"), None),
+        Key::Modifier { modifier, .. } => (modifier_name(*modifier).into(), None),
+        Key::Media(m) => (media_key_name(*m).into(), None),
         _ => ("Unidentified".into(), None),
     }
+}
+
+/// Keys that must keep propagating to the host shell (focus traversal, dialog dismiss, and
+/// platform shortcuts like Cmd/Ctrl+W/Q/K) so a focused surface never traps keyboard navigation.
+fn should_pass_through(ev: &KeyEvent) -> bool {
+    matches!(ev.key, Key::Tab | Key::Escape | Key::Command(_)) || ev.mods.cmd
 }
 
 fn key_fields(kind: &'static str, ev: &KeyEvent) -> Vec<(&'static str, Data)> {
@@ -138,7 +205,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
             (None, None) => None,
         };
 
-        let pixels = if let Some(id) = id {
+        let (pixels, image_size) = if let Some(id) = id {
             cx::read(Dep::Image(plugin.clone(), id));
             let images = app.plugins.shared.images.borrow();
             let state = images.get(&plugin, id);
@@ -146,16 +213,20 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                 let mut fallback = std::mem::take(&mut a.children);
                 return Ok(if fallback.len() == 1 { fallback.remove(0) } else { el().children(fallback) });
             }
-            state.and_then(Load::pixels).cloned()
+            (state.and_then(Load::pixels).cloned(), state.and_then(Load::size))
         } else {
-            None
+            (None, None)
         };
 
-        let fit = a.string("fit").map(str::to_owned);
-        let draw = |pic: El, px: &rune::Pixels| match fit.as_deref() {
-            Some("cover") => pic.pixels_fit(px, SurfaceFit::Fill),
-            Some("fill") => pic.pixels(px),
-            _ => pic.pixels_fit(px, SurfaceFit::Fit),
+        let fit_mode = match a.string("fit") {
+            Some("cover") => FitMode::Cover,
+            Some("fill") => FitMode::Fill,
+            _ => FitMode::Contain,
+        };
+        let draw = |pic: El, px: &rune::Pixels| match fit_mode {
+            FitMode::Cover => pic.pixels_fit(px, SurfaceFit::Fill),
+            FitMode::Fill => pic.pixels(px),
+            FitMode::Contain => pic.pixels_fit(px, SurfaceFit::Fit),
         };
         let radius = a.number("radius").unwrap_or(0.0) as f32;
         let placeholder = a.color("placeholder");
@@ -167,10 +238,10 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
         let on_key_up = a.press_later("onKeyUp");
         let explicit_focusable = a.flag("focusable");
         let focusable = explicit_focusable || on_key_down.is_some() || on_key_up.is_some();
-        let focus_key = a.string("key").map(str::to_owned);
+        let node_key = a.string("key").map(str::to_owned);
 
         let mut out = el().role("img");
-        if let Some(k) = &focus_key {
+        if let Some(k) = &node_key {
             out = out.key(k.clone());
         }
         if let Some(label) = a.string("label") {
@@ -198,7 +269,6 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
             let down_cb = on_down.clone();
             let move_cb = on_move.clone();
             let up_cb = on_up.clone();
-            let fk = focus_key.clone();
             out = out
                 .pointer_buttons([
                     PointerButton::Secondary,
@@ -212,21 +282,30 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                     let mods = tx.mods();
                     match d.phase {
                         Phase::Down => {
-                            if focusable && let Some(k) = &fk {
-                                tx.focus(k.clone(), false);
-                            }
                             if let Some(cb) = &down_cb {
-                                cb.run(app, tx, pointer_fields("pointer-down", d.x, d.y, d.w, d.h, btn, mask, mods));
+                                cb.run(
+                                    app,
+                                    tx,
+                                    pointer_fields("pointer-down", d.x, d.y, d.w, d.h, image_size, fit_mode, btn, mask, mods),
+                                );
                             }
                         }
                         Phase::Move => {
                             if let Some(cb) = &move_cb {
-                                cb.run(app, tx, pointer_fields("pointer-move", d.x, d.y, d.w, d.h, btn, mask, mods));
+                                cb.run(
+                                    app,
+                                    tx,
+                                    pointer_fields("pointer-move", d.x, d.y, d.w, d.h, image_size, fit_mode, btn, mask, mods),
+                                );
                             }
                         }
                         Phase::Up => {
                             if let Some(cb) = &up_cb {
-                                cb.run(app, tx, pointer_fields("pointer-up", d.x, d.y, d.w, d.h, btn, 0, mods));
+                                cb.run(
+                                    app,
+                                    tx,
+                                    pointer_fields("pointer-up", d.x, d.y, d.w, d.h, image_size, fit_mode, btn, 0, mods),
+                                );
                             }
                         }
                     }
@@ -241,26 +320,44 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                     return;
                 }
                 let mods = tx.mods();
-                hover_move.run(app, tx, pointer_fields("pointer-move", ev.x, ev.y, ev.w, ev.h, "none", 0, mods));
+                hover_move.run(
+                    app,
+                    tx,
+                    pointer_fields("pointer-move", ev.x, ev.y, ev.w, ev.h, image_size, fit_mode, "none", 0, mods),
+                );
             });
         }
 
         if let Some(scroll_cb) = on_scroll {
-            let size = Rc::new(Cell::new([0.0_f32; 2]));
-            let layout_size = size.clone();
+            let size_key = (
+                plugin.to_string(),
+                node_key.unwrap_or_else(|| format!("img:{}", id.unwrap_or(0))),
+            );
+            let layout_key = size_key.clone();
             out = out
-                .on_layout_tx(move |_: &mut App, [_, _, w, h], tx: &mut Tx| {
-                    layout_size.set([w, h]);
+                .on_layout_tx(move |app: &mut App, [_, _, w, h], tx: &mut Tx| {
+                    app.plugins.shared.surface_sizes.borrow_mut().insert(layout_key.clone(), [w, h]);
                     tx.live_only();
                 })
                 .on_wheel(move |app: &mut App, ev: WheelEvent, tx: &mut Tx| {
-                    scroll_cb.run(app, tx, scroll_fields(ev, size.get()));
+                    let size = app
+                        .plugins
+                        .shared
+                        .surface_sizes
+                        .borrow()
+                        .get(&size_key)
+                        .copied()
+                        .unwrap_or([0.0, 0.0]);
+                    scroll_cb.run(app, tx, scroll_fields(ev, size, image_size, fit_mode));
                     true
                 });
         }
 
         if let Some(key_down) = on_key_down {
             out = out.on_key(move |app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+                if should_pass_through(ev) {
+                    return false;
+                }
                 key_down.run(app, tx, key_fields("key-down", ev));
                 true
             });
@@ -268,6 +365,9 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
 
         if let Some(key_up) = on_key_up {
             out = out.on_key_up(move |app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+                if should_pass_through(ev) {
+                    return false;
+                }
                 key_up.run(app, tx, key_fields("key-up", ev));
                 true
             });

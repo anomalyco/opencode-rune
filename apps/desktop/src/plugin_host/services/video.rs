@@ -1,13 +1,14 @@
 //! `Video` service and `ui.video`: hardware-accelerated native video playback backed by
 //! `opencode_plugin_runtime::video::Videos` and `rune::Player`. Supports `http:`/`https:` URLs,
-//! server paths (`/api/...`), plugin-relative files, and workspace-confined files, with optional
-//! poster images and native overlay playback controls.
+//! live server `/api/...` paths, plugin-relative files, and local workspace-confined files, with
+//! optional poster images and native overlay playback controls.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use mlua::{FromLua, Lua, Table, Value};
-use opencode_plugin_runtime::video::{VideoIntent, VideoSource};
+use opencode_plugin_runtime::video::{ScrubEvent, VideoIntent, VideoSource, VideoStatus};
 use rune::{Color, Drag, El, Icon, Phase, SurfaceFit, TextStyle, Transition, Tx, el, icon, row, text};
 use rune_luau::{Data, NodeArgs};
 
@@ -64,15 +65,14 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             if let Data::Bool(v) = data.get("loop") {
                 intent.looping = *v;
             }
-            if let Some(v) = data.get("volume").as_f64() {
+            if let Some(v) = data.get("volume").as_f64().filter(|v| v.is_finite()) {
                 intent.volume = (v as f32).clamp(0.0, 1.0);
             }
         }
         let vm_id = Some(vm.get());
         with_app("Video:Open", |app| {
             let source = resolve_video_source(app, &plugin, &src);
-            let id = app.plugins.shared.videos.borrow_mut().open(&plugin, vm_id, source, intent);
-            Ok(id)
+            Ok(app.plugins.shared.videos.borrow_mut().open(&plugin, vm_id, source, intent))
         })
     })?;
 
@@ -175,25 +175,39 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
 /// Resolved media source shared by `Video` and `Audio` services.
 pub(crate) enum ResolvedMedia {
     Url(String),
+    #[cfg(not(target_arch = "wasm32"))]
     File(PathBuf),
     #[cfg(not(target_arch = "wasm32"))]
     AuthServer { server: opencode_kit::client::Server, path: String, ext: String },
     Invalid(String),
 }
 
-/// Resolves `src` safely for `plugin`: `http://`/`https://` URL, window server path (`/api/...`),
-/// plugin-relative file inside the plugin directory, or workspace-confined file inside the active
-/// session/composer directory. Never allows path traversal or symlink escapes.
+/// Validates a live-server `/api/...` media path: must start with `/api/`, contain no control
+/// characters, and have no `..` path segments before query/fragment.
+fn is_safe_api_path(src: &str) -> bool {
+    if !src.starts_with("/api/") || src.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let path_only = src.split(['?', '#']).next().unwrap_or(src);
+    !path_only.split('/').any(|seg| seg == "..")
+}
+
+/// Resolves `src` safely for `plugin`: `http://`/`https://` URL, live server `/api/...` path,
+/// plugin-relative file inside the plugin directory, or local workspace-confined file inside the
+/// active session/composer directory (only on local servers).
 pub(crate) fn resolve_media(app: &App, plugin: &str, src: &str) -> ResolvedMedia {
     let src = src.trim();
-    if src.is_empty() {
-        return ResolvedMedia::Invalid("empty media source".into());
+    if src.is_empty() || src.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return ResolvedMedia::Invalid("invalid media source".into());
     }
     let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
         return ResolvedMedia::Url(src.to_owned());
     }
-    if src.starts_with('/') && !src.starts_with("//") {
+    if src.starts_with("/api/") {
+        if !is_safe_api_path(src) {
+            return ResolvedMedia::Invalid("invalid server media path".into());
+        }
         let server = match &*app.source {
             crate::Source::Live { server, .. } => Some(server.clone()),
             _ => None,
@@ -206,14 +220,8 @@ pub(crate) fn resolve_media(app: &App, plugin: &str, src: &str) -> ResolvedMedia
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let ext = src
-                .split('?')
-                .next()
-                .unwrap_or(src)
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let path_only = src.split(['?', '#']).next().unwrap_or(src);
+            let ext = path_only.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
             return ResolvedMedia::AuthServer { server, path: src.to_owned(), ext };
         }
         #[cfg(target_arch = "wasm32")]
@@ -242,20 +250,23 @@ pub(crate) fn resolve_media(app: &App, plugin: &str, src: &str) -> ResolvedMedia
             }
         }
 
-        // 2. Workspace-confined file inside the active session or composer directory.
-        let workspace_dir = app
-            .active_session_id()
-            .and_then(|sid| app.session(sid))
-            .map(|s| s.directory.clone())
-            .or_else(|| Some(app.composer_directory()));
-        if let Some(root) = workspace_dir.filter(|d| !d.is_empty()) {
-            let candidate = if is_relative {
-                std::path::Path::new(&root).join(&normalized).to_string_lossy().into_owned()
-            } else {
-                src.to_owned()
-            };
-            if let Some(verified) = browser_policy::verify_within_root(&candidate, &root, true) {
-                return ResolvedMedia::File(PathBuf::from(verified));
+        // 2. Local workspace-confined file (strictly gated on local servers so remote sessions
+        //    never probe local disk; accepts both relative and Unix/Windows absolute paths within root).
+        if app.can_reveal_outside() {
+            let workspace_dir = app
+                .active_session_id()
+                .and_then(|sid| app.session(sid))
+                .map(|s| s.directory.clone())
+                .or_else(|| Some(app.composer_directory()));
+            if let Some(root) = workspace_dir.filter(|d| !d.is_empty()) {
+                let candidate = if is_relative {
+                    std::path::Path::new(&root).join(&normalized).to_string_lossy().into_owned()
+                } else {
+                    src.to_owned()
+                };
+                if let Some(verified) = browser_policy::verify_within_root(&candidate, &root, true) {
+                    return ResolvedMedia::File(PathBuf::from(verified));
+                }
             }
         }
     }
@@ -267,6 +278,7 @@ pub(crate) fn resolve_media(app: &App, plugin: &str, src: &str) -> ResolvedMedia
 pub fn resolve_video_source(app: &App, plugin: &str, src: &str) -> VideoSource {
     match resolve_media(app, plugin, src) {
         ResolvedMedia::Url(u) => VideoSource::Url(u),
+        #[cfg(not(target_arch = "wasm32"))]
         ResolvedMedia::File(p) => VideoSource::File(p),
         #[cfg(not(target_arch = "wasm32"))]
         ResolvedMedia::AuthServer { server, path, ext } => VideoSource::AuthServer { server, path, ext },
@@ -282,8 +294,8 @@ fn opt_bool(a: &NodeArgs, name: &str) -> Option<bool> {
 }
 
 /// `ui.video(props)`: renders a native hardware-accelerated video player bound to either a
-/// `Video` handle (`video`) or a source string (`src`), with optional playback overrides,
-/// `poster` image, and native overlay `controls`.
+/// `Video` handle (`video`) or a source string (`src`), with edge-triggered playback overrides,
+/// optional `poster` image, and native overlay `controls`.
 pub fn video_node(a: &mut NodeArgs) -> Result<El, String> {
     cx::with_app(|app| {
         let plugin = cx::rendering().ok_or("ui.video draws only while a plugin renders")?;
@@ -297,24 +309,25 @@ pub fn video_node(a: &mut NodeArgs) -> Result<El, String> {
         let playing = opt_bool(a, "playing");
         let muted = opt_bool(a, "muted");
         let looping = opt_bool(a, "loop");
-        let volume = a.number("volume").map(|v| (v as f32).clamp(0.0, 1.0));
+        let volume = a.number("volume").filter(|v| v.is_finite()).map(|v| (v as f32).clamp(0.0, 1.0));
         let controls = a.flag("controls");
         let poster_src = a.string("poster").map(str::to_owned);
-        let fit = if a.string("fit") == Some("cover") { SurfaceFit::Fill } else { SurfaceFit::Fit };
+        let fit = match a.string("fit") {
+            Some("cover" | "fill") => SurfaceFit::Fill,
+            _ => SurfaceFit::Fit,
+        };
         let radius = a.number("radius").unwrap_or(0.0) as f32;
         let label = a.string("label").map(str::to_owned);
 
         let id = match (a.number("video"), a.string("src").map(str::to_owned)) {
             (Some(handle), _) => {
                 let id = handle as u32;
-                if playing.is_some() || muted.is_some() || looping.is_some() || volume.is_some() {
-                    app.plugins
-                        .shared
-                        .videos
-                        .borrow_mut()
-                        .sync_props(&plugin, id, playing, muted, looping, volume);
-                }
-                id
+                app.plugins
+                    .shared
+                    .videos
+                    .borrow_mut()
+                    .sync_props(&plugin, id, playing, muted, looping, volume);
+                Some(id)
             }
             (None, Some(src)) => {
                 cx::read(Dep::Video(plugin.clone(), src.clone()));
@@ -331,29 +344,23 @@ pub fn video_node(a: &mut NodeArgs) -> Result<El, String> {
                 if let Some(v) = volume {
                     defaults.volume = v;
                 }
-                let id = app.plugins.shared.videos.borrow_mut().open_inline(
+                let opened = app.plugins.shared.videos.borrow_mut().open_inline(
                     &plugin,
                     vm,
                     &src,
                     || resolve_video_source(app, &plugin, &src),
                     defaults,
                 );
-                if playing.is_some() || muted.is_some() || looping.is_some() || volume.is_some() {
+                if let Some(id) = opened {
                     app.plugins
                         .shared
                         .videos
                         .borrow_mut()
                         .sync_props(&plugin, id, playing, muted, looping, volume);
                 }
-                id
+                opened
             }
             (None, None) => return Err("give it a video handle or a src".into()),
-        };
-
-        cx::read(Dep::VideoHandle(plugin.clone(), id));
-        let (player, info, failed) = {
-            let videos = app.plugins.shared.videos.borrow();
-            (videos.player(&plugin, id), videos.info(&plugin, id), videos.is_failed(&plugin, id))
         };
 
         let mut out = el().role("img");
@@ -364,8 +371,28 @@ pub fn video_node(a: &mut NodeArgs) -> Result<El, String> {
             out = out.radius(radius).clip_rounded(radius);
         }
 
-        // Optional poster image underneath (visible while loading or if playback fails).
-        if let Some(poster) = poster_src.filter(|s| !s.is_empty()) {
+        let Some(id) = id else {
+            return Ok(out);
+        };
+
+        cx::read(Dep::VideoHandle(plugin.clone(), id));
+        app.plugins.shared.videos.borrow_mut().set_controls_active(&plugin, id, controls);
+        if controls {
+            cx::read(Dep::VideoControls(plugin.clone(), id));
+        }
+        let (player, info, failed) = {
+            let videos = app.plugins.shared.videos.borrow();
+            (videos.player(&plugin, id), videos.info(&plugin, id), videos.is_failed(&plugin, id))
+        };
+
+        let video_ready = player.is_some()
+            && !failed
+            && info.as_ref().is_some_and(|i| !matches!(i.status, VideoStatus::Loading | VideoStatus::Failed(_)));
+
+        // Render poster only while the video is still loading or failed (never covering live video).
+        if !video_ready
+            && let Some(poster) = poster_src.filter(|s| !s.is_empty())
+        {
             let img_id = super::images::load_src(app, &plugin, &poster);
             cx::read(Dep::Image(plugin.clone(), img_id));
             let images = app.plugins.shared.images.borrow();
@@ -382,7 +409,11 @@ pub fn video_node(a: &mut NodeArgs) -> Result<El, String> {
         if let Some(player) = player
             && !failed
         {
-            out = out.video(&player, fit);
+            out = out.child(
+                el().key("video-frame")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .video(&player, fit),
+            );
             if controls && let Some(info) = info {
                 out = out.child(controls_bar(&plugin, id, &info));
             }
@@ -418,12 +449,7 @@ fn controls_bar(plugin: &Rc<str>, id: u32, info: &opencode_plugin_runtime::video
         .child(icon(if playing { &PAUSE_ICON } else { &PLAY_ICON }, 16.0).color(Color::WHITE))
         .on_press_tx(move |app: &mut App, tx: &mut Tx| {
             tx.instant();
-            let mut videos = app.plugins.shared.videos.borrow_mut();
-            if playing {
-                videos.pause(&play_plugin, id);
-            } else {
-                videos.play(&play_plugin, id);
-            }
+            app.plugins.shared.videos.borrow_mut().toggle_play(&play_plugin, id);
         });
 
     let mute_plugin = plugin.clone();
@@ -438,7 +464,7 @@ fn controls_bar(plugin: &Rc<str>, id: u32, info: &opencode_plugin_runtime::video
         .child(icon(if muted { &MUTED_ICON } else { &SOUND_ICON }, 16.0).color(Color::WHITE))
         .on_press_tx(move |app: &mut App, tx: &mut Tx| {
             tx.instant();
-            app.plugins.shared.videos.borrow_mut().set_muted(&mute_plugin, id, !muted);
+            app.plugins.shared.videos.borrow_mut().toggle_muted(&mute_plugin, id);
         });
 
     let scrub_plugin = plugin.clone();
@@ -461,16 +487,24 @@ fn controls_bar(plugin: &Rc<str>, id: u32, info: &opencode_plugin_runtime::video
         )
         .drag_threshold(0.0)
         .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| {
-            if duration <= 0.0 || d.w <= 0.0 {
+            let live_duration = app
+                .plugins
+                .shared
+                .videos
+                .borrow()
+                .info(&scrub_plugin, id)
+                .map_or(0.0, |i| i.duration);
+            if !live_duration.is_finite() || live_duration <= 0.0 || d.w <= 0.0 {
                 tx.live_only();
                 return;
             }
-            let target = ((d.x / d.w).clamp(0.0, 1.0) as f64) * duration;
-            let mut videos = app.plugins.shared.videos.borrow_mut();
-            match d.phase {
-                Phase::Down | Phase::Move => videos.seek_fast(&scrub_plugin, id, target),
-                Phase::Up => videos.seek(&scrub_plugin, id, target),
-            }
+            let target = ((d.x / d.w).clamp(0.0, 1.0) as f64) * live_duration;
+            let event = match d.phase {
+                Phase::Down => ScrubEvent::Down { target },
+                Phase::Move => ScrubEvent::Move { target },
+                Phase::Up => ScrubEvent::Up { target, cancelled: d.cancelled() },
+            };
+            app.plugins.shared.videos.borrow_mut().scrub(&scrub_plugin, id, event);
             tx.instant();
         });
 

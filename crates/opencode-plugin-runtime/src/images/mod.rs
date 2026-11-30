@@ -6,7 +6,7 @@
 pub mod load;
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use rune::{Image, ImageCache, Pixels};
@@ -54,10 +54,6 @@ pub struct Images {
     next_surface_gen: u64,
     /// What the readers read, already decoding, waiting for the poll.
     fetched: Arc<Mutex<Vec<Fetched>>>,
-    /// The videos plugins show (`ui.video`), by plugin and URL: one player each.
-    players: HashMap<(String, String), rune::Player>,
-    /// Players seen failed: a new failure redraws the surfaces that show it (`video_failed`).
-    failed: HashSet<(String, String)>,
 }
 
 /// An image's id and what a reader read for it: its picture, decoding, and its bytes.
@@ -65,6 +61,7 @@ type Fetched = (u32, Result<(Image, Arc<[u8]>), String>);
 
 struct Entry {
     plugin: String,
+    vm: Option<u64>,
     load: Load,
     source_key: Option<String>,
     last_used: Cell<u64>,
@@ -98,12 +95,18 @@ impl Images {
     /// Plugin `plugin`'s image from `bytes`: encoded when `width` is 0, else RGBA8. 0 when refused.
     pub fn add(&mut self, plugin: &str, bytes: &[u8], width: u32, height: u32) -> u32 {
         let Some(cache) = self.cache().cloned() else { return 0 };
-        if bytes.is_empty() || (width > 0 && bytes.len() != width as usize * height as usize * 4) {
+        if bytes.is_empty() {
             return 0;
+        }
+        if width > 0 {
+            let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+            if expected != Some(bytes.len()) || width > MAX_SURFACE_SIDE || height > MAX_SURFACE_SIDE {
+                return 0;
+            }
         }
         let bytes: Arc<[u8]> = bytes.into();
         let image = if width == 0 { cache.load(bytes.clone()) } else { cache.rgba(width, height, bytes.clone()) };
-        self.insert(plugin, Load::Decoding { image, bytes }, None)
+        self.insert(plugin, None, Load::Decoding { image, bytes }, None)
     }
 
     /// Plugin `plugin`'s SVG image, rasterized at twice its own size.
@@ -111,7 +114,7 @@ impl Images {
         let Some(cache) = self.cache().cloned() else { return 0 };
         let bytes: Arc<[u8]> = svg.as_bytes().into();
         let image = cache.load(bytes.clone());
-        self.insert(plugin, Load::Decoding { image, bytes }, None)
+        self.insert(plugin, None, Load::Decoding { image, bytes }, None)
     }
 
     fn valid_surface_bytes(width: u32, height: u32) -> Option<usize> {
@@ -136,9 +139,10 @@ impl Images {
         (count, bytes)
     }
 
-    /// Allocates an updatable RGBA8 GPU frame surface for `plugin` (`Images:CreateSurface`).
+    /// Allocates an updatable RGBA8 GPU frame surface for `plugin` (`Images:CreateSurface`),
+    /// tied to `vm` so hot reloads automatically reclaim old surfaces.
     /// Returns 0 when the window hasn't started, dimensions are invalid, or per-plugin caps are reached.
-    pub fn create_surface(&mut self, plugin: &str, width: u32, height: u32) -> u32 {
+    pub fn create_surface(&mut self, plugin: &str, vm: Option<u64>, width: u32, height: u32) -> u32 {
         if self.cache().is_none() {
             return 0;
         }
@@ -149,13 +153,13 @@ impl Images {
         }
         self.next_surface_gen = self.next_surface_gen.wrapping_add(1).max(1);
         let handle_gen = self.next_surface_gen;
-        self.insert(plugin, Load::Surface { pixels: Pixels::new(), size: [width, height], handle_gen }, None)
+        self.insert(plugin, vm, Load::Surface { pixels: Pixels::new(), size: [width, height], handle_gen }, None)
     }
 
     /// Updates an existing RGBA image or surface in place (`Images:UpdateRgba`) without allocating
-    /// a new ID. Uses Rune's `ImageCache::rgba_into` (latest-wins, off-thread mip generation for
-    /// large frames, wakes the window when ready).
-    pub fn update_rgba(&mut self, plugin: &str, id: u32, bytes: &[u8], width: u32, height: u32) -> bool {
+    /// a new ID or copying the frame buffer a second time. Uses Rune's `ImageCache::rgba_into`
+    /// (latest-wins, off-thread mip generation for large frames, wakes the window when ready).
+    pub fn update_rgba(&mut self, plugin: &str, vm: Option<u64>, id: u32, bytes: Vec<u8>, width: u32, height: u32) -> bool {
         let Some(cache) = self.cache().cloned() else { return false };
         let Some(needed) = Self::valid_surface_bytes(width, height) else { return false };
         if bytes.len() != needed {
@@ -170,7 +174,7 @@ impl Images {
             return false;
         }
         let now = self.next_tick();
-        let bytes: Arc<[u8]> = bytes.into();
+        let bytes: Arc<[u8]> = Arc::from(bytes);
         let entry = self.map.get_mut(&id).expect("checked above");
         entry.last_used.set(now);
         match &mut entry.load {
@@ -182,6 +186,7 @@ impl Images {
                 let pixels = Pixels::new();
                 cache.rgba_into(&pixels, width, height, bytes);
                 self.next_surface_gen = self.next_surface_gen.wrapping_add(1).max(1);
+                entry.vm = vm;
                 entry.load = Load::Surface { pixels, size: [width, height], handle_gen: self.next_surface_gen };
             }
         }
@@ -208,7 +213,7 @@ impl Images {
             }
             return id;
         }
-        let id = self.insert(plugin, Load::Fetching, Some(key.clone()));
+        let id = self.insert(plugin, None, Load::Fetching, Some(key.clone()));
         self.by_source.insert((plugin.to_owned(), key), id);
         let sent = match source() {
             Some(source) => {
@@ -227,10 +232,10 @@ impl Images {
         id
     }
 
-    fn insert(&mut self, plugin: &str, load: Load, source_key: Option<String>) -> u32 {
+    fn insert(&mut self, plugin: &str, vm: Option<u64>, load: Load, source_key: Option<String>) -> u32 {
         let now = self.next_tick();
         self.next += 1;
-        self.map.insert(self.next, Entry { plugin: plugin.to_owned(), load, source_key, last_used: Cell::new(now) });
+        self.map.insert(self.next, Entry { plugin: plugin.to_owned(), vm, load, source_key, last_used: Cell::new(now) });
         self.next
     }
 
@@ -352,12 +357,6 @@ impl Images {
         for id in settled {
             changed |= self.step(id, LoadEvent::Decoded);
         }
-        for (key, player) in &self.players {
-            if matches!(player.state(), rune::PlayerState::Failed(_)) && !self.failed.contains(key) {
-                self.failed.insert(key.clone());
-                changed = true;
-            }
-        }
         changed
     }
 
@@ -382,39 +381,15 @@ impl Images {
         }
     }
 
-    /// Forgets everything plugin `plugin` handed over, loaded or played (it stopped).
+    /// Releases live RGBA surfaces created by older VMs of `plugin` (hot reload cleanup).
+    pub fn reap_vm(&mut self, plugin: &str, keep_vm: Option<u64>) {
+        self.map.retain(|_, e| !(e.plugin == plugin && e.vm.is_some() && e.vm != keep_vm));
+    }
+
+    /// Forgets everything plugin `plugin` handed over or loaded (it stopped).
     pub fn forget(&mut self, plugin: &str) {
         self.map.retain(|_, e| e.plugin != plugin);
         self.by_source.retain(|(p, _), _| p != plugin);
-        self.players.retain(|(p, _), _| p != plugin);
-        self.failed.retain(|(p, _)| p != plugin);
-    }
-
-    /// Plugin `plugin`'s player of video `url`, made playing muted on a loop (`autoplay loop
-    /// muted`) the first time it shows; it plays only while an element draws it.
-    pub fn player(&mut self, plugin: &str, url: &str) -> rune::Player {
-        self.players
-            .entry((plugin.to_owned(), url.to_owned()))
-            .or_insert_with(|| {
-                let player = rune::Player::url(url);
-                // Its state changes wake the window, so a clip that fails is redrawn as one
-                // (`video_failed`: the box shows what's behind it, not Rune's placeholder).
-                if let StoreState::Started { waker, .. } = &self.state {
-                    player.set_waker(waker.clone());
-                }
-                player.set_muted(true);
-                player.set_looping(true);
-                player.play();
-                player
-            })
-            .clone()
-    }
-
-    /// Whether plugin `plugin`'s video at `url` can't play.
-    pub fn video_failed(&self, plugin: &str, url: &str) -> bool {
-        self.players
-            .get(&(plugin.to_owned(), url.to_owned()))
-            .is_some_and(|p| matches!(p.state(), rune::PlayerState::Failed(_)))
     }
 }
 
