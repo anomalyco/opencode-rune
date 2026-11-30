@@ -21,7 +21,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     )
 }
 
-pub fn drain(half: &Half, vm: u64) -> Vec<(Value, WsPayload)> {
+pub fn drain(half: &Half, vm: u64) -> (Vec<(Value, WsPayload)>, bool) {
     half.sockets.drain(vm)
 }
 

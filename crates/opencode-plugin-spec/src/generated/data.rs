@@ -1140,17 +1140,17 @@ pub struct McpCallContext {
 }
 impl_record!(McpCallContext, ["sessionId", "directory"], [], []);
 
-/// An editor's active selection range in UTF-8 byte offsets.
+/// An editor's active selection range in 0-based UTF-8 byte offsets.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct EditorSelection {
-    /// Start byte offset (inclusive).
+    /// 0-based start UTF-8 byte offset (inclusive).
     pub start: i64,
-    /// End byte offset (exclusive).
-    pub end: i64,
+    /// 0-based end UTF-8 byte offset (exclusive).
+    pub stop: i64,
 }
-impl_record!(EditorSelection, ["start", "end"], [], []);
+impl_record!(EditorSelection, ["start", "stop"], [], []);
 
 /// Options for `WebSocket:Connect`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1305,13 +1305,19 @@ pub struct ServerPluginInfo {
     pub label: String,
     /// Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind).
     pub source: String,
+    /// Package target specifier to pass to `Plugins:UpdateAsync`, when sourced from a package.
+    pub target: Option<String>,
     /// Installed package version, when sourced from a package.
     pub version: Option<String>,
     /// True when a newer package version is available.
     pub outdated: bool,
+    /// True while the server is updating this package.
+    pub updating: Option<bool>,
     /// Runtime status (`active`, `failed`, or server-provided status).
     pub state: String,
+    /// Failure description when `state` is `failed`.
+    pub error: Option<String>,
     /// Capabilities declared by the plugin.
     pub features: ServerPluginFeatures,
 }
-impl_record!(ServerPluginInfo, ["id", "label", "source", "version", "outdated", "state", "features"], [], []);
+impl_record!(ServerPluginInfo, ["id", "label", "source", "target", "version", "outdated", "updating", "state", "error", "features"], [], []);

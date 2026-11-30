@@ -254,34 +254,40 @@ pub fn editor(lua: &Lua, vmx: &Rc<Vmx>, initial: Option<String>) -> mlua::Result
     let p = id.clone();
     method(lua, &methods, "Selection", move |lua, ()| {
         cx::read(Dep::Editor(p.clone(), index));
-        let (start, end) = super::editors::selection(&p, index);
+        let (start, stop) = super::editors::selection(&p, index);
         let sel = lua.create_table()?;
         sel.raw_set("start", start as i64)?;
-        sel.raw_set("end", end as i64)?;
+        sel.raw_set("stop", stop as i64)?;
         Ok(sel)
     })?;
     let p = id.clone();
-    method(lua, &methods, "SetSelection", move |_, (start, end): (i64, i64)| {
-        super::editors::set_selection(&p, index, start.max(0) as usize, end.max(0) as usize);
-        cx::ask(&p, cx::Request::Redraw);
+    method(lua, &methods, "SetSelection", move |_, (start, stop): (i64, i64)| {
+        let a = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+        let b = usize::try_from(stop.max(0)).unwrap_or(usize::MAX);
+        if super::editors::set_selection(&p, index, a, b) {
+            cx::ask(&p, cx::Request::Redraw);
+        }
         Ok(())
     })?;
     let p = id.clone();
     method(lua, &methods, "Insert", move |_, text: String| {
-        super::editors::insert(&p, index, &text);
-        cx::ask(&p, cx::Request::Redraw);
+        if super::editors::insert(&p, index, &text) {
+            cx::ask(&p, cx::Request::EditorChanged(index));
+        }
         Ok(())
     })?;
     let p = id.clone();
     method(lua, &methods, "Undo", move |_, ()| {
-        super::editors::undo(&p, index);
-        cx::ask(&p, cx::Request::Redraw);
+        if super::editors::undo(&p, index) {
+            cx::ask(&p, cx::Request::EditorChanged(index));
+        }
         Ok(())
     })?;
     let p = id.clone();
     method(lua, &methods, "Redo", move |_, ()| {
-        super::editors::redo(&p, index);
-        cx::ask(&p, cx::Request::Redraw);
+        if super::editors::redo(&p, index) {
+            cx::ask(&p, cx::Request::EditorChanged(index));
+        }
         Ok(())
     })?;
     methods.raw_set("Changed", signal(lua, vmx, &format!("editor.{index}.Changed"))?)?;

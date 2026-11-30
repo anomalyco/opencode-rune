@@ -1,8 +1,8 @@
 //! Desktop `Workspace` service parity (`1.14`): workspace-confined atomic writes, directory
 //! listing, stat, file search, native file/folder pickers, and workspace-confined file watching.
 
-use std::rc::Rc;
 use std::path::Path;
+use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +24,9 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_LOCAL_WALK_FILES: usize = 20_000;
 
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_LIST_ENTRIES: usize = 10_000;
+
 /// Populates the 1.14 `Workspace` methods (`WriteFileAsync`, `ListDirAsync`, `StatAsync`,
 /// `SearchFilesAsync`, `PickFileAsync`, `PickDirectoryAsync`, `WatchPath`).
 pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
@@ -35,7 +38,8 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     async_method(lua, vmx, t, "PickDirectoryAsync", "Workspace.PickDirectoryAsync")?;
     let v = vmx.clone();
     method(lua, t, "WatchPath", move |lua, path: String| {
-        let root = active_workspace_root();
+        let root = resolve_local_workspace_root()
+            .map_err(|e| mlua::Error::runtime(format!("Workspace:WatchPath: {e}")))?;
         let waker = cx::with_app(|app| app.plugins.waker.clone()).flatten();
         v.half.watchers.watch(lua, v.vm.get(), &v.script_signal, waker, &root, &path)
     })
@@ -63,7 +67,7 @@ pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
     )
 }
 
-pub fn drain(half: &Half, vm: u64) -> Vec<(Value, Data)> {
+pub fn drain(half: &Half, vm: u64) -> (Vec<(Value, Data)>, bool) {
     half.watchers.drain(vm)
 }
 
@@ -75,16 +79,31 @@ fn args<T: mlua::FromLuaMulti>(lua: &Lua, args: MultiValue) -> mlua::Result<T> {
     T::from_lua_multi(args, lua)
 }
 
-fn active_workspace_root() -> String {
+fn raw_workspace_dir(app: &App) -> String {
+    let dir = app.composer_directory();
+    if !dir.is_empty() {
+        dir
+    } else {
+        app.draft_dir().to_owned()
+    }
+}
+
+/// Resolves the active workspace's verified local physical root, refusing remote servers
+/// (`!app.can_reveal_outside()`), `$HOME`, broad roots, and symlinked/UNC roots (matching
+/// `surfaces/files/mod.rs` `pinned_local_root`).
+fn resolve_local_workspace_root() -> Result<String, String> {
     cx::with_app(|app| {
-        let dir = app.composer_directory();
-        if !dir.is_empty() {
-            dir
-        } else {
-            app.draft_dir().to_owned()
+        if !app.can_reveal_outside() {
+            return Err("local filesystem access is unavailable for remote workspaces".into());
         }
+        let dir = raw_workspace_dir(app);
+        if dir.is_empty() {
+            return Err("no active workspace directory".into());
+        }
+        app.pinned_local_root(&dir)
+            .ok_or_else(|| "active workspace root is not a confined local directory".to_owned())
     })
-    .unwrap_or_default()
+    .unwrap_or_else(|| Err("no active window".into()))
 }
 
 fn write_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
@@ -102,7 +121,18 @@ fn write_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
             .map_err(|e| mlua::Error::runtime(format!("WriteFileOptions: {e}")))?
     };
     let create_dirs = opts.create_dirs == Some(true);
-    let root = active_workspace_root();
+    let persists = cx::with_app(App::persists).unwrap_or(false);
+    if !persists {
+        done.complete(map([("ok", Data::Bool(false)), ("error", Data::String("this window does not persist workspace writes".into()))]));
+        return Ok(());
+    }
+    let root = match resolve_local_workspace_root() {
+        Ok(r) => r,
+        Err(e) => {
+            done.complete(map([("ok", Data::Bool(false)), ("error", Data::String(e))]));
+            return Ok(());
+        }
+    };
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
         let res = write_confined_atomic(&root, &path, &bytes, create_dirs);
@@ -122,7 +152,7 @@ fn write_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn write_confined_atomic(root: &str, path: &str, bytes: &[u8], create_dirs: bool) -> Result<(), String> {
     use std::io::Write as _;
-    let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, path)?;
+    let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, path, true)?;
     if target == canon_root || target.is_dir() {
         return Err("target path is a directory".into());
     }
@@ -140,38 +170,68 @@ fn write_confined_atomic(root: &str, path: &str, bytes: &[u8], create_dirs: bool
     if !canon_parent.starts_with(&canon_root) {
         return Err("parent directory escapes the active workspace".into());
     }
-    // Refuse overwriting through a symlink that points outside the workspace.
-    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
-        let canon_target = std::fs::canonicalize(&target).map_err(|e| format!("cannot resolve symlink target: {e}"))?;
-        if !canon_target.starts_with(&canon_root) {
+    let file_name = target.file_name().ok_or_else(|| "invalid file path".to_owned())?;
+    let final_target = canon_parent.join(file_name);
+    if std::fs::symlink_metadata(&final_target).is_ok_and(|m| m.file_type().is_symlink()) {
+        let canon_link = std::fs::canonicalize(&final_target).map_err(|e| format!("cannot resolve symlink target: {e}"))?;
+        if !canon_link.starts_with(&canon_root) {
             return Err("target symlink escapes the active workspace".into());
         }
     }
-    let file_name = target.file_name().ok_or_else(|| "invalid file path".to_owned())?;
-    let final_target = canon_parent.join(file_name);
+    let existing_perms = std::fs::metadata(&final_target).ok().map(|m| m.permissions());
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = canon_parent.join(format!(".opencode-tmp-{}-{seq}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp file: {e}"))?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(e) = write_res {
         std::fs::remove_file(&tmp_path).ok();
         return Err(format!("write failed: {e}"));
     }
-    if let Err(e) = std::fs::rename(&tmp_path, &final_target) {
+    if let Some(perms) = existing_perms {
+        std::fs::set_permissions(&tmp_path, perms).ok();
+    }
+    if let Err(e) = rename_with_retry(&tmp_path, &final_target) {
         std::fs::remove_file(&tmp_path).ok();
         return Err(format!("atomic rename failed: {e}"));
     }
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const DELAYS_MS: [u64; 2] = [15, 40];
+        for (attempt, delay) in DELAYS_MS.iter().enumerate() {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied) || matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    let _ = attempt;
+                    std::thread::sleep(std::time::Duration::from_millis(*delay));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    std::fs::rename(src, dst)
+}
+
 fn list_dir(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
     let (path,): (Option<String>,) = args(lua, a)?;
     let rel = path.unwrap_or_default();
-    let root = active_workspace_root();
+    let Ok(root) = resolve_local_workspace_root() else {
+        done.complete(Data::List(Vec::new()));
+        return Ok(());
+    };
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
         done.complete(Data::List(list_dir_confined(&root, &rel)));
@@ -186,7 +246,10 @@ fn list_dir(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn list_dir_confined(root: &str, rel: &str) -> Vec<Data> {
-    let Ok((canon_root, target)) = opencode_plugin_runtime::watcher::confine_path(root, rel) else {
+    let Ok((canon_root, target)) = opencode_plugin_runtime::watcher::confine_path(root, rel, false) else {
+        return Vec::new();
+    };
+    let Some(dir_rel) = opencode_plugin_runtime::watcher::relative_slash(&canon_root, &target) else {
         return Vec::new();
     };
     let Ok(read_dir) = std::fs::read_dir(&target) else {
@@ -194,6 +257,9 @@ fn list_dir_confined(root: &str, rel: &str) -> Vec<Data> {
     };
     let mut rows: Vec<(bool, String, Data)> = Vec::new();
     for entry in read_dir.flatten() {
+        if rows.len() >= MAX_LIST_ENTRIES {
+            break;
+        }
         let path = entry.path();
         let Ok(canon) = std::fs::canonicalize(&path) else { continue };
         if !canon.starts_with(&canon_root) {
@@ -201,7 +267,8 @@ fn list_dir_confined(root: &str, rel: &str) -> Vec<Data> {
         }
         let Ok(meta) = std::fs::metadata(&canon) else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rel_path) = opencode_plugin_runtime::watcher::relative_slash(&canon_root, &canon) else { continue };
+        // Report path relative to the listed directory, not an internal symlink's target.
+        let rel_path = if dir_rel.is_empty() { name.clone() } else { format!("{dir_rel}/{name}") };
         let is_dir = meta.is_dir();
         let size = if is_dir { 0.0 } else { meta.len() as f64 };
         let modified = mtime_ms(&meta);
@@ -220,7 +287,10 @@ fn list_dir_confined(root: &str, rel: &str) -> Vec<Data> {
 
 fn stat_path(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
     let (path,): (String,) = args(lua, a)?;
-    let root = active_workspace_root();
+    let Ok(root) = resolve_local_workspace_root() else {
+        done.complete(missing_stat());
+        return Ok(());
+    };
     #[cfg(not(target_arch = "wasm32"))]
     crate::plugin_host::tasks::run(move || {
         done.complete(stat_confined(&root, &path));
@@ -244,7 +314,7 @@ fn missing_stat() -> Data {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn stat_confined(root: &str, rel: &str) -> Data {
-    let Ok((canon_root, target)) = opencode_plugin_runtime::watcher::confine_path(root, rel) else {
+    let Ok((canon_root, target)) = opencode_plugin_runtime::watcher::confine_path(root, rel, false) else {
         return missing_stat();
     };
     let Ok(canon) = std::fs::canonicalize(&target) else {
@@ -273,6 +343,32 @@ fn mtime_ms(meta: &std::fs::Metadata) -> f64 {
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
+/// Server file search distinguishing HTTP failure (`None`) from legitimate 0 matches (`Some([])`).
+fn try_live_find(server: &opencode_kit::client::Server, directory: &str, query: &str, limit: usize) -> Option<Vec<String>> {
+    let url = format!(
+        "/api/fs/find?location%5Bdirectory%5D={}&query={}&type=file&limit={limit}",
+        opencode_search::query::percent_encode(directory),
+        opencode_search::query::percent_encode(query)
+    );
+    let v = server.get(&url).ok()?;
+    let arr = v["data"].as_array().or_else(|| v.as_array())?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        if item["type"].as_str() == Some("directory") {
+            continue;
+        }
+        let Some(raw) = item["path"].as_str().or_else(|| item.as_str()) else {
+            continue;
+        };
+        let norm = crate::files::data::normalize_path(raw);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Some(out)
+}
+
 fn search_files(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
     let (query, opts_val): (String, Value) = args(lua, a)?;
     let opts: spec::SearchFilesOptions = if opts_val.is_nil() {
@@ -283,42 +379,55 @@ fn search_files(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
             .map_err(|e| mlua::Error::runtime(format!("SearchFilesOptions: {e}")))?
     };
     let limit = opts.limit.unwrap_or(100).clamp(1, 1000) as usize;
-    let root = active_workspace_root();
+    let local_root = resolve_local_workspace_root().ok();
     let mut done = Some(done);
-    if !root.is_empty() {
-        cx::with_app(|app| {
-            if !app.live() {
-                return;
-            }
-            let Some(done) = done.take() else { return };
-            let root_live = root.clone();
-            let query_live = query.clone();
-            app.job(move |srv| {
-                let mut found = crate::files::data::fetch_live_find(srv, &root_live, &query_live, limit);
-                #[cfg(not(target_arch = "wasm32"))]
-                if found.is_empty() {
-                    found = search_local_workspace(&root_live, &query_live, limit);
+    cx::with_app(|app| {
+        if !app.live() {
+            return;
+        }
+        let server_dir = raw_workspace_dir(app);
+        if server_dir.is_empty() {
+            return;
+        }
+        let Some(done) = done.take() else { return };
+        let fallback_root = local_root.clone();
+        let query_live = query.clone();
+        app.job(move |srv| {
+            let found = match try_live_find(srv, &server_dir, &query_live, limit) {
+                Some(list) => list,
+                None => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { fallback_root.as_deref().map_or_else(Vec::new, |r| search_local_workspace(r, &query_live, limit)) }
+                    #[cfg(target_arch = "wasm32")]
+                    { let _ = fallback_root; Vec::new() }
                 }
-                done.complete(Data::List(found.into_iter().map(Data::String).collect()));
-                Box::new(|_: &mut App, _: &mut rune::Tx| {}) as crate::jobs::Apply
-            });
+            };
+            done.complete(Data::List(found.into_iter().map(Data::String).collect()));
+            Box::new(|_: &mut App, _: &mut rune::Tx| {}) as crate::jobs::Apply
         });
-    }
+    });
     if let Some(done) = done {
         #[cfg(not(target_arch = "wasm32"))]
-        crate::plugin_host::tasks::run(move || {
-            let found = search_local_workspace(&root, &query, limit);
-            done.complete(Data::List(found.into_iter().map(Data::String).collect()));
-        });
+        if let Some(root) = local_root {
+            crate::plugin_host::tasks::run(move || {
+                let found = search_local_workspace(&root, &query, limit);
+                done.complete(Data::List(found.into_iter().map(Data::String).collect()));
+            });
+        } else {
+            done.complete(Data::List(Vec::new()));
+        }
         #[cfg(target_arch = "wasm32")]
-        done.complete(Data::List(Vec::new()));
+        {
+            let _ = local_root;
+            done.complete(Data::List(Vec::new()));
+        }
     }
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn search_local_workspace(root: &str, query: &str, limit: usize) -> Vec<String> {
-    let Ok((canon_root, _)) = opencode_plugin_runtime::watcher::confine_path(root, "") else {
+    let Ok((canon_root, _)) = opencode_plugin_runtime::watcher::confine_path(root, "", false) else {
         return Vec::new();
     };
     let mut files = Vec::new();
@@ -375,10 +484,10 @@ fn pick_file(lua: &Lua, a: MultiValue, done: Completer, plugin: &Rc<str>, is_win
             .decode()
             .map_err(|e| mlua::Error::runtime(format!("PickFileOptions: {e}")))?
     };
-    let root = active_workspace_root();
+    let root = resolve_local_workspace_root().ok();
     let mut dialog = rune::FileDialogOptions {
         title: opts.title.unwrap_or_default(),
-        directory: (!root.is_empty()).then(|| Path::new(&root).to_path_buf()),
+        directory: root.as_deref().map(|r| Path::new(r).to_path_buf()),
         ..Default::default()
     };
     if let Some(exts) = opts.extensions {
@@ -408,10 +517,10 @@ fn pick_directory(lua: &Lua, a: MultiValue, done: Completer, plugin: &Rc<str>, i
             .decode()
             .map_err(|e| mlua::Error::runtime(format!("PickDirectoryOptions: {e}")))?
     };
-    let root = active_workspace_root();
+    let root = resolve_local_workspace_root().ok();
     let dialog = rune::FileDialogOptions {
         title: opts.title.unwrap_or_default(),
-        directory: (!root.is_empty()).then(|| Path::new(&root).to_path_buf()),
+        directory: root.as_deref().map(|r| Path::new(r).to_path_buf()),
         ..Default::default()
     };
     cx::ask(plugin, cx::Request::PickDirectory { options: dialog, done });

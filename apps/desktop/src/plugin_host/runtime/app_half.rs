@@ -74,7 +74,7 @@ pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
             let before = a.half.epoch.get();
             let vm = a.script.vm_id().unwrap_or(0);
             let prompts = services::askpass::drain(&a.half, vm).into_iter().filter_map(|(name, args)| Some((a.half.signals.borrow().get(&(vm, name))?.clone(), args)));
-            let watches = services::workspace::drain(&a.half, vm);
+            let (watches, watch_more) = services::workspace::drain(&a.half, vm);
             let mut fired: Vec<_> = services::process::drain(&a.half, vm).into_iter().chain(watches).chain(prompts).collect();
             if a.updater_rev.get() != updater_rev {
                 a.updater_rev.set(updater_rev);
@@ -104,7 +104,8 @@ pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             let mut ws_ran = false;
-            for (signal, payload) in services::websocket::drain(&a.half, vm) {
+            let (ws_events, ws_more) = services::websocket::drain(&a.half, vm);
+            for (signal, payload) in ws_events {
                 if let Some(fire) = a.half.fire.borrow().get(&vm).cloned() {
                     ws_ran |= cx::enter(app, || {
                         let values = a.script.with_lua(|lua| {
@@ -119,6 +120,9 @@ pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
                         }
                     });
                 }
+            }
+            if (watch_more || ws_more) && let Some(w) = &app.plugins.waker {
+                w();
             }
             let ran = cx::enter(app, || a.script.poll(now, tx)) || ws_ran;
             changed || before != a.half.epoch.get() || (!a.half.owns_redraw && ran)

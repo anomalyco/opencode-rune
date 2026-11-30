@@ -505,8 +505,8 @@
       { "name": "Blur", "kind": "method", "sig": "() -> ()", "doc": "Takes keyboard focus from the field." },
       { "name": "SelectAll", "kind": "method", "sig": "() -> ()", "doc": "Selects the whole text." },
       { "name": "Focused", "kind": "method", "sig": "() -> boolean", "doc": "The field has keyboard focus." },
-      { "name": "Selection", "kind": "method", "sig": "() -> EditorSelection", "since": "1.14", "doc": "The current selection range in UTF-8 byte offsets." },
-      { "name": "SetSelection", "kind": "method", "sig": "(start: integer, end: integer) -> ()", "since": "1.14", "doc": "Sets the selection range (or caret when start == end) in UTF-8 byte offsets." },
+      { "name": "Selection", "kind": "method", "sig": "() -> EditorSelection", "since": "1.14", "doc": "The current selection range in 0-based UTF-8 byte offsets." },
+      { "name": "SetSelection", "kind": "method", "sig": "(start: integer, stop: integer) -> ()", "since": "1.14", "doc": "Sets the selection range (or caret when start == stop) in 0-based UTF-8 byte offsets." },
       { "name": "Insert", "kind": "method", "sig": "(text: string) -> ()", "since": "1.14", "doc": "Inserts text at the current caret or replaces the active selection, recording an undo step." },
       { "name": "Undo", "kind": "method", "sig": "() -> ()", "since": "1.14", "doc": "Undoes the most recent edit." },
       { "name": "Redo", "kind": "method", "sig": "() -> ()", "since": "1.14", "doc": "Redoes the most recently undone edit." },
@@ -1745,9 +1745,9 @@
       { "name": "sessionId", "type": "string", "doc": "The session whose agent called it." },
       { "name": "directory", "type": "string", "doc": "That session's workspace folder." }
     ] },
-    { "name": "EditorSelection", "kind": "record", "rust": true, "doc": "An editor's active selection range in UTF-8 byte offsets.", "fields": [
-      { "name": "start", "type": "integer", "since": "1.14", "doc": "Start byte offset (inclusive)." },
-      { "name": "end", "type": "integer", "since": "1.14", "doc": "End byte offset (exclusive)." }
+    { "name": "EditorSelection", "kind": "record", "rust": true, "doc": "An editor's active selection range in 0-based UTF-8 byte offsets.", "fields": [
+      { "name": "start", "type": "integer", "since": "1.14", "doc": "0-based start UTF-8 byte offset (inclusive)." },
+      { "name": "stop", "type": "integer", "since": "1.14", "doc": "0-based end UTF-8 byte offset (exclusive)." }
     ] },
     { "name": "WsConnectOptions", "kind": "record", "rust": true, "doc": "Options for `WebSocket:Connect`.", "fields": [
       { "name": "headers", "type": "{ [string]: string }?", "since": "1.14", "doc": "Additional HTTP headers sent on the upgrade handshake." },
@@ -1819,9 +1819,12 @@
       { "name": "id", "type": "string", "since": "1.14", "doc": "Plugin identifier." },
       { "name": "label", "type": "string", "since": "1.14", "doc": "Display label." },
       { "name": "source", "type": "string", "since": "1.14", "doc": "Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind)." },
+      { "name": "target", "type": "string?", "since": "1.14", "doc": "Package target specifier to pass to `Plugins:UpdateAsync`, when sourced from a package." },
       { "name": "version", "type": "string?", "since": "1.14", "doc": "Installed package version, when sourced from a package." },
       { "name": "outdated", "type": "boolean", "since": "1.14", "doc": "True when a newer package version is available." },
+      { "name": "updating", "type": "boolean?", "since": "1.14", "doc": "True while the server is updating this package." },
       { "name": "state", "type": "string", "since": "1.14", "doc": "Runtime status (`active`, `failed`, or server-provided status)." },
+      { "name": "error", "type": "string?", "since": "1.14", "doc": "Failure description when `state` is `failed`." },
       { "name": "features", "type": "ServerPluginFeatures", "since": "1.14", "doc": "Capabilities declared by the plugin." }
     ] }
   ],
@@ -2102,9 +2105,9 @@
       { "name": "Connect", "kind": "method", "sig": "(url: string, opts: WsConnectOptions?) -> WebSocketHandle", "since": "1.14", "doc": "Opens a WebSocket connection to a `ws://` or `wss://` URL." }
     ] },
     { "name": "Plugins", "halves": ["window", "app"], "since": "1.14", "doc": "Server plugin inventory and package update administration.", "members": [
-      { "name": "ListAsync", "kind": "method", "sig": "(dir: string?) -> { ServerPluginInfo }", "yields": true, "since": "1.14", "doc": "Lists plugins loaded by the active server (optionally scoped to `dir`)." },
-      { "name": "CheckUpdatesAsync", "kind": "method", "sig": "(target: string?) -> { ServerPluginInfo }", "yields": true, "since": "1.14", "doc": "Checks one or all package plugins for available updates." },
-      { "name": "UpdateAsync", "kind": "method", "sig": "(targets: { string }) -> boolean", "yields": true, "since": "1.14", "doc": "Installs updates for the given package targets and reloads affected locations." }
+      { "name": "ListAsync", "kind": "method", "sig": "(dir: string?) -> { ServerPluginInfo }", "yields": true, "since": "1.14", "doc": "Lists plugins loaded by the active server (optionally scoped to `dir`). Returns an empty list if unsupported, offline, or failed." },
+      { "name": "CheckUpdatesAsync", "kind": "method", "sig": "(target: string?) -> { ServerPluginInfo }", "yields": true, "since": "1.14", "doc": "Checks one or all package plugins for available updates. Returns an empty list if unsupported, offline, or failed." },
+      { "name": "UpdateAsync", "kind": "method", "sig": "(targets: { string }) -> boolean", "yields": true, "since": "1.14", "doc": "Installs updates for the given package targets and reloads affected locations. Returns false when `targets` is empty, unsupported, offline, or failed." }
     ] }
   ],
   "events": [

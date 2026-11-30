@@ -380,11 +380,16 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         for (signal, args) in services::process::drain(&half, vm) {
             ran |= fire_value(app, i, signal, args);
         }
-        for (signal, args) in services::workspace::drain(&half, vm) {
+        let (watch_events, watch_more) = services::workspace::drain(&half, vm);
+        for (signal, args) in watch_events {
             ran |= fire_value(app, i, signal, args);
         }
-        for (signal, payload) in services::websocket::drain(&half, vm) {
+        let (ws_events, ws_more) = services::websocket::drain(&half, vm);
+        for (signal, payload) in ws_events {
             ran |= fire_ws(app, i, signal, payload);
+        }
+        if (watch_more || ws_more) && let Some(w) = &app.plugins.waker {
+            w();
         }
         // Taken only when there is some: a write to the host rebuilds every region showing it.
         let caught = if app.plugins.dormant.catch_up.contains_key(&*half.id) {

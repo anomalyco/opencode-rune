@@ -1,23 +1,35 @@
-//! App-independent workspace-confined filesystem watcher (`Workspace:WatchPath`) with an
-//! explicit lifecycle state machine, bounded change queue, and automatic teardown on reload/stop.
+//! App-independent workspace-confined filesystem watcher (`Workspace:WatchPath`) and strict
+//! pre-syscall path confinement with an explicit lifecycle state machine, deduplicated change
+//! queue, off-thread watch setup, and automatic teardown on reload/stop.
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mlua::{Function, Lua, Table, Value};
 use rune_luau::Data;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::luau::method;
 
 /// Bounded queued path notifications per plugin half.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING: usize = 512;
+
+/// Maximum watcher events delivered per poll so bursts do not stall a 120 Hz frame.
+pub const MAX_DRAIN_PER_POLL: usize = 64;
+
+/// Heavy directories skipped when recursively watching a parent directory.
+#[cfg(not(target_arch = "wasm32"))]
+const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".hg", ".svn"];
 
 /// Explicit lifecycle phase of a plugin filesystem watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,40 +64,156 @@ pub fn step(phase: &mut WatchPhase, event: WatchEvent) -> Option<WatchEffect> {
     }
 }
 
-/// Resolves `raw` inside `root` strictly, rejecting empty roots, NUL bytes, traversal outside
-/// `root`, and symlink escapes. Returns `(canonical_root, confined_target)`.
-///
-/// Works both for existing paths (files, directories, symlinks) and not-yet-existing paths whose
-/// deepest existing ancestor lies inside `canonical_root`.
+/// Rejects UNC/device prefixes, drive-relative or root-relative escapes, NTFS ADS (`:`),
+/// Windows reserved device names, and trailing separators on write BEFORE any OS syscall.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn confine_path(root: &str, raw: &str) -> Result<(PathBuf, PathBuf), String> {
+fn validate_raw_path(raw: &str, for_write: bool) -> Result<(), String> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("path contains control characters".into());
+    }
+    let norm = raw.replace('\\', "/");
+    if norm.starts_with("//") || norm.starts_with("/??/") {
+        return Err("UNC and device paths are not permitted".into());
+    }
+    if for_write && (norm.ends_with('/') || norm.is_empty() || norm == ".") {
+        return Err("write target must be a file path".into());
+    }
+    let bytes = norm.as_bytes();
+    // Reject Windows drive-relative (`C:foo`) paths on every platform.
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes.get(2) != Some(&b'/') {
+        return Err("drive-relative paths are not permitted".into());
+    }
+    // On Windows, reject root-relative paths like `\Windows` or `/Windows` without a drive prefix.
+    #[cfg(windows)]
+    if norm.starts_with('/') {
+        return Err("root-relative paths are not permitted".into());
+    }
+    let body = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        &norm[3..]
+    } else {
+        norm.as_str()
+    };
+    for seg in body.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.contains(':') {
+            return Err("alternate data streams and colon characters are not permitted".into());
+        }
+        #[cfg(windows)]
+        if for_write && (seg.ends_with(' ') || seg.ends_with('.')) && seg != "." && seg != ".." {
+            return Err("trailing spaces or dots are not permitted on Windows".into());
+        }
+        if is_windows_reserved_name(seg) {
+            return Err(format!("reserved device name {seg:?} is not permitted"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn path_starts_with_ci(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut pc = path.components();
+        for rc in root.components() {
+            let Some(p) = pc.next() else { return false };
+            if !p.as_os_str().to_string_lossy().eq_ignore_ascii_case(&rc.as_os_str().to_string_lossy()) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn path_eq_ci(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Resolves `raw` inside `root` strictly, performing lexical confinement BEFORE any OS syscall
+/// on `raw` (preventing Windows SMB/UNC NTLM leaks and escape probing), then verifying physical
+/// containment via `canonicalize` and rejecting symlinks or dangling symlinks that escape.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn confine_path(root: &str, raw: &str, for_write: bool) -> Result<(PathBuf, PathBuf), String> {
     if root.trim().is_empty() {
         return Err("no active workspace directory".into());
     }
-    if raw.contains('\0') {
-        return Err("path contains a NUL byte".into());
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() || for_write {
+        validate_raw_path(trimmed, for_write)?;
     }
     let canon_root = std::fs::canonicalize(root).map_err(|e| format!("workspace root unavailable: {e}"))?;
-    let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." {
+        if for_write {
+            return Err("write target must be a file path".into());
+        }
         return Ok((canon_root.clone(), canon_root));
     }
+    let lex_root = normalize_lexical(&strip_verbatim(&canon_root))?;
     let input = Path::new(trimmed);
     let candidate = if input.is_absolute() {
-        input.to_path_buf()
+        let norm_abs = normalize_lexical(input)?;
+        if !path_starts_with_ci(&norm_abs, &lex_root) {
+            return Err("path escapes the active workspace".into());
+        }
+        let count = lex_root.components().count();
+        let rel: PathBuf = norm_abs.components().skip(count).collect();
+        canon_root.join(rel)
     } else {
-        canon_root.join(input)
+        let norm_rel = normalize_lexical(&lex_root.join(input))?;
+        if !path_starts_with_ci(&norm_rel, &lex_root) {
+            return Err("path escapes the active workspace".into());
+        }
+        let count = lex_root.components().count();
+        let rel: PathBuf = norm_rel.components().skip(count).collect();
+        canon_root.join(rel)
     };
-    let normalized = normalize_lexical(&candidate)?;
-    if let Ok(canon_target) = std::fs::canonicalize(&normalized) {
+
+    // Now safe to hit disk: candidate is guaranteed lexically inside canon_root.
+    if let Ok(canon_target) = std::fs::canonicalize(&candidate) {
         if !canon_target.starts_with(&canon_root) {
             return Err("path escapes the active workspace".into());
         }
         return Ok((canon_root, canon_target));
     }
-    // Walk up to the deepest existing entry (stopping at dangling symlinks too via
-    // `symlink_metadata`) so neither not-yet-created paths nor dangling symlinks can escape.
-    let mut existing = normalized.as_path();
+    // Walk up to the deepest existing entry (stopping at dangling symlinks via `symlink_metadata`)
+    // so neither not-yet-created paths nor dangling symlinks can escape.
+    let mut existing = candidate.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while std::fs::symlink_metadata(existing).is_err() {
         let Some(name) = existing.file_name() else {
@@ -143,6 +271,33 @@ fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+#[derive(Default)]
+struct WatchInbox {
+    queue: VecDeque<(u64, String)>,
+    set: HashSet<(u64, String)>,
+}
+
+impl WatchInbox {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn push_dedup(&mut self, id: u64, rel: String) -> bool {
+        if self.set.contains(&(id, rel.clone())) {
+            return false;
+        }
+        if self.queue.len() >= MAX_PENDING {
+            // Emit a single root/rescan marker ("") instead of silently dropping events.
+            let marker = (id, String::new());
+            if self.set.insert(marker.clone()) {
+                self.queue.push_back(marker);
+                return true;
+            }
+            return false;
+        }
+        self.set.insert((id, rel.clone()));
+        self.queue.push_back((id, rel));
+        true
+    }
+}
+
 struct WatchEntry {
     vm: u64,
     phase: Arc<Mutex<WatchPhase>>,
@@ -170,7 +325,7 @@ impl WatchEntry {
 #[derive(Default)]
 pub struct Watchers {
     entries: RefCell<HashMap<u64, WatchEntry>>,
-    inbox: Arc<Mutex<VecDeque<(u64, String)>>>,
+    inbox: Arc<Mutex<WatchInbox>>,
 }
 
 impl Drop for Watchers {
@@ -185,38 +340,74 @@ impl Watchers {
         !self.entries.borrow().is_empty()
     }
 
-    /// Drains queued path change notifications for `vm` as `(signal, args)` pairs, coalescing
-    /// duplicate paths per watcher.
-    pub fn drain(&self, vm: u64) -> Vec<(Value, Data)> {
-        let events: Vec<(u64, String)> = match self.inbox.lock() {
-            Ok(mut q) if !q.is_empty() => q.drain(..).collect(),
-            _ => return Vec::new(),
+    /// Drains up to [`MAX_DRAIN_PER_POLL`] queued path change notifications for `vm`, returning
+    /// `(deliveries, has_more)`.
+    pub fn drain(&self, vm: u64) -> (Vec<(Value, Data)>, bool) {
+        let mut popped = Vec::new();
+        let has_more = match self.inbox.lock() {
+            Ok(mut q) => {
+                if q.queue.is_empty() {
+                    return (Vec::new(), false);
+                }
+                let entries = self.entries.borrow();
+                let mut kept = VecDeque::new();
+                let mut remaining_for_vm = false;
+                while let Some((id, rel)) = q.queue.pop_front() {
+                    let belongs = entries.get(&id).is_some_and(|e| e.vm == vm);
+                    if !belongs {
+                        if entries.contains_key(&id) {
+                            kept.push_back((id, rel));
+                        } else {
+                            q.set.remove(&(id, rel));
+                        }
+                        continue;
+                    }
+                    if popped.len() < MAX_DRAIN_PER_POLL {
+                        q.set.remove(&(id, rel.clone()));
+                        popped.push((id, rel));
+                    } else {
+                        remaining_for_vm = true;
+                        kept.push_back((id, rel));
+                    }
+                }
+                q.queue = kept;
+                remaining_for_vm
+            }
+            Err(_) => return (Vec::new(), false),
         };
         let entries = self.entries.borrow();
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (id, rel) in events {
-            if !seen.insert((id, rel.clone())) {
-                continue;
-            }
+        let mut out = Vec::with_capacity(popped.len());
+        for (id, rel) in popped {
             let Some(entry) = entries.get(&id).filter(|e| e.vm == vm) else { continue };
-            let open = entry.phase.lock().is_ok_and(|p| *p == WatchPhase::Watching);
-            if open {
+            if entry.phase.lock().is_ok_and(|p| *p == WatchPhase::Watching) {
                 out.push((entry.changed.clone(), Data::List(vec![Data::String(rel)])));
             }
         }
-        out
+        (out, has_more)
     }
 
-    /// Closes and drops every watcher whose VM is not `keep_vm`.
+    /// Closes and drops every watcher whose VM is not `keep_vm` and purges their queued events.
     pub fn reap(&self, keep_vm: Option<u64>) {
-        self.entries.borrow_mut().retain(|_, entry| {
+        let mut removed = Vec::new();
+        self.entries.borrow_mut().retain(|&id, entry| {
             let keep = Some(entry.vm) == keep_vm;
             if !keep {
                 entry.close();
+                removed.push(id);
             }
             keep
         });
+        if !removed.is_empty() && let Ok(mut q) = self.inbox.lock() {
+            let mut kept = VecDeque::with_capacity(q.queue.len());
+            while let Some((id, rel)) = q.queue.pop_front() {
+                if removed.contains(&id) {
+                    q.set.remove(&(id, rel));
+                } else {
+                    kept.push_back((id, rel));
+                }
+            }
+            q.queue = kept;
+        }
     }
 
     /// Opens a confined watcher on `raw_path` inside `workspace_root` and returns a Luau `WatchHandle`.
@@ -229,96 +420,188 @@ impl Watchers {
         workspace_root: &str,
         raw_path: &str,
     ) -> mlua::Result<Table> {
-        let id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
-        let phase = Arc::new(Mutex::new(WatchPhase::Watching));
-        let changed: Value = script_signal.call(())?;
-
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (lua, vm, script_signal, waker, workspace_root, raw_path);
+            Err(mlua::Error::runtime("Workspace:WatchPath is not available on wasm32"))
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        let watcher_slot = {
-            let (canon_root, target) = confine_path(workspace_root, raw_path)
+        {
+            let (canon_root, target) = confine_path(workspace_root, raw_path, false)
                 .map_err(|e| mlua::Error::runtime(format!("Workspace:WatchPath: {e}")))?;
             let is_dir = target.is_dir();
-            // Watching a file's parent directory catches atomic temp+rename writes (e.g. `.git/HEAD`).
-            let (watch_dir, mode, target_file) = if is_dir {
-                (target.clone(), notify::RecursiveMode::Recursive, None)
+            let (watch_dir, target_file) = if is_dir {
+                (target.clone(), None)
             } else {
                 let parent = target
                     .parent()
                     .filter(|p| p.starts_with(&canon_root))
                     .ok_or_else(|| mlua::Error::runtime("Workspace:WatchPath: parent escapes workspace"))?
                     .to_path_buf();
-                (parent, notify::RecursiveMode::NonRecursive, Some(target))
+                (parent, Some(target))
             };
-            let phase_cb = phase.clone();
+            // Skip heavy ignored dirs unless the caller explicitly targeted inside one (e.g. `.git/HEAD`).
+            let skip_ignored = is_dir && !has_ignored_component(&canon_root, &watch_dir);
+
+            let id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
+            let phase = Arc::new(Mutex::new(WatchPhase::Watching));
+            let watcher_slot: Arc<Mutex<Option<notify::RecommendedWatcher>>> = Arc::new(Mutex::new(None));
+            let changed: Value = script_signal.call(())?;
+
+            let h = lua.create_table()?;
+            h.raw_set("Changed", changed.clone())?;
+            let owner = Rc::downgrade(self);
+            method(lua, &h, "Close", move |_, ()| {
+                if let Some(w) = owner.upgrade()
+                    && let Some(entry) = w.entries.borrow_mut().remove(&id)
+                {
+                    entry.close();
+                }
+                Ok(())
+            })?;
+
+            self.entries.borrow_mut().insert(
+                id,
+                WatchEntry {
+                    vm,
+                    phase: phase.clone(),
+                    changed,
+                    watcher: watcher_slot.clone(),
+                },
+            );
+
+            // Set up the OS watcher off the UI thread so recursive directory watches never stall frames.
             let inbox = self.inbox.clone();
-            let root_cb = canon_root.clone();
-            let mut rec = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                let Ok(ev) = res else { return };
-                if matches!(ev.kind, notify::EventKind::Access(_)) {
-                    return;
-                }
-                let mut pushed = false;
-                for p in ev.paths {
-                    let resolved = std::fs::canonicalize(&p).unwrap_or(p);
-                    if !resolved.starts_with(&root_cb) {
-                        continue;
-                    }
-                    if let Some(ref only_file) = target_file
-                        && &resolved != only_file
-                    {
-                        continue;
-                    }
-                    let Some(rel) = relative_slash(&root_cb, &resolved) else { continue };
-                    let effect = match phase_cb.lock() {
-                        Ok(mut ph) => step(&mut ph, WatchEvent::FsChanged(rel)),
-                        Err(_) => None,
-                    };
-                    if let Some(WatchEffect::EmitChanged(rel)) = effect
-                        && let Ok(mut q) = inbox.lock()
-                        && q.len() < MAX_PENDING
-                    {
-                        q.push_back((id, rel));
-                        pushed = true;
-                    }
-                }
-                if pushed && let Some(w) = &waker {
-                    w();
-                }
-            })
-            .map_err(|e| mlua::Error::runtime(format!("Workspace:WatchPath: {e}")))?;
-            use notify::Watcher as _;
-            rec.watch(&watch_dir, mode)
-                .map_err(|e| mlua::Error::runtime(format!("Workspace:WatchPath: {e}")))?;
-            Arc::new(Mutex::new(Some(rec)))
-        };
-
-        #[cfg(target_arch = "wasm32")]
-        let _ = (workspace_root, raw_path, waker);
-
-        self.entries.borrow_mut().insert(
-            id,
-            WatchEntry {
-                vm,
-                phase,
-                changed: changed.clone(),
-                #[cfg(not(target_arch = "wasm32"))]
-                watcher: watcher_slot,
-            },
-        );
-
-        let h = lua.create_table()?;
-        h.raw_set("Changed", changed)?;
-        let owner = Rc::downgrade(self);
-        method(lua, &h, "Close", move |_, ()| {
-            if let Some(w) = owner.upgrade()
-                && let Some(entry) = w.entries.borrow_mut().remove(&id)
-            {
-                entry.close();
-            }
-            Ok(())
-        })?;
-        Ok(h)
+            crate::tasks::run(move || {
+                install_watcher(id, canon_root, watch_dir, is_dir, skip_ignored, target_file, phase, watcher_slot, inbox, waker);
+            });
+            Ok(h)
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_ignored_component(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).ok().is_some_and(|rel| {
+        rel.components().any(|c| match c {
+            Component::Normal(s) => s.to_str().is_some_and(|n| IGNORED_DIRS.contains(&n)),
+            _ => false,
+        })
+    })
+}
+
+/// Resolves an OS event path inside `canon_root`, falling back to canonicalizing its parent
+/// when the leaf was deleted or renamed away.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_event_path(canon_root: &Path, raw: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        return canon.starts_with(canon_root).then_some(canon);
+    }
+    let name = raw.file_name()?;
+    let parent = raw.parent()?;
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    if !canon_parent.starts_with(canon_root) {
+        return None;
+    }
+    Some(canon_parent.join(name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn install_watcher(
+    id: u64,
+    canon_root: PathBuf,
+    watch_dir: PathBuf,
+    is_dir: bool,
+    skip_ignored: bool,
+    target_file: Option<PathBuf>,
+    phase: Arc<Mutex<WatchPhase>>,
+    watcher_slot: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
+    inbox: Arc<Mutex<WatchInbox>>,
+    waker: Option<rune::Waker>,
+) {
+    if phase.lock().is_ok_and(|p| *p == WatchPhase::Closed) {
+        return;
+    }
+    let phase_cb = phase.clone();
+    let root_cb = canon_root.clone();
+    let Ok(mut rec) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        if matches!(ev.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+        let mut pushed = false;
+        for p in ev.paths {
+            let Some(resolved) = resolve_event_path(&root_cb, &p) else { continue };
+            if skip_ignored && has_ignored_component(&root_cb, &resolved) {
+                continue;
+            }
+            if let Some(ref only_file) = target_file
+                && !path_eq_ci(&resolved, only_file)
+            {
+                continue;
+            }
+            let Some(rel) = relative_slash(&root_cb, &resolved) else { continue };
+            let effect = match phase_cb.lock() {
+                Ok(mut ph) => step(&mut ph, WatchEvent::FsChanged(rel)),
+                Err(_) => None,
+            };
+            if let Some(WatchEffect::EmitChanged(rel)) = effect
+                && let Ok(mut q) = inbox.lock()
+                && q.push_dedup(id, rel)
+            {
+                pushed = true;
+            }
+        }
+        if pushed && let Some(w) = &waker {
+            w();
+        }
+    }) else {
+        return;
+    };
+    use notify::Watcher as _;
+    if !is_dir {
+        if rec.watch(&watch_dir, notify::RecursiveMode::NonRecursive).is_err() {
+            return;
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            // Walk non-ignored directories on Linux so inotify does not burn handles on `.git`/`node_modules`.
+            const MAX_LINUX_DIRS: usize = 4096;
+            let mut stack = vec![watch_dir];
+            let mut count = 0usize;
+            while let Some(dir) = stack.pop() {
+                if count >= MAX_LINUX_DIRS || phase.lock().is_ok_and(|p| *p == WatchPhase::Closed) {
+                    break;
+                }
+                if rec.watch(&dir, notify::RecursiveMode::NonRecursive).is_ok() {
+                    count += 1;
+                }
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if !ft.is_dir() || ft.is_symlink() {
+                        continue;
+                    }
+                    if skip_ignored && entry.file_name().to_str().is_some_and(|n| IGNORED_DIRS.contains(&n)) {
+                        continue;
+                    }
+                    stack.push(entry.path());
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if rec.watch(&watch_dir, notify::RecursiveMode::Recursive).is_err() {
+            return;
+        }
+    }
+    // Re-check Close() race before installing the watcher.
+    let still_open = phase.lock().is_ok_and(|p| *p == WatchPhase::Watching);
+    if still_open && let Ok(mut slot) = watcher_slot.lock() {
+        *slot = Some(rec);
+    }
+}

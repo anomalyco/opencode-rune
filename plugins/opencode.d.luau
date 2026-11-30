@@ -381,10 +381,10 @@ export type Editor = {
     SelectAll: (self: Editor) -> (),
     --- The field has keyboard focus.
     Focused: (self: Editor) -> boolean,
-    --- The current selection range in UTF-8 byte offsets.
+    --- The current selection range in 0-based UTF-8 byte offsets.
     Selection: (self: Editor) -> EditorSelection,
-    --- Sets the selection range (or caret when start == end) in UTF-8 byte offsets.
-    SetSelection: (self: Editor, start: number, end: number) -> (),
+    --- Sets the selection range (or caret when start == stop) in 0-based UTF-8 byte offsets.
+    SetSelection: (self: Editor, start: number, stop: number) -> (),
     --- Inserts text at the current caret or replaces the active selection, recording an undo step.
     Insert: (self: Editor, text: string) -> (),
     --- Undoes the most recent edit.
@@ -5743,12 +5743,12 @@ export type McpCallContext = {
     directory: string,
 }
 
---- An editor's active selection range in UTF-8 byte offsets.
+--- An editor's active selection range in 0-based UTF-8 byte offsets.
 export type EditorSelection = {
-    --- Start byte offset (inclusive).
+    --- 0-based start UTF-8 byte offset (inclusive).
     start: number,
-    --- End byte offset (exclusive).
-    end: number,
+    --- 0-based end UTF-8 byte offset (exclusive).
+    stop: number,
 }
 
 --- Options for `WebSocket:Connect`.
@@ -5891,12 +5891,18 @@ export type ServerPluginInfo = {
     label: string,
     --- Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind).
     source: string,
+    --- Package target specifier to pass to `Plugins:UpdateAsync`, when sourced from a package.
+    target: string?,
     --- Installed package version, when sourced from a package.
     version: string?,
     --- True when a newer package version is available.
     outdated: boolean,
+    --- True while the server is updating this package.
+    updating: boolean?,
     --- Runtime status (`active`, `failed`, or server-provided status).
     state: string,
+    --- Failure description when `state` is `failed`.
+    error: string?,
     --- Capabilities declared by the plugin.
     features: ServerPluginFeatures,
 }
@@ -6393,11 +6399,11 @@ export type WebSocketService = {
 
 --- Server plugin inventory and package update administration. Both halves: `ctx:GetService("Plugins")`.
 export type PluginsService = {
-    --- Lists plugins loaded by the active server (optionally scoped to `dir`). Yields: call it from a handler, a task or a signal callback.
+    --- Lists plugins loaded by the active server (optionally scoped to `dir`). Returns an empty list if unsupported, offline, or failed. Yields: call it from a handler, a task or a signal callback.
     ListAsync: (self: PluginsService, dir: string?) -> { ServerPluginInfo },
-    --- Checks one or all package plugins for available updates. Yields: call it from a handler, a task or a signal callback.
+    --- Checks one or all package plugins for available updates. Returns an empty list if unsupported, offline, or failed. Yields: call it from a handler, a task or a signal callback.
     CheckUpdatesAsync: (self: PluginsService, target: string?) -> { ServerPluginInfo },
-    --- Installs updates for the given package targets and reloads affected locations. Yields: call it from a handler, a task or a signal callback.
+    --- Installs updates for the given package targets and reloads affected locations. Returns false when `targets` is empty, unsupported, offline, or failed. Yields: call it from a handler, a task or a signal callback.
     UpdateAsync: (self: PluginsService, targets: { string }) -> boolean,
 }
 

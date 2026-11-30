@@ -233,7 +233,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                 tx.open_files(options, move |_: &mut App, res, _: &mut Tx| {
                     if let Some(done) = done.borrow_mut().take() {
                         let out = match res {
-                            Ok(Some(paths)) => Data::List(
+                            Ok(Some(paths)) if !paths.is_empty() => Data::List(
                                 paths.into_iter().map(|p| Data::String(p.to_string_lossy().into_owned())).collect(),
                             ),
                             _ => Data::Nil,
@@ -265,6 +265,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                 }
             });
         }
+        Request::EditorChanged(index) => crate::plugin_host::input_changed(app, plugin, index, tx),
         Request::Dev { name, value } => services::diag::apply(app, &name, value, tx),
         Request::ServersChanged => crate::plugin_host::servers_changed(app, tx),
         Request::SetModelBadges { vm, badges } => {

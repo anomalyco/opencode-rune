@@ -553,9 +553,9 @@ Server plugin inventory and package update administration. Halves: window, app. 
 
 | Member | Type | Description |
 |---|---|---|
-| `:ListAsync` | `(dir: string?) -> { ServerPluginInfo }` | Lists plugins loaded by the active server (optionally scoped to `dir`). Yields. Since 1.14. |
-| `:CheckUpdatesAsync` | `(target: string?) -> { ServerPluginInfo }` | Checks one or all package plugins for available updates. Yields. Since 1.14. |
-| `:UpdateAsync` | `(targets: { string }) -> boolean` | Installs updates for the given package targets and reloads affected locations. Yields. Since 1.14. |
+| `:ListAsync` | `(dir: string?) -> { ServerPluginInfo }` | Lists plugins loaded by the active server (optionally scoped to `dir`). Returns an empty list if unsupported, offline, or failed. Yields. Since 1.14. |
+| `:CheckUpdatesAsync` | `(target: string?) -> { ServerPluginInfo }` | Checks one or all package plugins for available updates. Returns an empty list if unsupported, offline, or failed. Yields. Since 1.14. |
+| `:UpdateAsync` | `(targets: { string }) -> boolean` | Installs updates for the given package targets and reloads affected locations. Returns false when `targets` is empty, unsupported, offline, or failed. Yields. Since 1.14. |
 
 ## UI nodes
 
@@ -1521,8 +1521,8 @@ A host-owned text field's content: typing, IME, selection and undo stay in the h
 | `:Blur` | `() -> ()` | Takes keyboard focus from the field. |
 | `:SelectAll` | `() -> ()` | Selects the whole text. |
 | `:Focused` | `() -> boolean` | The field has keyboard focus. |
-| `:Selection` | `() -> EditorSelection` | The current selection range in UTF-8 byte offsets. Since 1.14. |
-| `:SetSelection` | `(start: number, end: number) -> ()` | Sets the selection range (or caret when start == end) in UTF-8 byte offsets. Since 1.14. |
+| `:Selection` | `() -> EditorSelection` | The current selection range in 0-based UTF-8 byte offsets. Since 1.14. |
+| `:SetSelection` | `(start: number, stop: number) -> ()` | Sets the selection range (or caret when start == stop) in 0-based UTF-8 byte offsets. Since 1.14. |
 | `:Insert` | `(text: string) -> ()` | Inserts text at the current caret or replaces the active selection, recording an undo step. Since 1.14. |
 | `:Undo` | `() -> ()` | Undoes the most recent edit. Since 1.14. |
 | `:Redo` | `() -> ()` | Redoes the most recently undone edit. Since 1.14. |
@@ -3645,12 +3645,12 @@ Where an MCP tool call comes from.
 
 ### EditorSelection
 
-An editor's active selection range in UTF-8 byte offsets.
+An editor's active selection range in 0-based UTF-8 byte offsets.
 
 | Field | Type | Description |
 |---|---|---|
-| `start` | `number` | Start byte offset (inclusive). Since 1.14. |
-| `end` | `number` | End byte offset (exclusive). Since 1.14. |
+| `start` | `number` | 0-based start UTF-8 byte offset (inclusive). Since 1.14. |
+| `stop` | `number` | 0-based end UTF-8 byte offset (exclusive). Since 1.14. |
 
 ### WsConnectOptions
 
@@ -3797,9 +3797,12 @@ One server plugin entry returned by `Plugins:ListAsync` or `Plugins:CheckUpdates
 | `id` | `string` | Plugin identifier. Since 1.14. |
 | `label` | `string` | Display label. Since 1.14. |
 | `source` | `string` | Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind). Since 1.14. |
+| `target` | `string?` | Package target specifier to pass to `Plugins:UpdateAsync`, when sourced from a package. Since 1.14. |
 | `version` | `string?` | Installed package version, when sourced from a package. Since 1.14. |
 | `outdated` | `boolean` | True when a newer package version is available. Since 1.14. |
+| `updating` | `boolean?` | True while the server is updating this package. Since 1.14. |
 | `state` | `string` | Runtime status (`active`, `failed`, or server-provided status). Since 1.14. |
+| `error` | `string?` | Failure description when `state` is `failed`. Since 1.14. |
 | `features` | `ServerPluginFeatures` | Capabilities declared by the plugin. Since 1.14. |
 
 ## plugin.toml

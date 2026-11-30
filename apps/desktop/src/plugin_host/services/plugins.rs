@@ -54,13 +54,12 @@ fn run_on_server(app_half: bool, fallback: Data, done: Completer, work: impl FnO
     let mut fallback = Some(fallback);
     cx::with_app(|app| {
         let (Some(done), Some(work), Some(fallback)) = (done.take(), work.take(), fallback.take()) else { return };
+        // Never fall back to `own_server()` when a window has `!app.live()` (fixtures/stories/disconnected).
         if app.live() {
             app.job(move |srv| {
                 done.complete(work(srv));
                 Box::new(|_: &mut App, _: &mut rune::Tx| {}) as crate::jobs::Apply
             });
-        } else if let Some(own) = crate::servers::runtime::own_server() {
-            crate::plugin_host::tasks::run(move || done.complete(work(&own)));
         } else {
             done.complete(fallback);
         }
@@ -94,6 +93,10 @@ fn check_updates(lua: &Lua, a: MultiValue, done: Completer, app_half: bool) -> m
 
 fn update_plugins(lua: &Lua, a: MultiValue, done: Completer, app_half: bool) -> mlua::Result<()> {
     let (targets,): (Vec<String>,) = args(lua, a)?;
+    if targets.is_empty() {
+        done.complete(Data::Bool(false));
+        return Ok(());
+    }
     run_on_server(app_half, Data::Bool(false), done, move |srv| {
         Data::Bool(matches!(srv.update_plugins(&targets), Ok(PluginEndpoint::Supported(()))))
     });
@@ -103,17 +106,23 @@ fn update_plugins(lua: &Lua, a: MultiValue, done: Completer, app_half: bool) -> 
 fn plugin_info_to_data(info: &PluginInfo) -> Data {
     let label = info.label();
     let id = info.id.clone().unwrap_or_else(|| label.clone());
-    let (source, version, outdated) = match &info.source {
-        PluginSource::Builtin => ("builtin".to_owned(), None, false),
-        PluginSource::Package { version, outdated, .. } => ("package".to_owned(), version.clone(), *outdated),
-        PluginSource::Local { .. } => ("local".to_owned(), None, false),
-        PluginSource::Sdk => ("sdk".to_owned(), None, false),
-        PluginSource::Unknown(kind) => (kind.clone(), None, false),
+    let (source, target, version, outdated, updating) = match &info.source {
+        PluginSource::Builtin => ("builtin".to_owned(), None, None, false, None),
+        PluginSource::Package { target, version, outdated, updating } => (
+            "package".to_owned(),
+            (!target.is_empty()).then(|| target.clone()),
+            version.clone(),
+            *outdated,
+            Some(*updating),
+        ),
+        PluginSource::Local { .. } => ("local".to_owned(), None, None, false, None),
+        PluginSource::Sdk => ("sdk".to_owned(), None, None, false, None),
+        PluginSource::Unknown(kind) => (kind.clone(), None, None, false, None),
     };
-    let state = match &info.state {
-        PluginState::Active => "active".to_owned(),
-        PluginState::Failed { .. } => "failed".to_owned(),
-        PluginState::Unknown(s) => s.clone(),
+    let (state, error) = match &info.state {
+        PluginState::Active => ("active".to_owned(), None),
+        PluginState::Failed { error, .. } => ("failed".to_owned(), (!error.is_empty()).then(|| error.clone())),
+        PluginState::Unknown(s) => (s.clone(), None),
     };
     let features = map([
         ("server", Data::Bool(info.features.server)),
@@ -125,9 +134,12 @@ fn plugin_info_to_data(info: &PluginInfo) -> Data {
         ("id", Data::String(id)),
         ("label", Data::String(label)),
         ("source", Data::String(source)),
+        ("target", target.map_or(Data::Nil, Data::String)),
         ("version", version.map_or(Data::Nil, Data::String)),
         ("outdated", Data::Bool(outdated)),
+        ("updating", updating.map_or(Data::Nil, Data::Bool)),
         ("state", Data::String(state)),
+        ("error", error.map_or(Data::Nil, Data::String)),
         ("features", features),
     ])
 }
