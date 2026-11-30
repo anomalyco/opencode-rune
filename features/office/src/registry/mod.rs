@@ -644,7 +644,9 @@ pub fn reopen_all() {
     REGISTRY.with_borrow_mut(|r| {
         let cjk_dir = super::cjk::pack_dir().map(|p| p.to_string_lossy().into_owned());
         for (id, doc) in &r.docs {
-            if matches!(doc.state, State::Open(_)) {
+            // Excel (`Xlsx::open`) does not take `FontPacks`, so reopening a workbook on CJK arrival
+            // would only blank its active viewport and reset selection to A1.
+            if doc.kind != Kind::Spreadsheet && matches!(doc.state, State::Open(_)) {
                 engine::send(Request::Reopen { doc_id: *id, cjk_dir: cjk_dir.clone(), now_serial: now_serial() }, Vec::new());
             }
         }

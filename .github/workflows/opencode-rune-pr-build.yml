@@ -71,7 +71,7 @@ jobs:
         with:
           workspaces: apps/office-engine
           key: office-engine-check-linux
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          save-if: true
       - name: Check standalone office-engine sidecar
         run: cargo check --locked --manifest-path apps/office-engine/Cargo.toml
 
