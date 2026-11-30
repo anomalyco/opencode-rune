@@ -138,6 +138,10 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
     fn on_extension_notification_clicked(&mut self, ext_id: &str, notif_id: &str) {
         let _ = (ext_id, notif_id);
     }
+    /// Dispatches a click on an OS notification created by a Luau plugin (`Notifications:Notify`).
+    fn on_plugin_notification_clicked(&mut self, plugin_id: &str, callback_id: &str, tx: &mut Tx) {
+        let _ = (plugin_id, callback_id, tx);
+    }
     /// Whether this window's browser engine runs extensions, so an extension toast's click can
     /// reach them when the window that posted it has gone.
     fn takes_extension_clicks(&self) -> bool {

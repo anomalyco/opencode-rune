@@ -126,6 +126,9 @@ pub fn take(host: &dyn NotificationsHost) -> Vec<rune_notify::Click> {
         if c.get("kind") == Some("extension") {
             return c.get("window").is_some_and(|w| w == window_id) || (c.get("window").is_none_or(orphan) && host.takes_extension_clicks());
         }
+        if c.get("kind") == Some("plugin") {
+            return c.get("window").is_some_and(|w| w == window_id) || c.get("window").is_none_or(orphan);
+        }
         c.get("window").is_none_or(|w| w == window_id || orphan(w))
     };
     let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(mine);

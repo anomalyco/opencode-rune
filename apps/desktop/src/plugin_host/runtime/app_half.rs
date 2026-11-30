@@ -27,6 +27,8 @@ thread_local! {
     static POLLED: Cell<f64> = const { Cell::new(f64::NAN) };
     /// Hash of all app halves' menubar items after the last refresh.
     static MENUBAR_SIG: Cell<u64> = const { Cell::new(0) };
+    /// Snapshot of (halves_len, store_gen, updater_rev) at the last dynamic menubar check.
+    static MENUBAR_EPOCH: Cell<(usize, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// Starts plugin `manifest`'s app half from `entry`, unless it runs already.
@@ -58,6 +60,7 @@ pub fn stop(id: &str) {
     let gone = HALVES.with_borrow_mut(|h| h.iter().position(|a| &*a.half.id == id).map(|i| h.remove(i)));
     if let Some(a) = gone {
         services::reap(&a.half, None);
+        services::notifications::reap_app(id);
         services::store::withdraw_owner(id, Kind::App, None);
     }
 }
@@ -128,7 +131,13 @@ pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
             changed || before != a.half.epoch.get() || (!a.half.owns_redraw && ran)
         })
     });
-    let sig = menubar_sig();
+    let halves_len = HALVES.with_borrow(Vec::len);
+    let epoch = (halves_len, crate::plugin_host::epoch(), updater_rev);
+    let check_dynamic = changed || MENUBAR_EPOCH.get() != epoch;
+    if check_dynamic {
+        MENUBAR_EPOCH.set(epoch);
+    }
+    let sig = menubar_sig(check_dynamic);
     if MENUBAR_SIG.get() != sig {
         MENUBAR_SIG.set(sig);
         crate::menubar::refresh();
@@ -136,15 +145,26 @@ pub fn poll(app: &App, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn menubar_sig() -> u64 {
+fn menubar_sig(eval_dynamic: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
+    let updater_on = crate::updater::shared_enabled();
     HALVES.with_borrow(|halves| {
         for a in halves {
             for item in &a.half.contribs.borrow().menubar_items {
                 item.key.hash(&mut h);
                 item.spec.label.hash(&mut h);
-                item.spec.enabled.hash(&mut h);
+                item.spec.order.hash(&mut h);
+                item.spec.after.hash(&mut h);
+                item.spec.bind.hash(&mut h);
+                let enabled = if eval_dynamic {
+                    crate::plugin_host::commands::eval_menubar_enabled(&a.script, item, updater_on)
+                } else if item.key == "updater.check" {
+                    updater_on
+                } else {
+                    item.spec.enabled.unwrap_or(true)
+                };
+                enabled.hash(&mut h);
             }
         }
     });

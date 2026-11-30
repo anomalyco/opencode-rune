@@ -94,6 +94,11 @@ impl Images {
 
     /// Plugin `plugin`'s image from `bytes`: encoded when `width` is 0, else RGBA8. 0 when refused.
     pub fn add(&mut self, plugin: &str, bytes: &[u8], width: u32, height: u32) -> u32 {
+        self.add_with_vm(plugin, None, bytes, width, height)
+    }
+
+    /// Inserts encoded or RGBA image bytes tagged with `vm` so hot reloads reclaim them automatically.
+    pub fn add_with_vm(&mut self, plugin: &str, vm: Option<u64>, bytes: &[u8], width: u32, height: u32) -> u32 {
         let Some(cache) = self.cache().cloned() else { return 0 };
         if bytes.is_empty() {
             return 0;
@@ -106,7 +111,7 @@ impl Images {
         }
         let bytes: Arc<[u8]> = bytes.into();
         let image = if width == 0 { cache.load(bytes.clone()) } else { cache.rgba(width, height, bytes.clone()) };
-        self.insert(plugin, None, Load::Decoding { image, bytes }, None)
+        self.insert(plugin, vm, Load::Decoding { image, bytes }, None)
     }
 
     /// Plugin `plugin`'s SVG image, rasterized at twice its own size.

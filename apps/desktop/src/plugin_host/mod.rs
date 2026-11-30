@@ -640,6 +640,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
     }
 
     fn register(&self, builder: &mut opencode_kernel::KernelBuilder<App>) {
+        builder.register_slot(&services::notifications::PLUGIN_NOTIFICATIONS);
         builder.register_slot(&ui::tooltip::TOOLTIP);
         builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
         builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);

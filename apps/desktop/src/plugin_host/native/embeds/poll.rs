@@ -121,9 +121,9 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
         }
         app.kernel.slots.get_mut(&EMBEDS).entries.remove(&embed_id);
     }
-    app.kernel
-        .slots
-        .get(&EMBEDS)
+    let embeds = app.kernel.slots.get_mut(&EMBEDS);
+    embeds.inbound_messages.retain(|(p, vm, _, _)| !(&**p == plugin_id && (keep_vm.is_none() || *vm != keep_vm)));
+    embeds
         .surface_embeds
         .borrow_mut()
         .retain(|(p, _), _| &**p != plugin_id);
@@ -143,13 +143,18 @@ pub fn close_all(app: &mut App) {
     }
     let pending = std::mem::take(&mut app.kernel.slots.get_mut(&EMBEDS).pending_cdp);
     for (_, p) in pending {
-        if let PendingEmbedCdpKind::Eval(done) = p.kind {
-            done.complete(map([("error", Data::String("Window closed".to_owned()))]));
+        match p.kind {
+            PendingEmbedCdpKind::Eval(done) => {
+                done.complete(map([("error", Data::String("Window closed".to_owned()))]));
+            }
+            PendingEmbedCdpKind::Capture { done, .. } => done.complete(Data::Nil),
+            PendingEmbedCdpKind::HtmlInject | PendingEmbedCdpKind::DrainMessages => {}
         }
     }
     let embeds = app.kernel.slots.get_mut(&EMBEDS);
     embeds.entries.clear();
     embeds.tab_to_embed.clear();
+    embeds.inbound_messages.clear();
     embeds.focused_embed_tab = None;
     embeds.surface_embeds.borrow_mut().clear();
 }
@@ -224,7 +229,13 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
         for (id, ev) in snapshots {
             let effects = match app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(&id) {
-                Some(entry) => machine::step(&mut entry.phase, ev),
+                Some(entry) => {
+                    let eff = machine::step(&mut entry.phase, ev);
+                    if matches!(entry.phase, EmbedPhase::Loading { .. }) {
+                        entry.synced_ready = false;
+                    }
+                    eff
+                }
                 None => Vec::new(),
             };
             if !effects.is_empty() {
@@ -266,11 +277,40 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                     };
                     if let Some(entry) = app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(&pending.embed_id) {
                         let _ = machine::step(&mut entry.phase, ev);
+                        entry.synced_ready = false;
+                    }
+                }
+                PendingEmbedCdpKind::Capture { plugin_id, vm_id, done } => {
+                    super::bridge::finish_capture(app, &plugin_id, vm_id, reply, done);
+                }
+                PendingEmbedCdpKind::DrainMessages => {
+                    let msgs = super::bridge::decode_drained_messages(reply);
+                    if !msgs.is_empty() {
+                        let embeds = app.kernel.slots.get_mut(&EMBEDS);
+                        if let Some(entry) = embeds.entries.get(&pending.embed_id) {
+                            let (plugin_id, vm_id) = (entry.plugin_id.clone(), entry.vm_id);
+                            for payload in msgs {
+                                embeds.inbound_messages.push((plugin_id.clone(), vm_id, pending.embed_id.clone(), payload));
+                            }
+                        }
                     }
                 }
             }
             changed = true;
         }
+        let unsynced: Vec<String> = app
+            .kernel
+            .slots
+            .get(&EMBEDS)
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e.phase, EmbedPhase::Ready { .. }) && !e.synced_ready)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in unsynced {
+            super::bridge::sync_ready_embed(app, &id);
+        }
+        super::bridge::poll_message_bridges(app, now, tx);
         if let Some(next) = app.kernel.slots.get(&EMBEDS).pending_cdp.values().map(|p| p.deadline).min() {
             tx.wake_after(next.saturating_duration_since(now).max(Duration::from_millis(25)));
         }

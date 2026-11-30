@@ -55,7 +55,20 @@ fn fixed(item: MenuItem<App>, keys: &str) -> MenuItem<App> {
 }
 
 fn items() -> Vec<MenuItem<App>> {
-    [app(), file(), edit(), crate::find::menu_items(), view(), crate::history::menu_items(), go(), help()].into_iter().flatten().collect()
+    [
+        app(),
+        file(),
+        edit(),
+        crate::find::menu_items(),
+        view(),
+        crate::history::menu_items(),
+        go(),
+        help(),
+        non_app_plugin_items(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The app menu after About: the items Luau plugins add there ([`plugin_items`]: the Updater's
@@ -77,21 +90,73 @@ fn app() -> Vec<MenuItem<App>> {
     .collect()
 }
 
-/// The app menu's items Luau plugins add (`MenubarItem { menu: "app" }`). Plugins load after
-/// the menu is first built, so the first frame's [`refresh`] puts them there. A native item runs
-/// a plain `fn`, so each slot runs the plugin item at its place in the list.
-fn plugin_items() -> Vec<MenuItem<App>> {
-    const SLOTS: [fn(&mut App, &mut Tx); 8] = [plugin_slot::<0>, plugin_slot::<1>, plugin_slot::<2>, plugin_slot::<3>, plugin_slot::<4>, plugin_slot::<5>, plugin_slot::<6>, plugin_slot::<7>];
-    app_items().into_iter().zip(SLOTS).map(|((key, label, enabled), slot)| MenuItem::new(label, slot).id(format!("App/{key}")).enabled(enabled)).collect()
+/// All plugin menubar items sorted by order for native macOS slot indexing.
+fn all_plugin_items() -> Vec<crate::plugin_host::contrib::MenubarEntry> {
+    crate::plugin_host::menubar_items()
 }
 
-fn app_items() -> Vec<(&'static str, String, bool)> {
-    crate::plugin_host::commands::menubar_items().into_iter().filter(|(_, menu, _, _, _)| menu == "app").map(|(key, _, label, _, enabled)| (key, label, enabled)).collect()
+const PLUGIN_SLOTS: [fn(&mut App, &mut Tx); 16] = [
+    plugin_slot::<0>, plugin_slot::<1>, plugin_slot::<2>, plugin_slot::<3>,
+    plugin_slot::<4>, plugin_slot::<5>, plugin_slot::<6>, plugin_slot::<7>,
+    plugin_slot::<8>, plugin_slot::<9>, plugin_slot::<10>, plugin_slot::<11>,
+    plugin_slot::<12>, plugin_slot::<13>, plugin_slot::<14>, plugin_slot::<15>,
+];
+
+fn build_plugin_native_item(entry: &crate::plugin_host::contrib::MenubarEntry, slot: fn(&mut App, &mut Tx)) -> MenuItem<App> {
+    let mut item = MenuItem::new(entry.title.clone(), slot)
+        .id(format!("Plugin/{}", entry.key))
+        .enabled(entry.enabled);
+    if let Some(menu) = native_submenu_title(entry.menu) {
+        item = item.menu(menu);
+    }
+    if let Some(after) = entry.after.as_deref().filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("about")) {
+        item = item.after(after.to_owned());
+    }
+    if let Some(bind) = entry.bind.as_deref()
+        && let Ok(keys) = bind.parse()
+    {
+        item = item.key_equivalent(keys);
+    }
+    item
+}
+
+fn native_submenu_title(menu: &str) -> Option<&'static str> {
+    match menu {
+        "file" => Some("File"),
+        "edit" => Some("Edit"),
+        "view" => Some("View"),
+        "go" => Some("Go"),
+        "window" => Some("Window"),
+        "help" => Some("Help"),
+        _ => None,
+    }
+}
+
+/// The app menu's items Luau plugins add (`MenubarItem { menu: "app" }`).
+fn plugin_items() -> Vec<MenuItem<App>> {
+    all_plugin_items()
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i < PLUGIN_SLOTS.len() && e.menu == "app")
+        .map(|(i, e)| build_plugin_native_item(e, PLUGIN_SLOTS[i]))
+        .collect()
+}
+
+/// Plugin items targeting non-app submenus (`file`, `edit`, `view`, `go`, `window`, `help`).
+fn non_app_plugin_items() -> Vec<MenuItem<App>> {
+    all_plugin_items()
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i < PLUGIN_SLOTS.len() && e.menu != "app")
+        .map(|(i, e)| build_plugin_native_item(e, PLUGIN_SLOTS[i]))
+        .collect()
 }
 
 fn plugin_slot<const I: usize>(s: &mut App, tx: &mut Tx) {
-    if let Some((key, _, true)) = app_items().get(I) {
-        crate::plugin_host::run_menubar(s, key, tx);
+    if let Some(entry) = all_plugin_items().get(I)
+        && entry.enabled
+    {
+        crate::plugin_host::run_menubar(s, entry.key, tx);
     }
 }
 

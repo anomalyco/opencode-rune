@@ -1,4 +1,4 @@
-# OpenCode plugin API reference (contract 1.14)
+# OpenCode plugin API reference (contract 1.15)
 
 > Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit. For a walkthrough, read [Writing a plugin](writing-a-plugin.md).
 
@@ -6,7 +6,7 @@ Contents: [Versioning](#versioning) · [Modules and globals](#modules-and-global
 
 ## Versioning
 
-Contract versions are `MAJOR.MINOR`. This is contract `1.14`.
+Contract versions are `MAJOR.MINOR`. This is contract `1.15`.
 
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
@@ -577,14 +577,20 @@ Native hardware-accelerated video playback controllers for `ui.video`. Handles a
 
 ### Audio
 
-Audio clip playback and cross-platform system text-to-speech synthesis. Halves: window. Since 1.14.
+Bidirectional audio: clip and in-memory buffer playback, cross-platform system TTS, and supervised microphone capture. Halves: window. Since 1.14.
 
 | Member | Type | Description |
 |---|---|---|
 | `:SpeakAsync` | `(text: string, opts: AudioSpeakOptions?) -> boolean` | Speaks `text` using the OS speech synthesizer (macOS `say`, Windows `System.Speech`, Linux `spd-say`/`espeak-ng`). Cancels any prior utterance. Returns true if speech completed, false if cancelled or unavailable. Yields. Since 1.14. |
 | `:StopSpeaking` | `() -> ()` | Immediately stops any in-progress speech utterance started by this plugin. Since 1.14. |
+| `:VoicesAsync` | `() -> { AudioVoice }` | Lists installed OS text-to-speech voices (empty on web builds). Yields. Since 1.15. |
 | `:PlayFileAsync` | `(src: string, opts: AudioPlayOptions?) -> boolean` | Plays an audio clip from an `http:`/`https:` URL, server path, plugin-relative file, or workspace-confined file until it ends or is stopped. Returns true if playback completed. Yields. Since 1.14. |
+| `:PlayBytesAsync` | `(bytes: buffer \| string, mime: string, opts: AudioPlayOptions?) -> boolean` | Plays in-memory audio bytes (WAV, MP3, OGG, M4A, FLAC, or raw PCM16; up to 32 MiB) without writing to the workspace. Returns true if playback completed. Yields. Since 1.15. |
+| `:Pause` | `() -> ()` | Pauses active audio clip playback started by this plugin. Since 1.15. |
+| `:Resume` | `() -> ()` | Resumes paused audio clip playback started by this plugin. Since 1.15. |
 | `:Stop` | `() -> ()` | Immediately stops any active audio clip playback started by this plugin. Since 1.14. |
+| `:ListInputDevicesAsync` | `() -> { AudioInputDevice }` | Lists available microphone input devices (empty on web builds). Yields. Since 1.15. |
+| `:StartCaptureAsync` | `(opts: AudioCaptureOptions?) -> AudioCaptureHandle?` | Starts supervised microphone capture and returns a capture handle, or nil when unavailable. Yields. Since 1.15. |
 
 ### I18n
 
@@ -637,7 +643,12 @@ Isolated live web surfaces owned by this plugin (parity with Desktop's `ctx.embe
 | `:Close` | `(id: string) -> ()` | Closes embed `id` and frees its backing web surface. |
 | `:State` | `(id: string) -> EmbedState` | Current status, URL, title, loading, history and error state of embed `id`. |
 | `:EvalAsync` | `(id: string, js: string) -> any` | Evaluates JavaScript inside this plugin's own embed `id` and returns the JSON-serializable result. Yields. |
+| `:InsertCss` | `(id: string, css: string) -> string?` | Injects a scoped stylesheet into this plugin's own embed `id` and returns an opaque `cssKey` for `RemoveCss` (or nil if unavailable). Since 1.15. |
+| `:RemoveCss` | `(id: string, cssKey: string) -> ()` | Removes a previously injected stylesheet identified by `cssKey` from embed `id`. Since 1.15. |
+| `:PostMessage` | `(id: string, payload: any) -> boolean` | Dispatches a JSON-serializable message into this plugin's own embed `id` as an `opencode:message` CustomEvent. Since 1.15. |
+| `:CaptureAsync` | `(id: string) -> ImageId?` | Captures a screenshot of this plugin's own embed `id` into the plugin's `Images` store and returns its `ImageId`, or nil if unavailable. Yields. Since 1.15. |
 | `.Changed` | `Signal<string>` | Fires with an embed's id when its status, URL, title, loading state or error changes. |
+| `.Message` | `Signal<string, any>` | Fires with `(embedId, payload)` when the page inside this plugin's own embed posts a message via `window.opencode.postMessage(payload)`. Since 1.15. |
 
 ### Windows
 
@@ -1507,6 +1518,24 @@ Where a plugin WebSocket connection stands.
 | `"open"` | Connected and ready to send and receive frames. Since 1.14. |
 | `"closing"` | Close handshake in flight. Since 1.14. |
 | `"closed"` | Disconnected. Since 1.14. |
+
+### AudioCaptureFormat
+
+Output encoding returned by `AudioCaptureHandle:StopAsync`.
+
+| Value | Meaning |
+|---|---|
+| `"wav"` | RIFF/WAVE 16-bit signed PCM container. Since 1.15. |
+| `"pcm16"` | Raw little-endian 16-bit signed PCM samples. Since 1.15. |
+
+### NotificationVariant
+
+Which notification preference and sound category a plugin notification follows.
+
+| Value | Meaning |
+|---|---|
+| `"default"` | Follows the user's Agent notification and sound preferences. Since 1.15. |
+| `"error"` | Follows the user's Errors notification and sound preferences. Since 1.15. |
 
 ## Types
 
@@ -2936,10 +2965,14 @@ A system notification. It follows the user's notification settings.
 
 | Field | Type | Description |
 |---|---|---|
+| `id` | `string?` | Optional deduplication key. Reusing an id deduplicates repeats and cross-window alerts. Since 1.15. |
 | `title` | `string` | The title. |
 | `body` | `string?` | The text under it. |
 | `sessionId` | `string?` | Clicking it opens this session. |
+| `server` | `string?` | Optional server key paired with `sessionId` when clicking the notification. Since 1.15. |
+| `variant` | `NotificationVariant?` | Follows the user's Agent (`default`) or Errors (`error`) notification preference. Since 1.15. |
 | `sound` | `boolean?` | Plays the user's notification sound. |
+| `onClick` | `(() -> ())?` | Called when the user clicks the OS notification. Cleared automatically on plugin reload or stop. Since 1.15. |
 
 ### ThemeInfo
 
@@ -3356,11 +3389,54 @@ Options for `Audio:SpeakAsync`.
 
 ### AudioPlayOptions
 
-Options for `Audio:PlayFileAsync`.
+Options for `Audio:PlayFileAsync` and `Audio:PlayBytesAsync`.
 
 | Field | Type | Description |
 |---|---|---|
 | `volume` | `number?` | Audio gain in `[0, 1]`. Defaults to 1. Since 1.14. |
+
+### AudioVoice
+
+An installed OS text-to-speech voice returned by `Audio:VoicesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Platform voice identifier accepted by `Audio:SpeakAsync`. Since 1.15. |
+| `name` | `string` | Human-readable voice name. Since 1.15. |
+| `locale` | `string` | Voice locale tag, such as `en-US` or `en_US`. Since 1.15. |
+
+### AudioInputDevice
+
+An audio capture device returned by `Audio:ListInputDevicesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Device identifier accepted by `Audio:StartCaptureAsync`. Since 1.15. |
+| `name` | `string` | Human-readable microphone name. Since 1.15. |
+| `isDefault` | `boolean` | Whether this is the system default input device. Since 1.15. |
+
+### AudioCaptureOptions
+
+Options for `Audio:StartCaptureAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `deviceId` | `string?` | Optional input device id from `Audio:ListInputDevicesAsync`. Defaults to the system default microphone. Since 1.15. |
+| `sampleRate` | `number?` | Target sample rate in Hz (clamped to 8000..48000). Defaults to 16000. Since 1.15. |
+| `channels` | `number?` | Target channel count (1 mono or 2 stereo). Defaults to 1. Since 1.15. |
+| `format` | `AudioCaptureFormat?` | Output buffer encoding (`wav` or `pcm16`). Defaults to `wav`. Since 1.15. |
+| `maxSeconds` | `number?` | Maximum recording duration in seconds (clamped to 1..600). Defaults to 120. Since 1.15. |
+
+### AudioCaptureHandle
+
+An active microphone capture supervised by the host. Stopped and reaped automatically when the owning plugin reloads or stops.
+
+| Member | Type | Description |
+|---|---|---|
+| `:StopAsync` | `() -> buffer` | Stops capturing and returns the recorded audio bytes in the requested format (`wav` or `pcm16`). Yields. Since 1.15. |
+| `:Cancel` | `() -> ()` | Cancels capturing immediately and discards recorded samples. Since 1.15. |
+| `:Recording` | `() -> boolean` | Whether the microphone is actively recording. Since 1.15. |
+| `.Level` | `Signal<number>` | Live normalized RMS input level in `[0, 1]`, throttled for VU meters. Since 1.15. |
 
 ### ClipboardImageResult
 
@@ -3649,8 +3725,9 @@ An item of the app menu bar. Desktop's plugin API calls it `MenubarItem`.
 | `id` | `string` | Its id within the plugin. |
 | `label` | `string` | Its label. |
 | `order` | `number?` | Ascending order. |
+| `after` | `string?` | Optional sibling item id placement hint within the submenu. Since 1.15. |
 | `bind` | `string?` | Its accelerator, such as `"mod+,"`. |
-| `enabled` | `boolean?` | False shows it disabled. |
+| `enabled` | `(boolean \| (() -> boolean))?` | False shows it disabled. A function makes it dynamic: the host calls it when refreshing or opening the menu. |
 | `run` | `() -> ()` | Runs it. |
 
 ### LinkHandlerSpec
@@ -4295,6 +4372,8 @@ Options for `Embeds:CreateAsync`.
 | `title` | `string?` | Initial title shown before the document sets one. |
 | `width` | `number?` | Initial logical viewport width in points. |
 | `height` | `number?` | Initial logical viewport height in points. |
+| `backgroundColor` | `Color?` | Optional background color (semantic token or hex) painted behind the embed surface before first load. Since 1.15. |
+| `css` | `string?` | Optional initial CSS injected into the embed once its document loads. Since 1.15. |
 
 ### EmbedState
 

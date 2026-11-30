@@ -8,8 +8,10 @@
 #[allow(unused_imports)]
 pub use opencode_feature_notifications::{
     Ask, CAP, Choice, Coordinator, Kind, Kinds, Note, NotificationReply, NotificationsHost,
-    Notifier, Outcome, Sink, actions, answered, clear_all_extensions, clear_extension, extension_notifications_allowed,
-    host, notify_event, notify_plugin, on_action, poll, post_extension, quitting, seen, take_extension_evicted,
+    Notifier, Outcome, PLUGIN_CAP, PluginNotice, Sink, actions, answered, claim_plugin_notice,
+    clear_all_extensions, clear_extension, clear_plugin_notifications, extension_notifications_allowed,
+    host, notify_event, notify_plugin, on_action, poll, post_extension, post_plugin_os, quitting,
+    seen, take_extension_evicted,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -176,6 +178,10 @@ impl NotificationsHost for App {
             true,
             true,
         );
+    }
+
+    fn on_plugin_notification_clicked(&mut self, plugin_id: &str, callback_id: &str, tx: &mut Tx) {
+        crate::plugin_host::services::notifications::on_clicked(self, plugin_id, callback_id, tx);
     }
 
     fn takes_extension_clicks(&self) -> bool {

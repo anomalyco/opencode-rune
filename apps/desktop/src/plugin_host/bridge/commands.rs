@@ -473,20 +473,76 @@ pub fn mcp_call(app: &mut App, call: McpCall, session: &str, directory: &str, tx
     None
 }
 
-/// App menu items Luau app halves add, as `(key, menu, label, order, enabled)`.
-pub fn menubar_items() -> Vec<(&'static str, String, String, i64, bool)> {
+/// One plugin-contributed app menu bar item with evaluated dynamic `enabled` state.
+#[derive(Clone, Debug)]
+pub struct MenubarRow {
+    pub key: &'static str,
+    pub menu: String,
+    pub label: String,
+    pub order: i64,
+    pub enabled: bool,
+    pub after: Option<String>,
+    pub bind: Option<String>,
+}
+
+/// Evaluates a running app-half menubar item's `enabled` boolean or `() -> boolean` predicate.
+pub(crate) fn eval_menubar_enabled(
+    script: &rune_luau::Script,
+    item: &plugin::Contrib<opencode_plugin_spec::MenubarItemSpec>,
+    updater_on: bool,
+) -> bool {
+    if item.key == "updater.check" {
+        return updater_on;
+    }
+    if let Some(f) = item.f("enabled") {
+        return script.eval_fn::<bool>(f, ()).unwrap_or(true);
+    }
+    item.spec.enabled.unwrap_or(true)
+}
+
+/// App menu items Luau app halves add, evaluating dynamic `enabled` predicates on live halves.
+pub fn menubar_items() -> Vec<MenubarRow> {
     let updater_on = crate::updater::shared_enabled();
-    let rows = |c: &plugin::Contribs| {
-        c.menubar_items
+    let running = app_half::each(|a| {
+        let rows = a
+            .half
+            .contribs
+            .borrow()
+            .menubar_items
             .iter()
-            .map(|c| {
-                let enabled = if c.key == "updater.check" { updater_on } else { c.spec.enabled.unwrap_or(true) };
-                (c.key, c.spec.menu.as_str().to_owned(), c.spec.label.clone(), c.spec.order.unwrap_or(0), enabled)
+            .map(|c| MenubarRow {
+                key: c.key,
+                menu: c.spec.menu.as_str().to_owned(),
+                label: c.spec.label.clone(),
+                order: c.spec.order.unwrap_or(0),
+                enabled: eval_menubar_enabled(&a.script, c, updater_on),
+                after: c.spec.after.clone(),
+                bind: c.spec.bind.clone(),
             })
-            .collect::<Vec<_>>()
-    };
-    let running = app_half::each(|a| Some(rows(&a.half.contribs.borrow()))).into_iter().flatten();
-    running.chain(dormant::each_app_half(|_, c| Some(rows(c))).into_iter().flatten()).collect()
+            .collect::<Vec<_>>();
+        Some(rows)
+    })
+    .into_iter()
+    .flatten();
+    let dormant = dormant::each_app_half(|_, c| {
+        let rows = c
+            .menubar_items
+            .iter()
+            .map(|c| MenubarRow {
+                key: c.key,
+                menu: c.spec.menu.as_str().to_owned(),
+                label: c.spec.label.clone(),
+                order: c.spec.order.unwrap_or(0),
+                enabled: if c.key == "updater.check" { updater_on } else { c.spec.enabled.unwrap_or(true) },
+                after: c.spec.after.clone(),
+                bind: c.spec.bind.clone(),
+            })
+            .collect::<Vec<_>>();
+        Some(rows)
+    })
+    .into_iter()
+    .flatten();
+    running.chain(dormant).collect()
 }
 
 pub fn run_menubar(app: &mut App, key: &str, tx: &mut Tx) -> bool {
@@ -495,7 +551,17 @@ pub fn run_menubar(app: &mut App, key: &str, tx: &mut Tx) -> bool {
         return true;
     }
     dormant::wake_owners(app, |c| c.menubar_items.iter().any(|c| c.key == key));
-    let found = app_half::each(|a| a.half.contribs.borrow().menubar_items.iter().find(|c| c.key == key).and_then(|c| c.f("run").cloned())).into_iter().next();
+    let updater_on = crate::updater::shared_enabled();
+    let found = app_half::each(|a| {
+        let contribs = a.half.contribs.borrow();
+        let item = contribs.menubar_items.iter().find(|c| c.key == key)?;
+        if !eval_menubar_enabled(&a.script, item, updater_on) {
+            return None;
+        }
+        item.f("run").cloned()
+    })
+    .into_iter()
+    .next();
     let Some(f) = found else { return false };
     app_half::each(|a| a.half.contribs.borrow().menubar_items.iter().any(|c| c.key == key).then(|| cx::enter(app, || a.script.spawn_fn(&f, (), Some(&mut *tx)).ok())));
     super::requests::carry_out(app, tx);

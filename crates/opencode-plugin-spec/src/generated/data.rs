@@ -738,16 +738,22 @@ impl_record!(Link, ["href", "origin", "exact", "background", "base", "sessionId"
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct NotificationSpec {
+    /// Optional deduplication key. Reusing an id deduplicates repeats and cross-window alerts.
+    pub id: Option<String>,
     /// The title.
     pub title: String,
     /// The text under it.
     pub body: Option<String>,
     /// Clicking it opens this session.
     pub session_id: Option<String>,
+    /// Optional server key paired with `sessionId` when clicking the notification.
+    pub server: Option<String>,
+    /// Follows the user's Agent (`default`) or Errors (`error`) notification preference.
+    pub variant: Option<NotificationVariant>,
     /// Plays the user's notification sound.
     pub sound: Option<bool>,
 }
-impl_record!(NotificationSpec, ["title", "body", "sessionId", "sound"], [], []);
+impl_record!(NotificationSpec, ["id", "title", "body", "sessionId", "server", "variant", "sound"], ["onClick"], []);
 
 /// The window's theme.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1010,6 +1016,24 @@ pub struct QrCode {
     pub icon: String,
 }
 impl_record!(QrCode, ["size", "modules", "icon"], [], []);
+
+/// Options for `Audio:StartCaptureAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct AudioCaptureOptions {
+    /// Optional input device id from `Audio:ListInputDevicesAsync`. Defaults to the system default microphone.
+    pub device_id: Option<String>,
+    /// Target sample rate in Hz (clamped to 8000..48000). Defaults to 16000.
+    pub sample_rate: Option<i64>,
+    /// Target channel count (1 mono or 2 stereo). Defaults to 1.
+    pub channels: Option<i64>,
+    /// Output buffer encoding (`wav` or `pcm16`). Defaults to `wav`.
+    pub format: Option<AudioCaptureFormat>,
+    /// Maximum recording duration in seconds (clamped to 1..600). Defaults to 120.
+    pub max_seconds: Option<i64>,
+}
+impl_record!(AudioCaptureOptions, ["deviceId", "sampleRate", "channels", "format", "maxSeconds"], [], []);
 
 /// One line of the Studio console.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1446,8 +1470,12 @@ pub struct EmbedCreateOptions {
     pub width: Option<f64>,
     /// Initial logical viewport height in points.
     pub height: Option<f64>,
+    /// Optional background color (semantic token or hex) painted behind the embed surface before first load.
+    pub background_color: Option<ColorSpec>,
+    /// Optional initial CSS injected into the embed once its document loads.
+    pub css: Option<String>,
 }
-impl_record!(EmbedCreateOptions, ["url", "html", "title", "width", "height"], [], []);
+impl_record!(EmbedCreateOptions, ["url", "html", "title", "width", "height", "backgroundColor", "css"], [], []);
 
 /// Optional placement and chrome overrides for `Windows:Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
