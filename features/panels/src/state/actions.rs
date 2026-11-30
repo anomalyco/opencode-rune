@@ -361,7 +361,9 @@ pub fn open_side_tab_for_session(
     {
         prov.focus(host, &view, tab_id, false);
     }
-    if host.place_narrow(&view, key, was) && shared {
+    // A background open (`keeping_keyboard`) keeps the narrow-screen view while leaving the pane
+    // revealed for when the window widens (`packages/app/src/runtime/plugin/host-apis.tsx:793-806`).
+    if !host.side().background_open.is_active() && host.place_narrow(&view, key, was) && shared {
         host.side_mut().shared_open = was_shared;
     }
 }
@@ -440,7 +442,9 @@ pub fn show_side_tab(host: &mut dyn PanelsHost, session_id: &str, key: &str, tar
     {
         prov.focus(host, &view, tab_id, false);
     }
-    if host.place_narrow(&view, key, was) && shared {
+    // A background open (`keeping_keyboard`) keeps the narrow-screen view while leaving the pane
+    // revealed for when the window widens (`packages/app/src/runtime/plugin/host-apis.tsx:793-806`).
+    if !host.side().background_open.is_active() && host.place_narrow(&view, key, was) && shared {
         host.side_mut().shared_open = was_shared;
     }
 }

@@ -9,6 +9,7 @@ mod exec;
 pub mod express;
 mod frames;
 mod hold;
+mod pending_previews;
 mod session;
 mod start_gate;
 mod suppression;
@@ -294,6 +295,9 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
     let effs = {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let Some(att) = st.sessions.get_mut(&key) else { return };
+        if ty == "session.moved" {
+            let _ = att.pending_previews.step(pending_previews::PreviewEvent::Reset);
+        }
         att.attach.step(event, now)
     };
     if !effs.is_empty() {
@@ -512,6 +516,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let (cmd_changed, cmd_wake) =
             exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
         changed |= cmd_changed;
+        changed |= pending_previews::flush(att, app, tx);
         if let Some(w) = cmd_wake {
             earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
         }
@@ -672,6 +677,7 @@ fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
             });
             if att.location.directory != dir {
                 att.location.directory = dir;
+                let _ = att.pending_previews.step(pending_previews::PreviewEvent::Reset);
                 let effs = att.attach.step(AttachEvent::SessionMoved, now);
                 if !effs.is_empty() {
                     pending_effects.push((key.clone(), effs));

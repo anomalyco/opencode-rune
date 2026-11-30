@@ -471,11 +471,8 @@ fn start_preview(
     let Some(path) = cmd.action.get("path").and_then(Value::as_str) else {
         return StepOutcome::Done(Outcome::fail(failure_code::PREVIEW_UNAVAILABLE, "Missing path."));
     };
-    if !is_html_path(path) {
-        if app.active_session_id() == Some(att.session_id.as_str()) {
-            app.open_workspace_file(path, false, None, tx);
-        }
-        return StepOutcome::Done(Outcome::ok(json!({ "path": path }), Vec::new()));
+    if !browser_pane::policy::preview::is_html_path(path.split(['?', '#']).next().unwrap_or(path)) {
+        return StepOutcome::Done(super::super::pending_previews::request(att, app, path, tx));
     }
     let (display_url, spec) = match resolve_workspace_preview(att, app, path) {
         Ok(v) => v,
@@ -729,12 +726,6 @@ pub(super) fn step_wait_load(
     } else {
         Some(Outcome::ok(serde_json::to_value(wire).unwrap_or(Value::Null), Vec::new()))
     }
-}
-
-fn is_html_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
 }
 
 fn preview_refusal_message(code: &str) -> String {
