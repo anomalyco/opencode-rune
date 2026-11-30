@@ -339,7 +339,7 @@ pub fn open_side_tab_for_session(
         };
         if actual_pane == SessionPane::Bottom {
             side.sessions.entry(session_id.to_owned()).or_default().bottom_open = true;
-        } else {
+        } else if is_active || !shared {
             set_side_open(side, shared, session_id, true);
         }
         side.width_holds[actual_pane as usize].step(WidthHoldEvent::Release);
@@ -426,7 +426,7 @@ pub fn show_side_tab(host: &mut dyn PanelsHost, session_id: &str, key: &str, tar
         };
         if pane == SessionPane::Bottom {
             side.sessions.entry(session_id.to_owned()).or_default().bottom_open = true;
-        } else {
+        } else if is_active || !shared {
             set_side_open(side, shared, session_id, true);
         }
         side.adding.retain(|n| !(n.session_id == session_id && n.pane == pane));
