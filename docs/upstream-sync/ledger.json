@@ -2,26 +2,26 @@
   "generated_at": "2026-11-30",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "8aade56771b88fe63a82cbce7f5a0dc652ac3009",
+  "upstream_head": "8623170d384c59bbe2203b865717df5490ea2c98",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "c56649776e",
-  "post_1114_commit_count": 929,
-  "post_1114_in_ledger": 343,
-  "post_1114_skipped": 586,
+  "rune_desktop_head": "c8cf98d6bf",
+  "post_1114_commit_count": 935,
+  "post_1114_in_ledger": 344,
+  "post_1114_skipped": 591,
   "post_1114_skipped_breakdown": {
     "test-only": 43,
     "ci-bench-deps": 35,
     "docs-site-data": 101,
     "tui-only": 36,
     "cli-acp-only": 20,
-    "server-core-ai-codemode-internal": 351
+    "server-core-ai-codemode-internal": 356
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 364,
+  "total_ledger_rows": 365,
   "status_counts": {
     "have it": 269,
-    "not applicable": 93,
+    "not applicable": 94,
     "differs on purpose": 1,
     "partly": 1,
     "missing": 0
@@ -9157,6 +9157,32 @@
       "size": "XS",
       "status": "not applicable",
       "status_evidence": "Not applicable to Rune desktop: automated npm/workspace version bump and CHANGELOG.md entry for anomalyco/opencode v2.4.3; no runtime code changes.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-344",
+      "window": "post-1120",
+      "pr": 67211,
+      "sha": "978ed6485d",
+      "title": "fix(core,server): tighten sandbox confinement and machine path isolation",
+      "merged": "2026-11-29",
+      "packages": [
+        "core",
+        "server",
+        "protocol",
+        "client",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/shell.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Tightens server-side sandbox confinement and machine path isolation in packages/core and packages/server, adds ServiceUnavailableError (503) to POST /api/shell in packages/protocol/src/groups/shell.ts, and regenerates TS/CLI SDK declaredStatuses.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: touches only server/core (packages/core/src/*, packages/server/src/handlers/shell.ts), packages/cli-rs, protocol schema (packages/protocol/{openapi.json,src/groups/shell.ts} adding ServiceUnavailableError 503 on POST /api/shell), and regenerated TS SDK declaredStatuses:[400,401,404,503] in packages/client/src/promise/generated/client.ts:2769 (0 app/ui/session-ui/gui-plugins/desktop hunks). Neither official desktop nor Rune desktop calls POST /api/shell (only GET/DELETE /api/shell and POST /api/session/{session}/shell), and Rune opencode-kit decodes HTTP 503 ServiceUnavailableError natively. [verified-hunks]",
       "depends_on": "none",
       "risks": "none",
       "workstream": "UPSTREAM"

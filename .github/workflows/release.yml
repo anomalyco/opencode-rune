@@ -40,14 +40,15 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Run from dev. check (build and verify), dev (desktop), or engine (browser engines)
+        description: Run from dev. check (build and verify), dev (desktop), engine (browser engines), or office-engine (office engines)
         type: choice
-        options: [check, dev, engine]
+        options: [check, dev, engine, office-engine]
         default: check
 
 run-name: >-
   ${{ (github.event_name == 'schedule' || inputs.channel == 'dev') && 'dev: full desktop matrix'
   || inputs.channel == 'engine' && 'browser engine release'
+  || inputs.channel == 'office-engine' && 'office engine release'
   || 'check: full desktop matrix' }}
 
 permissions:
@@ -88,6 +89,11 @@ jobs:
       build-engine: ${{ steps.plan.outputs.build-engine }}
       linux-x64-sha256: ${{ steps.plan.outputs.linux-x64-sha256 }}
       linux-arm64-sha256: ${{ steps.plan.outputs.linux-arm64-sha256 }}
+      office-version: ${{ steps.plan.outputs.office-version }}
+      office-release-version: ${{ steps.plan.outputs.office-release-version }}
+      build-office-engine: ${{ steps.plan.outputs.build-office-engine }}
+      office-linux-x64-sha256: ${{ steps.plan.outputs.office-linux-x64-sha256 }}
+      office-linux-arm64-sha256: ${{ steps.plan.outputs.office-linux-arm64-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,6 +102,8 @@ jobs:
             /.github/release/
             /apps/browser-engine/Cargo.lock
             /crates/browser-pane/src/installer.rs
+            /apps/office-engine/Cargo.lock
+            /features/office/src/engine/installer.rs
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - id: plan
@@ -112,7 +120,7 @@ jobs:
   # which fails if either is empty.
   credentials:
     needs: plan
-    if: ${{ needs.plan.outputs.build-desktop == 'true' || needs.plan.outputs.build-engine == 'true' }}
+    if: ${{ needs.plan.outputs.build-desktop == 'true' || needs.plan.outputs.build-engine == 'true' || needs.plan.outputs.build-office-engine == 'true' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     environment: release
@@ -213,12 +221,13 @@ jobs:
         run: echo "digest-${{ matrix.arch }}=${{ steps.upload.outputs.digest }}" >> "$GITHUB_OUTPUT"
 
   build-linux:
-    needs: [plan, credentials, build-engine-linux]
+    needs: [plan, credentials, build-engine-linux, build-office-linux]
     if: >-
       ${{ !cancelled()
       && needs.plan.outputs.build-desktop == 'true'
       && needs.credentials.result == 'success'
-      && (needs.plan.outputs.build-engine != 'true' || needs.build-engine-linux.result == 'success') }}
+      && (needs.plan.outputs.build-engine != 'true' || needs.build-engine-linux.result == 'success')
+      && (needs.plan.outputs.build-office-engine != 'true' || needs.build-office-linux.result == 'success') }}
     strategy:
       matrix:
         include:
@@ -234,6 +243,8 @@ jobs:
       digest-arm64: ${{ steps.digest.outputs.digest-arm64 }}
       linux-x64-engine-sha256: ${{ steps.engine-trust.outputs.linux-x64-engine-sha256 }}
       linux-arm64-engine-sha256: ${{ steps.engine-trust.outputs.linux-arm64-engine-sha256 }}
+      linux-x64-office-sha256: ${{ steps.office-trust.outputs.linux-x64-office-sha256 }}
+      linux-arm64-office-sha256: ${{ steps.office-trust.outputs.linux-arm64-office-sha256 }}
     steps:
       - *build-checkout
       - name: Install native build and packaging dependencies
@@ -267,13 +278,22 @@ jobs:
         run: |
           [[ "$PINNED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid Linux ${{ matrix.arch }} browser engine sha256 '$PINNED_SHA256'." >&2; exit 1; }
           echo "linux-${{ matrix.arch }}-engine-sha256=$PINNED_SHA256" >> "$GITHUB_OUTPUT"
+      - id: office-trust
+        name: Resolve Linux ${{ matrix.arch }} office engine sha256 pin
+        env:
+          PINNED_SHA256: ${{ needs.plan.outputs.build-office-engine == 'true' && needs.build-office-linux.outputs[format('sha256-{0}', matrix.arch)] || needs.plan.outputs[format('office-linux-{0}-sha256', matrix.arch)] }}
+        run: |
+          [[ "$PINNED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid Linux ${{ matrix.arch }} office engine sha256 '$PINNED_SHA256'." >&2; exit 1; }
+          echo "linux-${{ matrix.arch }}-office-sha256=$PINNED_SHA256" >> "$GITHUB_OUTPUT"
       - name: Build and package desktop
         env:
           LINUX_ENGINE_SHA256: ${{ steps.engine-trust.outputs[format('linux-{0}-engine-sha256', matrix.arch)] }}
+          LINUX_OFFICE_SHA256: ${{ steps.office-trust.outputs[format('linux-{0}-office-sha256', matrix.arch)] }}
         run: |
           export OPENCODE_BROWSER_ENGINE_TRUST="sha256:$LINUX_ENGINE_SHA256"
+          export OPENCODE_OFFICE_ENGINE_TRUST="sha256:$LINUX_OFFICE_SHA256"
           apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
-          cargo build --locked -p opencode-desktop -p office-library --features opencode-desktop/office-library --profile release-quick
+          cargo build --locked -p opencode-desktop --profile release-quick
           bash apps/desktop/scripts/package-linux.sh target/release-quick/opencode-desktop "$RUNNER_TEMP/linux"
       - id: upload
         uses: ./.github/release/upload
@@ -1292,13 +1312,472 @@ jobs:
             --linux-arm64-sha256 "$PINNED_LINUX_ARM64_SHA256" \
             --source-rs crates/browser-pane/src/source.rs
 
+  # ---- Office engine: build / sign / verify / publish ----------------------
+  # Builds only when plan finds the live office-engine stable.json lacks this commit's
+  # <betteroffice>-<OFFICE_ENGINE_REVISION> across all six targets (or on check/office-engine).
+
+  build-office-windows:
+    needs: [plan, credentials]
+    if: ${{ needs.plan.outputs.build-office-engine == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 60
+    outputs: *arch-digests
+    steps:
+      - *build-checkout
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          [ "${{ matrix.arch }}" = x64 ] || rustup target add aarch64-pc-windows-msvc
+      - name: Build and stage Windows office engine
+        shell: pwsh
+        run: |
+          $stageOut = Join-Path $env:RUNNER_TEMP 'stage'
+          $tarOut = Join-Path $env:RUNNER_TEMP 'office'
+          New-Item -ItemType Directory -Force -Path $stageOut, $tarOut | Out-Null
+          apps/office-engine/scripts/package-windows.ps1 -Arch ${{ matrix.arch }} -Out $stageOut -StageOnly
+          & "$env:SystemRoot\System32\tar.exe" -cf "$tarOut/office-windows-${{ matrix.arch }}.tar" -C "$stageOut/stage-${{ matrix.arch }}" "OpenCode Office Engine"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to pack Windows office engine stage.' }
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-office-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/office
+          retention-days: "7"
+      - *report-digest
+
+  build-office-macos:
+    needs: [plan, credentials]
+    if: ${{ needs.plan.outputs.build-office-engine == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 60
+    outputs: *arch-digests
+    steps:
+      - *build-checkout
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          [ "${{ matrix.arch }}" = arm64 ] || rustup target add x86_64-apple-darwin
+      - name: Assemble unsigned macOS ${{ matrix.arch }} office engine
+        run: |
+          mkdir -p "$RUNNER_TEMP/macos"
+          bash apps/office-engine/scripts/package-macos.sh --arch "${{ matrix.arch }}" --assemble-only "$RUNNER_TEMP/macos/OpenCode-Office-Engine.app.zip"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-office-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos
+          retention-days: "7"
+      - *report-digest
+
+  build-office-linux:
+    needs: [plan, credentials]
+    if: ${{ needs.plan.outputs.build-office-engine == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, host: blacksmith-4vcpu-ubuntu-2404 }
+          - { arch: arm64, host: blacksmith-4vcpu-ubuntu-2404-arm }
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 60
+    env:
+      OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
+    outputs:
+      digest-x64: ${{ steps.digest.outputs.digest-x64 }}
+      digest-arm64: ${{ steps.digest.outputs.digest-arm64 }}
+      sha256-x64: ${{ steps.archive-hash.outputs.sha256-x64 }}
+      sha256-arm64: ${{ steps.archive-hash.outputs.sha256-arm64 }}
+    steps:
+      - *build-checkout
+      - name: Install Linux office engine build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils zstd
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - name: Package Linux ${{ matrix.arch }} office engine
+        run: bash apps/office-engine/scripts/package-linux.sh --arch "${{ matrix.arch }}" "$RUNNER_TEMP/office"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-office-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/office
+          retention-days: "7"
+      - *report-digest
+      - id: archive-hash
+        name: Report Linux ${{ matrix.arch }} office engine archive sha256
+        run: |
+          archive="OpenCode-Office-Engine-$OFFICE_VERSION-linux-${{ matrix.arch }}.tar.zst"
+          sha=$(awk -v f="$archive" 'substr($0, 67) == f { print $1 }' "$RUNNER_TEMP/office/SHA256SUMS")
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Missing $archive in SHA256SUMS." >&2; exit 1; }
+          echo "sha256-${{ matrix.arch }}=$sha" >> "$GITHUB_OUTPUT"
+
+  sign-office-windows:
+    needs: [plan, build-office-windows]
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
+      ARCHES: x64 arm64
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+      AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+      AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - *checkout-release
+      - name: Download unsigned Windows office engines
+        uses: ./.github/release/download
+        with:
+          pattern: build-office-windows-*
+          digests: >-
+            build-office-windows-x64=${{ needs.build-office-windows.outputs.digest-x64 }}
+            build-office-windows-arm64=${{ needs.build-office-windows.outputs.digest-arm64 }}
+      - name: Unpack and verify Windows office engine PE allowlist
+        shell: pwsh
+        run: |
+          foreach ($arch in $env:ARCHES -split ' ') {
+            .github/release/opencode-rune-package-office-windows.ps1 `
+              -Mode Unpack `
+              -Arch $arch `
+              -WorkDir "$env:RUNNER_TEMP/work" `
+              -InputTar "$env:RUNNER_TEMP/in/build-office-windows-$arch/office-windows-$arch.tar"
+          }
+      - *azure-login
+      - name: Sign Windows office engines
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ env.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ env.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE }}
+          files-folder: ${{ runner.temp }}\work
+          files-folder-filter: exe,dll
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: OpenCode Office Engine
+          description-url: https://github.com/anomalyco/opencode-rune
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+          cache-dependencies: false
+      - name: Check Windows office engine signatures
+        shell: pwsh
+        run: .github/release/opencode-rune-verify-windows.ps1 -Folders "$env:RUNNER_TEMP/work" -Publisher "Anomaly Innovations, Inc https://anoma.ly/"
+      - name: Archive signed Windows office engines
+        shell: pwsh
+        run: |
+          foreach ($arch in $env:ARCHES -split ' ') {
+            .github/release/opencode-rune-package-office-windows.ps1 `
+              -Mode Archive `
+              -Arch $arch `
+              -WorkDir "$env:RUNNER_TEMP/work" `
+              -OutDir "$env:RUNNER_TEMP/out" `
+              -Version $env:OFFICE_VERSION
+          }
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: sign-office-windows
+          path: ${{ runner.temp }}/out
+
+  sign-office-macos:
+    needs: [plan, build-office-macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
+    outputs: *arch-digests
+    steps:
+      - *checkout-release
+      - name: Download unsigned macOS ${{ matrix.arch }} office engine
+        uses: ./.github/release/download
+        with:
+          pattern: build-office-macos-${{ matrix.arch }}
+          digests: build-office-macos-${{ matrix.arch }}=${{ needs.build-office-macos.outputs[format('digest-{0}', matrix.arch)] }}
+      - id: aws
+        name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/opencode-rune-release
+          role-session-name: opencode-rune-office-${{ matrix.arch }}-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Import the certificate and notary key
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh \
+            APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
+            -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign, notarize, and staple macOS ${{ matrix.arch }} office engine
+        run: bash .github/release/opencode-rune-sign-office-macos.sh "$RUNNER_TEMP/in/build-office-macos-${{ matrix.arch }}/OpenCode-Office-Engine.app.zip" "$RUNNER_TEMP/out" "${{ matrix.arch }}"
+        env:
+          SEER_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          SEER_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+      - name: Remove the credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/credentials"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: sign-office-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out
+      - *report-digest
+
+  verify-office-windows:
+    needs: [plan, sign-office-windows]
+    if: ${{ !cancelled() && needs.sign-office-windows.result == 'success' }}
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 15
+    env:
+      OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
+      ARCHES: x64 arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /features/updater/src/windows.rs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-office-windows
+          digests: sign-office-windows=${{ needs.sign-office-windows.outputs.digest }}
+      - name: Verify signed Windows office engines
+        shell: pwsh
+        run: |
+          $in = "$env:RUNNER_TEMP/in/sign-office-windows"
+          $publisher = [regex]::Match((Get-Content -Raw features/updater/src/windows.rs), 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)";').Groups[1].Value
+          if (-not $publisher) { throw 'Could not read EXPECTED_PUBLISHER from features/updater/src/windows.rs.' }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'verify-office'
+          New-Item -ItemType Directory -Force -Path $unpacked | Out-Null
+          foreach ($arch in $env:ARCHES -split ' ') {
+            $name = "OpenCode-Office-Engine-$env:OFFICE_VERSION-windows-$arch.tar.zst"
+            $dest = Join-Path $unpacked $arch
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            & "$env:SystemRoot\System32\tar.exe" -xf (Join-Path $in $name) -C $dest
+            if ($LASTEXITCODE -ne 0) { throw "Could not unpack $name." }
+          }
+          .github/release/opencode-rune-verify-windows.ps1 -Folders $unpacked -Publisher $publisher
+          & "$unpacked/x64/OpenCode Office Engine/opencode-office-engine.exe" --self-check
+          if ($LASTEXITCODE -ne 0) { throw 'Windows x64 office engine --self-check failed.' }
+
+  verify-office-macos:
+    needs: [plan, sign-office-macos]
+    if: ${{ !cancelled() && needs.sign-office-macos.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, host: blacksmith-6vcpu-macos-26 }
+          - { arch: x64, host: macos-26-intel }
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 15
+    env:
+      OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
+    steps:
+      - *checkout-release
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-office-macos-${{ matrix.arch }}
+          digests: sign-office-macos-${{ matrix.arch }}=${{ needs.sign-office-macos.outputs[format('digest-{0}', matrix.arch)] }}
+      - name: Verify signed macOS ${{ matrix.arch }} office engine
+        run: |
+          zip="$RUNNER_TEMP/in/sign-office-macos-${{ matrix.arch }}/OpenCode-Office-Engine-$OFFICE_VERSION-macos-${{ matrix.arch }}.zip"
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          /usr/bin/ditto -x -k "$zip" "$check"
+          app="$check/OpenCode Office Engine.app"
+          [ -x "$app/Contents/MacOS/opencode-office-engine" ] || { echo "::error::Missing office engine executable in $app." >&2; exit 1; }
+          expected_cpu=$([ "${{ matrix.arch }}" = arm64 ] && echo arm64 || echo x86_64)
+          actual_cpu=$(lipo -archs "$app/Contents/MacOS/opencode-office-engine")
+          [ "$actual_cpu" = "$expected_cpu" ] || { echo "::error::$app arch is '$actual_cpu', expected '$expected_cpu'." >&2; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$OFFICE_VERSION" ] || { echo "::error::$app CFBundleShortVersionString is not $OFFICE_VERSION." >&2; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$OFFICE_VERSION" ] || { echo "::error::$app CFBundleVersion is not $OFFICE_VERSION." >&2; exit 1; }
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          codesign --verify --deep --strict -R="anchor apple generic and identifier \"co.anomaly.opencode.office-engine\" and certificate leaf[subject.OU] = \"$SEER_TEAM_ID\" and notarized" "$app"
+          "$app/Contents/MacOS/opencode-office-engine" --self-check
+
+  publish-office:
+    needs: [plan, build-office-linux, sign-office-macos, verify-office-macos, sign-office-windows, verify-office-windows]
+    if: >-
+      ${{ !cancelled()
+      && needs.plan.outputs.build-office-engine == 'true'
+      && needs.plan.outputs.channel != 'check'
+      && needs.build-office-linux.result == 'success'
+      && needs.sign-office-macos.result == 'success'
+      && needs.verify-office-macos.result == 'success'
+      && needs.sign-office-windows.result == 'success'
+      && needs.verify-office-windows.result == 'success' }}
+    concurrency:
+      group: opencode-rune-office-engine-publish
+      cancel-in-progress: false
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      OFFICE_VERSION: ${{ needs.plan.outputs.office-version }}
+      OFFICE_RELEASE_VERSION: ${{ needs.plan.outputs.office-release-version }}
+      LINUX_X64_SHA256: ${{ needs.build-office-linux.outputs.sha256-x64 }}
+      LINUX_ARM64_SHA256: ${{ needs.build-office-linux.outputs.sha256-arm64 }}
+      NOTES_URL: https://github.com/${{ github.repository }}/commit/${{ github.sha }}
+    steps:
+      - *checkout-release
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-office-windows
+          digests: sign-office-windows=${{ needs.sign-office-windows.outputs.digest }}
+          folder: win
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-office-macos-*
+          digests: >-
+            sign-office-macos-arm64=${{ needs.sign-office-macos.outputs.digest-arm64 }}
+            sign-office-macos-x64=${{ needs.sign-office-macos.outputs.digest-x64 }}
+          folder: mac
+      - uses: ./.github/release/download
+        with:
+          pattern: build-office-linux-*
+          digests: >-
+            build-office-linux-x64=${{ needs.build-office-linux.outputs.digest-x64 }}
+            build-office-linux-arm64=${{ needs.build-office-linux.outputs.digest-arm64 }}
+          folder: linux
+      - name: Publish office engines atomically
+        run: |
+          win_x64="$RUNNER_TEMP/win/sign-office-windows/OpenCode-Office-Engine-$OFFICE_VERSION-windows-x64.tar.zst"
+          win_arm64="$RUNNER_TEMP/win/sign-office-windows/OpenCode-Office-Engine-$OFFICE_VERSION-windows-arm64.tar.zst"
+          mac_arm64="$RUNNER_TEMP/mac/sign-office-macos-arm64/OpenCode-Office-Engine-$OFFICE_VERSION-macos-arm64.zip"
+          mac_x64="$RUNNER_TEMP/mac/sign-office-macos-x64/OpenCode-Office-Engine-$OFFICE_VERSION-macos-x64.zip"
+          linux_x64_name="OpenCode-Office-Engine-$OFFICE_VERSION-linux-x64.tar.zst"
+          linux_x64="$RUNNER_TEMP/linux/build-office-linux-x64/$linux_x64_name"
+          linux_arm64_name="OpenCode-Office-Engine-$OFFICE_VERSION-linux-arm64.tar.zst"
+          linux_arm64="$RUNNER_TEMP/linux/build-office-linux-arm64/$linux_arm64_name"
+          check_linux_sha() {
+            local arch=$1 name=$2 expected=$3 sums=$4 actual
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid office LINUX_${arch}_SHA256 '$expected'." >&2; exit 1; }
+            actual=$(awk -v f="$name" 'substr($0, 67) == f { print $1 }' "$sums")
+            [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Missing SHA256SUMS entry for $name." >&2; exit 1; }
+            [ "$actual" = "$expected" ] || { echo "::error::Linux $arch office engine SHA256SUMS '$actual' != '$expected'." >&2; exit 1; }
+          }
+          check_linux_sha x64 "$linux_x64_name" "$LINUX_X64_SHA256" "$RUNNER_TEMP/linux/build-office-linux-x64/SHA256SUMS"
+          check_linux_sha arm64 "$linux_arm64_name" "$LINUX_ARM64_SHA256" "$RUNNER_TEMP/linux/build-office-linux-arm64/SHA256SUMS"
+          bash .github/release/opencode-rune-check-office.sh --assert-not-complete --version "$OFFICE_RELEASE_VERSION"
+          jq -n \
+            --arg version "$OFFICE_RELEASE_VERSION" \
+            --arg notes_url "$NOTES_URL" \
+            '{channel: "stable", version: $version, allow_prerelease: true, notes_url: $notes_url, distributions: [{kind: "direct"}]}' \
+            > "$RUNNER_TEMP/office-release.json"
+          bash .github/release/release-client.sh publish \
+            --app opencode-rune \
+            --artifact office-engine \
+            --release "$RUNNER_TEMP/office-release.json" \
+            --target "windows-x64=$win_x64" \
+            --target "windows-arm64=$win_arm64" \
+            --target "macos-arm64=$mac_arm64" \
+            --target "macos-x64=$mac_x64" \
+            --target "linux-x64=$linux_x64" \
+            --target "linux-arm64=$linux_arm64" \
+            --out "$RUNNER_TEMP/office-manifest.json" \
+            --verify-downloads
+          {
+            echo '### Office Engine Manifest'; echo '```json'; cat "$RUNNER_TEMP/office-manifest.json"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-office-published:
+    needs: [plan, build-office-linux, publish-office, build-linux]
+    if: >-
+      ${{ !cancelled()
+      && needs.plan.outputs.channel == 'dev'
+      && needs.plan.outputs.build-desktop == 'true'
+      && needs.build-linux.result == 'success'
+      && (needs.plan.outputs.build-office-engine != 'true' || needs.publish-office.result == 'success') }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /features/office/src/engine/source.rs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify live office engine index and Linux pins
+        env:
+          OFFICE_RELEASE_VERSION: ${{ needs.plan.outputs.office-release-version }}
+          EXPECTED_LINUX_X64_SHA256: ${{ needs.plan.outputs.build-office-engine == 'true' && needs.build-office-linux.outputs.sha256-x64 || needs.plan.outputs.office-linux-x64-sha256 }}
+          PINNED_LINUX_X64_SHA256: ${{ needs.build-linux.outputs.linux-x64-office-sha256 }}
+          EXPECTED_LINUX_ARM64_SHA256: ${{ needs.plan.outputs.build-office-engine == 'true' && needs.build-office-linux.outputs.sha256-arm64 || needs.plan.outputs.office-linux-arm64-sha256 }}
+          PINNED_LINUX_ARM64_SHA256: ${{ needs.build-linux.outputs.linux-arm64-office-sha256 }}
+        run: |
+          check_pin() {
+            local arch=$1 expected=$2 pinned=$3
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid office EXPECTED_LINUX_${arch}_SHA256 '$expected'." >&2; exit 1; }
+            [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid office PINNED_LINUX_${arch}_SHA256 '$pinned'." >&2; exit 1; }
+            [ "$pinned" = "$expected" ] || { echo "::error::Linux $arch app office pin '$pinned' != expected '$expected'." >&2; exit 1; }
+          }
+          check_pin x64 "$EXPECTED_LINUX_X64_SHA256" "$PINNED_LINUX_X64_SHA256"
+          check_pin arm64 "$EXPECTED_LINUX_ARM64_SHA256" "$PINNED_LINUX_ARM64_SHA256"
+          bash .github/release/opencode-rune-check-office.sh \
+            --assert-published \
+            --version "$OFFICE_RELEASE_VERSION" \
+            --linux-x64-sha256 "$PINNED_LINUX_X64_SHA256" \
+            --linux-arm64-sha256 "$PINNED_LINUX_ARM64_SHA256" \
+            --source-rs features/office/src/engine/source.rs
+
   # ---- Publish desktop: release environment; OIDC only -----------------------
   # A channel has one current release, and publishing replaces it whole (targets included), so
   # all six builds go out in one request after the package, signing, and engine checks pass.
 
   publish-desktop:
-    needs: [plan, build-linux, sign-macos, verify-macos, verify-windows, sign-windows-setup, verify-engine-published]
-    # Explicit results: when the engine is already published, publish-engine is skipped, and the
+    needs: [plan, build-linux, sign-macos, verify-macos, verify-windows, sign-windows-setup, verify-engine-published, verify-office-published]
+    # Explicit results: when an engine is already published, its publish job is skipped, and the
     # implicit success() would skip this job too because a skipped job is among its ancestors.
     if: >-
       ${{ !cancelled()
@@ -1309,7 +1788,8 @@ jobs:
       && needs.verify-macos.result == 'success'
       && needs.verify-windows.result == 'success'
       && needs.sign-windows-setup.result == 'success'
-      && needs.verify-engine-published.result == 'success' }}
+      && needs.verify-engine-published.result == 'success'
+      && needs.verify-office-published.result == 'success' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: release
     permissions:
@@ -1379,7 +1859,7 @@ jobs:
   github:
     name: Tag and GitHub release
     environment: release
-    needs: [plan, build-linux, publish-desktop, sign-macos, verify-macos, sign-windows-setup, verify-windows, build-engine-linux, verify-engine-macos, verify-engine-windows]
+    needs: [plan, build-linux, publish-desktop, sign-macos, verify-macos, sign-windows-setup, verify-windows, build-engine-linux, verify-engine-macos, verify-engine-windows, build-office-linux, verify-office-macos, verify-office-windows]
     if: >-
       ${{ !cancelled() && (
         (needs.plan.outputs.channel == 'dev' && needs.publish-desktop.result == 'success')
@@ -1387,7 +1867,10 @@ jobs:
             && needs.verify-macos.result == 'success' && needs.build-linux.result == 'success'
             && needs.build-engine-linux.result == 'success'
             && needs.verify-engine-macos.result == 'success'
-            && needs.verify-engine-windows.result == 'success')) }}
+            && needs.verify-engine-windows.result == 'success'
+            && needs.build-office-linux.result == 'success'
+            && needs.verify-office-macos.result == 'success'
+            && needs.verify-office-windows.result == 'success')) }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 20
     permissions:
