@@ -2463,20 +2463,50 @@ jobs:
             --source-rs features/office/src/engine/source.rs
 
   # ---- Binary delta patches: unprivileged job; no release environment --------
-  # Builds `update-delta` and computes signed-to-signed ocpatch-v1 deltas against the last K=4
-  # published releases for macOS and Windows in parallel per-platform jobs (attaching patches to
-  # both *-zst and legacy .zip targets via a single bidiff run + fast reheader). Starts right after
-  # each platform's signing job so delta generation overlaps with Windows packaging/verification.
-  # Runs without secrets or id-token; publish-desktop verifies every patch header against the
-  # signed archives before publishing.
+  # Builds `update-delta` once in parallel with the app builds, then computes signed-to-signed
+  # ocpatch-v1 deltas against the last K=4 published releases for macOS and Windows in parallel
+  # per-platform jobs (attaching patches to both *-zst and legacy .zip targets via a single
+  # bidiff run + fast reheader). Starts right after each platform's signing job so delta
+  # generation overlaps with Windows packaging/verification. Runs without secrets or id-token;
+  # publish-desktop merges and verifies every patch header against the signed archives.
+
+  build-update-delta:
+    needs: [plan]
+    continue-on-error: true
+    if: >-
+      ${{ !cancelled()
+      && needs.plan.outputs.channel == 'dev'
+      && needs.plan.outputs.build-desktop == 'true'
+      && needs.plan.result == 'success' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - *build-checkout
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: update-delta-linux-x64-thin
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - name: Build update-delta CLI
+        run: |
+          cargo build --locked --profile release-thin -p update-delta --features cli
+          mkdir -p "$RUNNER_TEMP/out"
+          cp target/release-thin/update-delta "$RUNNER_TEMP/out/update-delta"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: update-delta-linux-x64
+          path: ${{ runner.temp }}/out
 
   generate-deltas-macos:
-    needs: [plan, sign-macos]
+    needs: [plan, build-update-delta, sign-macos]
     continue-on-error: true
     if: >-
       ${{ !cancelled()
       && needs.plan.outputs.channel == 'dev'
       && needs.plan.result == 'success'
+      && needs.build-update-delta.outputs.digest != ''
       && needs.sign-macos.result == 'success' }}
     strategy:
       fail-fast: false
@@ -2490,13 +2520,12 @@ jobs:
       VERSION: ${{ needs.plan.outputs.release-version }}
       CHANNEL: ${{ needs.plan.outputs.release-channel }}
     steps:
-      - *build-checkout
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *checkout-release
+      - uses: ./.github/release/download
         with:
-          shared-key: update-delta-linux-x64-thin
-          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.arch == 'arm64' }}
-      - name: Build update-delta CLI
-        run: cargo build --locked --profile release-thin -p update-delta --features cli
+          pattern: update-delta-linux-x64
+          digests: update-delta-linux-x64=${{ needs.build-update-delta.outputs.digest }}
+          folder: bin
       - uses: ./.github/release/download
         with:
           pattern: sign-opencode-rune-macos-${{ matrix.arch }}
@@ -2504,19 +2533,22 @@ jobs:
           folder: macos
       - name: Generate and self-verify ocpatch-v1 delta patches
         env:
-          UPDATE_DELTA_BIN: target/release-thin/update-delta
+          UPDATE_DELTA_BIN: ${{ runner.temp }}/bin/update-delta-linux-x64/update-delta
           MACOS_DIR: ${{ runner.temp }}/macos
           OUT_DIR: ${{ runner.temp }}/deltas
           DELTA_TARGETS: macos-${{ matrix.arch }}
-          DELTA_ZSTD_LEVEL: "10"
+          DELTA_ZSTD_LEVEL: "19"
           DELTA_PARTITIONS: "1"
           DELTA_JOBS: "4"
           DELTA_ZSTD_THREADS: "2"
           DELTA_RAYON_THREADS: "2"
+          DELTA_DEADLINE_SECS: "720"
         run: |
+          chmod +x "$UPDATE_DELTA_BIN"
           command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
           timeout --signal=TERM --kill-after=30 15m bash .github/release/opencode-rune-generate-deltas.sh
       - id: upload
+        if: ${{ !cancelled() && success() }}
         uses: ./.github/release/upload
         with:
           name: deltas-opencode-rune-macos-${{ matrix.arch }}
@@ -2524,12 +2556,13 @@ jobs:
       - *report-digest
 
   generate-deltas-windows:
-    needs: [plan, sign-windows]
+    needs: [plan, build-update-delta, sign-windows]
     continue-on-error: true
     if: >-
       ${{ !cancelled()
       && needs.plan.outputs.channel == 'dev'
       && needs.plan.result == 'success'
+      && needs.build-update-delta.outputs.digest != ''
       && needs.sign-windows.result == 'success' }}
     strategy:
       fail-fast: false
@@ -2543,13 +2576,12 @@ jobs:
       VERSION: ${{ needs.plan.outputs.release-version }}
       CHANNEL: ${{ needs.plan.outputs.release-channel }}
     steps:
-      - *build-checkout
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *checkout-release
+      - uses: ./.github/release/download
         with:
-          shared-key: update-delta-linux-x64-thin
-          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.arch == 'x64' }}
-      - name: Build update-delta CLI
-        run: cargo build --locked --profile release-thin -p update-delta --features cli
+          pattern: update-delta-linux-x64
+          digests: update-delta-linux-x64=${{ needs.build-update-delta.outputs.digest }}
+          folder: bin
       - uses: ./.github/release/download
         with:
           pattern: sign-opencode-rune-windows-app
@@ -2557,19 +2589,22 @@ jobs:
           folder: windows
       - name: Generate and self-verify ocpatch-v1 delta patches
         env:
-          UPDATE_DELTA_BIN: target/release-thin/update-delta
+          UPDATE_DELTA_BIN: ${{ runner.temp }}/bin/update-delta-linux-x64/update-delta
           WINDOWS_DIR: ${{ runner.temp }}/windows
           OUT_DIR: ${{ runner.temp }}/deltas
           DELTA_TARGETS: windows-${{ matrix.arch }}
-          DELTA_ZSTD_LEVEL: "10"
+          DELTA_ZSTD_LEVEL: "19"
           DELTA_PARTITIONS: "1"
           DELTA_JOBS: "4"
           DELTA_ZSTD_THREADS: "2"
           DELTA_RAYON_THREADS: "2"
+          DELTA_DEADLINE_SECS: "720"
         run: |
+          chmod +x "$UPDATE_DELTA_BIN"
           command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
           timeout --signal=TERM --kill-after=30 15m bash .github/release/opencode-rune-generate-deltas.sh
       - id: upload
+        if: ${{ !cancelled() && success() }}
         uses: ./.github/release/upload
         with:
           name: deltas-opencode-rune-windows-${{ matrix.arch }}
@@ -2627,25 +2662,33 @@ jobs:
           pattern: sign-opencode-rune-windows
           digests: sign-opencode-rune-windows=${{ needs.sign-windows-setup.outputs.digest }}
           folder: windows
-      - if: needs.generate-deltas-macos.outputs.digest-arm64 != ''
+      - id: download-deltas-macos-arm64
+        continue-on-error: true
+        if: needs.generate-deltas-macos.outputs.digest-arm64 != ''
         uses: ./.github/release/download
         with:
           pattern: deltas-opencode-rune-macos-arm64
           digests: deltas-opencode-rune-macos-arm64=${{ needs.generate-deltas-macos.outputs.digest-arm64 }}
           folder: deltas-macos-arm64
-      - if: needs.generate-deltas-macos.outputs.digest-x64 != ''
+      - id: download-deltas-macos-x64
+        continue-on-error: true
+        if: needs.generate-deltas-macos.outputs.digest-x64 != ''
         uses: ./.github/release/download
         with:
           pattern: deltas-opencode-rune-macos-x64
           digests: deltas-opencode-rune-macos-x64=${{ needs.generate-deltas-macos.outputs.digest-x64 }}
           folder: deltas-macos-x64
-      - if: needs.generate-deltas-windows.outputs.digest-x64 != ''
+      - id: download-deltas-windows-x64
+        continue-on-error: true
+        if: needs.generate-deltas-windows.outputs.digest-x64 != ''
         uses: ./.github/release/download
         with:
           pattern: deltas-opencode-rune-windows-x64
           digests: deltas-opencode-rune-windows-x64=${{ needs.generate-deltas-windows.outputs.digest-x64 }}
           folder: deltas-windows-x64
-      - if: needs.generate-deltas-windows.outputs.digest-arm64 != ''
+      - id: download-deltas-windows-arm64
+        continue-on-error: true
+        if: needs.generate-deltas-windows.outputs.digest-arm64 != ''
         uses: ./.github/release/download
         with:
           pattern: deltas-opencode-rune-windows-arm64
@@ -2655,19 +2698,22 @@ jobs:
         name: Merge and verify delta headers against signed archives
         continue-on-error: true
         if: >-
-          ${{ needs.generate-deltas-macos.outputs.digest-arm64 != ''
-          || needs.generate-deltas-macos.outputs.digest-x64 != ''
-          || needs.generate-deltas-windows.outputs.digest-x64 != ''
-          || needs.generate-deltas-windows.outputs.digest-arm64 != '' }}
+          ${{ steps.download-deltas-macos-arm64.outcome == 'success'
+          || steps.download-deltas-macos-x64.outcome == 'success'
+          || steps.download-deltas-windows-x64.outcome == 'success'
+          || steps.download-deltas-windows-arm64.outcome == 'success' }}
+        env:
+          OK_MACOS_ARM64: ${{ steps.download-deltas-macos-arm64.outcome == 'success' && '1' || '' }}
+          OK_MACOS_X64: ${{ steps.download-deltas-macos-x64.outcome == 'success' && '1' || '' }}
+          OK_WINDOWS_X64: ${{ steps.download-deltas-windows-x64.outcome == 'success' && '1' || '' }}
+          OK_WINDOWS_ARM64: ${{ steps.download-deltas-windows-arm64.outcome == 'success' && '1' || '' }}
         run: |
           command -v zstd >/dev/null || { echo "::error::zstd is not installed on this runner." >&2; exit 1; }
           merge_args=()
-          for plat in macos-arm64 macos-x64 windows-x64 windows-arm64; do
-            dir="$RUNNER_TEMP/deltas-$plat/deltas-opencode-rune-$plat"
-            if [ -d "$dir" ]; then
-              merge_args+=(--merge-dir "$dir")
-            fi
-          done
+          [ "$OK_MACOS_ARM64" = "1" ] && merge_args+=(--merge-dir "macos-arm64=$RUNNER_TEMP/deltas-macos-arm64/deltas-opencode-rune-macos-arm64")
+          [ "$OK_MACOS_X64" = "1" ] && merge_args+=(--merge-dir "macos-x64=$RUNNER_TEMP/deltas-macos-x64/deltas-opencode-rune-macos-x64")
+          [ "$OK_WINDOWS_X64" = "1" ] && merge_args+=(--merge-dir "windows-x64=$RUNNER_TEMP/deltas-windows-x64/deltas-opencode-rune-windows-x64")
+          [ "$OK_WINDOWS_ARM64" = "1" ] && merge_args+=(--merge-dir "windows-arm64=$RUNNER_TEMP/deltas-windows-arm64/deltas-opencode-rune-windows-arm64")
           rm -rf "$RUNNER_TEMP/deltas-merged"
           python3 .github/release/opencode-rune-verify-deltas.py \
             "${merge_args[@]}" \
@@ -2698,7 +2744,7 @@ jobs:
             done
           done
           patch_args=()
-          if [ "$PUBLISH_PATCHES" = "1" ] && [ -s "$RUNNER_TEMP/deltas-merged/patches-manifest.json" ] && [ "$(jq 'length' "$RUNNER_TEMP/deltas-merged/patches-manifest.json")" -gt 0 ]; then
+          if [ "$PUBLISH_PATCHES" = "1" ] && [ -s "$RUNNER_TEMP/deltas-merged/patches-manifest.json" ] && [ "$(jq '[.[] | length] | add // 0' "$RUNNER_TEMP/deltas-merged/patches-manifest.json")" -gt 0 ]; then
             patch_args=(--patches "$RUNNER_TEMP/deltas-merged/patches-manifest.json" --patches-dir "$RUNNER_TEMP/deltas-merged")
           fi
           jq -n \

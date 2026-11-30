@@ -25,31 +25,49 @@ TARGETS=${DELTA_TARGETS:-"macos-arm64 macos-x64 windows-x64 windows-arm64"}
 HISTORY_COUNT=${DELTA_HISTORY_COUNT:-4}
 MAX_SCAN=${DELTA_MAX_SCAN:-32}
 MAX_PERCENT=${DELTA_MAX_PERCENT:-75}
-ZSTD_LEVEL=${DELTA_ZSTD_LEVEL:-10}
+ZSTD_LEVEL=${DELTA_ZSTD_LEVEL:-19}
 PARTITIONS=${DELTA_PARTITIONS:-1}
 JOBS=${DELTA_JOBS:-4}
 ZSTD_THREADS=${DELTA_ZSTD_THREADS:-2}
 RAYON_THREADS=${DELTA_RAYON_THREADS:-2}
+DEADLINE_SECS=${DELTA_DEADLINE_SECS:-720}
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(((0|[1-9][0-9]*)|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
 
 log() { echo "deltas: $*" >&2; }
 
-for num_var in HISTORY_COUNT MAX_SCAN MAX_PERCENT PARTITIONS JOBS ZSTD_THREADS RAYON_THREADS; do
+for num_var in HISTORY_COUNT MAX_SCAN MAX_PERCENT ZSTD_LEVEL PARTITIONS JOBS ZSTD_THREADS RAYON_THREADS; do
   val=${!num_var}
   if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
     log "$num_var must be a positive integer (got '$val')"
     exit 1
   fi
 done
+if [ "$ZSTD_LEVEL" -lt 1 ] || [ "$ZSTD_LEVEL" -gt 22 ]; then
+  log "DELTA_ZSTD_LEVEL must be between 1 and 22 (got '$ZSTD_LEVEL')"
+  exit 1
+fi
+if [ "$ZSTD_THREADS" -gt 64 ]; then
+  log "DELTA_ZSTD_THREADS must be <= 64 (got '$ZSTD_THREADS')"
+  exit 1
+fi
+if ! [[ "$DEADLINE_SECS" =~ ^[0-9]+$ ]]; then
+  log "DELTA_DEADLINE_SECS must be a non-negative integer (got '$DEADLINE_SECS')"
+  exit 1
+fi
 
 need_macos=0
 need_windows=0
+seen_targets=" "
 read -r -a target_list <<< "$TARGETS"
 if [ "${#target_list[@]}" -eq 0 ]; then
   log "DELTA_TARGETS must specify at least one target"
   exit 1
 fi
 for t in "${target_list[@]}"; do
+  case "$seen_targets" in
+    *" $t "*) log "duplicate target '$t' in DELTA_TARGETS"; exit 1 ;;
+  esac
+  seen_targets="$seen_targets$t "
   case "$t" in
     macos-arm64|macos-x64) need_macos=1 ;;
     windows-x64|windows-arm64) need_windows=1 ;;
@@ -77,10 +95,23 @@ manifest_out="$OUT_DIR/patches-manifest.json"
 printf '{}\n' > "$manifest_out"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+active_pids=()
+cleanup() {
+  local pid
+  for pid in "${active_pids[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${active_pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 current_json="$work/current.json"
-if ! curl -fsS --retry 3 "$RELEASE/opencode/desktop-rune/$CHANNEL.json" -o "$current_json"; then
+if ! curl -fsS --connect-timeout 15 --max-time 30 --retry 3 "$RELEASE/opencode/desktop-rune/$CHANNEL.json" -o "$current_json"; then
   log "no live $CHANNEL manifest yet; skipping delta generation"
   exit 0
 fi
@@ -90,6 +121,7 @@ if [ -z "$latest_seq" ] || ! [[ "$latest_seq" =~ ^[0-9]+$ ]]; then
   log "could not read sequence from live manifest; skipping delta generation"
   exit 0
 fi
+latest_seq=$((10#$latest_seq))
 
 # Fetch up to MAX_SCAN history manifests concurrently (16 in flight), then walk backwards
 # from latest_seq stopping at the first missing sequence to preserve exact lookback semantics.
@@ -97,27 +129,30 @@ min_seq=$((latest_seq - MAX_SCAN + 1))
 if [ "$min_seq" -lt 1 ]; then
   min_seq=1
 fi
-fetch_pids=()
+active_pids=()
 for ((s = latest_seq; s >= min_seq; s--)); do
   (
     tmp="$work/history-$s.json.tmp"
-    if curl -fsS --retry 3 "$RELEASE/opencode/history/desktop-rune/$CHANNEL/$s.json" -o "$tmp" 2>/dev/null; then
+    err="$work/history-$s.err"
+    if curl -fsS --connect-timeout 15 --max-time 30 --retry 3 "$RELEASE/opencode/history/desktop-rune/$CHANNEL/$s.json" -o "$tmp" 2>"$err"; then
       mv "$tmp" "$work/history-$s.json"
+      rm -f "$err"
     else
       rm -f "$tmp"
     fi
   ) &
-  fetch_pids+=("$!")
-  if [ "${#fetch_pids[@]}" -ge 16 ]; then
-    for pid in "${fetch_pids[@]}"; do
+  active_pids+=("$!")
+  if [ "${#active_pids[@]}" -ge 16 ]; then
+    for pid in "${active_pids[@]}"; do
       wait "$pid" || true
     done
-    fetch_pids=()
+    active_pids=()
   fi
 done
-for pid in "${fetch_pids[@]}"; do
+for pid in "${active_pids[@]}"; do
   wait "$pid" || true
 done
+active_pids=()
 
 history_files=()
 for ((seq = latest_seq; seq >= min_seq; seq--)); do
@@ -128,7 +163,11 @@ for ((seq = latest_seq; seq >= min_seq; seq--)); do
       history_files+=("$hist")
     fi
   else
-    log "could not fetch history sequence $seq; stopping lookback"
+    err_msg=""
+    if [ -s "$work/history-$seq.err" ]; then
+      err_msg=$(tr '\n' ' ' < "$work/history-$seq.err")
+    fi
+    log "could not fetch history sequence $seq (${err_msg:-missing}); stopping lookback"
     break
   fi
 done
@@ -138,7 +177,7 @@ if [ "${#history_files[@]}" -eq 0 ]; then
   exit 0
 fi
 
-log "scanned ${#history_files[@]} history manifest(s); selecting up to $HISTORY_COUNT distinct base release(s) per platform (jobs=$JOBS zstd_level=$ZSTD_LEVEL partitions=$PARTITIONS)"
+log "scanned ${#history_files[@]} history manifest(s); selecting up to $HISTORY_COUNT distinct base release(s) per platform (jobs=$JOBS zstd_level=$ZSTD_LEVEL partitions=$PARTITIONS deadline=${DEADLINE_SECS}s)"
 
 resolve_download_url() {
   local raw=$1
@@ -261,34 +300,35 @@ append_patch() {
   mv "$tmp" "$manifest_out"
 }
 
+# Runs in a background subshell. Stages verified .ocpatch files inside $slot_dir/staged and
+# writes $result_file atomically so a crash/OOM never leaves orphaned files in $OUT_DIR.
 process_candidate() {
   local slot=$1 base_target=$2 zst_target=$3 new_root=$4
   local new_zst_sha=$5 new_zst_size=$6 new_zip_sha=$7 new_zip_size=$8
   local from_ver=$9 dl_sha=${10} download_url=${11} dl_ext=${12}
   local zst_from_sha=${13} old_zip_sha=${14} want_zst=${15} want_zip=${16}
-  local result_file=${17}
+  local slot_dir=${17} result_file=${18}
 
-  local slot_dir="$work/slot-$base_target-$slot"
-  mkdir -p "$slot_dir"
+  mkdir -p "$slot_dir/staged"
+  local staged_dir="$slot_dir/staged"
+  local slot_records="$slot_dir/records.json"
+  printf '[]\n' > "$slot_records"
 
   local old_archive="$slot_dir/old.$dl_ext"
-  if ! curl -fsS --retry 3 "$download_url" -o "$old_archive"; then
-    log "$base_target: failed to download prior release $from_ver ($download_url); skipping"
-    rm -rf "$slot_dir"
+  if ! curl -fsS --connect-timeout 15 --max-time 300 --retry 3 "$download_url" -o "$old_archive"; then
+    log "[slot=$slot] $base_target: failed to download prior release $from_ver ($download_url); skipping"
     return 0
   fi
   local actual_old_sha
   actual_old_sha=$(sha256_of "$old_archive")
   if [ "$actual_old_sha" != "$dl_sha" ]; then
-    log "$base_target: prior release $from_ver SHA-256 mismatch ($actual_old_sha != $dl_sha); skipping"
-    rm -rf "$slot_dir"
+    log "[slot=$slot] $base_target: prior release $from_ver SHA-256 mismatch ($actual_old_sha != $dl_sha); skipping"
     return 0
   fi
 
   local old_extract="$slot_dir/old_extract"
   local old_root
   if ! old_root=$(unpack_bundle_root "$base_target" "$old_archive" "$old_extract"); then
-    rm -rf "$slot_dir"
     return 0
   fi
   rm -f "$old_archive"
@@ -302,8 +342,6 @@ process_candidate() {
   fi
   local base_patch="$slot_dir/base.ocpatch"
   local verify_dir="$slot_dir/verify"
-  local slot_records="$slot_dir/records.json"
-  printf '[]\n' > "$slot_records"
 
   if RAYON_NUM_THREADS="$RAYON_THREADS" "$UPDATE_DELTA_BIN" diff "$old_root" "$new_root" "$base_patch" \
       --from-sha256 "$primary_from" \
@@ -317,60 +355,68 @@ process_candidate() {
 
       if [ "$want_zst" = 1 ]; then
         local zst_name="OpenCode-Rune-$from_ver-to-$VERSION-$zst_target.ocpatch"
-        local zst_path="$OUT_DIR/$zst_name"
-        cp "$base_patch" "$zst_path"
-        local zst_psize zst_psha
-        zst_psize=$(size_of "$zst_path")
-        zst_psha=$(sha256_of "$zst_path")
-        if [ $((zst_psize * 100)) -ge $((new_zst_size * MAX_PERCENT)) ]; then
-          log "$zst_target ($from_ver -> $VERSION): patch ($zst_psize B) >= ${MAX_PERCENT}% of tar.zst ($new_zst_size B); skipping"
-          rm -f "$zst_path"
-        elif [ "$zst_psha" = "$new_zst_sha" ] || [ "$zst_psha" = "$zst_from_sha" ]; then
-          log "$zst_target ($from_ver -> $VERSION): degenerate patch digest; skipping"
-          rm -f "$zst_path"
+        local zst_path="$staged_dir/$zst_name"
+        if cp "$base_patch" "$zst_path"; then
+          local zst_psize zst_psha
+          zst_psize=$(size_of "$zst_path")
+          zst_psha=$(sha256_of "$zst_path")
+          if [ $((zst_psize * 100)) -ge $((new_zst_size * MAX_PERCENT)) ]; then
+            log "[slot=$slot] $zst_target ($from_ver -> $VERSION): patch ($zst_psize B) >= ${MAX_PERCENT}% of tar.zst ($new_zst_size B); skipping"
+            rm -f "$zst_path"
+          elif [ "$zst_psha" = "$new_zst_sha" ] || [ "$zst_psha" = "$zst_from_sha" ]; then
+            log "[slot=$slot] $zst_target ($from_ver -> $VERSION): degenerate patch digest; skipping"
+            rm -f "$zst_path"
+          else
+            local pct=$((zst_psize * 100 / new_zst_size))
+            log "[slot=$slot] $zst_target ($from_ver -> $VERSION): $zst_name ($zst_psize B, ${pct}% of tar.zst $new_zst_size B) verified"
+            jq \
+              --arg kind "zst" \
+              --arg target "$zst_target" \
+              --arg from_sha256 "$zst_from_sha" \
+              --arg from_version "$from_ver" \
+              --arg file "$zst_name" \
+              --argjson size "$zst_psize" \
+              --arg sha256 "$zst_psha" \
+              '. + [{kind: $kind, target: $target, from_sha256: $from_sha256, from_version: $from_version, file: $file, size: $size, sha256: $sha256}]' \
+              "$slot_records" > "$slot_records.tmp"
+            mv "$slot_records.tmp" "$slot_records"
+          fi
         else
-          local pct=$((zst_psize * 100 / new_zst_size))
-          log "$zst_target ($from_ver -> $VERSION): $zst_name ($zst_psize B, ${pct}% of tar.zst $new_zst_size B) verified"
-          jq \
-            --arg kind "zst" \
-            --arg target "$zst_target" \
-            --arg from_sha256 "$zst_from_sha" \
-            --arg from_version "$from_ver" \
-            --arg file "$zst_name" \
-            --argjson size "$zst_psize" \
-            --arg sha256 "$zst_psha" \
-            '. + [{kind: $kind, target: $target, from_sha256: $from_sha256, from_version: $from_version, file: $file, size: $size, sha256: $sha256}]' \
-            "$slot_records" > "$slot_records.tmp"
-          mv "$slot_records.tmp" "$slot_records"
+          log "[slot=$slot] $zst_target ($from_ver -> $VERSION): staging copy failed; skipping"
+          rm -f "$zst_path"
         fi
       fi
 
       if [ "$want_zip" = 1 ]; then
         local zip_name="OpenCode-Rune-$from_ver-to-$VERSION-$base_target.ocpatch"
-        local zip_path="$OUT_DIR/$zip_name"
+        local zip_path="$staged_dir/$zip_name"
         local zip_ok=1
         if [ "$want_zst" = 1 ]; then
           if ! "$UPDATE_DELTA_BIN" reheader "$base_patch" "$zip_path" --from-sha256 "$old_zip_sha" --to-sha256 "$new_zip_sha" || ! "$UPDATE_DELTA_BIN" inspect "$zip_path" >/dev/null; then
-            log "$base_target ($from_ver -> $VERSION): reheader failed; skipping zip patch"
+            log "[slot=$slot] $base_target ($from_ver -> $VERSION): reheader failed; skipping zip patch"
             rm -f "$zip_path"
             zip_ok=0
           fi
         else
-          cp "$base_patch" "$zip_path" || zip_ok=0
+          if ! cp "$base_patch" "$zip_path"; then
+            log "[slot=$slot] $base_target ($from_ver -> $VERSION): staging copy failed; skipping zip patch"
+            rm -f "$zip_path"
+            zip_ok=0
+          fi
         fi
         if [ "$zip_ok" = 1 ]; then
           local zip_psize zip_psha
           zip_psize=$(size_of "$zip_path")
           zip_psha=$(sha256_of "$zip_path")
           if [ $((zip_psize * 100)) -ge $((new_zip_size * MAX_PERCENT)) ]; then
-            log "$base_target ($from_ver -> $VERSION): patch ($zip_psize B) >= ${MAX_PERCENT}% of zip ($new_zip_size B); skipping"
+            log "[slot=$slot] $base_target ($from_ver -> $VERSION): patch ($zip_psize B) >= ${MAX_PERCENT}% of zip ($new_zip_size B); skipping"
             rm -f "$zip_path"
           elif [ "$zip_psha" = "$new_zip_sha" ] || [ "$zip_psha" = "$old_zip_sha" ]; then
-            log "$base_target ($from_ver -> $VERSION): degenerate patch digest; skipping"
+            log "[slot=$slot] $base_target ($from_ver -> $VERSION): degenerate patch digest; skipping"
             rm -f "$zip_path"
           else
             local pct=$((zip_psize * 100 / new_zip_size))
-            log "$base_target ($from_ver -> $VERSION): $zip_name ($zip_psize B, ${pct}% of zip $new_zip_size B) verified"
+            log "[slot=$slot] $base_target ($from_ver -> $VERSION): $zip_name ($zip_psize B, ${pct}% of zip $new_zip_size B) verified"
             jq \
               --arg kind "zip" \
               --arg target "$base_target" \
@@ -386,17 +432,20 @@ process_candidate() {
         fi
       fi
     else
-      log "$base_target ($from_ver -> $VERSION): apply or tree verification failed; discarding patch"
+      log "[slot=$slot] $base_target ($from_ver -> $VERSION): apply or tree verification failed; discarding patch"
     fi
   else
-    log "$base_target ($from_ver -> $VERSION): diff failed; skipping"
+    log "[slot=$slot] $base_target ($from_ver -> $VERSION): diff failed; skipping"
   fi
 
   mv "$slot_records" "$result_file"
-  rm -rf "$slot_dir"
 }
 
 for base_target in "${target_list[@]}"; do
+  if [ "$DEADLINE_SECS" -gt 0 ] && [ "$SECONDS" -ge "$DEADLINE_SECS" ]; then
+    log "$base_target: reached soft deadline (${SECONDS}s >= ${DEADLINE_SECS}s); keeping verified patches"
+    break
+  fi
   zst_target="${base_target}-zst"
   case "$base_target" in
     macos-*)
@@ -484,11 +533,18 @@ for base_target in "${target_list[@]}"; do
   hist_total=${#history_files[@]}
 
   while [ "$generated" -lt "$HISTORY_COUNT" ] && [ "$hist_idx" -lt "$hist_total" ]; do
+    if [ "$DEADLINE_SECS" -gt 0 ] && [ "$SECONDS" -ge "$DEADLINE_SECS" ]; then
+      log "$base_target: reached soft deadline (${SECONDS}s >= ${DEADLINE_SECS}s) with $generated/$HISTORY_COUNT patch(es); stopping waves"
+      break
+    fi
+
     need=$((HISTORY_COUNT - generated))
     batch_limit=$((need < JOBS ? need : JOBS))
     batch_zst_shas="$seen_zst_shas"
     batch_zip_shas="$seen_zip_shas"
     wave_pids=()
+    wave_slots=()
+    wave_slot_dirs=()
     wave_results=()
 
     while [ "${#wave_pids[@]}" -lt "$batch_limit" ] && [ "$hist_idx" -lt "$hist_total" ]; do
@@ -548,14 +604,18 @@ for base_target in "${target_list[@]}"; do
       fi
 
       slot_counter=$((slot_counter + 1))
+      slot_dir="$work/slot-$base_target-$slot_counter"
       res_file="$work/result-$base_target-$slot_counter.json"
       process_candidate \
         "$slot_counter" "$base_target" "$zst_target" "$new_root" \
         "$new_zst_sha" "$new_zst_size" "$new_zip_sha" "$new_zip_size" \
         "$from_ver" "$dl_sha" "$download_url" "$dl_ext" \
         "$zst_from_sha" "$old_zip_sha" "$want_zst" "$want_zip" \
-        "$res_file" &
-      wave_pids+=("$!")
+        "$slot_dir" "$res_file" &
+      pid=$!
+      wave_pids+=("$pid")
+      wave_slots+=("$slot_counter")
+      wave_slot_dirs+=("$slot_dir")
       wave_results+=("$res_file")
     done
 
@@ -563,15 +623,29 @@ for base_target in "${target_list[@]}"; do
       break
     fi
 
-    for pid in "${wave_pids[@]}"; do
-      wait "$pid" || true
+    active_pids=("${wave_pids[@]}")
+    for i in "${!wave_pids[@]}"; do
+      rc=0
+      wait "${wave_pids[$i]}" || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        log "[slot=${wave_slots[$i]}] $base_target: worker exited abnormally (rc=$rc); discarding slot"
+      fi
     done
+    active_pids=()
 
-    for res_file in "${wave_results[@]}"; do
+    for i in "${!wave_results[@]}"; do
+      res_file="${wave_results[$i]}"
+      slot_dir="${wave_slot_dirs[$i]}"
       if [ -s "$res_file" ]; then
         added_any=0
         while IFS=$'\t' read -r rec_kind rec_target rec_from_sha rec_from_ver rec_file rec_size rec_sha; do
           [ -n "$rec_target" ] || continue
+          staged_path="$slot_dir/staged/$rec_file"
+          if [ ! -f "$staged_path" ]; then
+            log "[slot=${wave_slots[$i]}] $rec_target: staged patch $rec_file missing; skipping"
+            continue
+          fi
+          mv "$staged_path" "$OUT_DIR/$rec_file"
           append_patch "$rec_target" "$rec_from_sha" "$rec_from_ver" "$rec_file" "$rec_size" "$rec_sha"
           if [ "$rec_kind" = "zst" ]; then
             seen_zst_shas="$seen_zst_shas$rec_from_sha "
@@ -584,7 +658,7 @@ for base_target in "${target_list[@]}"; do
           generated=$((generated + 1))
         fi
       fi
-      rm -f "$res_file"
+      rm -rf "$slot_dir" "$res_file"
     done
   done
 
