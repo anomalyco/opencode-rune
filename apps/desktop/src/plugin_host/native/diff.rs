@@ -168,6 +168,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         })?;
         lua_data(lua, Data::List(list))
     })?;
+    super::custom_diff::register(lua, vmx, t)?;
     lazy_signals(lua, vmx, t, "Diff", &["Changed"])
 }
 
@@ -398,6 +399,9 @@ pub fn narrow_version(app: &App, session: &str) -> (Vec<String>, u64) {
 /// narrow Changes view, its children at its header's start.
 pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     cx::with_app(|app| {
+        if let Some(custom_id) = a.data("diff").and_then(|d| d.get("customDiffId").as_i64()) {
+            return super::custom_diff::view(app, a, custom_id as u64);
+        }
         let pal = p(a);
         let sid = handle_field(a, "diff", "sessionId").ok_or("ui.diffView needs a diff from Diff:Open")?;
         let mode = if a.string("mode") == Some("unified") { DiffMode::Unified } else { DiffMode::Split };

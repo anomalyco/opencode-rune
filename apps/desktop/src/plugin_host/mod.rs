@@ -643,6 +643,12 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_slot(&ui::tooltip::TOOLTIP);
         builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
         builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
+        builder.register_slot(&services::timeline::TIMELINE_NAV);
+        builder.register_slot(&ui::virtual_list::VIRTUAL_LIST_SCROLL);
+        builder.register_slot(&services::composer_state::COMPOSER_GHOST);
+        builder.register_slot(&services::composer_state::COMPOSER_ATTACHMENTS);
+        builder.register_slot(&services::comments::COMMENTS_BRIDGE);
+        builder.register_slot(&native::custom_diff::CUSTOM_DIFFS);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.window_overlay")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
