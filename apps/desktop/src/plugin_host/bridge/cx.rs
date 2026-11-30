@@ -112,7 +112,7 @@ pub enum Request {
     /// A server source's list changed: the app checks the health of servers that came up.
     ServersChanged,
     /// Replaces this plugin's inline model-picker badges (`Models:SetBadges`).
-    SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool)> },
+    SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool, Option<f64>)> },
     /// Opens or focuses a session or draft tab on any connected server (`Tabs:Open`).
     OpenTab { server: opencode_kit::servers::ServerKey, session_id: Option<String>, draft_id: Option<String>, directory: Option<String>, focus: bool },
     /// Focuses a tab by id (`Tabs:Focus`).

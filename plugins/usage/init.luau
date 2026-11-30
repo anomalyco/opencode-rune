@@ -26,6 +26,7 @@ return plugin.defineWindow(function(ctx)
 
     local changed = ctx:CreateSignal()
     local cache: { [string]: limits.Info } = {}
+    local syncedKeys: { [string]: boolean } = {}
     local badgesPublished = false
     local openState: machine.OpenState? = nil
     local timeoutThread: thread? = nil
@@ -61,6 +62,7 @@ return plugin.defineWindow(function(ctx)
                         modelId = m.modelId,
                         label = label,
                         critical = reached,
+                        left = left,
                     })
                 end
             end
@@ -77,6 +79,7 @@ return plugin.defineWindow(function(ctx)
         end
         local directory = Composer:Directory()
         local key = cacheKey(directory)
+        syncedKeys[key] = true
         task.spawn(function()
             local path = `/api/experimental/usage/limits?location%5Bdirectory%5D={Server:EncodeUri(directory)}`
             local res = Server:RequestAsync("GET", path)
@@ -91,6 +94,33 @@ return plugin.defineWindow(function(ctx)
             end
             publishBadges()
         end)
+    end
+
+    -- Match `createUsageLimits` (`packages/app/src/usage/model.tsx`, `opencode#66845`): only
+    -- OpenCode Console limits models, so load limits automatically once a Console model is active.
+    local function ensureLimitsForActiveModel()
+        if not Server:IsLive() then
+            return
+        end
+        local directory = Composer:Directory()
+        local key = cacheKey(directory)
+        if cache[key] ~= nil or syncedKeys[key] then
+            return
+        end
+        local cm = Composer:Model()
+        if cm == nil then
+            return
+        end
+        for _, m in Models:List() do
+            if m.providerId == cm.providerId and m.modelId == cm.modelId then
+                local served = m.providerId ~= "opencode-go"
+                    and (m.providerId == "opencode" or m.integration == "opencode")
+                if served then
+                    refreshForPicker()
+                end
+                return
+            end
+        end
     end
 
     local function cancelThread(th: thread?)
@@ -370,15 +400,39 @@ return plugin.defineWindow(function(ctx)
         if kind == "model" then
             publishBadges()
             refreshForPicker()
+        elseif kind == nil then
+            ensureLimitsForActiveModel()
         end
     end)
-    Models.Changed:Connect(publishBadges)
+    Models.Changed:Connect(function()
+        publishBadges()
+        ensureLimitsForActiveModel()
+    end)
     Sessions.RoutedChanged:Connect(function()
         publishBadges()
+        ensureLimitsForActiveModel()
     end)
     Server.Connected:Connect(function()
+        table.clear(syncedKeys)
         publishBadges()
+        ensureLimitsForActiveModel()
     end)
+    Server:OnEvent("session.execution.succeeded"):Connect(function(event)
+        local routed = Sessions:Routed()
+        if routed == nil then
+            return
+        end
+        local payload = event.data
+        local data = if type(payload) == "table" and payload.sessionID == nil then payload.data else payload
+        if type(data) ~= "table" or data.sessionID ~= routed.id then
+            return
+        end
+        local key = cacheKey(Composer:Directory())
+        if cache[key] ~= nil then
+            refreshForPicker()
+        end
+    end)
+    ensureLimitsForActiveModel()
 
     ctx.Disposing:Connect(closeState)
 end)

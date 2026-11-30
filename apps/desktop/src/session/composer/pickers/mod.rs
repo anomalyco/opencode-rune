@@ -73,6 +73,9 @@ impl PickerHost for App {
     fn model_budget(&self, key: &str) -> Option<(String, bool)> {
         self.plugins.model_badge(key)
     }
+    fn model_budget_left(&self, key: &str) -> Option<f64> {
+        self.plugins.model_budget_left(key)
+    }
 
     fn picker_model_actions(&self) -> Vec<ModelAction> {
         vec![ModelAction::Connect, ModelAction::Manage]
