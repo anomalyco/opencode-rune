@@ -3,11 +3,15 @@
 # event, the ref, the repository's tags, and the live browser-engine and office-engine indexes.
 #
 #   dev            the schedule (or a dispatch from dev): 0.0.0-dev-<run + 400> on the release
-#                  service's dev channel, then tagged v0.0.0-dev-<run + 400>. Builds browser-engine
-#                  or office-engine only when the live stable.json lacks this commit's version.
+#                  service's dev channel, then tagged v0.0.0-dev-<run + 400>. Distinguishes
+#                  `build-cef` (only when CEF in apps/browser-engine/Cargo.lock changes) from
+#                  `build-wrapper` (when ENGINE_REVISION bumps), and builds office-engine only
+#                  when its live stable.json lacks this commit's version.
 #   check          a dispatch from dev: builds, signs and verifies all desktop targets, all six
-#                  browser engines, and all six office engines, published nowhere.
-#   engine         a dispatch from dev: builds, signs, verifies and publishes the six browser engines.
+#                  CEF runtimes, all six browser wrappers + combined targets, and all six office
+#                  engines, published nowhere.
+#   engine         a dispatch from dev: builds, signs, verifies and publishes CEF (only if missing)
+#                  and the browser engine wrappers + legacy combined targets without building desktop.
 #   office-engine  a dispatch from dev: builds, signs, verifies and publishes the six office engines.
 . "$(dirname "$0")/lib.sh"
 
@@ -63,17 +67,30 @@ office_release_version="$bo_ver-$office_revision"
 
 # Query the live browser-engine index unless this is an office-engine-only dispatch.
 engine_complete=true
+engine_mode=none
+cef_complete=true
 live_linux_x64_sha256=""
 live_linux_arm64_sha256=""
+live_cef_linux_x64_sha256=""
+live_cef_linux_arm64_sha256=""
 if [ "$CHANNEL" != office-engine ]; then
-  engine_state=$(bash "$release_dir/opencode-rune-check-engine.sh" --plan-state --version "$engine_release_version")
+  engine_state=$(bash "$release_dir/opencode-rune-check-engine.sh" --plan-state --version "$engine_release_version" --cef-version "$cef_build")
   engine_complete=$(sed -n 's/^complete=//p' <<< "$engine_state")
+  engine_mode=$(sed -n 's/^mode=//p' <<< "$engine_state")
+  cef_complete=$(sed -n 's/^cef_complete=//p' <<< "$engine_state")
   live_linux_x64_sha256=$(sed -n 's/^linux_x64_sha256=//p' <<< "$engine_state")
   live_linux_arm64_sha256=$(sed -n 's/^linux_arm64_sha256=//p' <<< "$engine_state")
+  live_cef_linux_x64_sha256=$(sed -n 's/^cef_linux_x64_sha256=//p' <<< "$engine_state")
+  live_cef_linux_arm64_sha256=$(sed -n 's/^cef_linux_arm64_sha256=//p' <<< "$engine_state")
   [[ "$engine_complete" = true || "$engine_complete" = false ]] || die "Unexpected browser engine index state '$engine_complete'."
+  [[ "$cef_complete" = true || "$cef_complete" = false ]] || die "Unexpected CEF index state '$cef_complete'."
   if [ "$engine_complete" = true ]; then
     [[ "$live_linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-x64 sha256 '$live_linux_x64_sha256' from browser engine index."
     [[ "$live_linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid linux-arm64 sha256 '$live_linux_arm64_sha256' from browser engine index."
+  fi
+  if [ "$cef_complete" = true ]; then
+    [[ "$live_cef_linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid CEF linux-x64 sha256 '$live_cef_linux_x64_sha256' from browser engine index."
+    [[ "$live_cef_linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid CEF linux-arm64 sha256 '$live_cef_linux_arm64_sha256' from browser engine index."
   fi
 fi
 
@@ -111,23 +128,33 @@ if [ "$EVENT" = schedule ] && [ "$CHANNEL" = dev ]; then
   [ -z "$reason" ] || build_desktop=false
 fi
 
-build_engine=false
+build_cef=false
+build_wrapper=false
 build_office_engine=false
 linux_x64_sha256=""
 linux_arm64_sha256=""
+cef_linux_x64_sha256=""
+cef_linux_arm64_sha256=""
 office_linux_x64_sha256=""
 office_linux_arm64_sha256=""
 
 case "$CHANNEL" in
   check)
-    build_engine=true
+    build_cef=true
+    build_wrapper=true
     build_office_engine=true
     ;;
   engine)
     if [ "$engine_complete" = true ]; then
       die "Browser engine $engine_release_version is already complete; bump ENGINE_REVISION or CEF to publish a new engine."
     fi
-    build_engine=true
+    build_wrapper=true
+    if [ "$cef_complete" = false ]; then
+      build_cef=true
+    else
+      cef_linux_x64_sha256=$live_cef_linux_x64_sha256
+      cef_linux_arm64_sha256=$live_cef_linux_arm64_sha256
+    fi
     ;;
   office-engine)
     if [ "$office_complete" = true ]; then
@@ -137,12 +164,22 @@ case "$CHANNEL" in
     ;;
   dev)
     if [ "$engine_complete" = false ]; then
-      build_engine=true
+      build_wrapper=true
+      if [ "$cef_complete" = false ]; then
+        build_cef=true
+      else
+        cef_linux_x64_sha256=$live_cef_linux_x64_sha256
+        cef_linux_arm64_sha256=$live_cef_linux_arm64_sha256
+      fi
       build_desktop=true
       reason=""
     else
       linux_x64_sha256=$live_linux_x64_sha256
       linux_arm64_sha256=$live_linux_arm64_sha256
+      if [ "$engine_mode" = split ]; then
+        cef_linux_x64_sha256=$live_cef_linux_x64_sha256
+        cef_linux_arm64_sha256=$live_cef_linux_arm64_sha256
+      fi
     fi
     if [ "$office_complete" = false ]; then
       build_office_engine=true
@@ -155,7 +192,12 @@ case "$CHANNEL" in
     ;;
 esac
 
-if [ "$build_engine" = false ] && [ "$build_desktop" = true ]; then
+build_engine=false
+if [ "$build_cef" = true ] || [ "$build_wrapper" = true ]; then
+  build_engine=true
+fi
+
+if [ "$build_wrapper" = false ] && [ "$build_desktop" = true ]; then
   [[ "$linux_x64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Missing valid browser linux-x64 sha256 for desktop build."
   [[ "$linux_arm64_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Missing valid browser linux-arm64 sha256 for desktop build."
 fi
@@ -172,11 +214,16 @@ fi
   echo "release-channel=$release_channel"
   echo "release-version=$release_version"
   echo "build-desktop=$build_desktop"
+  echo "cef-version=$cef_build"
   echo "engine-version=$engine_version"
   echo "engine-release-version=$engine_release_version"
+  echo "build-cef=$build_cef"
+  echo "build-wrapper=$build_wrapper"
   echo "build-engine=$build_engine"
   echo "linux-x64-sha256=$linux_x64_sha256"
   echo "linux-arm64-sha256=$linux_arm64_sha256"
+  echo "cef-linux-x64-sha256=$cef_linux_x64_sha256"
+  echo "cef-linux-arm64-sha256=$cef_linux_arm64_sha256"
   echo "office-version=$office_version"
   echo "office-release-version=$office_release_version"
   echo "build-office-engine=$build_office_engine"
@@ -184,11 +231,11 @@ fi
   echo "office-linux-arm64-sha256=$office_linux_arm64_sha256"
 } >> "$GITHUB_OUTPUT"
 if [ "$build_desktop" = false ] && [ "$build_engine" = false ] && [ "$build_office_engine" = false ]; then
-  echo "Nothing to build: $reason (browser $engine_release_version and office $office_release_version are already complete)." >> "$GITHUB_STEP_SUMMARY"
+  echo "Nothing to build: $reason (browser $engine_release_version [mode=$engine_mode] and office $office_release_version are already complete)." >> "$GITHUB_STEP_SUMMARY"
 elif [ "$CHANNEL" = engine ]; then
-  echo "Planned browser engine ($CHANNEL): $engine_release_version ($engine_version) at $SHA." >> "$GITHUB_STEP_SUMMARY"
+  echo "Planned browser engine ($CHANNEL): $engine_release_version (CEF $cef_build, build-cef=$build_cef, build-wrapper=$build_wrapper) at $SHA." >> "$GITHUB_STEP_SUMMARY"
 elif [ "$CHANNEL" = office-engine ]; then
   echo "Planned office engine ($CHANNEL): $office_release_version ($office_version) at $SHA." >> "$GITHUB_STEP_SUMMARY"
 else
-  echo "Planned OpenCode (Rune) ($CHANNEL): $release_channel $release_version${tag:+ ($tag)}, browser $engine_release_version (build=$build_engine), office $office_release_version (build=$build_office_engine), every platform at $SHA." >> "$GITHUB_STEP_SUMMARY"
+  echo "Planned OpenCode (Rune) ($CHANNEL): $release_channel $release_version${tag:+ ($tag)}, browser $engine_release_version (CEF $cef_build, build-cef=$build_cef, build-wrapper=$build_wrapper), office $office_release_version (build=$build_office_engine), every platform at $SHA." >> "$GITHUB_STEP_SUMMARY"
 fi

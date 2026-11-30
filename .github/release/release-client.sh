@@ -4,7 +4,8 @@
 # curl, jq, split and sha256sum (or shasum). See docs/publishing.md.
 #
 #   client.sh publish --app <app> --artifact <artifact> --release <release.json> \
-#     --target <target>=<path>[=<published name>]... [--patches <patches.json>] [--patches-dir <dir>] [--out <manifest.json>] [--verify-downloads]
+#     --target <target>=<path>[=<published name>]... [--existing-target <target>=<file>=<sha256>=<size>]... \
+#     [--patches <patches.json>] [--patches-dir <dir>] [--out <manifest.json>] [--verify-downloads]
 #   client.sh distribution --app <app> --artifact <artifact> --channel <channel> --entry '<json>'
 #   client.sh action --app <app> --artifact <artifact> --channel <channel> --action <name> [--body '<json>']
 #
@@ -110,13 +111,14 @@ upload() {
 }
 
 publish() {
-  local app="" artifact="" release_file="" out="" verify=0 patches_file="" patches_dir="" targets=() spec target path name pinned='{}' patch_pinned='{}' channel version body manifest key queued=""
+  local app="" artifact="" release_file="" out="" verify=0 patches_file="" patches_dir="" targets=() existing_targets=() spec target path name rest sha256 size pinned='{}' patch_pinned='{}' channel version body manifest key queued=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --app) app=$2; shift 2 ;;
       --artifact) artifact=$2; shift 2 ;;
       --release) release_file=$2; shift 2 ;;
       --target) targets+=("$2"); shift 2 ;;
+      --existing-target) existing_targets+=("$2"); shift 2 ;;
       --patches) patches_file=$2; shift 2 ;;
       --patches-dir) patches_dir=$2; shift 2 ;;
       --out) out=$2; shift 2 ;;
@@ -125,12 +127,12 @@ publish() {
     esac
   done
   [ -n "$app" ] && [ -n "$artifact" ] && [ -f "$release_file" ] || die "publish needs --app, --artifact and --release <file>"
-  [ "${#targets[@]}" -gt 0 ] || die "publish needs at least one --target"
+  [ "${#targets[@]}" -gt 0 ] || [ "${#existing_targets[@]}" -gt 0 ] || die "publish needs at least one --target or --existing-target"
   [ -z "$patches_dir" ] || [ -n "$patches_file" ] || die "--patches-dir requires --patches"
   channel=$(jq -er .channel "$release_file")
   version=$(jq -er .version "$release_file")
 
-  # Validate all target files and patches locally before opening a session or uploading.
+  # Validate all target files, existing R2 targets, and patches before opening a session or uploading.
   for spec in "${targets[@]}"; do
     target=${spec%%=*}
     path=${spec#*=}
@@ -138,7 +140,26 @@ publish() {
     case "$path" in *=*) name=${path#*=}; path=${path%%=*} ;; esac
     [ -f "$path" ] || die "$target: $path does not exist"
     pinned=$(printf '%s' "$pinned" | jq --arg target "$target" --arg file "$name" --arg path "$path" --arg sha256 "$(sha256_of "$path")" --arg size "$(size_of "$path")" \
-      '.[$target] = {file: $file, sha256: $sha256, size: ($size | tonumber), path: $path}')
+      '.[$target] = {file: $file, sha256: $sha256, size: ($size | tonumber), path: $path, existing: false}')
+  done
+  for spec in "${existing_targets[@]}"; do
+    target=${spec%%=*}
+    rest=${spec#*=}
+    name=${rest%%=*}
+    rest=${rest#*=}
+    sha256=${rest%%=*}
+    size=${rest#*=}
+    [ -n "$target" ] && [ -n "$name" ] && [ "$(basename -- "$name")" = "$name" ] && [[ "$name" != *".."* ]] &&
+      [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] && [[ "$size" =~ ^[1-9][0-9]*$ ]] ||
+      die "invalid --existing-target '$spec' (expected target=file=sha256=size)"
+    local head_out actual_size
+    head_out=$(curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name") ||
+      die "$target: existing file $name ($sha256) is not stored on $RELEASE/$app/files"
+    actual_size=$(printf '%s' "$head_out" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+[[:space:]]*$/ {v=$2} END{print v}')
+    [ "$actual_size" = "$size" ] || die "$target: stored $name has Content-Length '$actual_size', expected '$size'"
+    pinned=$(printf '%s' "$pinned" | jq --arg target "$target" --arg file "$name" --arg sha256 "$sha256" --arg size "$size" \
+      '.[$target] = {file: $file, sha256: $sha256, size: ($size | tonumber), existing: true}')
+    log "reusing stored: $name ($sha256)"
   done
   if [ -n "$patches_file" ]; then
     [ -f "$patches_file" ] || die "--patches: $patches_file does not exist"
@@ -212,7 +233,7 @@ publish() {
     queued="$queued $key"
     while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do wait -n || true; done
     { upload "$app" "$upath" "$ufile" || touch "$work/failed"; } &
-  done < <(jq -cn --argjson t "$pinned" --argjson p "$patch_pinned" '($t | .[]), ($p | .[] | .[])')
+  done < <(jq -cn --argjson t "$pinned" --argjson p "$patch_pinned" '($t | .[] | select(.existing != true)), ($p | .[] | .[])')
   wait
   [ ! -e "$work/failed" ] || die "an upload failed"
 
@@ -233,7 +254,7 @@ publish() {
   esac
 
   for target in $(printf '%s' "$pinned" | jq -r 'keys[]'); do
-    local entry expected url
+    local entry expected url is_existing
     expected=$(printf '%s' "$pinned" | jq -c --arg target "$target" '.[$target]')
     entry=$(printf '%s' "$manifest" | jq -c --arg target "$target" '.release.targets[$target] // empty')
     [ -n "$entry" ] || die "the published release has no $target"
@@ -241,8 +262,16 @@ publish() {
     [ "$(printf '%s' "$entry" | jq -r .size)" = "$(printf '%s' "$expected" | jq -r .size)" ] || die "$target: published size differs from the local file"
     if [ "$verify" = 1 ]; then
       url="${RELEASE%/release}$(printf '%s' "$entry" | jq -r .url)"
-      curl -fsS --retry 3 -o "$work/served" "$url"
-      [ "$(sha256_of "$work/served")" = "$(printf '%s' "$expected" | jq -r .sha256)" ] || die "$target: the service serves different bytes at $url"
+      is_existing=$(printf '%s' "$expected" | jq -r '.existing // false')
+      if [ "$is_existing" = true ]; then
+        local head_out actual_size
+        head_out=$(curl -fsSI --retry 3 "$url") || die "$target: carried-forward file unreachable at $url"
+        actual_size=$(printf '%s' "$head_out" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+[[:space:]]*$/ {v=$2} END{print v}')
+        [ "$actual_size" = "$(printf '%s' "$expected" | jq -r .size)" ] || die "$target: served Content-Length '$actual_size' differs from expected"
+      else
+        curl -fsS --retry 3 -o "$work/served" "$url"
+        [ "$(sha256_of "$work/served")" = "$(printf '%s' "$expected" | jq -r .sha256)" ] || die "$target: the service serves different bytes at $url"
+      fi
     fi
     local exp_pcount pub_pcount
     exp_pcount=$(printf '%s' "$patch_pinned" | jq -r --arg t "$target" '(.[$t] // []) | length')
