@@ -283,14 +283,19 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
                     v.to_owned()
                 }
             };
-            let key = model.key.clone();
+            let want_provider = selection.model.provider.clone();
+            let want_id = selection.model.id.clone();
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 if !composer_editable(s) {
                     return;
                 }
-                tx.instant();
                 let scope = s.picker_scope();
                 let mut sel = s.selection();
+                if sel.model.provider != want_provider || sel.model.id != want_id {
+                    return;
+                }
+                tx.instant();
+                let key = s.composer_ext.pickers.standard_key(&sel.model.key());
                 sel.model.variant = normalized.clone();
                 sel.effort = Effort::Chosen;
                 s.composer_ext.pickers.prefs.set_variant(&key, &normalized);
@@ -347,7 +352,7 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
                 return Ok(None);
             }
             let id = composer_state::next_attachment_id();
-            composer_state::note_in_flight_add(app, &id);
+            composer_state::note_in_flight_add(app, &p_file, &id);
             cx::ask(&p_file, Request::ComposerAttachFile { id: id.clone(), spec: s });
             Ok(Some(id))
         })
@@ -365,7 +370,7 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
                 return Ok(None);
             }
             let id = composer_state::next_attachment_id();
-            composer_state::note_in_flight_add(app, &id);
+            composer_state::note_in_flight_add(app, &p_note, &id);
             cx::ask(&p_note, Request::ComposerAttachNote { id: id.clone(), spec: s });
             Ok(Some(id))
         })
@@ -375,11 +380,11 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
         let patch: composer_state::ComposerAttachmentPatch = Data::from_lua(patch_val, lua)?
             .decode()
             .map_err(|e| mlua::Error::runtime(format!("ComposerAttachmentPatch: {e}")))?;
-        if id.is_empty() {
+        if id.is_empty() || patch.comment.as_deref().is_some_and(|c| c.trim().is_empty()) {
             return Ok(false);
         }
         with_app("Composer:UpdateAttachment", |app| {
-            if !composer_state::attachment_exists(app, &id) {
+            if !composer_editable(app) || !composer_state::attachment_exists(app, &p_upd, &id) {
                 return Ok(false);
             }
             cx::ask(&p_upd, Request::ComposerUpdateAttachment { id, patch });
@@ -392,10 +397,10 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             return Ok(false);
         }
         with_app("Composer:DetachAttachment", |app| {
-            if !composer_state::attachment_exists(app, &id) {
+            if !composer_editable(app) || !composer_state::attachment_exists(app, &p_det, &id) {
                 return Ok(false);
             }
-            composer_state::note_in_flight_remove(app, &id);
+            composer_state::note_in_flight_remove(app, &p_det, &id);
             cx::ask(&p_det, Request::ComposerDetachAttachment { id });
             Ok(true)
         })
@@ -408,11 +413,11 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
         with_app("Composer:SendAttachment", |app| {
             if !composer_editable(app)
                 || !crate::quote::QuoteHost::can_send_comment(app)
-                || !composer_state::attachment_exists(app, &id)
+                || !composer_state::attachment_exists(app, &p_send, &id)
             {
                 return Ok(false);
             }
-            composer_state::note_in_flight_remove(app, &id);
+            composer_state::note_in_flight_remove(app, &p_send, &id);
             cx::ask(&p_send, Request::ComposerSendAttachment { id });
             Ok(true)
         })

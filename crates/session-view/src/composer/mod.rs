@@ -583,9 +583,13 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                     };
                                     let ghost_overlay = ghost.filter(|_| !s.composer_edit().text.is_empty()).map(|(gt, kind)| {
                                         el().key("composer-ghost-text")
+                                            .inert()
                                             .pin(None, None, Some(12.0), Some(4.0))
                                             .max_w(320.0)
-                                            .child(text(gt.to_owned()).font(PROMPT).color(ghost_color(kind)).truncate())
+                                            .px(4.0)
+                                            .radius(4.0)
+                                            .fill(composer_fill(p).alpha(0.92))
+                                            .child(text(gt.to_owned()).font(TextStyle::new(12.0, 440.0).lh(18.0)).color(ghost_color(kind)).truncate())
                                     });
                                     col().key("editor-pad").w_full().pr(SCROLLBAR).child(
                                         named_prompt(s, prompt_dir(

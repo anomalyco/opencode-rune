@@ -98,8 +98,22 @@ pub fn surfaces_version(app: &App) -> u64 {
     app.plugins.titlebar_drops.hash(&mut h);
     app.plugins.titlebar_focus.hash(&mut h);
     (*app.appearance_state.reduced_motion).hash(&mut h);
+    let (mut reads_timeline_active, mut reads_composer_focus) = (false, false);
     for p in app.plugins.list.iter() {
         p.half.surface_version(p.script()).hash(&mut h);
+        if !(reads_timeline_active && reads_composer_focus) {
+            for deps in p.half.reads.borrow().values() {
+                reads_timeline_active |= deps.contains(&cx::Dep::TimelineActive);
+                reads_composer_focus |= deps.contains(&cx::Dep::ComposerFocus);
+            }
+        }
+    }
+    if reads_timeline_active {
+        services::timeline::active_anchor_stamp(app).hash(&mut h);
+    }
+    if reads_composer_focus {
+        let edit = &*app.composer;
+        (app.has_composer(), app.settings_open(), edit.focused, edit.is_composing()).hash(&mut h);
     }
     h.finish()
 }

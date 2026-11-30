@@ -41,13 +41,16 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()
         })?;
         let announce_plugin = p.clone();
         method(lua, t, "Announce", move |_, (message, politeness): (String, Option<String>)| {
-            let assertive = match politeness.as_deref() {
-                None | Some("polite") => false,
-                Some("assertive") => true,
-                Some(other) => return Err(mlua::Error::runtime(format!("App:Announce: invalid politeness {other:?}"))),
+            let level = match politeness.as_deref() {
+                None => opencode_plugin_spec::AnnouncePoliteness::Polite,
+                Some(raw) => opencode_plugin_spec::AnnouncePoliteness::parse(raw)
+                    .ok_or_else(|| mlua::Error::runtime(format!("App:Announce: invalid politeness {raw:?}")))?,
             };
-            if !message.trim().is_empty() {
-                cx::ask(&announce_plugin, Request::Announce { message, assertive });
+            let trimmed = message.trim();
+            if !trimmed.is_empty() {
+                let capped: String = trimmed.chars().take(512).collect();
+                let assertive = level == opencode_plugin_spec::AnnouncePoliteness::Assertive;
+                cx::ask(&announce_plugin, Request::Announce { message: capped, assertive });
             }
             Ok(())
         })?;

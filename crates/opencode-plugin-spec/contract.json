@@ -286,7 +286,8 @@
     { "name": "DiffSource", "rust": true, "doc": "What a diff compares.", "values": [
       { "value": "git", "doc": "The working tree against HEAD." },
       { "value": "branch", "doc": "The branch against its merge base." },
-      { "value": "turn", "doc": "One session turn's changes." }
+      { "value": "turn", "doc": "One session turn's changes." },
+      { "value": "custom", "since": "1.15", "doc": "An in-memory custom diff created with `Diff:FromFiles` or `Diff:FromPatch`." }
     ] },
     { "name": "DiffStatus", "rust": true, "doc": "How a diff's read went.", "values": [
       { "value": "loading", "doc": "Not read yet, or a newer read is in flight." },
@@ -2576,7 +2577,7 @@
     { "name": "Timeline", "halves": ["window"], "since": "1.15", "doc": "Read-only session timeline turns, visible message anchor tracking, and programmatic scroll navigation.", "members": [
       { "name": "Turns", "kind": "method", "sig": "(sessionId: string?) -> { TurnSummary }", "doc": "Returns ordered user and assistant turn summaries for the active or specified session." },
       { "name": "ActiveMessage", "kind": "method", "sig": "() -> string?", "doc": "Returns the message id currently anchored or visible at the top of the active session timeline." },
-      { "name": "ScrollToMessage", "kind": "method", "sig": "(sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> ()", "doc": "Scrolls the session timeline to `messageId` (paging older history and applying sticky-header clearance and optional pulse highlight)." },
+      { "name": "ScrollToMessage", "kind": "method", "sig": "(sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> boolean", "doc": "Scrolls the session timeline to `messageId` (switching to `sessionId` when known, paging older history, and applying sticky-header clearance and optional pulse highlight). Returns false when `messageId` is empty or `sessionId` is unknown." },
       { "name": "Changed", "kind": "signal", "payload": "()", "doc": "Fires when the active session's turn list changes." },
       { "name": "ActiveMessageChanged", "kind": "signal", "payload": "string?", "doc": "Fires with the new visible anchor message id (or nil) when the active timeline anchor changes." }
     ] },

@@ -275,6 +275,8 @@ pub enum Dep {
     PeerSessions(opencode_kit::servers::ServerKey),
     /// Known sessions across all connected servers (`Sessions:List({ server = "*" })`).
     AllSessions,
+    /// Ordered turns of session `String` (`Timeline:Turns`).
+    TimelineTurns(String),
     /// Active visible message anchor on the open session timeline (`Timeline:ActiveMessage`).
     TimelineActive,
     /// Active composer keyboard focus and IME composing state (`Composer:Focused` / `Composing`).

@@ -166,7 +166,7 @@ export type TextEncoding = "utf8" | "utf16le"
 export type DiffMode = "split" | "unified"
 
 --- What a diff compares.
-export type DiffSource = "git" | "branch" | "turn"
+export type DiffSource = "git" | "branch" | "turn" | "custom"
 
 --- How a diff's read went.
 export type DiffStatus = "loading" | "ready" | "no-vcs" | "offline" | "error"
@@ -7450,8 +7450,8 @@ export type TimelineService = {
     Turns: (self: TimelineService, sessionId: string?) -> { TurnSummary },
     --- Returns the message id currently anchored or visible at the top of the active session timeline.
     ActiveMessage: (self: TimelineService) -> string?,
-    --- Scrolls the session timeline to `messageId` (paging older history and applying sticky-header clearance and optional pulse highlight).
-    ScrollToMessage: (self: TimelineService, sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> (),
+    --- Scrolls the session timeline to `messageId` (switching to `sessionId` when known, paging older history, and applying sticky-header clearance and optional pulse highlight). Returns false when `messageId` is empty or `sessionId` is unknown.
+    ScrollToMessage: (self: TimelineService, sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> boolean,
     --- Fires when the active session's turn list changes.
     Changed: Signal<()>,
     --- Fires with the new visible anchor message id (or nil) when the active timeline anchor changes.

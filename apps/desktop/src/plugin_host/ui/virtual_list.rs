@@ -1,7 +1,7 @@
 //! Host wrapper around `rune-luau`'s built-in `ui.virtualList` adding `scrollToIndex?: integer`
 //! (1-based, matching `renderRow` and `onVisibleRows`). Tracks the last scrolled index per
-//! `(plugin, listKey)` in a kernel-registered slot so unchanged re-renders trigger zero extra
-//! scroll requests, and forwards a clean props table when `scrollToIndex` is present.
+//! `(plugin, surface, listKey)` in a kernel-registered slot so unchanged re-renders trigger zero
+//! extra scroll requests, and forwards a clean props table when `scrollToIndex` is present.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ const MAX_TRACKED_PER_PLUGIN: usize = 64;
 
 #[derive(Default)]
 pub struct VirtualListScroll {
-    last: RefCell<HashMap<(String, String), usize>>,
+    last: RefCell<HashMap<(String, String, String), usize>>,
 }
 
 /// Kernel-registered slot tracking the last applied `scrollToIndex` per plugin virtual list.
@@ -28,7 +28,7 @@ pub(crate) static VIRTUAL_LIST_SCROLL: Slot<VirtualListScroll> = Slot::new();
 /// Clears tracked virtual-list scroll targets for `plugin` on stop or reload.
 pub fn clear_plugin(app: &mut App, plugin: &str) {
     let mut map = app.kernel.slots.untracked(&VIRTUAL_LIST_SCROLL).last.borrow_mut();
-    map.retain(|(p, _), _| p != plugin);
+    map.retain(|(p, _, _), _| p != plugin);
 }
 
 /// Wraps `@rune/ui`'s `virtualList` constructor to handle optional 1-based `scrollToIndex`.
@@ -42,41 +42,55 @@ pub fn wrap(lua: &Lua, vmx: &Rc<Vmx>) -> mlua::Result<()> {
             return orig.call::<Value>(props);
         };
         let scroll_val: Value = t.raw_get("scrollToIndex")?;
+        let surface = super::tooltip::current_surface();
         if scroll_val.is_nil() {
             if let Ok(key) = read_list_key(&t) {
                 cx::with_app(|app| {
                     let mut map = app.kernel.slots.untracked(&VIRTUAL_LIST_SCROLL).last.borrow_mut();
-                    map.remove(&(plugin.to_string(), key));
+                    map.remove(&(plugin.to_string(), surface.clone(), key));
                 });
             }
             return orig.call::<Value>(Value::Table(t));
         }
-        let raw_idx = match scroll_val {
-            Value::Integer(n) => n,
+        let raw_idx: i64 = match scroll_val {
+            #[allow(clippy::useless_conversion)]
+            Value::Integer(n) => i64::from(n),
             Value::Number(f) if f.is_finite() => f.trunc() as i64,
             _ => return Err(mlua::Error::runtime("ui.virtualList scrollToIndex must be a number")),
         };
-        let count = match t.raw_get::<Value>("count")? {
-            Value::Integer(n) => n.max(0) as usize,
-            Value::Number(f) if f.is_finite() => f.max(0.0) as usize,
+        let count: usize = match t.raw_get::<Value>("count")? {
+            #[allow(clippy::useless_conversion)]
+            Value::Integer(n) => usize::try_from(i64::from(n).max(0)).unwrap_or(0),
+            Value::Number(f) if f.is_finite() => f.max(0.0).min(usize::MAX as f64) as usize,
             _ => 0,
         };
-        if raw_idx >= 1 && count > 0 {
-            let idx = (raw_idx as usize).min(count);
-            let list_key = read_list_key(&t)?;
-            let inline = matches!(t.raw_get::<Value>("scrollY")?, Value::Boolean(false));
-            let row_key = match t.raw_get::<Value>("rowKey")? {
-                Value::Function(f) => f.call::<String>(idx)?,
-                _ => (idx - 1).to_string(),
-            };
+        let list_key = read_list_key(&t)?;
+        let entry_key = (plugin.to_string(), surface, list_key.clone());
+        if raw_idx < 1 || count == 0 {
             cx::with_app(|app| {
-                let mut map = app.kernel.slots.untracked(&VIRTUAL_LIST_SCROLL).last.borrow_mut();
-                let entry_key = (plugin.to_string(), list_key.clone());
-                if map.get(&entry_key).copied() != Some(idx) {
+                app.kernel.slots.untracked(&VIRTUAL_LIST_SCROLL).last.borrow_mut().remove(&entry_key);
+            });
+        } else {
+            let idx = usize::try_from(raw_idx).unwrap_or(usize::MAX).min(count);
+            let changed = cx::with_app(|app| {
+                app.kernel.slots.untracked(&VIRTUAL_LIST_SCROLL).last.borrow().get(&entry_key).copied() != Some(idx)
+            })
+            .unwrap_or(false);
+            if changed {
+                let inline = matches!(t.raw_get::<Value>("scrollY")?, Value::Boolean(false));
+                let row_key = match t.raw_get::<Value>("rowKey")? {
+                    Value::Function(f) => match f.call::<Value>(idx)? {
+                        Value::String(s) => s.to_str().map(|x| x.to_owned()).unwrap_or_else(|_| (idx - 1).to_string()),
+                        _ => (idx - 1).to_string(),
+                    },
+                    _ => (idx - 1).to_string(),
+                };
+                cx::with_app(|app| {
+                    let mut map = app.kernel.slots.untracked(&VIRTUAL_LIST_SCROLL).last.borrow_mut();
                     if !map.contains_key(&entry_key) {
-                        let owned = map.keys().filter(|(p, _)| p == plugin.as_ref()).count();
+                        let owned = map.keys().filter(|(p, _, _)| p == plugin.as_ref()).count();
                         if owned >= MAX_TRACKED_PER_PLUGIN
-                            && let Some(drop_key) = map.keys().find(|(p, _)| p == plugin.as_ref()).cloned()
+                            && let Some(drop_key) = map.keys().find(|(p, _, _)| p == plugin.as_ref()).cloned()
                         {
                             map.remove(&drop_key);
                         }
@@ -91,8 +105,8 @@ pub fn wrap(lua: &Lua, vmx: &Rc<Vmx>) -> mlua::Result<()> {
                             tx.scroll_into_view_in(list_key, row_key);
                         }
                     }));
-                }
-            });
+                });
+            }
         }
         let copy = lua.create_table()?;
         for pair in t.pairs::<Value, Value>() {

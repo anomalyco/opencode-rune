@@ -349,12 +349,14 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             app.kernel.slots.get_mut(&crate::speech::SPEECH).say(message, region);
         }
         Request::ComposerGhostText { vm, text, kind } => {
+            let route_key = services::composer_state::current_route_key(app);
             let event = match text {
                 Some(text) => services::composer_state::GhostEvent::Set {
                     plugin: plugin.to_string(),
                     vm,
                     text,
                     kind,
+                    route_key,
                 },
                 None => services::composer_state::GhostEvent::Clear { plugin: plugin.to_string() },
             };
@@ -363,19 +365,19 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             }
         }
         Request::ComposerAttachFile { id, spec } => {
-            services::composer_state::apply_attach_file(app, id, spec, tx);
+            services::composer_state::apply_attach_file(app, plugin, id, spec, tx);
         }
         Request::ComposerAttachNote { id, spec } => {
             services::composer_state::apply_attach_note(app, plugin, id, spec, tx);
         }
         Request::ComposerUpdateAttachment { id, patch } => {
-            services::composer_state::apply_update_attachment(app, id, patch, tx);
+            services::composer_state::apply_update_attachment(app, plugin, id, patch, tx);
         }
         Request::ComposerDetachAttachment { id } => {
-            services::composer_state::apply_detach_attachment(app, id, tx);
+            services::composer_state::apply_detach_attachment(app, plugin, id, tx);
         }
         Request::ComposerSendAttachment { id } => {
-            services::composer_state::apply_send_attachment(app, id, tx);
+            services::composer_state::apply_send_attachment(app, plugin, id, tx);
         }
         Request::CommentAdd { sid, id, spec } => {
             services::comments::apply_add(app, sid, id, spec, tx);
@@ -394,11 +396,11 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         }
         Request::CustomDiffFocus { id, path } => {
             tx.instant();
-            crate::plugin_host::native::custom_diff::focus_path(app, id, &path);
+            crate::plugin_host::native::custom_diff::focus_path(app, plugin, id, &path);
         }
         Request::CustomDiffClose(id) => {
             tx.instant();
-            crate::plugin_host::native::custom_diff::close_doc(app, id);
+            crate::plugin_host::native::custom_diff::close_doc(app, plugin, id);
         }
         Request::Redraw => {}
     }

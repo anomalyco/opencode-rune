@@ -594,12 +594,14 @@ pub fn set_focused_comment(host: &mut dyn LineCommentsHost, sid: &str, id: Optio
     else {
         return;
     };
-    let card_key = host
+    let (card_key, origin) = host
         .quotes()
         .items
         .iter()
         .find(|q| q.comment.file().is_some_and(|f| f.id.as_deref() == Some(id)))
-        .map(|q| q.key);
+        .map(|q| (Some(q.key), q.comment.file().and_then(|f| f.origin)))
+        .unwrap_or((None, None));
+    host.open_comment_source(sid, &file, origin, tx);
     let now = tx.clock();
     let lc = host.line_comments_mut();
     lc.active_card = card_key;
@@ -612,8 +614,17 @@ pub fn set_focused_comment(host: &mut dyn LineCommentsHost, sid: &str, id: Optio
 
 /// `comment.remove` and `composer.detach`.
 pub fn remove_line_comment(host: &mut dyn LineCommentsHost, sid: &str, id: &str) {
+    let removed_card = host
+        .quotes()
+        .items
+        .iter()
+        .find(|q| q.comment.file().is_some_and(|f| f.id.as_deref() == Some(id)))
+        .map(|q| q.key);
     {
         let lc = host.line_comments_mut();
+        if removed_card.is_some() && lc.active_card == removed_card {
+            lc.active_card = None;
+        }
         let Some(session) = lc.sessions.get_mut(sid) else { return };
         if let Some(gone) = session.list.iter().position(|c| c.id == id).map(|i| session.list.remove(i)) {
             drop(focus::step(&mut lc.focus_seq, &mut session.focus, focus::Event::Removed(focus::Target { file: gone.file, id: gone.id })));

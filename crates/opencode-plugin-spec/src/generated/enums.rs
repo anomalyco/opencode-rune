@@ -516,6 +516,8 @@ string_enum! {
         Branch = "branch",
         /// One session turn's changes.
         Turn = "turn",
+        /// An in-memory custom diff created with `Diff:FromFiles` or `Diff:FromPatch`.
+        Custom = "custom",
     }
 }
 

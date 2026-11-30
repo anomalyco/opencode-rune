@@ -119,7 +119,10 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             return Ok(None::<String>);
         }
         with_app("Comments:Add", |app| {
-            let Some(sid) = app.active_session_id().map(str::to_owned) else {
+            if !app.has_composer() || app.settings_open() {
+                return Ok(None);
+            }
+            let Some(sid) = crate::quote::QuoteHost::quote_session(app).map(str::to_owned) else {
                 return Ok(None);
             };
             let seq = NEXT_COMMENT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -208,23 +211,32 @@ fn comment_exists(app: &App, sid: &str, id: &str) -> bool {
         .is_some_and(|s| s.list.iter().any(|c| c.id == id))
 }
 
-/// Version hash for `Dep::Comments` and `Comments.Changed` (list + focused id).
+/// Version hash for `Dep::Comments` and `Comments.Changed`: hashes only saved comment rows and
+/// focused comment id (omitting inline draft box keystrokes in `session.modes`).
 pub fn version(app: &App, sid: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let lc = app.kernel.slots.get(&LINE_COMMENTS);
-    lc.version(sid).hash(&mut h);
+    if let Some(s) = lc.session(sid) {
+        s.list.len().hash(&mut h);
+        for c in &s.list {
+            (&c.id, &c.file, c.selection, &c.comment).hash(&mut h);
+        }
+    }
     crate::line_comments::focused_comment_id(lc, sid).hash(&mut h);
     h.finish()
 }
 
 pub fn apply_add(app: &mut App, sid: String, id: String, spec: DraftCommentSpec, tx: &mut Tx) {
     app.kernel.slots.untracked(&COMMENTS_BRIDGE).in_flight_added.borrow_mut().remove(&(sid.clone(), id.clone()));
+    if !app.has_composer() || app.settings_open() || crate::quote::QuoteHost::quote_session(app) != Some(sid.as_str()) {
+        return;
+    }
     let side = spec.side.map(|s| match s {
         spec::CommentSide::Old => Side::Old,
         spec::CommentSide::New => Side::New,
     });
-    let a = spec.start_line.max(1) as u32;
-    let b = spec.stop_line.max(1) as u32;
+    let a = spec.start_line.clamp(1, i64::from(u32::MAX)) as u32;
+    let b = spec.stop_line.clamp(1, i64::from(u32::MAX)) as u32;
     let selection = Range { start: a.min(b), end: a.max(b), side, end_side: None };
     let origin = if side.is_some() { Some(CommentOrigin::Review) } else { Some(CommentOrigin::File) };
     tx.instant();

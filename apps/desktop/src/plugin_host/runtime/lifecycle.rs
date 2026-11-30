@@ -378,6 +378,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     changed |= crate::plugin_host::ui::tooltip::poll(app, tx);
     changed |= crate::plugin_host::native::embeds::poll(app, tx);
     changed |= crate::plugin_host::services::timeline::poll(app, tx);
+    changed |= crate::plugin_host::services::composer_state::poll_route(app);
     // A flyout row's aim came due: the row under the resting pointer takes over.
     if let Overlay::Popover { flyout, .. } = &app.plugins.overlay
         && let Some((attempt, due)) = flyout.due()

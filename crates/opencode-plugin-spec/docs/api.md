@@ -677,7 +677,7 @@ Read-only session timeline turns, visible message anchor tracking, and programma
 |---|---|---|
 | `:Turns` | `(sessionId: string?) -> { TurnSummary }` | Returns ordered user and assistant turn summaries for the active or specified session. |
 | `:ActiveMessage` | `() -> string?` | Returns the message id currently anchored or visible at the top of the active session timeline. |
-| `:ScrollToMessage` | `(sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> ()` | Scrolls the session timeline to `messageId` (paging older history and applying sticky-header clearance and optional pulse highlight). |
+| `:ScrollToMessage` | `(sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> boolean` | Scrolls the session timeline to `messageId` (switching to `sessionId` when known, paging older history, and applying sticky-header clearance and optional pulse highlight). Returns false when `messageId` is empty or `sessionId` is unknown. |
 | `.Changed` | `Signal<()>` | Fires when the active session's turn list changes. |
 | `.ActiveMessageChanged` | `Signal<string?>` | Fires with the new visible anchor message id (or nil) when the active timeline anchor changes. |
 
@@ -1232,6 +1232,7 @@ What a diff compares.
 | `"git"` | The working tree against HEAD. |
 | `"branch"` | The branch against its merge base. |
 | `"turn"` | One session turn's changes. |
+| `"custom"` | An in-memory custom diff created with `Diff:FromFiles` or `Diff:FromPatch`. Since 1.15. |
 
 ### DiffStatus
 

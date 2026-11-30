@@ -379,8 +379,15 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         Dep::Composer => {
             use crate::pickers::PickerHost as _;
             let sel = app.selection();
+            let sid = app.active_session_id();
+            let revert = sid.and_then(|id| app.session(id).and_then(|i| i.revert.as_deref()));
+            let steering = sid.is_some_and(|id| app.inbox_for(id).is_some_and(|i| i.steering().next().is_some()));
             (
                 app.has_composer(),
+                app.settings_open(),
+                app.kernel.slots.get(&crate::add_menu::ADD_MENU).shell(),
+                app.settings.follow_up as u8,
+                (revert, steering),
                 app.composer_directory(),
                 sel.model.provider,
                 sel.model.id,
@@ -403,11 +410,14 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         Dep::AllSessions => {
             session_peer::all_sessions_version(app).hash(&mut h);
         }
+        Dep::TimelineTurns(sid) => {
+            timeline::turns_version_for(app, sid).hash(&mut h);
+        }
         Dep::TimelineActive => {
             timeline::active_message(app).hash(&mut h);
         }
         Dep::ComposerFocus => {
-            let edit = rune::Tracked::untracked(&app.composer);
+            let edit = &*app.composer;
             (app.has_composer(), app.settings_open(), edit.focused, edit.is_composing()).hash(&mut h);
         }
         Dep::Comments(sid) => {

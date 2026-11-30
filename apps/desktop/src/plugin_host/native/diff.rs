@@ -399,8 +399,17 @@ pub fn narrow_version(app: &App, session: &str) -> (Vec<String>, u64) {
 /// narrow Changes view, its children at its header's start.
 pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     cx::with_app(|app| {
-        if let Some(custom_id) = a.data("diff").and_then(|d| d.get("customDiffId").as_i64()) {
-            return super::custom_diff::view(app, a, custom_id as u64);
+        if let Some(diff_val) = a.data("diff") {
+            let cid = diff_val.get("customDiffId");
+            if cid != &Data::Nil {
+                let id = cid
+                    .as_i64()
+                    .or_else(|| cid.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0).map(|f| f as i64))
+                    .and_then(|n| (n >= 1).then_some(n as u64))
+                    .ok_or_else(|| "ui.diffView: invalid custom diff handle".to_owned())?;
+                let owner = cx::rendering();
+                return super::custom_diff::view(app, a, id, owner.as_deref());
+            }
         }
         let pal = p(a);
         let sid = handle_field(a, "diff", "sessionId").ok_or("ui.diffView needs a diff from Diff:Open")?;
