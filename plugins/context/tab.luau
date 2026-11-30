@@ -115,6 +115,20 @@ local RAW_ROW = table.freeze({
     hover = "surface-hover",
     hoverTransition = "instant",
 } :: UiBoxProps)
+-- Subsequent rows omit the top border (`h = 31`) so adjacent 1 pt seams stay single without a negative virtualList gap.
+local RAW_ROW_NEXT = table.freeze({
+    role = "button",
+    w = "full",
+    h = 31,
+    px = 13,
+    gap = 8,
+    align = "center",
+    border = "border-base",
+    borderSides = { 0, 1, 1, 1 },
+    fill = "bg-base",
+    hover = "surface-hover",
+    hoverTransition = "instant",
+} :: UiBoxProps)
 -- By whether the row starts the list, then whether it ends it shut: its corners.
 local RAW_CORNERS = table.freeze({
     [0] = table.freeze({ [0] = table.freeze({ 0, 0, 0, 0 }), [1] = table.freeze({ 0, 0, 8, 8 }) }),
@@ -137,7 +151,7 @@ local RAW_BODY_LAST = table.freeze({
     fill = "bg-base",
 } :: UiBoxProps)
 local RAW_WRAP_FIRST = table.freeze({ w = "full" } :: UiBoxProps)
-local RAW_WRAP = table.freeze({ w = "full", mt = -1 } :: UiBoxProps)
+local RAW_WRAP = table.freeze({ w = "full" } :: UiBoxProps)
 local RAW_KIND = table.freeze({
     size = 13,
     weight = "regular" :: FontWeight,
@@ -380,7 +394,7 @@ local function rawMessages(
         local id, kind, isOpen = m.id, m.kind, opened[i]
         local last = i == #raws
         local created = m.created
-        local header = ui.row(RAW_ROW, {
+        local header = ui.row(if i == 1 then RAW_ROW else RAW_ROW_NEXT, {
             key = `raw-{id}`,
             label = `{kind} {id}`,
             corners = RAW_CORNERS[if i == 1 then 1 else 0][if last and not isOpen then 1 else 0],
