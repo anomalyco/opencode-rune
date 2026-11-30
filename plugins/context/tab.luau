@@ -137,7 +137,7 @@ local RAW_BODY_LAST = table.freeze({
     fill = "bg-base",
 } :: UiBoxProps)
 local RAW_WRAP_FIRST = table.freeze({ w = "full" } :: UiBoxProps)
-local RAW_WRAP = table.freeze({ w = "full" } :: UiBoxProps)
+local RAW_WRAP = table.freeze({ w = "full", mt = -1 } :: UiBoxProps)
 local RAW_KIND = table.freeze({
     size = 13,
     weight = "regular" :: FontWeight,
@@ -411,7 +411,6 @@ local function rawMessages(
         ui.virtualList({
             key = "context-raw",
             scrollY = false,
-            gap = -1,
             w = "full",
             count = #raws,
             estimatedRowHeight = 32,
