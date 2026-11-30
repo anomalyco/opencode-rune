@@ -202,6 +202,7 @@ fn stop(app: &mut App, i: usize, script: Script) {
         app.plugins.dialog = None;
         opencode_kernel::AppOverlays::on_overlay_closed(app, "plugin.dialog");
     }
+    crate::plugin_host::ui::prompt_dialog::cancel_plugin(app, &half.id);
 }
 
 /// Reloads plugin `i` from its files now (`prepared`, when the watcher compiled them), keeping
@@ -386,19 +387,23 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         } else {
             Vec::new()
         };
-        for (ty, data) in caught.iter().chain(&events) {
+        for (srv, ty, data) in caught.iter().chain(&events) {
             let listeners: Vec<mlua::Value> = half
                 .events
                 .borrow()
                 .iter()
-                .filter(|(v, prefix, _)| *v == vm && ty.starts_with(prefix.as_str()))
-                .map(|(_, _, s)| s.clone())
+                .filter(|(v, prefix, server, _)| {
+                    *v == vm
+                        && ty.starts_with(prefix.as_str())
+                        && server.as_deref().is_none_or(|f| f == "*" || f == srv)
+                })
+                .map(|(_, _, _, s)| s.clone())
                 .collect();
             for signal in listeners {
                 let event = services::map([
                     ("type", Data::String(ty.clone())),
                     ("data", services::json_to_data(data)),
-                    ("serverId", Data::String(app.server_key().unwrap_or_else(|| "local".into()))),
+                    ("serverId", Data::String(srv.clone())),
                 ]);
                 ran |= fire_value(app, i, signal, Data::List(vec![event]));
             }

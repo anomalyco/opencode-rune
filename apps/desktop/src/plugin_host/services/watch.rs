@@ -142,6 +142,21 @@ fn observe(app: &App, plugin: &str, name: &str) -> Option<(u64, Data)> {
             let kind = app.composer_ext.pickers.open().map(crate::pickers::Kind::key);
             Some((hash(kind), kind.map_or(Data::Nil, |k| Data::String(k.to_owned()))))
         }
+        "Composer.TextChanged" => {
+            let text = rune::Tracked::untracked(&app.composer).text.clone();
+            Some((hash(&text), Data::String(text)))
+        }
+        "Tabs.Changed" => Some((super::tabs::tabs_version(app), Data::Nil)),
+        "Diff.Changed" => {
+            let sid = app.active_session_id().unwrap_or_default();
+            let v = (
+                sid,
+                super::super::native::diff::totals_version(app, sid),
+                super::super::native::diff::meta_version(app, sid),
+                super::super::native::diff::version(app, sid).0,
+            );
+            Some((hash(v), Data::Nil))
+        }
         "Theme.Changed" => {
             let p = crate::palette::pal(app.plugins.dark.get());
             Some((hash((p.theme, p.generation, p.dark)), map([("scheme", Data::String(if p.dark { "dark" } else { "light" }.into()))])))
@@ -182,7 +197,11 @@ fn observe(app: &App, plugin: &str, name: &str) -> Option<(u64, Data)> {
                 let text = super::super::editors::text_in(app, plugin, index);
                 Some((hash(&text), Data::String(text)))
             } else if let Some(store) = n.strip_prefix("Store.").and_then(|s| s.strip_suffix(".Changed")) {
-                Some((store_version(plugin, store), Data::Nil))
+                let payload = store
+                    .strip_prefix("mem:")
+                    .and_then(|name| super::store::memory_value(plugin, name))
+                    .unwrap_or(Data::Nil);
+                Some((store_version(plugin, store), payload))
             } else if let Some(session) = n.strip_prefix("Diff.").and_then(|s| s.strip_suffix(".Changed")) {
                 Some((hash(super::super::native::diff::version(app, session)), Data::Nil))
             } else {

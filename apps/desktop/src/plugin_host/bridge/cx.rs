@@ -93,6 +93,16 @@ pub enum Request {
     ServersChanged,
     /// Replaces this plugin's inline model-picker badges (`Models:SetBadges`).
     SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool)> },
+    /// Opens or focuses a session or draft tab on any connected server (`Tabs:Open`).
+    OpenTab { server: opencode_kit::servers::ServerKey, session_id: Option<String>, draft_id: Option<String>, directory: Option<String>, focus: bool },
+    /// Focuses a tab by id (`Tabs:Focus`).
+    FocusTab(String),
+    /// Closes a tab by id (`Tabs:Close`).
+    CloseTab(String),
+    /// Moves a tab to 1-based `index` (`Tabs:Move`).
+    MoveTab { tab_id: String, index: i64 },
+    /// Opens a host confirm/alert/prompt/select modal (`Dialog:*Async`).
+    PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest),
     Redraw,
 }
 
@@ -181,6 +191,10 @@ pub enum Dep {
     Video(Rc<str>, String),
     /// The active composer's visibility, workspace folder and selected model (`Composer`).
     Composer,
+    /// The active composer's text buffer (`Composer:Text`).
+    ComposerText,
+    /// The window's open tabs list, order, metadata, and active tab (`Tabs`).
+    Tabs,
 }
 
 /// Records that the running render read `dep`. Outside a recorded render it does nothing.

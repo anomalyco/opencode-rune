@@ -166,6 +166,15 @@ pub struct ServerPeer {
 }
 
 impl ServerPeer {
+    /// Reads this server's known sessions, running ids, and transcripts while its vault is at home.
+    pub fn with_data<R>(
+        &self,
+        f: impl FnOnce(&[SessionInfo], &HashSet<String>, &HashMap<String, Transcript>) -> R,
+    ) -> Option<R> {
+        let vault = self.vault.borrow();
+        (vault.at == At::Home).then(|| f(&vault.data.sessions, &vault.data.running, &vault.data.transcripts))
+    }
+
     /// Every user message id in this server's transcripts while its vault is at home (another
     /// server's window resting must not prune user-message metadata belonging to this server).
     pub fn user_message_ids(&self) -> Vec<String> {
