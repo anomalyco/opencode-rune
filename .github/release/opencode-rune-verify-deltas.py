@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -320,12 +321,73 @@ def verify_patch_against_tree(
         )
 
 
+def merge_delta_dirs(merge_dirs: list[str], out_dir: str, out_manifest: str) -> None:
+    if os.path.islink(out_dir):
+        fail(f"merge output dir must not be a symlink: {out_dir}")
+    os.makedirs(out_dir, exist_ok=True)
+    manifest_parent = os.path.dirname(os.path.abspath(out_manifest))
+    os.makedirs(manifest_parent, exist_ok=True)
+
+    merged: dict[str, list[dict]] = {}
+    seen_files: set[str] = set()
+    for src_dir in merge_dirs:
+        if os.path.islink(src_dir) or not os.path.isdir(src_dir):
+            fail(f"merge source dir missing or not a real directory: {src_dir}")
+        src_manifest = os.path.join(src_dir, "patches-manifest.json")
+        if os.path.islink(src_manifest) or not os.path.isfile(src_manifest):
+            fail(f"merge source missing patches-manifest.json: {src_manifest}")
+        with open(src_manifest, "r", encoding="utf-8") as f:
+            part = json.load(f)
+        if not isinstance(part, dict):
+            fail(f"{src_manifest}: must be a JSON object")
+        for target, entries in part.items():
+            if not isinstance(target, str) or not target:
+                fail(f"{src_manifest}: invalid target key {target!r}")
+            if target in merged:
+                fail(f"duplicate target {target!r} across delta artifacts")
+            if not isinstance(entries, list):
+                fail(f"{src_manifest}: {target}: patches entry must be a list")
+            if len(entries) > MAX_PATCHES_PER_TARGET:
+                fail(f"{src_manifest}: {target}: {len(entries)} patches exceeds max {MAX_PATCHES_PER_TARGET}")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    fail(f"{src_manifest}: {target}: patch entry must be an object")
+                pfile = entry.get("file")
+                if (
+                    not isinstance(pfile, str)
+                    or os.path.basename(pfile) != pfile
+                    or ".." in pfile
+                    or not PATCH_NAME_RE.match(pfile)
+                    or not pfile.endswith(f"-{target}.ocpatch")
+                ):
+                    fail(f"{src_manifest}: {target}: invalid patch filename {pfile!r}")
+                if pfile in seen_files:
+                    fail(f"duplicate patch filename {pfile!r} across delta artifacts")
+                seen_files.add(pfile)
+                src_patch = os.path.join(src_dir, pfile)
+                if os.path.islink(src_patch) or not os.path.isfile(src_patch):
+                    fail(f"{target}: {pfile}: missing or non-regular file at {src_patch}")
+                dst_patch = os.path.join(out_dir, pfile)
+                if os.path.exists(dst_patch) or os.path.islink(dst_patch):
+                    fail(f"{target}: {pfile}: destination already exists at {dst_patch}")
+                shutil.copyfile(src_patch, dst_patch)
+            merged[target] = entries
+
+    with open(out_manifest, "w", encoding="utf-8") as f:
+        json.dump(merged, f, indent=2)
+        f.write("\n")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--patches-manifest", required=True)
     ap.add_argument("--patches-dir", required=True)
+    ap.add_argument("--merge-dir", action="append", default=[], help="per-platform delta artifact directory to merge before verifying")
     ap.add_argument("--target", action="append", default=[], help="<target>=<signed-archive-path>")
     args = ap.parse_args()
+
+    if args.merge_dir:
+        merge_delta_dirs(args.merge_dir, args.patches_dir, args.patches_manifest)
 
     target_archives: dict[str, str] = {}
     for spec in args.target:

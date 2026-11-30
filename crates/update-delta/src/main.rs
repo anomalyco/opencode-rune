@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
 fn usage() -> String {
     concat!(
         "usage:\n",
-        "  update-delta diff <old-dir> <new-dir> <out.ocpatch> [--from-sha256 <hex>] [--to-sha256 <hex>] [--level <1..22>] [--partitions <n>] [--chunk-mb <n|none>]\n",
+        "  update-delta diff <old-dir> <new-dir> <out.ocpatch> [--from-sha256 <hex>] [--to-sha256 <hex>] [--level <1..22>] [--zstd-threads <n>] [--partitions <n>] [--chunk-mb <n|none>]\n",
         "  update-delta reheader <in.ocpatch> <out.ocpatch> [--from-sha256 <hex>] [--to-sha256 <hex>]\n",
         "  update-delta apply <base-dir> <patch.ocpatch> <out-dir> [--expect-from-sha256 <hex>] [--expect-to-sha256 <hex>]\n",
         "  update-delta inspect <patch.ocpatch>",
@@ -59,6 +59,15 @@ fn run_diff(args: Vec<String>) -> Result<(), String> {
                 opts.zstd_level = next_val(&mut it, "--level")?
                     .parse()
                     .map_err(|_| "--level expects an integer".to_owned())?;
+            }
+            "--zstd-threads" => {
+                let n: u32 = next_val(&mut it, "--zstd-threads")?
+                    .parse()
+                    .map_err(|_| "--zstd-threads expects a positive integer".to_owned())?;
+                if n == 0 {
+                    return Err("--zstd-threads must be at least 1".to_owned());
+                }
+                opts.zstd_threads = Some(n);
             }
             "--partitions" => {
                 opts.sort_partitions = next_val(&mut it, "--partitions")?

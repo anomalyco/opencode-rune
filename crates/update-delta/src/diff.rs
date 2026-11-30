@@ -8,18 +8,29 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::format::{self, DEFAULT_FILE_MODE, DIFF_WINDOW_LOG, Entry, FORMAT_NAME, MAGIC, PatchManifest};
 
 const IO_BUF_BYTES: usize = 64 * 1024;
-const DEFAULT_ZSTD_LEVEL: i32 = 19;
+const DEFAULT_ZSTD_LEVEL: i32 = 10;
 const DEFAULT_MIN_PATCH_BYTES: u64 = 4096;
 const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum length of an identical span skipped past `bidiff` suffix sorting.
+/// Large enough to avoid fragmenting code sections while skipping unchanged runtime bodies
+/// (e.g. the ~260–300 MiB `opencode-cli` binary).
+const MIN_SKIP_SPAN_BYTES: usize = 1024 * 1024;
+const ALIGNED_SCAN_BLOCK_BYTES: usize = 64 * 1024;
+/// Chunk size for emitting zero-diff identical `Match` records so `bidiff::Translator`'s
+/// internal scratch buffer stays bounded at 1 MiB.
+const IDENTICAL_MATCH_CHUNK_BYTES: usize = 1024 * 1024;
+const MIN_BIDIFF_SEGMENT_BYTES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
     pub zstd_level: i32,
+    pub zstd_threads: Option<u32>,
     pub sort_partitions: usize,
     pub scan_chunk_size: Option<usize>,
     pub min_patch_bytes: u64,
@@ -31,6 +42,7 @@ impl Default for DiffOptions {
     fn default() -> Self {
         Self {
             zstd_level: DEFAULT_ZSTD_LEVEL,
+            zstd_threads: None,
             sort_partitions: 1,
             scan_chunk_size: Some(DEFAULT_SCAN_CHUNK_BYTES),
             min_patch_bytes: DEFAULT_MIN_PATCH_BYTES,
@@ -198,9 +210,13 @@ fn build_patch_files(
     encoder
         .window_log(DIFF_WINDOW_LOG)
         .map_err(|e| format!("could not set zstd window_log: {e}"))?;
-    if let Ok(threads) = std::thread::available_parallelism() {
-        let workers = u32::try_from(threads.get().min(8)).unwrap_or(1);
-        encoder.multithread(workers).ok();
+    let zstd_workers = opts.zstd_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| u32::try_from(n.get().min(8)).unwrap_or(1))
+            .unwrap_or(1)
+    });
+    if zstd_workers > 1 {
+        encoder.multithread(zstd_workers).ok();
     }
 
     let mut entries = Vec::with_capacity(new_tree.entries.len());
@@ -247,7 +263,7 @@ fn build_patch_files(
                     let new_bytes = fs::read(&new_file.full)
                         .map_err(|e| format!("could not read {}: {e}", new_file.full.display()))?;
                     let mut raw_patch = Vec::new();
-                    bidiff::simple_diff_with_params(&old_bytes, &new_bytes, &mut raw_patch, diff_params)
+                    diff_file_bytes(&old_bytes, &new_bytes, &mut raw_patch, diff_params)
                         .map_err(|e| format!("bidiff failed for {rel}: {e}"))?;
                     let payload_size = raw_patch.len() as u64;
                     if patch_is_worthwhile(&raw_patch, new_file.size) {
@@ -319,6 +335,191 @@ fn build_patch_files(
     stats.patch_file_bytes = patch_bytes;
     stats.patch_sha256 = patch_sha;
     Ok(stats)
+}
+
+/// Computes a standard `bidiff` stream while skipping large unchanged spans (>= 1 MiB) so
+/// `divsufsort` and `BsdiffIterator` only index and scan the portions of a file that changed.
+fn diff_file_bytes(
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+    out: &mut Vec<u8>,
+    diff_params: &bidiff::DiffParams,
+) -> io::Result<()> {
+    let raw_suffix = common_suffix_len(old_bytes, new_bytes);
+    let suffix_len = if raw_suffix >= MIN_SKIP_SPAN_BYTES { raw_suffix } else { 0 };
+    let old_body_end = old_bytes.len() - suffix_len;
+    let new_body_end = new_bytes.len() - suffix_len;
+    let aligned_spans = find_aligned_identical_spans(&old_bytes[..old_body_end], &new_bytes[..new_body_end]);
+
+    if aligned_spans.is_empty() && suffix_len == 0 {
+        return bidiff::simple_diff_with_params(old_bytes, new_bytes, out, diff_params);
+    }
+
+    let mut writer = bidiff::enc::Writer::new(out)?;
+    let mut translator = bidiff::Translator::new(old_bytes, new_bytes, |control| writer.write(control));
+    let mut cursor = 0usize;
+    for (span_start, span_end) in aligned_spans {
+        emit_diff_segment(
+            &mut translator,
+            old_bytes,
+            new_bytes,
+            cursor..span_start,
+            cursor..span_start,
+            diff_params,
+        )?;
+        emit_identical_span(&mut translator, span_start, span_start, span_end - span_start)?;
+        cursor = span_end;
+    }
+    emit_diff_segment(
+        &mut translator,
+        old_bytes,
+        new_bytes,
+        cursor..old_body_end,
+        cursor..new_body_end,
+        diff_params,
+    )?;
+    if suffix_len > 0 {
+        if new_body_end == 0 && old_body_end > 0 {
+            // bidiff::Translator assumes the first Match starts at old offset 0; anchor at 0
+            // so Translator emits a seek of +old_body_end before copying the identical suffix.
+            translator.translate(bidiff::Match {
+                add_old_start: 0,
+                add_new_start: 0,
+                add_length: 0,
+                copy_end: 0,
+            })?;
+        }
+        emit_identical_span(&mut translator, old_body_end, new_body_end, suffix_len)?;
+    }
+    translator.close()?;
+    Ok(())
+}
+
+fn common_suffix_len(old: &[u8], new: &[u8]) -> usize {
+    let max = old.len().min(new.len());
+    let mut matched = 0usize;
+    while max - matched >= ALIGNED_SCAN_BLOCK_BYTES {
+        let next = matched + ALIGNED_SCAN_BLOCK_BYTES;
+        if old[old.len() - next..old.len() - matched] != new[new.len() - next..new.len() - matched] {
+            break;
+        }
+        matched = next;
+    }
+    while matched < max && old[old.len() - 1 - matched] == new[new.len() - 1 - matched] {
+        matched += 1;
+    }
+    matched
+}
+
+fn find_aligned_identical_spans(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    let common = old.len().min(new.len());
+    if common < MIN_SKIP_SPAN_BYTES {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut prev_end = 0usize;
+    let mut pos = 0usize;
+    while pos + ALIGNED_SCAN_BLOCK_BYTES <= common {
+        if old[pos..pos + ALIGNED_SCAN_BLOCK_BYTES] != new[pos..pos + ALIGNED_SCAN_BLOCK_BYTES] {
+            pos += ALIGNED_SCAN_BLOCK_BYTES;
+            continue;
+        }
+        let mut run_start = pos;
+        let mut run_end = pos + ALIGNED_SCAN_BLOCK_BYTES;
+        while run_end + ALIGNED_SCAN_BLOCK_BYTES <= common
+            && old[run_end..run_end + ALIGNED_SCAN_BLOCK_BYTES]
+                == new[run_end..run_end + ALIGNED_SCAN_BLOCK_BYTES]
+        {
+            run_end += ALIGNED_SCAN_BLOCK_BYTES;
+        }
+        let next_scan_pos = run_end.saturating_add(ALIGNED_SCAN_BLOCK_BYTES);
+        while run_start > prev_end && old[run_start - 1] == new[run_start - 1] {
+            run_start -= 1;
+        }
+        while run_end < common && old[run_end] == new[run_end] {
+            run_end += 1;
+        }
+        if run_end - run_start >= MIN_SKIP_SPAN_BYTES {
+            spans.push((run_start, run_end));
+            prev_end = run_end;
+        }
+        pos = next_scan_pos;
+    }
+    spans
+}
+
+fn emit_identical_span<F>(
+    translator: &mut bidiff::Translator<'_, F, io::Error>,
+    old_start: usize,
+    new_start: usize,
+    len: usize,
+) -> io::Result<()>
+where
+    F: FnMut(&bidiff::Control<'_>) -> io::Result<()>,
+{
+    let mut off = 0usize;
+    while off < len {
+        let chunk = (len - off).min(IDENTICAL_MATCH_CHUNK_BYTES);
+        translator.translate(bidiff::Match {
+            add_old_start: old_start + off,
+            add_new_start: new_start + off,
+            add_length: chunk,
+            copy_end: new_start + off + chunk,
+        })?;
+        off += chunk;
+    }
+    Ok(())
+}
+
+fn emit_diff_segment<F>(
+    translator: &mut bidiff::Translator<'_, F, io::Error>,
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+    old_range: Range<usize>,
+    new_range: Range<usize>,
+    diff_params: &bidiff::DiffParams,
+) -> io::Result<()>
+where
+    F: FnMut(&bidiff::Control<'_>) -> io::Result<()>,
+{
+    if new_range.is_empty() {
+        return Ok(());
+    }
+    if old_range.is_empty() {
+        return translator.translate(bidiff::Match {
+            add_old_start: old_range.start,
+            add_new_start: new_range.start,
+            add_length: 0,
+            copy_end: new_range.end,
+        });
+    }
+    if old_range.len() == new_range.len() && new_range.len() < MIN_BIDIFF_SEGMENT_BYTES {
+        return translator.translate(bidiff::Match {
+            add_old_start: old_range.start,
+            add_new_start: new_range.start,
+            add_length: new_range.len(),
+            copy_end: new_range.end,
+        });
+    }
+    if old_range.len() < MIN_BIDIFF_SEGMENT_BYTES || new_range.len() < MIN_BIDIFF_SEGMENT_BYTES {
+        return translator.translate(bidiff::Match {
+            add_old_start: old_range.start,
+            add_new_start: new_range.start,
+            add_length: 0,
+            copy_end: new_range.end,
+        });
+    }
+    bidiff::diff(
+        &old_bytes[old_range.clone()],
+        &new_bytes[new_range.clone()],
+        diff_params,
+        |mut m| {
+            m.add_old_start += old_range.start;
+            m.add_new_start += new_range.start;
+            m.copy_end += new_range.start;
+            translator.translate(m)
+        },
+    )
 }
 
 /// Uncompressed `bidiff` streams contain `add` byte deltas (`new - old`) whose length is roughly
