@@ -41,6 +41,16 @@ pub fn sync(app: &App) {
     }
     let all: Vec<CodeAction> = app.plugins.listed().flat_map(|(_, p)| p.half.contribs.borrow().code_block_actions.iter().map(|c| CodeAction { key: c.key, label: c.spec.title.clone(), icon: resolve(&p.manifest.id, &c.spec.icon), languages: c.spec.languages.clone() }).collect::<Vec<_>>()).collect();
     CODE_ACTIONS.with(|a| *a.borrow_mut() = all);
+    let mut plugin_themes = Vec::new();
+    for (_, p) in app.plugins.listed() {
+        for c in &p.half.contribs.borrow().themes {
+            let id = format!("{}:{}", p.manifest.id, c.spec.id);
+            let light = opencode_plugin_runtime::theme::resolve_theme_variant(&c.spec.light, false);
+            let dark = opencode_plugin_runtime::theme::resolve_theme_variant(&c.spec.dark, true);
+            plugin_themes.push((id, c.spec.name.clone(), [light, dark]));
+        }
+    }
+    opencode_ui::themes::sync_plugin_themes(plugin_themes);
     let tools: Vec<McpTool> = super::commands::mcp_tools(app).into_iter().map(|(name, description, schema)| McpTool::new(name, description, schema)).collect();
     if let Ok(mut t) = MCP_TOOLS.lock()
         && *t != tools
@@ -114,12 +124,30 @@ pub fn server_menu_items(app: &App, menu: &str) -> Vec<(&'static str, String)> {
     super::commands::menu_items(app, menu).into_iter().map(|(key, title, ..)| (key, title)).collect()
 }
 
-/// The app menu's plugin items: `(submenu, key, title, enabled)`, the submenu one of `file`,
-/// `edit`, `view`, `go`, `window`, `help` (`app` items join Help where there's no app menu).
-pub fn menubar_items() -> Vec<(&'static str, &'static str, String, bool)> {
-    let mut items: Vec<_> = super::commands::menubar_items().into_iter().map(|(key, menu, label, order, enabled)| (order, menu_name(&menu), key, label, enabled)).collect();
-    items.sort_by_key(|i| i.0);
-    items.into_iter().map(|(_, menu, key, title, enabled)| (menu, key, title, enabled)).collect()
+/// One plugin-contributed app menu item sorted by `order` with optional `after` placement hint.
+#[derive(Clone, Debug)]
+pub struct MenubarEntry {
+    pub menu: &'static str,
+    pub key: &'static str,
+    pub title: String,
+    pub enabled: bool,
+    pub after: Option<String>,
+    pub bind: Option<String>,
+}
+
+/// The app menu's plugin items, sorted by ascending `order`, with dynamic `enabled` evaluated.
+pub fn menubar_items() -> Vec<MenubarEntry> {
+    menubar_items_in(None)
+}
+
+/// Same as [`menubar_items`], wrapping dynamic `enabled` predicates in `cx::enter(app, ...)`.
+pub fn menubar_items_in(app: Option<&App>) -> Vec<MenubarEntry> {
+    let mut items: Vec<_> = super::commands::menubar_items_in(app)
+        .into_iter()
+        .map(|row| (row.order, MenubarEntry { menu: menu_name(&row.menu), key: row.key, title: row.label, enabled: row.enabled, after: row.after, bind: row.bind }))
+        .collect();
+    items.sort_by_key(|(order, _)| *order);
+    items.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn menu_name(target: &str) -> &'static str {

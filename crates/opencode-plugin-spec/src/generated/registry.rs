@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.14";
+pub const CONTRACT: &str = "1.15";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 14;
+pub const CONTRACT_MINOR: u16 = 15;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -200,7 +200,7 @@ string_enum! {
         Images = "Images",
         /// Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads.
         Video = "Video",
-        /// Audio clip playback and cross-platform system text-to-speech synthesis.
+        /// Bidirectional audio: clip and in-memory buffer playback, cross-platform system TTS, and supervised microphone capture.
         Audio = "Audio",
         /// The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.
         I18n = "I18n",
@@ -212,6 +212,10 @@ string_enum! {
         Embeds = "Embeds",
         /// Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddWindow`.
         Windows = "Windows",
+        /// Read-only session timeline turns, visible message anchor tracking, and programmatic scroll navigation.
+        Timeline = "Timeline",
+        /// Inline draft line comments unified with the host's code and diff comment store.
+        Comments = "Comments",
     }
 }
 
@@ -259,6 +263,8 @@ impl ServiceName {
             Self::Plugins => &[Half::Window, Half::App],
             Self::Embeds => &[Half::Window],
             Self::Windows => &[Half::Window],
+            Self::Timeline => &[Half::Window],
+            Self::Comments => &[Half::Window],
         }
     }
 
@@ -276,21 +282,21 @@ impl ServiceName {
             Self::Console => &["Log", "Warn", "Error", "Lines", "Clear", "Eval"],
             Self::Toast => &["Show", "Info", "Success", "Error"],
             Self::Popover => &["Open", "Toggle", "Close", "IsOpen"],
-            Self::Dialog => &["Open", "Close", "IsOpen", "ConfirmAsync", "AlertAsync", "PromptAsync", "SelectAsync"],
+            Self::Dialog => &["Open", "Close", "IsOpen", "AnyOpen", "ConfirmAsync", "AlertAsync", "PromptAsync", "SelectAsync"],
             Self::Tabs => &["List", "Open", "Focus", "Close", "Move", "Changed"],
             Self::Menu => &["OpenAsync"],
-            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "PanelState", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
+            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "HidePanel", "PanelState", "SideWidth", "ResizeSide", "StoredPanels", "ScrollGet", "ScrollSet", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
             Self::Links => &["Open", "Exists"],
             Self::Commands => &["Run", "Keybind"],
             Self::Theme => &["Current", "IsDark", "Resolve", "Font", "Changed"],
-            Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "ReducedMotion", "LocaleChanged", "ReducedMotionChanged"],
+            Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "ReducedMotion", "Announce", "LocaleChanged", "ReducedMotionChanged"],
             Self::System => &["CopyText", "ClipboardImageAsync", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId"],
             Self::Notifications => &["Notify"],
             Self::Workspace => &["ReadFileAsync", "SaveDownloadAsync", "OpenDocument", "OpenTree", "OpenInApps", "OpenIn", "Relative", "OpenFile", "WriteFileAsync", "ListDirAsync", "StatAsync", "SearchFilesAsync", "PickFileAsync", "PickDirectoryAsync", "WatchPath", "FileChanged"],
-            Self::Diff => &["Open", "Mode", "SetMode", "Summary", "Files", "Changed"],
+            Self::Diff => &["Open", "Mode", "SetMode", "Summary", "Files", "FromFiles", "FromPatch", "Changed"],
             Self::Terminal => &["Create", "Attach", "List", "Available", "New", "Toggle", "Select", "OpenAsync"],
             Self::Browser => &["OpenAsync", "Tabs", "Get", "List", "Active", "Selected", "Focused", "Available", "Engine", "NormalizeUrl", "Prepare", "Changed", "Picked"],
-            Self::Composer => &["InsertPill", "Active", "Directory", "Model", "Picker", "PickerChanged", "Text", "SetText", "InsertText", "Focus", "SetModel", "Quotable", "AttachQuote", "TextChanged"],
+            Self::Composer => &["InsertPill", "Active", "Directory", "Model", "Picker", "PickerChanged", "Text", "SetText", "InsertText", "Focus", "SetModel", "Quotable", "AttachQuote", "TextChanged", "SetGhostText", "ClearGhostText", "Focused", "Composing", "FocusChanged", "SetVariant", "Delivery", "AttachFile", "AttachNote", "UpdateAttachment", "DetachAttachment", "SendAttachment"],
             Self::Office => &["OpenAsync", "Version", "SetSheet", "Sheet", "Close"],
             Self::Updater => &["State", "CheckAsync", "InstallAsync", "StateChanged"],
             Self::Diagnostics => &["Memory", "Metrics", "Plugins", "Get", "Set", "HeapSnapshotAsync"],
@@ -299,12 +305,14 @@ impl ServiceName {
             Self::Askpass => &["Listen"],
             Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
             Self::Video => &["Open", "Play", "Pause", "Seek", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
-            Self::Audio => &["SpeakAsync", "StopSpeaking", "PlayFileAsync", "Stop"],
+            Self::Audio => &["SpeakAsync", "StopSpeaking", "VoicesAsync", "PlayFileAsync", "PlayBytesAsync", "Pause", "Resume", "Stop", "ListInputDevicesAsync", "StartCaptureAsync"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
             Self::WebSocket => &["Connect"],
             Self::Plugins => &["ListAsync", "CheckUpdatesAsync", "UpdateAsync"],
-            Self::Embeds => &["Available", "CreateAsync", "Navigate", "Reload", "Back", "Forward", "Close", "State", "EvalAsync", "Changed"],
+            Self::Embeds => &["Available", "CreateAsync", "Navigate", "Reload", "Back", "Forward", "Close", "State", "EvalAsync", "InsertCss", "RemoveCss", "PostMessage", "CaptureAsync", "Changed", "Message"],
             Self::Windows => &["Open", "Close", "IsOpen", "SetTitle", "SetAlwaysOnTop", "Focus", "List", "Changed"],
+            Self::Timeline => &["Turns", "ActiveMessage", "ScrollToMessage", "Changed", "ActiveMessageChanged"],
+            Self::Comments => &["List", "Add", "Update", "Remove", "Focused", "SetFocused", "Changed"],
         }
     }
 }

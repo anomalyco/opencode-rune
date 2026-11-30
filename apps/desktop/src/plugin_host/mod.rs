@@ -47,7 +47,7 @@ use rune_luau::{Data, Script};
 pub use catalogs::Catalogs;
 pub use commands::{commands, key, run_command, run_slash, slash_commands};
 pub use contrib::{
-    code_block_actions, mcp_call, mcp_tools, mcp_tools_generation, menubar_items, open_link, run_menu_item,
+    code_block_actions, mcp_call, mcp_tools, mcp_tools_generation, menubar_items, menubar_items_in, open_link, run_menu_item,
     run_menubar, server_menu_items, settings_search,
 };
 pub use flyout::{Flyout, FlyoutEvent, Overlay};
@@ -64,7 +64,7 @@ pub use surfaces::{
     dialog_card, dialog_view_in, draft_composer_after_slots, file_viewer, has_live_settings_section, has_slot,
     home_main_slots, message_footer_slots, message_footer_version, message_menu_slots, pill_views, popover_view,
     settings_page, settings_page_actions, settings_page_icon, settings_page_ids, settings_page_key,
-    settings_page_title, settings_pages, sidebar_items, sidebar_section_slots, slot, slot_with, titlebar_items,
+    settings_page_title, settings_pages, sidebar_header_slots, sidebar_items, sidebar_section_slots, slot, slot_with, titlebar_items,
     window_overlay_slots,
 };
 pub use trust::dialog as trust_dialog;
@@ -98,8 +98,22 @@ pub fn surfaces_version(app: &App) -> u64 {
     app.plugins.titlebar_drops.hash(&mut h);
     app.plugins.titlebar_focus.hash(&mut h);
     (*app.appearance_state.reduced_motion).hash(&mut h);
+    let (mut reads_timeline_active, mut reads_composer_focus) = (false, false);
     for p in app.plugins.list.iter() {
         p.half.surface_version(p.script()).hash(&mut h);
+        if !(reads_timeline_active && reads_composer_focus) {
+            for deps in p.half.reads.borrow().values() {
+                reads_timeline_active |= deps.contains(&cx::Dep::TimelineActive);
+                reads_composer_focus |= deps.contains(&cx::Dep::ComposerFocus);
+            }
+        }
+    }
+    if reads_timeline_active {
+        services::timeline::active_anchor_stamp(app).hash(&mut h);
+    }
+    if reads_composer_focus {
+        let edit = &*app.composer;
+        (app.has_composer(), app.settings_open(), edit.focused, edit.is_composing()).hash(&mut h);
     }
     h.finish()
 }
@@ -640,9 +654,19 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
     }
 
     fn register(&self, builder: &mut opencode_kernel::KernelBuilder<App>) {
+        builder.register_slot(&services::notifications::PLUGIN_NOTIFICATIONS);
         builder.register_slot(&ui::tooltip::TOOLTIP);
+        builder.register_slot(&ui::dnd::DRAG);
+        builder.register_slot(&ui::split_pane::SPLIT_PANE);
+        builder.register_slot(&services::ui::LAYOUT_SCROLL);
         builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
         builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
+        builder.register_slot(&services::timeline::TIMELINE_NAV);
+        builder.register_slot(&ui::virtual_list::VIRTUAL_LIST_SCROLL);
+        builder.register_slot(&services::composer_state::COMPOSER_GHOST);
+        builder.register_slot(&services::composer_state::COMPOSER_ATTACHMENTS);
+        builder.register_slot(&services::comments::COMMENTS_BRIDGE);
+        builder.register_slot(&native::custom_diff::CUSTOM_DIFFS);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.window_overlay")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
@@ -667,6 +691,15 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 })
                 .above("plugin.popover")
                 .with_key(ui::tooltip::on_key),
+        );
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new("plugin.dnd")
+                .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    ui::dnd::overlay(s, p)
+                })
+                .above("plugin.tooltip")
+                .with_key(ui::dnd::on_key),
         );
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.dialog.standard")
