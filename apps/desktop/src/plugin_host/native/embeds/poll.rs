@@ -124,6 +124,10 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
     let embeds = app.kernel.slots.get_mut(&EMBEDS);
     embeds.inbound_messages.retain(|(p, vm, _, _)| !(&**p == plugin_id && (keep_vm.is_none() || *vm != keep_vm)));
     embeds
+        .message_listeners
+        .borrow_mut()
+        .retain(|(p, vm), _| !(&**p == plugin_id && (keep_vm.is_none() || Some(*vm) != keep_vm)));
+    embeds
         .surface_embeds
         .borrow_mut()
         .retain(|(p, _), _| &**p != plugin_id);
@@ -155,6 +159,7 @@ pub fn close_all(app: &mut App) {
     embeds.entries.clear();
     embeds.tab_to_embed.clear();
     embeds.inbound_messages.clear();
+    embeds.message_listeners.borrow_mut().clear();
     embeds.focused_embed_tab = None;
     embeds.surface_embeds.borrow_mut().clear();
 }
@@ -230,8 +235,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         for (id, ev) in snapshots {
             let effects = match app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(&id) {
                 Some(entry) => {
+                    let prev_url = entry.phase.url().to_owned();
                     let eff = machine::step(&mut entry.phase, ev);
-                    if matches!(entry.phase, EmbedPhase::Loading { .. }) {
+                    if matches!(entry.phase, EmbedPhase::Loading { .. }) || entry.phase.url() != prev_url {
                         entry.synced_ready = false;
                     }
                     eff
@@ -269,6 +275,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             match pending.kind {
                 PendingEmbedCdpKind::Eval(done) => {
                     done.complete(decode_eval_reply(reply));
+                    changed = true;
                 }
                 PendingEmbedCdpKind::HtmlInject => {
                     let ev = match extract_eval_error(&reply) {
@@ -279,9 +286,11 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                         let _ = machine::step(&mut entry.phase, ev);
                         entry.synced_ready = false;
                     }
+                    changed = true;
                 }
                 PendingEmbedCdpKind::Capture { plugin_id, vm_id, done } => {
                     super::bridge::finish_capture(app, &plugin_id, vm_id, reply, done);
+                    changed = true;
                 }
                 PendingEmbedCdpKind::DrainMessages => {
                     let msgs = super::bridge::decode_drained_messages(reply);
@@ -290,13 +299,16 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                         if let Some(entry) = embeds.entries.get(&pending.embed_id) {
                             let (plugin_id, vm_id) = (entry.plugin_id.clone(), entry.vm_id);
                             for payload in msgs {
+                                if embeds.inbound_messages.len() >= super::bridge::MAX_INBOUND_EMBED_MESSAGES {
+                                    embeds.inbound_messages.remove(0);
+                                }
                                 embeds.inbound_messages.push((plugin_id.clone(), vm_id, pending.embed_id.clone(), payload));
                             }
+                            changed = true;
                         }
                     }
                 }
             }
-            changed = true;
         }
         let unsynced: Vec<String> = app
             .kernel

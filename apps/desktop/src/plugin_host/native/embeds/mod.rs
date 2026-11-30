@@ -185,7 +185,11 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         let key = with_app("Embeds:InsertCss", |app| {
             let embeds = app.kernel.slots.get(&EMBEDS);
             let Some(entry) = embeds.get_owned(&p_css_in, &id) else { return Ok(None) };
-            if entry.phase.tab_id().is_none() || entry.injected_css.len() >= bridge::MAX_CSS_PER_EMBED {
+            let used: usize = entry.injected_css.values().map(String::len).sum();
+            if entry.phase.tab_id().is_none()
+                || entry.injected_css.len() >= bridge::MAX_CSS_PER_EMBED
+                || used.saturating_add(css.len()) > bridge::MAX_TOTAL_CSS_BYTES_PER_EMBED
+            {
                 return Ok(None);
             }
             Ok(Some(embeds.alloc_css_key()))
@@ -218,7 +222,8 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         Ok(ok)
     })?;
     async_method(lua, vmx, t, "CaptureAsync", "Embeds.CaptureAsync")?;
-    lazy_signals(lua, vmx, t, "Embeds", &["Changed", "Message"])
+    t.raw_set("Message", bridge::build_message_signal(lua, vmx)?)?;
+    lazy_signals(lua, vmx, t, "Embeds", &["Changed"])
 }
 
 /// Registers async functions for `Embeds` (`CreateAsync`, `EvalAsync`, `CaptureAsync`).
@@ -506,7 +511,10 @@ pub fn apply_action(app: &mut App, plugin: &Rc<str>, action: EmbedAction, tx: &m
             let ready_tab = {
                 let embeds = app.kernel.slots.get_mut(&EMBEDS);
                 let Some(entry) = embeds.get_owned_mut(plugin, &id) else { return };
-                if entry.injected_css.len() >= bridge::MAX_CSS_PER_EMBED && !entry.injected_css.contains_key(&key) {
+                let used: usize = entry.injected_css.iter().filter(|(k, _)| **k != key).map(|(_, v)| v.len()).sum();
+                if (entry.injected_css.len() >= bridge::MAX_CSS_PER_EMBED && !entry.injected_css.contains_key(&key))
+                    || used.saturating_add(css.len()) > bridge::MAX_TOTAL_CSS_BYTES_PER_EMBED
+                {
                     return;
                 }
                 entry.injected_css.insert(key.clone(), css.clone());
@@ -716,6 +724,7 @@ pub(super) fn cancel_pending_for_tab(app: &mut App, tab_id: u64, reason: &str) {
         .filter(|(_, p)| p.tab_id == tab_id)
         .map(|(k, _)| *k)
         .collect();
+    let mut cancelled_capture = false;
     for req_id in ids {
         if let Some(pending) = embeds.pending_cdp.remove(&req_id) {
             match pending.kind {
@@ -723,11 +732,18 @@ pub(super) fn cancel_pending_for_tab(app: &mut App, tab_id: u64, reason: &str) {
                     done.complete(map([("error", Data::String(reason.to_owned()))]));
                 }
                 PendingEmbedCdpKind::Capture { done, .. } => {
+                    cancelled_capture = true;
                     done.complete(Data::Nil);
                 }
                 PendingEmbedCdpKind::HtmlInject | PendingEmbedCdpKind::DrainMessages => {}
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if cancelled_capture {
+        app.sync_visible_browser_tabs();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = cancelled_capture;
 }
 

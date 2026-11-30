@@ -471,19 +471,6 @@ pub fn notify_event(host: &mut dyn NotificationsHost, ty: &str, data: &Value, si
     true
 }
 
-/// Delivers a plugin's notification (`Notifications:Notify`): skipped when `session` is muted
-/// (itself or through its root), otherwise handed to [`NotificationsHost::show_plugin_notification`].
-/// Returns `true` when shown.
-pub fn notify_plugin(host: &mut dyn NotificationsHost, title: String, body: String, session: Option<&str>) -> bool {
-    if let Some(id) = session
-        && host.is_session_silenced(id)
-    {
-        return false;
-    }
-    host.show_plugin_notification(title, body, session);
-    true
-}
-
 /// Answers an actionable toast click (`permission` decision or `question` reply) against `host`.
 pub fn on_action(host: &mut dyn NotificationsHost, click: &mut rune_notify::Click) -> actions::Outcome {
     actions::act(host, click)

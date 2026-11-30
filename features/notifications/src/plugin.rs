@@ -53,7 +53,14 @@ pub fn post_plugin_os(host: &mut dyn NotificationsHost, notice: &PluginNotice<'_
         return false;
     }
     let os_id = COORDINATOR.with_borrow_mut(|c| match notice.dedup_id.filter(|s| !s.is_empty()) {
-        Some(id) => format!("plugin-{}-{}", sanitize_id(notice.plugin_id), sanitize_id(id)),
+        Some(id) => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            notice.plugin_id.hash(&mut h);
+            id.hash(&mut h);
+            let digest = h.finish();
+            format!("plugin-{}-{}-{digest:016x}", sanitize_id(notice.plugin_id), sanitize_id(id))
+        }
         None => {
             c.plugin_seq = c.plugin_seq.wrapping_add(1);
             format!("plugin-{}-{}", sanitize_id(notice.plugin_id), c.plugin_seq)

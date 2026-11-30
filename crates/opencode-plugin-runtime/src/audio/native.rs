@@ -99,33 +99,10 @@ pub(super) fn list_os_voices() -> Vec<VoiceInfo> {
     voices
 }
 
-/// Lists installed OS text-to-speech voices on Linux via `espeak-ng --voices` or `spd-say -L`.
+/// Lists installed OS text-to-speech voices on Linux, matching `run_os_tts` priority
+/// (`spd-say -L` first, then `espeak-ng --voices`, then `espeak --voices`).
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(super) fn list_os_voices() -> Vec<VoiceInfo> {
-    if let Ok(out) = std::process::Command::new("espeak-ng").arg("--voices").output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut voices = Vec::new();
-        for line in text.lines().skip(1) {
-            if voices.len() >= MAX_VOICES {
-                break;
-            }
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 4 {
-                let locale = cols[1];
-                let name = cols[3];
-                voices.push(VoiceInfo {
-                    id: name.to_owned(),
-                    name: name.to_owned(),
-                    locale: locale.to_owned(),
-                });
-            }
-        }
-        if !voices.is_empty() {
-            return voices;
-        }
-    }
     if let Ok(out) = std::process::Command::new("spd-say").arg("-L").output()
         && out.status.success()
     {
@@ -135,18 +112,52 @@ pub(super) fn list_os_voices() -> Vec<VoiceInfo> {
             if voices.len() >= MAX_VOICES {
                 break;
             }
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 2 {
-                let name = cols[0];
-                let locale = cols[1];
+            // `spd-say -L` prints fixed columns: NAME, LANGUAGE, VARIANT (names may contain spaces).
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 3 {
+                let locale = cols[cols.len() - 2];
+                let name = cols[..cols.len() - 2].join(" ");
+                voices.push(VoiceInfo { id: name.clone(), name, locale: locale.to_owned() });
+            } else if cols.len() == 2 {
                 voices.push(VoiceInfo {
-                    id: name.to_owned(),
-                    name: name.to_owned(),
-                    locale: locale.to_owned(),
+                    id: cols[0].to_owned(),
+                    name: cols[0].to_owned(),
+                    locale: cols[1].to_owned(),
                 });
             }
         }
-        return voices;
+        if !voices.is_empty() {
+            return voices;
+        }
+    }
+    for bin in ["espeak-ng", "espeak"] {
+        if let Ok(out) = std::process::Command::new(bin).arg("--voices").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut voices = Vec::new();
+            for line in text.lines().skip(1) {
+                if voices.len() >= MAX_VOICES {
+                    break;
+                }
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    let locale = cols[1];
+                    // Columns: Pty Language Age/Gender VoiceName... File
+                    let name_end = if cols.len() >= 5 { cols.len() - 1 } else { cols.len() };
+                    let name = cols[3..name_end].join(" ");
+                    let id = if cols.len() >= 5 { cols[cols.len() - 1].to_owned() } else { name.clone() };
+                    voices.push(VoiceInfo { id, name, locale: locale.to_owned() });
+                }
+            }
+            if !voices.is_empty() {
+                return voices;
+            }
+        }
     }
     Vec::new()
 }

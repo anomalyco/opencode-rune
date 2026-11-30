@@ -96,7 +96,7 @@ pub(super) fn step_speech(state: &mut SpeechState, event: SpeechEvent) -> Speech
 /// Active audio clip backend.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) enum ActiveClip {
-    Preparing { volume: f32, done: Option<Completer> },
+    Preparing { volume: f32, paused: bool, done: Option<Completer> },
     Player { player: rune::Player, done: Option<Completer>, _temp: Option<opencode_kit::client::TempMediaFile> },
 }
 
@@ -112,7 +112,7 @@ pub(super) enum PlaybackState {
     Idle,
     #[cfg(not(target_arch = "wasm32"))]
     Playing { id: u64, plugin: String, vm: Option<u64>, clip: ActiveClip },
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     Paused { id: u64, plugin: String, vm: Option<u64>, clip: ActiveClip },
 }
 
@@ -151,8 +151,13 @@ pub(super) enum PlaybackEffect {
 
 pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> PlaybackEffect {
     match (std::mem::take(state), event) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         (PlaybackState::Playing { clip: prev, .. } | PlaybackState::Paused { clip: prev, .. }, PlaybackEvent::Start { id, plugin, vm, clip }) => {
+            *state = PlaybackState::Playing { id, plugin, vm, clip };
+            PlaybackEffect::CancelClip(prev)
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "windows"))))]
+        (PlaybackState::Playing { clip: prev, .. }, PlaybackEvent::Start { id, plugin, vm, clip }) => {
             *state = PlaybackState::Playing { id, plugin, vm, clip };
             PlaybackEffect::CancelClip(prev)
         }
@@ -162,18 +167,38 @@ pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> 
             PlaybackEffect::None
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        (PlaybackState::Playing { id, plugin, vm, clip }, PlaybackEvent::PauseOwned { plugin: target }) => {
-            if plugin == target && let ActiveClip::Player { player, .. } = &clip {
-                player.pause();
-                *state = PlaybackState::Paused { id, plugin, vm, clip };
+        (PlaybackState::Playing { id, plugin, vm, mut clip }, PlaybackEvent::PauseOwned { plugin: target }) => {
+            if plugin == target {
+                match &mut clip {
+                    ActiveClip::Player { player, .. } => {
+                        player.pause();
+                        *state = PlaybackState::Paused { id, plugin, vm, clip };
+                    }
+                    ActiveClip::Preparing { paused, .. } => {
+                        *paused = true;
+                        *state = PlaybackState::Playing { id, plugin, vm, clip };
+                    }
+                }
             } else {
                 *state = PlaybackState::Playing { id, plugin, vm, clip };
             }
             PlaybackEffect::None
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
+        (PlaybackState::Playing { id, plugin, vm, mut clip }, PlaybackEvent::ResumeOwned { plugin: target }) => {
+            if plugin == target
+                && let ActiveClip::Preparing { paused, .. } = &mut clip
+            {
+                *paused = false;
+            }
+            *state = PlaybackState::Playing { id, plugin, vm, clip };
+            PlaybackEffect::None
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         (PlaybackState::Paused { id, plugin, vm, clip }, PlaybackEvent::ResumeOwned { plugin: target }) => {
-            if plugin == target && let ActiveClip::Player { player, .. } = &clip {
+            if plugin == target
+                && let ActiveClip::Player { player, .. } = &clip
+            {
                 player.play();
                 *state = PlaybackState::Playing { id, plugin, vm, clip };
             } else {
@@ -191,7 +216,7 @@ pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> 
                 PlaybackEffect::None
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         (PlaybackState::Paused { id, plugin, vm, clip }, PlaybackEvent::StopOwned { plugin: target }) => {
             if plugin == target {
                 *state = PlaybackState::Idle;
@@ -201,8 +226,13 @@ pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> 
                 PlaybackEffect::None
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         (PlaybackState::Playing { clip, .. } | PlaybackState::Paused { clip, .. }, PlaybackEvent::StopAll) => {
+            *state = PlaybackState::Idle;
+            PlaybackEffect::CancelClip(clip)
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "windows"))))]
+        (PlaybackState::Playing { clip, .. }, PlaybackEvent::StopAll) => {
             *state = PlaybackState::Idle;
             PlaybackEffect::CancelClip(clip)
         }
@@ -216,7 +246,7 @@ pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> 
                 PlaybackEffect::None
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         (PlaybackState::Paused { id, plugin, vm, clip }, PlaybackEvent::StopPlugin { plugin: target, keep_vm }) => {
             if plugin == target && vm != keep_vm {
                 *state = PlaybackState::Idle;
@@ -228,7 +258,7 @@ pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> 
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         (
-            PlaybackState::Playing { id, plugin, vm, clip: ActiveClip::Preparing { volume, done } },
+            PlaybackState::Playing { id, plugin, vm, clip: ActiveClip::Preparing { volume, paused, done } },
             PlaybackEvent::TempReady { id: landed_id, result, waker },
         ) if id == landed_id => match result.ok().and_then(|t| t.path_str().map(str::to_owned).map(|p| (t, p))) {
             Some((temp, path)) => {
@@ -239,13 +269,23 @@ pub(super) fn step_playback(state: &mut PlaybackState, event: PlaybackEvent) -> 
                 player.set_muted(false);
                 player.set_looping(false);
                 player.set_volume(volume);
-                player.play();
-                *state = PlaybackState::Playing {
-                    id,
-                    plugin,
-                    vm,
-                    clip: ActiveClip::Player { player, done, _temp: Some(temp) },
-                };
+                if paused {
+                    player.pause();
+                    *state = PlaybackState::Paused {
+                        id,
+                        plugin,
+                        vm,
+                        clip: ActiveClip::Player { player, done, _temp: Some(temp) },
+                    };
+                } else {
+                    player.play();
+                    *state = PlaybackState::Playing {
+                        id,
+                        plugin,
+                        vm,
+                        clip: ActiveClip::Player { player, done, _temp: Some(temp) },
+                    };
+                }
                 PlaybackEffect::None
             }
             None => {

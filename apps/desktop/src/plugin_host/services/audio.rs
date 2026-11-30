@@ -144,8 +144,22 @@ fn build_capture_handle(lua: &Lua, vmx: &Rc<Vmx>, capture_id: u64) -> mlua::Resu
         })
     })?;
 
-    let level_sig = signal(lua, vmx, &format!("Audio.Capture.{capture_id}.Level"))?;
-    h.raw_set("Level", level_sig)?;
+    // Lazy `Level` signal so captures that never connect a VU meter allocate no signal
+    // and avoid firing Luau handlers at 20 Hz.
+    let v_sig = vmx.clone();
+    let mt = lua.create_table()?;
+    mt.raw_set(
+        "__index",
+        lua.create_function(move |lua, (tbl, key): (Table, String)| {
+            if key != "Level" {
+                return Ok(Value::Nil);
+            }
+            let s = signal(lua, &v_sig, &format!("Audio.Capture.{capture_id}.Level"))?;
+            tbl.raw_set("Level", &s)?;
+            Ok(s)
+        })?,
+    )?;
+    h.set_metatable(Some(mt))?;
     Ok(h)
 }
 

@@ -719,6 +719,8 @@ pub struct PluginEmbeds {
     pub tab_to_embed: HashMap<u64, String>,
     pub pending_cdp: HashMap<u64, PendingEmbedCdp>,
     pub inbound_messages: Vec<InboundEmbedMessage>,
+    /// Active `Embeds.Message` listener counts per `(plugin_id, vm_id)` (zero when disconnected).
+    pub message_listeners: RefCell<HashMap<(Rc<str>, u64), usize>>,
     /// Embed `tab_id`s rendered by each plugin surface (`"{plugin}:{surface}" -> tab_ids`),
     /// updated only when the render script executes (not on memo hits).
     pub surface_embeds: RefCell<HashMap<(Rc<str>, String), Vec<u64>>>,

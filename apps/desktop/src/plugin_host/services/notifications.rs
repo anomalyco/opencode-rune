@@ -5,6 +5,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mlua::{FromLua, Function, Lua, Table, Value};
 use opencode_kit::servers::ServerKey;
@@ -20,8 +22,13 @@ use crate::plugin_host::plugin;
 use crate::plugin_host::vm::Vmx;
 
 /// Maximum pending `onClick` callbacks kept per window (or app half) before oldest eviction.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CALLBACKS: usize = 64;
+
+/// Process-wide monotonic callback ID so notifications posted from different windows never
+/// share an ID even if one window closes before a click arrives.
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Queued `Notifications:Notify` request from either a window or app plugin half.
 pub struct NotifyRequest {
@@ -40,34 +47,34 @@ pub struct NotifyRequest {
 struct ClickCallback {
     plugin_id: Rc<str>,
     vm_id: Option<u64>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
+    window_id: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     func: Function,
 }
 
 /// Per-window kernel slot holding window-half notification `onClick` callbacks.
 #[derive(Default)]
 pub struct PluginNotifications {
-    next_id: u64,
     callbacks: HashMap<u64, ClickCallback>,
     order: VecDeque<u64>,
 }
 
 impl PluginNotifications {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn insert(&mut self, cb: ClickCallback) -> u64 {
         while self.callbacks.len() >= MAX_CALLBACKS
             && let Some(oldest) = self.order.pop_front()
         {
             self.callbacks.remove(&oldest);
         }
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let id = self.next_id;
+        let id = NEXT_CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
         self.callbacks.insert(id, cb);
         self.order.push_back(id);
         id
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn remove(&mut self, id: u64) -> Option<ClickCallback> {
         self.order.retain(|&k| k != id);
         self.callbacks.remove(&id)
@@ -123,15 +130,30 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     })
 }
 
+fn resolve_server_key(app: &App, requested: Option<&str>) -> ServerKey {
+    if let Some(raw) = requested {
+        let candidate = ServerKey::new(raw);
+        let known = candidate == ServerKey::sidecar()
+            || crate::servers::runtime::listed().iter().any(|s| s.key == candidate);
+        if known && !crate::servers::runtime::signed_out(&candidate) {
+            return candidate;
+        }
+    }
+    crate::servers::runtime::active(app).clone()
+}
+
 /// Carries out a queued `Notifications:Notify` request against `app`.
 pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
-    let server_key = match req.server.as_deref() {
-        Some(raw) => ServerKey::new(raw),
-        None => crate::servers::runtime::active(app).clone(),
-    };
+    let server_key = resolve_server_key(app, req.server.as_deref());
     if let Some(sid) = req.session.as_deref()
         && crate::session_menu::preferences::silenced(app, &server_key, sid)
     {
+        return;
+    }
+    // Check user notification preference BEFORE claiming dedup, playing sound, or posting.
+    let is_error = matches!(req.variant, spec::NotificationVariant::Error);
+    let allowed = if is_error { app.settings.notify.errors } else { app.settings.notify.agent };
+    if !allowed {
         return;
     }
     if let Some(dedup_id) = req.id.as_deref()
@@ -139,7 +161,6 @@ pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
     {
         return;
     }
-    let is_error = matches!(req.variant, spec::NotificationVariant::Error);
     if req.sound && app.persists() {
         let clip = if is_error {
             app.settings.sounds.errors.as_deref()
@@ -152,17 +173,23 @@ pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let window_id = app.window.id.clone();
         let registered = req.on_click.map(|func| {
-            let cb = ClickCallback { plugin_id: plugin.clone(), vm_id: req.vm_id, func };
+            let cb = ClickCallback {
+                plugin_id: plugin.clone(),
+                vm_id: req.vm_id,
+                window_id: (req.half_kind == plugin::Kind::Window).then(|| window_id.clone()),
+                func,
+            };
             let id = match req.half_kind {
                 plugin::Kind::Window => app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).insert(cb),
                 plugin::Kind::App => APP_CALLBACKS.with_borrow_mut(|s| s.insert(cb)),
             };
-            let prefix = match req.half_kind {
-                plugin::Kind::Window => "w",
-                plugin::Kind::App => "a",
+            let token = match req.half_kind {
+                plugin::Kind::Window => format!("w:{window_id}:{id}"),
+                plugin::Kind::App => format!("a:{id}"),
             };
-            (req.half_kind, id, format!("{prefix}:{id}"))
+            (req.half_kind, id, token)
         });
         let cb_ref = registered.as_ref().map(|(_, _, s)| s.as_str());
         let posted = crate::notifications::post_plugin_os(
@@ -178,21 +205,26 @@ pub fn deliver(app: &mut App, plugin: &Rc<str>, req: NotifyRequest) {
                 callback_id: cb_ref,
             },
         );
-        if !posted
-            && let Some((kind, id, _)) = registered
-        {
-            match kind {
-                plugin::Kind::Window => {
-                    app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).remove(id);
-                }
-                plugin::Kind::App => {
-                    APP_CALLBACKS.with_borrow_mut(|s| s.remove(id));
+        if !posted {
+            if let Some((kind, id, _)) = registered {
+                match kind {
+                    plugin::Kind::Window => {
+                        app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).remove(id);
+                    }
+                    plugin::Kind::App => {
+                        APP_CALLBACKS.with_borrow_mut(|s| s.remove(id));
+                    }
                 }
             }
+            // Fall back to an in-app toast when the window is focused or OS notifications are unavailable.
+            crate::status_toast::say(app, req.title, req.body);
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (req.title, req.body, req.on_click, req.half_kind, req.vm_id);
+    {
+        let _ = (req.on_click, req.half_kind, req.vm_id);
+        crate::status_toast::say(app, req.title, req.body);
+    }
 }
 
 fn claim_dedup(plugin: &str, dedup_id: &str) -> bool {
@@ -219,37 +251,35 @@ fn claim_dedup(plugin: &str, dedup_id: &str) -> bool {
 /// Invokes a registered plugin `onClick` callback after the user clicked its OS notification.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn on_clicked(app: &mut App, plugin_id: &str, callback_id: &str, tx: &mut Tx) {
-    let Some((prefix, raw_id)) = callback_id.split_once(':') else { return };
-    let Ok(id) = raw_id.parse::<u64>() else { return };
-    match prefix {
-        "w" => {
-            let Some(cb) = app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).remove(id) else { return };
-            if &*cb.plugin_id != plugin_id {
-                return;
-            }
-            let script_idx = app.plugins.list.iter().position(|pl| {
-                pl.half.id == cb.plugin_id && pl.running() && pl.script().and_then(|sc| sc.vm_id()) == cb.vm_id
-            });
-            if let Some(i) = script_idx {
-                crate::plugin_host::commands::spawn(app, i, &cb.func, (), tx);
-            }
+    if let Some(rest) = callback_id.strip_prefix("w:") {
+        let Some((win_id, raw_id)) = rest.rsplit_once(':') else { return };
+        if win_id != app.window.id {
+            return;
         }
-        "a" => {
-            let Some(cb) = APP_CALLBACKS.with_borrow_mut(|s| s.remove(id)) else { return };
-            if &*cb.plugin_id != plugin_id {
-                return;
-            }
-            crate::plugin_host::runtime::app_half::each(|a| {
-                if a.half.id == cb.plugin_id && a.script.vm_id() == cb.vm_id {
-                    cx::enter(app, || a.script.spawn_fn(&cb.func, (), Some(&mut *tx)).ok());
-                    Some(())
-                } else {
-                    None
-                }
-            });
+        let Ok(id) = raw_id.parse::<u64>() else { return };
+        let Some(cb) = app.kernel.slots.get_mut(&PLUGIN_NOTIFICATIONS).remove(id) else { return };
+        if &*cb.plugin_id != plugin_id || cb.window_id.as_deref() != Some(app.window.id.as_str()) {
+            return;
+        }
+        let script_idx = app.plugins.list.iter().position(|pl| {
+            pl.half.id == cb.plugin_id && pl.running() && pl.script().and_then(|sc| sc.vm_id()) == cb.vm_id
+        });
+        if let Some(i) = script_idx {
+            crate::plugin_host::commands::spawn(app, i, &cb.func, (), tx);
+        }
+    } else if let Some(raw_id) = callback_id.strip_prefix("a:") {
+        let Ok(id) = raw_id.parse::<u64>() else { return };
+        let Some(cb) = APP_CALLBACKS.with_borrow_mut(|s| s.remove(id)) else { return };
+        if &*cb.plugin_id != plugin_id {
+            return;
+        }
+        // Release the `HALVES` borrow BEFORE invoking Luau so re-entrant calls cannot panic.
+        if let Some(target) = crate::plugin_host::runtime::app_half::find(&cb.plugin_id)
+            && target.script.vm_id() == cb.vm_id
+        {
+            cx::enter(app, || target.script.spawn_fn(&cb.func, (), Some(&mut *tx)).ok());
             crate::plugin_host::bridge::requests::carry_out(app, tx);
         }
-        _ => {}
     }
 }
 

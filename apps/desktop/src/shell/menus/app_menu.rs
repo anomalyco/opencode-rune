@@ -182,7 +182,7 @@ const PLUGIN: &str = "app-menu-plugin-";
 /// The menu as it stands: a command's item is disabled while the command can't run. Plugins'
 /// items honor optional `after` placement hints or follow each submenu's own after a separator.
 fn menu(s: &App) -> Menu {
-    let plugin_items = crate::plugin_host::menubar_items();
+    let plugin_items = crate::plugin_host::menubar_items_in(Some(s));
     let menus = MENUS.iter().enumerate().map(|(m, (name, title, rows))| {
         let title = opencode_i18n::I18N.text(*title);
         let theirs: Vec<_> = plugin_items.iter().filter(|e| e.menu.eq_ignore_ascii_case(name)).collect();
@@ -196,6 +196,22 @@ fn menu(s: &App) -> Menu {
                 item = item.shortcut(crate::keymap::label(chord));
             }
             item
+        };
+        let place_after_plugin = |sub: &mut Menu, target_key: &str, placed: &mut [bool]| {
+            let mut queue = vec![target_key.to_owned()];
+            while let Some(cur) = queue.pop() {
+                for (idx, entry) in theirs.iter().enumerate() {
+                    if !placed[idx]
+                        && let Some(after) = entry.after.as_deref()
+                        && (after.eq_ignore_ascii_case(&cur)
+                            || cur.rsplit_once('.').is_some_and(|(_, short)| after.eq_ignore_ascii_case(short)))
+                    {
+                        placed[idx] = true;
+                        *sub = std::mem::replace(sub, Menu::new("")).item(make_plugin_item(entry));
+                        queue.push(entry.key.to_owned());
+                    }
+                }
+            }
         };
         let mut sub = Menu::new(title);
         for (r, row) in rows.iter().enumerate() {
@@ -211,16 +227,22 @@ fn menu(s: &App) -> Menu {
                         {
                             placed[idx] = true;
                             sub = sub.item(make_plugin_item(entry));
+                            place_after_plugin(&mut sub, entry.key, &mut placed);
                         }
                     }
                 }
             }
         }
-        let trailing: Vec<_> = theirs.iter().enumerate().filter(|(idx, _)| !placed[*idx]).map(|(_, e)| *e).collect();
-        if !trailing.is_empty() {
-            sub = sub.separator();
-            for entry in trailing {
+        let mut trailing_started = false;
+        for (idx, entry) in theirs.iter().enumerate() {
+            if !placed[idx] {
+                if !trailing_started {
+                    sub = sub.separator();
+                    trailing_started = true;
+                }
+                placed[idx] = true;
                 sub = sub.item(make_plugin_item(entry));
+                place_after_plugin(&mut sub, entry.key, &mut placed);
             }
         }
         (m, title, sub)

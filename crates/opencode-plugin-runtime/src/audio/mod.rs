@@ -12,8 +12,8 @@ mod playback;
 mod native;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{BTreeMap, HashMap};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
@@ -30,8 +30,8 @@ use playback::{PlaybackEvent, PlaybackState, SpeechEffect, SpeechEvent, SpeechSt
 pub use capture::{CaptureConfig, CaptureDeviceInfo, CaptureLevel};
 #[cfg(not(target_arch = "wasm32"))]
 use capture::{
-    ActiveCapture, CaptureEffect, CaptureEvent, CaptureState, list_input_devices,
-    pcm16_bytes_to_wav, run_capture_effect, start_platform_capture, step_capture,
+    ActiveCapture, CaptureEffect, CaptureEvent, CaptureState, PendingBuffers, encode_capture,
+    list_input_devices, pcm16_bytes_to_wav, run_capture_effect, start_platform_capture, step_capture,
 };
 #[cfg(target_arch = "wasm32")]
 use capture::{CaptureEvent, CaptureState, step_capture};
@@ -45,9 +45,7 @@ const MAX_SPEAK_BYTES: usize = 32 * 1024;
 /// Maximum in-memory audio payload accepted by `Audio:PlayBytesAsync` (32 MiB).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PLAY_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum unconsumed capture buffers retained per window before oldest eviction.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_PENDING_BUFFERS: usize = 8;
+
 
 /// Resolved source for `Audio:PlayFileAsync` and `Audio:PlayBytesAsync`.
 pub enum AudioSource {
@@ -86,7 +84,7 @@ pub struct Audio {
     #[cfg(not(target_arch = "wasm32"))]
     started_captures: StartedCaptures,
     #[cfg(not(target_arch = "wasm32"))]
-    pending_buffers: HashMap<u64, (String, Option<u64>, Vec<u8>)>,
+    pending_buffers: Arc<Mutex<PendingBuffers>>,
     #[cfg(not(target_arch = "wasm32"))]
     level_updates: Vec<CaptureLevel>,
 }
@@ -100,7 +98,7 @@ impl Drop for Audio {
             }
             run_playback_effect(step_playback(&mut self.playback, PlaybackEvent::StopAll));
             run_capture_effect(step_capture(&mut self.capture, CaptureEvent::StopAll));
-            self.pending_buffers.clear();
+            self.pending_buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 }
@@ -125,10 +123,13 @@ impl Audio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let speech = matches!(&self.speech, SpeechState::Speaking { plugin: p, .. } if p == plugin);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let play = matches!(
                 &self.playback,
                 PlaybackState::Playing { plugin: p, .. } | PlaybackState::Paused { plugin: p, .. } if p == plugin
             );
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let play = matches!(&self.playback, PlaybackState::Playing { plugin: p, .. } if p == plugin);
             let cap = matches!(
                 &self.capture,
                 CaptureState::Starting { plugin: p, .. }
@@ -214,6 +215,8 @@ impl Audio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let waker = self.waker.clone();
+            let slot = Arc::new(Mutex::new(Some(done)));
+            let worker_slot = slot.clone();
             if rune::task::spawn("plugin-audio-voices", move || {
                 let list = list_os_voices()
                     .into_iter()
@@ -225,13 +228,18 @@ impl Audio {
                         Data::Map(m)
                     })
                     .collect();
-                done.complete(Data::List(list));
+                if let Some(c) = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    c.complete(Data::List(list));
+                }
                 if let Some(w) = waker {
                     w();
                 }
             })
             .is_err()
-            {}
+                && let Some(c) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                c.complete(Data::List(Vec::new()));
+            }
         }
     }
 
@@ -287,7 +295,7 @@ impl Audio {
                         done.complete(Data::Bool(false));
                         return;
                     }
-                    ActiveClip::Preparing { volume, done: Some(done) }
+                    ActiveClip::Preparing { volume, paused: false, done: Some(done) }
                 }
                 AudioSource::Invalid(_) => unreachable!(),
             };
@@ -333,14 +341,18 @@ impl Audio {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if bytes.is_empty() || bytes.len() > MAX_PLAY_BYTES {
-                done.complete(Data::Bool(false));
-                return;
-            }
             let Some(kind) = parse_audio_mime(mime) else {
                 done.complete(Data::Bool(false));
                 return;
             };
+            let max_bytes = match kind {
+                MimeKind::Ext(_) => MAX_PLAY_BYTES,
+                MimeKind::Pcm16 { .. } => MAX_PLAY_BYTES.saturating_sub(44),
+            };
+            if bytes.is_empty() || bytes.len() > max_bytes {
+                done.complete(Data::Bool(false));
+                return;
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 self.next_id += 1;
@@ -367,7 +379,7 @@ impl Audio {
                 }
                 let eff = step_playback(
                     &mut self.playback,
-                    PlaybackEvent::Start { id, plugin: plugin.to_owned(), vm, clip: ActiveClip::Preparing { volume, done: Some(done) } },
+                    PlaybackEvent::Start { id, plugin: plugin.to_owned(), vm, clip: ActiveClip::Preparing { volume, paused: false, done: Some(done) } },
                 );
                 run_playback_effect(eff);
             }
@@ -455,6 +467,8 @@ impl Audio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let waker = self.waker.clone();
+            let slot = Arc::new(Mutex::new(Some(done)));
+            let worker_slot = slot.clone();
             if rune::task::spawn("plugin-audio-devices", move || {
                 let list = list_input_devices()
                     .into_iter()
@@ -466,13 +480,18 @@ impl Audio {
                         Data::Map(m)
                     })
                     .collect();
-                done.complete(Data::List(list));
+                if let Some(c) = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    c.complete(Data::List(list));
+                }
                 if let Some(w) = waker {
                     w();
                 }
             })
             .is_err()
-            {}
+                && let Some(c) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                c.complete(Data::List(Vec::new()));
+            }
         }
     }
 
@@ -499,6 +518,10 @@ impl Audio {
                     started_done: done,
                 },
             );
+            if matches!(eff, CaptureEffect::RejectStart(_)) {
+                run_capture_effect(eff);
+                return;
+            }
             run_capture_effect(eff);
             let started = self.started_captures.clone();
             let waker = self.waker.clone();
@@ -532,16 +555,29 @@ impl Audio {
         {
             let eff = step_capture(&mut self.capture, CaptureEvent::StopOwned { plugin: plugin.to_owned(), capture_id });
             match eff {
-                CaptureEffect::Encoded { bytes } => {
-                    if self.pending_buffers.len() >= MAX_PENDING_BUFFERS
-                        && let Some(&oldest) = self.pending_buffers.keys().min()
-                    {
-                        self.pending_buffers.remove(&oldest);
-                    }
+                CaptureEffect::Encode { samples, opts } => {
                     self.next_id += 1;
                     let token = self.next_id;
-                    self.pending_buffers.insert(token, (plugin.to_owned(), vm, bytes));
-                    done.complete(Data::Integer(token as i64));
+                    let buffers = self.pending_buffers.clone();
+                    let waker = self.waker.clone();
+                    let owner = plugin.to_owned();
+                    let done_slot = Arc::new(Mutex::new(Some(done)));
+                    let worker_done = done_slot.clone();
+                    if rune::task::spawn("plugin-audio-encode", move || {
+                        let bytes = encode_capture(&samples, &opts);
+                        buffers.lock().unwrap_or_else(|e| e.into_inner()).insert(token, owner, vm, bytes);
+                        if let Some(c) = worker_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            c.complete(Data::Integer(token as i64));
+                        }
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    })
+                    .is_err()
+                        && let Some(c) = done_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        c.complete(Data::Nil);
+                    }
                 }
                 other => {
                     run_capture_effect(other);
@@ -560,8 +596,7 @@ impl Audio {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let owned = self.pending_buffers.get(&token).is_some_and(|(p, _, _)| p == plugin);
-            owned.then(|| self.pending_buffers.remove(&token).map(|(_, _, b)| b)).flatten()
+            self.pending_buffers.lock().unwrap_or_else(|e| e.into_inner()).take(plugin, token)
         }
     }
 
@@ -616,7 +651,7 @@ impl Audio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             run_capture_effect(cap_eff);
-            self.pending_buffers.retain(|_, (p, vm, _)| !(p == plugin && *vm != keep_vm));
+            self.pending_buffers.lock().unwrap_or_else(|e| e.into_inner()).reap(plugin, keep_vm);
             self.level_updates.retain(|u| !(u.plugin == plugin && u.vm != keep_vm));
         }
         #[cfg(target_arch = "wasm32")]
@@ -656,7 +691,6 @@ impl Audio {
                         capture_id: *id,
                         level,
                     });
-                    changed = true;
                 }
                 if session.is_ended() {
                     auto_stop_id = Some(*id);
