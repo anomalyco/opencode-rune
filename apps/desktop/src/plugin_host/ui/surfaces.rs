@@ -53,9 +53,11 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     }
     let restore_failed = RestoreFailed(FAILED.replace(false));
     app.plugins.dark.set(p.dark);
+    let reduced_motion = *app.appearance_state.reduced_motion;
+    script.set_reduced_motion(reduced_motion);
     let reads = half.reads.borrow().get(surface).cloned().unwrap_or_default();
     let mut h = std::hash::DefaultHasher::new();
-    (half.surface_version(Some(script)), epoch(), p.theme, p.generation, p.dark, cx::stamp(app, &reads)).hash(&mut h);
+    (half.surface_version(Some(script)), epoch(), p.theme, p.generation, p.dark, reduced_motion, cx::stamp(app, &reads)).hash(&mut h);
     format!("{props:?}").hash(&mut h);
     let version = h.finish();
     let before = script.metrics().renders;
@@ -63,7 +65,13 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     let trace_args = crate::files::trace::on().then(|| format!("{props:?}"));
     let t0 = crate::files::trace::on().then(rune::time::Instant::now);
     let id = half.id.clone();
-    let (built, read) = cx::recording(|| cx::rendering_as(&id, || cx::enter(app, || script.render_fn::<App>(surface, version, p.dark, f, props))));
+    let (built, read) = cx::recording(|| {
+        cx::rendering_as(&id, || {
+            super::tooltip::with_surface(surface, || {
+                cx::enter(app, || script.render_fn::<App>(surface, version, p.dark, f, props))
+            })
+        })
+    });
     let failed = FAILED.get();
     drop(restore_failed);
     if failed && (chrome || settings_page) {
@@ -126,7 +134,7 @@ fn bench(app: &App, p: &Pal, script: &rune_luau::Script, surface: &str, f: &Func
     }
 }
 /// Each running plugin's contributions of one kind, with the plugin's index.
-fn each<'a, S: 'a, R>(app: &'a App, pick: impl Fn(&Contribs) -> Vec<R> + 'a) -> Vec<(usize, R)> {
+pub(super) fn each<'a, S: 'a, R>(app: &'a App, pick: impl Fn(&Contribs) -> Vec<R> + 'a) -> Vec<(usize, R)> {
     let _ = std::marker::PhantomData::<S>;
     app.plugins
         .listed()
@@ -137,7 +145,7 @@ fn each<'a, S: 'a, R>(app: &'a App, pick: impl Fn(&Contribs) -> Vec<R> + 'a) -> 
 /// Asks each dormant plugin among `found` (from [`each`]) to start: `now` at the next turn, for
 /// a surface that shows it, else in idle time. A dormant plugin's entries have no functions, so the
 /// surface draws without them meanwhile.
-fn want_asleep<R>(app: &App, found: &[(usize, R)], now: bool) {
+pub(super) fn want_asleep<R>(app: &App, found: &[(usize, R)], now: bool) {
     for (i, _) in found {
         let p = &app.plugins.list[*i];
         if !p.running() {
@@ -153,68 +161,10 @@ fn take<S: Clone>(list: &[Contrib<S>], f: &str) -> Vec<(&'static str, S, Option<
 
 // ---- Slots, titlebar, composer -----------------------------------------------------------------
 
-/// What plugins put in shell slot `name` (`window.bottom`, `session.header`) for session
-/// `session`.
-pub fn slot(app: &App, p: &Pal, name: &str, session: &str) -> Vec<El> {
-    slot_with(app, p, name, session, true, false)
-}
-
-/// [`slot`] as the session header draws it: `active` for the routed session, `compact` in a
-/// narrow header. In `order`.
-pub fn slot_with(app: &App, p: &Pal, name: &str, session: &str, active: bool, compact: bool) -> Vec<El> {
-    let directory = app.session(session).map_or("", |s| s.directory.as_str()).to_owned();
-    let found = each::<(), _>(app, |c| c.slots.iter().filter(|s| s.spec.at.as_str() == name).map(|s| (s.spec.clone(), s.f("render").cloned())).collect());
-    want_asleep(app, &found, true);
-    let mut all = found
-        .into_iter()
-        .filter_map(|(i, (spec, f))| {
-            let props = map([
-                ("sessionId", Data::String(session.to_owned())),
-                ("directory", Data::String(directory.clone())),
-                ("active", Data::Bool(active)),
-                ("compact", Data::Bool(compact)),
-                ("shown", Data::Bool(true)),
-            ]);
-            Some((spec.order.unwrap_or(0), render(app, p, i, &format!("slot:{name}:{}:{session}", spec.id), &f?, props)))
-        })
-        .collect::<Vec<_>>();
-    all.sort_by_key(|(order, _)| *order);
-    all.into_iter().map(|(_, el)| el).collect()
-}
-
-/// What plugins put in a side-panel New tab slot (`session.panel.new`, `session.panel.new.list`).
-pub fn new_tab_slot(
-    app: &App,
-    p: &Pal,
-    name: &str,
-    session: &str,
-    pane: &str,
-    width: f32,
-    focus_token: Option<u64>,
-) -> Vec<El> {
-    let directory = app.session(session).map_or("", |s| s.directory.as_str()).to_owned();
-    let found = each::<(), _>(app, |c| {
-        c.slots.iter().filter(|s| s.spec.at.as_str() == name).map(|s| (s.spec.clone(), s.f("render").cloned())).collect()
-    });
-    want_asleep(app, &found, true);
-    let mut all = found
-        .into_iter()
-        .filter_map(|(i, (spec, f))| {
-            let mut props = map([
-                ("sessionId", Data::String(session.to_owned())),
-                ("directory", Data::String(directory.clone())),
-                ("pane", Data::String(pane.to_owned())),
-                ("width", Data::Number(f64::from(width))),
-            ]);
-            if let (Some(tok), Data::Map(m)) = (focus_token, &mut props) {
-                m.insert("focusToken".into(), Data::Integer(tok as i64));
-            }
-            Some((spec.order.unwrap_or(0), render(app, p, i, &format!("slot:{name}:{}:{session}:{pane}", spec.id), &f?, props)))
-        })
-        .collect::<Vec<_>>();
-    all.sort_by_key(|(order, _)| *order);
-    all.into_iter().map(|(_, el)| el).collect()
-}
+pub use super::slots::{
+    draft_composer_after_slots, has_slot, home_main_slots, message_footer_slots, message_footer_version,
+    message_menu_slots, new_tab_slot, sidebar_section_slots, slot, slot_with, window_overlay_slots,
+};
 
 /// Titlebar items: each plugin's `show()` answer as a [`titlebar_pill`](super::titlebar_pill),
 /// in the titlebar or, `vertical`, the sidebar's footer.

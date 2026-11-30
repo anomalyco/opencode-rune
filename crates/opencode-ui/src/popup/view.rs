@@ -287,6 +287,18 @@ fn build<S: PopupHost + 'static>(
             }
         }
     }
+    if !nested && let Some(host) = s {
+        let extra = host.menu_footer(p, menu);
+        if !extra.is_empty() {
+            if !menu.entries.is_empty() {
+                let line = col().key("popup-sep-footer").py(2.0).mx(-MENU.inset).child(el().key("line").h(1.0).w_full().fill(p.border_muted));
+                list.other(line, 5.0);
+            }
+            for (idx, item) in extra.into_iter().enumerate() {
+                list.other(col().key(format!("popup-footer-{idx}")).w_full().child(item), MENU.row_h);
+            }
+        }
+    }
     let surface = popover::surface::<S>(p, MENU, &name(SURFACE, "popup-submenu"), menu.label.clone())
         .min_w(menu.min_w)
         .on_pointer_move_local(|s: &mut S, e: rune::PointerEvent, tx: &mut Tx| moved(s, [e.window_x, e.window_y], tx));

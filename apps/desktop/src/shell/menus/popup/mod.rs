@@ -63,6 +63,25 @@ impl opencode_ui::popup::PopupHost for App {
     fn over_modal(&self) -> bool {
         modal_open_below_popup(self)
     }
+
+    fn menu_footer(&self, p: &Pal, menu: &Menu) -> Vec<El> {
+        let Some(rest) = menu.tag_str().and_then(|t| t.strip_prefix("session.message:")) else {
+            return Vec::new();
+        };
+        let Some((session, message)) = rest.split_once(':') else {
+            return Vec::new();
+        };
+        let Some((role, text)) = context::message_role_and_text(self, session, message) else {
+            return Vec::new();
+        };
+        let info = session_view::timeline::MessageMenuInfo {
+            session_id: session,
+            message_id: message,
+            role,
+            text: &text,
+        };
+        <Self as session_view::TimelineHost>::message_menu_slots(self, p, &info)
+    }
 }
 
 /// Whether any Rune modal (`.modal` / `.modal_tx`) is currently mounted in an overlay layer below

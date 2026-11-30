@@ -12,6 +12,69 @@ use crate::popup::{Item, Menu};
 
 const COPY_SELECTION: &str = "selection-copy";
 const QUOTE_SELECTION: &str = "selection-quote";
+const PLUGIN_MSG_PREFIX: &str = "plugin-msg:";
+
+/// Resolves `(role, text)` for message `message_id` in `session` (transcript or pending inbox).
+pub(crate) fn message_role_and_text(s: &App, session: &str, message_id: &str) -> Option<(&'static str, String)> {
+    if let Some(t) = s.transcripts.get(session) {
+        for msg in &t.messages {
+            match msg {
+                opencode_kit::model::Message::User { id, text } if id == message_id => {
+                    return Some(("user", text.clone()));
+                }
+                opencode_kit::model::Message::Assistant(a) if a.id == message_id => {
+                    let body: Vec<&str> = a
+                        .parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            opencode_kit::model::Part::Text { text } => Some(text.trim()),
+                            _ => None,
+                        })
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    return Some(("assistant", body.join("\n\n")));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(item) = s.inboxes.get(session).and_then(|i| i.items.iter().find(|i| i.id == message_id)) {
+        return Some(("user", item.text.clone()));
+    }
+    None
+}
+
+/// Appends `session.message` plugin menu items and tags `menu` for `session.message.menu` slots.
+pub(crate) fn append_plugin_message_items(s: &App, session: &str, message_id: &str, mut menu: Menu) -> Menu {
+    menu = menu.tag(format!("session.message:{session}:{message_id}"));
+    let Some((role, text)) = message_role_and_text(s, session, message_id) else {
+        return menu;
+    };
+    let items = crate::plugin_host::commands::message_menu_items(s, session, message_id, role, &text);
+    if items.is_empty() {
+        return menu;
+    }
+    if !menu.is_empty() {
+        menu = menu.separator();
+    }
+    for item in items {
+        let mut entry = Item::new(format!("{PLUGIN_MSG_PREFIX}{}", item.key), item.title).enabled(item.enabled);
+        if let Some(icon) = item.icon {
+            entry = entry.icon(icon);
+        }
+        menu = menu.item(entry);
+    }
+    menu
+}
+
+/// Runs a picked `session.message` plugin menu item; returns `true` if `id` belonged to one.
+pub(crate) fn run_plugin_message_item(s: &mut App, session: &str, message_id: &str, id: &str, tx: &mut Tx) -> bool {
+    let Some(key) = id.strip_prefix(PLUGIN_MSG_PREFIX) else {
+        return false;
+    };
+    let (role, text) = message_role_and_text(s, session, message_id).unwrap_or(("assistant", String::new()));
+    crate::plugin_host::commands::run_message_menu_item(s, key, session, message_id, role, &text, tx)
+}
 
 /// The menu for a right-click on `at`, `None` when nothing there has items.
 pub fn menu(s: &App, at: &MenuAt) -> Option<Menu> {
@@ -39,8 +102,11 @@ pub fn menu(s: &App, at: &MenuAt) -> Option<Menu> {
         }
         let rest = if any { menu.clone().separator() } else { menu.clone() };
         if let Some(full) = crate::rewind::message_items(s, session, message, rest) {
-            return Some(full);
+            return Some(append_plugin_message_items(s, session, message, full));
         }
+        let with_plugins = append_plugin_message_items(s, session, message, menu);
+        let has_slot = crate::plugin_host::has_slot(s, opencode_plugin_spec::SlotName::SessionMessageMenu);
+        return (any || !with_plugins.is_empty() || has_slot).then_some(with_plugins);
     }
     any.then_some(menu)
 }
@@ -62,6 +128,7 @@ pub fn open(s: &mut App, at: MenuAt, press: PointerPress, tx: &mut Tx) {
 pub fn show(s: &mut App, at: MenuAt, anchor: PopupAnchor, drawn: bool, tx: &mut Tx) {
     let Some(menu) = menu(s, &at) else { return };
     let selected = at.message.as_deref().and_then(|m| crate::quote::selected_in(s, m));
+    let use_drawn = drawn || (at.message.is_some() && crate::plugin_host::has_slot(s, opencode_plugin_spec::SlotName::SessionMessageMenu));
     tx.instant();
     let pick: Pick = Box::new(move |s: &mut App, picked: Option<&str>, tx: &mut Tx| {
         let Some(id) = picked else { return };
@@ -88,12 +155,15 @@ pub fn show(s: &mut App, at: MenuAt, anchor: PopupAnchor, drawn: bool, tx: &mut 
                         if id=="outbox-retry" { crate::launch::network_available(s,tx); }
                         return;
                     }
+                    if run_plugin_message_item(s, sid, mid, id, tx) {
+                        return;
+                    }
                     crate::rewind::run_message_item(s, sid, mid, id, tx);
                 }
             }
         }
     });
-    if drawn {
+    if use_drawn {
         crate::popup::open_drawn(s, menu, anchor, tx, pick);
     } else {
         crate::popup::open(s, menu, anchor, tx, pick);

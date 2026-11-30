@@ -1,4 +1,4 @@
-# OpenCode plugin API reference (contract 1.13)
+# OpenCode plugin API reference (contract 1.14)
 
 > Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit. For a walkthrough, read [Writing a plugin](writing-a-plugin.md).
 
@@ -6,7 +6,7 @@ Contents: [Versioning](#versioning) · [Modules and globals](#modules-and-global
 
 ## Versioning
 
-Contract versions are `MAJOR.MINOR`. This is contract `1.13`.
+Contract versions are `MAJOR.MINOR`. This is contract `1.14`.
 
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
@@ -342,7 +342,9 @@ The running app. Halves: window, app.
 | `:Arg` | `(name: string) -> string?` | The value of command-line option `--name`. |
 | `:LogsDir` | `() -> string?` | The folder the app writes its logs to. |
 | `:DownloadsDir` | `() -> string?` | The folder the app saves downloads to. |
+| `:ReducedMotion` | `() -> boolean` | True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`. Since 1.14. |
 | `.LocaleChanged` | `Signal<string>` | Fires with the new interface language. |
+| `.ReducedMotionChanged` | `Signal<boolean>` | Fires when the effective reduced-motion preference changes. Since 1.14. |
 
 ### System
 
@@ -570,6 +572,7 @@ The plugin's own messages in the interface language, and numbers, dates and list
 | `ui.settingsList(props: UiSettingsListProps, rows: { UiNode }) -> UiNode` | control | [`UiSettingsListProps`](#uisettingslistprops) | A card of settings rows. |
 | `ui.flyoutRow(props: UiFlyoutRowProps) -> UiNode` | control | [`UiFlyoutRowProps`](#uiflyoutrowprops) | A popover row that opens a nested popover. |
 | `ui.dialogHeader(props: UiDialogHeaderProps) -> UiNode` | control | [`UiDialogHeaderProps`](#uidialogheaderprops) | The app's dialog header: title, description and close button. Its close button closes this plugin's dialog, as Esc does. |
+| `ui.tooltip(props: UiTooltipProps, children: { UiNode }) -> UiNode` | control | [`UiTooltipProps`](#uitooltipprops) | Wraps `children[1]` (trigger) and shows rich `UiNode` `children[2]` in a floating tooltip surface while hovered or while `open` is true. Since 1.14. |
 | `ui.markdown(props: UiMarkdownProps) -> UiNode` | native | [`UiMarkdownProps`](#uimarkdownprops) | Markdown, as the timeline draws a reply. |
 | `ui.virtualList(props: UiVirtualListProps) -> UiNode` | native | [`UiVirtualListProps`](#uivirtuallistprops) | A long list that builds only its visible rows. |
 | `ui.terminalSurface(props: UiTerminalSurfaceProps) -> UiNode` | native | [`UiTerminalSurfaceProps`](#uiterminalsurfaceprops) | A terminal. |
@@ -758,6 +761,7 @@ A host menu a menu item joins.
 | `"session.panel"` | The + menu before the side panel's tabs, and the New tab view. |
 | `"server.add"` | The Add server menu in Settings › Servers. |
 | `"server.row"` | The menu of each server row in Settings › Servers. `run` receives the row's server key. |
+| `"session.message"` | A timeline message's action and context menu. `when`, `enabled`, and `run` receive the message id (and optional context table `{ sessionId, messageId, role, text }`). Since 1.14. |
 
 ### MenubarMenu
 
@@ -785,6 +789,12 @@ A fixed place in the app's shell that a slot fills.
 | `"session.panel.end"` | The actions after the side panel's tabs. |
 | `"session.panel.new"` | The top of the side panel's New tab view, above its launchers. |
 | `"session.panel.new.list"` | Below the launchers of the side panel's New tab view, before Recently closed. |
+| `"home.main"` | Rendered in the Home view above the session list. Receives `{ server?, directory? }`. Since 1.14. |
+| `"new-session.composer.after"` | Rendered directly below the new-session (draft) composer. Receives `{ server?, directory? }`. Since 1.14. |
+| `"session.message.footer"` | Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`. Since 1.14. |
+| `"session.message.menu"` | Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`. Since 1.14. |
+| `"sidebar.section"` | Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`. Since 1.14. |
+| `"window.overlay"` | A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`. Since 1.14. |
 
 ### HostSettingsPage
 
@@ -1450,6 +1460,7 @@ What a render callback receives first. Render callbacks must not yield.
 
 | Member | Type | Description |
 |---|---|---|
+| `.reducedMotion` | `boolean` | True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`. Since 1.14. |
 | `:Memo` | `(key: string, version: MemoVersion, build: () -> UiNode?) -> UiNode?` | Returns the subtree `build` returns, and calls `build` again only when `version` changes. An unchanged frame costs no Luau call. Keep `key` unique within the render. |
 | `:Handler` | `(callback: (event: UiEvent) -> ()) -> UiHandler` | Wraps `callback` for an `on*` property. The handler runs as a coroutine, so it may call `Async` methods and `task.wait`. |
 
@@ -1975,6 +1986,20 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `hideClose` | `boolean?` | Leaves out the close button. |
 | `closeLabel` | `string?` | The close button's accessible name. Defaults to Close. |
 | `wrapTitle` | `boolean?` | Whether the title wraps across lines (breaking anywhere for long identifiers). Defaults to true; set false for short single-line dialog titles. Since 1.5. |
+
+### UiTooltipProps
+
+`ui.tooltip(props, { trigger, content })` props: wraps `trigger` and shows rich `UiNode` `content` in a floating tooltip surface while hovered or while `open` is true.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `side` | `Side?` | Where the tooltip shows relative to the trigger. Defaults to `bottom` (or `helpSide` when set). Since 1.14. |
+| `align` | `Align?` | Alignment along that side. Defaults to `center`. Since 1.14. |
+| `gap` | `number?` | Distance from the trigger in points. Defaults to 6. Since 1.14. |
+| `open` | `boolean?` | Keeps the rich tooltip open while true, regardless of pointer hover. Since 1.14. |
+| `disabled` | `boolean?` | Suppresses hover opening while true. Since 1.14. |
 
 ### UiMarkdownProps
 
@@ -3264,12 +3289,12 @@ An item of a host menu. Desktop's plugin API calls it `MenuItem`.
 | `keybind` | `string?` | `session.panel`: a published command id whose shortcut it shows. |
 | `description` | `string?` | `session.panel`: muted detail in launcher lists. |
 | `primary` | `boolean?` | `session.panel`: + runs this item directly. |
-| `when` | `((target: string) -> boolean)?` | `server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. |
+| `when` | `((target: string) -> boolean)?` | `server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. `session.message`: lists it only where it returns true for the message. |
 | `opened` | `((sessionId: string) -> boolean)?` | `session.panel`: what it opens is already in the session's strip, so the New tab view leaves it out. |
 | `detail` | `((sessionId: string) -> string?)?` | `session.panel`: muted detail for the session, instead of `description`. |
-| `enabled` | `((target: string) -> boolean)?` | `server.row`: shows it disabled while it returns false. |
+| `enabled` | `((target: string) -> boolean)?` | `server.row` and `session.message`: shows it disabled while it returns false. |
 | `hover` | `((sessionId: string) -> ())?` | `session.panel`: runs once when the pointer comes onto its row in the + menu or the New tab view, before any press: the moment to get ready for it, such as `Browser:Prepare`. |
-| `run` | `(target: string?) -> ()` | Runs it. `server.row` passes the row's server key. |
+| `run` | `(target: string?) -> ()` | Runs it. `server.row` passes the row's server key; `session.message` passes the message id. |
 
 ### MenubarItemSpec
 
@@ -3413,6 +3438,20 @@ What a slot's render receives.
 | `pane` | `string?` | New tab slots: the pane (`side`, `split`, or `bottom`). |
 | `width` | `number?` | New tab slots: the pane's available width in points. |
 | `focusToken` | `number?` | New tab slots: incremented when the user explicitly asked for this New tab, so its first field takes focus once. |
+| `server` | `string?` | Home, draft, sidebar, and overlay slots: the active server key. Since 1.14. |
+| `messageId` | `string?` | `session.message.footer` and `session.message.menu`: the message id. Since 1.14. |
+| `model` | `string?` | `session.message.footer`: the model id that produced the turn. Since 1.14. |
+| `provider` | `string?` | `session.message.footer`: the provider id that produced the turn. Since 1.14. |
+| `inputTokens` | `number?` | `session.message.footer`: input tokens consumed by the turn. Since 1.14. |
+| `outputTokens` | `number?` | `session.message.footer`: output tokens produced by the turn. Since 1.14. |
+| `reasoningTokens` | `number?` | `session.message.footer`: reasoning tokens produced by the turn. Since 1.14. |
+| `cacheReadTokens` | `number?` | `session.message.footer`: cache-read tokens for the turn. Since 1.14. |
+| `cacheWriteTokens` | `number?` | `session.message.footer`: cache-write tokens for the turn. Since 1.14. |
+| `cost` | `number?` | `session.message.footer`: total USD cost of the turn. Since 1.14. |
+| `steps` | `number?` | `session.message.footer`: number of assistant steps in the turn. Since 1.14. |
+| `completed` | `boolean?` | `session.message.footer`: true when the turn has finished. Since 1.14. |
+| `role` | `string?` | `session.message.menu`: the message role (`"user"` or `"assistant"`). Since 1.14. |
+| `text` | `string?` | `session.message.menu`: the message's plain text body. Since 1.14. |
 
 ### SlotSpec
 
