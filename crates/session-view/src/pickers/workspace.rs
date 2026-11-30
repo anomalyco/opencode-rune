@@ -456,7 +456,7 @@ pub(super) fn apply_workspace_grouping(pk: &Pickers, items: Vec<Item>) -> Vec<It
     let canonical = |id: &str| id.strip_prefix("console-").unwrap_or(id).to_owned();
     let direct: HashSet<String> = items
         .iter()
-        .filter(|it| !it.group.is_empty() && it.group != super::FAVORITES && it.group != super::RECENT && !group.provider_ids.contains(&it.group))
+        .filter(|it| !it.group.is_empty() && it.group != super::FAVORITES && it.group != super::RECENT && it.group != super::FREE && !group.provider_ids.contains(&it.group))
         .map(|it| canonical(&it.group))
         .collect();
     let mut order: Vec<String> = Vec::new();
