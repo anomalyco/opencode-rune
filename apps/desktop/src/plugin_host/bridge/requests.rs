@@ -17,8 +17,34 @@ pub fn carry_out(app: &mut App, tx: &mut Tx) {
     if asked.is_empty() {
         return;
     }
+    let mut dismiss_msg_popup = false;
     for (plugin, request) in asked {
+        if matches!(
+            request,
+            Request::ClosePopover
+                | Request::CopyText(_)
+                | Request::OpenDraft { .. }
+                | Request::NewDraft { .. }
+                | Request::OpenProject { .. }
+                | Request::Toast { .. }
+                | Request::OpenDialog { .. }
+                | Request::OpenPopover { .. }
+                | Request::RunCommand { .. }
+                | Request::OpenPanel { .. }
+                | Request::TogglePanel { .. }
+                | Request::OpenExternal(_)
+                | Request::Reveal(_)
+                | Request::OpenLink { .. }
+                | Request::OpenSettings(_)
+        ) {
+            dismiss_msg_popup = true;
+        }
         apply(app, &plugin, request, tx);
+    }
+    if dismiss_msg_popup
+        && app.popup.tag_str().is_some_and(|t| t.starts_with("session.message\0"))
+    {
+        crate::popup::dismiss(app, tx);
     }
     bump();
 }
@@ -216,6 +242,37 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         }
         Request::Reveal(path) => crate::open_in::reveal_abs(app, path),
         Request::CopyText(text) => tx.copy(text),
+        Request::ReadClipboardImage { done } => {
+            let done = RefCell::new(Some(done));
+            let plugin = plugin.clone();
+            tx.read_clipboard(move |app: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
+                let Some(done) = done.borrow_mut().take() else { return };
+                const MAX_CLIPBOARD_DECODED_BYTES: u64 = 64 << 20;
+                let still_running = app.plugins.find(&plugin).is_some_and(|i| app.plugins.list[i].running());
+                let result = match content.image().filter(|_| still_running) {
+                    Some(img) => {
+                        let (w, h) = img.size();
+                        let decoded_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+                        if w > 0 && h > 0 && decoded_bytes <= MAX_CLIPBOARD_DECODED_BYTES {
+                            let id = app.plugins.shared.images.borrow_mut().add(&plugin, img.png(), 0, 0);
+                            if id != 0 {
+                                services::map([
+                                    ("image", Data::Integer(i64::from(id))),
+                                    ("width", Data::Integer(i64::from(w))),
+                                    ("height", Data::Integer(i64::from(h))),
+                                ])
+                            } else {
+                                Data::Nil
+                            }
+                        } else {
+                            Data::Nil
+                        }
+                    }
+                    None => Data::Nil,
+                };
+                done.complete(result);
+            });
+        }
         // A muted session, or one under a muted root, shows nothing (`host-apis.tsx`'s notify).
         Request::Notify { session: Some(id), .. } if crate::session_menu::preferences::silenced(app, crate::servers::runtime::active(app), &id) => {}
         Request::Notify { title, body, .. } => app.toast_say(title, body),
@@ -227,12 +284,58 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                 }
             });
         }
+        Request::PickFile { options, multiple, done } => {
+            let done = RefCell::new(Some(done));
+            if multiple {
+                tx.open_files(options, move |_: &mut App, res, _: &mut Tx| {
+                    if let Some(done) = done.borrow_mut().take() {
+                        let out = match res {
+                            Ok(Some(paths)) if !paths.is_empty() => Data::List(
+                                paths.into_iter().map(|p| Data::String(p.to_string_lossy().into_owned())).collect(),
+                            ),
+                            _ => Data::Nil,
+                        };
+                        done.complete(out);
+                    }
+                });
+            } else {
+                tx.open_file(options, move |_: &mut App, res, _: &mut Tx| {
+                    if let Some(done) = done.borrow_mut().take() {
+                        let out = match res {
+                            Ok(Some(path)) => Data::List(vec![Data::String(path.to_string_lossy().into_owned())]),
+                            _ => Data::Nil,
+                        };
+                        done.complete(out);
+                    }
+                });
+            }
+        }
+        Request::PickDirectory { options, done } => {
+            let done = RefCell::new(Some(done));
+            tx.open_folder(options, move |_: &mut App, res, _: &mut Tx| {
+                if let Some(done) = done.borrow_mut().take() {
+                    let out = match res {
+                        Ok(Some(path)) => Data::String(path.to_string_lossy().into_owned()),
+                        _ => Data::Nil,
+                    };
+                    done.complete(out);
+                }
+            });
+        }
+        Request::EditorChanged(index) => crate::plugin_host::input_changed(app, plugin, index, tx),
         Request::Dev { name, value } => services::diag::apply(app, &name, value, tx),
         Request::ServersChanged => crate::plugin_host::servers_changed(app, tx),
         Request::SetModelBadges { vm, badges } => {
             app.plugins.set_model_badges(plugin, vm, badges);
             tx.instant();
         }
+        Request::OpenTab { server, session_id, draft_id, directory, focus } => {
+            services::tabs::apply_open(app, server, session_id, draft_id, directory, focus, tx);
+        }
+        Request::FocusTab(tab_id) => services::tabs::apply_focus(app, &tab_id, tx),
+        Request::CloseTab(tab_id) => services::tabs::apply_close(app, &tab_id, tx),
+        Request::MoveTab { tab_id, index } => services::tabs::apply_move(app, &tab_id, index, tx),
+        Request::PromptDialog(req) => crate::plugin_host::ui::prompt_dialog::open(app, req, tx),
         Request::Embed(action) => crate::plugin_host::native::embeds::apply_action(app, plugin, action, tx),
         Request::Window(action) => crate::plugin_host::aux_windows::apply_action(app, plugin, action, tx),
         Request::Redraw => {}

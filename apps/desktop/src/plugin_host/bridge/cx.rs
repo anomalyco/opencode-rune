@@ -84,15 +84,33 @@ pub enum Request {
     OpenExternal(String),
     Reveal(String),
     CopyText(String),
+    /// Reads an image from the OS/browser clipboard into the plugin's `Images` store (`Audio:ClipboardImageAsync`).
+    ReadClipboardImage { done: rune_luau::Completer },
     /// `session`: the notification's session, which a mute silences.
     Notify { title: String, body: String, session: Option<String> },
     Menu { anchor: String, menu: crate::popup::Menu, done: rune_luau::Completer },
+    /// Native file picker (`Workspace:PickFileAsync`).
+    PickFile { options: rune::FileDialogOptions, multiple: bool, done: rune_luau::Completer },
+    /// Native folder picker (`Workspace:PickDirectoryAsync`).
+    PickDirectory { options: rune::FileDialogOptions, done: rune_luau::Completer },
+    /// Programmatic editor mutation (`Insert`, `Undo`, `Redo`) that changed text.
+    EditorChanged(usize),
     /// A developer tool (`Diagnostics:Set`).
     Dev { name: String, value: rune_luau::Data },
     /// A server source's list changed: the app checks the health of servers that came up.
     ServersChanged,
     /// Replaces this plugin's inline model-picker badges (`Models:SetBadges`).
     SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool)> },
+    /// Opens or focuses a session or draft tab on any connected server (`Tabs:Open`).
+    OpenTab { server: opencode_kit::servers::ServerKey, session_id: Option<String>, draft_id: Option<String>, directory: Option<String>, focus: bool },
+    /// Focuses a tab by id (`Tabs:Focus`).
+    FocusTab(String),
+    /// Closes a tab by id (`Tabs:Close`).
+    CloseTab(String),
+    /// Moves a tab to 1-based `index` (`Tabs:Move`).
+    MoveTab { tab_id: String, index: i64 },
+    /// Opens a host confirm/alert/prompt/select modal (`Dialog:*Async`).
+    PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest),
     /// Mutation on a plugin-owned isolated web surface (`Embeds`).
     Embed(crate::plugin_host::native::embeds::EmbedAction),
     /// Mutation on a plugin-contributed floating / auxiliary window (`Windows`).
@@ -116,6 +134,24 @@ pub fn take_asked(app: &mut App) -> Vec<(Rc<str>, Request)> {
     std::mem::take(&mut *app.plugins.pending_requests.borrow_mut())
 }
 
+/// Drops queued requests for `plugin` when its VM stops or reloads, resolving any pending
+/// `PromptDialog` completers so coroutines do not hang or open modals after stop/reload.
+pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
+    let mut queue = app.plugins.pending_requests.borrow_mut();
+    let drained = std::mem::take(&mut *queue);
+    for (owner, req) in drained {
+        let drop_it = owner.as_ref() == plugin
+            && (!only_prompts || matches!(req, Request::PromptDialog(_)));
+        if drop_it {
+            if let Request::PromptDialog(dialog_req) = req {
+                dialog_req.cancel();
+            }
+        } else {
+            queue.push((owner, req));
+        }
+    }
+}
+
 /// Something a render read, whose change means the render must run again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Dep {
@@ -127,6 +163,8 @@ pub enum Dep {
     Models,
     Resource(Rc<str>, String),
     Store(Rc<str>, Rc<str>),
+    /// An ephemeral in-memory store value (`Store:Memory`).
+    MemoryStore(Rc<str>, Rc<str>),
     Editor(Rc<str>, usize),
     Popover(Rc<str>, String),
     /// Which row's list the plugin's open popover shows beside it.
@@ -135,6 +173,8 @@ pub enum Dep {
     Panel(Rc<str>, String),
     Narrow,
     Locale,
+    ReducedMotion,
+    Tooltip(String),
     Now,
     Server,
     /// The listed servers and their health.
@@ -189,10 +229,22 @@ pub enum Dep {
     AuxWindows(Rc<str>),
     /// Where a plugin's image stands (`Images:State`, `ui.image`).
     Image(Rc<str>, u32),
-    /// Whether a plugin's video (`ui.video`) can play, by its URL.
+    /// Whether a plugin's inline video (`ui.video` with `src`) can play, by its source string.
     Video(Rc<str>, String),
+    /// A managed plugin video handle's discrete playback state and metadata (`Video:State`, `ui.video`).
+    VideoHandle(Rc<str>, u32),
+    /// A managed plugin video handle's 4 Hz controls time tick (only read by `ui.video({ controls = true })`).
+    VideoControls(Rc<str>, u32),
     /// The active composer's visibility, workspace folder and selected model (`Composer`).
     Composer,
+    /// The active composer's text buffer (`Composer:Text`).
+    ComposerText,
+    /// The window's open tabs list, order, metadata, and active tab (`Tabs`).
+    Tabs,
+    /// Known sessions on a specific non-active connected server (`Sessions:Get`/`List`).
+    PeerSessions(opencode_kit::servers::ServerKey),
+    /// Known sessions across all connected servers (`Sessions:List({ server = "*" })`).
+    AllSessions,
 }
 
 /// Records that the running render read `dep`. Outside a recorded render it does nothing.
