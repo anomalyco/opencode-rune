@@ -5742,8 +5742,8 @@ export type EmbedCreateOptions = {
 
 --- Current state of an embedded web surface returned by `Embeds:State`.
 export type EmbedState = {
-    --- Embed lifecycle phase (`"loading"`, `"ready"`, `"error"`, `"unavailable"`, or `"closed"`).
-    status: string,
+    --- Embed lifecycle phase.
+    status: "loading" | "ready" | "error" | "unavailable" | "closed",
     --- Current document URL.
     url: string,
     --- Current document title.

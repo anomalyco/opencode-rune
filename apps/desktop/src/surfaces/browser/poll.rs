@@ -306,7 +306,7 @@ impl App {
         if self.workspace_panes.browser.host.tabs().is_empty() {
             return Vec::new();
         }
-        let mut visible: Vec<u64> = crate::plugin_host::native::embeds::active_tab_ids(self)
+        let mut visible: Vec<u64> = crate::plugin_host::native::embeds::active_mounted_tab_ids(self)
             .into_iter()
             .filter(|&id| self.workspace_panes.browser.host.tab(id).is_some())
             .collect();
@@ -605,9 +605,6 @@ impl App {
         self.tick_browser_residency();
         changed |= self.prune_browser_unseen();
         changed |= self.sync_browser_openers();
-        if changed {
-            crate::plugin_host::aux_windows::wake_open_windows(self);
-        }
         changed
     }
 }

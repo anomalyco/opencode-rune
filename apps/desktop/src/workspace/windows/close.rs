@@ -77,6 +77,7 @@ impl App {
                     self.window.hidden = true;
                     self.window.focused = false;
                     super::set_focused(&self.window.id, false);
+                    crate::plugin_host::aux_windows::hide_all(self);
                     self.sync_visible_browser_tabs();
                     app.hide();
                 }
@@ -98,6 +99,7 @@ impl App {
                 self.window.hidden = true;
                 self.window.focused = false;
                 super::set_focused(&self.window.id, false);
+                crate::plugin_host::aux_windows::hide_all(self);
                 self.sync_visible_browser_tabs();
                 app.hide();
             }
@@ -112,6 +114,7 @@ impl App {
         if let Some(app) = self.app_handle() {
             app.open();
         }
+        crate::plugin_host::aux_windows::show_all(self);
         true
     }
 

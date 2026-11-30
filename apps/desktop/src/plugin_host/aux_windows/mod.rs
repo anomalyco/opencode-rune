@@ -2,21 +2,23 @@
 //! owned by individual plugins (enabling Dynamic Island, floating status HUDs, and
 //! mini-windows such as `opencode-island`).
 
+mod dispatch;
 mod host;
 pub mod machine;
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use mlua::{FromLua, Lua, Table, Value};
+use mlua::{FromLua, Function, Lua, Table, Value};
 use opencode_plugin_spec as spec;
 use rune::{AppHandle, Tx, WindowHandle};
 use rune_luau::Data;
 
-pub use host::{AUX_HOST, aux_render_parent, forward_requests, is_aux, parent_app};
-pub use machine::{AuxWindowEffect, AuxWindowEvent, AuxWindowPhase};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::{aux_live_scale, aux_render_context, set_aux_focused_embed};
+pub use host::{AUX_HOST, forward_requests, is_aux, parent_app};
+pub use machine::{AuxWindowEffect, AuxWindowEvent, AuxWindowPhase, OpenRequest};
 use crate::App;
 use crate::palette::pal;
 use crate::plugin_host::commands;
@@ -32,68 +34,33 @@ pub enum WindowAction {
     SetTitle { id: String, title: String },
     SetAlwaysOnTop { id: String, always_on_top: bool },
     Focus { id: String },
-    Withdraw { id: String },
+    Withdraw { id: String, on_close: Option<Function> },
 }
 
 /// Runtime record for one plugin-contributed auxiliary window owned by a parent window.
 pub struct AuxEntry {
     pub vm_id: Option<u64>,
     pub phase: AuxWindowPhase,
-    pub mailbox_key: u64,
     pub generation: u64,
     pub last_render_stamp: u64,
     pub os_handle: Option<WindowHandle>,
     pub app_handle: Option<AppHandle<App>>,
+    /// Captured `onClose` callback when `Contribution:Withdraw()` removed the contribution
+    /// before the OS window finished closing.
+    pub pending_on_close: Option<Function>,
+    /// True when withdrawn via `Contribution:Withdraw()` so the entry is removed once closed.
+    pub withdrawn: bool,
 }
 
 /// Kernel slot on the parent window managing all open/tracked auxiliary plugin windows
 /// (zero fields added to `struct App`).
 #[derive(Default)]
 pub struct AuxWindowManager {
-    pub next_mailbox: u64,
     pub entries: BTreeMap<(Rc<str>, String), AuxEntry>,
-}
-
-impl AuxWindowManager {
-    fn alloc_mailbox(&mut self) -> u64 {
-        self.next_mailbox += 1;
-        self.next_mailbox
-    }
 }
 
 /// Per-parent-window kernel state slot for auxiliary plugin windows.
 pub static AUX_MANAGER: opencode_kernel::Slot<AuxWindowManager> = opencode_kernel::Slot::new();
-
-/// Lightweight read-only mirror for queries (`Windows:IsOpen`, `Windows:List`) made from
-/// callbacks running inside an auxiliary window itself.
-#[derive(Clone, Debug)]
-struct AuxMirrorEntry {
-    title: String,
-    open: bool,
-    focused: bool,
-}
-
-thread_local! {
-    static MIRROR: RefCell<BTreeMap<(String, String), AuxMirrorEntry>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-fn update_mirror(plugin: &str, id: &str, title: String, open: bool, focused: bool) {
-    MIRROR.with(|m| {
-        m.borrow_mut().insert((plugin.to_owned(), id.to_owned()), AuxMirrorEntry { title, open, focused });
-    });
-}
-
-fn remove_mirror(plugin: &str, id: &str) {
-    MIRROR.with(|m| {
-        m.borrow_mut().remove(&(plugin.to_owned(), id.to_owned()));
-    });
-}
-
-fn clear_plugin_mirror(plugin: &str) {
-    MIRROR.with(|m| {
-        m.borrow_mut().retain(|(p, _), _| p != plugin);
-    });
-}
 
 /// Builds the `Windows` Luau service table for VM `vmx`.
 pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
@@ -119,18 +86,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     method(lua, t, "IsOpen", move |_, id: String| {
         cx::read(Dep::AuxWindow(p_is_open.clone(), id.clone()));
         with_app("Windows:IsOpen", |app| {
-            if host::is_aux(app) {
-                return Ok(MIRROR.with(|m| {
-                    m.borrow()
-                        .get(&(p_is_open.to_string(), id.clone()))
-                        .is_some_and(|e| e.open)
-                }));
-            }
-            let mgr = app.kernel.slots.get(&AUX_MANAGER);
-            Ok(mgr
-                .entries
-                .get(&(p_is_open.clone(), id))
-                .is_some_and(|e| e.phase.is_open()))
+            Ok(is_open_in(app, &p_is_open, &id))
         })
     })?;
     let p_title = plugin.clone();
@@ -152,23 +108,9 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     method(lua, t, "List", move |lua, ()| {
         cx::read(Dep::AuxWindows(p_list.clone()));
         let items: Vec<Data> = with_app("Windows:List", |app| {
-            if host::is_aux(app) {
-                return Ok(MIRROR.with(|m| {
-                    m.borrow()
-                        .iter()
-                        .filter(|((p, _), _)| p == &*p_list)
-                        .map(|((_, id), e)| {
-                            map([
-                                ("id", Data::String(id.clone())),
-                                ("title", Data::String(e.title.clone())),
-                                ("open", Data::Bool(e.open)),
-                                ("focused", Data::Bool(e.focused)),
-                            ])
-                        })
-                        .collect()
-                }));
-            }
-            let mgr = app.kernel.slots.get(&AUX_MANAGER);
+            let Some(mgr) = app.kernel.slots.try_get(&AUX_MANAGER) else {
+                return Ok(Vec::new());
+            };
             let Some(half) = app.plugins.half(&p_list) else {
                 return Ok(Vec::new());
             };
@@ -198,6 +140,16 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     lazy_signals(lua, vmx, t, "Windows", &["Changed"])
 }
 
+/// Whether plugin `plugin`'s auxiliary window `id` is currently open in `app`.
+pub fn is_open_in(app: &App, plugin: &str, id: &str) -> bool {
+    let key = (Rc::<str>::from(plugin), id.to_owned());
+    app.kernel
+        .slots
+        .try_get(&AUX_MANAGER)
+        .and_then(|m| m.entries.get(&key))
+        .is_some_and(|e| e.phase.is_open())
+}
+
 /// Applies a queued `WindowAction` from plugin `plugin` onto the owning parent `app`.
 pub fn apply_action(app: &mut App, plugin: &Rc<str>, action: WindowAction, tx: &mut Tx) {
     match action {
@@ -208,9 +160,25 @@ pub fn apply_action(app: &mut App, plugin: &Rc<str>, action: WindowAction, tx: &
             handle_event(app, plugin, &id, AuxWindowEvent::SetAlwaysOnTop(always_on_top), tx);
         }
         WindowAction::Focus { id } => handle_event(app, plugin, &id, AuxWindowEvent::RequestFocus, tx),
-        WindowAction::Withdraw { id } => {
-            handle_event(app, plugin, &id, AuxWindowEvent::RequestClose, tx);
-            remove_mirror(plugin, &id);
+        WindowAction::Withdraw { id, on_close } => {
+            let key = (plugin.clone(), id.clone());
+            let was_open = {
+                let mgr = app.kernel.slots.get_mut(&AUX_MANAGER);
+                if let Some(entry) = mgr.entries.get_mut(&key) {
+                    entry.withdrawn = true;
+                    if on_close.is_some() {
+                        entry.pending_on_close = on_close;
+                    }
+                    entry.phase.is_open() || matches!(entry.phase, AuxWindowPhase::Closing { .. })
+                } else {
+                    false
+                }
+            };
+            if was_open {
+                handle_event(app, plugin, &id, AuxWindowEvent::RequestClose, tx);
+            } else {
+                app.kernel.slots.get_mut(&AUX_MANAGER).entries.remove(&key);
+            }
         }
     }
 }
@@ -234,38 +202,31 @@ fn open_window(app: &mut App, plugin: &Rc<str>, id: &str, opts: spec::WindowOpen
     let Some((_, vm_id, spec)) = find_window_spec(app, plugin, id) else {
         return;
     };
-    let title = opts.title.unwrap_or_else(|| spec.title.clone());
-    let width = opts.width.unwrap_or(spec.width).clamp(64.0, 4096.0) as f32;
-    let height = opts.height.unwrap_or(spec.height).clamp(24.0, 4096.0) as f32;
-    let always_on_top = opts.always_on_top.or(spec.always_on_top).unwrap_or(false);
+    let req = OpenRequest {
+        title: opts.title.unwrap_or_else(|| spec.title.clone()),
+        always_on_top: opts.always_on_top.or(spec.always_on_top).unwrap_or(false),
+        x: opts.x,
+        y: opts.y,
+        width: opts.width.unwrap_or(spec.width).clamp(64.0, 4096.0) as f32,
+        height: opts.height.unwrap_or(spec.height).clamp(24.0, 4096.0) as f32,
+    };
     let key = (plugin.clone(), id.to_owned());
     {
         let mgr = app.kernel.slots.get_mut(&AUX_MANAGER);
-        if !mgr.entries.contains_key(&key) {
-            let mailbox_key = mgr.alloc_mailbox();
-            mgr.entries.insert(
-                key.clone(),
-                AuxEntry {
-                    vm_id,
-                    phase: AuxWindowPhase::Closed,
-                    mailbox_key,
-                    generation: 0,
-                    last_render_stamp: 0,
-                    os_handle: None,
-                    app_handle: None,
-                },
-            );
-        } else if let Some(entry) = mgr.entries.get_mut(&key) {
-            entry.vm_id = vm_id;
-        }
+        let entry = mgr.entries.entry(key).or_insert_with(|| AuxEntry {
+            vm_id,
+            phase: AuxWindowPhase::Closed,
+            generation: 0,
+            last_render_stamp: 0,
+            os_handle: None,
+            app_handle: None,
+            pending_on_close: None,
+            withdrawn: false,
+        });
+        entry.vm_id = vm_id;
+        entry.withdrawn = false;
     }
-    handle_event(
-        app,
-        plugin,
-        id,
-        AuxWindowEvent::Open { title, always_on_top, x: opts.x, y: opts.y, width, height },
-        tx,
-    );
+    handle_event(app, plugin, id, AuxWindowEvent::Open(req), tx);
 }
 
 /// Steps one auxiliary window's explicit state machine and executes emitted effects.
@@ -276,21 +237,38 @@ pub(super) fn handle_event(app: &mut App, plugin: &str, id: &str, event: AuxWind
         let Some(entry) = mgr.entries.get_mut(&key) else {
             return;
         };
-        let eff = machine::step(&mut entry.phase, event);
-        let title = entry.phase.title().unwrap_or_default().to_owned();
-        update_mirror(plugin, id, title, entry.phase.is_open(), entry.phase.is_focused());
-        eff
+        machine::step(&mut entry.phase, event)
     };
     run_effects(app, plugin, id, effects, tx);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn on_os_created(app: &mut App, plugin: &str, id: &str, native: WindowHandle, tx: &mut Tx) {
+pub(super) fn on_os_created(
+    app: &mut App,
+    plugin: &str,
+    id: &str,
+    mailbox_key: u64,
+    native: WindowHandle,
+    tx: &mut Tx,
+) {
     let key = (Rc::<str>::from(plugin), id.to_owned());
+    let matches_opening = app
+        .kernel
+        .slots
+        .get(&AUX_MANAGER)
+        .entries
+        .get(&key)
+        .is_some_and(|e| matches!(e.phase, AuxWindowPhase::Opening { mailbox_key: cur, .. } if cur == mailbox_key));
+    if !matches_opening {
+        // Close arrived while Opening (or window was superseded/reaped): tear down the orphan.
+        native.close();
+        handle_event(app, plugin, id, AuxWindowEvent::Closed { mailbox_key }, tx);
+        return;
+    }
     if let Some(entry) = app.kernel.slots.get_mut(&AUX_MANAGER).entries.get_mut(&key) {
         entry.os_handle = Some(native);
     }
-    handle_event(app, plugin, id, AuxWindowEvent::Created, tx);
+    handle_event(app, plugin, id, AuxWindowEvent::Created { mailbox_key }, tx);
 }
 
 fn run_effects(app: &mut App, plugin: &str, id: &str, effects: Vec<AuxWindowEffect>, tx: &mut Tx) {
@@ -298,8 +276,8 @@ fn run_effects(app: &mut App, plugin: &str, id: &str, effects: Vec<AuxWindowEffe
     let mut changed = false;
     for effect in effects {
         match effect {
-            AuxWindowEffect::SpawnWindow { title, always_on_top, x, y, width, height } => {
-                spawn_for_entry(app, plugin, id, title, always_on_top, x, y, width, height, tx);
+            AuxWindowEffect::SpawnWindow { mailbox_key, req } => {
+                spawn_for_entry(app, plugin, id, mailbox_key, req, tx);
                 changed = true;
             }
             AuxWindowEffect::ApplyTitle(title) => {
@@ -329,33 +307,47 @@ fn run_effects(app: &mut App, plugin: &str, id: &str, effects: Vec<AuxWindowEffe
                     app_h.focus();
                 }
             }
-            AuxWindowEffect::CloseOsWindow => {
+            AuxWindowEffect::CloseOsWindow { mailbox_key } => {
+                clear_embed_aux_wakers(app, plugin, id);
+                host::clear_mailbox(mailbox_key);
                 let handles = app
                     .kernel
                     .slots
                     .get_mut(&AUX_MANAGER)
                     .entries
                     .get_mut(&key)
-                    .map(|e| (e.os_handle.take(), e.app_handle.take(), e.mailbox_key));
-                if let Some((os_h, app_h, mailbox_key)) = handles {
-                    host::clear_mailbox(mailbox_key);
+                    .map(|e| (e.os_handle.take(), e.app_handle.take()));
+                if let Some((os_h, app_h)) = handles {
                     if let Some(app_h) = app_h {
                         app_h.close();
                     } else if let Some(os_h) = os_h {
                         os_h.close();
                     } else {
-                        // No OS window (wasm32 or headless): settle immediately.
-                        handle_event(app, plugin, id, AuxWindowEvent::Closed, tx);
+                        handle_event(app, plugin, id, AuxWindowEvent::Closed { mailbox_key }, tx);
                     }
                 }
             }
-            AuxWindowEffect::FireOnClose => {
-                if let Some(entry) = app.kernel.slots.get_mut(&AUX_MANAGER).entries.get_mut(&key) {
-                    entry.os_handle = None;
-                    entry.app_handle = None;
-                    host::clear_mailbox(entry.mailbox_key);
+            AuxWindowEffect::FireOnClose { mailbox_key } => {
+                clear_embed_aux_wakers(app, plugin, id);
+                host::clear_mailbox(mailbox_key);
+                let (captured_cb, should_remove) = app
+                    .kernel
+                    .slots
+                    .get_mut(&AUX_MANAGER)
+                    .entries
+                    .get_mut(&key)
+                    .map(|e| {
+                        if e.phase.mailbox_key() != Some(mailbox_key) {
+                            e.os_handle = None;
+                            e.app_handle = None;
+                        }
+                        (e.pending_on_close.take(), e.withdrawn && matches!(e.phase, AuxWindowPhase::Closed))
+                    })
+                    .unwrap_or((None, false));
+                fire_on_close(app, plugin, id, captured_cb, tx);
+                if should_remove {
+                    app.kernel.slots.get_mut(&AUX_MANAGER).entries.remove(&key);
                 }
-                fire_on_close(app, plugin, id, tx);
             }
             AuxWindowEffect::EmitChanged => {
                 changed = true;
@@ -368,51 +360,68 @@ fn run_effects(app: &mut App, plugin: &str, id: &str, effects: Vec<AuxWindowEffe
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn clear_embed_aux_wakers(app: &mut App, plugin: &str, id: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let surface_key = (Rc::<str>::from(plugin), format!("window:{id}"));
+        let tabs = app
+            .kernel
+            .slots
+            .get(&crate::plugin_host::native::embeds::EMBEDS)
+            .surface_embeds
+            .borrow_mut()
+            .remove(&surface_key)
+            .unwrap_or_default();
+        for tid in tabs {
+            app.workspace_panes.browser.host.set_tab_aux_waker(tid, None);
+        }
+        app.sync_visible_browser_tabs();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, plugin, id);
+}
+
 fn spawn_for_entry(
     app: &mut App,
     plugin: &str,
     id: &str,
-    title: String,
-    always_on_top: bool,
-    x: Option<f64>,
-    y: Option<f64>,
-    width: f32,
-    height: f32,
+    mailbox_key: u64,
+    req: OpenRequest,
     tx: &mut Tx,
 ) {
     let Some((_, _, spec)) = find_window_spec(app, plugin, id) else {
         return;
     };
     let key = (Rc::<str>::from(plugin), id.to_owned());
-    // Render the first frame before opening the OS window so frame 0 has content ready.
-    render_entry(app, plugin, id, true);
-    let (mailbox_key, generation) = {
-        let Some(entry) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key) else {
-            return;
-        };
-        (entry.mailbox_key, entry.generation)
-    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         if !crate::headless()
             && let Some(parent_handle) = app.app_handle()
         {
+            // Render initial content before opening so frame 0 paints immediately.
+            render_entry(app, plugin, id, true);
+            let generation = app
+                .kernel
+                .slots
+                .get(&AUX_MANAGER)
+                .entries
+                .get(&key)
+                .map_or(1, |e| e.generation);
             let (os_h, app_h) = host::spawn_os_window(host::SpawnParams {
                 mailbox_key,
                 parent_app: parent_handle,
                 plugin_id: plugin.to_owned(),
                 window_id: id.to_owned(),
-                title,
-                width,
-                height,
+                title: req.title,
+                width: req.width,
+                height: req.height,
                 min_width: spec.min_width.map(|v| v as f32),
                 min_height: spec.min_height.map(|v| v as f32),
                 resizable: spec.resizable.unwrap_or(true),
-                always_on_top,
+                always_on_top: req.always_on_top,
                 frameless: spec.frameless.unwrap_or(false),
                 transparent: spec.transparent.unwrap_or(false),
-                position: x.zip(y),
+                position: req.x.zip(req.y),
                 theme: app.settings.theme.clone(),
                 scheme: app.settings.scheme,
                 generation,
@@ -421,26 +430,55 @@ fn spawn_for_entry(
                 entry.os_handle = Some(os_h);
                 entry.app_handle = Some(app_h);
             }
+            // Attach the aux window waker to any ui.embed rendered during frame 0.
+            attach_embed_aux_wakers(app, plugin, id);
             return;
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (title, always_on_top, x, y, width, height, spec, mailbox_key, generation);
-    // Headless or wasm32: mark logically open without spawning a native OS window.
-    handle_event(app, plugin, id, AuxWindowEvent::Created, tx);
+    let _ = (req, spec, key);
+    render_entry(app, plugin, id, true);
+    handle_event(app, plugin, id, AuxWindowEvent::Created { mailbox_key }, tx);
 }
 
-fn fire_on_close(app: &mut App, plugin: &str, id: &str, tx: &mut Tx) {
+#[cfg(not(target_arch = "wasm32"))]
+fn attach_embed_aux_wakers(app: &mut App, plugin: &str, id: &str) {
+    let key = (Rc::<str>::from(plugin), id.to_owned());
+    let Some(app_h) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| e.app_handle.clone()) else {
+        return;
+    };
+    let surface_key = (Rc::<str>::from(plugin), format!("window:{id}"));
+    let tabs = app
+        .kernel
+        .slots
+        .get(&crate::plugin_host::native::embeds::EMBEDS)
+        .surface_embeds
+        .borrow()
+        .get(&surface_key)
+        .cloned()
+        .unwrap_or_default();
+    if tabs.is_empty() {
+        return;
+    }
+    let waker: rune::Waker = std::sync::Arc::new(move || app_h.wake());
+    for tid in tabs {
+        app.workspace_panes.browser.host.set_tab_aux_waker(tid, Some(waker.clone()));
+    }
+}
+
+fn fire_on_close(app: &mut App, plugin: &str, id: &str, captured: Option<Function>, tx: &mut Tx) {
     let found = app.plugins.running().find_map(|(i, p)| {
         (&*p.half.id == plugin).then(|| {
-            p.half
-                .contribs
-                .borrow()
-                .windows
-                .iter()
-                .find(|c| c.spec.id == id)
-                .and_then(|c| c.f("onClose").cloned())
-                .map(|f| (i, f))
+            let f = captured.clone().or_else(|| {
+                p.half
+                    .contribs
+                    .borrow()
+                    .windows
+                    .iter()
+                    .find(|c| c.spec.id == id)
+                    .and_then(|c| c.f("onClose").cloned())
+            })?;
+            Some((i, f))
         })
         .flatten()
     });
@@ -449,9 +487,17 @@ fn fire_on_close(app: &mut App, plugin: &str, id: &str, tx: &mut Tx) {
     }
 }
 
+fn effective_dark(app: &App) -> bool {
+    match app.settings.scheme {
+        crate::settings::Scheme::Dark => true,
+        crate::settings::Scheme::Light => false,
+        crate::settings::Scheme::System => app.plugins.dark.get(),
+    }
+}
+
 /// Re-renders one open auxiliary window when `force` is true or its render inputs changed.
 fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
-    let Some((i, _, spec)) = find_window_spec(app, plugin, id) else {
+    let Some((i, Some(vm_id), spec)) = find_window_spec(app, plugin, id) else {
         return false;
     };
     let render_fn = app.plugins.list[i]
@@ -471,12 +517,15 @@ fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
         let Some(entry) = mgr.entries.get(&key) else {
             return false;
         };
+        let Some(mkey) = entry.phase.mailbox_key() else {
+            return false;
+        };
         if !entry.phase.is_open() {
             return false;
         }
         let (w, h) = entry.phase.size().unwrap_or((spec.width as f32, spec.height as f32));
         (
-            entry.mailbox_key,
+            mkey,
             entry.phase.title().unwrap_or(&spec.title).to_owned(),
             entry.phase.is_focused(),
             w,
@@ -485,8 +534,7 @@ fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
             entry.app_handle.clone(),
         )
     };
-    let dark = app.plugins.dark.get();
-    let p = *pal(dark);
+    let p = *pal(effective_dark(app));
     let surface_key = format!("window:{id}");
     let reads = app.plugins.list[i]
         .half
@@ -498,7 +546,6 @@ fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
     let mut h = std::hash::DefaultHasher::new();
     (
         app.plugins.list[i].half.surface_version(app.plugins.list[i].script()),
-        crate::plugin_host::epoch(),
         p.theme,
         p.generation,
         p.dark,
@@ -521,8 +568,18 @@ fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
         ("height", Data::Number(f64::from(height))),
     ]);
     let parent_handle = app.app_handle();
-    let built = host::with_aux_render_parent(parent_handle, || {
-        surfaces::render(app, &p, i, &surface_key, &render_fn, props)
+    let aux_waker: Option<rune::Waker> = app_handle.as_ref().map(|h| {
+        let h = h.clone();
+        std::sync::Arc::new(move || h.wake()) as rune::Waker
+    });
+    let render_ctx = parent_handle.clone().map(|ph| (ph, aux_waker));
+    let built = host::with_aux_render_context(render_ctx, || {
+        let Some(script) = app.plugins.list[i].adopted_script() else {
+            return rune::el();
+        };
+        dispatch::with_ui_trampoline(script, Rc::from(plugin), vm_id, mailbox_key, parent_handle, || {
+            surfaces::render(app, &p, i, &surface_key, &render_fn, props)
+        })
     });
     let generation = {
         let mgr = app.kernel.slots.get_mut(&AUX_MANAGER);
@@ -540,7 +597,7 @@ fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
         app_h.update(move |aux: &mut App, tx: &mut Tx| {
             aux.settings.theme = theme;
             aux.settings.scheme = scheme;
-            if let Some(cfg) = aux.kernel.slots.get_mut(&AUX_HOST).config.as_mut() {
+            if let Some(cfg) = aux.kernel.slots.try_get_mut(&AUX_HOST).and_then(|s| s.config.as_mut()) {
                 cfg.generation = generation;
             }
             tx.instant();
@@ -549,10 +606,20 @@ fn render_entry(app: &mut App, plugin: &str, id: &str, force: bool) -> bool {
     true
 }
 
-/// Forces a fresh render for one open auxiliary window (for example after a DPI/theme memo miss).
+/// Forces a fresh render for one open auxiliary window when `mailbox_key` matches.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn force_rerender(app: &mut App, plugin: &str, id: &str, _tx: &mut Tx) {
-    let _ = render_entry(app, plugin, id, true);
+pub(super) fn force_rerender(app: &mut App, plugin: &str, id: &str, mailbox_key: u64, _tx: &mut Tx) {
+    let key = (Rc::<str>::from(plugin), id.to_owned());
+    let live = app
+        .kernel
+        .slots
+        .get(&AUX_MANAGER)
+        .entries
+        .get(&key)
+        .is_some_and(|e| e.phase.mailbox_key() == Some(mailbox_key) && e.phase.is_open());
+    if live {
+        let _ = render_entry(app, plugin, id, true);
+    }
 }
 
 /// Re-renders every open auxiliary window whose plugin state, theme, or props moved.
@@ -576,19 +643,29 @@ pub fn sync_renders(app: &mut App, _tx: &mut Tx) -> bool {
     changed
 }
 
-/// Wakes open auxiliary windows when live embedded surfaces paint new frames.
-pub fn wake_open_windows(app: &App) {
+/// Hides every open auxiliary window when the parent window hides on macOS (`CloseWindow::Hide`).
+pub fn hide_all(app: &App) {
     for entry in app.kernel.slots.get(&AUX_MANAGER).entries.values() {
         if entry.phase.is_open()
             && let Some(app_h) = &entry.app_handle
         {
-            app_h.wake();
+            app_h.hide();
         }
     }
 }
 
-/// Closes every auxiliary window owned by `plugin_id` whose VM differs from `keep_vm`
-/// (called on plugin dispose, disable, or hot-reload).
+/// Restores every open auxiliary window when the parent window reveals on macOS.
+pub fn show_all(app: &App) {
+    for entry in app.kernel.slots.get(&AUX_MANAGER).entries.values() {
+        if entry.phase.is_open()
+            && let Some(app_h) = &entry.app_handle
+        {
+            app_h.show();
+        }
+    }
+}
+
+/// Closes every auxiliary window owned by `plugin_id` whose VM differs from `keep_vm` (or all when `None`).
 pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
     let gone: Vec<(Rc<str>, String)> = app
         .kernel
@@ -596,24 +673,24 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
         .get(&AUX_MANAGER)
         .entries
         .iter()
-        .filter(|((p, _), e)| &**p == plugin_id && e.vm_id != keep_vm)
+        .filter(|((p, _), e)| &**p == plugin_id && (keep_vm.is_none() || e.vm_id != keep_vm))
         .map(|(k, _)| k.clone())
         .collect();
     if gone.is_empty() {
         return;
     }
     for key in gone {
+        clear_embed_aux_wakers(app, &key.0, &key.1);
         if let Some(mut entry) = app.kernel.slots.get_mut(&AUX_MANAGER).entries.remove(&key) {
-            host::clear_mailbox(entry.mailbox_key);
+            if let Some(mkey) = entry.phase.mailbox_key() {
+                host::clear_mailbox(mkey);
+            }
             if let Some(app_h) = entry.app_handle.take() {
                 app_h.close();
             } else if let Some(os_h) = entry.os_handle.take() {
                 os_h.close();
             }
         }
-    }
-    if keep_vm.is_none() {
-        clear_plugin_mirror(plugin_id);
     }
     crate::plugin_host::bump();
 }
@@ -622,8 +699,10 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
 pub fn close_all(app: &mut App) {
     let entries = std::mem::take(&mut app.kernel.slots.get_mut(&AUX_MANAGER).entries);
     for ((plugin, id), mut entry) in entries {
-        host::clear_mailbox(entry.mailbox_key);
-        remove_mirror(&plugin, &id);
+        clear_embed_aux_wakers(app, &plugin, &id);
+        if let Some(mkey) = entry.phase.mailbox_key() {
+            host::clear_mailbox(mkey);
+        }
         if let Some(app_h) = entry.app_handle.take() {
             app_h.close();
         } else if let Some(os_h) = entry.os_handle.take() {

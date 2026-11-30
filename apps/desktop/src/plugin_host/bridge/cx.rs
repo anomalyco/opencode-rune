@@ -179,6 +179,8 @@ pub enum Dep {
     /// The window's browser: its pages, the sessions they belong to, where the keyboard is
     /// among them, and the engine's state (`Browser`).
     Browser,
+    /// Embed web engine availability/status (decoupled from user browser tabs).
+    EmbedEngine,
     /// State of one plugin-owned embedded web surface (`Embeds:State`, `ui.embed`).
     Embed(Rc<str>, String),
     /// Open/title/focus state of one plugin auxiliary window (`Windows:IsOpen`).

@@ -304,6 +304,7 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         #[cfg(not(feature = "office"))]
         Dep::Office(_) => 0.hash(&mut h),
         Dep::Browser => super::native::browser::version(app).hash(&mut h),
+        Dep::EmbedEngine => super::native::embeds::engine_version(app).hash(&mut h),
         Dep::Embed(plugin, id) => super::native::embeds::version(app, plugin, id).hash(&mut h),
         Dep::AuxWindow(plugin, id) => super::aux_windows::version(app, plugin, id).hash(&mut h),
         Dep::AuxWindows(plugin) => super::aux_windows::list_version(app, plugin).hash(&mut h),

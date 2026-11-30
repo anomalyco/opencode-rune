@@ -323,10 +323,75 @@ impl BrowserHost {
         self.send(HostMsg::Wheel { tab_id, x, y, dx, dy, mods: pack_mods(mods) });
     }
 
-    /// Forwards a keyboard event to an embedded surface from an auxiliary window.
-    pub fn embed_key(&mut self, tab_id: u64, ev: &KeyEvent, down: bool) {
-        if self.tab(tab_id).is_some() {
-            let _ = self.forward_key(tab_id, ev, down);
+    /// Focuses an embed tab inside the browser engine without overwriting `BrowserHost::focused_tab`
+    /// (so clicking a plugin `ui.embed` never hijacks `Browser:Active` / user browser tab focus).
+    pub fn focus_embed_tab(&mut self, tab_id: u64) {
+        if self.tabs.iter().any(|t| t.id == tab_id) {
+            self.send(HostMsg::FocusTab { tab_id });
         }
     }
+
+    /// Fans out `NativeSurface` frame wakes for `tab_id` to an auxiliary window waker in addition
+    /// to this host's own window waker (or restores the parent-only waker when `None`).
+    pub fn set_tab_aux_waker(&mut self, tab_id: u64, aux_waker: Option<rune::Waker>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        match (self.waker.clone(), aux_waker) {
+            (Some(parent), Some(aux)) => {
+                let combined: rune::Waker = std::sync::Arc::new(move || {
+                    parent();
+                    aux();
+                });
+                crate::frame::wake_window(&tab.surface, &combined);
+            }
+            (None, Some(aux)) => crate::frame::wake_window(&tab.surface, &aux),
+            (Some(parent), None) => crate::frame::wake_window(&tab.surface, &parent),
+            (None, None) => {}
+        }
+    }
+
+    /// Forwards a keyboard event to an embedded surface from an auxiliary window and reports
+    /// whether it was consumed or requires a host clipboard paste.
+    pub fn embed_key(&mut self, tab_id: u64, ev: &KeyEvent, down: bool) -> EmbedKeyOutcome {
+        if self.tab(tab_id).is_none() {
+            return EmbedKeyOutcome::Ignored;
+        }
+        match self.forward_key(tab_id, ev, down) {
+            crate::client::KeyForward::Ignored => EmbedKeyOutcome::Ignored,
+            crate::client::KeyForward::Forwarded | crate::client::KeyForward::StateChanged => {
+                EmbedKeyOutcome::Handled
+            }
+            crate::client::KeyForward::PasteHost => EmbedKeyOutcome::PasteHost,
+        }
+    }
+
+    /// Forwards IME composition/commit to an embedded surface.
+    pub fn embed_ime(&mut self, tab_id: u64, ime: &rune::Ime) -> bool {
+        if self.tab(tab_id).is_none() {
+            return false;
+        }
+        match ime {
+            rune::Ime::Commit(s) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.prompts.record_document_input();
+                }
+                self.send(HostMsg::Ime { tab_id, commit: Some(s.clone()), preedit: None });
+                true
+            }
+            rune::Ime::Preedit(s, ..) => {
+                self.send(HostMsg::Ime { tab_id, commit: None, preedit: Some(s.clone()) });
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Result of forwarding a keyboard event to a plugin-embedded web surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedKeyOutcome {
+    Ignored,
+    Handled,
+    PasteHost,
 }

@@ -3654,7 +3654,7 @@ Current state of an embedded web surface returned by `Embeds:State`.
 
 | Field | Type | Description |
 |---|---|---|
-| `status` | `string` | Embed lifecycle phase (`"loading"`, `"ready"`, `"error"`, `"unavailable"`, or `"closed"`). |
+| `status` | `"loading" \| "ready" \| "error" \| "unavailable" \| "closed"` | Embed lifecycle phase. |
 | `url` | `string` | Current document URL. |
 | `title` | `string` | Current document title. |
 | `loading` | `boolean` | Whether a navigation or reload is currently in progress. |

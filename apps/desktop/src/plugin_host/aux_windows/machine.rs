@@ -2,14 +2,36 @@
 //! (`ctx:AddWindow` + `Windows` service).
 
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MAILBOX_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-wide unique mailbox / generation key (never reused across reopens or
+/// across different parent windows).
+pub fn alloc_mailbox_key() -> u64 {
+    NEXT_MAILBOX_KEY.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Requested open parameters queued when `Open` arrives while a previous OS window is closing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenRequest {
+    pub title: String,
+    pub always_on_top: bool,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub width: f32,
+    pub height: f32,
+}
 
 /// Explicit lifecycle phase for one plugin-contributed auxiliary window.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum AuxWindowPhase {
     /// Window is not open.
+    #[default]
     Closed,
     /// OS window creation has been requested and is waiting for `on_created`.
     Opening {
+        mailbox_key: u64,
         title: String,
         always_on_top: bool,
         x: Option<f64>,
@@ -19,20 +41,18 @@ pub enum AuxWindowPhase {
     },
     /// Auxiliary window is live.
     Open {
+        mailbox_key: u64,
         title: String,
         always_on_top: bool,
         focused: bool,
         width: f32,
         height: f32,
     },
-    /// Close requested; waiting for OS `on_close` teardown.
-    Closing,
-}
-
-impl Default for AuxWindowPhase {
-    fn default() -> Self {
-        Self::Closed
-    }
+    /// Close requested; waiting for OS `on_close` teardown before spawning any queued `reopen`.
+    Closing {
+        mailbox_key: u64,
+        reopen: Option<OpenRequest>,
+    },
 }
 
 impl AuxWindowPhase {
@@ -44,17 +64,26 @@ impl AuxWindowPhase {
         matches!(self, Self::Open { focused: true, .. })
     }
 
+    pub fn mailbox_key(&self) -> Option<u64> {
+        match self {
+            Self::Opening { mailbox_key, .. }
+            | Self::Open { mailbox_key, .. }
+            | Self::Closing { mailbox_key, .. } => Some(*mailbox_key),
+            Self::Closed => None,
+        }
+    }
+
     pub fn title(&self) -> Option<&str> {
         match self {
             Self::Opening { title, .. } | Self::Open { title, .. } => Some(title.as_str()),
-            Self::Closed | Self::Closing => None,
+            Self::Closed | Self::Closing { .. } => None,
         }
     }
 
     pub fn size(&self) -> Option<(f32, f32)> {
         match self {
             Self::Opening { width, height, .. } | Self::Open { width, height, .. } => Some((*width, *height)),
-            Self::Closed | Self::Closing => None,
+            Self::Closed | Self::Closing { .. } => None,
         }
     }
 
@@ -62,57 +91,49 @@ impl AuxWindowPhase {
         let mut h = std::hash::DefaultHasher::new();
         match self {
             Self::Closed => 0u8.hash(&mut h),
-            Self::Opening { title, always_on_top, width, height, .. } => {
-                (1u8, title, *always_on_top, width.to_bits(), height.to_bits()).hash(&mut h);
+            Self::Opening { mailbox_key, title, always_on_top, width, height, .. } => {
+                (1u8, *mailbox_key, title, *always_on_top, width.to_bits(), height.to_bits()).hash(&mut h);
             }
-            Self::Open { title, always_on_top, focused, width, height } => {
-                (2u8, title, *always_on_top, *focused, width.to_bits(), height.to_bits()).hash(&mut h);
+            Self::Open { mailbox_key, title, always_on_top, focused, width, height } => {
+                (2u8, *mailbox_key, title, *always_on_top, *focused, width.to_bits(), height.to_bits()).hash(&mut h);
             }
-            Self::Closing => 3u8.hash(&mut h),
+            Self::Closing { mailbox_key, reopen } => {
+                (3u8, *mailbox_key, reopen.is_some()).hash(&mut h);
+            }
         }
         h.finish()
     }
 }
 
-/// Events driving [`step`].
+/// Events driving [`step`]. Async OS callbacks carry `mailbox_key` so stale generations are
+/// safely ignored.
 #[derive(Clone, Debug)]
 pub enum AuxWindowEvent {
-    Open {
-        title: String,
-        always_on_top: bool,
-        x: Option<f64>,
-        y: Option<f64>,
-        width: f32,
-        height: f32,
-    },
-    Created,
-    FocusChanged(bool),
-    Resized { width: f32, height: f32 },
+    Open(OpenRequest),
+    Created { mailbox_key: u64 },
+    FocusChanged { mailbox_key: u64, focused: bool },
+    Resized { mailbox_key: u64, width: f32, height: f32 },
     SetTitle(String),
     SetAlwaysOnTop(bool),
     RequestFocus,
     RequestClose,
-    Closed,
+    Closed { mailbox_key: u64 },
 }
 
 /// Side effects returned by [`step`] for the host to execute.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AuxWindowEffect {
     SpawnWindow {
-        title: String,
-        always_on_top: bool,
-        x: Option<f64>,
-        y: Option<f64>,
-        width: f32,
-        height: f32,
+        mailbox_key: u64,
+        req: OpenRequest,
     },
     ApplyTitle(String),
     ApplyAlwaysOnTop(bool),
     ApplyPosition(f64, f64),
     ApplySize(f32, f32),
     ApplyFocus,
-    CloseOsWindow,
-    FireOnClose,
+    CloseOsWindow { mailbox_key: u64 },
+    FireOnClose { mailbox_key: u64 },
     EmitChanged,
 }
 
@@ -120,47 +141,46 @@ pub enum AuxWindowEffect {
 pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowEffect> {
     let mut effects = Vec::new();
     match event {
-        AuxWindowEvent::Open { title, always_on_top, x, y, width, height } => match phase {
-            AuxWindowPhase::Closed | AuxWindowPhase::Closing => {
+        AuxWindowEvent::Open(req) => match phase {
+            AuxWindowPhase::Closed => {
+                let mailbox_key = alloc_mailbox_key();
                 *phase = AuxWindowPhase::Opening {
-                    title: title.clone(),
-                    always_on_top,
-                    x,
-                    y,
-                    width,
-                    height,
+                    mailbox_key,
+                    title: req.title.clone(),
+                    always_on_top: req.always_on_top,
+                    x: req.x,
+                    y: req.y,
+                    width: req.width,
+                    height: req.height,
                 };
-                effects.push(AuxWindowEffect::SpawnWindow {
-                    title,
-                    always_on_top,
-                    x,
-                    y,
-                    width,
-                    height,
-                });
+                effects.push(AuxWindowEffect::SpawnWindow { mailbox_key, req });
                 effects.push(AuxWindowEffect::EmitChanged);
             }
-            AuxWindowPhase::Opening { title: cur_t, always_on_top: cur_top, x: cur_x, y: cur_y, width: cur_w, height: cur_h } => {
+            AuxWindowPhase::Closing { reopen, .. } => {
+                // Defer spawning the replacement OS window until the closing generation finishes.
+                *reopen = Some(req);
+            }
+            AuxWindowPhase::Opening { title, always_on_top, x, y, width, height, .. } => {
                 let mut moved = false;
-                if *cur_t != title {
-                    *cur_t = title.clone();
-                    effects.push(AuxWindowEffect::ApplyTitle(title));
+                if *title != req.title {
+                    *title = req.title.clone();
+                    effects.push(AuxWindowEffect::ApplyTitle(req.title));
                     moved = true;
                 }
-                if *cur_top != always_on_top {
-                    *cur_top = always_on_top;
-                    effects.push(AuxWindowEffect::ApplyAlwaysOnTop(always_on_top));
+                if *always_on_top != req.always_on_top {
+                    *always_on_top = req.always_on_top;
+                    effects.push(AuxWindowEffect::ApplyAlwaysOnTop(req.always_on_top));
                     moved = true;
                 }
-                if let (Some(nx), Some(ny)) = (x, y) {
-                    *cur_x = Some(nx);
-                    *cur_y = Some(ny);
+                if let (Some(nx), Some(ny)) = (req.x, req.y) {
+                    *x = Some(nx);
+                    *y = Some(ny);
                     effects.push(AuxWindowEffect::ApplyPosition(nx, ny));
                 }
-                if (*cur_w - width).abs() > 0.5 || (*cur_h - height).abs() > 0.5 {
-                    *cur_w = width;
-                    *cur_h = height;
-                    effects.push(AuxWindowEffect::ApplySize(width, height));
+                if (*width - req.width).abs() > 0.5 || (*height - req.height).abs() > 0.5 {
+                    *width = req.width;
+                    *height = req.height;
+                    effects.push(AuxWindowEffect::ApplySize(req.width, req.height));
                     moved = true;
                 }
                 effects.push(AuxWindowEffect::ApplyFocus);
@@ -168,25 +188,25 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                     effects.push(AuxWindowEffect::EmitChanged);
                 }
             }
-            AuxWindowPhase::Open { title: cur_t, always_on_top: cur_top, width: cur_w, height: cur_h, .. } => {
+            AuxWindowPhase::Open { title, always_on_top, width, height, .. } => {
                 let mut moved = false;
-                if *cur_t != title {
-                    *cur_t = title.clone();
-                    effects.push(AuxWindowEffect::ApplyTitle(title));
+                if *title != req.title {
+                    *title = req.title.clone();
+                    effects.push(AuxWindowEffect::ApplyTitle(req.title));
                     moved = true;
                 }
-                if *cur_top != always_on_top {
-                    *cur_top = always_on_top;
-                    effects.push(AuxWindowEffect::ApplyAlwaysOnTop(always_on_top));
+                if *always_on_top != req.always_on_top {
+                    *always_on_top = req.always_on_top;
+                    effects.push(AuxWindowEffect::ApplyAlwaysOnTop(req.always_on_top));
                     moved = true;
                 }
-                if let (Some(nx), Some(ny)) = (x, y) {
+                if let (Some(nx), Some(ny)) = (req.x, req.y) {
                     effects.push(AuxWindowEffect::ApplyPosition(nx, ny));
                 }
-                if (*cur_w - width).abs() > 0.5 || (*cur_h - height).abs() > 0.5 {
-                    *cur_w = width;
-                    *cur_h = height;
-                    effects.push(AuxWindowEffect::ApplySize(width, height));
+                if (*width - req.width).abs() > 0.5 || (*height - req.height).abs() > 0.5 {
+                    *width = req.width;
+                    *height = req.height;
+                    effects.push(AuxWindowEffect::ApplySize(req.width, req.height));
                     moved = true;
                 }
                 effects.push(AuxWindowEffect::ApplyFocus);
@@ -195,9 +215,12 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                 }
             }
         },
-        AuxWindowEvent::Created => {
-            if let AuxWindowPhase::Opening { title, always_on_top, width, height, .. } = phase {
+        AuxWindowEvent::Created { mailbox_key } => {
+            if let AuxWindowPhase::Opening { mailbox_key: cur, title, always_on_top, width, height, .. } = phase
+                && *cur == mailbox_key
+            {
                 *phase = AuxWindowPhase::Open {
+                    mailbox_key,
                     title: title.clone(),
                     always_on_top: *always_on_top,
                     focused: false,
@@ -207,9 +230,12 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                 effects.push(AuxWindowEffect::EmitChanged);
             }
         }
-        AuxWindowEvent::FocusChanged(focused) => match phase {
-            AuxWindowPhase::Opening { title, always_on_top, width, height, .. } => {
+        AuxWindowEvent::FocusChanged { mailbox_key, focused } => match phase {
+            AuxWindowPhase::Opening { mailbox_key: cur, title, always_on_top, width, height, .. }
+                if *cur == mailbox_key =>
+            {
                 *phase = AuxWindowPhase::Open {
+                    mailbox_key,
                     title: title.clone(),
                     always_on_top: *always_on_top,
                     focused,
@@ -218,22 +244,26 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                 };
                 effects.push(AuxWindowEffect::EmitChanged);
             }
-            AuxWindowPhase::Open { focused: cur, .. } if *cur != focused => {
-                *cur = focused;
+            AuxWindowPhase::Open { mailbox_key: cur, focused: cur_focus, .. }
+                if *cur == mailbox_key && *cur_focus != focused =>
+            {
+                *cur_focus = focused;
                 effects.push(AuxWindowEffect::EmitChanged);
             }
             _ => {}
         },
-        AuxWindowEvent::Resized { width, height } => match phase {
-            AuxWindowPhase::Opening { width: w, height: h, .. }
-            | AuxWindowPhase::Open { width: w, height: h, .. } => {
+        AuxWindowEvent::Resized { mailbox_key, width, height } => match phase {
+            AuxWindowPhase::Opening { mailbox_key: cur, width: w, height: h, .. }
+            | AuxWindowPhase::Open { mailbox_key: cur, width: w, height: h, .. }
+                if *cur == mailbox_key =>
+            {
                 if (*w - width).abs() > 0.5 || (*h - height).abs() > 0.5 {
                     *w = width;
                     *h = height;
                     effects.push(AuxWindowEffect::EmitChanged);
                 }
             }
-            AuxWindowPhase::Closed | AuxWindowPhase::Closing => {}
+            _ => {}
         },
         AuxWindowEvent::SetTitle(title) => match phase {
             AuxWindowPhase::Opening { title: cur, .. } | AuxWindowPhase::Open { title: cur, .. } => {
@@ -243,7 +273,10 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                     effects.push(AuxWindowEffect::EmitChanged);
                 }
             }
-            AuxWindowPhase::Closed | AuxWindowPhase::Closing => {}
+            AuxWindowPhase::Closing { reopen: Some(req), .. } => {
+                req.title = title;
+            }
+            AuxWindowPhase::Closed | AuxWindowPhase::Closing { reopen: None, .. } => {}
         },
         AuxWindowEvent::SetAlwaysOnTop(always_on_top) => match phase {
             AuxWindowPhase::Opening { always_on_top: cur, .. }
@@ -254,27 +287,59 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                     effects.push(AuxWindowEffect::EmitChanged);
                 }
             }
-            AuxWindowPhase::Closed | AuxWindowPhase::Closing => {}
+            AuxWindowPhase::Closing { reopen: Some(req), .. } => {
+                req.always_on_top = always_on_top;
+            }
+            AuxWindowPhase::Closed | AuxWindowPhase::Closing { reopen: None, .. } => {}
         },
         AuxWindowEvent::RequestFocus => {
             if phase.is_open() {
                 effects.push(AuxWindowEffect::ApplyFocus);
             }
         }
-        AuxWindowEvent::RequestClose => {
-            if phase.is_open() {
-                *phase = AuxWindowPhase::Closing;
-                effects.push(AuxWindowEffect::CloseOsWindow);
+        AuxWindowEvent::RequestClose => match phase {
+            AuxWindowPhase::Opening { mailbox_key, .. } | AuxWindowPhase::Open { mailbox_key, .. } => {
+                let key = *mailbox_key;
+                *phase = AuxWindowPhase::Closing { mailbox_key: key, reopen: None };
+                effects.push(AuxWindowEffect::CloseOsWindow { mailbox_key: key });
                 effects.push(AuxWindowEffect::EmitChanged);
             }
-        }
-        AuxWindowEvent::Closed => {
-            if !matches!(phase, AuxWindowPhase::Closed) {
+            AuxWindowPhase::Closing { reopen, .. } => {
+                *reopen = None;
+            }
+            AuxWindowPhase::Closed => {}
+        },
+        AuxWindowEvent::Closed { mailbox_key } => match phase {
+            AuxWindowPhase::Opening { mailbox_key: cur, .. }
+            | AuxWindowPhase::Open { mailbox_key: cur, .. }
+                if *cur == mailbox_key =>
+            {
                 *phase = AuxWindowPhase::Closed;
-                effects.push(AuxWindowEffect::FireOnClose);
+                effects.push(AuxWindowEffect::FireOnClose { mailbox_key });
                 effects.push(AuxWindowEffect::EmitChanged);
             }
-        }
+            AuxWindowPhase::Closing { mailbox_key: cur, reopen } if *cur == mailbox_key => {
+                let next_req = reopen.take();
+                effects.push(AuxWindowEffect::FireOnClose { mailbox_key });
+                if let Some(req) = next_req {
+                    let new_key = alloc_mailbox_key();
+                    *phase = AuxWindowPhase::Opening {
+                        mailbox_key: new_key,
+                        title: req.title.clone(),
+                        always_on_top: req.always_on_top,
+                        x: req.x,
+                        y: req.y,
+                        width: req.width,
+                        height: req.height,
+                    };
+                    effects.push(AuxWindowEffect::SpawnWindow { mailbox_key: new_key, req });
+                } else {
+                    *phase = AuxWindowPhase::Closed;
+                }
+                effects.push(AuxWindowEffect::EmitChanged);
+            }
+            _ => {}
+        },
     }
     effects
 }

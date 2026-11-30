@@ -1,6 +1,7 @@
 //! Explicit state machine, strict URL policy, and kernel-slot storage for plugin-owned
 //! embedded web surfaces (`Embeds` service and `ui.embed`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -13,6 +14,8 @@ use crate::plugin_host::services::map;
 
 /// Upper bound for inline HTML or `data:text/html` payloads (4 MiB).
 pub const MAX_INLINE_HTML_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent live embeds a single plugin may hold in one window.
+pub const MAX_EMBEDS_PER_PLUGIN: usize = 16;
 
 /// Validated embed navigation target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +136,42 @@ impl EmbedPhase {
         }
     }
 
+    /// Fast read-only equality check against an engine tab snapshot to avoid per-poll clones.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn matches_engine(
+        &self,
+        url: &str,
+        title: &str,
+        loading: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+        error: Option<&str>,
+    ) -> bool {
+        let title_same = |cur: &str| title.is_empty() || title == "New tab" || title == "about:blank" || cur == title;
+        match self {
+            Self::Loading { url: u, title: t, pending_html, can_go_back: b, can_go_forward: f, .. } => {
+                error.is_none()
+                    && *b == can_go_back
+                    && *f == can_go_forward
+                    && title_same(t)
+                    && if pending_html.is_some() { url.eq_ignore_ascii_case("about:blank") } else { loading && u == url }
+            }
+            Self::Ready { url: u, title: t, inline_html, can_go_back: b, can_go_forward: f, .. } => {
+                let is_inline = inline_html.is_some() && url.eq_ignore_ascii_case("about:blank");
+                error.is_none()
+                    && !loading
+                    && *b == can_go_back
+                    && *f == can_go_forward
+                    && title_same(t)
+                    && (is_inline || u == url)
+            }
+            Self::Error { title: t, error: cur_err, .. } => {
+                title_same(t) && (error == Some(cur_err.as_str()) || loading || url.eq_ignore_ascii_case("about:blank"))
+            }
+            Self::Unavailable { .. } | Self::Closed => true,
+        }
+    }
+
     pub fn to_data(&self) -> Data {
         let (loading, back, fwd, err) = match self {
             Self::Unavailable { reason, .. } => (false, false, false, Some(reason.as_str())),
@@ -201,7 +240,6 @@ pub enum EmbedEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmbedEffect {
     NavigateTab { tab_id: u64, url: String },
-    InjectHtml { tab_id: u64, html: String },
     ReloadTab(u64),
     BackTab(u64),
     ForwardTab(u64),
@@ -253,7 +291,7 @@ pub fn step(phase: &mut EmbedPhase, event: EmbedEvent) -> Vec<EmbedEffect> {
             }
         }
         EmbedEvent::NavigateRefused { url, error } => {
-            if matches!(phase, EmbedPhase::Closed) {
+            if matches!(phase, EmbedPhase::Closed | EmbedPhase::Unavailable { .. }) {
                 return effects;
             }
             let tab_id = phase.tab_id();
@@ -273,16 +311,19 @@ pub fn step(phase: &mut EmbedPhase, event: EmbedEvent) -> Vec<EmbedEffect> {
             EmbedPhase::Ready { tab_id, url, title, inline_html, can_go_back, can_go_forward } => {
                 let tid = *tab_id;
                 if let Some(html) = inline_html.clone() {
+                    // Navigate back to a fresh `about:blank` realm before re-injecting inline HTML
+                    // so top-level `let`/`const` declarations never collide and disconnected
+                    // sidecars wait cleanly for readiness.
                     *phase = EmbedPhase::Loading {
                         tab_id: tid,
                         url: url.clone(),
                         title: title.clone(),
-                        pending_html: Some(html.clone()),
-                        html_injected: true,
+                        pending_html: Some(html),
+                        html_injected: false,
                         can_go_back: *can_go_back,
                         can_go_forward: *can_go_forward,
                     };
-                    effects.push(EmbedEffect::InjectHtml { tab_id: tid, html });
+                    effects.push(EmbedEffect::NavigateTab { tab_id: tid, url: "about:blank".to_owned() });
                 } else {
                     *phase = EmbedPhase::Loading {
                         tab_id: tid,
@@ -351,6 +392,36 @@ pub fn step(phase: &mut EmbedPhase, event: EmbedEvent) -> Vec<EmbedEffect> {
             effects.push(EmbedEffect::EmitChanged);
         }
         EmbedEvent::EngineSync { url, title, loading, can_go_back, can_go_forward, error } => {
+            // Enforce embed URL policy on engine-reported navigations too (redirects, meta
+            // refresh, `location.href`, or link clicks to disallowed non-loopback http:// or
+            // banned schemes are reset to `about:blank` and reported as `Error`).
+            let is_inline_blank = matches!(
+                phase,
+                EmbedPhase::Loading { pending_html: Some(_), .. } | EmbedPhase::Ready { inline_html: Some(_), .. }
+            ) && url.eq_ignore_ascii_case("about:blank");
+            if !is_inline_blank && !url.is_empty() && !url.eq_ignore_ascii_case("about:blank") {
+                let disallowed = match validate_embed_url(&url) {
+                    Ok(EmbedTarget::Url(_)) => None,
+                    Ok(EmbedTarget::Html { .. }) => Some("Embedded page cannot redirect to data: URLs.".to_owned()),
+                    Err(reason) => Some(reason),
+                };
+                if let Some(reason) = disallowed
+                    && let Some(tid) = phase.tab_id()
+                {
+                    let cur_title = pick_title(phase.title(), &title);
+                    *phase = EmbedPhase::Error {
+                        tab_id: Some(tid),
+                        url,
+                        title: cur_title,
+                        error: reason,
+                        can_go_back,
+                        can_go_forward,
+                    };
+                    effects.push(EmbedEffect::NavigateTab { tab_id: tid, url: "about:blank".to_owned() });
+                    effects.push(EmbedEffect::EmitChanged);
+                    return effects;
+                }
+            }
             let before = phase.version_hash();
             match phase {
                 EmbedPhase::Loading {
@@ -358,9 +429,9 @@ pub fn step(phase: &mut EmbedPhase, event: EmbedEvent) -> Vec<EmbedEffect> {
                     url: cur_url,
                     title: cur_title,
                     pending_html,
-                    html_injected,
                     can_go_back: b,
                     can_go_forward: f,
+                    ..
                 } => {
                     let tid = *tab_id;
                     let is_inline = pending_html.is_some();
@@ -374,7 +445,6 @@ pub fn step(phase: &mut EmbedPhase, event: EmbedEvent) -> Vec<EmbedEffect> {
                             can_go_forward,
                         };
                     } else if is_inline {
-                        let _ = html_injected;
                         *cur_title = pick_title(cur_title, &title);
                         *b = can_go_back;
                         *f = can_go_forward;
@@ -498,13 +568,7 @@ pub fn validate_inline_html(html: &str) -> Result<EmbedTarget, String> {
     Ok(EmbedTarget::Html { display_url: "about:srcdoc".to_owned(), html: html.to_owned() })
 }
 
-/// Enforces `browser-policy` URL safety for plugin embeds:
-/// - Allows `about:blank`.
-/// - Allows credential-free `https://` URLs.
-/// - Allows credential-free `http://` URLs ONLY on loopback hosts (`127.0.0.1`, `localhost`, `[::1]`).
-/// - Allows `data:text/html` (UTF-8 or base64, bounded to `MAX_INLINE_HTML_BYTES`).
-/// - Refuses `file://`, non-loopback `http://`, credentials, `javascript:`, `chrome:`,
-///   `oc-preview:`, `workspace:`, `artifact:`, and all other schemes.
+/// Enforces `browser-policy` URL safety for plugin embeds.
 pub fn validate_embed_url(raw: &str) -> Result<EmbedTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
@@ -568,6 +632,9 @@ fn parse_data_html(trimmed: &str) -> Result<Option<String>, String> {
             .map_err(|e| format!("Invalid base64 in data:text/html URL: {e}"))?;
         String::from_utf8(bytes).map_err(|_| "data:text/html payload must be valid UTF-8.".to_owned())?
     } else {
+        if payload.len() > MAX_INLINE_HTML_BYTES * 3 {
+            return Err("data:text/html payload exceeds maximum size.".to_owned());
+        }
         percent_decode_utf8(payload)?
     };
     if decoded.len() > MAX_INLINE_HTML_BYTES {
@@ -604,6 +671,7 @@ pub struct EmbedEntry {
 }
 
 /// One in-flight `Embeds:EvalAsync` or inline HTML injection CDP request.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct PendingEmbedCdp {
     pub embed_id: String,
     pub tab_id: u64,
@@ -623,6 +691,12 @@ pub struct PluginEmbeds {
     pub entries: BTreeMap<String, EmbedEntry>,
     pub tab_to_embed: HashMap<u64, String>,
     pub pending_cdp: HashMap<u64, PendingEmbedCdp>,
+    /// Embed `tab_id`s rendered by each plugin surface (`"{plugin}:{surface}" -> tab_ids`),
+    /// updated only when the render script executes (not on memo hits).
+    pub surface_embeds: RefCell<HashMap<(Rc<str>, String), Vec<u64>>>,
+    /// Embed tab that most recently received a click in this window (for IME without clobbering
+    /// `BrowserHost::focused_tab`).
+    pub focused_embed_tab: Option<u64>,
 }
 
 impl PluginEmbeds {
@@ -641,6 +715,13 @@ impl PluginEmbeds {
 
     pub fn get_owned_mut(&mut self, plugin_id: &str, embed_id: &str) -> Option<&mut EmbedEntry> {
         self.entries.get_mut(embed_id).filter(|e| &*e.plugin_id == plugin_id)
+    }
+
+    pub fn count_live_for(&self, plugin_id: &str) -> usize {
+        self.entries
+            .values()
+            .filter(|e| &*e.plugin_id == plugin_id && !matches!(e.phase, EmbedPhase::Closed))
+            .count()
     }
 }
 

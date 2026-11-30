@@ -7,9 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use rune::{AppSpec, WindowHandle, WindowSpec};
-#[cfg(not(target_arch = "wasm32"))]
-use rune::{Cx, col, el};
+use rune::{AppSpec, Cx, WindowHandle, WindowSpec, col, el};
 use rune::{AppHandle, El, Tx};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,17 +30,23 @@ pub struct AuxHostConfig {
     pub transparent: bool,
     pub generation: u64,
     pub last_size: (f32, f32),
+    #[cfg(not(target_arch = "wasm32"))]
+    pub focused_embed_tab: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub live_scale: f32,
 }
 
 /// Kernel state slot present on auxiliary plugin windows.
 pub static AUX_HOST: opencode_kernel::Slot<AuxHostSlot> = opencode_kernel::Slot::new();
 
 thread_local! {
-    /// UI-thread mailbox of freshly rendered `El` subtrees keyed by `mailbox_key`.
+    /// UI-thread mailbox of freshly rendered `El` subtrees keyed by process-wide unique `mailbox_key`.
     static MAILBOX: RefCell<HashMap<u64, El>> = RefCell::new(HashMap::new());
-    /// Active parent `AppHandle<App>` while rendering an auxiliary window's Luau `render`
-    /// callback, so `ui.embed` wires aux-forwarding input handlers.
-    static AUX_RENDER_PARENT: RefCell<Option<AppHandle<App>>> = const { RefCell::new(None) };
+    /// Active `(parent_app, optional_aux_waker)` while rendering an auxiliary window's Luau `render`.
+    static AUX_RENDER_CTX: RefCell<Option<(AppHandle<App>, Option<rune::Waker>)>> = const { RefCell::new(None) };
+    /// UI-thread fallback queue for any `cx::Request`s raised outside the UI trampoline.
+    static PENDING_FORWARD: RefCell<HashMap<u64, Vec<(Rc<str>, crate::plugin_host::cx::Request)>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Stores a freshly rendered `El` subtree for auxiliary window `mailbox_key`.
@@ -58,43 +62,74 @@ fn take_mailbox(mailbox_key: u64) -> Option<El> {
     MAILBOX.with(|m| m.borrow_mut().remove(&mailbox_key))
 }
 
-/// Drops any stashed `El` subtree when an auxiliary window closes.
+/// Drops any stashed `El` subtree and pending forwarded queues when an auxiliary window closes.
 pub(super) fn clear_mailbox(mailbox_key: u64) {
     MAILBOX.with(|m| {
         m.borrow_mut().remove(&mailbox_key);
     });
+    PENDING_FORWARD.with(|q| {
+        q.borrow_mut().remove(&mailbox_key);
+    });
+    super::dispatch::clear_dispatched(mailbox_key);
 }
 
-/// Runs `f` with `parent` marked as the active auxiliary-window render parent.
-pub(super) fn with_aux_render_parent<R>(parent: Option<AppHandle<App>>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<AppHandle<App>>);
+/// Runs `f` with `(parent, aux_waker)` marked as the active auxiliary-window render context.
+pub(super) fn with_aux_render_context<R>(
+    ctx: Option<(AppHandle<App>, Option<rune::Waker>)>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<(AppHandle<App>, Option<rune::Waker>)>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            AUX_RENDER_PARENT.with(|cell| *cell.borrow_mut() = self.0.take());
+            AUX_RENDER_CTX.with(|cell| *cell.borrow_mut() = self.0.take());
         }
     }
-    let prev = AUX_RENDER_PARENT.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), parent));
+    let prev = AUX_RENDER_CTX.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), ctx));
     let _guard = Restore(prev);
     f()
 }
 
-/// Parent `AppHandle<App>` when the current Luau render is building an auxiliary window.
-pub fn aux_render_parent() -> Option<AppHandle<App>> {
-    AUX_RENDER_PARENT.with(|cell| cell.borrow().clone())
+/// Active `(parent_app, aux_waker)` when the current Luau render is building an auxiliary window.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn aux_render_context() -> Option<(AppHandle<App>, Option<rune::Waker>)> {
+    AUX_RENDER_CTX.with(|cell| cell.borrow().clone())
 }
 
 /// Whether `app` is a lightweight plugin auxiliary window.
 pub fn is_aux(app: &App) -> bool {
-    app.kernel.slots.get(&AUX_HOST).config.is_some()
+    app.kernel.slots.try_get(&AUX_HOST).is_some_and(|s| s.config.is_some())
 }
 
 /// Owning parent window's `AppHandle<App>` when `app` is a plugin auxiliary window.
 pub fn parent_app(app: &App) -> Option<AppHandle<App>> {
-    app.kernel.slots.get(&AUX_HOST).config.as_ref().map(|c| c.parent_app.clone())
+    app.kernel
+        .slots
+        .try_get(&AUX_HOST)
+        .and_then(|s| s.config.as_ref())
+        .map(|c| c.parent_app.clone())
 }
 
-/// Forwards queued `cx::Request`s from an auxiliary window's UI handler back to the owning
-/// parent window so `Toast`, `Layout`, `Windows`, `Embeds`, `Commands`, etc. execute there.
+/// Current DPI scale of an auxiliary window (live, updated from `Cx::env().scale`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn aux_live_scale(app: &App) -> f32 {
+    app.kernel
+        .slots
+        .try_get(&AUX_HOST)
+        .and_then(|s| s.config.as_ref())
+        .map(|c| c.live_scale)
+        .filter(|s| *s > 0.0)
+        .unwrap_or_else(|| crate::windows::view_scale(app))
+}
+
+/// Records which embed tab currently has keyboard/IME focus inside an auxiliary window.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_aux_focused_embed(app: &mut App, tab_id: Option<u64>) {
+    if let Some(cfg) = app.kernel.slots.try_get_mut(&AUX_HOST).and_then(|s| s.config.as_mut()) {
+        cfg.focused_embed_tab = tab_id;
+    }
+}
+
+/// Safety-net forwarder for any `cx::Request`s raised by callbacks that bypassed the trampoline.
 pub fn forward_requests(app: &mut App) {
     let Some(parent) = parent_app(app) else { return };
     let asked = crate::plugin_host::cx::take_asked(app);
@@ -102,8 +137,12 @@ pub fn forward_requests(app: &mut App) {
         parent.wake();
         return;
     }
-    // Convert into Send-safe deferred delivery on the UI thread via thread-local queue.
-    let key = app.kernel.slots.get(&AUX_HOST).config.as_ref().map_or(0, |c| c.mailbox_key);
+    let key = app
+        .kernel
+        .slots
+        .try_get(&AUX_HOST)
+        .and_then(|s| s.config.as_ref())
+        .map_or(0, |c| c.mailbox_key);
     PENDING_FORWARD.with(|q| q.borrow_mut().entry(key).or_default().extend(asked));
     parent.update(move |parent_app: &mut App, tx: &mut Tx| {
         let items = PENDING_FORWARD.with(|q| q.borrow_mut().remove(&key).unwrap_or_default());
@@ -113,12 +152,6 @@ pub fn forward_requests(app: &mut App) {
         crate::plugin_host::requests::carry_out(parent_app, tx);
         let _ = super::sync_renders(parent_app, tx);
     });
-}
-
-thread_local! {
-    /// UI-thread queue of `cx::Request`s forwarded from an auxiliary window to its parent.
-    static PENDING_FORWARD: RefCell<HashMap<u64, Vec<(Rc<str>, crate::plugin_host::cx::Request)>>> =
-        RefCell::new(HashMap::new());
 }
 
 /// Minimal `poll` for auxiliary windows: stays completely idle unless woken by parent updates.
@@ -137,7 +170,8 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     let dark = s.dark(cx);
     let p = pal(dark);
-    let Some(cfg) = s.kernel.slots.get(&AUX_HOST).config.as_ref() else {
+    let env_scale = cx.env().scale;
+    let Some(cfg) = s.kernel.slots.try_get(&AUX_HOST).and_then(|slot| slot.config.as_ref()) else {
         return el().w_full().h_full();
     };
     let mailbox_key = cfg.mailbox_key;
@@ -152,7 +186,7 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
         } else {
             // Environment change (scale / color scheme) invalidated memo: ask parent to re-render.
             parent_miss.update(move |parent_app: &mut App, tx: &mut Tx| {
-                super::force_rerender(parent_app, &plugin_miss, &win_miss, tx);
+                super::force_rerender(parent_app, &plugin_miss, &win_miss, mailbox_key, tx);
             });
             el().w_full().h_full()
         }
@@ -168,10 +202,10 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
             let changed = aux
                 .kernel
                 .slots
-                .get_mut(&AUX_HOST)
-                .config
-                .as_mut()
+                .try_get_mut(&AUX_HOST)
+                .and_then(|slot| slot.config.as_mut())
                 .is_some_and(|c| {
+                    c.live_scale = env_scale;
                     if (c.last_size.0 - w).abs() > 0.5 || (c.last_size.1 - h).abs() > 0.5 {
                         c.last_size = (w, h);
                         true
@@ -183,7 +217,13 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
                 let p = plugin_resize.clone();
                 let id = win_resize.clone();
                 parent_resize.update(move |parent_app: &mut App, tx: &mut Tx| {
-                    super::handle_event(parent_app, &p, &id, AuxWindowEvent::Resized { width: w, height: h }, tx);
+                    super::handle_event(
+                        parent_app,
+                        &p,
+                        &id,
+                        AuxWindowEvent::Resized { mailbox_key, width: w, height: h },
+                        tx,
+                    );
                 });
             }
             tx.live_only();
@@ -219,24 +259,47 @@ pub(super) struct SpawnParams {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn on_aux_focus(s: &mut App, focused: bool, _: &mut Tx) {
-    let Some(cfg) = s.kernel.slots.get(&AUX_HOST).config.as_ref() else { return };
+    let Some(cfg) = s.kernel.slots.try_get(&AUX_HOST).and_then(|slot| slot.config.as_ref()) else {
+        return;
+    };
     let parent = cfg.parent_app.clone();
     let plugin = cfg.plugin_id.to_string();
     let id = cfg.window_id.clone();
+    let mailbox_key = cfg.mailbox_key;
     parent.update(move |p: &mut App, tx: &mut Tx| {
-        super::handle_event(p, &plugin, &id, AuxWindowEvent::FocusChanged(focused), tx);
+        super::handle_event(p, &plugin, &id, AuxWindowEvent::FocusChanged { mailbox_key, focused }, tx);
     });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn on_aux_close(s: &mut App, _: &mut Tx) {
-    let Some(cfg) = s.kernel.slots.get(&AUX_HOST).config.as_ref() else { return };
+    let Some(cfg) = s.kernel.slots.try_get(&AUX_HOST).and_then(|slot| slot.config.as_ref()) else {
+        return;
+    };
     let parent = cfg.parent_app.clone();
     let plugin = cfg.plugin_id.to_string();
     let id = cfg.window_id.clone();
+    let mailbox_key = cfg.mailbox_key;
     parent.update(move |p: &mut App, tx: &mut Tx| {
-        super::handle_event(p, &plugin, &id, AuxWindowEvent::Closed, tx);
+        super::handle_event(p, &plugin, &id, AuxWindowEvent::Closed { mailbox_key }, tx);
     });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn on_aux_ime(s: &mut App, ime: &rune::Ime, _: &mut Tx) -> bool {
+    let Some(cfg) = s.kernel.slots.try_get(&AUX_HOST).and_then(|slot| slot.config.as_ref()) else {
+        return false;
+    };
+    let Some(tab_id) = cfg.focused_embed_tab else {
+        return false;
+    };
+    let parent = cfg.parent_app.clone();
+    let ime = ime.clone();
+    parent.update_if(move |p: &mut App, _| {
+        let _ = p.workspace_panes.browser.host.embed_ime(tab_id, &ime);
+        false
+    });
+    true
 }
 
 /// Spawns a lightweight native auxiliary Rune window and returns `(WindowHandle, AppHandle<App>)`.
@@ -261,6 +324,11 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
         scheme,
         generation,
     } = params;
+    let initial_title: &'static str = if title.is_empty() {
+        "OpenCode"
+    } else {
+        crate::plugin_host::icons::intern(&title)
+    };
     let init_parent = parent_app.clone();
     let init_plugin = plugin_id.clone();
     let init_win = window_id.clone();
@@ -269,7 +337,7 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
         fonts: crate::fonts(),
         families: crate::appearance::launch_families(),
         poll: Some(poll_aux),
-        ..AppSpec::new("OpenCode", (width, height), App::default, view)
+        ..AppSpec::new(initial_title, (width, height), App::default, view)
     };
     let mut rune_app = rune::App::new(app_spec)
         .gpu_backend(rune::GpuBackend::Metal)
@@ -278,15 +346,22 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
             *app.window = crate::windows::Window::unsaved();
             app.settings.theme = init_theme;
             app.settings.scheme = scheme;
-            app.kernel.slots.get_mut(&AUX_HOST).config = Some(AuxHostConfig {
-                mailbox_key,
-                parent_app: init_parent,
-                plugin_id: init_plugin.into(),
-                window_id: init_win,
-                transparent,
-                generation,
-                last_size: (width, height),
-            });
+            app.kernel.slots.insert(
+                &AUX_HOST,
+                AuxHostSlot {
+                    config: Some(AuxHostConfig {
+                        mailbox_key,
+                        parent_app: init_parent,
+                        plugin_id: init_plugin.into(),
+                        window_id: init_win,
+                        transparent,
+                        generation,
+                        last_size: (width, height),
+                        focused_embed_tab: None,
+                        live_scale: 1.0,
+                    }),
+                },
+            );
             app
         });
     if frameless {
@@ -296,12 +371,12 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
             drag_regions: true,
         });
     }
-    let rune_app = rune_app.on_focus(on_aux_focus).on_close(on_aux_close);
+    let rune_app = rune_app.on_focus(on_aux_focus).on_close(on_aux_close).on_ime(on_aux_ime);
     let app_handle = rune_app.handle();
-    if !title.is_empty() {
-        app_handle.update(move |_, tx| tx.set_title(title));
-    }
     let mut spec = WindowSpec::from_app(format!("plugin-aux-{mailbox_key}"), rune_app);
+    if let Some(pos) = position {
+        spec = spec.logical_position(pos);
+    }
     spec.options.borderless = frameless;
     spec.options.transparent = transparent;
     spec.options.always_on_top = always_on_top;
@@ -314,13 +389,10 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
     let created_plugin = plugin_id;
     let created_win = window_id;
     spec = spec.on_created(move |native| {
-        if let Some((x, y)) = position {
-            native.set_logical_position((x, y));
-        }
         let p = created_plugin.clone();
         let id = created_win.clone();
         created_parent.update(move |parent: &mut App, tx: &mut Tx| {
-            super::on_os_created(parent, &p, &id, native, tx);
+            super::on_os_created(parent, &p, &id, mailbox_key, native, tx);
         });
     });
     let handle = rune::open_window(spec);

@@ -1740,7 +1740,7 @@
       { "name": "height", "type": "number?", "doc": "Initial logical viewport height in points." }
     ] },
     { "name": "EmbedState", "kind": "record", "doc": "Current state of an embedded web surface returned by `Embeds:State`.", "fields": [
-      { "name": "status", "type": "string", "doc": "Embed lifecycle phase (`\"loading\"`, `\"ready\"`, `\"error\"`, `\"unavailable\"`, or `\"closed\"`)." },
+      { "name": "status", "type": "\"loading\" | \"ready\" | \"error\" | \"unavailable\" | \"closed\"", "doc": "Embed lifecycle phase." },
       { "name": "url", "type": "string", "doc": "Current document URL." },
       { "name": "title", "type": "string", "doc": "Current document title." },
       { "name": "loading", "type": "boolean", "doc": "Whether a navigation or reload is currently in progress." },

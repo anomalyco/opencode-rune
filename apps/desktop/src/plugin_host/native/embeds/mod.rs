@@ -7,9 +7,10 @@
 //! reload, or window close.
 
 pub mod machine;
+mod poll;
 mod view;
-pub use view::view;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -21,12 +22,12 @@ use rune::Tx;
 use rune_luau::{Completer, Data, Host};
 
 pub use machine::{EMBEDS, EmbedEffect, EmbedEntry, EmbedEvent, EmbedPhase, EmbedTarget};
+use machine::{MAX_EMBEDS_PER_PLUGIN, PendingEmbedCdpKind, validate_embed_url, validate_inline_html};
 #[cfg(not(target_arch = "wasm32"))]
-use machine::{PendingEmbedCdp, PendingEmbedCdpKind};
-use machine::{validate_embed_url, validate_inline_html};
+use machine::PendingEmbedCdp;
+pub use poll::{active_mounted_tab_ids, changes, close_all, engine_version, is_embed_tab, on_engine_tab_closed, on_ime, poll, reap_plugin, version};
+pub use view::view;
 use super::super::cx::{self, Dep, Request};
-#[cfg(not(target_arch = "wasm32"))]
-use super::super::services::json_to_data;
 use super::super::services::{lazy_signals, map, method, with_app};
 use super::super::vm::Vmx;
 use crate::App;
@@ -35,8 +36,68 @@ use crate::App;
 const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
 const UNAVAILABLE_MSG: &str = "Embedded web surfaces are not available on this build.";
 
-/// Mutation actions queued via `cx::Request::Embed` so handlers in both main and auxiliary
-/// windows mutate the owning parent window's `PluginEmbeds` state safely.
+thread_local! {
+    /// Buffered `ui.embed` `tab_id`s rendered while executing a plugin surface render.
+    static RENDERING_EMBEDS: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+}
+
+/// RAII guard recording which embed `tab_id`s a plugin surface rendered (only committed when the
+/// render script actually ran, preserving cached surfaces on memo hits).
+pub struct EmbedSurfaceGuard {
+    prev: Option<Option<Vec<u64>>>,
+}
+
+impl EmbedSurfaceGuard {
+    pub fn finish(mut self, app: &App, plugin_id: Rc<str>, surface: &str, executed: bool) {
+        let prev = self.prev.take().flatten();
+        let buffered = RENDERING_EMBEDS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev));
+        if !executed {
+            return;
+        }
+        let tabs = buffered.unwrap_or_default();
+        let key = (plugin_id, surface.to_owned());
+        let mut map = app.kernel.slots.get(&EMBEDS).surface_embeds.borrow_mut();
+        let changed = if tabs.is_empty() {
+            map.remove(&key).is_some()
+        } else if map.get(&key) != Some(&tabs) {
+            map.insert(key, tabs);
+            true
+        } else {
+            false
+        };
+        drop(map);
+        if changed && let Some(w) = rune::Tracked::untracked(&app.waker).as_ref() {
+            w();
+        }
+    }
+}
+
+impl Drop for EmbedSurfaceGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            RENDERING_EMBEDS.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+}
+
+/// Begins buffering `ui.embed` tab IDs drawn during a plugin surface render.
+pub fn begin_surface_render() -> EmbedSurfaceGuard {
+    let prev = RENDERING_EMBEDS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    EmbedSurfaceGuard { prev: Some(prev) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn note_embed_drawn(tab_id: u64) {
+    RENDERING_EMBEDS.with(|slot| {
+        if let Some(buf) = &mut *slot.borrow_mut()
+            && !buf.contains(&tab_id)
+        {
+            buf.push(tab_id);
+        }
+    });
+}
+
+/// Mutation actions queued via `cx::Request::Embed`.
 pub enum EmbedAction {
     Navigate { id: String, url: String },
     Reload { id: String },
@@ -49,7 +110,7 @@ pub enum EmbedAction {
 pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     let plugin = vmx.half.id.clone();
     method(lua, t, "Available", |_, ()| {
-        cx::read(Dep::Browser);
+        cx::read(Dep::EmbedEngine);
         #[cfg(not(target_arch = "wasm32"))]
         {
             with_app("Embeds:Available", |app| Ok(!app.browser_unsupported()))
@@ -98,7 +159,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     let raw_create: Function = vmx.asyncs.raw_get("Embeds.CreateAsync")?;
     let create_fn: Function = opencode_plugin_runtime::chunk::load(
         lua,
-        "local raw = ... return function(_self, opts) local r = raw(opts) if type(r) == 'table' and r.error then error(r.error, 0) end return r end",
+        "local raw = ... return function(_self, opts) local r = raw(opts) if type(r) == 'table' and r.error then error(r.error, 0) elseif type(r) ~= 'string' then error('Embeds:CreateAsync failed', 0) end return r end",
     )
     .set_name("=Embeds:CreateAsync")
     .call(raw_create)?;
@@ -106,7 +167,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     let raw_eval: Function = vmx.asyncs.raw_get("Embeds.EvalAsync")?;
     let eval_fn: Function = opencode_plugin_runtime::chunk::load(
         lua,
-        "local raw = ... return function(_self, id, js) local r = raw(id, js) if type(r) == 'table' and r.error then error(r.error, 0) end return if type(r) == 'table' then r.result else nil end",
+        "local raw = ... return function(_self, id, js) local r = raw(id, js) if type(r) ~= 'table' then error('Embeds:EvalAsync failed', 0) elseif r.error then error(r.error, 0) end return r.result end",
     )
     .set_name("=Embeds:EvalAsync")
     .call(raw_eval)?;
@@ -127,6 +188,14 @@ fn caller_identity(lua: &Lua) -> mlua::Result<(String, Option<u64>)> {
         .ok_or_else(|| mlua::Error::runtime("the plugin host isn't set up"))?;
     let vm = vmx.vm.get();
     Ok((vmx.half.id.to_string(), (vm != 0).then_some(vm)))
+}
+
+fn defer_to_owner(app: &App, f: impl FnOnce(&mut App, &mut Tx) + Send + 'static) {
+    if let Some(parent) = crate::plugin_host::aux_windows::parent_app(app) {
+        parent.update(move |s: &mut App, tx: &mut Tx| f(s, tx));
+    } else {
+        app.later(Box::new(f));
+    }
 }
 
 fn create_async(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
@@ -159,20 +228,16 @@ fn create_async(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
     with_app("Embeds:CreateAsync", |app| {
         defer_to_owner(app, move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            let embed_id = create_in_app(s, Rc::from(plugin_id), vm_id, target, title, width, height);
-            crate::plugin_host::bump();
-            done.complete(Data::String(embed_id));
+            match create_in_app(s, Rc::from(plugin_id), vm_id, target, title, width, height) {
+                Ok(embed_id) => {
+                    crate::plugin_host::bump();
+                    done.complete(Data::String(embed_id));
+                }
+                Err(err) => done.complete(map([("error", Data::String(err))])),
+            }
         });
         Ok(())
     })
-}
-
-fn defer_to_owner(app: &App, f: impl FnOnce(&mut App, &mut Tx) + Send + 'static) {
-    if let Some(parent) = crate::plugin_host::aux_windows::parent_app(app) {
-        parent.update(move |s: &mut App, tx: &mut Tx| f(s, tx));
-    } else {
-        app.later(Box::new(f));
-    }
 }
 
 fn create_in_app(
@@ -183,7 +248,17 @@ fn create_in_app(
     title: String,
     width: f32,
     height: f32,
-) -> String {
+) -> Result<String, String> {
+    // Reject if the plugin was stopped or reloaded while CreateAsync was queued.
+    let still_live = s.plugins.list.iter().any(|pl| {
+        pl.half.id == plugin_id && pl.running() && pl.script().and_then(|sc| sc.vm_id()) == vm_id
+    });
+    if !still_live {
+        return Err("Plugin unloaded before embed could be created.".to_owned());
+    }
+    if s.kernel.slots.get(&EMBEDS).count_live_for(&plugin_id) >= MAX_EMBEDS_PER_PLUGIN {
+        return Err(format!("Plugin reached the maximum of {MAX_EMBEDS_PER_PLUGIN} active embeds."));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let embed_id = s.kernel.slots.get_mut(&EMBEDS).alloc_id();
@@ -193,11 +268,12 @@ fn create_in_app(
                 title,
                 reason: UNAVAILABLE_MSG.to_owned(),
             };
-            s.kernel.slots.get_mut(&EMBEDS).entries.insert(
-                embed_id.clone(),
-                EmbedEntry { plugin_id, vm_id, phase },
-            );
-            return embed_id;
+            s.kernel
+                .slots
+                .get_mut(&EMBEDS)
+                .entries
+                .insert(embed_id.clone(), EmbedEntry { plugin_id, vm_id, phase });
+            return Ok(embed_id);
         }
         let initial_url = match &target {
             EmbedTarget::Url(u) => u.as_str(),
@@ -259,7 +335,7 @@ fn create_in_app(
         embeds.tab_to_embed.insert(tab_id, embed_id.clone());
         embeds.entries.insert(embed_id.clone(), EmbedEntry { plugin_id, vm_id, phase });
         s.sync_visible_browser_tabs();
-        embed_id
+        Ok(embed_id)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -272,7 +348,7 @@ fn create_in_app(
             reason: UNAVAILABLE_MSG.to_owned(),
         };
         embeds.entries.insert(embed_id.clone(), EmbedEntry { plugin_id, vm_id, phase });
-        embed_id
+        Ok(embed_id)
     }
 }
 
@@ -343,15 +419,15 @@ fn eval_async(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
 
 /// Applies a queued `EmbedAction` from plugin `plugin` onto `app` (strictly plugin-scoped).
 pub fn apply_action(app: &mut App, plugin: &Rc<str>, action: EmbedAction, tx: &mut Tx) {
-    let (id, event) = match action {
+    let (id, event, remove_after) = match action {
         EmbedAction::Navigate { id, url } => match validate_embed_url(&url) {
-            Ok(target) => (id, EmbedEvent::Navigate(target)),
-            Err(error) => (id, EmbedEvent::NavigateRefused { url, error }),
+            Ok(target) => (id, EmbedEvent::Navigate(target), false),
+            Err(error) => (id, EmbedEvent::NavigateRefused { url, error }, false),
         },
-        EmbedAction::Reload { id } => (id, EmbedEvent::Reload),
-        EmbedAction::Back { id } => (id, EmbedEvent::Back),
-        EmbedAction::Forward { id } => (id, EmbedEvent::Forward),
-        EmbedAction::Close { id } => (id, EmbedEvent::Close),
+        EmbedAction::Reload { id } => (id, EmbedEvent::Reload, false),
+        EmbedAction::Back { id } => (id, EmbedEvent::Back, false),
+        EmbedAction::Forward { id } => (id, EmbedEvent::Forward, false),
+        EmbedAction::Close { id } => (id, EmbedEvent::Close, true),
     };
     let effects = {
         let embeds = app.kernel.slots.get_mut(&EMBEDS);
@@ -361,29 +437,33 @@ pub fn apply_action(app: &mut App, plugin: &Rc<str>, action: EmbedAction, tx: &m
         machine::step(&mut entry.phase, event)
     };
     run_effects(app, &id, effects, tx);
+    if remove_after {
+        app.kernel.slots.get_mut(&EMBEDS).entries.remove(&id);
+    }
 }
 
-fn run_effects(app: &mut App, embed_id: &str, effects: Vec<EmbedEffect>, tx: &mut Tx) {
+pub(super) fn run_effects(app: &mut App, embed_id: &str, effects: Vec<EmbedEffect>, tx: &mut Tx) {
     let mut changed = false;
     for effect in effects {
         match effect {
             EmbedEffect::NavigateTab { tab_id, url } => {
+                cancel_html_inject_for_tab(app, tab_id);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if app.use_mock_browser() {
                         app.workspace_panes.browser.host.set_mock_page(tab_id, &url, "");
+                        if let Some(entry) = app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(embed_id)
+                            && entry.phase.pending_html().is_some()
+                        {
+                            let _ = machine::step(&mut entry.phase, EmbedEvent::HtmlInjected);
+                            changed = true;
+                        }
                     } else {
                         app.workspace_panes.browser.host.navigate_with_policy(tab_id, &url, false);
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
-                let _ = (tab_id, url);
-            }
-            EmbedEffect::InjectHtml { tab_id, html } => {
-                #[cfg(not(target_arch = "wasm32"))]
-                dispatch_html_injection(app, embed_id, tab_id, &html);
-                #[cfg(target_arch = "wasm32")]
-                let _ = (embed_id, tab_id, html);
+                let _ = (embed_id, tab_id, url);
             }
             EmbedEffect::ReloadTab(tab_id) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -405,7 +485,15 @@ fn run_effects(app: &mut App, embed_id: &str, effects: Vec<EmbedEffect>, tx: &mu
             }
             EmbedEffect::CloseTab(tab_id) => {
                 cancel_pending_for_tab(app, tab_id, "Embed closed");
-                app.kernel.slots.get_mut(&EMBEDS).tab_to_embed.remove(&tab_id);
+                let embeds = app.kernel.slots.get_mut(&EMBEDS);
+                embeds.tab_to_embed.remove(&tab_id);
+                if embeds.focused_embed_tab == Some(tab_id) {
+                    embeds.focused_embed_tab = None;
+                }
+                embeds.surface_embeds.borrow_mut().retain(|_, ids| {
+                    ids.retain(|&x| x != tab_id);
+                    !ids.is_empty()
+                });
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if app.workspace_panes.browser.host.tab(tab_id).is_some() {
@@ -426,12 +514,12 @@ fn run_effects(app: &mut App, embed_id: &str, effects: Vec<EmbedEffect>, tx: &mu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_html_injection(app: &mut App, embed_id: &str, tab_id: u64, html: &str) {
+pub(super) fn dispatch_html_injection(app: &mut App, embed_id: &str, tab_id: u64, html: &str) -> bool {
     if !app.workspace_panes.browser.host.has_live_sidecar() {
-        return;
+        return false;
     }
     let Ok(encoded) = serde_json::to_string(html) else {
-        return;
+        return false;
     };
     let expr = format!("document.open();document.write({encoded});document.close();true");
     let params = serde_json::json!({ "expression": expr, "returnByValue": true });
@@ -455,17 +543,27 @@ fn dispatch_html_injection(app: &mut App, embed_id: &str, tab_id: u64, html: &st
                     kind: PendingEmbedCdpKind::HtmlInject,
                 },
             );
+            true
         }
         Err(err) => {
             let embeds = app.kernel.slots.get_mut(&EMBEDS);
+            let mut changed = false;
             if let Some(entry) = embeds.entries.get_mut(embed_id) {
-                let _ = machine::step(&mut entry.phase, EmbedEvent::HtmlInjectFailed(err));
+                let eff = machine::step(&mut entry.phase, EmbedEvent::HtmlInjectFailed(err));
+                changed = eff.iter().any(|e| matches!(e, EmbedEffect::EmitChanged));
             }
+            changed
         }
     }
 }
 
-fn cancel_pending_for_tab(app: &mut App, tab_id: u64, reason: &str) {
+fn cancel_html_inject_for_tab(app: &mut App, tab_id: u64) {
+    app.kernel.slots.get_mut(&EMBEDS).pending_cdp.retain(|_, p| {
+        !(p.tab_id == tab_id && matches!(p.kind, PendingEmbedCdpKind::HtmlInject))
+    });
+}
+
+pub(super) fn cancel_pending_for_tab(app: &mut App, tab_id: u64, reason: &str) {
     let embeds = app.kernel.slots.get_mut(&EMBEDS);
     let ids: Vec<u64> = embeds
         .pending_cdp
@@ -480,240 +578,5 @@ fn cancel_pending_for_tab(app: &mut App, tab_id: u64, reason: &str) {
             done.complete(map([("error", Data::String(reason.to_owned()))]));
         }
     }
-}
-
-/// Whether `tab_id` is a plugin-owned embed tab (strictly hidden from the `Browser` service).
-pub fn is_embed_tab(app: &App, tab_id: u64) -> bool {
-    app.kernel.slots.get(&EMBEDS).is_embed_tab(tab_id)
-}
-
-/// Live backing tab IDs for open plugin embeds, keeping CEF surfaces visible and unthrottled.
-pub fn active_tab_ids(app: &App) -> Vec<u64> {
-    app.kernel
-        .slots
-        .get(&EMBEDS)
-        .entries
-        .values()
-        .filter_map(|e| e.phase.tab_id())
-        .collect()
-}
-
-/// Handles an engine-initiated tab close for a plugin embed tab. Returns true if `tab_id` was an
-/// embed tab so `poll_browser` skips session-tab cleanup.
-pub fn on_engine_tab_closed(app: &mut App, tab_id: u64) -> bool {
-    let Some(embed_id) = app.kernel.slots.get_mut(&EMBEDS).tab_to_embed.remove(&tab_id) else {
-        return false;
-    };
-    cancel_pending_for_tab(app, tab_id, "Embedded web surface closed");
-    if let Some(entry) = app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(&embed_id) {
-        let _ = machine::step(&mut entry.phase, EmbedEvent::EngineClosed);
-    }
-    crate::plugin_host::bump();
-    true
-}
-
-/// Closes every embed owned by `plugin_id` whose VM differs from `keep_vm` (plugin dispose / reload).
-pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
-    let to_close: Vec<(String, Option<u64>)> = app
-        .kernel
-        .slots
-        .get(&EMBEDS)
-        .entries
-        .iter()
-        .filter(|(_, e)| &*e.plugin_id == plugin_id && e.vm_id != keep_vm)
-        .map(|(id, e)| (id.clone(), e.phase.tab_id()))
-        .collect();
-    if to_close.is_empty() {
-        return;
-    }
-    for (embed_id, tab_id) in to_close {
-        if let Some(tid) = tab_id {
-            cancel_pending_for_tab(app, tid, "Plugin unloaded");
-            app.kernel.slots.get_mut(&EMBEDS).tab_to_embed.remove(&tid);
-            #[cfg(not(target_arch = "wasm32"))]
-            if app.workspace_panes.browser.host.tab(tid).is_some() {
-                app.workspace_panes.browser.host.close_tab(tid);
-            }
-        }
-        app.kernel.slots.get_mut(&EMBEDS).entries.remove(&embed_id);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    app.sync_visible_browser_tabs();
-    crate::plugin_host::bump();
-}
-
-/// Closes every embed owned by this window (called on window close/quit).
-pub fn close_all(app: &mut App) {
-    let tabs: Vec<u64> = app.kernel.slots.get(&EMBEDS).tab_to_embed.keys().copied().collect();
-    for tid in tabs {
-        cancel_pending_for_tab(app, tid, "Window closed");
-        #[cfg(not(target_arch = "wasm32"))]
-        if app.workspace_panes.browser.host.tab(tid).is_some() {
-            app.workspace_panes.browser.host.close_tab(tid);
-        }
-    }
-    let embeds = app.kernel.slots.get_mut(&EMBEDS);
-    embeds.entries.clear();
-    embeds.tab_to_embed.clear();
-    embeds.pending_cdp.clear();
-}
-
-/// Polls live embed tab state, inline HTML injection, and pending `EvalAsync` CDP replies.
-pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, tx);
-        false
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if app.kernel.slots.get(&EMBEDS).entries.is_empty()
-            && app.kernel.slots.get(&EMBEDS).pending_cdp.is_empty()
-        {
-            return false;
-        }
-        let mut changed = false;
-        let now = Instant::now();
-        // 1. Sync engine tab snapshots into each embed state machine & detect pending HTML injections.
-        let mut to_inject: Vec<(String, u64, String)> = Vec::new();
-        let snapshots: Vec<(String, EmbedEvent, Option<(u64, String)>)> = {
-            let embeds = app.kernel.slots.get(&EMBEDS);
-            let host = &app.workspace_panes.browser.host;
-            let sidecar_live = host.has_live_sidecar();
-            embeds
-                .entries
-                .iter()
-                .filter_map(|(id, entry)| {
-                    let tid = entry.phase.tab_id()?;
-                    let tab = host.tab(tid)?;
-                    let err = tab.refusal.clone().or_else(|| tab.load_error.clone());
-                    let inject = if sidecar_live && tab.engine_confirmed() && !tab.loading {
-                        entry.phase.pending_html().map(|(t, html)| (t, html.to_owned()))
-                    } else {
-                        None
-                    };
-                    Some((
-                        id.clone(),
-                        EmbedEvent::EngineSync {
-                            url: tab.url.clone(),
-                            title: tab.title.clone(),
-                            loading: tab.loading,
-                            can_go_back: tab.can_go_back,
-                            can_go_forward: tab.can_go_forward,
-                            error: err,
-                        },
-                        inject,
-                    ))
-                })
-                .collect()
-        };
-        for (id, ev, inject) in snapshots {
-            if let Some(entry) = app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(&id) {
-                let effects = machine::step(&mut entry.phase, ev);
-                if effects.iter().any(|e| matches!(e, EmbedEffect::EmitChanged)) {
-                    changed = true;
-                }
-            }
-            if let Some((tid, html)) = inject {
-                to_inject.push((id, tid, html));
-            }
-        }
-        for (id, tid, html) in to_inject {
-            dispatch_html_injection(app, &id, tid, &html);
-            changed = true;
-        }
-        // 2. Drain pending EvalAsync / HtmlInject CDP responses.
-        let req_ids: Vec<u64> = app.kernel.slots.get(&EMBEDS).pending_cdp.keys().copied().collect();
-        for req_id in req_ids {
-            let sidecar_live = app.workspace_panes.browser.host.has_live_sidecar();
-            let expired = app
-                .kernel
-                .slots
-                .get(&EMBEDS)
-                .pending_cdp
-                .get(&req_id)
-                .is_some_and(|p| p.deadline <= now);
-            let reply = match app.workspace_panes.browser.host.take_cdp_response(req_id) {
-                Some(r) => Some(r),
-                None if !sidecar_live => Some(Err(serde_json::json!({ "message": "Embedded web engine disconnected." }))),
-                None if expired => Some(Err(serde_json::json!({ "message": "Embed script evaluation timed out." }))),
-                None => None,
-            };
-            let Some(reply) = reply else { continue };
-            let Some(pending) = app.kernel.slots.get_mut(&EMBEDS).pending_cdp.remove(&req_id) else {
-                continue;
-            };
-            match pending.kind {
-                PendingEmbedCdpKind::Eval(done) => {
-                    done.complete(decode_eval_reply(reply));
-                }
-                PendingEmbedCdpKind::HtmlInject => {
-                    let ev = match extract_eval_error(&reply) {
-                        Some(err) => EmbedEvent::HtmlInjectFailed(err),
-                        None => EmbedEvent::HtmlInjected,
-                    };
-                    if let Some(entry) = app.kernel.slots.get_mut(&EMBEDS).entries.get_mut(&pending.embed_id) {
-                        let _ = machine::step(&mut entry.phase, ev);
-                    }
-                }
-            }
-            changed = true;
-        }
-        if let Some(next) = app.kernel.slots.get(&EMBEDS).pending_cdp.values().map(|p| p.deadline).min() {
-            tx.wake_after(next.saturating_duration_since(now).max(Duration::from_millis(25)));
-        }
-        if changed {
-            crate::plugin_host::bump();
-        }
-        changed
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn extract_eval_error(reply: &Result<serde_json::Value, serde_json::Value>) -> Option<String> {
-    match reply {
-        Err(e) => Some(e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string())),
-        Ok(v) => v.get("exceptionDetails").map(|ex| {
-            ex.get("exception")
-                .and_then(|o| o.get("description"))
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| ex.get("text").and_then(serde_json::Value::as_str))
-                .unwrap_or("Uncaught JavaScript exception")
-                .to_owned()
-        }),
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn decode_eval_reply(reply: Result<serde_json::Value, serde_json::Value>) -> Data {
-    if let Some(err) = extract_eval_error(&reply) {
-        return map([("error", Data::String(err))]);
-    }
-    let value = reply
-        .ok()
-        .and_then(|v| v.get("result").and_then(|r| r.get("value")).cloned())
-        .map_or(Data::Nil, |v| json_to_data(&v));
-    map([("result", value)])
-}
-
-/// Version hash for `Dep::Embed(plugin, id)`.
-pub fn version(app: &App, plugin: &str, id: &str) -> u64 {
-    app.kernel
-        .slots
-        .get(&EMBEDS)
-        .get_owned(plugin, id)
-        .map_or(0, |e| e.phase.version_hash())
-}
-
-/// Per-plugin embed state hashes for `Embeds.Changed`.
-pub fn changes(app: &App, plugin: &str) -> Vec<(String, u64)> {
-    app.kernel
-        .slots
-        .get(&EMBEDS)
-        .entries
-        .iter()
-        .filter(|(_, e)| &*e.plugin_id == plugin)
-        .map(|(id, e)| (id.clone(), e.phase.version_hash()))
-        .collect()
 }
 

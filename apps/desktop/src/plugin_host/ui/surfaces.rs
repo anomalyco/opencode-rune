@@ -63,7 +63,10 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     let trace_args = crate::files::trace::on().then(|| format!("{props:?}"));
     let t0 = crate::files::trace::on().then(rune::time::Instant::now);
     let id = half.id.clone();
+    let embed_guard = crate::plugin_host::native::embeds::begin_surface_render();
     let (built, read) = cx::recording(|| cx::rendering_as(&id, || cx::enter(app, || script.render_fn::<App>(surface, version, p.dark, f, props))));
+    let executed = script.metrics().renders > before;
+    embed_guard.finish(app, id.clone(), surface, executed);
     let failed = FAILED.get();
     drop(restore_failed);
     if failed && (chrome || settings_page) {
@@ -73,7 +76,7 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
         }
         return page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None);
     }
-    if script.metrics().renders > before {
+    if executed {
         if let (Some(t0), Some(args_str)) = (t0, trace_args) {
             crate::files::trace::luau(&plugin.manifest.id, "render", surface, &args_str, t0.elapsed().as_micros() as u64);
         }
