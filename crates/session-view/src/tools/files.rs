@@ -253,6 +253,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let end = errors.is_none();
     let top = if shape.first { RADIUS } else { 0.0 };
     let bottom = if shape.last && end && !open { RADIUS } else { 0.0 };
+    let bottom_r = if shape.last { RADIUS } else { 0.0 };
+    let inner_r = (bottom_r - 1.0).max(0.0);
     let (dir, name) = match shown.rfind(['/', '\\']) {
         Some(at) => (&shown[..=at], &shown[at + 1..]),
         None => ("", shown),
@@ -324,46 +326,61 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         // Stacked accordion items overlap by 1 pt so adjacent borders stay 1 pt (`accordion.css:15`).
         out = out.mt(-1.0);
     }
+    if open || errors.is_some() {
+        // The side and bottom borders live on the card itself rather than `content`/`errors`, so
+        // Rune's `below_sticky` fade under the stuck header softens only the scrolling diff inside
+        // and never fades the card's border. `header` paints over the top 32 pt on `bg_base`.
+        out = out.border_sides([0.0, 1.0, 1.0, 1.0], p.border).corners([top, top, bottom_r, bottom_r]);
+    }
     out = out.child(header);
     if open {
-        let corner = if shape.last && end { RADIUS } else { 0.0 };
+        let corner = if end { inner_r } else { 0.0 };
         let diffs = item.diffs();
         let views = col().key("views").w_full().children(diffs.into_iter().map(|fd| super::diff::view::<S>(p, fd)));
-        // Flush under the row, a hairline over the change (`edit-content`); the row's bottom
-        // border is the content's top, which has none of its own (`border-top: 0`). No reveal
-        // transition: official mounts the diff directly (`patch.tsx:157-167`, `accordion.css`)
-        // without re-animating sibling rows or the enclosing group.
+        // Flush under the row, a hairline over the change (`edit-content`); inset 1 pt inside the
+        // card's side borders (and bottom border when no errors follow) and clipped to the inner
+        // corner radius so the diff's fill and bars never paint over the card's rounded bottom
+        // border. No reveal transition: official mounts the diff directly (`patch.tsx:157-167`,
+        // `accordion.css`) without re-animating sibling rows or the enclosing group.
         out = out.child(
             col()
                 .key("content")
                 .w_full()
-                .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
-                .border_layout()
-                .fill(p.layer1)
-                .corners([0.0, 0.0, corner, corner])
-                .clip_corners([0.0, 0.0, corner, corner])
+                .px(1.0)
+                .pb(if end { 1.0 } else { 0.0 })
                 .transition(rune::Transition::none())
-                .child(rule(0.5, p.border_muted).key("hairline"))
-                .child(readable(p, views)),
+                .child(
+                    col()
+                        .key("body")
+                        .w_full()
+                        .fill(p.layer1)
+                        .corners([0.0, 0.0, corner, corner])
+                        .clip_corners([0.0, 0.0, corner, corner])
+                        .child(rule(0.5, p.border_muted).key("hairline"))
+                        .child(readable(p, views)),
+                ),
         );
     }
     if let Some(errors) = errors {
         // An intentional Rune extra: Desktop lists a file's errors under a lone edit or write but
-        // never in a group's file card. Here they close the file's part of the card, 1 pt up so
-        // their divider stands in for the bottom border of the row or the change above.
-        let err_r = if shape.last { RADIUS } else { 0.0 };
-        let inner = (err_r - 1.0).max(0.0);
+        // never in a group's file card. Here they close the file's part of the card; when the diff
+        // is shut, 1 pt up so their divider stands in for the row's bottom border.
         out = out.child(
             col()
                 .key("errors")
                 .w_full()
-                .mt(-1.0)
-                .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
-                .border_layout()
-                .fill(p.bg_base)
-                .corners([0.0, 0.0, err_r, err_r])
-                .clip_corners([0.0, 0.0, err_r, err_r])
-                .child(errors.corners([0.0, 0.0, inner, inner])),
+                .mt(if open { 0.0 } else { -1.0 })
+                .px(1.0)
+                .pb(1.0)
+                .child(
+                    col()
+                        .key("errors-body")
+                        .w_full()
+                        .fill(p.bg_base)
+                        .corners([0.0, 0.0, inner_r, inner_r])
+                        .clip_corners([0.0, 0.0, inner_r, inner_r])
+                        .child(errors.corners([0.0, 0.0, inner_r, inner_r])),
+                ),
         );
     }
     out
