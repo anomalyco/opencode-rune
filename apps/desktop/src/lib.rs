@@ -373,13 +373,15 @@ pub fn run_native() {
     // Only an argument on the app's own scheme is a link (`deep_links`): the value of
     // `--server http://…` isn't one, and a second launch with it still brings the window forward.
     rune::url_schemes([launch::product().scheme()]);
-    if !headless() && !rune::single_instance(&launch::instance_id()) {
+    // Drive's runs are their own instance, in folders of their own (`launch::drive`).
+    let drive = launch::drive::requested();
+    if !headless() && !drive && !rune::single_instance(&launch::instance_id()) {
         return launch::trace::finish(0);
     }
     storage::claimed();
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`).
-    if !headless() {
+    if !headless() && !drive {
         servers::sidecar::start();
         launch::head_start();
     }
@@ -401,7 +403,7 @@ pub fn run_native() {
     // open instead of making it; a window does so only in a harness run rooted in its own folders,
     // to a log inside that root.
     harness_log::configure(
-        cfg!(debug_assertions) || headless(),
+        cfg!(debug_assertions) || headless() || drive,
         harness_writes()
             .then(|| std::env::var_os("RUNE_DIRS_ROOT"))
             .flatten()
@@ -425,6 +427,9 @@ pub fn run_native() {
     // (p50, visible desktop), for a hand-over ~50 ms sooner that nobody sees.
     telemetry::startup("launch.icon", launch::apply_app_icon);
     let diagnostics = diagnostics::Diagnostics::default();
+    if drive {
+        return launch::drive::run();
+    }
     if !headless() {
         launch::defer();
         rune::marks::mark("windows.launch");
