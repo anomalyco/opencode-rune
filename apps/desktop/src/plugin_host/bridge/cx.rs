@@ -93,6 +93,8 @@ pub enum Request {
     PickFile { options: rune::FileDialogOptions, multiple: bool, done: rune_luau::Completer },
     /// Native folder picker (`Workspace:PickDirectoryAsync`).
     PickDirectory { options: rune::FileDialogOptions, done: rune_luau::Completer },
+    /// Native Save-As file dialog (`Workspace:SaveFileAsAsync`).
+    SaveFileAs { options: rune::FileDialogOptions, bytes: Vec<u8>, done: rune_luau::Completer },
     /// Programmatic editor mutation (`Insert`, `Undo`, `Redo`) that changed text.
     EditorChanged(usize),
     /// A developer tool (`Diagnostics:Set`).
@@ -143,8 +145,10 @@ pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
         let drop_it = owner.as_ref() == plugin
             && (!only_prompts || matches!(req, Request::PromptDialog(_)));
         if drop_it {
-            if let Request::PromptDialog(dialog_req) = req {
-                dialog_req.cancel();
+            match req {
+                Request::PromptDialog(dialog_req) => dialog_req.cancel(),
+                Request::SaveFileAs { done, .. } => done.complete(rune_luau::Data::Bool(false)),
+                _ => {}
             }
         } else {
             queue.push((owner, req));
@@ -174,6 +178,7 @@ pub enum Dep {
     Narrow,
     Locale,
     ReducedMotion,
+    HostWindowCount,
     Tooltip(String),
     Now,
     Server,

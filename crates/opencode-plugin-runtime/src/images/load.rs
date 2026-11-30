@@ -122,10 +122,29 @@ impl Source {
             Source::Web(url) => opencode_platform::web_fetch::get(&url),
             Source::Server { server, path } => server.get_bytes(&path).map_err(|e| e.to_string()),
             Source::Data(url) => data_url(&url),
-            Source::File(path) => std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display())),
+            Source::File(path) => read_file_bounded(&path),
             Source::Embedded(text) => Ok(text.as_bytes().to_vec()),
         }
     }
+}
+
+/// Maximum local image file size read for a plugin image (32 MiB).
+const MAX_FILE_IMAGE_BYTES: u64 = 32 << 20;
+
+fn read_file_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata() && meta.len() > MAX_FILE_IMAGE_BYTES {
+        return Err(format!("{}: image exceeds 32 MiB limit", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_FILE_IMAGE_BYTES {
+        return Err(format!("{}: image exceeds 32 MiB limit", path.display()));
+    }
+    Ok(bytes)
 }
 
 /// Maximum `data:` URL length decoded for a plugin image (16 MiB encoded).

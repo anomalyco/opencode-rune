@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.14";
+pub const CONTRACT: &str = "1.15";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 14;
+pub const CONTRACT_MINOR: u16 = 15;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -212,6 +212,8 @@ string_enum! {
         Embeds = "Embeds",
         /// Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddWindow`.
         Windows = "Windows",
+        /// OS-backed per-plugin encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service). Fail-closed: never falls back to plaintext files.
+        Secrets = "Secrets",
     }
 }
 
@@ -259,6 +261,7 @@ impl ServiceName {
             Self::Plugins => &[Half::Window, Half::App],
             Self::Embeds => &[Half::Window],
             Self::Windows => &[Half::Window],
+            Self::Secrets => &[Half::Window, Half::App],
         }
     }
 
@@ -267,8 +270,8 @@ impl ServiceName {
         match self {
             Self::Sessions => &["Get", "List", "Routed", "Open", "Changed", "RoutedChanged"],
             Self::Models => &["Get", "List", "SetBadges", "Changed"],
-            Self::Server => &["RequestAsync", "Resource", "Invalidate", "OnEvent", "EncodeUri", "Version", "IsLocal", "IsLive", "CanWrite", "Connected"],
-            Self::Servers => &["List", "Current", "Health", "Connect", "Changed"],
+            Self::Server => &["RequestAsync", "Resource", "Invalidate", "OnEvent", "EncodeUri", "Version", "IsLocal", "IsLive", "CanWrite", "PairAsync", "RpcAsync", "Connected"],
+            Self::Servers => &["List", "Current", "Health", "Connect", "Endpoint", "Changed"],
             Self::Http => &["FetchAsync"],
             Self::Process => &["Spawn", "RunAsync"],
             Self::Store => &["Value", "SessionValue", "Memory"],
@@ -283,10 +286,10 @@ impl ServiceName {
             Self::Links => &["Open", "Exists"],
             Self::Commands => &["Run", "Keybind"],
             Self::Theme => &["Current", "IsDark", "Resolve", "Font", "Changed"],
-            Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "ReducedMotion", "LocaleChanged", "ReducedMotionChanged"],
-            Self::System => &["CopyText", "ClipboardImageAsync", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId"],
+            Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "ReducedMotion", "LocaleChanged", "ReducedMotionChanged", "CliCommand", "HostWindowCount", "PluginOptions", "PluginDataDir", "TempDir", "SetBadge", "BeforeQuit", "HostWindowClosed", "VisibilityChanged"],
+            Self::System => &["CopyText", "ClipboardImageAsync", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId", "OpenPath"],
             Self::Notifications => &["Notify"],
-            Self::Workspace => &["ReadFileAsync", "SaveDownloadAsync", "OpenDocument", "OpenTree", "OpenInApps", "OpenIn", "Relative", "OpenFile", "WriteFileAsync", "ListDirAsync", "StatAsync", "SearchFilesAsync", "PickFileAsync", "PickDirectoryAsync", "WatchPath", "FileChanged"],
+            Self::Workspace => &["ReadFileAsync", "SaveDownloadAsync", "OpenDocument", "OpenTree", "OpenInApps", "OpenIn", "Relative", "OpenFile", "WriteFileAsync", "ListDirAsync", "StatAsync", "SearchFilesAsync", "PickFileAsync", "PickDirectoryAsync", "WatchPath", "CreateDirAsync", "DeleteFileAsync", "RenameFileAsync", "ReadBytesAsync", "SaveFileAsAsync", "FileChanged", "Removed"],
             Self::Diff => &["Open", "Mode", "SetMode", "Summary", "Files", "Changed"],
             Self::Terminal => &["Create", "Attach", "List", "Available", "New", "Toggle", "Select", "OpenAsync"],
             Self::Browser => &["OpenAsync", "Tabs", "Get", "List", "Active", "Selected", "Focused", "Available", "Engine", "NormalizeUrl", "Prepare", "Changed", "Picked"],
@@ -297,7 +300,7 @@ impl ServiceName {
             Self::Power => &["KeepAwake"],
             Self::Qr => &["Encode"],
             Self::Askpass => &["Listen"],
-            Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
+            Self::Images => &["Load", "LoadWorkspace", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
             Self::Video => &["Open", "Play", "Pause", "Seek", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
             Self::Audio => &["SpeakAsync", "StopSpeaking", "PlayFileAsync", "Stop"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
@@ -305,6 +308,7 @@ impl ServiceName {
             Self::Plugins => &["ListAsync", "CheckUpdatesAsync", "UpdateAsync"],
             Self::Embeds => &["Available", "CreateAsync", "Navigate", "Reload", "Back", "Forward", "Close", "State", "EvalAsync", "Changed"],
             Self::Windows => &["Open", "Close", "IsOpen", "SetTitle", "SetAlwaysOnTop", "Focus", "List", "Changed"],
+            Self::Secrets => &["Available", "GetAsync", "SetAsync", "DeleteAsync"],
         }
     }
 }
@@ -312,7 +316,7 @@ impl ServiceName {
 string_enum! {
     /// A signal on a plugin context.
     pub enum ContextEvent {
-        /// Fires as the half goes away: the plugin turns off, reloads, or its window closes. The host disconnects every connection afterwards.
+        /// Fires as the half goes away with the reason (`"quit"`, `"reload"`, `"disable"`, or `"window-close"`). Existing 0-argument listeners ignore the argument. The host disconnects every connection afterwards.
         Disposing = "Disposing",
         /// Fires as the window gains or loses focus.
         FocusChanged = "FocusChanged",

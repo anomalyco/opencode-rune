@@ -295,6 +295,8 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
         // Quitting (File > Quit, the Quit command) installs a ready update on the way out too, as
         // closing the last window does; the second call of the two does nothing.
         .on_quit(|s, _| {
+            crate::plugin_host::on_app_before_quit(Some(s));
+            crate::plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             crate::background_notice::on_quit(s);
             // Before the state is saved: the engine's download has that long to leave its write.
             #[cfg(not(target_arch = "wasm32"))]
@@ -307,6 +309,18 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
             s.save_on_quit();
         })
         .on_close(|s, _| {
+            let quitting = rune::quitting();
+            if quitting || (!cfg!(target_os = "macos") && !s.other_windows()) {
+                crate::plugin_host::on_app_before_quit(Some(s));
+            }
+            crate::plugin_host::dispose_window(
+                s,
+                if quitting {
+                    opencode_plugin_spec::DisposeReason::Quit
+                } else {
+                    opencode_plugin_spec::DisposeReason::WindowClose
+                },
+            );
             crate::plugin_host::aux_windows::close_all(s);
             crate::plugin_host::native::embeds::close_all(s);
             s.plugins.restarts.cancel_all();

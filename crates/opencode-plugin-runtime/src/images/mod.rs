@@ -28,7 +28,7 @@ const MAX_PLUGIN_SURFACES: usize = 64;
 /// Maximum combined RGBA surface bytes held concurrently by one plugin (128 MiB).
 const MAX_PLUGIN_SURFACE_BYTES: usize = 128 << 20;
 
-type ReadPool = Arc<Mutex<(VecDeque<(u32, Source)>, usize)>>;
+type ReadPool = Arc<Mutex<(VecDeque<(u32, Source, Option<u32>)>, usize)>>;
 
 /// Explicit lifecycle state of the plugin image store.
 #[derive(Default)]
@@ -206,18 +206,35 @@ impl Images {
     /// Plugin `plugin`'s image from `source`, known by `key`: the image it loaded from there
     /// before (loading, loaded or failed), else a new one its bounded worker pool starts reading.
     pub fn load(&mut self, plugin: &str, key: String, source: impl FnOnce() -> Option<Source>) -> u32 {
-        if let Some(&id) = self.by_source.get(&(plugin.to_owned(), key.clone())) {
+        self.load_scaled(plugin, key, None, source)
+    }
+
+    /// Like [`Self::load`], with an optional `max_size` (clamped to `16..=8192` px) that downscales
+    /// large raster images off the UI thread via Rune's `ImageCache::load_scaled`.
+    pub fn load_scaled(
+        &mut self,
+        plugin: &str,
+        key: String,
+        max_size: Option<u32>,
+        source: impl FnOnce() -> Option<Source>,
+    ) -> u32 {
+        let max_size = max_size.map(|m| m.clamp(16, MAX_SURFACE_SIDE));
+        let cache_key = match max_size {
+            Some(m) => format!("{key}@max={m}"),
+            None => key,
+        };
+        if let Some(&id) = self.by_source.get(&(plugin.to_owned(), cache_key.clone())) {
             let now = self.next_tick();
             if let Some(entry) = self.map.get(&id) {
                 entry.last_used.set(now);
             }
             return id;
         }
-        let id = self.insert(plugin, None, Load::Fetching, Some(key.clone()));
-        self.by_source.insert((plugin.to_owned(), key), id);
+        let id = self.insert(plugin, None, Load::Fetching, Some(cache_key.clone()));
+        self.by_source.insert((plugin.to_owned(), cache_key), id);
         let sent = match source() {
             Some(source) => {
-                if self.enqueue(id, source) {
+                if self.enqueue(id, source, max_size) {
                     Ok(())
                 } else {
                     Err("this window loads no images")
@@ -239,7 +256,7 @@ impl Images {
         self.next
     }
 
-    fn enqueue(&mut self, id: u32, source: Source) -> bool {
+    fn enqueue(&mut self, id: u32, source: Source, max_size: Option<u32>) -> bool {
         struct ActiveGuard { pool: ReadPool, armed: bool }
         impl Drop for ActiveGuard {
             fn drop(&mut self) {
@@ -252,7 +269,7 @@ impl Images {
         let StoreState::Started { cache, waker, pool } = &self.state else { return false };
         let (cache, waker, pool) = (cache.clone(), waker.clone(), pool.clone());
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0.push_back((id, source));
+        guard.0.push_back((id, source, max_size));
         if guard.1 >= MAX_READERS {
             return true;
         }
@@ -274,10 +291,16 @@ impl Images {
                         }
                     }
                 };
-                let (id, source) = next;
+                let (id, source, max_size) = next;
                 let read = source.read().map(|bytes| {
                     let bytes: Arc<[u8]> = bytes.into();
-                    (cache.load(bytes.clone()), bytes)
+                    let img = match max_size {
+                        Some(max_px) if load::mime(&bytes) != "image/svg+xml" => {
+                            cache.load_scaled(bytes.clone(), max_px as f32, 1.0)
+                        }
+                        _ => cache.load(bytes.clone()),
+                    };
+                    (img, bytes)
                 });
                 fetched.lock().unwrap_or_else(|e| e.into_inner()).push((id, read));
                 waker();
@@ -290,7 +313,7 @@ impl Images {
         let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
         g.1 = g.1.saturating_sub(1);
         if g.1 == 0 {
-            if let Some(pos) = g.0.iter().rposition(|(queued, _)| *queued == id) {
+            if let Some(pos) = g.0.iter().rposition(|(queued, _, _)| *queued == id) {
                 g.0.remove(pos);
             }
             return false;

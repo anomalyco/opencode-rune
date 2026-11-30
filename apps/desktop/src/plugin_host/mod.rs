@@ -54,7 +54,7 @@ pub use flyout::{Flyout, FlyoutEvent, Overlay};
 pub use machines::{Hot, HotEffect, Life, LifeEffect, LifeEvent, Trust, TrustEffect, TrustEvent};
 pub use plugin::Half;
 pub use runtime::boot::{boot_builtin, doze_owed, ensure_plugin_running, first_frame, setup};
-pub use runtime::lifecycle::{drive, fire_named, poll, reload, step_trust, toggle};
+pub use runtime::lifecycle::{dispose_window, drive, fire_named, poll, reload, step_trust, toggle};
 pub use servers::{
     ServerRec, all as contributed_servers, authenticating as server_authenticating, changed as servers_changed,
     connect as connect_server, cover as server_cover, row as server_row, stage as servers_stage,
@@ -631,6 +631,30 @@ pub fn dialog_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// Fires `App.BeforeQuit` once across all running app halves during shutdown.
+pub fn on_app_before_quit(app: Option<&App>) {
+    app_half::before_quit(app);
+}
+
+/// Completes process-wide plugin shutdown (`App.BeforeQuit`, `ctx.Disposing("quit")`, detached flush, temp cleanup).
+pub fn finish_app_quit() {
+    app_half::finish_quit(None);
+}
+
+/// Records a main host window closing with `remaining` open host windows (`App.HostWindowClosed`).
+pub fn on_host_window_closed(remaining: usize) {
+    services::app_meta::push_host_window_closed(remaining);
+    bump();
+}
+
+/// Records a removed workspace/project (`Workspace.Removed`).
+pub fn workspace_removed(server: &str, directory: &str) {
+    if !directory.is_empty() {
+        services::app_meta::push_workspace_removed(server.to_owned(), directory.to_owned());
+        bump();
+    }
+}
+
 /// Kernel feature registration for the Luau plugin host's overlays and idle memory/dormancy rest hook.
 pub struct PluginHostFeature;
 
@@ -643,6 +667,16 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_slot(&ui::tooltip::TOOLTIP);
         builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
         builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
+        builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
+        builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
+        builder.add_visibility("plugin_host.visibility", |s, shown, _tx| {
+            if services::app_meta::step_visibility(s, services::app_meta::VisibilityEvent::OsShown(shown)) {
+                bump();
+                if let Some(w) = &s.plugins.waker {
+                    w();
+                }
+            }
+        });
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.window_overlay")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {

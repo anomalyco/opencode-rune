@@ -299,6 +299,18 @@ pub fn location_query(dir: Option<&str>) -> String {
     dir.filter(|d| !d.is_empty()).map_or_else(String::new, |d| format!("?location%5Bdirectory%5D={}", encode_component(d)))
 }
 
+/// Appends `location[directory]=…` to `path` unless it is already present or `dir` is empty.
+pub fn with_location_query(path: &str, dir: Option<&str>) -> String {
+    let Some(dir) = dir.filter(|d| !d.is_empty()) else {
+        return path.to_owned();
+    };
+    if path.contains("location[directory]=") || path.contains("location%5Bdirectory%5D=") {
+        return path.to_owned();
+    }
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}location%5Bdirectory%5D={}", encode_component(dir))
+}
+
 impl Server {
     /// A request whose failure says what the server said (`{ message }`), else its status.
     pub fn call(&self, method: &'static str, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -314,6 +326,57 @@ impl Server {
             crate::wire_error::WireKind::Status { message: Some(m), .. } => m,
             _ => e.to_string(),
         })
+    }
+
+    /// Sends a plugin API request (`Server:RequestAsync`, `Server:RpcAsync`, `Server:PairAsync`)
+    /// with optional workspace directory scope, filtered custom headers, and explicit timeout.
+    /// Returns `Ok((status, json, text))` for any HTTP response (including non-2xx statuses) or
+    /// `Err(message)` on transport failure.
+    pub fn plugin_request(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<Value>,
+        directory: Option<&str>,
+        headers: &[(String, String)],
+        timeout: Option<Duration>,
+    ) -> Result<(u16, Option<Value>, String), String> {
+        let path = with_location_query(path, directory);
+        let mut extra: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 1);
+        if let Some(dir) = directory.filter(|d| !d.is_empty() && d.is_ascii() && !d.bytes().any(|b| b < 0x20 || b == 0x7f)) {
+            extra.push(("x-opencode-directory", dir));
+        }
+        for (k, v) in headers {
+            let name = k.trim();
+            if name.is_empty()
+                || name.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b':')
+                || v.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f)
+            {
+                continue;
+            }
+            // Never let plugins overwrite auth, host, framing, or content-type on JSON requests.
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "authorization" | "host" | "content-length" | "transfer-encoding" | "connection" | "x-opencode-directory"
+            ) {
+                continue;
+            }
+            if body.is_some() && name.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
+            extra.push((name, v.as_str()));
+        }
+        let body_bytes = body.filter(|_| method != "GET" && method != "HEAD").map(|b| b.to_string().into_bytes());
+        let effective_timeout = timeout.unwrap_or_else(|| {
+            if method == "GET" { Duration::from_secs(30) } else { Duration::from_secs(600) }
+        });
+        let answer = self
+            .exchange(method, &path, body_bytes.as_deref(), Some(effective_timeout), &extra)
+            .map_err(|e| e.to_string())?;
+        let status = answer.status;
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        let json = serde_json::from_slice::<Value>(&answer.body).ok();
+        Ok((status, json, text))
     }
 
     pub fn integrations(&self, dir: Option<&str>) -> Result<Vec<Integration>, String> {

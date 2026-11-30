@@ -437,6 +437,23 @@ impl App {
             self.sort_projects();
             done.project = true;
         }
+        if matches!(ty, "project.removed" | "project.deleted" | "worktree.removed") {
+            let dir = data["directory"]
+                .as_str()
+                .or_else(|| data["worktree"].as_str())
+                .or_else(|| data["path"].as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    data["projectID"]
+                        .as_str()
+                        .or_else(|| data["id"].as_str())
+                        .and_then(|pid| self.projects.iter().find(|p| p.id == pid).map(|p| p.directory.clone()))
+                });
+            if let Some(dir) = dir {
+                let server = crate::plugin_host::services::session::server_id(crate::servers::runtime::active(self));
+                crate::plugin_host::workspace_removed(&server, &dir);
+            }
+        }
         done
     }
 

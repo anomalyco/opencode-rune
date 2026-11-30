@@ -234,8 +234,10 @@ pub struct Session {
     pub messages: Option<i64>,
     /// The HTTP status code of the session's last assistant message failure, when it failed with one (such as 402 or 429).
     pub last_error_status: Option<i64>,
+    /// Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`.
+    pub status: Option<SessionStatus>,
 }
-impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus"], [], []);
+impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus", "status"], [], []);
 
 /// A model as the server's catalog names it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -483,8 +485,10 @@ pub struct HttpRequest {
     pub basic_auth: Option<BasicAuth>,
     /// Seconds before it gives up. Defaults to 30.
     pub timeout: Option<f64>,
+    /// How to decode the response body: `"text"` (default) or `"bytes"` (returns `bytes` buffer, up to 64 MiB).
+    pub response_type: Option<HttpResponseType>,
 }
-impl_record!(HttpRequest, ["url", "method", "headers", "body", "json", "basicAuth", "timeout"], [], []);
+impl_record!(HttpRequest, ["url", "method", "headers", "body", "json", "basicAuth", "timeout", "responseType"], [], ["bytes"]);
 
 /// An HTTP answer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -504,7 +508,7 @@ pub struct HttpResponse {
     /// Why it failed.
     pub error: Option<String>,
 }
-impl_record!(HttpResponse, ["ok", "status", "headers", "text", "json", "error"], [], []);
+impl_record!(HttpResponse, ["ok", "status", "headers", "text", "json", "error"], [], ["bytes"]);
 
 /// A process to start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -530,8 +534,10 @@ pub struct ProcessSpec {
     pub encoding: Option<TextEncoding>,
     /// Sends stderr to a file rather than a pipe, read back as one `stderr` chunk as it exits: for programs that never exit after writing to a stderr pipe, as Windows' OpenSSH does after a failure.
     pub stderr_file: Option<bool>,
+    /// When true, the child process is detached and is not killed when the plugin disposes or the app quits.
+    pub detached: Option<bool>,
 }
-impl_record!(ProcessSpec, ["program", "args", "env", "cwd", "stdin", "keepStdin", "timeout", "encoding", "stderrFile"], [], []);
+impl_record!(ProcessSpec, ["program", "args", "env", "cwd", "stdin", "keepStdin", "timeout", "encoding", "stderrFile", "detached"], [], []);
 
 /// How a process ended.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1208,15 +1214,21 @@ pub struct TabOpenSpec {
 }
 impl_record!(TabOpenSpec, ["server", "sessionId", "directory", "focus"], [], []);
 
-/// Options for `Server:RequestAsync`.
+/// Options for `Server:RequestAsync`, `Server:PairAsync`, and `Server:RpcAsync`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ServerRequestOptions {
     /// Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server.
     pub server: Option<String>,
+    /// Optional workspace directory scope sent as the request location.
+    pub directory: Option<String>,
+    /// Optional extra HTTP request headers (authorization and hop-by-hop headers are ignored).
+    pub headers: Option<BTreeMap<String, String>>,
+    /// Optional request timeout in seconds, clamped to 1..300.
+    pub timeout: Option<f64>,
 }
-impl_record!(ServerRequestOptions, ["server"], [], []);
+impl_record!(ServerRequestOptions, ["server", "directory", "headers", "timeout"], [], []);
 
 /// Options for `Server:Resource`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
