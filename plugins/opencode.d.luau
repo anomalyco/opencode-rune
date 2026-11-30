@@ -3344,7 +3344,7 @@ export type UiDragItemProps = {
     opacity: number?,
     --- The accessibility role.
     role: Role?,
-    --- The accessible name.
+    --- Optional short display label shown in the drag ghost pill; when omitted, a compact grip indicator is shown instead of raw `data`.
     label: string?,
     --- A tooltip.
     help: string?,
@@ -3356,68 +3356,12 @@ export type UiDragItemProps = {
     dir: ("ltr" | "rtl" | "auto")?,
     --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
     cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
-    --- Space between children.
-    gap: number?,
-    --- How children sit across the axis.
-    align: UiAlign?,
-    --- How children sit along the axis.
-    justify: UiJustify?,
-    --- Centers children on both axes.
-    center: boolean?,
-    --- Children wrap onto more lines.
-    wrap: boolean?,
-    --- Background.
-    fill: Color?,
-    --- Background under the pointer.
-    hover: Color?,
-    --- Background while pressed.
-    press: Color?,
-    --- Draws the `surface-selected` fill and reports the selected state to assistive technology.
-    selected: boolean?,
-    --- Border color.
-    border: Color?,
-    --- Border width. Defaults to 1 when `border` is set.
-    borderWidth: number?,
-    --- Corner radius.
-    radius: number?,
-    --- Per-corner radii: top-left, top-right, bottom-right, bottom-left.
-    corners: { number }?,
-    --- A shadow from the app's elevation scale.
-    shadow: Elevation?,
-    --- Clips children to the box.
-    clip: boolean?,
-    --- Scrolls vertical overflow.
-    scrollY: boolean?,
-    --- Scrolls horizontal overflow.
-    scrollX: boolean?,
-    --- With `scrollY`: stays scrolled to the bottom as content grows, as a log or a chat does, until the reader scrolls up.
-    stickBottom: boolean?,
-    --- Takes keyboard focus.
-    focusable: boolean?,
-    --- Disables dragging when true.
-    disabled: boolean?,
-    --- Runs on a press.
-    onPress: UiHandler?,
-    --- Its `onPress` opens a menu, as Kobalte's `Menu.Trigger` does: a mouse runs it as the button goes down, and that press's release runs nothing. A key, a screen reader's Invoke or a tap run it on the click. Contract 1.1; a 1.0 host ignores it with one warning and opens on the click.
-    menuTrigger: boolean?,
-    --- Runs on a middle click, as a browser's `auxclick`: a tab closes, a row opens in the background. A `middle-press` event, with the modifier keys.
-    onMiddlePress: UiHandler?,
-    --- Runs as the pointer enters and leaves.
-    onHover: UiHandler?,
-    --- How hover and press fills change.
-    hoverTransition: HoverTransition?,
-    --- Starts a hover group: descendants with `hoverGroupColor` or `revealOnHover` react while this box is hovered.
-    hoverGroup: boolean?,
-    --- The text or icon color while the nearest hover group is hovered.
-    hoverGroupColor: Color?,
-    --- Shows only while the nearest hover group is hovered or focused.
-    revealOnHover: boolean?,
-    --- The default text and icon color for descendants.
-    color: Color?,
     --- Drag group name matched against `ui.dropZone` targets.
     group: string,
     --- Opaque string payload delivered to `onDragStart`, `onDragOver`, `onDrop`, and `onDragEnd`.
     data: string,
+    --- Disables dragging when true.
+    disabled: boolean?,
     --- Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`.
     onDragStart: UiHandler?,
     --- Runs when the drag ends or cancels, with `{ group, data, cancelled }`.
@@ -3490,66 +3434,10 @@ export type UiDropZoneProps = {
     dir: ("ltr" | "rtl" | "auto")?,
     --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
     cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
-    --- Space between children.
-    gap: number?,
-    --- How children sit across the axis.
-    align: UiAlign?,
-    --- How children sit along the axis.
-    justify: UiJustify?,
-    --- Centers children on both axes.
-    center: boolean?,
-    --- Children wrap onto more lines.
-    wrap: boolean?,
-    --- Background.
-    fill: Color?,
-    --- Background under the pointer.
-    hover: Color?,
-    --- Background while pressed.
-    press: Color?,
-    --- Draws the `surface-selected` fill and reports the selected state to assistive technology.
-    selected: boolean?,
-    --- Border color.
-    border: Color?,
-    --- Border width. Defaults to 1 when `border` is set.
-    borderWidth: number?,
-    --- Corner radius.
-    radius: number?,
-    --- Per-corner radii: top-left, top-right, bottom-right, bottom-left.
-    corners: { number }?,
-    --- A shadow from the app's elevation scale.
-    shadow: Elevation?,
-    --- Clips children to the box.
-    clip: boolean?,
-    --- Scrolls vertical overflow.
-    scrollY: boolean?,
-    --- Scrolls horizontal overflow.
-    scrollX: boolean?,
-    --- With `scrollY`: stays scrolled to the bottom as content grows, as a log or a chat does, until the reader scrolls up.
-    stickBottom: boolean?,
-    --- Takes keyboard focus.
-    focusable: boolean?,
-    --- Disables drop targeting when true.
-    disabled: boolean?,
-    --- Runs on a press.
-    onPress: UiHandler?,
-    --- Its `onPress` opens a menu, as Kobalte's `Menu.Trigger` does: a mouse runs it as the button goes down, and that press's release runs nothing. A key, a screen reader's Invoke or a tap run it on the click. Contract 1.1; a 1.0 host ignores it with one warning and opens on the click.
-    menuTrigger: boolean?,
-    --- Runs on a middle click, as a browser's `auxclick`: a tab closes, a row opens in the background. A `middle-press` event, with the modifier keys.
-    onMiddlePress: UiHandler?,
-    --- Runs as the pointer enters and leaves.
-    onHover: UiHandler?,
-    --- How hover and press fills change.
-    hoverTransition: HoverTransition?,
-    --- Starts a hover group: descendants with `hoverGroupColor` or `revealOnHover` react while this box is hovered.
-    hoverGroup: boolean?,
-    --- The text or icon color while the nearest hover group is hovered.
-    hoverGroupColor: Color?,
-    --- Shows only while the nearest hover group is hovered or focused.
-    revealOnHover: boolean?,
-    --- The default text and icon color for descendants.
-    color: Color?,
     --- Drag group name accepted by this drop zone.
     group: string,
+    --- Disables drop targeting when true.
+    disabled: boolean?,
     --- Runs as a compatible item drags over this zone, with `{ data, group, placement, x, y }`.
     onDragOver: UiHandler?,
     --- Runs when a compatible item drops onto this zone, with `{ data, group, placement }`.
@@ -3622,64 +3510,6 @@ export type UiSplitPaneProps = {
     dir: SplitDirection?,
     --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
     cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
-    --- Space between children.
-    gap: number?,
-    --- How children sit across the axis.
-    align: UiAlign?,
-    --- How children sit along the axis.
-    justify: UiJustify?,
-    --- Centers children on both axes.
-    center: boolean?,
-    --- Children wrap onto more lines.
-    wrap: boolean?,
-    --- Background.
-    fill: Color?,
-    --- Background under the pointer.
-    hover: Color?,
-    --- Background while pressed.
-    press: Color?,
-    --- Draws the `surface-selected` fill and reports the selected state to assistive technology.
-    selected: boolean?,
-    --- Border color.
-    border: Color?,
-    --- Border width. Defaults to 1 when `border` is set.
-    borderWidth: number?,
-    --- Corner radius.
-    radius: number?,
-    --- Per-corner radii: top-left, top-right, bottom-right, bottom-left.
-    corners: { number }?,
-    --- A shadow from the app's elevation scale.
-    shadow: Elevation?,
-    --- Clips children to the box.
-    clip: boolean?,
-    --- Scrolls vertical overflow.
-    scrollY: boolean?,
-    --- Scrolls horizontal overflow.
-    scrollX: boolean?,
-    --- With `scrollY`: stays scrolled to the bottom as content grows, as a log or a chat does, until the reader scrolls up.
-    stickBottom: boolean?,
-    --- Takes keyboard focus.
-    focusable: boolean?,
-    --- Takes no presses.
-    disabled: boolean?,
-    --- Runs on a press.
-    onPress: UiHandler?,
-    --- Its `onPress` opens a menu, as Kobalte's `Menu.Trigger` does: a mouse runs it as the button goes down, and that press's release runs nothing. A key, a screen reader's Invoke or a tap run it on the click. Contract 1.1; a 1.0 host ignores it with one warning and opens on the click.
-    menuTrigger: boolean?,
-    --- Runs on a middle click, as a browser's `auxclick`: a tab closes, a row opens in the background. A `middle-press` event, with the modifier keys.
-    onMiddlePress: UiHandler?,
-    --- Runs as the pointer enters and leaves.
-    onHover: UiHandler?,
-    --- How hover and press fills change.
-    hoverTransition: HoverTransition?,
-    --- Starts a hover group: descendants with `hoverGroupColor` or `revealOnHover` react while this box is hovered.
-    hoverGroup: boolean?,
-    --- The text or icon color while the nearest hover group is hovered.
-    hoverGroupColor: Color?,
-    --- Shows only while the nearest hover group is hovered or focused.
-    revealOnHover: boolean?,
-    --- The default text and icon color for descendants.
-    color: Color?,
     --- First pane size in logical points.
     size: number?,
     --- Minimum first pane size in logical points. Defaults to 80.
@@ -7406,9 +7236,9 @@ export type LayoutService = {
     ResizeSide: (self: LayoutService, width: number) -> (),
     --- Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session.
     StoredPanels: (self: LayoutService, sessionId: string?) -> { string },
-    --- Returns the persisted scroll offset stored under `key`, or nil if unset.
+    --- Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or nil if unset.
     ScrollGet: (self: LayoutService, key: string) -> number?,
-    --- Persists scroll offset `offset` under `key` for this window.
+    --- Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts).
     ScrollSet: (self: LayoutService, key: string, offset: number) -> (),
     --- Opens Settings at one of this plugin's pages, or at the top.
     OpenSettings: (self: LayoutService, pageId: string?) -> (),

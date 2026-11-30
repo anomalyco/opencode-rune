@@ -935,20 +935,21 @@
       { "name": "open", "type": "boolean?", "since": "1.14", "doc": "Keeps the rich tooltip open while true, regardless of pointer hover." },
       { "name": "disabled", "type": "boolean?", "since": "1.14", "doc": "Suppresses hover opening while true." }
     ] },
-    { "name": "UiDragItemProps", "kind": "record", "extends": ["UiBoxProps"], "doc": "`ui.dragItem` props: wraps children as a draggable item for matching `ui.dropZone` targets.", "fields": [
+    { "name": "UiDragItemProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.dragItem` props: wraps children as a draggable item for matching `ui.dropZone` targets.", "fields": [
       { "name": "group", "type": "string", "since": "1.15", "doc": "Drag group name matched against `ui.dropZone` targets." },
       { "name": "data", "type": "string", "since": "1.15", "doc": "Opaque string payload delivered to `onDragStart`, `onDragOver`, `onDrop`, and `onDragEnd`." },
+      { "name": "label", "type": "string?", "since": "1.15", "doc": "Optional short display label shown in the drag ghost pill; when omitted, a compact grip indicator is shown instead of raw `data`." },
       { "name": "disabled", "type": "boolean?", "since": "1.15", "doc": "Disables dragging when true." },
       { "name": "onDragStart", "type": "UiHandler?", "since": "1.15", "doc": "Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`." },
       { "name": "onDragEnd", "type": "UiHandler?", "since": "1.15", "doc": "Runs when the drag ends or cancels, with `{ group, data, cancelled }`." }
     ] },
-    { "name": "UiDropZoneProps", "kind": "record", "extends": ["UiBoxProps"], "doc": "`ui.dropZone` props: accepts items dragged from matching `ui.dragItem` sources.", "fields": [
+    { "name": "UiDropZoneProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.dropZone` props: accepts items dragged from matching `ui.dragItem` sources.", "fields": [
       { "name": "group", "type": "string", "since": "1.15", "doc": "Drag group name accepted by this drop zone." },
       { "name": "disabled", "type": "boolean?", "since": "1.15", "doc": "Disables drop targeting when true." },
       { "name": "onDragOver", "type": "UiHandler?", "since": "1.15", "doc": "Runs as a compatible item drags over this zone, with `{ data, group, placement, x, y }`." },
       { "name": "onDrop", "type": "UiHandler?", "since": "1.15", "doc": "Runs when a compatible item drops onto this zone, with `{ data, group, placement }`." }
     ] },
-    { "name": "UiSplitPaneProps", "kind": "record", "extends": ["UiBoxProps"], "doc": "`ui.splitPane(props, { first, second })` props: two panes separated by a pointer- and keyboard-resizable divider.", "fields": [
+    { "name": "UiSplitPaneProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.splitPane(props, { first, second })` props: two panes separated by a pointer- and keyboard-resizable divider.", "fields": [
       { "name": "dir", "type": "SplitDirection?", "since": "1.15", "doc": "Split orientation: `horizontal` (default, left/right) or `vertical` (top/bottom)." },
       { "name": "size", "type": "number?", "since": "1.15", "doc": "First pane size in logical points." },
       { "name": "minSize", "type": "number?", "since": "1.15", "doc": "Minimum first pane size in logical points. Defaults to 80." },
@@ -2337,8 +2338,8 @@
       { "name": "SideWidth", "kind": "method", "sig": "() -> number", "since": "1.15", "doc": "The side panel region's current width in logical points." },
       { "name": "ResizeSide", "kind": "method", "sig": "(width: number) -> ()", "since": "1.15", "doc": "Resizes the side panel region to `width` in logical points (clamped to valid panel width bounds)." },
       { "name": "StoredPanels", "kind": "method", "sig": "(sessionId: string?) -> { string }", "since": "1.15", "doc": "Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session." },
-      { "name": "ScrollGet", "kind": "method", "sig": "(key: string) -> number?", "since": "1.15", "doc": "Returns the persisted scroll offset stored under `key`, or nil if unset." },
-      { "name": "ScrollSet", "kind": "method", "sig": "(key: string, offset: number) -> ()", "since": "1.15", "doc": "Persists scroll offset `offset` under `key` for this window." },
+      { "name": "ScrollGet", "kind": "method", "sig": "(key: string) -> number?", "since": "1.15", "doc": "Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or nil if unset." },
+      { "name": "ScrollSet", "kind": "method", "sig": "(key: string, offset: number) -> ()", "since": "1.15", "doc": "Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts)." },
       { "name": "OpenSettings", "kind": "method", "sig": "(pageId: string?) -> ()", "doc": "Opens Settings at one of this plugin's pages, or at the top." },
       { "name": "NewDraft", "kind": "method", "sig": "(directory: string, prompt: string?) -> ()", "doc": "Opens a new session's draft in a folder, with a prompt typed in." },
       { "name": "OpenDraft", "kind": "method", "sig": "(spec: DraftSpec) -> ()", "doc": "Opens a new session's draft in a folder on a listed server, with a prompt typed in. Does nothing while the server is not listed." },

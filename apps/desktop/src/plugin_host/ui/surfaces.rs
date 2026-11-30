@@ -83,6 +83,7 @@ pub(super) fn render_opt_hashed(app: &App, p: &Pal, i: usize, surface: &str, f: 
     let _ = opencode_plugin_runtime::contribs::take_last_slot_returned_nil();
     let embed_guard = crate::plugin_host::native::embeds::begin_surface_render();
     let dnd_guard = super::dnd::begin_surface_render(surface);
+    let _split_guard = super::split_pane::begin_surface_render();
     let (built, read) = cx::recording(|| {
         cx::rendering_as(&id, || {
             super::tooltip::with_surface(surface, || {

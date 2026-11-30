@@ -310,8 +310,8 @@ Panels, settings and drafts in this window. Halves: window.
 | `:SideWidth` | `() -> number` | The side panel region's current width in logical points. Since 1.15. |
 | `:ResizeSide` | `(width: number) -> ()` | Resizes the side panel region to `width` in logical points (clamped to valid panel width bounds). Since 1.15. |
 | `:StoredPanels` | `(sessionId: string?) -> { string }` | Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session. Since 1.15. |
-| `:ScrollGet` | `(key: string) -> number?` | Returns the persisted scroll offset stored under `key`, or nil if unset. Since 1.15. |
-| `:ScrollSet` | `(key: string, offset: number) -> ()` | Persists scroll offset `offset` under `key` for this window. Since 1.15. |
+| `:ScrollGet` | `(key: string) -> number?` | Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or nil if unset. Since 1.15. |
+| `:ScrollSet` | `(key: string, offset: number) -> ()` | Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts). Since 1.15. |
 | `:OpenSettings` | `(pageId: string?) -> ()` | Opens Settings at one of this plugin's pages, or at the top. |
 | `:NewDraft` | `(directory: string, prompt: string?) -> ()` | Opens a new session's draft in a folder, with a prompt typed in. |
 | `:OpenDraft` | `(spec: DraftSpec) -> ()` | Opens a new session's draft in a folder on a listed server, with a prompt typed in. Does nothing while the server is not listed. |
@@ -2338,12 +2338,13 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 `ui.dragItem` props: wraps children as a draggable item for matching `ui.dropZone` targets.
 
-Also takes every field of [`UiBoxProps`](#uiboxprops).
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 | Field | Type | Description |
 |---|---|---|
 | `group` | `string` | Drag group name matched against `ui.dropZone` targets. Since 1.15. |
 | `data` | `string` | Opaque string payload delivered to `onDragStart`, `onDragOver`, `onDrop`, and `onDragEnd`. Since 1.15. |
+| `label` | `string?` | Optional short display label shown in the drag ghost pill; when omitted, a compact grip indicator is shown instead of raw `data`. Since 1.15. |
 | `disabled` | `boolean?` | Disables dragging when true. Since 1.15. |
 | `onDragStart` | `UiHandler?` | Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`. Since 1.15. |
 | `onDragEnd` | `UiHandler?` | Runs when the drag ends or cancels, with `{ group, data, cancelled }`. Since 1.15. |
@@ -2352,7 +2353,7 @@ Also takes every field of [`UiBoxProps`](#uiboxprops).
 
 `ui.dropZone` props: accepts items dragged from matching `ui.dragItem` sources.
 
-Also takes every field of [`UiBoxProps`](#uiboxprops).
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 | Field | Type | Description |
 |---|---|---|
@@ -2365,7 +2366,7 @@ Also takes every field of [`UiBoxProps`](#uiboxprops).
 
 `ui.splitPane(props, { first, second })` props: two panes separated by a pointer- and keyboard-resizable divider.
 
-Also takes every field of [`UiBoxProps`](#uiboxprops).
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 | Field | Type | Description |
 |---|---|---|

@@ -24,6 +24,40 @@ const HANDLE_THICKNESS: f32 = 6.0;
 /// Kernel slot holding this window's plugin `ui.splitPane` runtime state.
 pub(crate) static SPLIT_PANE: opencode_kernel::Slot<SplitPaneRuntime> = opencode_kernel::Slot::new();
 
+thread_local! {
+    /// Per-render sequence counter for unkeyed `ui.splitPane` calls within one surface.
+    static RENDER_SEQ: RefCell<Option<u32>> = const { RefCell::new(None) };
+}
+
+/// Resets the unkeyed `ui.splitPane` render counter for a surface render.
+pub(crate) struct SplitSurfaceGuard {
+    prev: Option<Option<u32>>,
+}
+
+impl Drop for SplitSurfaceGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            RENDER_SEQ.with(|s| *s.borrow_mut() = prev);
+        }
+    }
+}
+
+pub(crate) fn begin_surface_render() -> SplitSurfaceGuard {
+    let prev = RENDER_SEQ.with(|s| s.borrow_mut().replace(0));
+    SplitSurfaceGuard { prev: Some(prev) }
+}
+
+fn next_unkeyed_suffix() -> String {
+    RENDER_SEQ.with(|s| match &mut *s.borrow_mut() {
+        Some(n) => {
+            let cur = *n;
+            *n = cur.wrapping_add(1);
+            format!("split-pane-{cur}")
+        }
+        None => "split-pane".to_owned(),
+    })
+}
+
 /// Orientation of a split pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplitDir {
@@ -60,6 +94,14 @@ impl SplitDragState {
             Self::Idle => None,
             Self::Dragging { key, .. } => Some(key.as_str()),
         }
+    }
+
+    fn would_move(&self, delta: f32) -> bool {
+        let Self::Dragging { start_size, min_size, max_size, current, .. } = self else {
+            return false;
+        };
+        let next = (*start_size + delta).clamp(*min_size, *max_size);
+        (next - *current).abs() >= 0.25
     }
 }
 
@@ -135,19 +177,40 @@ pub fn step(state: &mut SplitDragState, event: SplitDragEvent) -> SplitDragEffec
     }
 }
 
+/// User-dragged/keyboard size paired with the controlled `size` prop bit pattern that was active
+/// when the user moved the divider. If the plugin later passes a different controlled `size` prop,
+/// the controlled prop takes precedence and sticks until the user drags again.
+#[derive(Clone, Copy, Debug)]
+struct StoredSize {
+    size: f32,
+    prop_bits: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct SplitPaneRuntime {
     pub drag: SplitDragState,
-    sizes: HashMap<String, f32>,
-    last_prop: RefCell<HashMap<String, u32>>,
+    sizes: HashMap<String, StoredSize>,
     extents: RefCell<HashMap<String, f32>>,
 }
 
-/// Dependency version for `Dep::SplitPane(full_key)`.
+impl SplitPaneRuntime {
+    fn live_size(&self, full_key: &str, prop_size: Option<f32>, is_drag: bool) -> f32 {
+        let prop_bits = prop_size.map(f32::to_bits);
+        if let Some(stored) = self.sizes.get(full_key)
+            && (is_drag || prop_bits.is_none() || stored.prop_bits == prop_bits)
+        {
+            return stored.size;
+        }
+        prop_size.unwrap_or(DEFAULT_SIZE)
+    }
+}
+
+/// Dependency version for `Dep::SplitPane(full_key)`. Uses tracked slot access so uncontrolled
+/// resizes invalidate enclosing `rune::region_with` scopes (panels, sidebar, home).
 pub(crate) fn dep_version(app: &App, full_key: &str) -> u64 {
-    let rt = app.kernel.slots.untracked(&SPLIT_PANE);
+    let rt = app.kernel.slots.get(&SPLIT_PANE);
     let mut h = DefaultHasher::new();
-    rt.sizes.get(full_key).map(|s| s.to_bits()).hash(&mut h);
+    rt.sizes.get(full_key).map(|s| (s.size.to_bits(), s.prop_bits)).hash(&mut h);
     (rt.drag.dragging_key() == Some(full_key)).hash(&mut h);
     h.finish()
 }
@@ -159,12 +222,6 @@ pub(crate) fn clear_plugin(app: &mut App, plugin: &str) {
         let rt = app.kernel.slots.untracked(&SPLIT_PANE);
         rt.drag.plugin() == Some(plugin) || rt.sizes.keys().any(|k| k.starts_with(&prefix))
     };
-    app.kernel
-        .slots
-        .untracked(&SPLIT_PANE)
-        .last_prop
-        .borrow_mut()
-        .retain(|k, _| !k.starts_with(&prefix));
     app.kernel
         .slots
         .untracked(&SPLIT_PANE)
@@ -191,6 +248,10 @@ fn effective_bounds(app: &App, full_key: &str, min_size: f32, max_prop: Option<f
     (min_s, max_s)
 }
 
+fn finite_f32(a: &NodeArgs, name: &str) -> Option<f32> {
+    a.number(name).filter(|n| n.is_finite()).map(|n| n as f32).filter(|v| v.is_finite())
+}
+
 /// `ui.splitPane({ key, dir?, size?, minSize?, maxSize?, onResize? }, { first, second })`.
 pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
     let dir = match a.string("dir") {
@@ -198,13 +259,15 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
         Some("horizontal") | None => SplitDir::Horizontal,
         Some(other) => return Err(format!("ui.splitPane dir must be horizontal or vertical, got {other:?}")),
     };
-    let min_size = a.number("minSize").map_or(DEFAULT_MIN_SIZE, |n| n as f32).max(24.0);
-    let max_prop = a.number("maxSize").map(|n| n as f32);
-    let prop_size = a.number("size").map(|n| n as f32);
+    let min_size = finite_f32(a, "minSize").unwrap_or(DEFAULT_MIN_SIZE).max(24.0);
+    let max_prop = finite_f32(a, "maxSize");
+    let prop_size = finite_f32(a, "size");
+    let prop_bits = prop_size.map(f32::to_bits);
     let on_resize = a.press_later("onResize");
-    let user_key = a.string("key").unwrap_or("split-pane").to_owned();
+    let user_key = a.string("key").map(str::to_owned).unwrap_or_else(next_unkeyed_suffix);
     let plugin: Rc<str> = cx::rendering().unwrap_or_else(|| Rc::from("plugin"));
-    let full_key = format!("{plugin}:{user_key}");
+    let surface = super::tooltip::current_surface();
+    let full_key = format!("{plugin}:{surface}:{user_key}");
 
     let first = if a.children.is_empty() { el() } else { a.children.remove(0) };
     let second = if a.children.is_empty() { el() } else { a.children.remove(0) };
@@ -212,26 +275,10 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
     cx::read(cx::Dep::SplitPane(full_key.clone()));
 
     let (current_size, dragging) = cx::with_app(|app| {
-        let rt = app.kernel.slots.untracked(&SPLIT_PANE);
+        let rt = app.kernel.slots.get(&SPLIT_PANE);
         let is_drag = rt.drag.dragging_key() == Some(full_key.as_str());
         let (min_s, max_s) = effective_bounds(app, &full_key, min_size, max_prop);
-        let prop_changed = if let Some(ps) = prop_size {
-            let bits = ps.to_bits();
-            let mut map = rt.last_prop.borrow_mut();
-            let prev = map.insert(full_key.clone(), bits);
-            prev.is_some_and(|p| p != bits)
-        } else {
-            false
-        };
-        let raw = if !is_drag && prop_changed {
-            prop_size.unwrap_or(DEFAULT_SIZE)
-        } else {
-            rt.sizes
-                .get(&full_key)
-                .copied()
-                .or(prop_size)
-                .unwrap_or(DEFAULT_SIZE)
-        };
+        let raw = rt.live_size(&full_key, prop_size, is_drag);
         (raw.clamp(min_s, max_s), is_drag)
     })
     .unwrap_or((prop_size.unwrap_or(DEFAULT_SIZE).max(min_size), false));
@@ -278,10 +325,8 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                         .kernel
                         .slots
                         .untracked(&SPLIT_PANE)
-                        .sizes
-                        .get(&drag_key)
-                        .copied()
-                        .unwrap_or(current_size);
+                        .live_size(&drag_key, prop_size, false)
+                        .clamp(min_s, max_s);
                     SplitDragEvent::Down {
                         plugin: drag_plugin.clone(),
                         key: drag_key.clone(),
@@ -298,6 +343,9 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                         }
                         SplitDir::Vertical => d.dy,
                     };
+                    if !app.kernel.slots.untracked(&SPLIT_PANE).drag.would_move(delta) {
+                        return tx.live_only();
+                    }
                     SplitDragEvent::Move { delta }
                 }
                 Phase::Up => SplitDragEvent::Up { cancelled: d.cancelled() },
@@ -306,7 +354,7 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
             let effect = step(&mut rt.drag, event);
             match effect {
                 SplitDragEffect::Resize { key, size } | SplitDragEffect::Restore { key, size } => {
-                    rt.sizes.insert(key, size);
+                    rt.sizes.insert(key, StoredSize { size, prop_bits });
                     tx.instant();
                     if let Some(cb) = &drag_cb {
                         cb.run(app, tx, vec![("size", Data::Number(f64::from(size)))]);
@@ -325,9 +373,12 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
             if !ev.mods.shift || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
                 return false;
             }
+            let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
             let step_delta = match (dir, &ev.key) {
-                (SplitDir::Horizontal, Key::Left) | (SplitDir::Vertical, Key::Up) => -KEY_STEP,
-                (SplitDir::Horizontal, Key::Right) | (SplitDir::Vertical, Key::Down) => KEY_STEP,
+                (SplitDir::Horizontal, Key::Left) => if rtl { KEY_STEP } else { -KEY_STEP },
+                (SplitDir::Horizontal, Key::Right) => if rtl { -KEY_STEP } else { KEY_STEP },
+                (SplitDir::Vertical, Key::Up) => -KEY_STEP,
+                (SplitDir::Vertical, Key::Down) => KEY_STEP,
                 _ => return false,
             };
             let (min_s, max_s) = effective_bounds(app, &key_key, min_size, max_prop);
@@ -335,12 +386,10 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                 .kernel
                 .slots
                 .untracked(&SPLIT_PANE)
-                .sizes
-                .get(&key_key)
-                .copied()
-                .unwrap_or(current_size);
+                .live_size(&key_key, prop_size, false)
+                .clamp(min_s, max_s);
             let next = (cur + step_delta).clamp(min_s, max_s);
-            app.kernel.slots.get_mut(&SPLIT_PANE).sizes.insert(key_key.clone(), next);
+            app.kernel.slots.get_mut(&SPLIT_PANE).sizes.insert(key_key.clone(), StoredSize { size: next, prop_bits });
             tx.instant();
             if let Some(cb) = &key_cb {
                 cb.run(app, tx, vec![("size", Data::Number(f64::from(next)))]);

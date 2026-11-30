@@ -9,6 +9,7 @@ use std::rc::Rc;
 use mlua::{FromLua, Lua, MultiValue, Table, Value};
 
 const MAX_SCROLL_KEYS_PER_PLUGIN: usize = 512;
+const MAX_SCROLL_KEY_LEN: usize = 256;
 const MAX_MENU_SUBMENU_DEPTH: usize = 8;
 
 /// Kernel slot holding per-window plugin scroll offsets (`Layout:ScrollGet` / `Layout:ScrollSet`).
@@ -36,11 +37,12 @@ pub(crate) fn any_dialog_open(app: &App) -> bool {
         || crate::popup::modal_open_below_popup(app)
 }
 
-/// Stores a finite scroll offset in `LAYOUT_SCROLL`, bounded per plugin.
+/// Stores a finite, non-negative in-memory scroll offset in `LAYOUT_SCROLL`, bounded per plugin.
 pub(crate) fn set_scroll_offset(app: &mut App, plugin: &Rc<str>, key: String, offset: f64) {
-    if !offset.is_finite() {
+    if !offset.is_finite() || key.is_empty() || key.len() > MAX_SCROLL_KEY_LEN {
         return;
     }
+    let clamped = offset.max(0.0);
     let slot = app.kernel.slots.get_mut(&LAYOUT_SCROLL);
     let full = (plugin.clone(), key);
     if !slot.offsets.contains_key(&full) {
@@ -49,7 +51,7 @@ pub(crate) fn set_scroll_offset(app: &mut App, plugin: &Rc<str>, key: String, of
             return;
         }
     }
-    slot.offsets.insert(full, offset);
+    slot.offsets.insert(full, clamped);
 }
 
 /// Dependency version for `Dep::LayoutScroll`.
@@ -371,8 +373,8 @@ fn layout(lua: &Lua, p: &Rc<str>, t: &Table) -> mlua::Result<()> {
     })?;
     let q = p.clone();
     method(lua, t, "ScrollSet", move |_, (key, offset): (String, f64)| {
-        if offset.is_finite() {
-            cx::ask(&q, Request::LayoutScroll { key, offset });
+        if offset.is_finite() && !key.is_empty() && key.len() <= MAX_SCROLL_KEY_LEN {
+            cx::ask(&q, Request::LayoutScroll { key, offset: offset.max(0.0) });
         }
         Ok(())
     })?;
@@ -558,7 +560,13 @@ fn dialog_select(lua: &Lua, p: &Rc<str>, a: MultiValue, done: Completer) -> mlua
     Ok(())
 }
 
-fn build_menu_entries(app: &App, mut menu: crate::popup::Menu, items: Vec<spec::MenuEntry>, depth: usize) -> crate::popup::Menu {
+fn build_menu_entries(
+    app: &App,
+    mut menu: crate::popup::Menu,
+    items: Vec<spec::MenuEntry>,
+    depth: usize,
+    prefix: &str,
+) -> crate::popup::Menu {
     for (idx, e) in items.into_iter().enumerate() {
         menu = match e.kind.unwrap_or_default() {
             spec::MenuEntryKind::Separator => menu.separator(),
@@ -566,10 +574,18 @@ fn build_menu_entries(app: &App, mut menu: crate::popup::Menu, items: Vec<spec::
             spec::MenuEntryKind::Item => {
                 let title = e.title.as_deref().unwrap_or_default();
                 let enabled = e.enabled.unwrap_or(true);
-                if let Some(children) = e.children.filter(|c| !c.is_empty() && depth < MAX_MENU_SUBMENU_DEPTH) {
-                    let sub_id = e.id.unwrap_or_else(|| format!("sub-{depth}-{idx}"));
-                    let sub = build_menu_entries(app, crate::popup::Menu::new(title), children, depth + 1);
+                let has_children = e.children.as_ref().is_some_and(|c| !c.is_empty());
+                if has_children && depth < MAX_MENU_SUBMENU_DEPTH {
+                    let children = e.children.unwrap_or_default();
+                    let child_prefix = format!("{prefix}{idx}-");
+                    let sub_id = e.id.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("sub-{prefix}{idx}"));
+                    let sub = build_menu_entries(app, crate::popup::Menu::new(title), children, depth + 1, &child_prefix);
                     menu.submenu_enabled(sub_id, title, enabled, sub)
+                } else if has_children {
+                    // Depth cap reached: render as a non-interactive disabled entry so clicking
+                    // never resolves an empty id.
+                    let capped_id = e.id.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("sub-cap-{prefix}{idx}"));
+                    menu.item(crate::popup::Item::new(capped_id, title).enabled(false))
                 } else {
                     let mut item = crate::popup::Item::new(e.id.as_deref().unwrap_or_default(), title);
                     if let Some(detail) = e.detail.filter(|d| !d.is_empty()) {
@@ -624,7 +640,7 @@ fn open_menu(lua: &Lua, p: &Rc<str>, a: MultiValue, done: Completer) -> mlua::Re
     if let Some(w) = s.width.filter(|w| *w > 0.0) {
         menu = menu.width(w as f32);
     }
-    let menu = with_app("Menu:OpenAsync", |app| Ok(build_menu_entries(app, menu, s.items, 0)))?;
+    let menu = with_app("Menu:OpenAsync", |app| Ok(build_menu_entries(app, menu, s.items, 0, "")))?;
     cx::ask(p, Request::Menu { anchor, menu, done });
     Ok(())
 }

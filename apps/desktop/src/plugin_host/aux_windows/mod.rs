@@ -253,18 +253,17 @@ pub(super) fn on_os_created(
     tx: &mut Tx,
 ) {
     let key = (Rc::<str>::from(plugin), id.to_owned());
-    let matches_opening = app
-        .kernel
-        .slots
-        .get(&AUX_MANAGER)
-        .entries
-        .get(&key)
-        .is_some_and(|e| matches!(e.phase, AuxWindowPhase::Opening { mailbox_key: cur, .. } if cur == mailbox_key));
-    if !matches_opening {
-        // Close arrived while Opening (or window was superseded/reaped): tear down the orphan.
+    let opening_ct = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| match e.phase {
+        AuxWindowPhase::Opening { mailbox_key: cur, click_through, .. } if cur == mailbox_key => Some(click_through),
+        _ => None,
+    });
+    let Some(click_through) = opening_ct else {
         native.close();
         handle_event(app, plugin, id, AuxWindowEvent::Closed { mailbox_key }, tx);
         return;
+    };
+    if click_through && let Err(err) = native.set_click_through(true) {
+        crate::plugin_host::console::push(plugin, rune_luau::LogLevel::Warn, &format!("Windows clickThrough failed: {err}"));
     }
     if let Some(entry) = app.kernel.slots.get_mut(&AUX_MANAGER).entries.get_mut(&key) {
         entry.os_handle = Some(native);
@@ -293,8 +292,10 @@ fn run_effects(app: &mut App, plugin: &str, id: &str, effects: Vec<AuxWindowEffe
             }
             AuxWindowEffect::ApplyClickThrough(on) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(os_h) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| e.os_handle.clone()) {
-                    drop(os_h.set_click_through(on));
+                if let Some(os_h) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| e.os_handle.clone())
+                    && let Err(err) = os_h.set_click_through(on)
+                {
+                    crate::plugin_host::console::push(plugin, rune_luau::LogLevel::Warn, &format!("Windows clickThrough failed: {err}"));
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = on;

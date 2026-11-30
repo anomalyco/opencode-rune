@@ -315,16 +315,17 @@ pub static UI_DIVIDER_PROPS: PropsSpec = PropsSpec::new("UiDividerProps", Some(&
 ]);
 
 /// `UiDragItemProps`.
-pub static UI_DRAG_ITEM_PROPS: PropsSpec = PropsSpec::new("UiDragItemProps", Some(&UI_BOX_PROPS), &[
+pub static UI_DRAG_ITEM_PROPS: PropsSpec = PropsSpec::new("UiDragItemProps", Some(&UI_LAYOUT_PROPS), &[
     PropSpec::new("group", PropType::String, true),
     PropSpec::new("data", PropType::String, true),
+    PropSpec::new("label", PropType::String, false),
     PropSpec::new("disabled", PropType::Bool, false),
     PropSpec::new("onDragStart", PropType::Handler, false),
     PropSpec::new("onDragEnd", PropType::Handler, false),
 ]);
 
 /// `UiDropZoneProps`.
-pub static UI_DROP_ZONE_PROPS: PropsSpec = PropsSpec::new("UiDropZoneProps", Some(&UI_BOX_PROPS), &[
+pub static UI_DROP_ZONE_PROPS: PropsSpec = PropsSpec::new("UiDropZoneProps", Some(&UI_LAYOUT_PROPS), &[
     PropSpec::new("group", PropType::String, true),
     PropSpec::new("disabled", PropType::Bool, false),
     PropSpec::new("onDragOver", PropType::Handler, false),
@@ -613,7 +614,7 @@ pub static UI_SPACER_PROPS: PropsSpec = PropsSpec::new("UiSpacerProps", Some(&UI
 ]);
 
 /// `UiSplitPaneProps`.
-pub static UI_SPLIT_PANE_PROPS: PropsSpec = PropsSpec::new("UiSplitPaneProps", Some(&UI_BOX_PROPS), &[
+pub static UI_SPLIT_PANE_PROPS: PropsSpec = PropsSpec::new("UiSplitPaneProps", Some(&UI_LAYOUT_PROPS), &[
     PropSpec::new("dir", PropType::Enum("SplitDirection"), false),
     PropSpec::new("size", PropType::Number, false),
     PropSpec::new("minSize", PropType::Number, false),

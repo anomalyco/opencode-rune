@@ -94,8 +94,8 @@ impl AuxWindowPhase {
         let mut h = std::hash::DefaultHasher::new();
         match self {
             Self::Closed => 0u8.hash(&mut h),
-            Self::Opening { mailbox_key, title, always_on_top, width, height, .. } => {
-                (1u8, *mailbox_key, title, *always_on_top, width.to_bits(), height.to_bits()).hash(&mut h);
+            Self::Opening { mailbox_key, title, always_on_top, click_through, width, height, .. } => {
+                (1u8, *mailbox_key, title, *always_on_top, *click_through, width.to_bits(), height.to_bits()).hash(&mut h);
             }
             Self::Open { mailbox_key, title, always_on_top, click_through, focused, width, height } => {
                 (2u8, *mailbox_key, title, *always_on_top, *click_through, *focused, width.to_bits(), height.to_bits()).hash(&mut h);
@@ -195,7 +195,9 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                     effects.push(AuxWindowEffect::ApplySize(req.width, req.height));
                     moved = true;
                 }
-                effects.push(AuxWindowEffect::ApplyFocus);
+                if !req.click_through {
+                    effects.push(AuxWindowEffect::ApplyFocus);
+                }
                 if moved {
                     effects.push(AuxWindowEffect::EmitChanged);
                 }
@@ -226,7 +228,9 @@ pub fn step(phase: &mut AuxWindowPhase, event: AuxWindowEvent) -> Vec<AuxWindowE
                     effects.push(AuxWindowEffect::ApplySize(req.width, req.height));
                     moved = true;
                 }
-                effects.push(AuxWindowEffect::ApplyFocus);
+                if !req.click_through {
+                    effects.push(AuxWindowEffect::ApplyFocus);
+                }
                 if moved {
                     effects.push(AuxWindowEffect::EmitChanged);
                 }

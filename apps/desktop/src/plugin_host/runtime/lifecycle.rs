@@ -211,6 +211,10 @@ fn stop(app: &mut App, i: usize, script: Script) {
     crate::plugin_host::ui::dnd::clear_plugin(app, &half.id);
     crate::plugin_host::ui::split_pane::clear_plugin(app, &half.id);
     services::ui::clear_plugin_scroll(app, &half.id);
+    opencode_ui::themes::unregister_plugin(&half.id);
+    if app.settings.theme.starts_with(&format!("{}:", half.id)) {
+        opencode_ui::themes::set_active(opencode_ui::themes::DEFAULT);
+    }
     if app.plugins.dialog.as_ref().is_some_and(|d| d.plugin == half.id) {
         app.plugins.dialog = None;
         opencode_kernel::AppOverlays::on_overlay_closed(app, "plugin.dialog");

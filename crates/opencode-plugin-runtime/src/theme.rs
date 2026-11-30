@@ -68,7 +68,7 @@ pub fn palette(name: &str, dark: bool) -> Option<Color> {
         "markdown-strong" => desktop("markdown-strong", desktop("text-strong", p.text)),
         "markdown-emph" => desktop("markdown-emph", desktop("text-base", p.muted)),
         "markdown-quote" => desktop("markdown-quote", desktop("text-weak", p.faint)),
-        "markdown-code" => desktop("markdown-code", p.v2.text_code_accent),
+        "markdown-code" => desktop("markdown-code", p.accent),
         _ => return None,
     })
 }

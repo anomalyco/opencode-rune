@@ -308,6 +308,11 @@ pub fn step(state: &mut PromptDialogState, event: PromptDialogEvent) -> Vec<Prom
             }
         },
         PromptDialogEvent::Accept => {
+            if let PromptDialogState::Open { active: ActivePromptDialog::Select { options, filter, .. }, .. } = state
+                && filtered_indices(options, filter.as_deref()).is_empty()
+            {
+                return effects;
+            }
             if let PromptDialogState::Open { active, queue, return_focus } = std::mem::take(state) {
                 let (done, value) = active.accept_resolution();
                 effects.push(PromptDialogEffect::Resolve { done, value });
@@ -325,9 +330,15 @@ pub fn step(state: &mut PromptDialogState, event: PromptDialogEvent) -> Vec<Prom
             if let PromptDialogState::Open { active: ActivePromptDialog::Select { options, selected, filter, .. }, .. } = state {
                 let visible = filtered_indices(options, filter.as_deref());
                 if !visible.is_empty() {
-                    let pos = visible.iter().position(|&i| i == *selected).unwrap_or(0) as i32;
-                    let next_pos = (pos + delta).rem_euclid(visible.len() as i32) as usize;
-                    *selected = visible[next_pos];
+                    match visible.iter().position(|&i| i == *selected) {
+                        Some(pos) => {
+                            let next_pos = (pos as i32 + delta).rem_euclid(visible.len() as i32) as usize;
+                            *selected = visible[next_pos];
+                        }
+                        None => {
+                            *selected = if delta >= 0 { visible[0] } else { visible[visible.len() - 1] };
+                        }
+                    }
                 }
             }
         }
@@ -500,8 +511,10 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         step_tx(app, PromptDialogEvent::MoveSelection(1), tx);
                         return true;
                     }
-                    Key::Enter if !on_cancel && !visible.is_empty() => {
-                        step_tx(app, PromptDialogEvent::Accept, tx);
+                    Key::Enter if !on_cancel => {
+                        if !visible.is_empty() {
+                            step_tx(app, PromptDialogEvent::Accept, tx);
+                        }
                         return true;
                     }
                     _ => {}

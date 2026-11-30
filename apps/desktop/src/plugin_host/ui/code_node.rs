@@ -1,7 +1,7 @@
 //! Inline syntax-highlighted code snippet host node (`ui.code`, contract 1.15).
 //!
 //! Highlights an inline string using `opencode_code_view` without requiring a workspace file or
-//! `CodeDocument`, backed by a bounded thread-local highlight cache.
+//! `CodeDocument`, backed by an entry- and byte-bounded thread-local highlight cache.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -14,36 +14,69 @@ use rune_luau::NodeArgs;
 
 use crate::App;
 use crate::palette::{Pal, pal};
+use crate::plugin_host::cx;
 
 const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHE_ITEM_BYTES: usize = 256 * 1024;
 const MAX_SNIPPET_LINES: u32 = 2_000;
+const MAX_SNIPPET_BYTES: usize = 512 * 1024;
 
 struct CachedSnippet {
+    lang: Option<String>,
     source: SourceLines,
     chunk: Arc<HighlightChunk>,
+    approx_bytes: usize,
 }
 
 #[derive(Default)]
 struct SnippetCache {
     map: HashMap<u64, CachedSnippet>,
     order: VecDeque<u64>,
+    total_bytes: usize,
 }
 
 impl SnippetCache {
+    fn evict_one(&mut self) -> bool {
+        let Some(evict) = self.order.pop_front() else { return false };
+        if let Some(old) = self.map.remove(&evict) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        true
+    }
+
     fn get_or_build(&mut self, key: u64, content: &str, lang: Option<&str>) -> (SourceLines, Arc<HighlightChunk>) {
-        if let Some(hit) = self.map.get(&key) {
+        if let Some(hit) = self.map.get(&key)
+            && hit.lang.as_deref() == lang
+            && hit.source.text() == content
+        {
             return (hit.source.clone(), Arc::clone(&hit.chunk));
         }
         let source = SourceLines::new(content);
         let total = source.len().clamp(1, MAX_SNIPPET_LINES);
         let chunk = HighlightChunk::lines(lang, 1, total, |n| source.line(n).unwrap_or(""));
-        if self.map.len() >= MAX_CACHE_ENTRIES
-            && let Some(evict) = self.order.pop_front()
-        {
-            self.map.remove(&evict);
+        // Estimate source + highlight span storage conservatively (~3x source length).
+        let approx_bytes = content.len().saturating_mul(3).max(256);
+        if content.len() <= MAX_CACHE_ITEM_BYTES {
+            if let Some(old) = self.map.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+                self.order.retain(|k| *k != key);
+            }
+            while (self.map.len() >= MAX_CACHE_ENTRIES || self.total_bytes + approx_bytes > MAX_CACHE_BYTES)
+                && self.evict_one()
+            {}
+            self.order.push_back(key);
+            self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+            self.map.insert(
+                key,
+                CachedSnippet {
+                    lang: lang.map(str::to_owned),
+                    source: source.clone(),
+                    chunk: Arc::clone(&chunk),
+                    approx_bytes,
+                },
+            );
         }
-        self.order.push_back(key);
-        self.map.insert(key, CachedSnippet { source: source.clone(), chunk: Arc::clone(&chunk) });
         (source, chunk)
     }
 }
@@ -67,6 +100,30 @@ fn resolve_lang(raw: Option<&str>) -> Option<String> {
     Some(lowered)
 }
 
+/// Bounds raw input to `MAX_SNIPPET_LINES` lines and `MAX_SNIPPET_BYTES` bytes before allocating
+/// `SourceLines`, preserving UTF-8 char boundaries.
+fn cap_input(raw: &str) -> &str {
+    let byte_capped = if raw.len() > MAX_SNIPPET_BYTES {
+        let mut end = MAX_SNIPPET_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let mut newlines = 0u32;
+    for (i, b) in byte_capped.bytes().enumerate() {
+        if b == b'\n' {
+            newlines += 1;
+            if newlines >= MAX_SNIPPET_LINES {
+                return &byte_capped[..i];
+            }
+        }
+    }
+    byte_capped
+}
+
 fn cache_key(content: &str, lang: Option<&str>) -> u64 {
     let mut h = DefaultHasher::new();
     content.hash(&mut h);
@@ -77,30 +134,27 @@ fn cache_key(content: &str, lang: Option<&str>) -> u64 {
 /// `ui.code({ content, language?, wrap?, lineNumbers?, maxLines? })`:
 /// renders an inline syntax-highlighted code block using `opencode_code_view`.
 pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
-    let content = a
-        .string("content")
-        .or_else(|| a.content())
-        .unwrap_or_default()
-        .to_owned();
+    let raw = a.string("content").or_else(|| a.content()).unwrap_or_default();
+    let content = cap_input(raw);
     let lang = resolve_lang(a.string("language"));
     let wrap = a.flag("wrap");
     let line_numbers = a.flag("lineNumbers");
     let max_lines = a.number("maxLines").and_then(|n| {
         if n.is_finite() && n >= 1.0 {
-            Some(n.floor() as u32)
+            Some(n.floor().min(f64::from(MAX_SNIPPET_LINES)) as u32)
         } else {
             None
         }
     });
     let key = a.string("key").map(str::to_owned);
+    let plugin = cx::rendering().unwrap_or_else(|| std::rc::Rc::from("plugin"));
     let pal: Pal = *pal(a.dark());
     let look = CodeLook::new(&pal);
 
-    let ckey = cache_key(&content, lang.as_deref());
-    let (source, chunk) = CACHE.with(|c| c.borrow_mut().get_or_build(ckey, &content, lang.as_deref()));
+    let ckey = cache_key(content, lang.as_deref());
+    let (source, chunk) = CACHE.with(|c| c.borrow_mut().get_or_build(ckey, content, lang.as_deref()));
 
-    let total = source.len().min(MAX_SNIPPET_LINES);
-    let display_lines = total.max(1);
+    let display_lines = source.len().clamp(1, MAX_SNIPPET_LINES);
     let digits = display_lines.ilog10() + 1;
     let gutter_w = if line_numbers { look.number_w(digits) } else { 0.0 };
 
@@ -143,16 +197,19 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
 
     let scroll_id = key
         .as_deref()
-        .map_or_else(|| format!("plugin-code-{ckey:x}"), |k| format!("plugin-code-{k}"));
+        .map_or_else(|| format!("plugin-code-{plugin}-{ckey:x}"), |k| format!("plugin-code-{plugin}-{k}"));
     let body = if let Some(limit) = max_lines {
-        if display_lines > limit {
+        if display_lines > limit || wrap {
             let max_h = limit as f32 * LINE_H + 12.0;
-            session_view::scroller::scroller(scroll_id).build::<App>(&pal, col().w_full().max_h(max_h), rows)
+            let vp = if wrap { col().w_full().max_h(max_h) } else { col().w_full().max_h(max_h).scroll_xy() };
+            session_view::scroller::scroller(scroll_id).build::<App>(&pal, vp, rows)
+        } else if !wrap {
+            el().key(scroll_id).w_full().scroll_x().child(rows)
         } else {
             rows
         }
     } else if !wrap {
-        el().w_full().clip_soft(0.0).child(rows)
+        el().key(scroll_id).w_full().scroll_x().child(rows)
     } else {
         rows
     };
