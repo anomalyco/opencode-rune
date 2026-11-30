@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.13";
+pub const CONTRACT: &str = "1.14";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 13;
+pub const CONTRACT_MINOR: u16 = 14;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -191,6 +191,10 @@ string_enum! {
         Askpass = "Askpass",
         /// Images for `ui.image`: loaded from a source or handed over, decoded off the UI thread by the window's image cache (PNG and APNG, JPEG, GIF, WebP, BMP, ICO, AVIF, ICNS and SVG).
         Images = "Images",
+        /// Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads.
+        Video = "Video",
+        /// Audio clip playback, cross-platform system text-to-speech synthesis, and clipboard image reads.
+        Audio = "Audio",
         /// The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.
         I18n = "I18n",
     }
@@ -232,6 +236,8 @@ impl ServiceName {
             Self::Qr => &[Half::Window, Half::App],
             Self::Askpass => &[Half::App],
             Self::Images => &[Half::Window],
+            Self::Video => &[Half::Window],
+            Self::Audio => &[Half::Window],
             Self::I18n => &[Half::Window, Half::App],
         }
     }
@@ -270,7 +276,9 @@ impl ServiceName {
             Self::Power => &["KeepAwake"],
             Self::Qr => &["Encode"],
             Self::Askpass => &["Listen"],
-            Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "Release"],
+            Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
+            Self::Video => &["Open", "Play", "Pause", "Seek", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
+            Self::Audio => &["SpeakAsync", "StopSpeaking", "PlayFileAsync", "Stop", "ClipboardImageAsync"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
         }
     }

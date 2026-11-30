@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use rune::{Image, ImageCache};
+use rune::{Image, ImageCache, Pixels};
 
 use load::{Load, LoadEffect, LoadEvent, Source};
 
@@ -19,6 +19,14 @@ const MAX_READERS: usize = 4;
 const MAX_SOURCE_ENTRIES: usize = 128;
 /// Maximum decoded pixel bytes kept for source-keyed plugin images across rest.
 const MAX_SOURCE_PIXELS: usize = 32 << 20;
+/// Maximum width or height of a plugin RGBA surface (matches Rune's atlas limit).
+const MAX_SURFACE_SIDE: u32 = 8192;
+/// Maximum byte size of a single RGBA surface (64 MiB: 4K RGBA is ~33 MiB).
+const MAX_SURFACE_BYTES: usize = 64 << 20;
+/// Maximum live RGBA surfaces held concurrently by one plugin.
+const MAX_PLUGIN_SURFACES: usize = 64;
+/// Maximum combined RGBA surface bytes held concurrently by one plugin (128 MiB).
+const MAX_PLUGIN_SURFACE_BYTES: usize = 128 << 20;
 
 type ReadPool = Arc<Mutex<(VecDeque<(u32, Source)>, usize)>>;
 
@@ -43,6 +51,7 @@ pub struct Images {
     /// A plugin's loads by source key, so the same source is the same image.
     by_source: HashMap<(String, String), u32>,
     next: u32,
+    next_surface_gen: u64,
     /// What the readers read, already decoding, waiting for the poll.
     fetched: Arc<Mutex<Vec<Fetched>>>,
     /// The videos plugins show (`ui.video`), by plugin and URL: one player each.
@@ -103,6 +112,90 @@ impl Images {
         let bytes: Arc<[u8]> = svg.as_bytes().into();
         let image = cache.load(bytes.clone());
         self.insert(plugin, Load::Decoding { image, bytes }, None)
+    }
+
+    fn valid_surface_bytes(width: u32, height: u32) -> Option<usize> {
+        if width == 0 || height == 0 || width > MAX_SURFACE_SIDE || height > MAX_SURFACE_SIDE {
+            return None;
+        }
+        let bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (bytes <= MAX_SURFACE_BYTES).then_some(bytes)
+    }
+
+    fn plugin_surface_usage(&self, plugin: &str, exclude: Option<u32>) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for (&id, entry) in &self.map {
+            if entry.plugin == plugin && exclude != Some(id)
+                && let Load::Surface { size: [w, h], .. } = &entry.load
+            {
+                count += 1;
+                bytes = bytes.saturating_add((*w as usize).saturating_mul(*h as usize).saturating_mul(4));
+            }
+        }
+        (count, bytes)
+    }
+
+    /// Allocates an updatable RGBA8 GPU frame surface for `plugin` (`Images:CreateSurface`).
+    /// Returns 0 when the window hasn't started, dimensions are invalid, or per-plugin caps are reached.
+    pub fn create_surface(&mut self, plugin: &str, width: u32, height: u32) -> u32 {
+        if self.cache().is_none() {
+            return 0;
+        }
+        let Some(needed) = Self::valid_surface_bytes(width, height) else { return 0 };
+        let (count, used) = self.plugin_surface_usage(plugin, None);
+        if count >= MAX_PLUGIN_SURFACES || used.saturating_add(needed) > MAX_PLUGIN_SURFACE_BYTES {
+            return 0;
+        }
+        self.next_surface_gen = self.next_surface_gen.wrapping_add(1).max(1);
+        let handle_gen = self.next_surface_gen;
+        self.insert(plugin, Load::Surface { pixels: Pixels::new(), size: [width, height], handle_gen }, None)
+    }
+
+    /// Updates an existing RGBA image or surface in place (`Images:UpdateRgba`) without allocating
+    /// a new ID. Uses Rune's `ImageCache::rgba_into` (latest-wins, off-thread mip generation for
+    /// large frames, wakes the window when ready).
+    pub fn update_rgba(&mut self, plugin: &str, id: u32, bytes: &[u8], width: u32, height: u32) -> bool {
+        let Some(cache) = self.cache().cloned() else { return false };
+        let Some(needed) = Self::valid_surface_bytes(width, height) else { return false };
+        if bytes.len() != needed {
+            return false;
+        }
+        let Some(entry) = self.map.get(&id).filter(|e| e.plugin == plugin && e.source_key.is_none()) else {
+            return false;
+        };
+        let is_surface = matches!(entry.load, Load::Surface { .. });
+        let (count, used) = self.plugin_surface_usage(plugin, Some(id));
+        if (!is_surface && count >= MAX_PLUGIN_SURFACES) || used.saturating_add(needed) > MAX_PLUGIN_SURFACE_BYTES {
+            return false;
+        }
+        let now = self.next_tick();
+        let bytes: Arc<[u8]> = bytes.into();
+        let entry = self.map.get_mut(&id).expect("checked above");
+        entry.last_used.set(now);
+        match &mut entry.load {
+            Load::Surface { pixels, size, .. } => {
+                *size = [width, height];
+                cache.rgba_into(pixels, width, height, bytes);
+            }
+            _ => {
+                let pixels = Pixels::new();
+                cache.rgba_into(&pixels, width, height, bytes);
+                self.next_surface_gen = self.next_surface_gen.wrapping_add(1).max(1);
+                entry.load = Load::Surface { pixels, size: [width, height], handle_gen: self.next_surface_gen };
+            }
+        }
+        true
+    }
+
+    /// Dependency stamp for `Dep::Image`: changes on status, dimension, or handle-type transitions
+    /// (same-size `UpdateRgba` frames stream straight to the GPU via `Pixels::signature` without
+    /// rebuilding the Luau view tree).
+    pub fn dep_stamp(&self, plugin: &str, id: u32) -> (&'static str, Option<[u32; 2]>, u64) {
+        match self.map.get(&id).filter(|e| e.plugin == plugin) {
+            Some(entry) => (entry.load.status(), entry.load.size(), entry.load.handle_gen()),
+            None => ("missing", None, 0),
+        }
     }
 
     /// Plugin `plugin`'s image from `source`, known by `key`: the image it loaded from there

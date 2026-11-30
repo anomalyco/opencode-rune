@@ -6,8 +6,12 @@ use std::cell::RefCell;
 #[derive(Default)]
 pub struct Shared {
     pub facts: Facts,
-    /// Images plugins handed over or loaded (`images`), drawn from renders too.
+    /// Images and live RGBA frame surfaces plugins handed over or loaded (`images`), drawn from renders too.
     pub images: RefCell<crate::plugin_host::images::Images>,
+    /// Managed native video playback handles (`Video` service and `ui.video`).
+    pub videos: RefCell<opencode_plugin_runtime::video::Videos>,
+    /// Supervised audio clip playback and OS TTS synthesis (`Audio` service).
+    pub audio: RefCell<opencode_plugin_runtime::audio::Audio>,
 }
 
 /// What the app knows that plugins ask about.

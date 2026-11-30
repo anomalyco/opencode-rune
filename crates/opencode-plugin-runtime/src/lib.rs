@@ -6,6 +6,7 @@
 //! that have zero dependency on any specific application shell.
 
 pub mod askpass;
+pub mod audio;
 pub mod boot;
 pub mod catalogs;
 pub mod chunk;
@@ -32,5 +33,6 @@ pub mod svg;
 pub mod tasks;
 pub mod theme;
 pub mod ui_nodes;
+pub mod video;
 
 pub use contribs::Kind;
