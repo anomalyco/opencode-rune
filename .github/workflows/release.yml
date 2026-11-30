@@ -1501,6 +1501,8 @@ jobs:
                   name = info.filename
                   if not name or name.startswith("/") or "\\" in name or ".." in name.split("/"):
                       raise SystemExit(f"unsafe zip entry path: {name!r}")
+                  if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                      raise SystemExit(f"symlink zip entry: {name!r}")
                   if name != "Chromium Embedded Framework.framework/" and not name.startswith("Chromium Embedded Framework.framework/"):
                       raise SystemExit(f"unexpected zip entry outside framework: {name!r}")
           PY
