@@ -46,8 +46,8 @@ pub struct Dormant {
     pub asleep: BTreeMap<String, Asleep>,
     /// Every record read or made this launch; written back when one changed.
     records: Records,
-    /// Events kept for a plugin that started, handed to it at the next poll.
-    pub catch_up: BTreeMap<String, Vec<(String, serde_json::Value)>>,
+    /// Events kept for a plugin that started, handed to it at the next poll: `(server_id, ty, data)`.
+    pub catch_up: BTreeMap<String, Vec<(String, String, serde_json::Value)>>,
     /// Wake requests queued by views of this window since the last poll.
     asked: std::cell::RefCell<Vec<(String, Wait)>>,
     /// Count of settings-open retries for bundled settings plugins killed by a startup watchdog.
@@ -140,7 +140,7 @@ pub fn note_started(app: &mut App, i: usize) {
         locale: opencode_i18n::locale().id().to_owned(),
         window: record_kinds(&p.half.contribs.borrow(), &[]),
         app: app_half,
-        events: p.half.events.borrow().iter().map(|(_, prefix, _)| prefix.clone()).collect(),
+        events: p.half.events.borrow().iter().map(|(_, prefix, _, _)| prefix.clone()).collect(),
         signals,
     };
     let d = &mut app.plugins.dormant;
@@ -211,9 +211,13 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
         Overlay::Popover { plugin, .. } | Overlay::PillMenu { plugin, .. } => &**plugin == id,
         Overlay::Closed => false,
     };
-    half.procs.is_busy() || !half.held.borrow().is_empty()
+    half.procs.is_busy() || half.sockets.is_busy() || half.watchers.is_busy() || !half.held.borrow().is_empty()
         || app.plugins.dialog.as_ref().is_some_and(|d| &*d.plugin == id) || overlay
-        || super::app_half::each(|a| (&*a.half.id == id).then(|| a.half.procs.is_busy() || !a.half.held.borrow().is_empty())).into_iter().any(|b| b)
+        || super::app_half::each(|a| {
+            (&*a.half.id == id).then(|| {
+                a.half.procs.is_busy() || a.half.sockets.is_busy() || a.half.watchers.is_busy() || !a.half.held.borrow().is_empty()
+            })
+        }).into_iter().any(|b| b)
 }
 
 /// One window's dormant app half `id` is gone (it started, was turned off, or its window closed).
@@ -541,14 +545,14 @@ pub fn want_pills(app: &App) -> bool {
     !ids.is_empty()
 }
 
-/// Keeps server event `ty` for each dormant plugin that listened for it.
-pub fn buffer_event(app: &App, ty: &str, data: &serde_json::Value) {
+/// Keeps server event `ty` from `server_id` for each dormant plugin that listened for it.
+pub fn buffer_event(app: &App, server_id: &str, ty: &str, data: &serde_json::Value) {
     for a in app.plugins.dormant.asleep.values().filter(|a| a.record.events.iter().any(|p| ty.starts_with(p.as_str()))) {
         let mut events = a.events.borrow_mut();
         if events.len() >= KEPT_EVENTS {
             events.pop_front();
         }
-        events.push_back((ty.to_owned(), data.clone()));
+        events.push_back((server_id.to_owned(), ty.to_owned(), data.clone()));
     }
 }
 

@@ -60,9 +60,11 @@ pub use servers::{
 };
 pub use sources::{Origin, Tier};
 pub use surfaces::{
-    dialog_card, dialog_view_in, file_viewer, has_live_settings_section, pill_views, popover_view, settings_page,
-    settings_page_actions, settings_page_icon, settings_page_ids, settings_page_key, settings_page_title,
-    settings_pages, sidebar_items, slot, slot_with, titlebar_items,
+    dialog_card, dialog_view_in, draft_composer_after_slots, file_viewer, has_live_settings_section, has_slot,
+    home_main_slots, message_footer_slots, message_footer_version, message_menu_slots, pill_views, popover_view,
+    settings_page, settings_page_actions, settings_page_icon, settings_page_ids, settings_page_key,
+    settings_page_title, settings_pages, sidebar_items, sidebar_section_slots, slot, slot_with, titlebar_items,
+    window_overlay_slots,
 };
 pub use trust::dialog as trust_dialog;
 pub use ui::view::settings_section;
@@ -94,6 +96,7 @@ pub fn surfaces_version(app: &App) -> u64 {
     app.plugins.titlebar_hover.hash(&mut h);
     app.plugins.titlebar_drops.hash(&mut h);
     app.plugins.titlebar_focus.hash(&mut h);
+    (*app.appearance_state.reduced_motion).hash(&mut h);
     for p in app.plugins.list.iter() {
         p.half.surface_version(p.script()).hash(&mut h);
     }
@@ -225,8 +228,8 @@ pub struct PluginHost {
     pub(crate) mcp_calls: RefCell<HashMap<u64, (opencode_kit::client_mcp::McpCall, rune::time::Instant)>>,
     /// Next MCP tool call id for this window.
     pub(crate) next_mcp_call: Cell<u64>,
-    /// Server events plugins listen for, waiting for the next poll.
-    events: RefCell<Vec<(String, serde_json::Value)>>,
+    /// Server events plugins listen for, waiting for the next poll: `(server_id, ty, data)`.
+    events: RefCell<Vec<(String, String, serde_json::Value)>>,
     watcher: Option<runtime::hot::Watcher>,
     /// Surface renders that ran a script, and those a memo answered, for the metrics.
     pub renders: Cell<u64>,
@@ -393,15 +396,33 @@ fn notify_picker_inner(app: &mut App, kind: crate::pickers::Kind, only_new: bool
 
 /// Queues a server event for the plugins listening for its type, delivered on the next poll.
 pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
-    if dormant::listens(app, ty) {
-        dormant::buffer_event(app, ty, data);
+    let dormant_hit = dormant::listens(app, ty);
+    let has_prefix_listener = app.plugins.running().any(|(_, p)| {
+        p.half.events.borrow().iter().any(|(_, prefix, _, _)| ty.starts_with(prefix.as_str()))
+    });
+    if !dormant_hit && !has_prefix_listener {
+        return;
     }
-    let host = &app.plugins;
-    let wanted = host
-        .running()
-        .any(|(_, p)| p.half.events.borrow().iter().any(|(_, prefix, _)| ty.starts_with(prefix.as_str())));
+    let srv = services::session::server_id(crate::servers::runtime::active(app));
+    if dormant_hit {
+        dormant::buffer_event(app, &srv, ty, data);
+    }
+    if !has_prefix_listener {
+        return;
+    }
+    let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));
+    let wanted = app.plugins.running().any(|(_, p)| {
+        p.half.events.borrow().iter().any(|(_, prefix, server, _)| {
+            ty.starts_with(prefix.as_str())
+                && match server.as_deref() {
+                    Some("*") => true,
+                    Some(f) => f == srv,
+                    None => srv == window_srv,
+                }
+        })
+    });
     if wanted {
-        host.events.borrow_mut().push((ty.to_owned(), data.clone()));
+        app.plugins.events.borrow_mut().push((srv, ty.to_owned(), data.clone()));
     }
 }
 
@@ -618,13 +639,33 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
     }
 
     fn register(&self, builder: &mut opencode_kernel::KernelBuilder<App>) {
+        builder.register_slot(&ui::tooltip::TOOLTIP);
+        builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
+        builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new("plugin.window_overlay")
+                .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    window_overlay_slots(s, p)
+                }),
+        );
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.popover")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
                     let p = crate::palette::pal(s.dark(cx));
                     popover_view(s, p)
                 })
+                .above("plugin.window_overlay")
                 .with_key(popover_key),
+        );
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new("plugin.tooltip")
+                .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    ui::tooltip::overlay(s, p)
+                })
+                .above("plugin.popover")
+                .with_key(ui::tooltip::on_key),
         );
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.dialog.standard")
@@ -642,7 +683,18 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 })
                 .above("dialog.move_recovery")
                 .with_key(dialog_key)
+                .after_key(ui::prompt_dialog::OVERLAY_ID)
                 .with_dismiss(requests::dismiss_dialog),
+        );
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new(ui::prompt_dialog::OVERLAY_ID)
+                .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    ui::prompt_dialog::view(s, p, cx)
+                })
+                .above("plugin.dialog")
+                .with_key(ui::prompt_dialog::key)
+                .with_dismiss(ui::prompt_dialog::dismiss),
         );
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.trust")
@@ -650,7 +702,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                     let p = crate::palette::pal(s.dark(cx));
                     trust_dialog(s, p, cx)
                 })
-                .above("plugin.popover"),
+                .above("plugin.tooltip"),
         );
         builder.add_rest("plugin_host.rest", |s, keep| {
             s.plugins.shared.images.borrow_mut().rest();
@@ -664,6 +716,32 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                         _ => true,
                     }
                 });
+                let keep_surface = |key: &str| {
+                    if key.starts_with("slot:session.")
+                        && let Some(sid) = key.split(':').nth(3)
+                        && !sid.is_empty()
+                    {
+                        return keep(sid);
+                    }
+                    true
+                };
+                let mut reads = p.half.reads.borrow_mut();
+                reads.retain(|key, _| keep_surface(key));
+                if reads.len() > 256 {
+                    reads.retain(|key, _| !key.starts_with("slot:session.message."));
+                }
+                drop(reads);
+                let mut failed = p.half.failed.borrow_mut();
+                failed.retain(|key| keep_surface(key));
+                if failed.len() > 256 {
+                    failed.retain(|key| !key.starts_with("slot:session.message."));
+                }
+                drop(failed);
+                let mut empty = p.half.empty.borrow_mut();
+                empty.retain(|key| keep_surface(key));
+                if empty.len() > 256 {
+                    empty.retain(|key| !key.starts_with("slot:session.message."));
+                }
             }
             if s.tabs.is_empty() && matches!(&*s.route, crate::Route::Home) {
                 dormant::sleep_unused(s);

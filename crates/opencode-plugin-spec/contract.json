@@ -114,7 +114,8 @@
     { "name": "MenuName", "rust": true, "doc": "A host menu a menu item joins.", "values": [
       { "value": "session.panel", "doc": "The + menu before the side panel's tabs, and the New tab view." },
       { "value": "server.add", "doc": "The Add server menu in Settings › Servers." },
-      { "value": "server.row", "doc": "The menu of each server row in Settings › Servers. `run` receives the row's server key." }
+      { "value": "server.row", "doc": "The menu of each server row in Settings › Servers. `run` receives the row's server key." },
+      { "value": "session.message", "since": "1.14", "doc": "A timeline message's action and context menu. `when`, `enabled`, and `run` receive the message id (and optional context table `{ sessionId, messageId, role, text }`)." }
     ] },
     { "name": "MenubarMenu", "rust": true, "doc": "A submenu of the app menu bar.", "values": [
       { "value": "app", "doc": "The app menu." },
@@ -131,7 +132,13 @@
       { "value": "session.location.menu", "doc": "Rows in the session's project and location menu." },
       { "value": "session.panel.end", "doc": "The actions after the side panel's tabs." },
       { "value": "session.panel.new", "doc": "The top of the side panel's New tab view, above its launchers." },
-      { "value": "session.panel.new.list", "doc": "Below the launchers of the side panel's New tab view, before Recently closed." }
+      { "value": "session.panel.new.list", "doc": "Below the launchers of the side panel's New tab view, before Recently closed." },
+      { "value": "home.main", "since": "1.14", "doc": "Rendered in the Home view above the session list. Receives `{ server?, directory? }`." },
+      { "value": "new-session.composer.after", "since": "1.14", "doc": "Rendered directly below the new-session (draft) composer. Receives `{ server?, directory? }`." },
+      { "value": "session.message.footer", "since": "1.14", "doc": "Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`." },
+      { "value": "session.message.menu", "since": "1.14", "doc": "Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`." },
+      { "value": "sidebar.section", "since": "1.14", "doc": "Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`." },
+      { "value": "window.overlay", "since": "1.14", "doc": "A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`." }
     ] },
     { "name": "HostSettingsPage", "rust": true, "doc": "A host settings page a settings page can add a section to.", "values": [
       { "value": "general", "doc": "Settings › General." },
@@ -446,6 +453,16 @@
     { "name": "NumberNotation", "rust": true, "doc": "How a number is written.", "values": [
       { "value": "standard", "doc": "Every digit: `12,345`." },
       { "value": "compact", "doc": "Short, with a unit, lowercased: `12k`, `3m`." }
+    ] },
+    { "name": "TabKind", "rust": true, "doc": "Whether a window tab holds a session or a new-session draft.", "values": [
+      { "value": "session", "since": "1.14", "doc": "A session tab." },
+      { "value": "draft", "since": "1.14", "doc": "A new-session draft tab." }
+    ] },
+    { "name": "WsState", "rust": true, "doc": "Where a plugin WebSocket connection stands.", "values": [
+      { "value": "connecting", "since": "1.14", "doc": "Dialing the server and performing the WebSocket handshake." },
+      { "value": "open", "since": "1.14", "doc": "Connected and ready to send and receive frames." },
+      { "value": "closing", "since": "1.14", "doc": "Close handshake in flight." },
+      { "value": "closed", "since": "1.14", "doc": "Disconnected." }
     ] }
   ],
   "types": [
@@ -488,6 +505,7 @@
       { "name": "Changed", "kind": "signal", "payload": "LiveState", "doc": "Fires on every state change and every new value." }
     ] },
     { "name": "View", "kind": "object", "doc": "What a render callback receives first. Render callbacks must not yield.", "members": [
+      { "name": "reducedMotion", "kind": "field", "type": "boolean", "since": "1.14", "doc": "True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`." },
       { "name": "Memo", "kind": "method", "sig": "(key: string, version: MemoVersion, build: () -> UiNode?) -> UiNode?", "doc": "Returns the subtree `build` returns, and calls `build` again only when `version` changes. An unchanged frame costs no Luau call. Keep `key` unique within the render." },
       { "name": "Handler", "kind": "method", "sig": "(callback: (event: UiEvent) -> ()) -> UiHandler", "doc": "Wraps `callback` for an `on*` property. The handler runs as a coroutine, so it may call `Async` methods and `task.wait`." }
     ] },
@@ -527,6 +545,11 @@
       { "name": "Blur", "kind": "method", "sig": "() -> ()", "doc": "Takes keyboard focus from the field." },
       { "name": "SelectAll", "kind": "method", "sig": "() -> ()", "doc": "Selects the whole text." },
       { "name": "Focused", "kind": "method", "sig": "() -> boolean", "doc": "The field has keyboard focus." },
+      { "name": "Selection", "kind": "method", "sig": "() -> EditorSelection", "since": "1.14", "doc": "The current selection range in 0-based UTF-8 byte offsets." },
+      { "name": "SetSelection", "kind": "method", "sig": "(start: integer, stop: integer) -> ()", "since": "1.14", "doc": "Sets the selection range (or caret when start == stop) in 0-based UTF-8 byte offsets." },
+      { "name": "Insert", "kind": "method", "sig": "(text: string) -> ()", "since": "1.14", "doc": "Inserts text at the current caret or replaces the active selection, recording an undo step." },
+      { "name": "Undo", "kind": "method", "sig": "() -> ()", "since": "1.14", "doc": "Undoes the most recent edit." },
+      { "name": "Redo", "kind": "method", "sig": "() -> ()", "since": "1.14", "doc": "Redoes the most recently undone edit." },
       { "name": "Changed", "kind": "signal", "payload": "string", "doc": "Fires with the new text after each edit." },
       { "name": "Submitted", "kind": "signal", "payload": "string", "doc": "Fires with the text when the user presses Enter." },
       { "name": "FocusChanged", "kind": "signal", "payload": "boolean", "doc": "Fires as the field takes keyboard focus (true) or loses it (false)." },
@@ -791,6 +814,8 @@
       { "name": "disabled", "type": "boolean?", "doc": "Takes no typing." },
       { "name": "readOnly", "type": "boolean?", "doc": "Takes no typing but looks as usual, such as while what was typed is sent." },
       { "name": "multiline", "type": "boolean?", "doc": "Grows to more lines. Enter inserts a line break; Mod+Enter submits." },
+      { "name": "mono", "type": "boolean?", "since": "1.14", "doc": "Uses the monospace code font." },
+      { "name": "lineNumbers", "type": "boolean?", "since": "1.14", "doc": "Shows a synchronized line-number gutter beside a multiline code field." },
       { "name": "variant", "type": "FieldVariant?", "doc": "The look. Defaults to `default`." },
       { "name": "icon", "type": "IconName?", "since": "1.7", "doc": "An icon in the box before the text, as Desktop's `TextInput` `leadingIcon`: a search field's magnifying glass. The `default` variant only." },
       { "name": "clearable", "type": "boolean?", "since": "1.7", "doc": "A Clear button at the box's end that empties the field, as Desktop's `TextInput` `showClearButton`: set it while the field has text. The `default` variant only." },
@@ -872,6 +897,13 @@
       { "name": "hideClose", "type": "boolean?", "doc": "Leaves out the close button." },
       { "name": "closeLabel", "type": "string?", "doc": "The close button's accessible name. Defaults to Close." },
       { "name": "wrapTitle", "type": "boolean?", "since": "1.5", "doc": "Whether the title wraps across lines (breaking anywhere for long identifiers). Defaults to true; set false for short single-line dialog titles." }
+    ] },
+    { "name": "UiTooltipProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.tooltip(props, { trigger, content })` props: wraps `trigger` and shows rich `UiNode` `content` in a floating tooltip surface while hovered or while `open` is true.", "fields": [
+      { "name": "side", "type": "Side?", "since": "1.14", "doc": "Where the tooltip shows relative to the trigger. Defaults to `bottom` (or `helpSide` when set)." },
+      { "name": "align", "type": "Align?", "since": "1.14", "doc": "Alignment along that side. Defaults to `center`." },
+      { "name": "gap", "type": "number?", "since": "1.14", "doc": "Distance from the trigger in points. Defaults to 6." },
+      { "name": "open", "type": "boolean?", "since": "1.14", "doc": "Keeps the rich tooltip open while true, regardless of pointer hover." },
+      { "name": "disabled", "type": "boolean?", "since": "1.14", "doc": "Suppresses hover opening while true." }
     ] },
     { "name": "UiMarkdownProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.markdown` props. Native: parsing, shaping, code fences and Mermaid diagrams stay in the host.", "fields": [
       { "name": "source", "type": "string", "doc": "The Markdown." },
@@ -1054,7 +1086,8 @@
     { "name": "ComposerModel", "kind": "record", "rust": true, "doc": "The model selected in the composer.", "fields": [
       { "name": "providerId", "type": "string", "doc": "The provider id." },
       { "name": "modelId", "type": "string", "doc": "The model id." },
-      { "name": "name", "type": "string", "doc": "Its display name." }
+      { "name": "name", "type": "string", "doc": "Its display name." },
+      { "name": "variant", "type": "string?", "since": "1.14", "doc": "The selected model variant, such as `high`, or nil for the model's default." }
     ] },
     { "name": "Resource", "kind": "record", "rust": true, "doc": "A cached server read.", "fields": [
       { "name": "status", "type": "ResourceStatus", "doc": "Its state." },
@@ -1656,6 +1689,12 @@
       { "name": "render", "type": "(view: View, props: SettingsPageProps) -> UiNode?", "doc": "Draws the page or section." },
       { "name": "renderActions", "type": "((view: View) -> UiNode?)?", "doc": "Draws controls at the end of the page's header, such as a link out." }
     ] },
+    { "name": "MessageMenuContext", "kind": "record", "doc": "Message context passed as the second argument to `session.message` menu item callbacks (`when`, `enabled`, `run`).", "fields": [
+      { "name": "sessionId", "type": "string", "since": "1.14", "doc": "The session id." },
+      { "name": "messageId", "type": "string", "since": "1.14", "doc": "The message id." },
+      { "name": "role", "type": "string", "since": "1.14", "doc": "The message role (`\"user\"` or `\"assistant\"`)." },
+      { "name": "text", "type": "string", "since": "1.14", "doc": "The message's plain text body." }
+    ] },
     { "name": "MenuItemSpec", "kind": "record", "rust": true, "official": "MenuItem", "doc": "An item of a host menu.", "fields": [
       { "name": "menu", "type": "MenuName", "doc": "The menu." },
       { "name": "id", "type": "string", "doc": "Its id within the plugin." },
@@ -1665,12 +1704,12 @@
       { "name": "keybind", "type": "string?", "doc": "`session.panel`: a published command id whose shortcut it shows." },
       { "name": "description", "type": "string?", "doc": "`session.panel`: muted detail in launcher lists." },
       { "name": "primary", "type": "boolean?", "doc": "`session.panel`: + runs this item directly." },
-      { "name": "when", "type": "((target: string) -> boolean)?", "doc": "`server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id." },
+      { "name": "when", "type": "((target: string, context: MessageMenuContext?) -> boolean)?", "doc": "`server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. `session.message`: lists it only where it returns true for the message (receives `(messageId, context)`)." },
       { "name": "opened", "type": "((sessionId: string) -> boolean)?", "doc": "`session.panel`: what it opens is already in the session's strip, so the New tab view leaves it out." },
       { "name": "detail", "type": "((sessionId: string) -> string?)?", "doc": "`session.panel`: muted detail for the session, instead of `description`." },
-      { "name": "enabled", "type": "((target: string) -> boolean)?", "doc": "`server.row`: shows it disabled while it returns false." },
+      { "name": "enabled", "type": "((target: string, context: MessageMenuContext?) -> boolean)?", "doc": "`server.row` and `session.message`: shows it disabled while it returns false (`session.message` receives `(messageId, context)`)." },
       { "name": "hover", "type": "((sessionId: string) -> ())?", "doc": "`session.panel`: runs once when the pointer comes onto its row in the + menu or the New tab view, before any press: the moment to get ready for it, such as `Browser:Prepare`." },
-      { "name": "run", "type": "(target: string?) -> ()", "doc": "Runs it. `server.row` passes the row's server key." }
+      { "name": "run", "type": "(target: string?, context: MessageMenuContext?) -> ()", "doc": "Runs it. `server.row` passes the row's server key; `session.message` passes `(messageId, context)`." }
     ] },
     { "name": "MenubarItemSpec", "kind": "record", "rust": true, "official": "MenubarItem", "doc": "An item of the app menu bar.", "fields": [
       { "name": "menu", "type": "MenubarMenu", "doc": "The submenu." },
@@ -1753,7 +1792,21 @@
       { "name": "shown", "type": "boolean?", "doc": "`session.location.menu`: the menu is open." },
       { "name": "pane", "type": "string?", "doc": "New tab slots: the pane (`side`, `split`, or `bottom`)." },
       { "name": "width", "type": "number?", "doc": "New tab slots: the pane's available width in points." },
-      { "name": "focusToken", "type": "integer?", "doc": "New tab slots: incremented when the user explicitly asked for this New tab, so its first field takes focus once." }
+      { "name": "focusToken", "type": "integer?", "doc": "New tab slots: incremented when the user explicitly asked for this New tab, so its first field takes focus once." },
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Home, draft, sidebar, and overlay slots: the active server key." },
+      { "name": "messageId", "type": "string?", "since": "1.14", "doc": "`session.message.footer` and `session.message.menu`: the message id." },
+      { "name": "model", "type": "string?", "since": "1.14", "doc": "`session.message.footer`: the model id that produced the turn." },
+      { "name": "provider", "type": "string?", "since": "1.14", "doc": "`session.message.footer`: the provider id that produced the turn." },
+      { "name": "inputTokens", "type": "number?", "since": "1.14", "doc": "`session.message.footer`: input tokens consumed by the turn." },
+      { "name": "outputTokens", "type": "number?", "since": "1.14", "doc": "`session.message.footer`: output tokens produced by the turn." },
+      { "name": "reasoningTokens", "type": "number?", "since": "1.14", "doc": "`session.message.footer`: reasoning tokens produced by the turn." },
+      { "name": "cacheReadTokens", "type": "number?", "since": "1.14", "doc": "`session.message.footer`: cache-read tokens for the turn." },
+      { "name": "cacheWriteTokens", "type": "number?", "since": "1.14", "doc": "`session.message.footer`: cache-write tokens for the turn." },
+      { "name": "cost", "type": "number?", "since": "1.14", "doc": "`session.message.footer`: total USD cost of the turn." },
+      { "name": "steps", "type": "integer?", "since": "1.14", "doc": "`session.message.footer`: number of assistant steps in the turn." },
+      { "name": "completed", "type": "boolean?", "since": "1.14", "doc": "`session.message.footer`: true when the turn has finished." },
+      { "name": "role", "type": "string?", "since": "1.14", "doc": "`session.message.menu`: the message role (`\"user\"` or `\"assistant\"`)." },
+      { "name": "text", "type": "string?", "since": "1.14", "doc": "`session.message.menu`: the message's plain text body." }
     ] },
     { "name": "SlotSpec", "kind": "record", "rust": true, "official": "Slot", "doc": "Content for one of the shell's slots.", "fields": [
       { "name": "id", "type": "string", "doc": "Its id within the plugin." },
@@ -1855,6 +1908,163 @@
     { "name": "McpCallContext", "kind": "record", "rust": true, "doc": "Where an MCP tool call comes from.", "fields": [
       { "name": "sessionId", "type": "string", "doc": "The session whose agent called it." },
       { "name": "directory", "type": "string", "doc": "That session's workspace folder." }
+    ] },
+    { "name": "TabInfo", "kind": "record", "rust": true, "doc": "A window tab (session or draft).", "fields": [
+      { "name": "id", "type": "string", "since": "1.14", "doc": "The tab's unique id in this window." },
+      { "name": "kind", "type": "TabKind", "since": "1.14", "doc": "Whether the tab holds a session or a draft." },
+      { "name": "title", "type": "string", "since": "1.14", "doc": "Its display title." },
+      { "name": "server", "type": "string", "since": "1.14", "doc": "The server key (`ServerInfo.key`, `local` for the app's own server)." },
+      { "name": "directory", "type": "string", "since": "1.14", "doc": "Its workspace folder." },
+      { "name": "sessionId", "type": "string?", "since": "1.14", "doc": "The session id, or nil for a draft tab." },
+      { "name": "active", "type": "boolean", "since": "1.14", "doc": "Whether this tab is currently active in the window." }
+    ] },
+    { "name": "TabOpenSpec", "kind": "record", "rust": true, "doc": "Which session or draft tab to open with `Tabs:Open`.", "fields": [
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's current server." },
+      { "name": "sessionId", "type": "string?", "since": "1.14", "doc": "Session id to open or focus. When omitted, opens a new draft tab." },
+      { "name": "directory", "type": "string?", "since": "1.14", "doc": "Workspace folder for a new draft tab." },
+      { "name": "focus", "type": "boolean?", "since": "1.14", "doc": "Whether to focus the opened tab. Defaults to true." }
+    ] },
+    { "name": "ServerRequestOptions", "kind": "record", "rust": true, "doc": "Options for `Server:RequestAsync`.", "fields": [
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server." }
+    ] },
+    { "name": "ServerResourceOptions", "kind": "record", "rust": true, "doc": "Options for `Server:Resource`.", "fields": [
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server." }
+    ] },
+    { "name": "ServerEventOptions", "kind": "record", "rust": true, "doc": "Options for `Server:OnEvent`.", "fields": [
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire." }
+    ] },
+    { "name": "SessionListOptions", "kind": "record", "rust": true, "doc": "Options for `Sessions:List`.", "fields": [
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Filter to sessions on this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). Defaults to the active server." },
+      { "name": "directory", "type": "string?", "since": "1.14", "doc": "Filter to sessions in this workspace folder." }
+    ] },
+    { "name": "ComposerQuoteSpec", "kind": "record", "rust": true, "doc": "A quote card attached to the active composer with `Composer:AttachQuote`.", "fields": [
+      { "name": "text", "type": "string", "since": "1.14", "doc": "The quoted text." },
+      { "name": "label", "type": "string?", "since": "1.14", "doc": "Optional label shown on the quote card." },
+      { "name": "source", "type": "string?", "since": "1.14", "doc": "Optional source name read by the model." },
+      { "name": "messageId", "type": "string?", "since": "1.14", "doc": "Optional source message id." },
+      { "name": "focus", "type": "boolean?", "since": "1.14", "doc": "Whether to focus the composer after attaching. Defaults to true." }
+    ] },
+    { "name": "DialogConfirmSpec", "kind": "record", "rust": true, "doc": "Options for `Dialog:ConfirmAsync`.", "fields": [
+      { "name": "title", "type": "string", "since": "1.14", "doc": "The dialog heading." },
+      { "name": "body", "type": "string?", "since": "1.14", "doc": "Optional body text." },
+      { "name": "confirmLabel", "type": "string?", "since": "1.14", "doc": "Label for the confirm button. Defaults to Confirm." },
+      { "name": "cancelLabel", "type": "string?", "since": "1.14", "doc": "Label for the cancel button. Defaults to Cancel." },
+      { "name": "destructive", "type": "boolean?", "since": "1.14", "doc": "Styles the confirm button as destructive." }
+    ] },
+    { "name": "DialogAlertSpec", "kind": "record", "rust": true, "doc": "Options for `Dialog:AlertAsync`.", "fields": [
+      { "name": "title", "type": "string", "since": "1.14", "doc": "The dialog heading." },
+      { "name": "body", "type": "string?", "since": "1.14", "doc": "Optional body text." },
+      { "name": "okLabel", "type": "string?", "since": "1.14", "doc": "Label for the acknowledgement button. Defaults to OK." }
+    ] },
+    { "name": "DialogPromptSpec", "kind": "record", "rust": true, "doc": "Options for `Dialog:PromptAsync`.", "fields": [
+      { "name": "title", "type": "string", "since": "1.14", "doc": "The dialog heading." },
+      { "name": "body", "type": "string?", "since": "1.14", "doc": "Optional body text." },
+      { "name": "initial", "type": "string?", "since": "1.14", "doc": "Initial text in the input field." },
+      { "name": "placeholder", "type": "string?", "since": "1.14", "doc": "Placeholder text when the field is empty." },
+      { "name": "confirmLabel", "type": "string?", "since": "1.14", "doc": "Label for the confirm button. Defaults to OK." },
+      { "name": "cancelLabel", "type": "string?", "since": "1.14", "doc": "Label for the cancel button. Defaults to Cancel." }
+    ] },
+    { "name": "DialogSelectOption", "kind": "record", "rust": true, "doc": "One choice in `Dialog:SelectAsync`.", "fields": [
+      { "name": "value", "type": "string", "since": "1.14", "doc": "The value returned when picked." },
+      { "name": "label", "type": "string", "since": "1.14", "doc": "The primary label." },
+      { "name": "description", "type": "string?", "since": "1.14", "doc": "Optional secondary description." }
+    ] },
+    { "name": "DialogSelectSpec", "kind": "record", "rust": true, "doc": "Options for `Dialog:SelectAsync`.", "fields": [
+      { "name": "title", "type": "string", "since": "1.14", "doc": "The dialog heading." },
+      { "name": "body", "type": "string?", "since": "1.14", "doc": "Optional body text." },
+      { "name": "options", "type": "{ DialogSelectOption }", "since": "1.14", "doc": "The choices to present." },
+      { "name": "value", "type": "string?", "since": "1.14", "doc": "Initially selected option value." }
+    ] },
+    { "name": "DiffSummary", "kind": "record", "rust": true, "doc": "Read-only summary of a session's workspace changes.", "fields": [
+      { "name": "sessionId", "type": "string?", "since": "1.14", "doc": "The session whose changes are reported, or nil when no session is active." },
+      { "name": "status", "type": "DiffStatus", "since": "1.14", "doc": "How the change read stands." },
+      { "name": "source", "type": "DiffSource", "since": "1.14", "doc": "What the diff compares." },
+      { "name": "files", "type": "integer", "since": "1.14", "doc": "Number of changed files." },
+      { "name": "added", "type": "integer", "since": "1.14", "doc": "Total added lines." },
+      { "name": "removed", "type": "integer", "since": "1.14", "doc": "Total removed lines." },
+      { "name": "dirty", "type": "boolean", "since": "1.14", "doc": "Whether any changed files exist." }
+    ] },
+    { "name": "EditorSelection", "kind": "record", "doc": "An editor's active selection range in 0-based UTF-8 byte offsets.", "fields": [
+      { "name": "start", "type": "integer", "since": "1.14", "doc": "0-based start UTF-8 byte offset (inclusive)." },
+      { "name": "stop", "type": "integer", "since": "1.14", "doc": "0-based end UTF-8 byte offset (exclusive)." }
+    ] },
+    { "name": "WsConnectOptions", "kind": "record", "rust": true, "doc": "Options for `WebSocket:Connect`.", "fields": [
+      { "name": "headers", "type": "{ [string]: string }?", "since": "1.14", "doc": "Additional HTTP headers sent on the upgrade handshake." },
+      { "name": "protocols", "type": "{ string }?", "since": "1.14", "doc": "WebSocket subprotocols requested via `Sec-WebSocket-Protocol`." }
+    ] },
+    { "name": "WsMessage", "kind": "record", "doc": "A frame received on a `WebSocketHandle`.", "fields": [
+      { "name": "text", "type": "string?", "since": "1.14", "doc": "UTF-8 payload when `binary` is false." },
+      { "name": "bytes", "type": "buffer?", "since": "1.14", "doc": "Raw payload bytes when `binary` is true." },
+      { "name": "binary", "type": "boolean", "since": "1.14", "doc": "True for a binary frame, false for a text frame." }
+    ] },
+    { "name": "WsClosed", "kind": "record", "doc": "Close details fired by `WebSocketHandle.Closed`.", "fields": [
+      { "name": "code", "type": "integer", "since": "1.14", "doc": "WebSocket close status code (e.g. 1000 for normal closure, 1006 for abnormal close)." },
+      { "name": "reason", "type": "string", "since": "1.14", "doc": "Close reason text, if any." }
+    ] },
+    { "name": "WsError", "kind": "record", "doc": "Error details fired by `WebSocketHandle.Error`.", "fields": [
+      { "name": "message", "type": "string", "since": "1.14", "doc": "Human-readable error description." }
+    ] },
+    { "name": "WebSocketHandle", "kind": "object", "doc": "A live client WebSocket connection supervised by the host. Automatically closed when the owning plugin half reloads or stops.", "members": [
+      { "name": "Send", "kind": "method", "sig": "(data: string | buffer) -> boolean", "since": "1.14", "doc": "Queues a text frame (for a string) or binary frame (for a buffer). Returns false when closing, closed, or full." },
+      { "name": "Close", "kind": "method", "sig": "(code: integer?, reason: string?) -> ()", "since": "1.14", "doc": "Initiates a clean WebSocket close handshake (defaults to code 1000)." },
+      { "name": "State", "kind": "method", "sig": "() -> WsState", "since": "1.14", "doc": "The connection's current lifecycle phase." },
+      { "name": "Opened", "kind": "signal", "payload": "()", "since": "1.14", "doc": "Fires once when the WebSocket handshake completes." },
+      { "name": "Message", "kind": "signal", "payload": "WsMessage", "since": "1.14", "doc": "Fires for each incoming text or binary frame." },
+      { "name": "Closed", "kind": "signal", "payload": "WsClosed", "since": "1.14", "doc": "Fires once when the connection closes." },
+      { "name": "Error", "kind": "signal", "payload": "WsError", "since": "1.14", "doc": "Fires when a connection or transport error occurs." }
+    ] },
+    { "name": "WriteFileOptions", "kind": "record", "rust": true, "doc": "Options for `Workspace:WriteFileAsync`.", "fields": [
+      { "name": "createDirs", "type": "boolean?", "since": "1.14", "doc": "Create missing parent directories inside the workspace before writing." }
+    ] },
+    { "name": "WriteFileResult", "kind": "record", "doc": "Outcome of `Workspace:WriteFileAsync`.", "fields": [
+      { "name": "ok", "type": "boolean", "since": "1.14", "doc": "True when the file was written atomically." },
+      { "name": "error", "type": "string?", "since": "1.14", "doc": "Why the write failed or was refused." }
+    ] },
+    { "name": "DirEntry", "kind": "record", "doc": "One directory entry returned by `Workspace:ListDirAsync`.", "fields": [
+      { "name": "name", "type": "string", "since": "1.14", "doc": "File or directory name." },
+      { "name": "path", "type": "string", "since": "1.14", "doc": "Workspace-relative path using `/` separators." },
+      { "name": "isDir", "type": "boolean", "since": "1.14", "doc": "True when the entry is a directory." },
+      { "name": "size", "type": "number", "since": "1.14", "doc": "File size in bytes (0 for directories)." },
+      { "name": "modified", "type": "number", "since": "1.14", "doc": "Last modified timestamp in milliseconds since Unix epoch." }
+    ] },
+    { "name": "StatResult", "kind": "record", "doc": "Metadata returned by `Workspace:StatAsync`.", "fields": [
+      { "name": "exists", "type": "boolean", "since": "1.14", "doc": "True when the path exists inside the active workspace." },
+      { "name": "isDir", "type": "boolean", "since": "1.14", "doc": "True when the path is a directory." },
+      { "name": "size", "type": "number", "since": "1.14", "doc": "File size in bytes." },
+      { "name": "modified", "type": "number", "since": "1.14", "doc": "Last modified timestamp in milliseconds since Unix epoch." }
+    ] },
+    { "name": "SearchFilesOptions", "kind": "record", "rust": true, "doc": "Options for `Workspace:SearchFilesAsync`.", "fields": [
+      { "name": "limit", "type": "integer?", "since": "1.14", "doc": "Maximum number of matching paths to return (defaults to 100)." }
+    ] },
+    { "name": "PickFileOptions", "kind": "record", "rust": true, "doc": "Options for `Workspace:PickFileAsync`.", "fields": [
+      { "name": "title", "type": "string?", "since": "1.14", "doc": "Native dialog title." },
+      { "name": "multiple", "type": "boolean?", "since": "1.14", "doc": "Allow choosing multiple files." },
+      { "name": "extensions", "type": "{ string }?", "since": "1.14", "doc": "Allowed file extensions without leading dots (e.g. `{ \"json\", \"txt\" }`)." }
+    ] },
+    { "name": "PickDirectoryOptions", "kind": "record", "rust": true, "doc": "Options for `Workspace:PickDirectoryAsync`.", "fields": [
+      { "name": "title", "type": "string?", "since": "1.14", "doc": "Native dialog title." }
+    ] },
+    { "name": "WatchHandle", "kind": "object", "doc": "An active filesystem watcher confined to the active workspace. Automatically closed when the owning plugin half reloads or stops.", "members": [
+      { "name": "Close", "kind": "method", "sig": "() -> ()", "since": "1.14", "doc": "Stops watching the path and releases OS resources." },
+      { "name": "Changed", "kind": "signal", "payload": "string", "since": "1.14", "doc": "Fires with the workspace-relative path when a change is observed on disk." }
+    ] },
+    { "name": "ServerPluginFeatures", "kind": "record", "doc": "Capabilities declared by a server-managed plugin.", "fields": [
+      { "name": "server", "type": "boolean", "since": "1.14", "doc": "Runs server-side hooks or tools." },
+      { "name": "tui", "type": "boolean", "since": "1.14", "doc": "Contributes TUI surfaces." },
+      { "name": "rpc", "type": "boolean", "since": "1.14", "doc": "Exposes RPC endpoints." },
+      { "name": "gui", "type": "boolean", "since": "1.14", "doc": "Contributes desktop/web GUI plugins." }
+    ] },
+    { "name": "ServerPluginInfo", "kind": "record", "doc": "One server plugin entry returned by `Plugins:ListAsync` or `Plugins:CheckUpdatesAsync`.", "fields": [
+      { "name": "id", "type": "string", "since": "1.14", "doc": "Plugin identifier." },
+      { "name": "label", "type": "string", "since": "1.14", "doc": "Display label." },
+      { "name": "source", "type": "string", "since": "1.14", "doc": "Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind)." },
+      { "name": "target", "type": "string?", "since": "1.14", "doc": "Package target specifier to pass to `Plugins:UpdateAsync`, when sourced from a package." },
+      { "name": "version", "type": "string?", "since": "1.14", "doc": "Installed package version, when sourced from a package." },
+      { "name": "outdated", "type": "boolean", "since": "1.14", "doc": "True when a newer package version is available." },
+      { "name": "updating", "type": "boolean?", "since": "1.14", "doc": "True while the server is updating this package." },
+      { "name": "state", "type": "string", "since": "1.14", "doc": "Runtime status (`active`, `failed`, or server-provided status)." },
+      { "name": "error", "type": "string?", "since": "1.14", "doc": "Failure description when `state` is `failed`." },
+      { "name": "features", "type": "ServerPluginFeatures", "since": "1.14", "doc": "Capabilities declared by the plugin." }
     ] }
   ],
   "context": {
@@ -1890,7 +2100,8 @@
   ],
   "services": [
     { "name": "Sessions", "halves": ["window", "app"], "doc": "The sessions the app holds.", "members": [
-      { "name": "Get", "kind": "method", "sig": "(sessionId: string) -> Session?", "doc": "A session by id." },
+      { "name": "Get", "kind": "method", "sig": "(sessionId: string, server: string?) -> Session?", "doc": "A session by id. Since 1.14, pass `server` (`ServerInfo.key`, `local` for the app's own server) to read from another connected server." },
+      { "name": "List", "kind": "method", "sig": "(options: SessionListOptions?) -> { Session }", "since": "1.14", "doc": "Known sessions, optionally filtered by server (`*` for all connected servers) and directory." },
       { "name": "Routed", "kind": "method", "sig": "() -> Session?", "doc": "The session this window shows. Always nil in the app half." },
       { "name": "Open", "kind": "method", "sig": "() -> { Session }", "doc": "The sessions of open tabs." },
       { "name": "Changed", "kind": "signal", "payload": "Session", "doc": "Fires with a session after it changes." },
@@ -1903,10 +2114,10 @@
       { "name": "Changed", "kind": "signal", "payload": "()", "doc": "Fires when the catalog changes." }
     ] },
     { "name": "Server", "halves": ["window", "app"], "doc": "The OpenCode server this window works with: the server of the session or draft it shows, so a panel in a tab from another server talks to that server. A path that starts with `local:` goes to the app's own server. In the app half, the app's own server.", "members": [
-      { "name": "RequestAsync", "kind": "method", "sig": "(method: HttpMethod, path: string, body: any?) -> ServerResponse", "yields": true, "doc": "Sends a request with a JSON body, off the UI thread." },
-      { "name": "Resource", "kind": "method", "sig": "(path: string, version: MemoVersion, items: boolean?) -> Resource", "doc": "A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`." },
+      { "name": "RequestAsync", "kind": "method", "sig": "(method: HttpMethod, path: string, body: any?, options: ServerRequestOptions?) -> ServerResponse", "yields": true, "doc": "Sends a request with a JSON body, off the UI thread. Pass `options.server` to target any connected server." },
+      { "name": "Resource", "kind": "method", "sig": "(path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource", "doc": "A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Since 1.14, pass `options` (or an options table as the 3rd argument) with `server` to target any connected server." },
       { "name": "Invalidate", "kind": "method", "sig": "(prefix: string) -> ()", "doc": "Drops this plugin's cached reads whose path starts with `prefix`." },
-      { "name": "OnEvent", "kind": "method", "sig": "(prefix: string) -> Signal<ServerEvent>", "doc": "A signal for the server's events whose type starts with `prefix`." },
+      { "name": "OnEvent", "kind": "method", "sig": "(prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>", "doc": "A signal for server events whose type starts with `prefix`. Fires for the window's active server by default; since 1.14, pass `options.server` for a specific connected server or `*` for all connected servers." },
       { "name": "EncodeUri", "kind": "method", "sig": "(text: string) -> string", "doc": "Percent-encodes text for a path or query." },
       { "name": "Version", "kind": "method", "sig": "() -> string?", "doc": "The version it reported." },
       { "name": "IsLocal", "kind": "method", "sig": "() -> boolean", "doc": "It runs on this machine." },
@@ -1930,7 +2141,8 @@
     ] },
     { "name": "Store", "halves": ["window", "app"], "doc": "Values the host saves for this plugin in the app's database. Both halves and every window share one copy. Every value is in memory before the plugin's setup runs, so a read never waits and has the saved value. A `Set` changes the value at once; it reaches the disk within 250 ms, and always when a window hides or closes and when the app quits. Names starting `rune.` are the host's own.", "members": [
       { "name": "Value", "kind": "method", "generics": "T", "sig": "(name: string, default: T) -> StoreValue<T>", "doc": "A global value." },
-      { "name": "SessionValue", "kind": "method", "generics": "T", "sig": "(name: string, default: T) -> SessionStoreValue<T>", "doc": "A value per session, kept apart for each server." }
+      { "name": "SessionValue", "kind": "method", "generics": "T", "sig": "(name: string, default: T) -> SessionStoreValue<T>", "doc": "A value per session, kept apart for each server." },
+      { "name": "Memory", "kind": "method", "generics": "T", "sig": "(name: string, initial: T) -> StoreValue<T>", "since": "1.14", "doc": "An ephemeral in-memory value that survives plugin hot reloads, is never written to SQLite, and resets on app restart." }
     ] },
     { "name": "Contracts", "halves": ["window", "app"], "doc": "Typed values plugins share. A plugin may provide only ids under its own id.", "members": [
       { "name": "Provide", "kind": "method", "sig": "(id: string, value: any) -> Contribution", "doc": "Provides `value` under `id` (`<plugin>` or `<plugin>.<name>`). From the app half, for the whole process; from a window half, for that window." },
@@ -1957,10 +2169,22 @@
       { "name": "Close", "kind": "method", "sig": "() -> ()", "doc": "Closes this plugin's open popover." },
       { "name": "IsOpen", "kind": "method", "sig": "(id: string) -> boolean", "doc": "Whether a popover is open." }
     ] },
-    { "name": "Dialog", "halves": ["window"], "doc": "This plugin's modal dialogs.", "members": [
+    { "name": "Dialog", "halves": ["window"], "doc": "This plugin's modal dialogs and host prompt helpers.", "members": [
       { "name": "Open", "kind": "method", "sig": "(id: string, data: { [string]: any }?) -> ()", "doc": "Opens a dialog, closing any other of this plugin's." },
       { "name": "Close", "kind": "method", "sig": "() -> ()", "doc": "Closes this plugin's open dialog." },
-      { "name": "IsOpen", "kind": "method", "sig": "(id: string) -> boolean", "doc": "Whether a dialog is open." }
+      { "name": "IsOpen", "kind": "method", "sig": "(id: string) -> boolean", "doc": "Whether a dialog is open." },
+      { "name": "ConfirmAsync", "kind": "method", "sig": "(opts: DialogConfirmSpec) -> boolean", "yields": true, "since": "1.14", "doc": "Opens a confirmation dialog and yields until the user confirms (true) or cancels/dismisses (false)." },
+      { "name": "AlertAsync", "kind": "method", "sig": "(opts: DialogAlertSpec) -> ()", "yields": true, "since": "1.14", "doc": "Opens an alert dialog and yields until dismissed." },
+      { "name": "PromptAsync", "kind": "method", "sig": "(opts: DialogPromptSpec) -> string?", "yields": true, "since": "1.14", "doc": "Opens a text prompt dialog and yields until submitted (the entered text) or cancelled (nil)." },
+      { "name": "SelectAsync", "kind": "method", "sig": "(opts: DialogSelectSpec) -> string?", "yields": true, "since": "1.14", "doc": "Opens a selection dialog and yields until an option is chosen (its value) or cancelled (nil)." }
+    ] },
+    { "name": "Tabs", "halves": ["window"], "since": "1.14", "doc": "This window's open session and draft tabs across all connected servers.", "members": [
+      { "name": "List", "kind": "method", "sig": "() -> { TabInfo }", "since": "1.14", "doc": "All open tabs in strip order." },
+      { "name": "Open", "kind": "method", "sig": "(spec: TabOpenSpec) -> string?", "since": "1.14", "doc": "Opens or focuses a session or draft tab on any connected server, returning its tab id or nil." },
+      { "name": "Focus", "kind": "method", "sig": "(tabId: string) -> ()", "since": "1.14", "doc": "Focuses the tab with `tabId`." },
+      { "name": "Close", "kind": "method", "sig": "(tabId: string) -> ()", "since": "1.14", "doc": "Closes the tab with `tabId`." },
+      { "name": "Move", "kind": "method", "sig": "(tabId: string, index: integer) -> ()", "since": "1.14", "doc": "Moves the tab with `tabId` to position `index`, from 1." },
+      { "name": "Changed", "kind": "signal", "payload": "()", "since": "1.14", "doc": "Fires when the tab list, order, titles, or active tab changes." }
     ] },
     { "name": "Menu", "halves": ["window"], "doc": "The app's own menus.", "members": [
       { "name": "OpenAsync", "kind": "method", "sig": "(spec: MenuOpenSpec) -> string?", "yields": true, "doc": "Opens a menu beside an element and yields until it closes. Returns the picked item's id, or nil." }
@@ -2008,7 +2232,9 @@
       { "name": "Arg", "kind": "method", "sig": "(name: string) -> string?", "doc": "The value of command-line option `--name`." },
       { "name": "LogsDir", "kind": "method", "sig": "() -> string?", "doc": "The folder the app writes its logs to." },
       { "name": "DownloadsDir", "kind": "method", "sig": "() -> string?", "doc": "The folder the app saves downloads to." },
-      { "name": "LocaleChanged", "kind": "signal", "payload": "string", "doc": "Fires with the new interface language." }
+      { "name": "ReducedMotion", "kind": "method", "sig": "() -> boolean", "since": "1.14", "doc": "True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`." },
+      { "name": "LocaleChanged", "kind": "signal", "payload": "string", "doc": "Fires with the new interface language." },
+      { "name": "ReducedMotionChanged", "kind": "signal", "payload": "boolean", "since": "1.14", "doc": "Fires when the effective reduced-motion preference changes." }
     ] },
     { "name": "System", "halves": ["window", "app"], "doc": "The clipboard, the system browser and file manager, and the clock.", "members": [
       { "name": "CopyText", "kind": "method", "sig": "(text: string) -> ()", "doc": "Puts text on the clipboard." },
@@ -2032,12 +2258,22 @@
       { "name": "OpenIn", "kind": "method", "sig": "(appId: string, path: string) -> ()", "doc": "Opens a path in one of those apps." },
       { "name": "Relative", "kind": "method", "sig": "(path: string, directory: string) -> string?", "doc": "A path inside a workspace folder, relative to it with `/` between parts; nil for a path outside it. A relative path stays as it is." },
       { "name": "OpenFile", "kind": "method", "sig": "(sessionId: string, path: string, options: OpenFileOptions?) -> ()", "doc": "Opens workspace file `path` in a tab of the session's side region, leaving the keyboard where it was." },
+      { "name": "WriteFileAsync", "kind": "method", "sig": "(path: string, content: string | buffer, opts: WriteFileOptions?) -> WriteFileResult", "yields": true, "since": "1.14", "doc": "Atomically writes text or binary content to a path confined within the active workspace." },
+      { "name": "ListDirAsync", "kind": "method", "sig": "(path: string?) -> { DirEntry }", "yields": true, "since": "1.14", "doc": "Lists entries in a directory confined within the active workspace (defaults to the workspace root)." },
+      { "name": "StatAsync", "kind": "method", "sig": "(path: string) -> StatResult", "yields": true, "since": "1.14", "doc": "Returns file metadata for a path confined within the active workspace." },
+      { "name": "SearchFilesAsync", "kind": "method", "sig": "(query: string, opts: SearchFilesOptions?) -> { string }", "yields": true, "since": "1.14", "doc": "Searches files in the active workspace using the host file index." },
+      { "name": "PickFileAsync", "kind": "method", "sig": "(opts: PickFileOptions?) -> { string }?", "yields": true, "since": "1.14", "doc": "Opens the native file picker and returns chosen path(s), or nil if cancelled." },
+      { "name": "PickDirectoryAsync", "kind": "method", "sig": "(opts: PickDirectoryOptions?) -> string?", "yields": true, "since": "1.14", "doc": "Opens the native folder picker and returns the chosen directory path, or nil if cancelled." },
+      { "name": "WatchPath", "kind": "method", "sig": "(path: string) -> WatchHandle", "since": "1.14", "doc": "Watches a file or directory confined within the active workspace for on-disk changes." },
       { "name": "FileChanged", "kind": "signal", "payload": "string", "doc": "Fires with a workspace path after it changes on disk." }
     ] },
-    { "name": "Diff", "halves": ["window"], "doc": "Session changes for `ui.diffView`.", "members": [
+    { "name": "Diff", "halves": ["window"], "doc": "Session changes for `ui.diffView` and read-only workspace change summaries.", "members": [
       { "name": "Open", "kind": "method", "sig": "(spec: DiffOpenSpec) -> DiffDocument", "doc": "Opens a set of changes." },
       { "name": "Mode", "kind": "method", "sig": "() -> DiffMode", "doc": "The mode diffs draw in now. A `SetMode` or `ui.diffView` `mode` change lands with a later frame, so what sizes around the diff reads this to change with it." },
-      { "name": "SetMode", "kind": "method", "sig": "(mode: DiffMode) -> ()", "doc": "Draws every diff in `mode`." }
+      { "name": "SetMode", "kind": "method", "sig": "(mode: DiffMode) -> ()", "doc": "Draws every diff in `mode`." },
+      { "name": "Summary", "kind": "method", "sig": "(sessionId: string?) -> DiffSummary", "since": "1.14", "doc": "Read-only summary of the active session's (or `sessionId`'s) changed file count, line totals, status, and dirty flag." },
+      { "name": "Files", "kind": "method", "sig": "(sessionId: string?) -> { DiffFile }", "since": "1.14", "doc": "Read-only list of changed files for the active session (or `sessionId`)." },
+      { "name": "Changed", "kind": "signal", "payload": "()", "since": "1.14", "doc": "Fires when the active session's workspace changes, file list, or totals change." }
     ] },
     { "name": "Terminal", "halves": ["window", "app"], "doc": "Terminal sessions on the server, for `ui.terminalSurface`.", "members": [
       { "name": "Create", "kind": "method", "sig": "(spec: TerminalSpec) -> PtySession", "doc": "Starts a terminal session." },
@@ -2070,7 +2306,15 @@
       { "name": "Directory", "kind": "method", "sig": "() -> string", "since": "1.5", "doc": "The composer's workspace folder (the active session's, or the draft's)." },
       { "name": "Model", "kind": "method", "sig": "() -> ComposerModel?", "since": "1.5", "doc": "The model currently selected in the composer, when listed in the model catalog." },
       { "name": "Picker", "kind": "method", "sig": "() -> ComposerPicker?", "since": "1.5", "doc": "Which composer picker overlay is currently open, or nil when none is open." },
-      { "name": "PickerChanged", "kind": "signal", "payload": "ComposerPicker?", "since": "1.5", "doc": "Fires when a composer picker opens or closes, with the open picker kind or nil." }
+      { "name": "PickerChanged", "kind": "signal", "payload": "ComposerPicker?", "since": "1.5", "doc": "Fires when a composer picker opens or closes, with the open picker kind or nil." },
+      { "name": "Text", "kind": "method", "sig": "() -> string", "since": "1.14", "doc": "Reads the active session or draft composer's text." },
+      { "name": "SetText", "kind": "method", "sig": "(text: string) -> ()", "since": "1.14", "doc": "Replaces the active composer's text." },
+      { "name": "InsertText", "kind": "method", "sig": "(text: string) -> ()", "since": "1.14", "doc": "Inserts text at the current caret in the active composer." },
+      { "name": "Focus", "kind": "method", "sig": "() -> ()", "since": "1.14", "doc": "Focuses the active composer input." },
+      { "name": "SetModel", "kind": "method", "sig": "(providerId: string, modelId: string, variant: string?) -> ()", "since": "1.14", "doc": "Switches the active composer's selected model and optional variant." },
+      { "name": "Quotable", "kind": "method", "sig": "() -> boolean", "since": "1.14", "doc": "Whether the active composer can currently accept a quote card." },
+      { "name": "AttachQuote", "kind": "method", "sig": "(spec: ComposerQuoteSpec) -> ()", "since": "1.14", "doc": "Attaches a quote card to the active composer." },
+      { "name": "TextChanged", "kind": "signal", "payload": "string", "since": "1.14", "doc": "Fires with the new text when the active composer's text changes." }
     ] },
     { "name": "Office", "halves": ["window"], "doc": "Office documents laid out and drawn by the host, each on a thread of its own.", "members": [
       { "name": "OpenAsync", "kind": "method", "sig": "(path: string, directory: string, kind: OfficeKind) -> OfficeFile", "yields": true, "doc": "Reads a file of the session's folder `directory` through the server and, when its bytes are a zip archive, opens and lays it out as `kind`." },
@@ -2143,6 +2387,14 @@
       { "name": "RelativeDay", "kind": "method", "sig": "(days: number) -> string?", "doc": "\"today\", \"yesterday\" or \"tomorrow\" for 0, -1 and 1 days from today, in the language. Nil for other days." },
       { "name": "List", "kind": "method", "sig": "(items: { string }) -> string", "doc": "Items joined as the language's long conjunction: \"a, b, and c\"." },
       { "name": "Changed", "kind": "signal", "payload": "LocaleInfo", "doc": "Fires as the interface language changes. Everything drawn redraws on its own; connect for state you keep." }
+    ] },
+    { "name": "WebSocket", "halves": ["window", "app"], "since": "1.14", "doc": "Client WebSocket connections off the UI thread.", "members": [
+      { "name": "Connect", "kind": "method", "sig": "(url: string, opts: WsConnectOptions?) -> WebSocketHandle", "since": "1.14", "doc": "Opens a WebSocket connection to a `ws://` or `wss://` URL." }
+    ] },
+    { "name": "Plugins", "halves": ["window", "app"], "since": "1.14", "doc": "Server plugin inventory and package update administration.", "members": [
+      { "name": "ListAsync", "kind": "method", "sig": "(dir: string?) -> { ServerPluginInfo }", "yields": true, "since": "1.14", "doc": "Lists plugins loaded by the active server (optionally scoped to `dir`). Returns an empty list if unsupported, offline, or failed." },
+      { "name": "CheckUpdatesAsync", "kind": "method", "sig": "(target: string?) -> { ServerPluginInfo }", "yields": true, "since": "1.14", "doc": "Checks one or all package plugins for available updates. Returns an empty list if unsupported, offline, or failed." },
+      { "name": "UpdateAsync", "kind": "method", "sig": "(targets: { string }) -> boolean", "yields": true, "since": "1.14", "doc": "Installs updates for the given package targets and reloads affected locations. Returns false when `targets` is empty, unsupported, offline, or failed." }
     ] }
   ],
   "events": [
@@ -2183,6 +2435,7 @@
     { "name": "settingsList", "category": "control", "sig": "(props: UiSettingsListProps, rows: { UiNode }) -> UiNode", "props": "UiSettingsListProps", "doc": "A card of settings rows." },
     { "name": "flyoutRow", "category": "control", "sig": "(props: UiFlyoutRowProps) -> UiNode", "props": "UiFlyoutRowProps", "doc": "A popover row that opens a nested popover." },
     { "name": "dialogHeader", "category": "control", "sig": "(props: UiDialogHeaderProps) -> UiNode", "props": "UiDialogHeaderProps", "doc": "The app's dialog header: title, description and close button. Its close button closes this plugin's dialog, as Esc does." },
+    { "name": "tooltip", "category": "control", "sig": "(props: UiTooltipProps, children: { UiNode }) -> UiNode", "props": "UiTooltipProps", "since": "1.14", "doc": "Wraps `children[1]` (trigger) and shows rich `UiNode` `children[2]` in a floating tooltip surface while hovered or while `open` is true." },
     { "name": "markdown", "category": "native", "sig": "(props: UiMarkdownProps) -> UiNode", "props": "UiMarkdownProps", "doc": "Markdown, as the timeline draws a reply.", "native": { "engine": "Markdown renderer with Mermaid diagrams", "native": "Parsing and AST caching, paragraph shaping, code fences, Mermaid layout", "luau": "What to show, streaming state, highlights" } },
     { "name": "virtualList", "category": "native", "sig": "(props: UiVirtualListProps) -> UiNode", "props": "UiVirtualListProps", "doc": "A long list that builds only its visible rows.", "native": { "engine": "Virtualized rows", "native": "Viewport windowing, height cache, scroll anchoring, incremental mounting", "luau": "Row count, version and each row's content" } },
     { "name": "terminalSurface", "category": "native", "sig": "(props: UiTerminalSurfaceProps) -> UiNode", "props": "UiTerminalSurfaceProps", "doc": "A terminal.", "native": { "engine": "Terminal emulator over the server's PTY stream", "native": "VT parsing, scrollback, cell grid, IME and key encoding, the PTY stream", "luau": "Tabs and their titles, commands, the + menu row, the narrow view" } },

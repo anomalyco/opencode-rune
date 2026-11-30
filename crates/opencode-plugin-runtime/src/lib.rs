@@ -34,5 +34,7 @@ pub mod tasks;
 pub mod theme;
 pub mod ui_nodes;
 pub mod video;
+pub mod watcher;
+pub mod websocket;
 
 pub use contribs::Kind;
