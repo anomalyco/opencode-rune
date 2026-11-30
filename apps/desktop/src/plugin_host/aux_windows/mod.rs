@@ -205,6 +205,7 @@ fn open_window(app: &mut App, plugin: &Rc<str>, id: &str, opts: spec::WindowOpen
     let req = OpenRequest {
         title: opts.title.unwrap_or_else(|| spec.title.clone()),
         always_on_top: opts.always_on_top.or(spec.always_on_top).unwrap_or(false),
+        click_through: opts.click_through.or(spec.click_through).unwrap_or(false),
         x: opts.x,
         y: opts.y,
         width: opts.width.unwrap_or(spec.width).clamp(64.0, 4096.0) as f32,
@@ -289,6 +290,14 @@ fn run_effects(app: &mut App, plugin: &str, id: &str, effects: Vec<AuxWindowEffe
                 if let Some(os_h) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| e.os_handle.clone()) {
                     os_h.set_always_on_top(on);
                 }
+            }
+            AuxWindowEffect::ApplyClickThrough(on) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(os_h) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| e.os_handle.clone()) {
+                    drop(os_h.set_click_through(on));
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = on;
             }
             AuxWindowEffect::ApplyPosition(x, y) => {
                 if let Some(os_h) = app.kernel.slots.get(&AUX_MANAGER).entries.get(&key).and_then(|e| e.os_handle.clone()) {
@@ -444,6 +453,7 @@ fn spawn_for_entry(
                 always_on_top: req.always_on_top,
                 frameless: spec.frameless.unwrap_or(false),
                 transparent: spec.transparent.unwrap_or(false),
+                click_through: req.click_through,
                 position: req.x.zip(req.y),
                 theme: app.settings.theme.clone(),
                 scheme: app.settings.scheme,

@@ -208,6 +208,9 @@ fn stop(app: &mut App, i: usize, script: Script) {
     crate::plugin_host::icons::clear_plugin(&half.id);
     app.plugins.overlay.close_for(&half.id);
     crate::plugin_host::ui::tooltip::clear_plugin(app, &half.id);
+    crate::plugin_host::ui::dnd::clear_plugin(app, &half.id);
+    crate::plugin_host::ui::split_pane::clear_plugin(app, &half.id);
+    services::ui::clear_plugin_scroll(app, &half.id);
     if app.plugins.dialog.as_ref().is_some_and(|d| d.plugin == half.id) {
         app.plugins.dialog = None;
         opencode_kernel::AppOverlays::on_overlay_closed(app, "plugin.dialog");
@@ -300,6 +303,8 @@ fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>, tx: Option<&mut Tx>)
     crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
     app.plugins.clear_model_badges(&id, vm);
     crate::plugin_host::ui::tooltip::clear_plugin(app, &id);
+    crate::plugin_host::ui::dnd::clear_plugin(app, &id);
+    crate::plugin_host::ui::split_pane::clear_plugin(app, &id);
     cx::cancel_plugin_requests(app, &half.id, true);
     crate::plugin_host::ui::prompt_dialog::cancel_plugin(app, &half.id, tx);
     if app.plugins.dialog.as_ref().is_some_and(|d| {

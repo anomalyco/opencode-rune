@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.14";
+pub const CONTRACT: &str = "1.15";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 14;
+pub const CONTRACT_MINOR: u16 = 15;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -276,10 +276,10 @@ impl ServiceName {
             Self::Console => &["Log", "Warn", "Error", "Lines", "Clear", "Eval"],
             Self::Toast => &["Show", "Info", "Success", "Error"],
             Self::Popover => &["Open", "Toggle", "Close", "IsOpen"],
-            Self::Dialog => &["Open", "Close", "IsOpen", "ConfirmAsync", "AlertAsync", "PromptAsync", "SelectAsync"],
+            Self::Dialog => &["Open", "Close", "IsOpen", "AnyOpen", "ConfirmAsync", "AlertAsync", "PromptAsync", "SelectAsync"],
             Self::Tabs => &["List", "Open", "Focus", "Close", "Move", "Changed"],
             Self::Menu => &["OpenAsync"],
-            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "PanelState", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
+            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "HidePanel", "PanelState", "SideWidth", "ResizeSide", "StoredPanels", "ScrollGet", "ScrollSet", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
             Self::Links => &["Open", "Exists"],
             Self::Commands => &["Run", "Keybind"],
             Self::Theme => &["Current", "IsDark", "Resolve", "Font", "Changed"],
