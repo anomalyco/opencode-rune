@@ -100,10 +100,43 @@ pub fn select_all(plugin: &str, index: usize) {
     });
 }
 
+pub fn selection(plugin: &str, index: usize) -> (usize, usize) {
+    with(|e| e.borrow().get(&(plugin.to_owned(), index)).map(TextEdit::range))
+        .flatten()
+        .unwrap_or((0, 0))
+}
+
 pub fn set_selection(plugin: &str, index: usize, anchor: usize, focus: usize) {
     with(|e| {
         if let Some(edit) = e.borrow_mut().get_mut(&(plugin.to_owned(), index)) {
             edit.set_selection(anchor, focus);
+        }
+    });
+    bump();
+}
+
+pub fn insert(plugin: &str, index: usize, text: &str) {
+    with(|e| {
+        if let Some(edit) = e.borrow_mut().get_mut(&(plugin.to_owned(), index)) {
+            edit.insert(text);
+        }
+    });
+    bump();
+}
+
+pub fn undo(plugin: &str, index: usize) {
+    with(|e| {
+        if let Some(edit) = e.borrow_mut().get_mut(&(plugin.to_owned(), index)) {
+            edit.undo();
+        }
+    });
+    bump();
+}
+
+pub fn redo(plugin: &str, index: usize) {
+    with(|e| {
+        if let Some(edit) = e.borrow_mut().get_mut(&(plugin.to_owned(), index)) {
+            edit.redo();
         }
     });
     bump();

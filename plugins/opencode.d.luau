@@ -1,4 +1,4 @@
--- OpenCode plugin contract 1.13: global types for luau-lsp.
+-- OpenCode plugin contract 1.14: global types for luau-lsp.
 -- Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit.
 -- Load it with `luau-lsp analyze --definitions=@opencode=plugins/opencode.d.luau`.
 
@@ -243,6 +243,9 @@ export type NumberStyle = "decimal" | "percent" | "currency"
 --- How a number is written.
 export type NumberNotation = "standard" | "compact"
 
+--- Where a plugin WebSocket connection stands.
+export type WsState = "connecting" | "open" | "closing" | "closed"
+
 -- Opaque host types -------------------------------------------------------------------------------
 
 --- A literal color from `ui.hex("#RRGGBB")` or `ui.hex("#RRGGBBAA")`. Prefer a `SemanticToken`: a literal color does not follow the theme.
@@ -378,6 +381,16 @@ export type Editor = {
     SelectAll: (self: Editor) -> (),
     --- The field has keyboard focus.
     Focused: (self: Editor) -> boolean,
+    --- The current selection range in UTF-8 byte offsets.
+    Selection: (self: Editor) -> EditorSelection,
+    --- Sets the selection range (or caret when start == end) in UTF-8 byte offsets.
+    SetSelection: (self: Editor, start: number, end: number) -> (),
+    --- Inserts text at the current caret or replaces the active selection, recording an undo step.
+    Insert: (self: Editor, text: string) -> (),
+    --- Undoes the most recent edit.
+    Undo: (self: Editor) -> (),
+    --- Redoes the most recently undone edit.
+    Redo: (self: Editor) -> (),
     --- Fires with the new text after each edit.
     Changed: Signal<string>,
     --- Fires with the text when the user presses Enter.
@@ -1792,6 +1805,10 @@ export type UiFieldProps = {
     readOnly: boolean?,
     --- Grows to more lines. Enter inserts a line break; Mod+Enter submits.
     multiline: boolean?,
+    --- Uses the monospace code font.
+    mono: boolean?,
+    --- Shows a synchronized line-number gutter beside a multiline code field.
+    lineNumbers: boolean?,
     --- The look. Defaults to `default`.
     variant: FieldVariant?,
     --- An icon in the box before the text, as Desktop's `TextInput` `leadingIcon`: a search field's magnifying glass. The `default` variant only.
@@ -5726,6 +5743,164 @@ export type McpCallContext = {
     directory: string,
 }
 
+--- An editor's active selection range in UTF-8 byte offsets.
+export type EditorSelection = {
+    --- Start byte offset (inclusive).
+    start: number,
+    --- End byte offset (exclusive).
+    end: number,
+}
+
+--- Options for `WebSocket:Connect`.
+export type WsConnectOptions = {
+    --- Additional HTTP headers sent on the upgrade handshake.
+    headers: { [string]: string }?,
+    --- WebSocket subprotocols requested via `Sec-WebSocket-Protocol`.
+    protocols: { string }?,
+}
+
+--- A frame received on a `WebSocketHandle`.
+export type WsMessage = {
+    --- UTF-8 payload when `binary` is false.
+    text: string?,
+    --- Raw payload bytes when `binary` is true.
+    bytes: buffer?,
+    --- True for a binary frame, false for a text frame.
+    binary: boolean,
+}
+
+--- Close details fired by `WebSocketHandle.Closed`.
+export type WsClosed = {
+    --- WebSocket close status code (e.g. 1000 for normal closure, 1006 for abnormal close).
+    code: number,
+    --- Close reason text, if any.
+    reason: string,
+}
+
+--- Error details fired by `WebSocketHandle.Error`.
+export type WsError = {
+    --- Human-readable error description.
+    message: string,
+}
+
+--- A live client WebSocket connection supervised by the host. Automatically closed when the owning plugin half reloads or stops.
+export type WebSocketHandle = {
+    --- Queues a text frame (for a string) or binary frame (for a buffer). Returns false when closing, closed, or full.
+    Send: (self: WebSocketHandle, data: string | buffer) -> boolean,
+    --- Initiates a clean WebSocket close handshake (defaults to code 1000).
+    Close: (self: WebSocketHandle, code: number?, reason: string?) -> (),
+    --- The connection's current lifecycle phase.
+    State: (self: WebSocketHandle) -> WsState,
+    --- Fires once when the WebSocket handshake completes.
+    Opened: Signal<()>,
+    --- Fires for each incoming text or binary frame.
+    Message: Signal<WsMessage>,
+    --- Fires once when the connection closes.
+    Closed: Signal<WsClosed>,
+    --- Fires when a connection or transport error occurs.
+    Error: Signal<WsError>,
+}
+
+--- Options for `Workspace:WriteFileAsync`.
+export type WriteFileOptions = {
+    --- Create missing parent directories inside the workspace before writing.
+    createDirs: boolean?,
+}
+
+--- Outcome of `Workspace:WriteFileAsync`.
+export type WriteFileResult = {
+    --- True when the file was written atomically.
+    ok: boolean,
+    --- Why the write failed or was refused.
+    error: string?,
+}
+
+--- One directory entry returned by `Workspace:ListDirAsync`.
+export type DirEntry = {
+    --- File or directory name.
+    name: string,
+    --- Workspace-relative path using `/` separators.
+    path: string,
+    --- True when the entry is a directory.
+    isDir: boolean,
+    --- File size in bytes (0 for directories).
+    size: number,
+    --- Last modified timestamp in milliseconds since Unix epoch.
+    modified: number,
+}
+
+--- Metadata returned by `Workspace:StatAsync`.
+export type StatResult = {
+    --- True when the path exists inside the active workspace.
+    exists: boolean,
+    --- True when the path is a directory.
+    isDir: boolean,
+    --- File size in bytes.
+    size: number,
+    --- Last modified timestamp in milliseconds since Unix epoch.
+    modified: number,
+}
+
+--- Options for `Workspace:SearchFilesAsync`.
+export type SearchFilesOptions = {
+    --- Maximum number of matching paths to return (defaults to 100).
+    limit: number?,
+}
+
+--- Options for `Workspace:PickFileAsync`.
+export type PickFileOptions = {
+    --- Native dialog title.
+    title: string?,
+    --- Allow choosing multiple files.
+    multiple: boolean?,
+    --- Allowed file extensions without leading dots (e.g. `{ "json", "txt" }`).
+    extensions: { string }?,
+}
+
+--- Options for `Workspace:PickDirectoryAsync`.
+export type PickDirectoryOptions = {
+    --- Native dialog title.
+    title: string?,
+}
+
+--- An active filesystem watcher confined to the active workspace. Automatically closed when the owning plugin half reloads or stops.
+export type WatchHandle = {
+    --- Stops watching the path and releases OS resources.
+    Close: (self: WatchHandle) -> (),
+    --- Fires with the workspace-relative path when a change is observed on disk.
+    Changed: Signal<string>,
+}
+
+--- Capabilities declared by a server-managed plugin.
+export type ServerPluginFeatures = {
+    --- Runs server-side hooks or tools.
+    server: boolean,
+    --- Contributes TUI surfaces.
+    tui: boolean,
+    --- Exposes RPC endpoints.
+    rpc: boolean,
+    --- Contributes desktop/web GUI plugins.
+    gui: boolean,
+}
+
+--- One server plugin entry returned by `Plugins:ListAsync` or `Plugins:CheckUpdatesAsync`.
+export type ServerPluginInfo = {
+    --- Plugin identifier.
+    id: string,
+    --- Display label.
+    label: string,
+    --- Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind).
+    source: string,
+    --- Installed package version, when sourced from a package.
+    version: string?,
+    --- True when a newer package version is available.
+    outdated: boolean,
+    --- Runtime status (`active`, `failed`, or server-provided status).
+    state: string,
+    --- Capabilities declared by the plugin.
+    features: ServerPluginFeatures,
+}
+
 -- Services ----------------------------------------------------------------------------------------
 
 --- The sessions the app holds. Both halves: `ctx:GetService("Sessions")`.
@@ -6012,6 +6187,20 @@ export type WorkspaceService = {
     Relative: (self: WorkspaceService, path: string, directory: string) -> string?,
     --- Opens workspace file `path` in a tab of the session's side region, leaving the keyboard where it was.
     OpenFile: (self: WorkspaceService, sessionId: string, path: string, options: OpenFileOptions?) -> (),
+    --- Atomically writes text or binary content to a path confined within the active workspace. Yields: call it from a handler, a task or a signal callback.
+    WriteFileAsync: (self: WorkspaceService, path: string, content: string | buffer, opts: WriteFileOptions?) -> WriteFileResult,
+    --- Lists entries in a directory confined within the active workspace (defaults to the workspace root). Yields: call it from a handler, a task or a signal callback.
+    ListDirAsync: (self: WorkspaceService, path: string?) -> { DirEntry },
+    --- Returns file metadata for a path confined within the active workspace. Yields: call it from a handler, a task or a signal callback.
+    StatAsync: (self: WorkspaceService, path: string) -> StatResult,
+    --- Searches files in the active workspace using the host file index. Yields: call it from a handler, a task or a signal callback.
+    SearchFilesAsync: (self: WorkspaceService, query: string, opts: SearchFilesOptions?) -> { string },
+    --- Opens the native file picker and returns chosen path(s), or nil if cancelled. Yields: call it from a handler, a task or a signal callback.
+    PickFileAsync: (self: WorkspaceService, opts: PickFileOptions?) -> { string }?,
+    --- Opens the native folder picker and returns the chosen directory path, or nil if cancelled. Yields: call it from a handler, a task or a signal callback.
+    PickDirectoryAsync: (self: WorkspaceService, opts: PickDirectoryOptions?) -> string?,
+    --- Watches a file or directory confined within the active workspace for on-disk changes.
+    WatchPath: (self: WorkspaceService, path: string) -> WatchHandle,
     --- Fires with a workspace path after it changes on disk.
     FileChanged: Signal<string>,
 }
@@ -6196,6 +6385,22 @@ export type I18nService = {
     Changed: Signal<LocaleInfo>,
 }
 
+--- Client WebSocket connections off the UI thread. Both halves: `ctx:GetService("WebSocket")`.
+export type WebSocketService = {
+    --- Opens a WebSocket connection to a `ws://` or `wss://` URL.
+    Connect: (self: WebSocketService, url: string, opts: WsConnectOptions?) -> WebSocketHandle,
+}
+
+--- Server plugin inventory and package update administration. Both halves: `ctx:GetService("Plugins")`.
+export type PluginsService = {
+    --- Lists plugins loaded by the active server (optionally scoped to `dir`). Yields: call it from a handler, a task or a signal callback.
+    ListAsync: (self: PluginsService, dir: string?) -> { ServerPluginInfo },
+    --- Checks one or all package plugins for available updates. Yields: call it from a handler, a task or a signal callback.
+    CheckUpdatesAsync: (self: PluginsService, target: string?) -> { ServerPluginInfo },
+    --- Installs updates for the given package targets and reloads affected locations. Yields: call it from a handler, a task or a signal callback.
+    UpdateAsync: (self: PluginsService, targets: { string }) -> boolean,
+}
+
 -- Plugin contexts ---------------------------------------------------------------------------------
 
 export type WindowContextCreateSignal = <T...>(self: WindowContext) -> ScriptSignal<T...>
@@ -6278,6 +6483,10 @@ declare extern type WindowContext with
     function GetService(self, name: "Images"): ImagesService
     --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
     function GetService(self, name: "I18n"): I18nService
+    --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
+    function GetService(self, name: "WebSocket"): WebSocketService
+    --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
+    function GetService(self, name: "Plugins"): PluginsService
     --- Adds a command to the palette, its keybind and its slash command.
     function AddCommand(self, spec: CommandSpec): Contribution
     --- Adds a panel: tabs in the session's side region.
@@ -6376,6 +6585,10 @@ declare extern type AppContext with
     function GetService(self, name: "Askpass"): AskpassService
     --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images.
     function GetService(self, name: "I18n"): I18nService
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images.
+    function GetService(self, name: "WebSocket"): WebSocketService
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images.
+    function GetService(self, name: "Plugins"): PluginsService
     --- Adds an item to the app menu bar.
     function AddMenubarItem(self, spec: MenubarItemSpec): Contribution
     --- Adds a source of servers. Add it in the app half so every window shares one list.

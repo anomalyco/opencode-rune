@@ -1139,3 +1139,179 @@ pub struct McpCallContext {
     pub directory: String,
 }
 impl_record!(McpCallContext, ["sessionId", "directory"], [], []);
+
+/// An editor's active selection range in UTF-8 byte offsets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct EditorSelection {
+    /// Start byte offset (inclusive).
+    pub start: i64,
+    /// End byte offset (exclusive).
+    pub end: i64,
+}
+impl_record!(EditorSelection, ["start", "end"], [], []);
+
+/// Options for `WebSocket:Connect`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsConnectOptions {
+    /// Additional HTTP headers sent on the upgrade handshake.
+    pub headers: Option<BTreeMap<String, String>>,
+    /// WebSocket subprotocols requested via `Sec-WebSocket-Protocol`.
+    #[serde(default, deserialize_with = "crate::lenient::opt_seq")]
+    pub protocols: Option<Vec<String>>,
+}
+impl_record!(WsConnectOptions, ["headers", "protocols"], [], []);
+
+/// Close details fired by `WebSocketHandle.Closed`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsClosed {
+    /// WebSocket close status code (e.g. 1000 for normal closure, 1006 for abnormal close).
+    pub code: i64,
+    /// Close reason text, if any.
+    pub reason: String,
+}
+impl_record!(WsClosed, ["code", "reason"], [], []);
+
+/// Error details fired by `WebSocketHandle.Error`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsError {
+    /// Human-readable error description.
+    pub message: String,
+}
+impl_record!(WsError, ["message"], [], []);
+
+/// Options for `Workspace:WriteFileAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WriteFileOptions {
+    /// Create missing parent directories inside the workspace before writing.
+    pub create_dirs: Option<bool>,
+}
+impl_record!(WriteFileOptions, ["createDirs"], [], []);
+
+/// Outcome of `Workspace:WriteFileAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WriteFileResult {
+    /// True when the file was written atomically.
+    pub ok: bool,
+    /// Why the write failed or was refused.
+    pub error: Option<String>,
+}
+impl_record!(WriteFileResult, ["ok", "error"], [], []);
+
+/// One directory entry returned by `Workspace:ListDirAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct DirEntry {
+    /// File or directory name.
+    pub name: String,
+    /// Workspace-relative path using `/` separators.
+    pub path: String,
+    /// True when the entry is a directory.
+    pub is_dir: bool,
+    /// File size in bytes (0 for directories).
+    pub size: f64,
+    /// Last modified timestamp in milliseconds since Unix epoch.
+    pub modified: f64,
+}
+impl_record!(DirEntry, ["name", "path", "isDir", "size", "modified"], [], []);
+
+/// Metadata returned by `Workspace:StatAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct StatResult {
+    /// True when the path exists inside the active workspace.
+    pub exists: bool,
+    /// True when the path is a directory.
+    pub is_dir: bool,
+    /// File size in bytes.
+    pub size: f64,
+    /// Last modified timestamp in milliseconds since Unix epoch.
+    pub modified: f64,
+}
+impl_record!(StatResult, ["exists", "isDir", "size", "modified"], [], []);
+
+/// Options for `Workspace:SearchFilesAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SearchFilesOptions {
+    /// Maximum number of matching paths to return (defaults to 100).
+    pub limit: Option<i64>,
+}
+impl_record!(SearchFilesOptions, ["limit"], [], []);
+
+/// Options for `Workspace:PickFileAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PickFileOptions {
+    /// Native dialog title.
+    pub title: Option<String>,
+    /// Allow choosing multiple files.
+    pub multiple: Option<bool>,
+    /// Allowed file extensions without leading dots (e.g. `{ "json", "txt" }`).
+    #[serde(default, deserialize_with = "crate::lenient::opt_seq")]
+    pub extensions: Option<Vec<String>>,
+}
+impl_record!(PickFileOptions, ["title", "multiple", "extensions"], [], []);
+
+/// Options for `Workspace:PickDirectoryAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PickDirectoryOptions {
+    /// Native dialog title.
+    pub title: Option<String>,
+}
+impl_record!(PickDirectoryOptions, ["title"], [], []);
+
+/// Capabilities declared by a server-managed plugin.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ServerPluginFeatures {
+    /// Runs server-side hooks or tools.
+    pub server: bool,
+    /// Contributes TUI surfaces.
+    pub tui: bool,
+    /// Exposes RPC endpoints.
+    pub rpc: bool,
+    /// Contributes desktop/web GUI plugins.
+    pub gui: bool,
+}
+impl_record!(ServerPluginFeatures, ["server", "tui", "rpc", "gui"], [], []);
+
+/// One server plugin entry returned by `Plugins:ListAsync` or `Plugins:CheckUpdatesAsync`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ServerPluginInfo {
+    /// Plugin identifier.
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind).
+    pub source: String,
+    /// Installed package version, when sourced from a package.
+    pub version: Option<String>,
+    /// True when a newer package version is available.
+    pub outdated: bool,
+    /// Runtime status (`active`, `failed`, or server-provided status).
+    pub state: String,
+    /// Capabilities declared by the plugin.
+    pub features: ServerPluginFeatures,
+}
+impl_record!(ServerPluginInfo, ["id", "label", "source", "version", "outdated", "state", "features"], [], []);
