@@ -508,6 +508,7 @@ mod badge_scenes {
 
     fn seed(s: &mut App, free: bool, left: Option<f64>) {
         crate::scenes::open_scene(s);
+        s.finish_stream();
         let cost = if free { 0.0 } else { 5.0 };
         let id = if free { "big-pickle" } else { "claude-opus-5" };
         let name = if free { "Big Pickle" } else { "Claude Opus 5" };
@@ -516,6 +517,7 @@ mod badge_scenes {
         s.composer_ext.pickers.load_models(&json!([
             { "id": id, "providerID": "opencode", "name": name, "cost": [{ "input": cost }], "limit": { "context": 200000 } }
         ]));
+        s.open_picker(crate::pickers::Kind::Model);
         s.choose_picker(&key);
         if let Some(left) = left {
             let label = opencode_i18n::t!("usage.budget.left", amount = opencode_i18n::usd(left, 2));
