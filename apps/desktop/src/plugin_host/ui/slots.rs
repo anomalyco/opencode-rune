@@ -1,15 +1,17 @@
 //! Plugin shell slots rendered into Desktop chrome: `window.bottom`, `window.overlay`,
 //! `session.header`, `session.location.menu`, `session.panel.*`, `home.main`,
 //! `new-session.composer.after`, `session.message.footer`, `session.message.menu`, and
-//! `sidebar.section`. Every slot goes through [`surfaces::render`](super::surfaces::render), so
-//! idle frames enter zero Luau VMs.
+//! `sidebar.section`. Every slot goes through [`surfaces::render_opt`](super::surfaces::render_opt),
+//! so idle frames enter zero Luau VMs and `nil` returns emit no empty wrappers.
+
+use std::hash::{Hash, Hasher};
 
 use mlua::Function;
 use opencode_plugin_spec::{SlotName, SlotSpec};
 use rune::{El, el};
 use rune_luau::Data;
 
-use super::surfaces::{each, render, want_asleep};
+use super::surfaces::{each, render_opt, render_opt_hashed, want_asleep};
 use crate::App;
 use crate::palette::Pal;
 use crate::plugin_host::services::map;
@@ -22,14 +24,25 @@ pub fn has_slot(app: &App, at: SlotName) -> bool {
         .any(|(_, p)| p.half.contribs.borrow().slots.iter().any(|s| s.spec.at == at))
 }
 
-/// Memo version for `session.message.footer` rows: `0` when no plugin registers that slot (so
-/// finished timeline footers stay cached), otherwise [`crate::plugin_host::surfaces_version`].
+/// Scoped memo version for `session.message.footer` rows: `0` when no plugin registers that slot
+/// (so finished timeline footers stay cached), otherwise hashes only the contributing plugins,
+/// epoch, reduced-motion state, and any active footer rich tooltip.
 pub fn message_footer_version(app: &App) -> u64 {
-    if has_slot(app, SlotName::SessionMessageFooter) {
-        crate::plugin_host::surfaces_version(app)
-    } else {
-        0
+    let mut any = false;
+    let mut h = std::hash::DefaultHasher::new();
+    for (_, p) in app.plugins.listed() {
+        if p.half.contribs.borrow().slots.iter().any(|s| s.spec.at == SlotName::SessionMessageFooter) {
+            any = true;
+            p.half.surface_version(p.script()).hash(&mut h);
+        }
     }
+    if !any {
+        return 0;
+    }
+    crate::plugin_host::epoch().hash(&mut h);
+    (*app.appearance_state.reduced_motion).hash(&mut h);
+    super::tooltip::slot_version(app, "slot:session.message.footer:").hash(&mut h);
+    h.finish().max(1)
 }
 
 fn find_slots(app: &App, name: &str) -> Vec<(usize, (SlotSpec, Option<Function>))> {
@@ -50,12 +63,14 @@ fn render_ordered(
     found: Vec<(usize, (SlotSpec, Option<Function>))>,
     surface_key: impl Fn(&SlotSpec) -> String,
     props: Data,
+    props_hash: Option<u64>,
 ) -> Vec<El> {
     let mut all = found
         .into_iter()
         .filter_map(|(i, (spec, f))| {
             let key = surface_key(&spec);
-            Some((spec.order.unwrap_or(0), render(app, p, i, &key, &f?, props.clone())))
+            let built = render_opt_hashed(app, p, i, &key, &f?, props.clone(), props_hash)?;
+            Some((spec.order.unwrap_or(0), built))
         })
         .collect::<Vec<_>>();
     all.sort_by_key(|(order, _)| *order);
@@ -66,19 +81,25 @@ fn opt_str(v: Option<&str>) -> Data {
     v.filter(|s| !s.is_empty()).map_or(Data::Nil, |s| Data::String(s.to_owned()))
 }
 
-fn active_server(app: &App) -> &str {
-    crate::servers::runtime::active(app).as_str()
-}
-
-fn active_directory(app: &App) -> Option<String> {
-    app.active_session_id()
-        .and_then(|id| app.session(id))
-        .map(|s| s.directory.clone())
-        .or_else(|| app.home_selected().map(|p| p.directory.clone()))
-        .or_else(|| {
+/// Active `(server, directory)` derived directly from the current route.
+fn active_context(app: &App) -> (&str, Option<String>) {
+    match &*app.route {
+        Route::Session { id, .. } => {
+            let server = app.tab(id).map(|t| t.server.as_str()).unwrap_or_else(|| crate::servers::runtime::active(app).as_str());
+            let dir = app.session(id).map(|s| s.directory.clone());
+            (server, dir)
+        }
+        Route::Draft(id) => {
+            let server = app.tab(id).map(|t| t.server.as_str()).unwrap_or_else(|| crate::servers::runtime::active(app).as_str());
             let dir = app.composer_directory();
-            (!dir.is_empty()).then_some(dir)
-        })
+            (server, (!dir.is_empty()).then_some(dir))
+        }
+        Route::Home | Route::Automations => {
+            let server = crate::servers::runtime::active(app).as_str();
+            let dir = app.home_selected().map(|p| p.directory.clone());
+            (server, dir)
+        }
+    }
 }
 
 /// What plugins put in shell slot `name` (`window.bottom`, `session.header`) for session
@@ -99,7 +120,7 @@ pub fn slot_with(app: &App, p: &Pal, name: &str, session: &str, active: bool, co
         ("compact", Data::Bool(compact)),
         ("shown", Data::Bool(true)),
     ]);
-    render_ordered(app, p, found, |spec| format!("slot:{name}:{}:{session}", spec.id), props)
+    render_ordered(app, p, found, |spec| format!("slot:{name}:{}:{session}", spec.id), props, None)
 }
 
 /// What plugins put in a side-panel New tab slot (`session.panel.new`, `session.panel.new.list`).
@@ -123,7 +144,7 @@ pub fn new_tab_slot(
     if let (Some(tok), Data::Map(m)) = (focus_token, &mut props) {
         m.insert("focusToken".into(), Data::Integer(tok as i64));
     }
-    render_ordered(app, p, found, |spec| format!("slot:{name}:{}:{session}:{pane}", spec.id), props)
+    render_ordered(app, p, found, |spec| format!("slot:{name}:{}:{session}:{pane}", spec.id), props, None)
 }
 
 /// Plugins' `home.main` slot content on the Home view.
@@ -133,10 +154,10 @@ pub fn home_main_slots(app: &App, p: &Pal) -> Vec<El> {
         return Vec::new();
     }
     let props = map([
-        ("server", opt_str(Some(active_server(app)))),
+        ("server", opt_str(Some(crate::servers::runtime::active(app).as_str()))),
         ("directory", opt_str(app.home_selected().map(|proj| proj.directory.as_str()))),
     ]);
-    render_ordered(app, p, found, |spec| format!("slot:home.main:{}", spec.id), props)
+    render_ordered(app, p, found, |spec| format!("slot:home.main:{}", spec.id), props, None)
 }
 
 /// Plugins' `new-session.composer.after` slot content directly below the draft composer.
@@ -145,16 +166,12 @@ pub fn draft_composer_after_slots(app: &App, p: &Pal) -> Vec<El> {
     if found.is_empty() {
         return Vec::new();
     }
-    let server = match &*app.route {
-        Route::Draft(id) => app.tab(id).map(|t| t.server.as_str()).unwrap_or_else(|| active_server(app)),
-        _ => active_server(app),
-    };
-    let dir = app.composer_directory();
+    let (server, dir) = active_context(app);
     let props = map([
         ("server", opt_str(Some(server))),
-        ("directory", opt_str(Some(dir.as_str()))),
+        ("directory", opt_str(dir.as_deref())),
     ]);
-    render_ordered(app, p, found, |spec| format!("slot:new-session.composer.after:{}", spec.id), props)
+    render_ordered(app, p, found, |spec| format!("slot:new-session.composer.after:{}", spec.id), props, None)
 }
 
 /// Plugins' `session.message.footer` slot content beneath an assistant turn in the timeline.
@@ -177,26 +194,42 @@ pub fn message_footer_slots(app: &App, p: &Pal, info: &session_view::timeline::M
         ("steps", Data::Integer(i64::from(info.steps))),
         ("completed", Data::Bool(info.completed)),
     ]);
+    let mut ph = std::hash::DefaultHasher::new();
+    (
+        info.session_id,
+        info.message_id,
+        info.model,
+        info.provider,
+        info.input_tokens,
+        info.output_tokens,
+        info.reasoning_tokens,
+        info.cache_read_tokens,
+        info.cache_write_tokens,
+        info.cost.to_bits(),
+        info.steps,
+        info.completed,
+    )
+        .hash(&mut ph);
     let sid = info.session_id;
     let mid = info.message_id;
-    render_ordered(app, p, found, |spec| format!("slot:session.message.footer:{}:{sid}:{mid}", spec.id), props)
+    render_ordered(app, p, found, |spec| format!("slot:session.message.footer:{}:{sid}:{mid}", spec.id), props, Some(ph.finish()))
 }
 
 /// Plugins' `session.message.menu` slot rows appended to a timeline message's menu.
-pub fn message_menu_slots(app: &App, p: &Pal, info: &session_view::timeline::MessageMenuInfo<'_>) -> Vec<El> {
+pub fn message_menu_slots(app: &App, p: &Pal, session: &str, message: &str, role: &str, text: &str, text_hash: u64) -> Vec<El> {
     let found = find_slots(app, SlotName::SessionMessageMenu.as_str());
     if found.is_empty() {
         return Vec::new();
     }
     let props = map([
-        ("sessionId", Data::String(info.session_id.to_owned())),
-        ("messageId", Data::String(info.message_id.to_owned())),
-        ("role", Data::String(info.role.to_owned())),
-        ("text", Data::String(info.text.to_owned())),
+        ("sessionId", Data::String(session.to_owned())),
+        ("messageId", Data::String(message.to_owned())),
+        ("role", Data::String(role.to_owned())),
+        ("text", Data::String(text.to_owned())),
     ]);
-    let sid = info.session_id;
-    let mid = info.message_id;
-    render_ordered(app, p, found, |spec| format!("slot:session.message.menu:{}:{sid}:{mid}", spec.id), props)
+    let mut ph = std::hash::DefaultHasher::new();
+    (session, message, role, text_hash).hash(&mut ph);
+    render_ordered(app, p, found, |spec| format!("slot:session.message.menu:{}:{session}:{message}", spec.id), props, Some(ph.finish()))
 }
 
 /// Plugins' `sidebar.section` slot content in the left navigation sidebar.
@@ -205,11 +238,12 @@ pub fn sidebar_section_slots(app: &App, p: &Pal) -> Vec<El> {
     if found.is_empty() {
         return Vec::new();
     }
+    let (server, dir) = active_context(app);
     let props = map([
-        ("server", opt_str(Some(active_server(app)))),
-        ("directory", opt_str(active_directory(app).as_deref())),
+        ("server", opt_str(Some(server))),
+        ("directory", opt_str(dir.as_deref())),
     ]);
-    render_ordered(app, p, found, |spec| format!("slot:sidebar.section:{}", spec.id), props)
+    render_ordered(app, p, found, |spec| format!("slot:sidebar.section:{}", spec.id), props, None)
 }
 
 /// Plugins' `window.overlay` full-window overlays drawn in `overlays::layer::PLUGIN_TOP`.
@@ -218,19 +252,21 @@ pub fn window_overlay_slots(app: &App, p: &Pal) -> Vec<El> {
     if found.is_empty() {
         return Vec::new();
     }
+    let (server, dir) = active_context(app);
     let props = map([
-        ("server", opt_str(Some(active_server(app)))),
-        ("directory", opt_str(active_directory(app).as_deref())),
+        ("server", opt_str(Some(server))),
+        ("directory", opt_str(dir.as_deref())),
         ("sessionId", opt_str(app.active_session_id())),
     ]);
     let mut all = found
         .into_iter()
         .filter_map(|(i, (spec, f))| {
-            let built = render(app, p, i, &format!("slot:window.overlay:{}", spec.id), &f?, props.clone());
+            let built = render_opt(app, p, i, &format!("slot:window.overlay:{}", spec.id), &f?, props.clone())?;
+            let plugin_id = app.plugins.list[i].manifest.id.as_str();
             // Positioned full-window without `.hit()`, so pointer events pass through empty areas
             // to window chrome underneath unless the plugin's own child takes input.
             let layer = el()
-                .key(format!("plugin-window-overlay-{}", spec.id))
+                .key(format!("plugin-window-overlay-{plugin_id}-{}", spec.id))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .child(built);
             Some((spec.order.unwrap_or(0), layer))

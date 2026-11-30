@@ -5406,6 +5406,18 @@ export type SettingsPageSpec = {
     renderActions: ((view: View) -> UiNode?)?,
 }
 
+--- Message context passed as the second argument to `session.message` menu item callbacks (`when`, `enabled`, `run`).
+export type MessageMenuContext = {
+    --- The session id.
+    sessionId: string,
+    --- The message id.
+    messageId: string,
+    --- The message role (`"user"` or `"assistant"`).
+    role: string,
+    --- The message's plain text body.
+    text: string,
+}
+
 --- An item of a host menu. Desktop's plugin API calls it `MenuItem`.
 export type MenuItemSpec = {
     --- The menu.
@@ -5424,18 +5436,18 @@ export type MenuItemSpec = {
     description: string?,
     --- `session.panel`: + runs this item directly.
     primary: boolean?,
-    --- `server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. `session.message`: lists it only where it returns true for the message.
-    when: ((target: string) -> boolean)?,
+    --- `server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. `session.message`: lists it only where it returns true for the message (receives `(messageId, context)`).
+    when: ((target: string, context: MessageMenuContext?) -> boolean)?,
     --- `session.panel`: what it opens is already in the session's strip, so the New tab view leaves it out.
     opened: ((sessionId: string) -> boolean)?,
     --- `session.panel`: muted detail for the session, instead of `description`.
     detail: ((sessionId: string) -> string?)?,
-    --- `server.row` and `session.message`: shows it disabled while it returns false.
-    enabled: ((target: string) -> boolean)?,
+    --- `server.row` and `session.message`: shows it disabled while it returns false (`session.message` receives `(messageId, context)`).
+    enabled: ((target: string, context: MessageMenuContext?) -> boolean)?,
     --- `session.panel`: runs once when the pointer comes onto its row in the + menu or the New tab view, before any press: the moment to get ready for it, such as `Browser:Prepare`.
     hover: ((sessionId: string) -> ())?,
-    --- Runs it. `server.row` passes the row's server key; `session.message` passes the message id.
-    run: (target: string?) -> (),
+    --- Runs it. `server.row` passes the row's server key; `session.message` passes `(messageId, context)`.
+    run: (target: string?, context: MessageMenuContext?) -> (),
 }
 
 --- An item of the app menu bar. Desktop's plugin API calls it `MenubarItem`.

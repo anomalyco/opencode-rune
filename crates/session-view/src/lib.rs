@@ -484,11 +484,6 @@ pub trait TimelineHost: Sized + 'static {
     fn message_footer_version(&self) -> u64 {
         0
     }
-    /// Custom rows appended to a timeline message's action and context menu
-    /// (`session.message.menu`).
-    fn message_menu_slots(&self, _p: &palette::Pal, _info: &timeline::MessageMenuInfo<'_>) -> Vec<El> {
-        Vec::new()
-    }
 
     /// Settings › Preferences › Timeline detail: what of a turn's work shows, and how.
     fn timeline_detail(&self) -> detail::Detail {

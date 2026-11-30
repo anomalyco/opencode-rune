@@ -53,6 +53,8 @@ pub struct Half {
     pub(crate) sessions_read: Cell<Option<crate::plugin_host::services::SessionInputs>>,
     /// Shell slots whose render failed in the running VM: they draw nothing until a reload.
     pub failed: RefCell<std::collections::HashSet<String>>,
+    /// Slot surfaces whose latest render returned `nil` (so memo hits skip host wrappers).
+    pub empty: RefCell<std::collections::HashSet<String>>,
 }
 
 impl Half {
@@ -79,6 +81,7 @@ impl Half {
             seen: RefCell::default(),
             sessions_read: Cell::default(),
             failed: RefCell::default(),
+            empty: RefCell::default(),
         })
     }
 

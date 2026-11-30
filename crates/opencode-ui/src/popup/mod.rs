@@ -273,6 +273,11 @@ impl<S> Popup<S> {
         self.shown.is_some()
     }
 
+    /// The opaque tag attached to the currently open menu (`Menu::tag`), if any.
+    pub fn tag_str(&self) -> Option<&str> {
+        self.shown.as_ref().and_then(|s| s.menu.tag_str())
+    }
+
     /// A menu showing now holds the keyboard (Kobalte's focus their items, outside every pane).
     pub fn holds_focus(&self) -> bool {
         self.shown.as_ref().is_some_and(Shown::holds_focus)

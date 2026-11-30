@@ -35,23 +35,21 @@ pub struct MessageFooterInfo<'a> {
     pub completed: bool,
 }
 
-/// Message identity and content passed to [`TimelineHost::message_menu_slots`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MessageMenuInfo<'a> {
-    pub session_id: &'a str,
-    pub message_id: &'a str,
-    pub role: &'a str,
-    pub text: &'a str,
-}
-
 /// Sums assistant step tokens, cost, model/provider, and step count for the turn containing `idx`.
-fn turn_footer_info<'a>(t: &'a Transcript, idx: usize, message_id: &'a str, completed: bool) -> MessageFooterInfo<'a> {
-    let prompt = t.messages[..idx.min(t.messages.len())].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
+/// Returns `None` unless `t.messages[idx]` is an assistant message, so a pending user prompt
+/// without an assistant step yet never inherits the previous turn's metrics. Uses the first
+/// assistant message id in the turn so `messageId` stays stable across steps.
+fn turn_footer_info<'a>(t: &'a Transcript, idx: usize, completed: bool) -> Option<MessageFooterInfo<'a>> {
+    if !matches!(t.messages.get(idx), Some(Message::Assistant(_))) {
+        return None;
+    }
+    let prompt = t.messages[..idx].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
     let from = prompt.map_or(0, |i| i + 1);
-    let end = t.messages[idx.min(t.messages.len())..]
+    let end = t.messages[idx..]
         .iter()
         .position(|m| matches!(m, Message::User { .. } | Message::Note { .. }))
         .map_or(t.messages.len(), |n| idx + n);
+    let mut message_id = None;
     let mut model = None;
     let mut provider = None;
     let mut input_tokens = 0u64;
@@ -63,6 +61,9 @@ fn turn_footer_info<'a>(t: &'a Transcript, idx: usize, message_id: &'a str, comp
     let mut steps = 0u32;
     for msg in t.messages.get(from..end).into_iter().flatten() {
         if let Message::Assistant(a) = msg {
+            if message_id.is_none() {
+                message_id = Some(a.id.as_str());
+            }
             steps = steps.saturating_add(1);
             cost += a.cost;
             if let Some(tok) = &a.tokens {
@@ -82,9 +83,9 @@ fn turn_footer_info<'a>(t: &'a Transcript, idx: usize, message_id: &'a str, comp
             }
         }
     }
-    MessageFooterInfo {
+    Some(MessageFooterInfo {
         session_id: &t.session,
-        message_id,
+        message_id: message_id?,
         model,
         provider,
         input_tokens,
@@ -95,7 +96,7 @@ fn turn_footer_info<'a>(t: &'a Transcript, idx: usize, message_id: &'a str, comp
         cost,
         steps,
         completed,
-    }
+    })
 }
 
 fn with_plugin_footer(lane: El, extra: Vec<El>) -> El {
@@ -187,8 +188,11 @@ pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, run_key: &str,
         }
         None => tail,
     };
-    let footer_info = turn_footer_info(t, reply.unwrap_or(anchor), copy_id, !busy && !interrupted);
-    let plugin_footer = if footer_info.steps > 0 { s.message_footer(p, &footer_info) } else { Vec::new() };
+    let plugin_footer = if s.message_footer_version() != 0 {
+        turn_footer_info(t, reply.unwrap_or(anchor), !busy).map_or_else(Vec::new, |info| s.message_footer(p, &info))
+    } else {
+        Vec::new()
+    };
     if interrupted {
         let tail = faded(interrupted_tail(p, items, true).pin(Some(0.0), Some(copy_y), Some(0.0), None).justify_end(), true);
         let lane = lane.children(has_text.then(|| button.absolute(COPY_AT.0, copy_y))).child(tail);
@@ -246,8 +250,11 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
         let trailing = if keep_copy { items_row } else { crate::style::hover_reveal(items_row) };
         wrapper.children(sources.as_ref().map(|c| crate::sources_chip::chip(s, p, c))).child(trailing)
     };
-    let footer_info = turn_footer_info(t, reply.unwrap_or(anchor), hover_id, !interrupted);
-    let plugin_footer = if footer_info.steps > 0 { s.message_footer(p, &footer_info) } else { Vec::new() };
+    let plugin_footer = if s.message_footer_version() != 0 {
+        turn_footer_info(t, reply.unwrap_or(anchor), true).map_or_else(Vec::new, |info| s.message_footer(p, &info))
+    } else {
+        Vec::new()
+    };
     col()
         .w_full()
         .hover_group_shared(settled_hover(hover_id))

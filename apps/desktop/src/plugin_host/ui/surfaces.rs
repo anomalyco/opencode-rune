@@ -32,17 +32,29 @@ pub fn note_error() {
 /// whose render fails draws nothing and isn't run again until the plugin reloads; the console
 /// has the error. Other surfaces show the error card with Reload.
 pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: Data) -> El {
+    render_opt_hashed(app, p, i, surface, f, props, None).unwrap_or_else(el)
+}
+
+/// Like [`render`], returning `None` when a `slot:*` surface failed or returned `nil` so callers
+/// never wrap empty plugin slots in padded/margined host containers.
+pub(super) fn render_opt(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: Data) -> Option<El> {
+    render_opt_hashed(app, p, i, surface, f, props, None)
+}
+
+/// Like [`render_opt`], accepting a precomputed `props_hash` to avoid formatting large prop
+/// payloads (such as full message text) on every frame.
+pub(super) fn render_opt_hashed(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: Data, props_hash: Option<u64>) -> Option<El> {
     let plugin = &app.plugins.list[i];
-    let Some(script) = plugin.adopted_script() else { return el() };
+    let script = plugin.adopted_script()?;
     let half = &plugin.half;
     let chrome = surface.starts_with("slot:");
     let settings_page = surface.starts_with("page:");
     if half.failed.borrow().contains(surface) {
         if chrome {
-            return el();
+            return None;
         }
         if settings_page {
-            return page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None);
+            return Some(page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None));
         }
     }
     struct RestoreFailed(bool);
@@ -58,13 +70,17 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     let reads = half.reads.borrow().get(surface).cloned().unwrap_or_default();
     let mut h = std::hash::DefaultHasher::new();
     (half.surface_version(Some(script)), epoch(), p.theme, p.generation, p.dark, reduced_motion, cx::stamp(app, &reads)).hash(&mut h);
-    format!("{props:?}").hash(&mut h);
+    match props_hash {
+        Some(ph) => ph.hash(&mut h),
+        None => format!("{props:?}").hash(&mut h),
+    }
     let version = h.finish();
     let before = script.metrics().renders;
     let props_for_bench = crate::flag("--luau-bench").then(|| props.clone());
     let trace_args = crate::files::trace::on().then(|| format!("{props:?}"));
     let t0 = crate::files::trace::on().then(rune::time::Instant::now);
     let id = half.id.clone();
+    let _ = opencode_plugin_runtime::contribs::take_last_slot_returned_nil();
     let (built, read) = cx::recording(|| {
         cx::rendering_as(&id, || {
             super::tooltip::with_surface(surface, || {
@@ -77,11 +93,18 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     if failed && (chrome || settings_page) {
         half.failed.borrow_mut().insert(surface.to_owned());
         if chrome {
-            return el();
+            return None;
         }
-        return page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None);
+        return Some(page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None));
     }
     if script.metrics().renders > before {
+        if chrome {
+            if opencode_plugin_runtime::contribs::take_last_slot_returned_nil() {
+                half.empty.borrow_mut().insert(surface.to_owned());
+            } else {
+                half.empty.borrow_mut().remove(surface);
+            }
+        }
         if let (Some(t0), Some(args_str)) = (t0, trace_args) {
             crate::files::trace::luau(&plugin.manifest.id, "render", surface, &args_str, t0.elapsed().as_micros() as u64);
         }
@@ -96,7 +119,10 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     // keeps the view it built until its own reads move.
     half.reads.borrow().get(surface).into_iter().flatten().for_each(|dep| cx::read(dep.clone()));
     cx::read(cx::Dep::Plugin(id));
-    built
+    if chrome && half.empty.borrow().contains(surface) {
+        return None;
+    }
+    Some(built)
 }
 
 /// `--luau-bench`: the first three times a surface rebuilds (the first often runs before its

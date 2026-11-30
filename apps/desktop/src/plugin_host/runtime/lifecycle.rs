@@ -198,6 +198,7 @@ fn stop(app: &mut App, i: usize, script: Script) {
     app.plugins.shared.images.borrow_mut().forget(&half.id);
     crate::plugin_host::icons::clear_plugin(&half.id);
     app.plugins.overlay.close_for(&half.id);
+    crate::plugin_host::ui::tooltip::clear_plugin(app, &half.id);
     if app.plugins.dialog.as_ref().is_some_and(|d| d.plugin == half.id) {
         app.plugins.dialog = None;
         opencode_kernel::AppOverlays::on_overlay_closed(app, "plugin.dialog");
@@ -282,6 +283,7 @@ fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>) {
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
     services::browser_contract::revoke_half(&half.token, vm);
     app.plugins.clear_model_badges(&id, vm);
+    crate::plugin_host::ui::tooltip::clear_plugin(app, &id);
     if app.plugins.dialog.as_ref().is_some_and(|d| {
         *d.plugin == *id && !half.contribs.borrow().dialogs.iter().any(|c| c.spec.id == d.id)
     }) {
@@ -343,6 +345,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     project_request::poll(app, tx);
     // Images that landed or settled: the surfaces that drew them read them again.
     changed |= app.plugins.shared.images.borrow_mut().poll();
+    changed |= crate::plugin_host::ui::tooltip::poll(app, tx);
     // A flyout row's aim came due: the row under the resting pointer takes over.
     if let Overlay::Popover { flyout, .. } = &app.plugins.overlay
         && let Some((attempt, due)) = flyout.due()

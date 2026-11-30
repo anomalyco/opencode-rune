@@ -10,9 +10,40 @@ use session_view::images::menu::{self as image_menu, MenuAt};
 use crate::App;
 use crate::popup::{Item, Menu};
 
+use std::hash::{Hash, Hasher};
+
 const COPY_SELECTION: &str = "selection-copy";
 const QUOTE_SELECTION: &str = "selection-quote";
 const PLUGIN_MSG_PREFIX: &str = "plugin-msg:";
+
+/// Snapshotted message metadata captured when a message menu opens, avoiding per-frame
+/// transcript scans and full-body formatting in `PopupHost::menu_footer`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MessageMenuSnapshot {
+    pub session: String,
+    pub message: String,
+    pub role: &'static str,
+    pub text: String,
+    pub text_hash: u64,
+}
+
+pub(crate) static MESSAGE_MENU_SNAPSHOT: opencode_kernel::Slot<Option<MessageMenuSnapshot>> = opencode_kernel::Slot::new();
+
+/// Captures `(role, text, text_hash)` for `(session, message_id)` when its menu opens.
+pub(crate) fn snapshot_message_menu(s: &mut App, session: &str, message_id: &str) {
+    let snap = message_role_and_text(s, session, message_id).map(|(role, text)| {
+        let mut h = std::hash::DefaultHasher::new();
+        text.hash(&mut h);
+        MessageMenuSnapshot {
+            session: session.to_owned(),
+            message: message_id.to_owned(),
+            role,
+            text,
+            text_hash: h.finish(),
+        }
+    });
+    *s.kernel.slots.get_mut(&MESSAGE_MENU_SNAPSHOT) = snap;
+}
 
 /// Resolves `(role, text)` for message `message_id` in `session` (transcript or pending inbox).
 pub(crate) fn message_role_and_text(s: &App, session: &str, message_id: &str) -> Option<(&'static str, String)> {
@@ -46,7 +77,7 @@ pub(crate) fn message_role_and_text(s: &App, session: &str, message_id: &str) ->
 
 /// Appends `session.message` plugin menu items and tags `menu` for `session.message.menu` slots.
 pub(crate) fn append_plugin_message_items(s: &App, session: &str, message_id: &str, mut menu: Menu) -> Menu {
-    menu = menu.tag(format!("session.message:{session}:{message_id}"));
+    menu = menu.tag(format!("session.message\0{session}\0{message_id}"));
     let Some((role, text)) = message_role_and_text(s, session, message_id) else {
         return menu;
     };
@@ -128,7 +159,11 @@ pub fn open(s: &mut App, at: MenuAt, press: PointerPress, tx: &mut Tx) {
 pub fn show(s: &mut App, at: MenuAt, anchor: PopupAnchor, drawn: bool, tx: &mut Tx) {
     let Some(menu) = menu(s, &at) else { return };
     let selected = at.message.as_deref().and_then(|m| crate::quote::selected_in(s, m));
-    let use_drawn = drawn || (at.message.is_some() && crate::plugin_host::has_slot(s, opencode_plugin_spec::SlotName::SessionMessageMenu));
+    let tagged = menu.tag_str().is_some_and(|t| t.starts_with("session.message\0"));
+    let use_drawn = drawn || (tagged && crate::plugin_host::has_slot(s, opencode_plugin_spec::SlotName::SessionMessageMenu));
+    if tagged && let (Some(sid), Some(mid)) = (at.session.as_deref(), at.message.as_deref()) {
+        snapshot_message_menu(s, sid, mid);
+    }
     tx.instant();
     let pick: Pick = Box::new(move |s: &mut App, picked: Option<&str>, tx: &mut Tx| {
         let Some(id) = picked else { return };

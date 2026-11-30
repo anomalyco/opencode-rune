@@ -400,7 +400,4 @@ impl session_view::TimelineHost for App {
     fn message_footer_version(&self) -> u64 {
         plugin_host::message_footer_version(self)
     }
-    fn message_menu_slots(&self, p: &palette::Pal, info: &session_view::timeline::MessageMenuInfo<'_>) -> Vec<rune::El> {
-        plugin_host::message_menu_slots(self, p, info)
-    }
 }

@@ -35,7 +35,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()
         method(lua, t, "DownloadsDir", |_, ()| Ok(crate::dirs::downloads().map(|d| d.display().to_string())))?;
         method(lua, t, "ReducedMotion", |_, ()| {
             cx::read(cx::Dep::ReducedMotion);
-            Ok(cx::with_app(|app| *app.appearance_state.reduced_motion).unwrap_or_else(|| crate::flag("--reduced-motion")))
+            Ok(cx::with_app(|app| *app.appearance_state.reduced_motion).unwrap_or_else(crate::appearance::reduced_motion_global))
         })?;
         return lazy_signals(lua, vmx, t, "App", &["LocaleChanged", "ReducedMotionChanged"]);
     }
