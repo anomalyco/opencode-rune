@@ -57,6 +57,11 @@ export type SemanticToken =
     | "avatar-purple" -- A letter tile's fill, the eighth of eight.
     | "avatar-text" -- The letter on a tile.
     | "avatar-ring" -- The hairline inside a tile's edge.
+    | "markdown-heading" -- Markdown heading text color. Since 1.15.
+    | "markdown-strong" -- Markdown bold/strong text color. Since 1.15.
+    | "markdown-emph" -- Markdown italic/emphasis text color. Since 1.15.
+    | "markdown-quote" -- Markdown blockquote text color. Since 1.15.
+    | "markdown-code" -- Markdown inline code text color. Since 1.15.
 
 -- Enums -------------------------------------------------------------------------------------------
 
@@ -91,7 +96,7 @@ export type MenuName = "session.panel" | "server.add" | "server.row" | "session.
 export type MenubarMenu = "app" | "file" | "edit" | "view" | "go" | "window" | "help"
 
 --- A fixed place in the app's shell that a slot fills.
-export type SlotName = "window.bottom" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "window.overlay"
+export type SlotName = "window.bottom" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "sidebar.header" | "window.overlay"
 
 --- A host settings page a settings page can add a section to.
 export type HostSettingsPage = "general" | "servers"
@@ -136,7 +141,7 @@ export type FontWeight = "regular" | "medium" | "semibold" | "bold"
 export type FontFamily = "sans" | "mono"
 
 --- A button's look, as the app's own buttons.
-export type ButtonVariant = "neutral" | "contrast" | "primary" | "ghost" | "ghost-muted" | "outline" | "danger"
+export type ButtonVariant = "neutral" | "contrast" | "primary" | "ghost" | "ghost-muted" | "outline" | "danger" | "submit"
 
 --- A control's size.
 export type ControlSize = "small" | "normal" | "large"
@@ -166,7 +171,7 @@ export type TextEncoding = "utf8" | "utf16le"
 export type DiffMode = "split" | "unified"
 
 --- What a diff compares.
-export type DiffSource = "git" | "branch" | "turn"
+export type DiffSource = "git" | "branch" | "turn" | "custom"
 
 --- How a diff's read went.
 export type DiffStatus = "loading" | "ready" | "no-vcs" | "offline" | "error"
@@ -214,7 +219,16 @@ export type UiEventKind = "press" | "middle-press" | "hover" | "submit" | "chang
 export type MenuEntryKind = "item" | "group" | "separator"
 
 --- A dialog's size: one of Desktop's four presets, each clamped to the window.
-export type DialogSize = "normal" | "tall" | "large" | "x-large" | "small" | "medium"
+export type DialogSize = "normal" | "tall" | "large" | "x-large" | "fullscreen" | "small" | "medium"
+
+--- How `Layout:OpenPanel` places or activates a panel tab.
+export type OpenPanelMode = "open" | "preview" | "append" | "select"
+
+--- Where a dragged item lands relative to a `ui.dropZone`.
+export type DropPlacement = "before" | "inside" | "after"
+
+--- Orientation of a `ui.splitPane`.
+export type SplitDirection = "horizontal" | "vertical"
 
 --- Which modal overlay layer a plugin dialog sits in.
 export type DialogLayer = "standard" | "elevated"
@@ -251,6 +265,30 @@ export type TabKind = "session" | "draft"
 
 --- Where a plugin WebSocket connection stands.
 export type WsState = "connecting" | "open" | "closing" | "closed"
+
+--- Whether a timeline turn summary represents a user prompt or an assistant reply.
+export type TurnRole = "user" | "assistant"
+
+--- Visual style for inline composer ghost text.
+export type GhostTextKind = "suggestion" | "hint" | "status"
+
+--- How submitting the active composer currently delivers a prompt.
+export type ComposerDelivery = "send" | "steer" | "queue"
+
+--- Assistive technology announcement priority for `App:Announce`.
+export type AnnouncePoliteness = "polite" | "assertive"
+
+--- Which side of a diff a draft line comment attaches to.
+export type CommentSide = "old" | "new"
+
+--- File change status for entries passed to `Diff:FromFiles`.
+export type CustomDiffFileStatus = "added" | "modified" | "deleted" | "renamed"
+
+--- Output encoding returned by `AudioCaptureHandle:StopAsync`.
+export type AudioCaptureFormat = "wav" | "pcm16"
+
+--- Which notification preference and sound category a plugin notification follows.
+export type NotificationVariant = "default" | "error"
 
 --- Why a plugin half is being disposed (`ctx.Disposing`).
 export type DisposeReason = "quit" | "reload" | "disable" | "window-close"
@@ -411,6 +449,18 @@ export type UiEvent = {
     dy: number?,
     --- True for trackpad/pixel-precise scroll deltas.
     precise: boolean?,
+    --- Matched key or chord name for `ui.frame` `onKey`.
+    keyName: string?,
+    --- Drag-and-drop payload string for `ui.dragItem` and `ui.dropZone`.
+    data: string?,
+    --- Drag-and-drop group name for `ui.dragItem` and `ui.dropZone`.
+    group: string?,
+    --- Drop placement (`before`, `inside`, or `after`) for `ui.dropZone`.
+    placement: DropPlacement?,
+    --- Updated first-pane size in logical points for `ui.splitPane` `onResize`.
+    size: number?,
+    --- True when a drag gesture ended via cancellation (Escape or focus loss).
+    cancelled: boolean?,
 }
 
 --- A host-owned text field's content: typing, IME, selection and undo stay in the host and survive a hot reload.
@@ -787,10 +837,12 @@ export type UiFrameProps = {
     focusReturn: string?,
     --- One Tab stop for the focusable controls inside, which the arrow keys move between, as a roving `tabindex` does: Up and Down with `role` `list`, `listbox`, `menu` or `tree`, Left and Right as well otherwise. Home and End go to the ends; a `list` or `tree` stops at its ends, the others wrap. In a `list`, `listbox`, `menu`, `tree` or `tablist`, typing moves to the first control whose label starts with it. Space presses the focused control, and in a list Return does too.
     focusGroup: boolean?,
-    --- Keys `onKey` takes while focus is on the frame or inside it, outside a text field, pressed with no modifier: any of `Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete` and `Backspace`. A key it takes does nothing else there: Return in a `focusGroup` list then no longer presses the focused control.
+    --- Keys or modifier chords `onKey` takes while focus is on the frame or inside it, outside a text field: unmodified keys (`Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Backspace`) or modified chords (`alt+ArrowUp`, `shift+ArrowLeft`, `mod+Enter`, etc.). A key it takes does nothing else there.
     keys: { string }?,
-    --- Runs as a key `keys` names is pressed, with its name in `event.keyName`.
+    --- Runs as a key or chord `keys` names is pressed, with its name in `event.keyName`.
     onKey: UiHandler?,
+    --- Runs on secondary click (right-click) with window coordinates `{ x, y }`.
+    onContextMenu: UiHandler?,
 }
 
 --- Text styling: `ui.text` and `ui.shimmer`.
@@ -2211,10 +2263,12 @@ export type UiListboxProps = {
     focusReturn: string?,
     --- One Tab stop for the focusable controls inside, which the arrow keys move between, as a roving `tabindex` does: Up and Down with `role` `list`, `listbox`, `menu` or `tree`, Left and Right as well otherwise. Home and End go to the ends; a `list` or `tree` stops at its ends, the others wrap. In a `list`, `listbox`, `menu`, `tree` or `tablist`, typing moves to the first control whose label starts with it. Space presses the focused control, and in a list Return does too.
     focusGroup: boolean?,
-    --- Keys `onKey` takes while focus is on the frame or inside it, outside a text field, pressed with no modifier: any of `Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete` and `Backspace`. A key it takes does nothing else there: Return in a `focusGroup` list then no longer presses the focused control.
+    --- Keys or modifier chords `onKey` takes while focus is on the frame or inside it, outside a text field: unmodified keys (`Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Backspace`) or modified chords (`alt+ArrowUp`, `shift+ArrowLeft`, `mod+Enter`, etc.). A key it takes does nothing else there.
     keys: { string }?,
-    --- Runs as a key `keys` names is pressed, with its name in `event.keyName`.
+    --- Runs as a key or chord `keys` names is pressed, with its name in `event.keyName`.
     onKey: UiHandler?,
+    --- Runs on secondary click (right-click) with window coordinates `{ x, y }`.
+    onContextMenu: UiHandler?,
 }
 
 --- `ui.option` props: one selectable option row (`role="option"`) inside a `ui.listbox`.
@@ -2349,10 +2403,12 @@ export type UiOptionProps = {
     focusReturn: string?,
     --- One Tab stop for the focusable controls inside, which the arrow keys move between, as a roving `tabindex` does: Up and Down with `role` `list`, `listbox`, `menu` or `tree`, Left and Right as well otherwise. Home and End go to the ends; a `list` or `tree` stops at its ends, the others wrap. In a `list`, `listbox`, `menu`, `tree` or `tablist`, typing moves to the first control whose label starts with it. Space presses the focused control, and in a list Return does too.
     focusGroup: boolean?,
-    --- Keys `onKey` takes while focus is on the frame or inside it, outside a text field, pressed with no modifier: any of `Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete` and `Backspace`. A key it takes does nothing else there: Return in a `focusGroup` list then no longer presses the focused control.
+    --- Keys or modifier chords `onKey` takes while focus is on the frame or inside it, outside a text field: unmodified keys (`Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Backspace`) or modified chords (`alt+ArrowUp`, `shift+ArrowLeft`, `mod+Enter`, etc.). A key it takes does nothing else there.
     keys: { string }?,
-    --- Runs as a key `keys` names is pressed, with its name in `event.keyName`.
+    --- Runs as a key or chord `keys` names is pressed, with its name in `event.keyName`.
     onKey: UiHandler?,
+    --- Runs on secondary click (right-click) with window coordinates `{ x, y }`.
+    onContextMenu: UiHandler?,
 }
 
 --- One option of `ui.select`.
@@ -3267,6 +3323,314 @@ export type UiTooltipProps = {
     disabled: boolean?,
 }
 
+--- `ui.dragItem` props: wraps children as a draggable item for matching `ui.dropZone` targets.
+export type UiDragItemProps = {
+    --- Identity among siblings across renders, and the anchor key for popovers and menus.
+    key: string?,
+    --- Width.
+    w: UiSize?,
+    --- Height.
+    h: UiSize?,
+    --- Minimum width.
+    minW: number?,
+    --- Minimum height.
+    minH: number?,
+    --- Maximum width.
+    maxW: number?,
+    --- Maximum height.
+    maxH: number?,
+    --- Share of a stack's free space.
+    grow: number?,
+    --- May shrink below its content size.
+    shrink: boolean?,
+    --- Padding on every side.
+    pad: number?,
+    --- Left and right padding.
+    px: number?,
+    --- Top and bottom padding.
+    py: number?,
+    --- Top padding.
+    pt: number?,
+    --- Right padding.
+    pr: number?,
+    --- Bottom padding.
+    pb: number?,
+    --- Left padding.
+    pl: number?,
+    --- Margin on every side.
+    m: number?,
+    --- Left and right margin.
+    mx: number?,
+    --- Top and bottom margin.
+    my: number?,
+    --- Top margin.
+    mt: number?,
+    --- Right margin.
+    mr: number?,
+    --- Bottom margin.
+    mb: number?,
+    --- Left margin.
+    ml: number?,
+    --- Takes the node out of flow, at these offsets from its parent's edges.
+    pin: UiPin?,
+    --- 0 to 1.
+    opacity: number?,
+    --- The accessibility role.
+    role: Role?,
+    --- Optional short display label shown in the drag ghost pill; when omitted, a compact grip indicator is shown instead of raw `data`.
+    label: string?,
+    --- A tooltip.
+    help: string?,
+    --- Where the tooltip shows. Defaults to below.
+    helpSide: Side?,
+    --- Keeps the tooltip showing while true, whatever the pointer does, as Desktop's `Tooltip forceOpen`: a Copy button's "Copied" for a moment after the press.
+    helpOpen: boolean?,
+    --- Which way the subtree reads, as HTML's `dir` does: `ltr` or `rtl` keeps a figure or a path in that order inside a window running the other way, `auto` takes a text's first strong direction (a name). On `ui.field` it is the value's direction, as on an `input`: `auto` starts an Arabic name at the right, `ltr` keeps an address or a host left to right. Defaults to the window's.
+    dir: ("ltr" | "rtl" | "auto")?,
+    --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
+    cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
+    --- Drag group name matched against `ui.dropZone` targets.
+    group: string,
+    --- Opaque string payload delivered to `onDragStart`, `onDragOver`, `onDrop`, and `onDragEnd`.
+    data: string,
+    --- Disables dragging when true.
+    disabled: boolean?,
+    --- Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`.
+    onDragStart: UiHandler?,
+    --- Runs when the drag ends or cancels, with `{ group, data, cancelled }`.
+    onDragEnd: UiHandler?,
+}
+
+--- `ui.dropZone` props: accepts items dragged from matching `ui.dragItem` sources.
+export type UiDropZoneProps = {
+    --- Identity among siblings across renders, and the anchor key for popovers and menus.
+    key: string?,
+    --- Width.
+    w: UiSize?,
+    --- Height.
+    h: UiSize?,
+    --- Minimum width.
+    minW: number?,
+    --- Minimum height.
+    minH: number?,
+    --- Maximum width.
+    maxW: number?,
+    --- Maximum height.
+    maxH: number?,
+    --- Share of a stack's free space.
+    grow: number?,
+    --- May shrink below its content size.
+    shrink: boolean?,
+    --- Padding on every side.
+    pad: number?,
+    --- Left and right padding.
+    px: number?,
+    --- Top and bottom padding.
+    py: number?,
+    --- Top padding.
+    pt: number?,
+    --- Right padding.
+    pr: number?,
+    --- Bottom padding.
+    pb: number?,
+    --- Left padding.
+    pl: number?,
+    --- Margin on every side.
+    m: number?,
+    --- Left and right margin.
+    mx: number?,
+    --- Top and bottom margin.
+    my: number?,
+    --- Top margin.
+    mt: number?,
+    --- Right margin.
+    mr: number?,
+    --- Bottom margin.
+    mb: number?,
+    --- Left margin.
+    ml: number?,
+    --- Takes the node out of flow, at these offsets from its parent's edges.
+    pin: UiPin?,
+    --- 0 to 1.
+    opacity: number?,
+    --- The accessibility role.
+    role: Role?,
+    --- The accessible name.
+    label: string?,
+    --- A tooltip.
+    help: string?,
+    --- Where the tooltip shows. Defaults to below.
+    helpSide: Side?,
+    --- Keeps the tooltip showing while true, whatever the pointer does, as Desktop's `Tooltip forceOpen`: a Copy button's "Copied" for a moment after the press.
+    helpOpen: boolean?,
+    --- Which way the subtree reads, as HTML's `dir` does: `ltr` or `rtl` keeps a figure or a path in that order inside a window running the other way, `auto` takes a text's first strong direction (a name). On `ui.field` it is the value's direction, as on an `input`: `auto` starts an Arabic name at the right, `ltr` keeps an address or a host left to right. Defaults to the window's.
+    dir: ("ltr" | "rtl" | "auto")?,
+    --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
+    cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
+    --- Drag group name accepted by this drop zone.
+    group: string,
+    --- Disables drop targeting when true.
+    disabled: boolean?,
+    --- Runs as a compatible item drags over this zone, with `{ data, group, placement, x, y }`.
+    onDragOver: UiHandler?,
+    --- Runs when a compatible item drops onto this zone, with `{ data, group, placement }`.
+    onDrop: UiHandler?,
+}
+
+--- `ui.splitPane(props, { first, second })` props: two panes separated by a pointer- and keyboard-resizable divider.
+export type UiSplitPaneProps = {
+    --- Identity among siblings across renders, and the anchor key for popovers and menus.
+    key: string?,
+    --- Width.
+    w: UiSize?,
+    --- Height.
+    h: UiSize?,
+    --- Minimum width.
+    minW: number?,
+    --- Minimum height.
+    minH: number?,
+    --- Maximum width.
+    maxW: number?,
+    --- Maximum height.
+    maxH: number?,
+    --- Share of a stack's free space.
+    grow: number?,
+    --- May shrink below its content size.
+    shrink: boolean?,
+    --- Padding on every side.
+    pad: number?,
+    --- Left and right padding.
+    px: number?,
+    --- Top and bottom padding.
+    py: number?,
+    --- Top padding.
+    pt: number?,
+    --- Right padding.
+    pr: number?,
+    --- Bottom padding.
+    pb: number?,
+    --- Left padding.
+    pl: number?,
+    --- Margin on every side.
+    m: number?,
+    --- Left and right margin.
+    mx: number?,
+    --- Top and bottom margin.
+    my: number?,
+    --- Top margin.
+    mt: number?,
+    --- Right margin.
+    mr: number?,
+    --- Bottom margin.
+    mb: number?,
+    --- Left margin.
+    ml: number?,
+    --- Takes the node out of flow, at these offsets from its parent's edges.
+    pin: UiPin?,
+    --- 0 to 1.
+    opacity: number?,
+    --- The accessibility role.
+    role: Role?,
+    --- The accessible name.
+    label: string?,
+    --- A tooltip.
+    help: string?,
+    --- Where the tooltip shows. Defaults to below.
+    helpSide: Side?,
+    --- Keeps the tooltip showing while true, whatever the pointer does, as Desktop's `Tooltip forceOpen`: a Copy button's "Copied" for a moment after the press.
+    helpOpen: boolean?,
+    --- Split orientation: `horizontal` (default, left/right) or `vertical` (top/bottom).
+    dir: SplitDirection?,
+    --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
+    cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
+    --- First pane size in logical points.
+    size: number?,
+    --- Minimum first pane size in logical points. Defaults to 80.
+    minSize: number?,
+    --- Maximum first pane size in logical points.
+    maxSize: number?,
+    --- Runs as the divider moves or resizes via Shift+Arrow, with `{ size }`.
+    onResize: UiHandler?,
+}
+
+--- `ui.code` props: inline syntax-highlighted code snippet without requiring a workspace file.
+export type UiCodeProps = {
+    --- Identity among siblings across renders, and the anchor key for popovers and menus.
+    key: string?,
+    --- Width.
+    w: UiSize?,
+    --- Height.
+    h: UiSize?,
+    --- Minimum width.
+    minW: number?,
+    --- Minimum height.
+    minH: number?,
+    --- Maximum width.
+    maxW: number?,
+    --- Maximum height.
+    maxH: number?,
+    --- Share of a stack's free space.
+    grow: number?,
+    --- May shrink below its content size.
+    shrink: boolean?,
+    --- Padding on every side.
+    pad: number?,
+    --- Left and right padding.
+    px: number?,
+    --- Top and bottom padding.
+    py: number?,
+    --- Top padding.
+    pt: number?,
+    --- Right padding.
+    pr: number?,
+    --- Bottom padding.
+    pb: number?,
+    --- Left padding.
+    pl: number?,
+    --- Margin on every side.
+    m: number?,
+    --- Left and right margin.
+    mx: number?,
+    --- Top and bottom margin.
+    my: number?,
+    --- Top margin.
+    mt: number?,
+    --- Right margin.
+    mr: number?,
+    --- Bottom margin.
+    mb: number?,
+    --- Left margin.
+    ml: number?,
+    --- Takes the node out of flow, at these offsets from its parent's edges.
+    pin: UiPin?,
+    --- 0 to 1.
+    opacity: number?,
+    --- The accessibility role.
+    role: Role?,
+    --- The accessible name.
+    label: string?,
+    --- A tooltip.
+    help: string?,
+    --- Where the tooltip shows. Defaults to below.
+    helpSide: Side?,
+    --- Keeps the tooltip showing while true, whatever the pointer does, as Desktop's `Tooltip forceOpen`: a Copy button's "Copied" for a moment after the press.
+    helpOpen: boolean?,
+    --- Which way the subtree reads, as HTML's `dir` does: `ltr` or `rtl` keeps a figure or a path in that order inside a window running the other way, `auto` takes a text's first strong direction (a name). On `ui.field` it is the value's direction, as on an `input`: `auto` starts an Arabic name at the right, `ltr` keeps an address or a host left to right. Defaults to the window's.
+    dir: ("ltr" | "rtl" | "auto")?,
+    --- The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
+    cursor: ("default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out")?,
+    --- Source code text to syntax-highlight.
+    content: string,
+    --- Language name or file extension (for example `rust`, `ts`, `luau`, `json`).
+    language: string?,
+    --- Wraps long lines instead of keeping single-line rows. Defaults to false.
+    wrap: boolean?,
+    --- Shows a line-number gutter beside each line. Defaults to false.
+    lineNumbers: boolean?,
+    --- Caps visible viewport height to this many lines (scrolling when content exceeds it).
+    maxLines: number?,
+}
+
 --- `ui.markdown` props. Native: parsing, shaping, code fences and Mermaid diagrams stay in the host.
 export type UiMarkdownProps = {
     --- Identity among siblings across renders, and the anchor key for popovers and menus.
@@ -3431,6 +3795,8 @@ export type UiVirtualListProps = {
     gap: number?,
     --- Runs as the visible rows change, with `event.first` and `event.last`.
     onVisibleRows: UiHandler?,
+    --- 1-based row index to scroll into view (matching `renderRow` and `onVisibleRows`). When changed to a valid index in `1..count`, the host scrolls that row into view.
+    scrollToIndex: number?,
 }
 
 --- `ui.terminalSurface` props. Native: the VT parser, scrollback, glyph grid, IME and PTY stream stay in the host.
@@ -4865,12 +5231,18 @@ export type MenuEntry = {
     danger: boolean?,
     --- Shows a check mark.
     checked: boolean?,
+    --- Nested submenu entries opened beside this row.
+    children: { MenuEntry }?,
 }
 
---- A menu to open beside an element.
+--- A menu to open beside an element or at window coordinates.
 export type MenuOpenSpec = {
-    --- The `key` of the element it opens beside.
-    anchorKey: string,
+    --- The `key` of the element it opens beside (optional when `x` and `y` are provided).
+    anchorKey: string?,
+    --- Window X coordinate in logical points when opening at a point.
+    x: number?,
+    --- Window Y coordinate in logical points when opening at a point.
+    y: number?,
     --- Its entries.
     items: { MenuEntry },
     --- Its accessible name.
@@ -4905,6 +5277,8 @@ export type OpenPanelOptions = {
     background: boolean?,
     --- How the side region opens.
     transition: Transition?,
+    --- How to place or activate the panel tab (`open`, `preview`, `append`, or `select`).
+    mode: OpenPanelMode?,
 }
 
 --- A local link the app routes to a link handler.
@@ -4925,14 +5299,22 @@ export type Link = {
 
 --- A system notification. It follows the user's notification settings.
 export type NotificationSpec = {
+    --- Optional deduplication key. Reusing an id deduplicates repeats and cross-window alerts.
+    id: string?,
     --- The title.
     title: string,
     --- The text under it.
     body: string?,
     --- Clicking it opens this session.
     sessionId: string?,
+    --- Optional server key paired with `sessionId` when clicking the notification.
+    server: string?,
+    --- Follows the user's Agent (`default`) or Errors (`error`) notification preference.
+    variant: NotificationVariant?,
     --- Plays the user's notification sound.
     sound: boolean?,
+    --- Called when the user clicks the OS notification. Cleared automatically on plugin reload or stop.
+    onClick: (() -> ())?,
 }
 
 --- The window's theme.
@@ -5421,10 +5803,56 @@ export type AudioSpeakOptions = {
     rate: number?,
 }
 
---- Options for `Audio:PlayFileAsync`.
+--- Options for `Audio:PlayFileAsync` and `Audio:PlayBytesAsync`.
 export type AudioPlayOptions = {
     --- Audio gain in `[0, 1]`. Defaults to 1.
     volume: number?,
+}
+
+--- An installed OS text-to-speech voice returned by `Audio:VoicesAsync`.
+export type AudioVoice = {
+    --- Platform voice identifier accepted by `Audio:SpeakAsync`.
+    id: string,
+    --- Human-readable voice name.
+    name: string,
+    --- Voice locale tag, such as `en-US` or `en_US`.
+    locale: string,
+}
+
+--- An audio capture device returned by `Audio:ListInputDevicesAsync`.
+export type AudioInputDevice = {
+    --- Device identifier accepted by `Audio:StartCaptureAsync`.
+    id: string,
+    --- Human-readable microphone name.
+    name: string,
+    --- Whether this is the system default input device.
+    isDefault: boolean,
+}
+
+--- Options for `Audio:StartCaptureAsync`.
+export type AudioCaptureOptions = {
+    --- Optional input device id from `Audio:ListInputDevicesAsync`. Defaults to the system default microphone.
+    deviceId: string?,
+    --- Target sample rate in Hz (clamped to 8000..48000). Defaults to 16000.
+    sampleRate: number?,
+    --- Target channel count (1 mono or 2 stereo). Defaults to 1.
+    channels: number?,
+    --- Output buffer encoding (`wav` or `pcm16`). Defaults to `wav`.
+    format: AudioCaptureFormat?,
+    --- Maximum recording duration in seconds (clamped to 1..600). Defaults to 120.
+    maxSeconds: number?,
+}
+
+--- An active microphone capture supervised by the host. Stopped and reaped automatically when the owning plugin reloads or stops.
+export type AudioCaptureHandle = {
+    --- Stops capturing and returns the recorded audio bytes in the requested format (`wav` or `pcm16`). Yields: call it from a handler, a task or a signal callback.
+    StopAsync: (self: AudioCaptureHandle) -> buffer,
+    --- Cancels capturing immediately and discards recorded samples.
+    Cancel: (self: AudioCaptureHandle) -> (),
+    --- Whether the microphone is actively recording.
+    Recording: (self: AudioCaptureHandle) -> boolean,
+    --- Live normalized RMS input level in `[0, 1]`, throttled for VU meters.
+    Level: Signal<number>,
 }
 
 --- An image read from the system clipboard into the plugin's `Images` store.
@@ -5791,10 +6219,12 @@ export type MenubarItemSpec = {
     label: string,
     --- Ascending order.
     order: number?,
+    --- Optional sibling item id placement hint within the submenu.
+    after: string?,
     --- Its accelerator, such as `"mod+,"`.
     bind: string?,
-    --- False shows it disabled.
-    enabled: boolean?,
+    --- False shows it disabled. A function makes it dynamic: the host calls it when refreshing or opening the menu.
+    enabled: (boolean | (() -> boolean))?,
     --- Runs it.
     run: () -> (),
 }
@@ -6009,12 +6439,42 @@ export type ThemeSeeds = {
     diffDelete: string,
 }
 
+--- Direct v2 palette colors for a theme variant, as `#RRGGBB` or `#RRGGBBAA` strings.
+export type ThemePalette = {
+    --- Base neutral surface color.
+    neutral: string,
+    --- Primary foreground text and icon ink.
+    ink: string,
+    --- Primary brand and accent color.
+    primary: string,
+    --- Success status color.
+    success: string,
+    --- Warning status color.
+    warning: string,
+    --- Error and danger status color.
+    error: string,
+    --- Informational status color.
+    info: string,
+    --- Optional accent override.
+    accent: string?,
+    --- Optional interactive/link ink override.
+    interactive: string?,
+    --- Optional diff addition color.
+    diffAdd: string?,
+    --- Optional diff deletion color.
+    diffDelete: string?,
+}
+
 --- One color scheme of a theme.
 export type ThemeVariant = {
     --- The seed colors.
-    seeds: ThemeSeeds,
+    seeds: ThemeSeeds?,
+    --- Direct palette colors (alternative or complement to `seeds`).
+    palette: ThemePalette?,
     --- Exact values for single tokens of the app's theme file format.
     overrides: { [string]: string }?,
+    --- Exact values for v2 theme tokens.
+    v2Overrides: { [string]: string }?,
 }
 
 --- A color theme, listed in Settings › Appearance as `<plugin>:<id>`. Desktop's plugin API calls it `Theme`.
@@ -6291,6 +6751,8 @@ export type DialogPromptSpec = {
     confirmLabel: string?,
     --- Label for the cancel button. Defaults to Cancel.
     cancelLabel: string?,
+    --- Masks entered characters for passwords, tokens, and secrets.
+    secret: boolean?,
 }
 
 --- One choice in `Dialog:SelectAsync`.
@@ -6301,6 +6763,8 @@ export type DialogSelectOption = {
     label: string,
     --- Optional secondary description.
     description: string?,
+    --- Optional group heading shown above contiguous options with the same group.
+    group: string?,
 }
 
 --- Options for `Dialog:SelectAsync`.
@@ -6313,6 +6777,8 @@ export type DialogSelectSpec = {
     options: { DialogSelectOption },
     --- Initially selected option value.
     value: string?,
+    --- Optional filter input placeholder; shows a live search box above the options list when set.
+    placeholder: string?,
 }
 
 --- Read-only summary of a session's workspace changes.
@@ -6509,6 +6975,10 @@ export type EmbedCreateOptions = {
     width: number?,
     --- Initial logical viewport height in points.
     height: number?,
+    --- Optional background color (semantic token or hex) painted behind the embed surface before first load.
+    backgroundColor: Color?,
+    --- Optional initial CSS injected into the embed once its document loads.
+    css: string?,
 }
 
 --- Current state of an embedded web surface returned by `Embeds:State`.
@@ -6637,6 +7107,8 @@ export type WindowSpec = {
     frameless: boolean?,
     --- Transparent window background for HUDs and floating islands. Defaults to `false`.
     transparent: boolean?,
+    --- Passes pointer events through the window to windows underneath (passive HUD overlays). Defaults to `false`.
+    clickThrough: boolean?,
     --- Draws the auxiliary window's content.
     render: (view: View, props: WindowProps) -> UiNode?,
     --- Runs when the auxiliary window closes.
@@ -6657,6 +7129,8 @@ export type WindowOpenOptions = {
     height: number?,
     --- Overrides always-on-top state when opening.
     alwaysOnTop: boolean?,
+    --- Overrides click-through passthrough when opening.
+    clickThrough: boolean?,
 }
 
 --- Status entry for one contributed window returned by `Windows:List`.
@@ -6669,6 +7143,114 @@ export type WindowInfo = {
     open: boolean,
     --- Whether the window currently holds OS focus.
     focused: boolean,
+}
+
+--- One ordered user or assistant turn returned by `Timeline:Turns`.
+export type TurnSummary = {
+    --- Stable turn identifier.
+    id: string,
+    --- Message id anchoring this turn in the session transcript.
+    messageId: string,
+    --- Whether this turn is a user prompt or an assistant reply.
+    role: TurnRole,
+    --- Plain text summary of the turn.
+    text: string,
+    --- Epoch timestamp in milliseconds, or 0 when unknown.
+    timestamp: number,
+    --- Number of steps in this turn.
+    steps: number,
+    --- Whether this turn has finished.
+    completed: boolean,
+}
+
+--- Options for `Timeline:ScrollToMessage`.
+export type TimelineScrollOptions = {
+    --- When true, briefly pulse-highlights the target message after scrolling.
+    highlight: boolean?,
+}
+
+--- Options for `Composer:SetGhostText`.
+export type GhostTextOptions = {
+    --- Visual style for the ghost text. Defaults to `"suggestion"`.
+    kind: GhostTextKind?,
+}
+
+--- File line-range attachment passed to `Composer:AttachFile`.
+export type ComposerFileAttachmentSpec = {
+    --- Workspace-relative or absolute file path.
+    path: string,
+    --- Optional 1-based starting line number.
+    startLine: number?,
+    --- Optional 1-based ending line number.
+    stopLine: number?,
+    --- Optional comment attached to the file reference.
+    comment: string?,
+    --- Optional short snippet preview shown on the attachment card.
+    preview: string?,
+    --- Origin label (`"file"` or `"review"`).
+    origin: string?,
+}
+
+--- Structured note attachment passed to `Composer:AttachNote`.
+export type ComposerNoteAttachmentSpec = {
+    --- Note comment body sent to the model.
+    text: string,
+    --- Optional short card title.
+    title: string?,
+    --- Optional link target revealed when clicking the card.
+    href: string?,
+    --- Optional origin identifier (defaults to the plugin id).
+    origin: string?,
+}
+
+--- Fields updated by `Composer:UpdateAttachment`.
+export type ComposerAttachmentPatch = {
+    --- Replacement comment text.
+    comment: string?,
+    --- Replacement preview snippet.
+    preview: string?,
+}
+
+--- An inline draft comment stored on the active session (`Comments:List`).
+export type DraftComment = {
+    --- Unique draft comment id.
+    id: string,
+    --- Workspace-relative file path.
+    file: string,
+    --- 1-based starting line number.
+    startLine: number,
+    --- 1-based ending line number.
+    stopLine: number,
+    --- Draft comment body.
+    comment: string,
+    --- Diff side (`"old"` or `"new"`), when attached to a diff.
+    side: CommentSide?,
+}
+
+--- Input for `Comments:Add`.
+export type DraftCommentSpec = {
+    --- Workspace-relative file path.
+    file: string,
+    --- 1-based starting line number.
+    startLine: number,
+    --- 1-based ending line number.
+    stopLine: number,
+    --- Draft comment body.
+    comment: string,
+    --- Optional diff side (`"old"` or `"new"`).
+    side: CommentSide?,
+}
+
+--- One file entry passed to `Diff:FromFiles`.
+export type CustomDiffFile = {
+    --- Display file path.
+    path: string,
+    --- Original file text before changes.
+    before: string?,
+    --- Modified file text after changes.
+    after: string?,
+    --- Optional explicit file status; inferred from `before` and `after` when omitted.
+    status: CustomDiffFileStatus?,
 }
 
 --- The host-resolved OpenCode CLI command and leading arguments (`App:CliCommand`).
@@ -6885,6 +7467,8 @@ export type DialogService = {
     Close: (self: DialogService) -> (),
     --- Whether a dialog is open.
     IsOpen: (self: DialogService, id: string) -> boolean,
+    --- Whether any modal dialog (host or plugin) is currently open.
+    AnyOpen: (self: DialogService) -> boolean,
     --- Opens a confirmation dialog and yields until the user confirms (true) or cancels/dismisses (false). Yields: call it from a handler, a task or a signal callback.
     ConfirmAsync: (self: DialogService, opts: DialogConfirmSpec) -> boolean,
     --- Opens an alert dialog and yields until dismissed. Yields: call it from a handler, a task or a signal callback.
@@ -6913,20 +7497,32 @@ export type TabsService = {
 
 --- The app's own menus. The window half only: `ctx:GetService("Menu")`.
 export type MenuService = {
-    --- Opens a menu beside an element and yields until it closes. Returns the picked item's id, or nil. Yields: call it from a handler, a task or a signal callback.
+    --- Opens a menu beside an element or at window coordinates (with optional nested submenus) and yields until it closes. Returns the picked item's id, or nil. Yields: call it from a handler, a task or a signal callback.
     OpenAsync: (self: MenuService, spec: MenuOpenSpec) -> string?,
 }
 
 --- Panels, settings and drafts in this window. The window half only: `ctx:GetService("Layout")`.
 export type LayoutService = {
-    --- Opens or selects one of this plugin's panels.
+    --- Opens or selects one of this plugin's panels, or another plugin's via `<pluginId>:<panelId>`.
     OpenPanel: (self: LayoutService, panelId: string, options: OpenPanelOptions?) -> (),
-    --- Opens a panel, or closes it when it shows.
+    --- Opens a panel, or closes it when it shows. Accepts own `panelId` or `<pluginId>:<panelId>`.
     TogglePanel: (self: LayoutService, panelId: string, options: OpenPanelOptions?) -> (),
-    --- Closes a panel's tab.
+    --- Closes a panel's tab. Accepts own `panelId` or `<pluginId>:<panelId>`.
     ClosePanel: (self: LayoutService, panelId: string, options: OpenPanelOptions?) -> (),
-    --- Where a panel is in a session. Defaults to the routed session.
+    --- Hides the side or bottom panel region showing `panelId` without closing its tab.
+    HidePanel: (self: LayoutService, panelId: string, options: OpenPanelOptions?) -> (),
+    --- Where a panel is in a session. Defaults to the routed session. Accepts own `panelId` or `<pluginId>:<panelId>`.
     PanelState: (self: LayoutService, panelId: string, sessionId: string?) -> PanelState,
+    --- The side panel region's current width in logical points.
+    SideWidth: (self: LayoutService) -> number,
+    --- Resizes the side panel region to `width` in logical points (clamped to valid panel width bounds).
+    ResizeSide: (self: LayoutService, width: number) -> (),
+    --- Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session.
+    StoredPanels: (self: LayoutService, sessionId: string?) -> { string },
+    --- Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or nil if unset.
+    ScrollGet: (self: LayoutService, key: string) -> number?,
+    --- Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts).
+    ScrollSet: (self: LayoutService, key: string, offset: number) -> (),
     --- Opens Settings at one of this plugin's pages, or at the top.
     OpenSettings: (self: LayoutService, pageId: string?) -> (),
     --- Opens a new session's draft in a folder, with a prompt typed in.
@@ -7005,6 +7601,8 @@ export type AppService = {
     DownloadsDir: (self: AppService) -> string?,
     --- True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`.
     ReducedMotion: (self: AppService) -> boolean,
+    --- Announces status text to assistive technology / screen readers (`"polite"` by default).
+    Announce: (self: AppService, message: string, politeness: AnnouncePoliteness?) -> (),
     --- Fires with the new interface language.
     LocaleChanged: Signal<string>,
     --- Fires when the effective reduced-motion preference changes.
@@ -7117,6 +7715,10 @@ export type DiffService = {
     Summary: (self: DiffService, sessionId: string?) -> DiffSummary,
     --- Read-only list of changed files for the active session (or `sessionId`).
     Files: (self: DiffService, sessionId: string?) -> { DiffFile },
+    --- Creates an in-memory custom `DiffDocument` from before/after file texts for rendering in `ui.diffView`.
+    FromFiles: (self: DiffService, files: { CustomDiffFile }) -> DiffDocument,
+    --- Parses a unified diff patch string into an in-memory custom `DiffDocument` for rendering in `ui.diffView`.
+    FromPatch: (self: DiffService, patch: string) -> DiffDocument,
     --- Fires when the active session's workspace changes, file list, or totals change.
     Changed: Signal<()>,
 }
@@ -7201,6 +7803,30 @@ export type ComposerService = {
     AttachQuote: (self: ComposerService, spec: ComposerQuoteSpec) -> (),
     --- Fires with the new text when the active composer's text changes.
     TextChanged: Signal<string>,
+    --- Displays inline ghost text in the active composer without shifting layout height. Auto-clears on text edits and hides during IME composition.
+    SetGhostText: (self: ComposerService, text: string?, opts: GhostTextOptions?) -> (),
+    --- Clears this plugin's inline composer ghost text.
+    ClearGhostText: (self: ComposerService) -> (),
+    --- Whether the active composer input currently holds keyboard focus.
+    Focused: (self: ComposerService) -> boolean,
+    --- Whether the active composer input is currently in an IME composition.
+    Composing: (self: ComposerService) -> boolean,
+    --- Fires when the active composer gains or loses keyboard focus.
+    FocusChanged: Signal<boolean>,
+    --- Sets the active model's variant (or resets to default when nil/empty), returning false if the variant is unsupported for the active model.
+    SetVariant: (self: ComposerService, variant: string?) -> boolean,
+    --- Returns the active composer's current prompt delivery mode (`"send"`, `"steer"`, or `"queue"`), or nil when no composer is active.
+    Delivery: (self: ComposerService) -> ComposerDelivery?,
+    --- Attaches a file or line-range comment card to the active composer, returning its attachment id or nil.
+    AttachFile: (self: ComposerService, spec: ComposerFileAttachmentSpec) -> string?,
+    --- Attaches a structured note card to the active composer, returning its attachment id or nil.
+    AttachNote: (self: ComposerService, spec: ComposerNoteAttachmentSpec) -> string?,
+    --- Updates an existing composer attachment's comment or preview by id.
+    UpdateAttachment: (self: ComposerService, id: string, patch: ComposerAttachmentPatch) -> boolean,
+    --- Removes a composer attachment by id.
+    DetachAttachment: (self: ComposerService, id: string) -> boolean,
+    --- Sends a single composer attachment immediately using the active delivery mode without clearing the draft.
+    SendAttachment: (self: ComposerService, id: string) -> boolean,
 }
 
 --- Office documents laid out and drawn by the host, each on a thread of its own. The window half only: `ctx:GetService("Office")`.
@@ -7311,16 +7937,28 @@ export type VideoService = {
     Changed: Signal<VideoId>,
 }
 
---- Audio clip playback and cross-platform system text-to-speech synthesis. The window half only: `ctx:GetService("Audio")`.
+--- Bidirectional audio: clip and in-memory buffer playback, cross-platform system TTS, and supervised microphone capture. The window half only: `ctx:GetService("Audio")`.
 export type AudioService = {
     --- Speaks `text` using the OS speech synthesizer (macOS `say`, Windows `System.Speech`, Linux `spd-say`/`espeak-ng`). Cancels any prior utterance. Returns true if speech completed, false if cancelled or unavailable. Yields: call it from a handler, a task or a signal callback.
     SpeakAsync: (self: AudioService, text: string, opts: AudioSpeakOptions?) -> boolean,
     --- Immediately stops any in-progress speech utterance started by this plugin.
     StopSpeaking: (self: AudioService) -> (),
+    --- Lists installed OS text-to-speech voices (empty on web builds). Yields: call it from a handler, a task or a signal callback.
+    VoicesAsync: (self: AudioService) -> { AudioVoice },
     --- Plays an audio clip from an `http:`/`https:` URL, server path, plugin-relative file, or workspace-confined file until it ends or is stopped. Returns true if playback completed. Yields: call it from a handler, a task or a signal callback.
     PlayFileAsync: (self: AudioService, src: string, opts: AudioPlayOptions?) -> boolean,
+    --- Plays in-memory audio bytes (WAV, MP3, OGG, M4A, FLAC, or raw PCM16; up to 32 MiB) without writing to the workspace. Returns true if playback completed. Yields: call it from a handler, a task or a signal callback.
+    PlayBytesAsync: (self: AudioService, bytes: buffer | string, mime: string, opts: AudioPlayOptions?) -> boolean,
+    --- Pauses active audio clip playback started by this plugin.
+    Pause: (self: AudioService) -> (),
+    --- Resumes paused audio clip playback started by this plugin.
+    Resume: (self: AudioService) -> (),
     --- Immediately stops any active audio clip playback started by this plugin.
     Stop: (self: AudioService) -> (),
+    --- Lists available microphone input devices (empty on web builds). Yields: call it from a handler, a task or a signal callback.
+    ListInputDevicesAsync: (self: AudioService) -> { AudioInputDevice },
+    --- Starts supervised microphone capture and returns a capture handle, or nil when unavailable. Yields: call it from a handler, a task or a signal callback.
+    StartCaptureAsync: (self: AudioService, opts: AudioCaptureOptions?) -> AudioCaptureHandle?,
 }
 
 --- The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format. Both halves: `ctx:GetService("I18n")`.
@@ -7385,8 +8023,18 @@ export type EmbedsService = {
     State: (self: EmbedsService, id: string) -> EmbedState,
     --- Evaluates JavaScript inside this plugin's own embed `id` and returns the JSON-serializable result. Yields: call it from a handler, a task or a signal callback.
     EvalAsync: (self: EmbedsService, id: string, js: string) -> any,
+    --- Injects a scoped stylesheet into this plugin's own embed `id` and returns an opaque `cssKey` for `RemoveCss` (or nil if unavailable).
+    InsertCss: (self: EmbedsService, id: string, css: string) -> string?,
+    --- Removes a previously injected stylesheet identified by `cssKey` from embed `id`.
+    RemoveCss: (self: EmbedsService, id: string, cssKey: string) -> (),
+    --- Dispatches a JSON-serializable message into this plugin's own embed `id` as an `opencode:message` CustomEvent.
+    PostMessage: (self: EmbedsService, id: string, payload: any) -> boolean,
+    --- Captures a screenshot of this plugin's own embed `id` into the plugin's `Images` store and returns its `ImageId`, or nil if unavailable. Yields: call it from a handler, a task or a signal callback.
+    CaptureAsync: (self: EmbedsService, id: string) -> ImageId?,
     --- Fires with an embed's id when its status, URL, title, loading state or error changes.
     Changed: Signal<string>,
+    --- Fires with `(embedId, payload)` when the page inside this plugin's own embed posts a message via `window.opencode.postMessage(payload)`.
+    Message: Signal<string, any>,
 }
 
 --- Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddWindow`. The window half only: `ctx:GetService("Windows")`.
@@ -7407,6 +8055,38 @@ export type WindowsService = {
     List: (self: WindowsService) -> { WindowInfo },
     --- Fires with a window's id when its open, title, always-on-top or focus state changes.
     Changed: Signal<string>,
+}
+
+--- Read-only session timeline turns, visible message anchor tracking, and programmatic scroll navigation. The window half only: `ctx:GetService("Timeline")`.
+export type TimelineService = {
+    --- Returns ordered user and assistant turn summaries for the active or specified session.
+    Turns: (self: TimelineService, sessionId: string?) -> { TurnSummary },
+    --- Returns the message id currently anchored or visible at the top of the active session timeline.
+    ActiveMessage: (self: TimelineService) -> string?,
+    --- Scrolls the session timeline to `messageId` (switching to `sessionId` when known, paging older history, and applying sticky-header clearance and optional pulse highlight). Returns false when `messageId` is empty or `sessionId` is unknown.
+    ScrollToMessage: (self: TimelineService, sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> boolean,
+    --- Fires when the active session's turn list changes.
+    Changed: Signal<()>,
+    --- Fires with the new visible anchor message id (or nil) when the active timeline anchor changes.
+    ActiveMessageChanged: Signal<string?>,
+}
+
+--- Inline draft line comments unified with the host's code and diff comment store. The window half only: `ctx:GetService("Comments")`.
+export type CommentsService = {
+    --- Lists draft comments on the active session, optionally filtered to `file`.
+    List: (self: CommentsService, file: string?) -> { DraftComment },
+    --- Adds a draft line comment on the active session and attaches its card to the composer, returning its id.
+    Add: (self: CommentsService, spec: DraftCommentSpec) -> string?,
+    --- Updates the text of draft comment `id` on the active session.
+    Update: (self: CommentsService, id: string, comment: string) -> boolean,
+    --- Removes draft comment `id` from the active session and its composer card.
+    Remove: (self: CommentsService, id: string) -> boolean,
+    --- Returns the id of the currently focused or active draft comment on the active session.
+    Focused: (self: CommentsService) -> string?,
+    --- Focuses and reveals draft comment `id` (or clears focus when nil).
+    SetFocused: (self: CommentsService, id: string?) -> (),
+    --- Fires when the active session's draft comments or focused comment changes.
+    Changed: Signal<()>,
 }
 
 --- OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes. Both halves: `ctx:GetService("Secrets")`.
@@ -7518,6 +8198,10 @@ declare extern type WindowContext with
     --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
     function GetService(self, name: "Windows"): WindowsService
     --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
+    function GetService(self, name: "Timeline"): TimelineService
+    --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
+    function GetService(self, name: "Comments"): CommentsService
+    --- Returns a host service by name; each overload narrows the type. The app half alone has: Askpass.
     function GetService(self, name: "Secrets"): SecretsService
     --- Adds a command to the palette, its keybind and its slash command.
     function AddCommand(self, spec: CommandSpec): Contribution
@@ -7575,55 +8259,55 @@ declare extern type AppContext with
     CreateSignal: AppContextCreateSignal
     --- Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new.
     function BindHotState(self, save: () -> any, load: (state: any) -> ()): ()
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Sessions"): SessionsService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Models"): ModelsService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Server"): ServerService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Servers"): ServersService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Http"): HttpService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Process"): ProcessService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Store"): StoreService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Contracts"): ContractsService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Console"): ConsoleService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Toast"): ToastService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Theme"): ThemeService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "App"): AppService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "System"): SystemService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Notifications"): NotificationsService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Workspace"): WorkspaceService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Terminal"): TerminalService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Updater"): UpdaterService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Diagnostics"): DiagnosticsService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Power"): PowerService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Qr"): QrService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Askpass"): AskpassService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "I18n"): I18nService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "WebSocket"): WebSocketService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Plugins"): PluginsService
-    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows.
+    --- Returns a host service by name; each overload narrows the type. The window half alone has: Popover, Dialog, Tabs, Menu, Layout, Links, Commands, Diff, Browser, Composer, Office, Images, Video, Audio, Embeds, Windows, Timeline, Comments.
     function GetService(self, name: "Secrets"): SecretsService
     --- Adds an item to the app menu bar.
     function AddMenubarItem(self, spec: MenubarItemSpec): Contribution
@@ -7707,6 +8391,14 @@ export type UiLibrary = {
     dialogHeader: (props: UiDialogHeaderProps) -> UiNode,
     --- Wraps `children[1]` (trigger) and shows rich `UiNode` `children[2]` in a floating tooltip surface while hovered or while `open` is true.
     tooltip: (props: UiTooltipProps, children: { UiNode }) -> UiNode,
+    --- Wraps children as a draggable item matched to `ui.dropZone` targets in the same `group`.
+    dragItem: (props: UiDragItemProps, children: { UiNode }?) -> UiNode,
+    --- Drop target accepting items from `ui.dragItem` sources in the same `group`, with before/inside/after placement.
+    dropZone: (props: UiDropZoneProps, children: { UiNode }?) -> UiNode,
+    --- Two panes separated by a pointer- and keyboard-resizable divider.
+    splitPane: (props: UiSplitPaneProps, children: { UiNode }) -> UiNode,
+    --- An inline syntax-highlighted code snippet without requiring a workspace file. Native: the host renders it.
+    code: (props: UiCodeProps) -> UiNode,
     --- Markdown, as the timeline draws a reply. Native: the host renders it.
     markdown: (props: UiMarkdownProps) -> UiNode,
     --- A long list that builds only its visible rows. Native: the host renders it.

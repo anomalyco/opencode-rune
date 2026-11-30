@@ -53,9 +53,19 @@ pub fn with_app<R>(f: impl FnOnce(&App) -> R) -> Option<R> {
 
 /// Something a plugin asked the app to do, carried out after the entry returns.
 pub enum Request {
-    OpenPanel { panel: String, instance: Option<String>, instant: bool },
-    TogglePanel { panel: String, session: Option<String>, instant: bool },
-    ClosePanel { panel: String },
+    OpenPanel {
+        panel: String,
+        session: Option<String>,
+        instance: Option<String>,
+        background: bool,
+        mode: Option<opencode_plugin_spec::OpenPanelMode>,
+        instant: bool,
+    },
+    TogglePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
+    ClosePanel { panel: String, instance: Option<String> },
+    HidePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
+    ResizeSide(f32),
+    LayoutScroll { key: String, offset: f64 },
     OpenPopover { id: String, anchor: String, trigger: Option<String>, side: rune::Side, align: rune::Align, gap: f32, data: rune_luau::Data, toggle: bool },
     ClosePopover,
     /// `Layout:Focus`: the keyboard goes to the element with this key, with its ring.
@@ -86,9 +96,9 @@ pub enum Request {
     CopyText(String),
     /// Reads an image from the OS/browser clipboard into the plugin's `Images` store (`Audio:ClipboardImageAsync`).
     ReadClipboardImage { done: rune_luau::Completer },
-    /// `session`: the notification's session, which a mute silences.
-    Notify { title: String, body: String, session: Option<String> },
-    Menu { anchor: String, menu: crate::popup::Menu, done: rune_luau::Completer },
+    /// Actionable deduplicated OS notification (`Notifications:Notify`).
+    Notify(crate::plugin_host::services::notifications::NotifyRequest),
+    Menu { anchor: crate::popup::PopupAnchor, menu: crate::popup::Menu, done: rune_luau::Completer },
     /// Native file picker (`Workspace:PickFileAsync`).
     PickFile { options: rune::FileDialogOptions, multiple: bool, done: rune_luau::Completer },
     /// Native folder picker (`Workspace:PickDirectoryAsync`).
@@ -117,6 +127,36 @@ pub enum Request {
     Embed(crate::plugin_host::native::embeds::EmbedAction),
     /// Mutation on a plugin-contributed floating / auxiliary window (`Windows`).
     Window(crate::plugin_host::aux_windows::WindowAction),
+    /// Scrolls the session timeline to `message_id` (`Timeline:ScrollToMessage`).
+    ScrollToMessage { session_id: String, message_id: String, highlight: bool },
+    /// Announces status text to assistive technology (`App:Announce`).
+    Announce { message: String, assertive: bool },
+    /// Sets or clears a plugin's inline composer ghost text (`Composer:SetGhostText` / `ClearGhostText`).
+    ComposerGhostText { vm: u64, text: Option<String>, kind: opencode_plugin_spec::GhostTextKind },
+    /// Attaches a file/line-range card to the active composer (`Composer:AttachFile`).
+    ComposerAttachFile { id: String, spec: crate::plugin_host::services::composer_state::ComposerFileAttachmentSpec },
+    /// Attaches a structured note card to the active composer (`Composer:AttachNote`).
+    ComposerAttachNote { id: String, spec: crate::plugin_host::services::composer_state::ComposerNoteAttachmentSpec },
+    /// Updates a composer attachment by id (`Composer:UpdateAttachment`).
+    ComposerUpdateAttachment { id: String, patch: crate::plugin_host::services::composer_state::ComposerAttachmentPatch },
+    /// Removes a composer attachment by id (`Composer:DetachAttachment`).
+    ComposerDetachAttachment { id: String },
+    /// Sends a single composer attachment immediately (`Composer:SendAttachment`).
+    ComposerSendAttachment { id: String },
+    /// Adds a draft line comment to the active session (`Comments:Add`).
+    CommentAdd { sid: String, id: String, spec: crate::plugin_host::services::comments::DraftCommentSpec },
+    /// Updates a draft line comment by id (`Comments:Update`).
+    CommentUpdate { sid: String, id: String, comment: String },
+    /// Removes a draft line comment by id (`Comments:Remove`).
+    CommentRemove { sid: String, id: String },
+    /// Focuses or clears focus on a draft line comment (`Comments:SetFocused`).
+    CommentSetFocused { sid: String, id: Option<String> },
+    /// Flushes newly constructed in-memory custom diff documents into `CUSTOM_DIFFS`.
+    CustomDiffFlush,
+    /// Focuses a file path inside a custom diff document (`DiffDocument:Focus`).
+    CustomDiffFocus { id: u64, path: String },
+    /// Releases a custom diff document (`DiffDocument:Close`).
+    CustomDiffClose(u64),
     Redraw,
 }
 
@@ -174,7 +214,12 @@ pub enum Dep {
     /// Which row's list the plugin's open popover shows beside it.
     Flyout(Rc<str>),
     Dialog(Rc<str>, String),
+    AnyDialog,
     Panel(Rc<str>, String),
+    SideWidth,
+    StoredPanels(String),
+    LayoutScroll(Rc<str>, String),
+    SplitPane(String),
     Narrow,
     Locale,
     ReducedMotion,
@@ -250,6 +295,16 @@ pub enum Dep {
     PeerSessions(opencode_kit::servers::ServerKey),
     /// Known sessions across all connected servers (`Sessions:List({ server = "*" })`).
     AllSessions,
+    /// Ordered turns of session `String` (`Timeline:Turns`).
+    TimelineTurns(String),
+    /// Active visible message anchor on the open session timeline (`Timeline:ActiveMessage`).
+    TimelineActive,
+    /// Active composer keyboard focus and IME composing state (`Composer:Focused` / `Composing`).
+    ComposerFocus,
+    /// Draft line comments and focused comment on session `String` (`Comments:List` / `Focused`).
+    Comments(String),
+    /// In-memory custom diff document `u64` (`Diff:FromFiles` / `Diff:FromPatch`).
+    CustomDiff(u64),
 }
 
 /// Records that the running render read `dep`. Outside a recorded render it does nothing.

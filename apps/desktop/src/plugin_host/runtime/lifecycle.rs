@@ -99,10 +99,14 @@ fn start_loaded(app: &mut App, i: usize) {
     app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
+    services::notifications::reap_window(app, &id, vm);
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
     services::browser_contract::revoke_half(&half.token, vm);
     crate::plugin_host::native::embeds::reap_plugin(app, &id, vm);
     crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
+    crate::plugin_host::services::composer_state::reap_plugin(app, &id, vm);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
+    crate::plugin_host::ui::virtual_list::clear_plugin(app, &id);
     app.plugins.clear_model_badges(&id, vm);
     let timed_out = script.error().is_some_and(|e| e.kind == rune_luau::ErrorKind::Timeout);
     let event = match (script.error(), adopted) {
@@ -246,13 +250,24 @@ fn stop(app: &mut App, i: usize, script: Script) {
     services::browser_contract::revoke_half(&half.token, None);
     crate::plugin_host::native::embeds::reap_plugin(app, &half.id, None);
     crate::plugin_host::aux_windows::reap_plugin(app, &half.id, None);
+    crate::plugin_host::services::composer_state::reap_plugin(app, &half.id, None);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, &half.id, None);
+    crate::plugin_host::ui::virtual_list::clear_plugin(app, &half.id);
     app.plugins.clear_model_badges(&half.id, None);
     app.plugins.shared.images.borrow_mut().forget(&half.id);
     app.plugins.shared.videos.borrow_mut().forget(&half.id);
     app.plugins.shared.audio.borrow_mut().forget(&half.id);
+    services::notifications::reap_window(app, &half.id, None);
     crate::plugin_host::icons::clear_plugin(&half.id);
     app.plugins.overlay.close_for(&half.id);
     crate::plugin_host::ui::tooltip::clear_plugin(app, &half.id);
+    crate::plugin_host::ui::dnd::clear_plugin(app, &half.id);
+    crate::plugin_host::ui::split_pane::clear_plugin(app, &half.id);
+    services::ui::clear_plugin_scroll(app, &half.id);
+    opencode_ui::themes::unregister_plugin(&half.id);
+    if app.settings.theme.starts_with(&format!("{}:", half.id)) {
+        opencode_ui::themes::set_active(opencode_ui::themes::DEFAULT);
+    }
     if app.plugins.dialog.as_ref().is_some_and(|d| d.plugin == half.id) {
         app.plugins.dialog = None;
         opencode_kernel::AppOverlays::on_overlay_closed(app, "plugin.dialog");
@@ -339,12 +354,18 @@ fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>, tx: Option<&mut Tx>)
     app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
     app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
+    services::notifications::reap_window(app, &id, vm);
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
     services::browser_contract::revoke_half(&half.token, vm);
     crate::plugin_host::native::embeds::reap_plugin(app, &id, vm);
     crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
+    crate::plugin_host::services::composer_state::reap_plugin(app, &id, vm);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
+    crate::plugin_host::ui::virtual_list::clear_plugin(app, &id);
     app.plugins.clear_model_badges(&id, vm);
     crate::plugin_host::ui::tooltip::clear_plugin(app, &id);
+    crate::plugin_host::ui::dnd::clear_plugin(app, &id);
+    crate::plugin_host::ui::split_pane::clear_plugin(app, &id);
     cx::cancel_plugin_requests(app, &half.id, true);
     crate::plugin_host::ui::prompt_dialog::cancel_plugin(app, &half.id, tx);
     if app.plugins.dialog.as_ref().is_some_and(|d| {
@@ -410,9 +431,13 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     changed |= app.plugins.shared.images.borrow_mut().poll();
     changed |= app.plugins.shared.videos.borrow_mut().poll();
     changed |= app.plugins.shared.audio.borrow_mut().poll();
+    let audio_levels = app.plugins.shared.audio.borrow_mut().take_level_updates();
     let video_changes = app.plugins.shared.videos.borrow_mut().take_changed();
     changed |= crate::plugin_host::ui::tooltip::poll(app, tx);
     changed |= crate::plugin_host::native::embeds::poll(app, tx);
+    let embed_messages = crate::plugin_host::native::embeds::take_messages(app);
+    changed |= crate::plugin_host::services::timeline::poll(app, tx);
+    changed |= crate::plugin_host::services::composer_state::poll_route(app);
     // A flyout row's aim came due: the row under the resting pointer takes over.
     if let Overlay::Popover { flyout, .. } = &app.plugins.overlay
         && let Some((attempt, due)) = flyout.due()
@@ -497,6 +522,21 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         for (plugin_id, handle_id) in &video_changes {
             if *plugin_id == *half.id {
                 ran |= fire_named(app, i, "Video.Changed", Data::Integer(i64::from(*handle_id)));
+            }
+        }
+        for lv in &audio_levels {
+            if lv.plugin == *half.id && lv.vm == Some(vm) {
+                ran |= fire_named(app, i, &format!("Audio.Capture.{}.Level", lv.capture_id), Data::Number(lv.level));
+            }
+        }
+        for (plugin_id, msg_vm, embed_id, payload) in &embed_messages {
+            if *plugin_id == half.id && *msg_vm == Some(vm) {
+                ran |= fire_named(
+                    app,
+                    i,
+                    "Embeds.Message",
+                    Data::List(vec![Data::String(embed_id.clone()), payload.clone()]),
+                );
             }
         }
         let cur_closed_seq = services::app_meta::host_window_closed_seq();
