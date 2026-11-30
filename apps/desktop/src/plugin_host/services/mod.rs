@@ -15,16 +15,21 @@ pub mod diag;
 mod i18n;
 pub mod images;
 mod net;
+mod plugins;
 pub mod power;
 #[cfg(feature = "office")]
 mod office;
 pub mod process;
 mod qr;
-mod session;
+pub(crate) mod session;
+pub(crate) mod session_peer;
 pub mod store;
+pub(crate) mod tabs;
 mod ui;
 mod updater;
 mod watch;
+pub mod websocket;
+pub mod workspace;
 
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -52,7 +57,7 @@ pub(crate) use watch::SessionInputs;
 const PENDING: &[(&str, &str)] = &[];
 
 /// Window-half-only services.
-const WINDOW_ONLY: &[&str] = &["Popover", "Dialog", "Menu", "Layout", "Links", "Commands", "Diff", "Office", "Browser", "Composer", "Images"];
+const WINDOW_ONLY: &[&str] = &["Popover", "Dialog", "Menu", "Layout", "Links", "Commands", "Diff", "Office", "Browser", "Composer", "Images", "Tabs"];
 
 /// App-half-only services.
 const APP_ONLY: &[&str] = &["Askpass"];
@@ -63,6 +68,8 @@ pub use opencode_plugin_runtime::contribs::Held;
 /// and prompt endpoints (the half turned off, failed or reloaded).
 pub fn reap(half: &Half, keep_vm: Option<u64>) {
     process::reap(half, keep_vm);
+    websocket::reap(half, keep_vm);
+    workspace::reap(half, keep_vm);
     let gone: Vec<Held> = {
         let mut held = half.held.borrow_mut();
         let (keep, gone): (Vec<_>, Vec<_>) = held.drain(..).partition(|(vm, _)| Some(*vm) == keep_vm);
@@ -102,8 +109,11 @@ pub fn get(lua: &Lua, vmx: &Rc<Vmx>, name: &str) -> mlua::Result<Value> {
         "Http" => net::build(lua, vmx, name, &t)?,
         "Workspace" => {
             net::build(lua, vmx, name, &t)?;
+            workspace::build(lua, vmx, &t)?;
             super::native::build(lua, vmx, name, &t)?;
         }
+        "WebSocket" => websocket::build(lua, vmx, &t)?,
+        "Plugins" => plugins::build(lua, vmx, &t)?,
         "Process" => process::build(lua, vmx, &t)?,
         "Store" | "Contracts" | "Console" => store::build(lua, vmx, name, &t)?,
         "Diagnostics" => diag::build(lua, vmx, &t)?,
@@ -111,6 +121,7 @@ pub fn get(lua: &Lua, vmx: &Rc<Vmx>, name: &str) -> mlua::Result<Value> {
         "Qr" => qr::build(lua, vmx, &t)?,
         "Askpass" => askpass::build(lua, vmx, &t)?,
         "Toast" | "Popover" | "Dialog" | "Menu" | "Layout" | "Links" | "Commands" | "Notifications" => ui::build(lua, vmx, name, &t)?,
+        "Tabs" => tabs::build(lua, vmx, &t)?,
         "App" | "System" => app::build(lua, vmx, name, &t)?,
         "I18n" => i18n::build(lua, vmx, &t)?,
         "Updater" => updater::build(lua, vmx, &t)?,
@@ -130,6 +141,8 @@ pub fn get(lua: &Lua, vmx: &Rc<Vmx>, name: &str) -> mlua::Result<Value> {
 /// The host's async functions, made with the VM (they need its `Host`).
 pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
     net::asyncs(host, t, half)?;
+    workspace::asyncs(host, t, half)?;
+    plugins::asyncs(host, t, half)?;
     process::asyncs(host, t, half)?;
     diag::asyncs(host, t, half)?;
     #[cfg(feature = "office")]
@@ -241,6 +254,45 @@ pub fn editor(lua: &Lua, vmx: &Rc<Vmx>, initial: Option<String>) -> mlua::Result
         cx::read(Dep::Editor(p.clone(), index));
         Ok(super::editors::focused(&p, index))
     })?;
+    let p = id.clone();
+    method(lua, &methods, "Selection", move |lua, ()| {
+        cx::read(Dep::Editor(p.clone(), index));
+        let (start, stop) = super::editors::selection(&p, index);
+        let sel = lua.create_table()?;
+        sel.raw_set("start", start as i64)?;
+        sel.raw_set("stop", stop as i64)?;
+        Ok(sel)
+    })?;
+    let p = id.clone();
+    method(lua, &methods, "SetSelection", move |_, (start, stop): (i64, i64)| {
+        let a = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+        let b = usize::try_from(stop.max(0)).unwrap_or(usize::MAX);
+        if super::editors::set_selection(&p, index, a, b) {
+            cx::ask(&p, cx::Request::Redraw);
+        }
+        Ok(())
+    })?;
+    let p = id.clone();
+    method(lua, &methods, "Insert", move |_, text: String| {
+        if super::editors::insert(&p, index, &text) {
+            cx::ask(&p, cx::Request::EditorChanged(index));
+        }
+        Ok(())
+    })?;
+    let p = id.clone();
+    method(lua, &methods, "Undo", move |_, ()| {
+        if super::editors::undo(&p, index) {
+            cx::ask(&p, cx::Request::EditorChanged(index));
+        }
+        Ok(())
+    })?;
+    let p = id.clone();
+    method(lua, &methods, "Redo", move |_, ()| {
+        if super::editors::redo(&p, index) {
+            cx::ask(&p, cx::Request::EditorChanged(index));
+        }
+        Ok(())
+    })?;
     methods.raw_set("Changed", signal(lua, vmx, &format!("editor.{index}.Changed"))?)?;
     methods.raw_set("Submitted", signal(lua, vmx, &format!("editor.{index}.Submitted"))?)?;
     methods.raw_set("FocusChanged", signal(lua, vmx, &format!("editor.{index}.FocusChanged"))?)?;
@@ -268,6 +320,7 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         Dep::Models => session::models_version(app).hash(&mut h),
         Dep::Resource(plugin, path) => app.plugins.half(plugin).and_then(|half| half.resources.borrow().get(path).map(|r| r.ticket.generation())).hash(&mut h),
         Dep::Store(plugin, key) => store_version(plugin, key).hash(&mut h),
+        Dep::MemoryStore(plugin, key) => store::memory_version(plugin, key).hash(&mut h),
         Dep::Editor(plugin, index) => super::editors::version_in(app, plugin, *index).hash(&mut h),
         Dep::Popover(plugin, id) => app.plugins.overlay.popover_open(plugin, id).hash(&mut h),
         Dep::Flyout(plugin) => app.plugins.overlay.flyout_row(plugin).hash(&mut h),
@@ -313,10 +366,24 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
                 app.composer_directory(),
                 sel.model.provider,
                 sel.model.id,
+                sel.model.variant,
                 app.composer_ext.pickers.models.len(),
                 app.composer_ext.pickers.open().map(crate::pickers::Kind::key),
+                crate::quote::QuoteHost::quote_session(app).is_some(),
             )
                 .hash(&mut h);
+        }
+        Dep::ComposerText => {
+            app.composer.text.hash(&mut h);
+        }
+        Dep::Tabs => {
+            tabs::tabs_version(app).hash(&mut h);
+        }
+        Dep::PeerSessions(key) => {
+            session_peer::peer_sessions_version(app, key).hash(&mut h);
+        }
+        Dep::AllSessions => {
+            session_peer::all_sessions_version(app).hash(&mut h);
         }
     }
     h.finish()
