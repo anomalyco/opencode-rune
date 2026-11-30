@@ -93,6 +93,10 @@ pub enum Request {
     ServersChanged,
     /// Replaces this plugin's inline model-picker badges (`Models:SetBadges`).
     SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool)> },
+    /// Mutation on a plugin-owned isolated web surface (`Embeds`).
+    Embed(crate::plugin_host::native::embeds::EmbedAction),
+    /// Mutation on a plugin-contributed floating / auxiliary window (`Windows`).
+    Window(crate::plugin_host::aux_windows::WindowAction),
     Redraw,
 }
 
@@ -175,6 +179,12 @@ pub enum Dep {
     /// The window's browser: its pages, the sessions they belong to, where the keyboard is
     /// among them, and the engine's state (`Browser`).
     Browser,
+    /// State of one plugin-owned embedded web surface (`Embeds:State`, `ui.embed`).
+    Embed(Rc<str>, String),
+    /// Open/title/focus state of one plugin auxiliary window (`Windows:IsOpen`).
+    AuxWindow(Rc<str>, String),
+    /// Full list of one plugin's contributed auxiliary windows (`Windows:List`).
+    AuxWindows(Rc<str>),
     /// Where a plugin's image stands (`Images:State`, `ui.image`).
     Image(Rc<str>, u32),
     /// Whether a plugin's video (`ui.video`) can play, by its URL.

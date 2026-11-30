@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.13";
+pub const CONTRACT: &str = "1.14";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 13;
+pub const CONTRACT_MINOR: u16 = 14;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -47,6 +47,8 @@ string_enum! {
         Popover = "popover",
         /// Adds a tool to the app's client MCP server.
         McpTool = "mcpTool",
+        /// Adds a floating or auxiliary Rune window, opened and managed through the `Windows` service.
+        Window = "window",
     }
 }
 
@@ -72,6 +74,7 @@ impl ContributionKind {
             Self::Dialog => "AddDialog",
             Self::Popover => "AddPopover",
             Self::McpTool => "AddMcpTool",
+            Self::Window => "AddWindow",
         }
     }
 
@@ -96,6 +99,7 @@ impl ContributionKind {
             Self::Dialog => "DialogSpec",
             Self::Popover => "PopoverSpec",
             Self::McpTool => "McpToolSpec",
+            Self::Window => "WindowSpec",
         }
     }
 
@@ -120,6 +124,7 @@ impl ContributionKind {
             Self::Dialog => &[Half::Window],
             Self::Popover => &[Half::Window],
             Self::McpTool => &[Half::Window, Half::App],
+            Self::Window => &[Half::Window],
         }
     }
 }
@@ -193,6 +198,10 @@ string_enum! {
         Images = "Images",
         /// The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.
         I18n = "I18n",
+        /// Isolated live web surfaces owned by this plugin (parity with Desktop's `ctx.embeds.View`). Each embed runs in a private context with no access to user cookies, history, extensions or workspace files, and is closed automatically on plugin dispose or reload.
+        Embeds = "Embeds",
+        /// Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddWindow`.
+        Windows = "Windows",
     }
 }
 
@@ -233,6 +242,8 @@ impl ServiceName {
             Self::Askpass => &[Half::App],
             Self::Images => &[Half::Window],
             Self::I18n => &[Half::Window, Half::App],
+            Self::Embeds => &[Half::Window],
+            Self::Windows => &[Half::Window],
         }
     }
 
@@ -272,6 +283,8 @@ impl ServiceName {
             Self::Askpass => &["Listen"],
             Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "Release"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
+            Self::Embeds => &["Available", "CreateAsync", "Navigate", "Reload", "Back", "Forward", "Close", "State", "EvalAsync", "Changed"],
+            Self::Windows => &["Open", "Close", "IsOpen", "SetTitle", "SetAlwaysOnTop", "Focus", "List", "Changed"],
         }
     }
 }

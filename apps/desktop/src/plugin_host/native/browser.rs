@@ -78,7 +78,7 @@ pub fn build(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             };
             Ok(match scoped {
                 Some(sid) => app.workspace_panes.browser.session_tabs.get(&sid).map(|ids| ids.iter().copied().filter(|&id| app.workspace_panes.browser.host.tab(id).is_some()).collect()).unwrap_or_default(),
-                None => app.workspace_panes.browser.host.tabs().iter().map(|t| t.id).collect(),
+                None => app.workspace_panes.browser.host.tabs().iter().filter(|t| !super::embeds::is_embed_tab(app, t.id)).map(|t| t.id).collect(),
             })
         })?;
         let out = lua.create_table()?;
@@ -92,7 +92,9 @@ pub fn build(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         let scope = scope::TabScope::capture(lua);
         let found = with_app("Browser:Get", |app| {
             Ok(id.parse::<u64>().ok().filter(|&id| {
-                app.workspace_panes.browser.host.tab(id).is_some() && scope.check_tab(app, id, false).is_ok()
+                !super::embeds::is_embed_tab(app, id)
+                    && app.workspace_panes.browser.host.tab(id).is_some()
+                    && scope.check_tab(app, id, false).is_ok()
             }))
         })?;
         match found {
@@ -655,7 +657,7 @@ pub fn pages(app: &App, include_find: bool) -> Vec<(String, u64)> {
         .host
         .tabs()
         .iter()
-        .filter(|t| include_find || scope::tab_visible_to_third_party(app, t.id))
+        .filter(|t| !super::embeds::is_embed_tab(app, t.id) && (include_find || scope::tab_visible_to_third_party(app, t.id)))
         .map(|t| {
             let mut h = std::hash::DefaultHasher::new();
             (&t.url, &t.title, t.loading, t.preview.map(|p| p as u8), &t.refusal, t.rejected, &t.favicon, app.browser_tab_unnamed(t.id)).hash(&mut h);

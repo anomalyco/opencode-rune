@@ -82,6 +82,14 @@ fn contribution(lua: &Lua, vmx: &Rc<Vmx>, kind: ContributionKind, id: String) ->
         "Withdraw",
         lua.create_function(move |_, _: Value| {
             v.with_contribs(|c: &mut Contribs| c.withdraw(kind, &gone));
+            if kind == ContributionKind::Window {
+                super::cx::ask(
+                    &v.half.id,
+                    super::cx::Request::Window(crate::plugin_host::aux_windows::WindowAction::Withdraw {
+                        id: gone.clone(),
+                    }),
+                );
+            }
             v.half.epoch.set(v.half.epoch.get() + 1);
             crate::plugin_host::bump();
             Ok(())

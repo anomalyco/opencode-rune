@@ -256,4 +256,77 @@ impl BrowserHost {
                 }
             })
     }
+
+    /// Updates layout bounds and notifies the engine for an embedded surface rendered in another
+    /// window (for example a plugin auxiliary window forwarding input to its parent's host).
+    pub fn embed_resize(&mut self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
+        let width_pt = width_pt.max(1.0);
+        let height_pt = height_pt.max(1.0);
+        let sc = scale.max(1.0);
+        let connected = self.is_connected();
+        let mut should_send = false;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            t.viewport_pt = (width_pt, height_pt);
+            t.scale = sc;
+            let changed = t.sent_resize.is_none_or(|(pw, ph, ps)| {
+                (pw - width_pt).abs() > 0.5 || (ph - height_pt).abs() > 0.5 || (ps - sc).abs() > 0.01
+            });
+            if connected && changed {
+                t.sent_resize = Some((width_pt, height_pt, sc));
+                should_send = true;
+            }
+        }
+        if should_send {
+            self.send(HostMsg::Resize { tab_id, width_pt, height_pt, scale: sc });
+        }
+    }
+
+    /// Forwards a pointer move to an embedded surface from an auxiliary window.
+    pub fn embed_mouse_move(&mut self, tab_id: u64, x: f32, y: f32, mods: rune::Mods, leave: bool) {
+        if self.tab(tab_id).is_none() {
+            return;
+        }
+        self.send(HostMsg::MouseMove { tab_id, x, y, mods: pack_mods(mods), leave });
+    }
+
+    /// Forwards a pointer button press/release to an embedded surface from an auxiliary window.
+    pub fn embed_mouse_button(
+        &mut self,
+        tab_id: u64,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        up: bool,
+        clicks: u32,
+        mods: rune::Mods,
+    ) {
+        if self.tab(tab_id).is_none() {
+            return;
+        }
+        self.send(HostMsg::MouseButton {
+            tab_id,
+            x,
+            y,
+            button: PointerBtn::from(button),
+            up,
+            clicks: clicks.clamp(1, 3),
+            mods: pack_mods(mods),
+        });
+    }
+
+    /// Forwards a wheel event to an embedded surface from an auxiliary window.
+    pub fn embed_wheel(&mut self, tab_id: u64, x: f32, y: f32, dx: f32, dy: f32, mods: rune::Mods) {
+        if self.tab(tab_id).is_none() {
+            return;
+        }
+        self.note_wheel_scroll(tab_id);
+        self.send(HostMsg::Wheel { tab_id, x, y, dx, dy, mods: pack_mods(mods) });
+    }
+
+    /// Forwards a keyboard event to an embedded surface from an auxiliary window.
+    pub fn embed_key(&mut self, tab_id: u64, ev: &KeyEvent, down: bool) {
+        if self.tab(tab_id).is_some() {
+            let _ = self.forward_key(tab_id, ev, down);
+        }
+    }
 }

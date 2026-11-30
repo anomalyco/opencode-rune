@@ -233,6 +233,8 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             app.plugins.set_model_badges(plugin, vm, badges);
             tx.instant();
         }
+        Request::Embed(action) => crate::plugin_host::native::embeds::apply_action(app, plugin, action, tx),
+        Request::Window(action) => crate::plugin_host::aux_windows::apply_action(app, plugin, action, tx),
         Request::Redraw => {}
     }
 }

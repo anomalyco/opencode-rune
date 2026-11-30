@@ -115,7 +115,7 @@ impl App {
         true
     }
 
-    fn app_handle(&self) -> Option<rune::AppHandle<App>> {
+    pub(crate) fn app_handle(&self) -> Option<rune::AppHandle<App>> {
         let id = &self.window.id;
         OPEN.with(|o| o.borrow().iter().find(|w| &w.id == id).map(|w| w.app.clone()))
     }
