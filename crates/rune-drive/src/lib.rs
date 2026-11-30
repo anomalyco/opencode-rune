@@ -1,13 +1,14 @@
 //! OpenCode Drive's simulation frontend endpoint for a Rune app.
 //!
 //! With `OPENCODE_DRIVE` set, OpenCode's frontends serve the simulation protocol
-//! (`packages/protocol/src/simulation.ts` in `anomalyco/opencode`) on the drive manifest's UI
+//! (`packages/protocol/src/simulation.ts` and its surface modules in `anomalyco/opencode`) on the drive manifest's UI
 //! endpoint, so OpenCode Drive can type, press, click and read them. This crate does that for any
 //! [`rune::Runtime`]: it runs the runtime headless on the wall clock, feeds requests into Rune's
-//! input routing, answers `ui.state` and `ui.snapshot` from the element tree, and `ui.capture.image`
+//! input routing, answers `ui.state` and `ui.snapshot` from the element tree, and `ui.captureImage`
 //! with the runtime's pixels, rendered offscreen.
 //!
-//! Coordinates and sizes are logical points where a terminal frontend has cells.
+//! The endpoint declares the image surface: coordinates and sizes are logical points where a
+//! terminal frontend has cells, and it serves none of the terminal surface (`ui.capture`, recording).
 //!
 //! ```no_run
 //! # fn view(_: &(), _: &mut rune::Cx<()>) -> rune::El { rune::el() }

@@ -117,12 +117,10 @@ impl Host {
             Request::State => return Ok(inspect(&rt.elements()).state()),
             Request::Snapshot => return Ok(inspect(&rt.elements()).snapshot()),
             Request::Matches(text) => return Ok(json!(inspect(&rt.elements()).matches(text))),
-            Request::Capture => return Ok(inspect(&rt.elements()).text_frame(self.size)),
             Request::CaptureImage => {
                 self.settle(rt);
                 return self.pixels.get_or_insert_with(Pixels::new).capture(rt, self.size, self.scale);
             }
-            Request::FinishRecording => return Err("UI recording is not available".into()),
             Request::Handshake(_) => return Err("simulation.handshake is answered by the endpoint".into()),
             Request::Type(text) => text.chars().for_each(|c| rt.key(keys::text(c))),
             Request::Press(key, modifiers) => rt.key(keys::press(key, *modifiers)),

@@ -1,10 +1,14 @@
-//! JSON-RPC 2.0 requests of the simulation protocol's frontend portion, and its handshake
-//! (`packages/protocol/src/simulation.ts`, as `packages/cli-rs/crates/drive` decodes them).
+//! JSON-RPC 2.0 requests of the simulation protocol's frontend portion, and its handshake: the core
+//! protocol (`packages/protocol/src/simulation.ts`) and the image surface
+//! (`packages/protocol/src/simulation/image.ts`), decoded as `packages/cli-rs/crates/drive` does.
 
 use serde_json::{Value, json};
 
-/// What this endpoint offers, in protocol order. `ui.recording.finish` is offered because Drive
-/// requires it; this endpoint records nothing, so it always fails.
+/// The surface this endpoint declares: it draws pixels, so coordinates and sizes are logical points
+/// and its frame is `ui.captureImage`. It serves none of the terminal surface (`ui.capture`, recording).
+pub(crate) const SURFACE: &str = "image";
+
+/// What this endpoint offers: the core capabilities, then the image surface's, in protocol order.
 pub(crate) const CAPABILITIES: &[&str] = &[
     "ui.type",
     "ui.press",
@@ -18,9 +22,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "ui.matches",
     "ui.state",
     "ui.snapshot",
-    "ui.capture",
-    "ui.capture.image",
-    "ui.recording.finish",
+    "ui.captureImage",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,9 +78,7 @@ pub(crate) enum Request {
     Matches(String),
     State,
     Snapshot,
-    Capture,
     CaptureImage,
-    FinishRecording,
 }
 
 /// A request and its id; `None` for a notification, which is answered only when it fails.
@@ -127,9 +127,7 @@ pub(crate) fn decode(input: &str) -> Result<Envelope, String> {
         "ui.resize" => Request::Resize(number("cols")? as f32, number("rows")? as f32),
         "ui.state" => Request::State,
         "ui.snapshot" => Request::Snapshot,
-        "ui.capture" => Request::Capture,
-        "ui.capture.image" => Request::CaptureImage,
-        "ui.recording.finish" => Request::FinishRecording,
+        "ui.captureImage" => Request::CaptureImage,
         other => return Err(format!("method: unknown simulation UI method {other:?}")),
     };
     Ok(Envelope { id, request })
@@ -209,5 +207,6 @@ pub(crate) fn handshake(params: &Value, version: &str) -> Result<Value, String> 
         "role": "ui",
         "server": { "name": "opencode-rune", "version": if version.is_empty() { "unknown" } else { version } },
         "capabilities": CAPABILITIES,
+        "surface": SURFACE,
     }))
 }

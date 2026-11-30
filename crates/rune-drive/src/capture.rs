@@ -1,4 +1,4 @@
-//! `ui.capture.image`: the runtime's frame rendered offscreen and read back as a PNG.
+//! `ui.captureImage`: the runtime's frame rendered offscreen and read back as a PNG.
 
 use base64::Engine as _;
 use rune::Runtime;

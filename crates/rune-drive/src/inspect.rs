@@ -1,4 +1,4 @@
-//! `ui.state`, `ui.snapshot`, `ui.matches` and the text `ui.capture` from Rune's element tree.
+//! `ui.state`, `ui.snapshot` and `ui.matches` from Rune's element tree.
 //!
 //! One numbering serves all of them: the visible elements worth naming (a key, a label, text or a
 //! role), in tree order, numbered from 1. `ui.state` lists the interactive ones with the same
@@ -40,7 +40,7 @@ impl Node {
 pub(crate) struct Inspected {
     pub(crate) nodes: Vec<Node>,
     editing: bool,
-    texts: Vec<([f32; 4], String)>,
+    texts: Vec<String>,
 }
 
 pub(crate) fn inspect(elements: &[ElementInfo]) -> Inspected {
@@ -49,7 +49,7 @@ pub(crate) fn inspect(elements: &[ElementInfo]) -> Inspected {
         .filter(|e| !e.inert && !e.exiting && e.visible[2] > 0.5 && e.visible[3] > 0.5 && e.opacity * e.layer_opacity > 0.01)
         .collect();
     let editing = shown.iter().any(|e| e.edit_range.is_some() || (e.focused && editor(e)));
-    let texts = shown.iter().filter_map(|e| Some((e.visible, e.text.as_deref().map(plain).filter(|t| !t.trim().is_empty())?))).collect();
+    let texts = shown.iter().filter_map(|e| e.text.as_deref().map(plain).filter(|t| !t.trim().is_empty())).collect();
     let named: Vec<&ElementInfo> = shown.into_iter().filter(|e| e.key.is_some() || label(e).is_some() || !matches!(e.role, "" | "group" | "none" | "generic")).collect();
     let mut keys: HashMap<&str, usize> = HashMap::new();
     for e in &named {
@@ -167,7 +167,7 @@ impl Inspected {
 
     /// `ui.matches`: some visible text or label contains `text`.
     pub(crate) fn matches(&self, text: &str) -> bool {
-        self.texts.iter().any(|(_, t)| t.contains(text)) || self.nodes.iter().any(|n| n.label.as_deref().is_some_and(|l| l.contains(text)))
+        self.texts.iter().any(|t| t.contains(text)) || self.nodes.iter().any(|n| n.label.as_deref().is_some_and(|l| l.contains(text)))
     }
 
     pub(crate) fn by_num(&self, num: u64) -> Option<&Node> {
@@ -176,35 +176,5 @@ impl Inspected {
 
     pub(crate) fn by_id(&self, id: &str) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
-    }
-
-    /// A terminal-shaped `Frontend.CapturedFrame` of the visible text on an 8 by 16 point grid,
-    /// for what reads frames as text (Drive's wait evidence). `ui.capture.image` has the pixels.
-    pub(crate) fn text_frame(&self, size: (f32, f32)) -> Value {
-        const CELL: (f32, f32) = (8.0, 16.0);
-        let cols = (size.0 / CELL.0).ceil().max(1.0) as usize;
-        let rows = (size.1 / CELL.1).ceil().max(1.0) as usize;
-        let mut grid = vec![vec![' '; cols]; rows];
-        for (rect, text) in &self.texts {
-            let row = ((rect[1] + rect[3] / 2.0) / CELL.1).floor();
-            let col = (rect[0] / CELL.0).floor();
-            if row < 0.0 || col < 0.0 || row as usize >= rows {
-                continue;
-            }
-            let line = text.lines().next().unwrap_or("");
-            for (i, c) in line.chars().enumerate() {
-                if let Some(cell) = grid[row as usize].get_mut(col as usize + i) {
-                    *cell = c;
-                }
-            }
-        }
-        let lines: Vec<Value> = grid
-            .into_iter()
-            .map(|row| {
-                let text: String = row.into_iter().collect();
-                json!({ "spans": [{ "text": text, "fg": [255, 255, 255, 255], "bg": [0, 0, 0, 255], "attributes": 0, "width": cols }] })
-            })
-            .collect();
-        json!({ "cols": cols, "rows": rows, "cursor": [0, 0], "lines": lines })
     }
 }
