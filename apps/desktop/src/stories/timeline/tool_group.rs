@@ -360,7 +360,7 @@ fn codemode_flattened_scene(s: &mut App) {
         input: json!({ "code": "await search({ namespace: \"figma\" }); await tools.figma.get_frame({ id: \"1:2\" });" }),
         files: vec![],
         metadata: json!({
-            "error": "ReferenceError: frame is not defined",
+            "opencode-kit.error": "ReferenceError: frame is not defined",
             "toolCalls": [
                 { "tool": "search", "status": "completed", "input": { "namespace": "figma" } },
                 { "tool": "figma.get_frame", "status": "completed", "input": { "id": "1:2", "depth": 2 } },

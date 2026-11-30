@@ -133,17 +133,18 @@ pub fn flatten_execute_parts(
     if let Some(err) = error_text
         && !last_call_failed
     {
+        let mut metadata = opencode_kit::model::tool_error_metadata(&err);
+        if let Some(m) = metadata.as_object_mut() {
+            m.insert("fromExecute".into(), Value::Bool(true));
+            m.insert("sourceCallID".into(), Value::String(parent_id.to_owned()));
+            m.insert("scriptError".into(), Value::Bool(true));
+        }
         parts.push(SyntheticTool {
             id: format!("{parent_id}:error"),
             name: "execute".into(),
             status: ToolStatus::Error,
             input: json!({}),
-            metadata: json!({
-                "fromExecute": true,
-                "sourceCallID": parent_id,
-                "scriptError": true,
-                "error": err,
-            }),
+            metadata,
             files: Vec::new(),
         });
     }
@@ -191,24 +192,26 @@ pub fn script_runtime_error(status: &ToolStatus, metadata: &Value) -> Option<Str
 }
 
 fn synthetic_tool(parent_id: &str, part_id: String, call: &CollapsedCall, call_error: Option<String>) -> SyntheticTool {
-    let mut meta = Map::new();
-    meta.insert("fromExecute".into(), Value::Bool(true));
-    meta.insert("sourceCallID".into(), Value::String(parent_id.to_owned()));
-    if call.count > 1 {
-        meta.insert("repeatCount".into(), Value::Number(call.count.into()));
-    }
-    if call.tool == "subagent" && call.status == ToolStatus::Completed {
-        meta.insert("status".into(), Value::String("completed".into()));
-    }
-    if let Some(err) = call_error {
-        meta.insert("error".into(), Value::String(err));
+    let mut metadata = match call_error {
+        Some(err) => opencode_kit::model::tool_error_metadata(&err),
+        None => json!({}),
+    };
+    if let Some(m) = metadata.as_object_mut() {
+        m.insert("fromExecute".into(), Value::Bool(true));
+        m.insert("sourceCallID".into(), Value::String(parent_id.to_owned()));
+        if call.count > 1 {
+            m.insert("repeatCount".into(), Value::Number(call.count.into()));
+        }
+        if call.tool == "subagent" && call.status == ToolStatus::Completed {
+            m.insert("status".into(), Value::String("completed".into()));
+        }
     }
     SyntheticTool {
         id: part_id,
         name: call.tool.clone(),
         status: call.status.clone(),
         input: call.input.clone(),
-        metadata: Value::Object(meta),
+        metadata,
         files: Vec::new(),
     }
 }
