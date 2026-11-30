@@ -113,6 +113,8 @@ fn run_reheader(args: Vec<String>) -> Result<(), String> {
     if pos.len() != 2 {
         return Err(usage());
     }
+    let from_sha256 = from_sha256.ok_or_else(|| "reheader requires --from-sha256".to_owned())?;
+    let to_sha256 = to_sha256.ok_or_else(|| "reheader requires --to-sha256".to_owned())?;
     let started = Instant::now();
     let stats = reheader_patch(&pos[0], &pos[1], from_sha256, to_sha256)?;
     let elapsed = started.elapsed().as_secs_f64();

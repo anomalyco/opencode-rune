@@ -63,37 +63,57 @@ pub struct ReheaderStats {
 pub fn reheader_patch(
     in_path: &Path,
     out_path: &Path,
-    from_sha256: Option<String>,
-    to_sha256: Option<String>,
+    from_sha256: String,
+    to_sha256: String,
 ) -> Result<ReheaderStats, String> {
-    if let Some(sha) = &from_sha256 {
-        format::validate_sha256(sha, "from_sha256")?;
-    }
-    if let Some(sha) = &to_sha256 {
-        format::validate_sha256(sha, "to_sha256")?;
+    format::validate_sha256(&from_sha256, "from_sha256")?;
+    format::validate_sha256(&to_sha256, "to_sha256")?;
+    if let (Ok(cin), Ok(cout)) = (fs::canonicalize(in_path), fs::canonicalize(out_path))
+        && cin == cout
+    {
+        return Err("reheader input and output paths must differ".to_owned());
     }
     let in_file = File::open(in_path).map_err(|e| format!("could not open {}: {e}", in_path.display()))?;
     let mut reader = BufReader::with_capacity(IO_BUF_BYTES, in_file);
     let mut manifest = format::read_header(&mut reader)?;
-    manifest.from_sha256 = from_sha256;
-    manifest.to_sha256 = to_sha256;
+    manifest.from_sha256 = Some(from_sha256);
+    manifest.to_sha256 = Some(to_sha256);
     format::validate_manifest(&manifest)?;
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+    if manifest_bytes.len() > format::MAX_MANIFEST_BYTES {
+        return Err(format!("manifest exceeds {} bytes", format::MAX_MANIFEST_BYTES));
+    }
     let manifest_len = u32::try_from(manifest_bytes.len())
         .map_err(|_| "manifest exceeds u32::MAX bytes".to_owned())?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("could not create output dir: {e}"))?;
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("could not create output dir: {e}"))?;
+    let tmp_name = format!(
+        ".{}.reheader-{}.tmp",
+        out_path.file_name().and_then(|n| n.to_str()).unwrap_or("patch"),
+        std::process::id(),
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> Result<(), String> {
+        let out_file = File::create(&tmp_path).map_err(|e| format!("could not create {}: {e}", tmp_path.display()))?;
+        let mut out = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
+        out.write_all(MAGIC).map_err(|e| format!("write magic failed: {e}"))?;
+        out.write_all(&manifest_len.to_le_bytes()).map_err(|e| format!("write manifest len failed: {e}"))?;
+        out.write_all(&manifest_bytes).map_err(|e| format!("write manifest failed: {e}"))?;
+        let copied = io::copy(&mut reader, &mut out).map_err(|e| format!("copy payload failed: {e}"))?;
+        if copied == 0 {
+            return Err("reheader input has empty zstd payload".to_owned());
+        }
+        out.flush().map_err(|e| format!("flush output failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        fs::remove_file(&tmp_path).ok();
+        return Err(err);
     }
-    let out_file = File::create(out_path).map_err(|e| format!("could not create {}: {e}", out_path.display()))?;
-    let mut out = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
-    out.write_all(MAGIC).map_err(|e| format!("write magic failed: {e}"))?;
-    out.write_all(&manifest_len.to_le_bytes()).map_err(|e| format!("write manifest len failed: {e}"))?;
-    out.write_all(&manifest_bytes).map_err(|e| format!("write manifest failed: {e}"))?;
-    io::copy(&mut reader, &mut out).map_err(|e| format!("copy payload failed: {e}"))?;
-    out.flush().map_err(|e| format!("flush output failed: {e}"))?;
-    drop(out);
+    if let Err(err) = fs::rename(&tmp_path, out_path) {
+        fs::remove_file(&tmp_path).ok();
+        return Err(format!("could not move reheadered patch into {}: {err}", out_path.display()));
+    }
     let (patch_file_bytes, patch_sha256) = format::sha256_file(out_path)?;
     Ok(ReheaderStats { patch_file_bytes, patch_sha256 })
 }

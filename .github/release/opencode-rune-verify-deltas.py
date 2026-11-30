@@ -141,6 +141,7 @@ def inspect_signed_tar_zst(
         stderr=subprocess.PIPE,
     )
     assert proc.stdout is not None
+    ok = False
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
             for member in tf:
@@ -188,11 +189,19 @@ def inspect_signed_tar_zst(
                     tree[rel] = ("file", size, h.hexdigest(), is_exec)
                 else:
                     fail(f"{target}: disallowed tar entry type for {rel} in {tar_zst_path}")
+        # Drain trailing tar EOF record padding so zstd -dc exits 0 instead of SIGPIPE.
+        while proc.stdout.read(65536):
+            pass
+        ok = True
     finally:
         proc.stdout.close()
         stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr is not None:
+            proc.stderr.close()
+        if not ok:
+            proc.terminate()
         rc = proc.wait()
-        if rc != 0:
+        if ok and rc != 0:
             fail(f"{target}: zstd -dc failed on {tar_zst_path} (rc={rc}): {stderr.strip()}")
 
     if target.startswith("macos-") and app_prefix is None:

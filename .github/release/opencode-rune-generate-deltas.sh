@@ -108,14 +108,14 @@ unpack_bundle_root() {
   mkdir -p "$dest"
   case "$archive_path" in
     *.tar.zst)
-      zstd -dc "$archive_path" | tar -xf - -C "$dest"
+      tar --zstd -xf "$archive_path" -C "$dest" || return 1
       ;;
     *.zip)
       if [[ "$base_target" == macos-* ]] && zip_has_appledouble "$archive_path" "$dest.ziplist"; then
         log "$base_target: $archive_path contains __MACOSX AppleDouble entries; skipping to preserve xattrs"
         return 1
       fi
-      unzip -q "$archive_path" -d "$dest"
+      unzip -q "$archive_path" -d "$dest" || return 1
       ;;
     *)
       log "$base_target: unsupported archive extension $archive_path"
@@ -395,25 +395,32 @@ for base_target in macos-arm64 macos-x64 windows-x64 windows-arm64; do
         if [ "$want_zip" = 1 ]; then
           zip_name="OpenCode-Rune-$from_ver-to-$VERSION-$base_target.ocpatch"
           zip_path="$OUT_DIR/$zip_name"
+          zip_ok=1
           if [ "$want_zst" = 1 ]; then
-            "$UPDATE_DELTA_BIN" reheader "$base_patch" "$zip_path" --from-sha256 "$old_zip_sha" --to-sha256 "$new_zip_sha"
+            if ! "$UPDATE_DELTA_BIN" reheader "$base_patch" "$zip_path" --from-sha256 "$old_zip_sha" --to-sha256 "$new_zip_sha" || ! "$UPDATE_DELTA_BIN" inspect "$zip_path" >/dev/null; then
+              log "$base_target ($from_ver -> $VERSION): reheader failed; skipping zip patch"
+              rm -f "$zip_path"
+              zip_ok=0
+            fi
           else
-            cp "$base_patch" "$zip_path"
+            cp "$base_patch" "$zip_path" || zip_ok=0
           fi
-          zip_psize=$(size_of "$zip_path")
-          zip_psha=$(sha256_of "$zip_path")
-          if [ $((zip_psize * 100)) -ge $((new_zip_size * MAX_PERCENT)) ]; then
-            log "$base_target ($from_ver -> $VERSION): patch ($zip_psize B) >= ${MAX_PERCENT}% of zip ($new_zip_size B); skipping"
-            rm -f "$zip_path"
-          elif [ "$zip_psha" = "$new_zip_sha" ] || [ "$zip_psha" = "$old_zip_sha" ]; then
-            log "$base_target ($from_ver -> $VERSION): degenerate patch digest; skipping"
-            rm -f "$zip_path"
-          else
-            pct=$((zip_psize * 100 / new_zip_size))
-            log "$base_target ($from_ver -> $VERSION): $zip_name ($zip_psize B, ${pct}% of zip $new_zip_size B) verified"
-            append_patch "$base_target" "$old_zip_sha" "$from_ver" "$zip_name" "$zip_psize" "$zip_psha"
-            seen_zip_shas="$seen_zip_shas$old_zip_sha "
-            added_any=1
+          if [ "$zip_ok" = 1 ]; then
+            zip_psize=$(size_of "$zip_path")
+            zip_psha=$(sha256_of "$zip_path")
+            if [ $((zip_psize * 100)) -ge $((new_zip_size * MAX_PERCENT)) ]; then
+              log "$base_target ($from_ver -> $VERSION): patch ($zip_psize B) >= ${MAX_PERCENT}% of zip ($new_zip_size B); skipping"
+              rm -f "$zip_path"
+            elif [ "$zip_psha" = "$new_zip_sha" ] || [ "$zip_psha" = "$old_zip_sha" ]; then
+              log "$base_target ($from_ver -> $VERSION): degenerate patch digest; skipping"
+              rm -f "$zip_path"
+            else
+              pct=$((zip_psize * 100 / new_zip_size))
+              log "$base_target ($from_ver -> $VERSION): $zip_name ($zip_psize B, ${pct}% of zip $new_zip_size B) verified"
+              append_patch "$base_target" "$old_zip_sha" "$from_ver" "$zip_name" "$zip_psize" "$zip_psha"
+              seen_zip_shas="$seen_zip_shas$old_zip_sha "
+              added_any=1
+            fi
           fi
         fi
 
