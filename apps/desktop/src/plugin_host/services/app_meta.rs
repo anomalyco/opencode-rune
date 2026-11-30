@@ -1,14 +1,16 @@
 //! Host-level metadata and state for Contract 1.15 `App` & `Workspace` features:
 //! - Window visibility state machine (`App.VisibilityChanged`) stored in an `opencode_kernel::Slot`
-//! - Per-plugin `PluginDataDir` (`<data>/plugin-data/<id>`) and `TempDir` (cleaned on exit)
-//! - `App:PluginOptions()` from `/api/config` + local `opencode.json` / `opencode.jsonc`
-//! - `App:SetBadge(count?)` per-plugin badge map feeding `windows::taskbar`
+//! - Memoized per-plugin `PluginDataDir` (`<data>/plugin-data/<id>`) and random-suffixed `0700` `TempDir`
+//! - Cached `App:PluginOptions()` from `/api/config` + local `opencode.json` / `opencode.jsonc`
+//! - `App:SetBadge(count?)` keyed per `(half_token, vm)` feeding `windows::taskbar`
 //! - Process-wide `App.HostWindowClosed` and `Workspace.Removed` event rings
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -82,12 +84,17 @@ pub fn window_visible(app: &App) -> bool {
 // ── Per-plugin data & scratch temp directories ───────────────────────────────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]
-static TEMP_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static DATA_DIRS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static TEMP_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static TEMP_DIRS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sanitize_plugin_id(plugin_id: &str) -> Option<&str> {
     if plugin_id.is_empty()
         || plugin_id.len() > 128
+        || plugin_id.starts_with('-')
         || !plugin_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -98,14 +105,48 @@ fn sanitize_plugin_id(plugin_id: &str) -> Option<&str> {
     Some(plugin_id)
 }
 
-/// Per-plugin persistent data directory: `<data>/plugin-data/<id>`.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_dir_private(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn process_temp_root() -> Option<&'static PathBuf> {
+    TEMP_ROOT
+        .get_or_init(|| {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).ok()?;
+            let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+            let dir = std::env::temp_dir().join(format!("opencode-plugin-{}-{suffix}", std::process::id()));
+            create_dir_private(&dir).ok()?;
+            Some(dir)
+        })
+        .as_ref()
+}
+
+/// Per-plugin persistent data directory: `<data>/plugin-data/<id>` (memoized after creation).
 pub fn plugin_data_dir(plugin_id: &str) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let safe = sanitize_plugin_id(plugin_id)?;
+        let cache = DATA_DIRS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(safe) {
+            return Some(existing.to_string_lossy().into_owned());
+        }
         let dir = crate::dirs::data()?.join("plugin-data").join(safe);
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(dir.to_string_lossy().into_owned())
+        create_dir_private(&dir).ok()?;
+        let out = dir.to_string_lossy().into_owned();
+        guard.insert(safe.to_owned(), dir);
+        Some(out)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -114,20 +155,21 @@ pub fn plugin_data_dir(plugin_id: &str) -> Option<String> {
     }
 }
 
-/// Per-plugin scratch temporary directory, cleaned up on application exit.
+/// Per-plugin scratch temporary directory, strictly scoped with `0700` permissions and cleaned on exit.
 pub fn plugin_temp_dir(plugin_id: &str) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let safe = sanitize_plugin_id(plugin_id)?;
-        let base = std::env::temp_dir().join(format!("opencode-plugin-{}", std::process::id()));
-        let dir = base.join(safe);
-        std::fs::create_dir_all(&dir).ok()?;
-        let list = TEMP_DIRS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut guard = list.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.iter().any(|p| p == &dir) {
-            guard.push(dir.clone());
+        let cache = TEMP_DIRS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(safe) {
+            return Some(existing.to_string_lossy().into_owned());
         }
-        Some(dir.to_string_lossy().into_owned())
+        let dir = process_temp_root()?.join(safe);
+        create_dir_private(&dir).ok()?;
+        let out = dir.to_string_lossy().into_owned();
+        guard.insert(safe.to_owned(), dir);
+        Some(out)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -143,31 +185,43 @@ pub fn plugin_owned_roots(plugin_id: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut roots = Vec::new();
-    if let Some(data) = crate::dirs::data() {
+    if let Some(cache) = DATA_DIRS.get()
+        && let Some(p) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(safe).cloned()
+    {
+        roots.push(p);
+    } else if let Some(data) = crate::dirs::data() {
         let p = data.join("plugin-data").join(safe);
         if p.exists() {
             roots.push(p);
         }
     }
-    let tmp = std::env::temp_dir()
-        .join(format!("opencode-plugin-{}", std::process::id()))
-        .join(safe);
-    if tmp.exists() {
-        roots.push(tmp);
+    if let Some(cache) = TEMP_DIRS.get()
+        && let Some(p) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(safe).cloned()
+    {
+        roots.push(p);
     }
     roots
 }
 
 /// Removes all per-plugin scratch temp directories created during this process run.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn cleanup_temp_dirs() {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let Some(list) = TEMP_DIRS.get() else { return };
-        let dirs = std::mem::take(&mut *list.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let is_real_dir = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    };
+    if let Some(cache) = TEMP_DIRS.get() {
+        let dirs: Vec<PathBuf> = std::mem::take(&mut *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .into_values()
+            .collect();
         for dir in &dirs {
-            std::fs::remove_dir_all(dir).ok();
+            if is_real_dir(dir) {
+                std::fs::remove_dir_all(dir).ok();
+            }
         }
-        let parent = std::env::temp_dir().join(format!("opencode-plugin-{}", std::process::id()));
+    }
+    if let Some(Some(parent)) = TEMP_ROOT.get()
+        && is_real_dir(parent)
+    {
         std::fs::remove_dir(parent).ok();
     }
 }
@@ -175,8 +229,8 @@ pub fn cleanup_temp_dirs() {
 // ── Dock / Taskbar badge override ────────────────────────────────────────────────────────────────
 
 thread_local! {
-    /// Per-plugin badge counts set via `App:SetBadge(count?)`.
-    static BADGES: RefCell<BTreeMap<String, u32>> = const { RefCell::new(BTreeMap::new()) };
+    /// Per-(half_token, vm) badge counts set via `App:SetBadge(count?)`.
+    static BADGES: RefCell<BTreeMap<(usize, u64), u32>> = const { RefCell::new(BTreeMap::new()) };
     /// Process-wide sequence + history of `App.HostWindowClosed` events: `(seq, remaining_count)`.
     static CLOSED_EVENTS: RefCell<(u64, Vec<(u64, usize)>)> = const { RefCell::new((0, Vec::new())) };
     /// Process-wide sequence + history of `Workspace.Removed` events: `(seq, server, directory)`.
@@ -185,35 +239,33 @@ thread_local! {
 
 const MAX_BROADCAST_HISTORY: usize = 64;
 
-/// Sets or clears `plugin_id`'s dock/taskbar badge count and wakes open windows to apply it.
-pub fn set_plugin_badge(plugin_id: &str, count: Option<i64>) {
+/// Sets or clears a plugin half VM's dock/taskbar badge count and wakes open windows to apply it.
+pub fn set_plugin_badge(token: usize, vm: u64, count: Option<i64>) {
     let next = count.filter(|&n| n > 0).map(|n| u32::try_from(n.min(9999)).unwrap_or(9999));
     let changed = BADGES.with_borrow_mut(|map| match next {
-        Some(n) => map.insert(plugin_id.to_owned(), n) != Some(n),
-        None => map.remove(plugin_id).is_some(),
+        Some(n) => map.insert((token, vm), n) != Some(n),
+        None => map.remove(&(token, vm)).is_some(),
     });
     if changed {
         crate::windows::wake_all_windows();
     }
 }
 
-/// Clears any badge set by `plugin_id` (called on stop/reload/disable).
-pub fn clear_plugin_badge(plugin_id: &str) {
-    let changed = BADGES.with_borrow_mut(|map| map.remove(plugin_id).is_some());
+/// Reaps badge entries owned by `token` for VMs other than `keep_vm`.
+pub fn reap_plugin_badge(token: usize, keep_vm: Option<u64>) {
+    let changed = BADGES.with_borrow_mut(|map| {
+        let before = map.len();
+        map.retain(|&(tok, vm), _| tok != token || Some(vm) == keep_vm);
+        map.len() != before
+    });
     if changed {
         crate::windows::wake_all_windows();
     }
 }
 
-/// Effective plugin badge count, if any plugin currently sets one.
-pub fn effective_badge() -> Option<u32> {
-    BADGES.with_borrow(|map| {
-        if map.is_empty() {
-            None
-        } else {
-            Some(map.values().copied().fold(0u32, u32::saturating_add))
-        }
-    })
+/// Combined plugin badge count (added onto the host's own waiting/unread count in `taskbar.rs`).
+pub fn plugin_badge_count() -> u32 {
+    BADGES.with_borrow(|map| map.values().copied().fold(0u32, u32::saturating_add))
 }
 
 /// Records a host window closing event with `remaining` open host windows.
@@ -231,7 +283,7 @@ pub fn push_host_window_closed(remaining: usize) -> u64 {
     seq
 }
 
-/// Current `HostWindowClosed` sequence watermark (for initializing new listeners' baselines).
+/// Current `HostWindowClosed` sequence watermark.
 pub fn host_window_closed_seq() -> u64 {
     CLOSED_EVENTS.with_borrow(|(seq, _)| *seq)
 }
@@ -269,7 +321,7 @@ pub fn workspace_removed_since(after_seq: u64) -> (u64, Vec<(String, String)>) {
     REMOVED_EVENTS.with_borrow(|(seq, list)| {
         let items = list
             .iter()
-            .filter(|(s, _ , _)| *s > after_seq)
+            .filter(|(s, _, _)| *s > after_seq)
             .map(|(_, srv, dir)| (srv.clone(), dir.clone()))
             .collect();
         (*seq, items)
@@ -279,6 +331,8 @@ pub fn workspace_removed_since(after_seq: u64) -> (u64, Vec<(String, String)>) {
 // ── Plugin options from opencode.json / /api/config ──────────────────────────────────────────────
 
 static SERVER_OPTIONS: OnceLock<Mutex<BTreeMap<String, Value>>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static LOCAL_OPTIONS: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
 
 /// Extracts per-plugin options from `/api/config` documents (called when config loads).
 pub fn update_from_config(config: &Value) {
@@ -292,12 +346,13 @@ pub fn update_from_config(config: &Value) {
     *store.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = merged;
 }
 
-/// Returns the user-configured options object for `plugin_id` from `opencode.json` / `/api/config`,
-/// or an empty JSON object `{}` when none are configured.
+/// Returns the user-configured options object for `plugin_id` from cached `opencode.json` +
+/// `/api/config`, or an empty JSON object `{}` when none are configured (zero disk I/O after
+/// first read).
 pub fn plugin_options(plugin_id: &str) -> Value {
     let mut merged = Map::new();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(local) = load_local_options(plugin_id)
+    if let Some(local) = LOCAL_OPTIONS.get_or_init(load_all_local_options).get(plugin_id)
         && let Some(obj) = local.as_object()
     {
         for (k, v) in obj {
@@ -362,7 +417,7 @@ fn merge_into(out: &mut BTreeMap<String, Value>, id: &str, val: &Value) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_local_options(plugin_id: &str) -> Option<Value> {
+fn load_all_local_options() -> BTreeMap<String, Value> {
     let mut dirs = Vec::new();
     if let Some(cfg_dir) = std::env::var_os("OPENCODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(cfg_dir));
@@ -385,18 +440,19 @@ fn load_local_options(plugin_id: &str) -> Option<Value> {
             }
         }
     }
-    merged.remove(plugin_id)
+    merged
 }
 
+/// Strips `//` & `/* ... */` comments and trailing commas before `}` or `]` outside string literals.
 #[cfg(not(target_arch = "wasm32"))]
 fn strip_jsonc(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut no_comments = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_str = false;
     let mut escape = false;
     while let Some(c) = chars.next() {
         if in_str {
-            out.push(c);
+            no_comments.push(c);
             if escape {
                 escape = false;
             } else if c == '\\' {
@@ -408,13 +464,13 @@ fn strip_jsonc(input: &str) -> String {
         }
         if c == '"' {
             in_str = true;
-            out.push(c);
+            no_comments.push(c);
         } else if c == '/' && chars.peek() == Some(&'/') {
             chars.next();
             while let Some(&n) = chars.peek() {
                 chars.next();
                 if n == '\n' {
-                    out.push('\n');
+                    no_comments.push('\n');
                     break;
                 }
             }
@@ -427,8 +483,45 @@ fn strip_jsonc(input: &str) -> String {
                 }
             }
         } else {
-            out.push(c);
+            no_comments.push(c);
         }
+    }
+    // Second pass: drop trailing commas immediately followed by whitespace and `}` or `]`.
+    let bytes = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    in_str = false;
+    escape = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = no_comments[i..].chars().next().unwrap_or('\0');
+        let step = ch.len_utf8();
+        if in_str {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += step;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() || !matches!(bytes[j], b'}' | b']') {
+                out.push(',');
+            }
+        } else {
+            out.push(ch);
+        }
+        i += step;
     }
     out
 }

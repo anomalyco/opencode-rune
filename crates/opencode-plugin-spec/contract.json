@@ -2355,7 +2355,7 @@
       { "name": "PluginDataDir", "kind": "method", "sig": "() -> string", "since": "1.15", "doc": "Per-plugin persistent data directory (`<data>/plugin-data/<id>`), strictly scoped to this plugin." },
       { "name": "TempDir", "kind": "method", "sig": "() -> string", "since": "1.15", "doc": "Per-plugin scratch temporary directory, strictly scoped to this plugin and cleaned up on app exit." },
       { "name": "SetBadge", "kind": "method", "sig": "(count: integer?) -> ()", "since": "1.15", "doc": "Sets the app's dock/taskbar badge count, or clears this plugin's badge when nil or <= 0. Safe no-op on unsupported platforms." },
-      { "name": "BeforeQuit", "kind": "signal", "halves": ["app"], "payload": "()", "since": "1.15", "doc": "Fires in the app half during application shutdown before exit, giving plugins a short bounded cleanup window." },
+      { "name": "BeforeQuit", "kind": "signal", "halves": ["app"], "payload": "()", "since": "1.15", "doc": "Fires in the app half during application shutdown before exit for synchronous cleanup and detached `Process:Spawn({ detached = true })` launches (long async work may not complete before exit)." },
       { "name": "HostWindowClosed", "kind": "signal", "payload": "integer", "since": "1.15", "doc": "Fires with the remaining open host window count when a main host window closes." },
       { "name": "VisibilityChanged", "kind": "signal", "halves": ["window"], "payload": "boolean", "since": "1.15", "doc": "Fires in the window half when the host window hides/minimizes (false) or becomes visible again (true)." }
     ] },
@@ -2549,11 +2549,11 @@
       { "name": "List", "kind": "method", "sig": "() -> { WindowInfo }", "doc": "Every window contributed by this plugin, with its current title, open state and focus state." },
       { "name": "Changed", "kind": "signal", "payload": "string", "doc": "Fires with a window's id when its open, title, always-on-top or focus state changes." }
     ] },
-    { "name": "Secrets", "halves": ["window", "app"], "since": "1.15", "doc": "OS-backed per-plugin encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service). Fail-closed: never falls back to plaintext files.", "members": [
+    { "name": "Secrets", "halves": ["window", "app"], "since": "1.15", "doc": "OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes.", "members": [
       { "name": "Available", "kind": "method", "sig": "() -> boolean", "since": "1.15", "doc": "True when an OS keyring backend is available on this platform." },
-      { "name": "GetAsync", "kind": "method", "sig": "(key: string) -> string?", "yields": true, "since": "1.15", "doc": "Reads a secret stored under `key` in this plugin's isolated namespace (`opencode.plugin.<id>`), or nil when absent or unavailable." },
-      { "name": "SetAsync", "kind": "method", "sig": "(key: string, value: string) -> boolean", "yields": true, "since": "1.15", "doc": "Stores a secret under `key` in this plugin's isolated namespace. Returns false if unavailable or refused." },
-      { "name": "DeleteAsync", "kind": "method", "sig": "(key: string) -> boolean", "yields": true, "since": "1.15", "doc": "Deletes a secret stored under `key` in this plugin's isolated namespace. Returns false if absent or unavailable." }
+      { "name": "GetAsync", "kind": "method", "sig": "(key: string) -> string?", "yields": true, "since": "1.15", "doc": "Reads a secret stored under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace (`opencode.plugin.<id>`), or nil when absent or unavailable." },
+      { "name": "SetAsync", "kind": "method", "sig": "(key: string, value: string) -> boolean", "yields": true, "since": "1.15", "doc": "Stores a secret (up to 2560 bytes) under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace. Returns false if unavailable, oversized, or refused." },
+      { "name": "DeleteAsync", "kind": "method", "sig": "(key: string) -> boolean", "yields": true, "since": "1.15", "doc": "Deletes a secret stored under `key` in this plugin's namespace. Returns false if absent or unavailable." }
     ] }
   ],
   "events": [

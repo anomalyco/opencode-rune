@@ -25,12 +25,13 @@ fn hash(v: impl Hash) -> u64 {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SessionInputs {
     server: opencode_kit::servers::ServerKey,
-    shared: [Stamp; 7],
+    shared: [Stamp; 8],
     transcript: Stamp,
 }
 
 impl SessionInputs {
     fn read(app: &App) -> Self {
+        let slots = &app.kernel.slots;
         Self {
             // Polling a parked server checks out and restores these cells within one turn.
             server: crate::servers::runtime::active(app).clone(),
@@ -42,6 +43,7 @@ impl SessionInputs {
                 Stamp::of(&app.context_windows),
                 Stamp::of(&app.requests),
                 Stamp::of(&app.pending),
+                Stamp(slots.cell_id(&crate::permission::PERMISSION_SENT), slots.version(&crate::permission::PERMISSION_SENT)),
             ],
             transcript: Stamp::of(&app.transcripts),
         }
@@ -357,7 +359,7 @@ pub fn session_data(app: &App, id: &str) -> Data {
     let Some(info) = app.session(id) else { return Data::Nil };
     let busy = app.subtree_running(&info.id);
     let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
-    let status = super::session::session_status_for(app, info, busy, super::session::last_error_status(t).is_some());
+    let status = super::session::session_status_for(app, info, busy, super::session::has_assistant_failure(t));
     map([
         ("id", Data::String(info.id.clone())),
         ("directory", Data::String(info.directory.clone())),

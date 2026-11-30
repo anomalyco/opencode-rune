@@ -32,8 +32,8 @@ pub struct Summary {
     pub failed: bool,
     /// A tab's session works.
     pub busy: bool,
-    /// Optional explicit badge count set by a plugin (`App:SetBadge`).
-    pub plugin_badge: Option<u32>,
+    /// Additional badge count set by plugins (`App:SetBadge`), added onto host waiting/unread.
+    pub plugin_badge: u32,
 }
 
 impl Summary {
@@ -51,7 +51,7 @@ impl Summary {
     }
 
     fn count(self) -> u32 {
-        self.plugin_badge.unwrap_or(self.waiting + self.unread)
+        self.waiting.saturating_add(self.unread).saturating_add(self.plugin_badge)
     }
 
     fn shown(self) -> rune::Taskbar {
@@ -150,7 +150,7 @@ impl App {
             sum.busy |= busy;
             sum
         });
-        sum.plugin_badge = crate::plugin_host::services::app_meta::effective_badge();
+        sum.plugin_badge = crate::plugin_host::services::app_meta::plugin_badge_count();
         sum
     }
 

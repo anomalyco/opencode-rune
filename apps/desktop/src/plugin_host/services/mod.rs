@@ -76,9 +76,7 @@ pub fn reap(half: &Half, keep_vm: Option<u64>) {
     websocket::reap(half, keep_vm);
     workspace::reap(half, keep_vm);
     half.bytes_stash.reap(keep_vm);
-    if keep_vm.is_none() {
-        app_meta::clear_plugin_badge(&half.id);
-    }
+    app_meta::reap_plugin_badge(Rc::as_ptr(&half.token) as usize, keep_vm);
     let gone: Vec<Held> = {
         let mut held = half.held.borrow_mut();
         let (keep, gone): (Vec<_>, Vec<_>) = held.drain(..).partition(|(vm, _)| Some(*vm) == keep_vm);

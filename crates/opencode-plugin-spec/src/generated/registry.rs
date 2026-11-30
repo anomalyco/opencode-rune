@@ -212,7 +212,7 @@ string_enum! {
         Embeds = "Embeds",
         /// Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddWindow`.
         Windows = "Windows",
-        /// OS-backed per-plugin encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service). Fail-closed: never falls back to plaintext files.
+        /// OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes.
         Secrets = "Secrets",
     }
 }

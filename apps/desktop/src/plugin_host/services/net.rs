@@ -339,11 +339,19 @@ fn pair(lua: &Lua, a: MultiValue, done: Completer, app_half: bool) -> mlua::Resu
     )
 }
 
+fn valid_rpc_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+}
+
 /// `Server:RpcAsync(rpcId, method, input?, options?)`: `POST /api/rpc/<rpcId>/<method>`.
 fn rpc(lua: &Lua, a: MultiValue, done: Completer, app_half: bool) -> mlua::Result<()> {
     let (rpc_id, method, input, options): (String, String, Value, Option<Value>) = args(lua, a)?;
-    if rpc_id.trim().is_empty() || method.trim().is_empty() {
-        done.complete(server_err("rpcId and method must be non-empty".into()));
+    let (rpc_id, method) = (rpc_id.trim(), method.trim());
+    if !valid_rpc_segment(rpc_id) || !valid_rpc_segment(method) {
+        done.complete(server_err("invalid rpcId or method segment".into()));
         return Ok(());
     }
     let (explicit_server, params) = decode_server_opts(lua, options)?;

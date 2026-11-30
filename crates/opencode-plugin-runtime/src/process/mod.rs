@@ -329,10 +329,7 @@ fn start(job: Job) {
     }
     platform::configure(&mut cmd, spec.detached);
     let mut child: Child = match cmd.spawn() {
-        Ok(c) => {
-            detached_guard.finish();
-            c
-        }
+        Ok(c) => c,
         Err(e) => {
             detached_guard.finish();
             job.ctl.step(LifeEvent::Exited);
@@ -355,6 +352,7 @@ fn start(job: Job) {
     } else {
         drop(stdin);
     }
+    detached_guard.finish();
     job.ctl.step(LifeEvent::Started(Killer::of(&child)));
     let job = Arc::new(job);
     let (read_done, readers_done) = channel::<()>();

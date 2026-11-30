@@ -162,20 +162,22 @@ fn load_src_scaled(app: &App, plugin: &str, src: &str, max_size: Option<u32>) ->
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_workspace_image(app: &App, plugin: &str, path: &str, max_size: Option<u32>) -> Option<u32> {
-    let root = super::workspace::resolve_local_workspace_root().ok()?;
-    let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(&root, path, false).ok()?;
-    let canon = std::fs::canonicalize(&target).ok()?;
-    if !canon.starts_with(&canon_root) || !canon.is_file() {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let rel = opencode_plugin_runtime::watcher::relative_slash(&canon_root, &canon)?;
-    let key = format!("ws:{}:{rel}", canon_root.to_string_lossy());
+    let root = super::workspace::resolve_local_workspace_root().ok()?;
+    let norm_path = trimmed.replace('\\', "/");
+    let key = format!("ws:{root}:{norm_path}");
+    let rel = trimmed.to_owned();
     let id = app
         .plugins
         .shared
         .images
         .borrow_mut()
-        .load_scaled(plugin, key, max_size, move || Some(Source::File(canon)));
+        .load_scaled(plugin, key, max_size, move || {
+            Some(Source::WorkspaceFile { root, path: rel })
+        });
     handed(id)
 }
 

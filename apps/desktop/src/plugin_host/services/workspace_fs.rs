@@ -1,6 +1,6 @@
 //! Contract 1.15 `Workspace` filesystem mutations, bounded binary reads, and native Save-As:
 //! `CreateDirAsync`, `DeleteFileAsync`, `RenameFileAsync`, `ReadBytesAsync`, `SaveFileAsAsync`.
-//! Every filesystem operation enforces pre-syscall confinement (`confine_path` +
+//! Every filesystem operation enforces pre-syscall confinement (`confine_path` / `confine_parent` +
 //! `pinned_local_root` + `App::persists`) and refuses root deletion or symlink escapes.
 
 #![forbid(unsafe_code)]
@@ -27,7 +27,9 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     async_method(lua, vmx, t, "CreateDirAsync", "Workspace.CreateDirAsync")?;
     async_method(lua, vmx, t, "DeleteFileAsync", "Workspace.DeleteFileAsync")?;
     async_method(lua, vmx, t, "RenameFileAsync", "Workspace.RenameFileAsync")?;
-    async_method(lua, vmx, t, "SaveFileAsAsync", "Workspace.SaveFileAsAsync")?;
+    if vmx.half.kind == Kind::Window {
+        async_method(lua, vmx, t, "SaveFileAsAsync", "Workspace.SaveFileAsAsync")?;
+    }
 
     // Wrap Workspace.ReadBytesAsync so the stashed Vec<u8> returns as a native Luau `buffer`.
     let raw_read: Function = vmx.asyncs.raw_get("Workspace.ReadBytesAsync")?;
@@ -71,16 +73,27 @@ pub fn asyncs(host: &Host<'_>, t: &Table, half: &Rc<Half>) -> mlua::Result<()> {
             read_bytes(lua, a, done, &stash)
         })?,
     )?;
-    t.raw_set(
-        "Workspace.SaveFileAsAsync",
-        host.async_function("Workspace:SaveFileAsAsync", move |lua, a, done| {
-            save_file_as(lua, a, done, &plugin_id, is_window)
-        })?,
-    )
+    if is_window {
+        t.raw_set(
+            "Workspace.SaveFileAsAsync",
+            host.async_function("Workspace:SaveFileAsAsync", move |lua, a, done| {
+                save_file_as(lua, a, done, &plugin_id)
+            })?,
+        )?;
+    }
+    Ok(())
 }
 
 fn args<T: mlua::FromLuaMulti>(lua: &Lua, args: MultiValue) -> mlua::Result<T> {
     T::from_lua_multi(args, lua)
+}
+
+fn opt_bool(val: Value, key: &str, ty: &str) -> mlua::Result<bool> {
+    match val {
+        Value::Nil => Ok(false),
+        Value::Table(t) => Ok(t.raw_get::<Option<bool>>(key)?.unwrap_or(false)),
+        _ => Err(mlua::Error::runtime(format!("{ty}: expected table"))),
+    }
 }
 
 fn fs_result(res: Result<(), String>) -> Data {
@@ -96,14 +109,6 @@ fn require_writable_root() -> Result<String, String> {
         return Err("this window does not persist workspace writes".into());
     }
     resolve_local_workspace_root()
-}
-
-fn opt_bool(val: Value, key: &str, ty: &str) -> mlua::Result<bool> {
-    match val {
-        Value::Nil => Ok(false),
-        Value::Table(t) => Ok(t.raw_get::<Option<bool>>(key)?.unwrap_or(false)),
-        _ => Err(mlua::Error::runtime(format!("{ty}: expected table"))),
-    }
 }
 
 fn create_dir(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
@@ -130,18 +135,17 @@ fn create_dir(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn create_dir_confined(root: &str, raw_path: &str, recursive: bool) -> Result<(), String> {
-    let trimmed = raw_path.trim_end_matches(['/', '\\']);
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() || trimmed == "." {
         return Err("directory path must not be the workspace root".into());
     }
-    let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, trimmed, true)?;
-    if target == canon_root {
-        return Err("directory path must not be the workspace root".into());
-    }
     if recursive {
-        // Verify the deepest existing ancestor stays inside canon_root (no symlink escape).
+        let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, trimmed, true)?;
+        if target == canon_root {
+            return Err("directory path must not be the workspace root".into());
+        }
         let mut ancestor = target.as_path();
-        while !ancestor.exists() {
+        while std::fs::symlink_metadata(ancestor).is_err() {
             let Some(p) = ancestor.parent() else {
                 return Err("directory escapes the active workspace".into());
             };
@@ -154,17 +158,8 @@ fn create_dir_confined(root: &str, raw_path: &str, recursive: bool) -> Result<()
         }
         std::fs::create_dir_all(&target).map_err(|e| format!("failed to create directory: {e}"))
     } else {
-        let parent = target
-            .parent()
-            .filter(|p| p.starts_with(&canon_root))
-            .ok_or_else(|| "parent directory escapes the active workspace".to_owned())?;
-        let canon_parent =
-            std::fs::canonicalize(parent).map_err(|e| format!("parent directory does not exist: {e}"))?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err("parent directory escapes the active workspace".into());
-        }
-        let name = target.file_name().ok_or_else(|| "invalid directory path".to_owned())?;
-        std::fs::create_dir(canon_parent.join(name)).map_err(|e| format!("failed to create directory: {e}"))
+        let (_, final_target) = opencode_plugin_runtime::watcher::confine_parent(root, trimmed, true)?;
+        std::fs::create_dir(&final_target).map_err(|e| format!("failed to create directory: {e}"))
     }
 }
 
@@ -192,36 +187,32 @@ fn delete_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn delete_confined(root: &str, raw_path: &str, recursive: bool) -> Result<(), String> {
-    let trimmed = raw_path.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed == "." {
-        return Err("refusing to delete the workspace root".into());
-    }
-    let (canon_root, target) = opencode_plugin_runtime::watcher::confine_path(root, trimmed, false)?;
-    if target == canon_root {
-        return Err("refusing to delete the workspace root".into());
-    }
-    let parent = target
-        .parent()
-        .filter(|p| p.starts_with(&canon_root))
-        .ok_or_else(|| "target escapes the active workspace".to_owned())?;
-    let canon_parent =
-        std::fs::canonicalize(parent).map_err(|e| format!("cannot resolve parent directory: {e}"))?;
-    if !canon_parent.starts_with(&canon_root) {
-        return Err("target parent escapes the active workspace".into());
-    }
-    let name = target.file_name().ok_or_else(|| "invalid target path".to_owned())?;
-    let final_target = canon_parent.join(name);
+    // Parent-only confinement: canonicalizes ONLY parent, never following a leaf symlink.
+    let (canon_root, final_target) = opencode_plugin_runtime::watcher::confine_parent(root, raw_path, false)?;
     if final_target == canon_root {
         return Err("refusing to delete the workspace root".into());
     }
-    // Use symlink_metadata so symlinks are unlinked directly without ever following outside root.
     let meta = std::fs::symlink_metadata(&final_target).map_err(|e| format!("cannot stat target: {e}"))?;
-    if meta.file_type().is_symlink() {
+    let ft = meta.file_type();
+    if ft.is_symlink() {
         #[cfg(windows)]
-        if meta.is_dir() {
-            return std::fs::remove_dir(&final_target).map_err(|e| format!("delete failed: {e}"));
+        {
+            use std::os::windows::fs::FileTypeExt as _;
+            if ft.is_symlink_dir() {
+                return std::fs::remove_dir(&final_target).map_err(|e| format!("delete failed: {e}"));
+            }
         }
         return std::fs::remove_file(&final_target).map_err(|e| format!("delete failed: {e}"));
+    }
+    #[cfg(windows)]
+    {
+        // Windows directory junctions report is_dir() + reparse point without is_symlink(); remove_dir
+        // unlinks a junction directly without traversing into its target.
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 && meta.is_dir() {
+            return std::fs::remove_dir(&final_target).map_err(|e| format!("delete failed: {e}"));
+        }
     }
     if meta.is_dir() {
         if recursive {
@@ -257,42 +248,49 @@ fn rename_file(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_parent_entry(canon_root: &Path, target: &Path) -> Result<std::path::PathBuf, String> {
-    if target == canon_root {
-        return Err("path must not be the workspace root".into());
+fn is_case_only_same_dir_rename(src: &Path, dst: &Path) -> bool {
+    if src.parent() != dst.parent() {
+        return false;
     }
-    let parent = target
-        .parent()
-        .filter(|p| p.starts_with(canon_root))
-        .ok_or_else(|| "path escapes the active workspace".to_owned())?;
-    let canon_parent =
-        std::fs::canonicalize(parent).map_err(|e| format!("cannot resolve parent directory: {e}"))?;
-    if !canon_parent.starts_with(canon_root) {
-        return Err("parent directory escapes the active workspace".into());
+    let (Some(a), Some(b)) = (src.file_name().and_then(|s| s.to_str()), dst.file_name().and_then(|s| s.to_str())) else {
+        return false;
+    };
+    if a == b || !a.eq_ignore_ascii_case(b) {
+        return false;
     }
-    let name = target.file_name().ok_or_else(|| "invalid file path".to_owned())?;
-    let final_path = canon_parent.join(name);
-    if final_path == canon_root {
-        return Err("path must not be the workspace root".into());
+    // Verify both names resolve to the exact same filesystem entry on case-insensitive volumes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(src), std::fs::symlink_metadata(dst)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
     }
-    Ok(final_path)
+    #[cfg(windows)]
+    {
+        // On Windows NTFS/ReFS (default case-insensitive), two entries in the same directory
+        // differing only in ASCII case refer to the same entry when dst exists.
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn rename_confined(root: &str, from: &str, to: &str, overwrite: bool) -> Result<(), String> {
-    let from_clean = from.trim_end_matches(['/', '\\']);
-    let to_clean = to.trim_end_matches(['/', '\\']);
-    if from_clean.is_empty() || from_clean == "." || to_clean.is_empty() || to_clean == "." {
-        return Err("source and destination must be inside the workspace".into());
-    }
-    let (canon_root, src_target) = opencode_plugin_runtime::watcher::confine_path(root, from_clean, false)?;
-    let (_, dst_target) = opencode_plugin_runtime::watcher::confine_path(root, to_clean, true)?;
-    let src_final = resolve_parent_entry(&canon_root, &src_target)?;
-    let dst_final = resolve_parent_entry(&canon_root, &dst_target)?;
+    // Parent-only confinement on BOTH source and destination: never follows leaf symlinks.
+    let (_, src_final) = opencode_plugin_runtime::watcher::confine_parent(root, from, false)?;
+    let (_, dst_final) = opencode_plugin_runtime::watcher::confine_parent(root, to, true)?;
     if std::fs::symlink_metadata(&src_final).is_err() {
         return Err("source path does not exist".into());
     }
-    if !overwrite && std::fs::symlink_metadata(&dst_final).is_ok() {
+    if src_final == dst_final {
+        return Ok(());
+    }
+    if !overwrite && std::fs::symlink_metadata(&dst_final).is_ok() && !is_case_only_same_dir_rename(&src_final, &dst_final) {
         return Err("destination already exists".into());
     }
     rename_with_retry(&src_final, &dst_final).map_err(|e| format!("rename failed: {e}"))
@@ -338,6 +336,11 @@ fn read_bytes_confined(root: &str, rel: &str) -> Option<Vec<u8>> {
     if !canon.starts_with(&canon_root) {
         return None;
     }
+    // Check metadata.is_file() BEFORE opening so a FIFO/named pipe cannot block forever.
+    let pre_meta = std::fs::metadata(&canon).ok()?;
+    if !pre_meta.is_file() || pre_meta.len() > MAX_READ_BYTES {
+        return None;
+    }
     let file = std::fs::File::open(&canon).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_READ_BYTES {
@@ -351,11 +354,7 @@ fn read_bytes_confined(root: &str, rel: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn save_file_as(lua: &Lua, a: MultiValue, done: Completer, plugin: &Rc<str>, is_window: bool) -> mlua::Result<()> {
-    if !is_window {
-        done.complete(Data::Bool(false));
-        return Ok(());
-    }
+fn save_file_as(lua: &Lua, a: MultiValue, done: Completer, plugin: &Rc<str>) -> mlua::Result<()> {
     let (name, content): (String, Value) = args(lua, a)?;
     let bytes = match content {
         Value::String(s) => s.as_bytes().to_vec(),

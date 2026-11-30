@@ -21,6 +21,8 @@ const MAX_SOURCE_ENTRIES: usize = 128;
 const MAX_SOURCE_PIXELS: usize = 32 << 20;
 /// Maximum width or height of a plugin RGBA surface (matches Rune's atlas limit).
 const MAX_SURFACE_SIDE: u32 = 8192;
+/// Maximum downscale side for `Images:Load` / `Images:LoadWorkspace` `maxSize` option.
+const MAX_SCALED_SIDE: u32 = 4096;
 /// Maximum byte size of a single RGBA surface (64 MiB: 4K RGBA is ~33 MiB).
 const MAX_SURFACE_BYTES: usize = 64 << 20;
 /// Maximum live RGBA surfaces held concurrently by one plugin.
@@ -48,8 +50,8 @@ pub struct Images {
     tick: Cell<u64>,
     /// Id → the plugin it belongs to and where it stands.
     map: HashMap<u32, Entry>,
-    /// A plugin's loads by source key, so the same source is the same image.
-    by_source: HashMap<(String, String), u32>,
+    /// A plugin's loads by `(plugin, source_key, max_size)`, so the same source is the same image.
+    by_source: HashMap<(String, String, Option<u32>), u32>,
     next: u32,
     next_surface_gen: u64,
     /// What the readers read, already decoding, waiting for the poll.
@@ -63,7 +65,7 @@ struct Entry {
     plugin: String,
     vm: Option<u64>,
     load: Load,
-    source_key: Option<String>,
+    source_key: Option<(String, Option<u32>)>,
     last_used: Cell<u64>,
 }
 
@@ -209,7 +211,7 @@ impl Images {
         self.load_scaled(plugin, key, None, source)
     }
 
-    /// Like [`Self::load`], with an optional `max_size` (clamped to `16..=8192` px) that downscales
+    /// Like [`Self::load`], with an optional `max_size` (clamped to `16..=4096` px) that downscales
     /// large raster images off the UI thread via Rune's `ImageCache::load_scaled`.
     pub fn load_scaled(
         &mut self,
@@ -218,20 +220,17 @@ impl Images {
         max_size: Option<u32>,
         source: impl FnOnce() -> Option<Source>,
     ) -> u32 {
-        let max_size = max_size.map(|m| m.clamp(16, MAX_SURFACE_SIDE));
-        let cache_key = match max_size {
-            Some(m) => format!("{key}@max={m}"),
-            None => key,
-        };
-        if let Some(&id) = self.by_source.get(&(plugin.to_owned(), cache_key.clone())) {
+        let max_size = max_size.map(|m| m.clamp(16, MAX_SCALED_SIDE));
+        let full_key = (plugin.to_owned(), key.clone(), max_size);
+        if let Some(&id) = self.by_source.get(&full_key) {
             let now = self.next_tick();
             if let Some(entry) = self.map.get(&id) {
                 entry.last_used.set(now);
             }
             return id;
         }
-        let id = self.insert(plugin, None, Load::Fetching, Some(cache_key.clone()));
-        self.by_source.insert((plugin.to_owned(), cache_key), id);
+        let id = self.insert(plugin, None, Load::Fetching, Some((key, max_size)));
+        self.by_source.insert(full_key, id);
         let sent = match source() {
             Some(source) => {
                 if self.enqueue(id, source, max_size) {
@@ -249,7 +248,7 @@ impl Images {
         id
     }
 
-    fn insert(&mut self, plugin: &str, vm: Option<u64>, load: Load, source_key: Option<String>) -> u32 {
+    fn insert(&mut self, plugin: &str, vm: Option<u64>, load: Load, source_key: Option<(String, Option<u32>)>) -> u32 {
         let now = self.next_tick();
         self.next += 1;
         self.map.insert(self.next, Entry { plugin: plugin.to_owned(), vm, load, source_key, last_used: Cell::new(now) });
@@ -355,8 +354,8 @@ impl Images {
             let Some(id) = oldest else { break };
             if let Some(removed) = self.map.remove(&id) {
                 pixels = pixels.saturating_sub(weight_of(&removed));
-                if let Some(key) = removed.source_key {
-                    self.by_source.remove(&(removed.plugin, key));
+                if let Some((key, max_size)) = removed.source_key {
+                    self.by_source.remove(&(removed.plugin, key, max_size));
                     count = count.saturating_sub(1);
                 }
             }
@@ -412,7 +411,7 @@ impl Images {
     /// Forgets everything plugin `plugin` handed over or loaded (it stopped).
     pub fn forget(&mut self, plugin: &str) {
         self.map.retain(|_, e| e.plugin != plugin);
-        self.by_source.retain(|(p, _), _| p != plugin);
+        self.by_source.retain(|(p, _, _), _| p != plugin);
     }
 }
 

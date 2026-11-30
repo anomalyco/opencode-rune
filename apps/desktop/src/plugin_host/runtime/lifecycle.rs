@@ -313,7 +313,6 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     let p = &app.plugins.list[i];
     let Some(script) = p.script() else { return };
     let half = p.half.clone();
-    fire_disposing(app, &half, script, opencode_plugin_spec::DisposeReason::Reload);
     let result = cx::enter(app, || script.reload_compiled(prepared.sources, prepared.compiled, prepared.compile));
     let vm = script.vm_id();
     let id = app.plugins.list[i].manifest.id.clone();
@@ -500,12 +499,16 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
                 ran |= fire_named(app, i, "Video.Changed", Data::Integer(i64::from(*handle_id)));
             }
         }
+        let cur_closed_seq = services::app_meta::host_window_closed_seq();
+        let cur_removed_seq = services::app_meta::workspace_removed_seq();
         let broadcast_pending =
-            half.host_window_closed_seq.get() != services::app_meta::host_window_closed_seq()
-                || half.workspace_removed_seq.get() != services::app_meta::workspace_removed_seq();
+            half.host_window_closed_seq.get() != cur_closed_seq || half.workspace_removed_seq.get() != cur_removed_seq;
         if fresh || changed || delivered || ran || broadcast_pending {
             ran |= services::fire_watched(app, i, vm);
         }
+        // Always advance watermarks even for unsubscribed plugins so broadcast_pending never spins.
+        half.host_window_closed_seq.set(cur_closed_seq);
+        half.workspace_removed_seq.set(cur_removed_seq);
         let p = &app.plugins.list[i];
         let Some(script) = p.script() else { continue };
         ran |= cx::enter(app, || script.poll(now, tx));

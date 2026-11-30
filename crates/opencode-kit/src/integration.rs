@@ -354,14 +354,31 @@ impl Server {
             {
                 continue;
             }
-            // Never let plugins overwrite auth, host, framing, or content-type on JSON requests.
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "authorization" | "host" | "content-length" | "transfer-encoding" | "connection" | "x-opencode-directory"
-            ) {
+            // Never let plugins overwrite auth, cookies, host, hop-by-hop framing, internal
+            // x-opencode-* headers, or content-type on JSON-sending methods (avoiding duplicates).
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("x-opencode-")
+                || matches!(
+                    lower.as_str(),
+                    "authorization"
+                        | "proxy-authorization"
+                        | "cookie"
+                        | "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "proxy-connection"
+                        | "keep-alive"
+                        | "te"
+                        | "trailer"
+                        | "upgrade"
+                        | "expect"
+                )
+            {
                 continue;
             }
-            if body.is_some() && name.eq_ignore_ascii_case("content-type") {
+            let sends_json_ct = matches!(method, "POST" | "PUT" | "PATCH") || (method == "DELETE" && body.is_some());
+            if sends_json_ct && lower == "content-type" {
                 continue;
             }
             extra.push((name, v.as_str()));

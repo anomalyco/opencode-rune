@@ -76,10 +76,12 @@ impl App {
                 Some(app) => {
                     self.window.hidden = true;
                     self.window.focused = false;
-                    crate::plugin_host::services::app_meta::step_visibility(
+                    if crate::plugin_host::services::app_meta::step_visibility(
                         self,
                         crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(true),
-                    );
+                    ) {
+                        crate::plugin_host::bump();
+                    }
                     super::set_focused(&self.window.id, false);
                     crate::plugin_host::aux_windows::hide_all(self);
                     self.sync_visible_browser_tabs();
@@ -102,10 +104,12 @@ impl App {
             Some(app) if cfg!(target_os = "macos") && !rune::quitting() => {
                 self.window.hidden = true;
                 self.window.focused = false;
-                crate::plugin_host::services::app_meta::step_visibility(
+                if crate::plugin_host::services::app_meta::step_visibility(
                     self,
                     crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(true),
-                );
+                ) {
+                    crate::plugin_host::bump();
+                }
                 super::set_focused(&self.window.id, false);
                 crate::plugin_host::aux_windows::hide_all(self);
                 self.sync_visible_browser_tabs();
@@ -119,10 +123,12 @@ impl App {
         if !std::mem::take(&mut self.window.hidden) {
             return false;
         }
-        crate::plugin_host::services::app_meta::step_visibility(
+        if crate::plugin_host::services::app_meta::step_visibility(
             self,
             crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(false),
-        );
+        ) {
+            crate::plugin_host::bump();
+        }
         if let Some(app) = self.app_handle() {
             app.open();
         }

@@ -11,9 +11,7 @@ mod backend {
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
     };
 
-    /// Windows Credential Manager caps generic credential blobs at 2560 bytes
-    /// (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
-    const MAX_WIN_CRED_BYTES: usize = 2560;
+    use super::MAX_SECRET_BYTES as MAX_WIN_CRED_BYTES;
 
     fn target_wide(service: &str, key: &str) -> Vec<u16> {
         format!("{service}/{key}").encode_utf16().chain([0]).collect()
@@ -190,7 +188,7 @@ mod backend {
             return None;
         }
         let out = Command::new(bin)
-            .args(["lookup", "service", service, "account", key])
+            .args(["lookup", "--", "service", service, "account", key])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -211,7 +209,7 @@ mod backend {
         let encoded = super::encode_envelope(value);
         let label = format!("OpenCode Plugin ({service})");
         let mut child = match Command::new(bin)
-            .args(["store", "--label", &label, "service", service, "account", key])
+            .args(["store", "--label", &label, "--", "service", service, "account", key])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -236,7 +234,7 @@ mod backend {
             return false;
         }
         Command::new(bin)
-            .args(["clear", "service", service, "account", key])
+            .args(["clear", "--", "service", service, "account", key])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -282,13 +280,17 @@ fn decode_envelope(raw: &str) -> Option<String> {
 }
 
 const MAX_PLUGIN_ID_LEN: usize = 128;
-const MAX_KEY_LEN: usize = 256;
-const MAX_VALUE_BYTES: usize = 64 * 1024;
+const MAX_KEY_LEN: usize = 128;
+/// Uniform cross-platform maximum secret value size in bytes: matches Windows Credential Manager's
+/// 2560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` and stays safely below macOS `security -i`'s 4 KiB
+/// interactive line buffer after base64 envelope encoding.
+pub const MAX_SECRET_BYTES: usize = 2560;
 
 /// Validates `plugin_id` and builds the isolated keyring service name `opencode.plugin.<id>`.
 fn service_name(plugin_id: &str) -> Option<String> {
     if plugin_id.is_empty()
         || plugin_id.len() > MAX_PLUGIN_ID_LEN
+        || plugin_id.starts_with('-')
         || !plugin_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -299,11 +301,15 @@ fn service_name(plugin_id: &str) -> Option<String> {
     Some(format!("opencode.plugin.{plugin_id}"))
 }
 
-/// Validates a secret key: non-empty, bounded, printable, free of control/quote/path chars.
+/// Validates a secret key strictly to `[A-Za-z0-9._-]` (1..=128 bytes, no leading `-`, no `..`).
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= MAX_KEY_LEN
-        && !key.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '"' | '\0'))
+        && !key.starts_with('-')
+        && !key.contains("..")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// True when an OS keyring backend is available on this platform.
@@ -323,7 +329,7 @@ pub fn get(plugin_id: &str, key: &str) -> Option<String> {
 /// Stores a secret in `plugin_id`'s isolated namespace. Fail-closed on invalid input or backend error.
 pub fn set(plugin_id: &str, key: &str, value: &str) -> bool {
     let Some(service) = service_name(plugin_id) else { return false };
-    if !valid_key(key) || value.len() > MAX_VALUE_BYTES {
+    if !valid_key(key) || value.len() > MAX_SECRET_BYTES {
         return false;
     }
     backend::set(&service, key, value)

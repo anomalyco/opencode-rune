@@ -28,12 +28,14 @@ enum AppQuitPhase {
     #[default]
     Running,
     BeforeQuitFired,
+    #[cfg(not(target_arch = "wasm32"))]
     Disposed,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum AppQuitEvent {
     BeforeQuit,
+    #[cfg(not(target_arch = "wasm32"))]
     FinishQuit,
 }
 
@@ -41,7 +43,9 @@ enum AppQuitEvent {
 enum AppQuitEffect {
     None,
     FireBeforeQuit,
+    #[cfg(not(target_arch = "wasm32"))]
     FireBeforeQuitAndDispose,
+    #[cfg(not(target_arch = "wasm32"))]
     Dispose,
 }
 
@@ -49,7 +53,9 @@ impl AppQuitPhase {
     fn step(self, event: AppQuitEvent) -> (Self, AppQuitEffect) {
         match (self, event) {
             (Self::Running, AppQuitEvent::BeforeQuit) => (Self::BeforeQuitFired, AppQuitEffect::FireBeforeQuit),
+            #[cfg(not(target_arch = "wasm32"))]
             (Self::Running, AppQuitEvent::FinishQuit) => (Self::Disposed, AppQuitEffect::FireBeforeQuitAndDispose),
+            #[cfg(not(target_arch = "wasm32"))]
             (Self::BeforeQuitFired, AppQuitEvent::FinishQuit) => (Self::Disposed, AppQuitEffect::Dispose),
             (state, _) => (state, AppQuitEffect::None),
         }
@@ -116,6 +122,7 @@ pub fn before_quit(app: Option<&App>) {
 /// Completes process-wide plugin shutdown: ensures `App.BeforeQuit` ran, fires
 /// `ctx.Disposing("quit")` on every app half, reaps non-detached resources, flushes detached
 /// spawns, and removes per-plugin temp directories.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn finish_quit(app: Option<&App>) {
     let (next, effect) = QUIT_PHASE.get().step(AppQuitEvent::FinishQuit);
     QUIT_PHASE.set(next);
@@ -154,6 +161,7 @@ fn run_before_quit(app: Option<&App>) {
     opencode_plugin_runtime::process::flush_detached(Duration::from_millis(500));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_dispose_all(app: Option<&App>) {
     let halves = HALVES.with_borrow_mut(std::mem::take);
     for a in halves {

@@ -95,9 +95,10 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()
         method(lua, t, "TempDir", move |_, ()| {
             Ok(app_meta::plugin_temp_dir(&pid_tmp).unwrap_or_default())
         })?;
-        let pid_badge = p.clone();
+        let badge_token = Rc::as_ptr(&vmx.half.token) as usize;
+        let badge_vm = vmx.vm.clone();
         method(lua, t, "SetBadge", move |_, count: Option<i64>| {
-            app_meta::set_plugin_badge(&pid_badge, count);
+            app_meta::set_plugin_badge(badge_token, badge_vm.get(), count);
             Ok(())
         })?;
         let sigs: &'static [&'static str] = if is_window {

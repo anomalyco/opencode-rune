@@ -7021,7 +7021,7 @@ export type AppService = {
     TempDir: (self: AppService) -> string,
     --- Sets the app's dock/taskbar badge count, or clears this plugin's badge when nil or <= 0. Safe no-op on unsupported platforms.
     SetBadge: (self: AppService, count: number?) -> (),
-    --- Fires in the app half during application shutdown before exit, giving plugins a short bounded cleanup window.
+    --- Fires in the app half during application shutdown before exit for synchronous cleanup and detached `Process:Spawn({ detached = true })` launches (long async work may not complete before exit).
     BeforeQuit: Signal<()>,
     --- Fires with the remaining open host window count when a main host window closes.
     HostWindowClosed: Signal<number>,
@@ -7409,15 +7409,15 @@ export type WindowsService = {
     Changed: Signal<string>,
 }
 
---- OS-backed per-plugin encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service). Fail-closed: never falls back to plaintext files. Both halves: `ctx:GetService("Secrets")`.
+--- OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes. Both halves: `ctx:GetService("Secrets")`.
 export type SecretsService = {
     --- True when an OS keyring backend is available on this platform.
     Available: (self: SecretsService) -> boolean,
-    --- Reads a secret stored under `key` in this plugin's isolated namespace (`opencode.plugin.<id>`), or nil when absent or unavailable. Yields: call it from a handler, a task or a signal callback.
+    --- Reads a secret stored under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace (`opencode.plugin.<id>`), or nil when absent or unavailable. Yields: call it from a handler, a task or a signal callback.
     GetAsync: (self: SecretsService, key: string) -> string?,
-    --- Stores a secret under `key` in this plugin's isolated namespace. Returns false if unavailable or refused. Yields: call it from a handler, a task or a signal callback.
+    --- Stores a secret (up to 2560 bytes) under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace. Returns false if unavailable, oversized, or refused. Yields: call it from a handler, a task or a signal callback.
     SetAsync: (self: SecretsService, key: string, value: string) -> boolean,
-    --- Deletes a secret stored under `key` in this plugin's isolated namespace. Returns false if absent or unavailable. Yields: call it from a handler, a task or a signal callback.
+    --- Deletes a secret stored under `key` in this plugin's namespace. Returns false if absent or unavailable. Yields: call it from a handler, a task or a signal callback.
     DeleteAsync: (self: SecretsService, key: string) -> boolean,
 }
 

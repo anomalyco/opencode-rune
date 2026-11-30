@@ -278,6 +278,12 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
             super::set_focused(&s.window.id, focused);
             if focused {
                 if was_hidden {
+                    if crate::plugin_host::services::app_meta::step_visibility(
+                        s,
+                        crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(false),
+                    ) {
+                        crate::plugin_host::bump();
+                    }
                     crate::plugin_host::aux_windows::show_all(s);
                 }
                 s.taskbar_focused();
@@ -309,13 +315,13 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
             s.save_on_quit();
         })
         .on_close(|s, _| {
-            let quitting = rune::quitting();
-            if quitting || (!cfg!(target_os = "macos") && !s.other_windows()) {
+            let is_quit = rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows());
+            if is_quit {
                 crate::plugin_host::on_app_before_quit(Some(s));
             }
             crate::plugin_host::dispose_window(
                 s,
-                if quitting {
+                if is_quit {
                     opencode_plugin_spec::DisposeReason::Quit
                 } else {
                     opencode_plugin_spec::DisposeReason::WindowClose

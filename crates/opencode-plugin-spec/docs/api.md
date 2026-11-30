@@ -375,7 +375,7 @@ The running app. Halves: window, app.
 | `:PluginDataDir` | `() -> string` | Per-plugin persistent data directory (`<data>/plugin-data/<id>`), strictly scoped to this plugin. Since 1.15. |
 | `:TempDir` | `() -> string` | Per-plugin scratch temporary directory, strictly scoped to this plugin and cleaned up on app exit. Since 1.15. |
 | `:SetBadge` | `(count: number?) -> ()` | Sets the app's dock/taskbar badge count, or clears this plugin's badge when nil or <= 0. Safe no-op on unsupported platforms. Since 1.15. |
-| `.BeforeQuit` | `Signal<()>` | Fires in the app half during application shutdown before exit, giving plugins a short bounded cleanup window. Since 1.15. |
+| `.BeforeQuit` | `Signal<()>` | Fires in the app half during application shutdown before exit for synchronous cleanup and detached `Process:Spawn({ detached = true })` launches (long async work may not complete before exit). Since 1.15. |
 | `.HostWindowClosed` | `Signal<integer>` | Fires with the remaining open host window count when a main host window closes. Since 1.15. |
 | `.VisibilityChanged` | `Signal<boolean>` | Fires in the window half when the host window hides/minimizes (false) or becomes visible again (true). Since 1.15. |
 
@@ -676,14 +676,14 @@ Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddW
 
 ### Secrets
 
-OS-backed per-plugin encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service). Fail-closed: never falls back to plaintext files. Halves: window, app. Since 1.15.
+OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes. Halves: window, app. Since 1.15.
 
 | Member | Type | Description |
 |---|---|---|
 | `:Available` | `() -> boolean` | True when an OS keyring backend is available on this platform. Since 1.15. |
-| `:GetAsync` | `(key: string) -> string?` | Reads a secret stored under `key` in this plugin's isolated namespace (`opencode.plugin.<id>`), or nil when absent or unavailable. Yields. Since 1.15. |
-| `:SetAsync` | `(key: string, value: string) -> boolean` | Stores a secret under `key` in this plugin's isolated namespace. Returns false if unavailable or refused. Yields. Since 1.15. |
-| `:DeleteAsync` | `(key: string) -> boolean` | Deletes a secret stored under `key` in this plugin's isolated namespace. Returns false if absent or unavailable. Yields. Since 1.15. |
+| `:GetAsync` | `(key: string) -> string?` | Reads a secret stored under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace (`opencode.plugin.<id>`), or nil when absent or unavailable. Yields. Since 1.15. |
+| `:SetAsync` | `(key: string, value: string) -> boolean` | Stores a secret (up to 2560 bytes) under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace. Returns false if unavailable, oversized, or refused. Yields. Since 1.15. |
+| `:DeleteAsync` | `(key: string) -> boolean` | Deletes a secret stored under `key` in this plugin's namespace. Returns false if absent or unavailable. Yields. Since 1.15. |
 
 ## UI nodes
 

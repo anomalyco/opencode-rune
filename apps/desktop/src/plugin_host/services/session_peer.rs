@@ -105,16 +105,18 @@ pub(crate) fn push_peer_sessions(lua: &Lua, list: &Table, key: &ServerKey, dir_f
 }
 
 /// Strips any embedded userinfo (username/password) from a server URL so credentials never leak.
-fn sanitize_endpoint_url(raw: &str) -> String {
+/// Returns `None` if the URL fails strict parsing or uses an unexpected scheme.
+fn sanitize_endpoint_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return trimmed.to_owned();
-    };
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         parsed.set_username("").ok();
         parsed.set_password(None).ok();
     }
-    parsed.as_str().trim_end_matches('/').to_owned()
+    Some(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 /// `Servers:Endpoint(key?)`: returns `{ key, url, sameMachine }` without credentials, or nil.
@@ -140,7 +142,9 @@ pub(super) fn server_endpoint_value(lua: &Lua, app: &App, window: bool, key: Opt
     if target.is_sidecar() && live.is_none() && own.is_none() {
         return Ok(Value::Nil);
     }
-    let url = sanitize_endpoint_url(raw_url);
+    let Some(url) = sanitize_endpoint_url(raw_url) else {
+        return Ok(Value::Nil);
+    };
     let same_machine = target.is_sidecar()
         || reg.as_ref().is_some_and(|e| e.conn.local(own_url))
         || live.as_ref().is_some_and(|s| s.is_local());

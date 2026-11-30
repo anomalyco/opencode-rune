@@ -195,15 +195,19 @@ fn session_project_id<'a>(app: &'a App, info: &'a opencode_kit::model::SessionIn
 
 /// HTTP status code of `t`'s last assistant reply failure, when it failed with one.
 pub(super) fn last_error_status(t: Option<&opencode_kit::model::Transcript>) -> Option<u16> {
-    t?.messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            opencode_kit::model::Message::Assistant(a) => Some(a),
-            _ => None,
-        })
-        .and_then(|a| a.failure.as_ref())
-        .and_then(|e| e.status)
+    last_assistant(t)?.failure.as_ref()?.status
+}
+
+/// Whether `t`'s last assistant reply failed (HTTP or non-HTTP error).
+pub(super) fn has_assistant_failure(t: Option<&opencode_kit::model::Transcript>) -> bool {
+    last_assistant(t).is_some_and(|a| a.failure.is_some())
+}
+
+fn last_assistant(t: Option<&opencode_kit::model::Transcript>) -> Option<&opencode_kit::model::Assistant> {
+    t?.messages.iter().rev().find_map(|m| match m {
+        opencode_kit::model::Message::Assistant(a) => Some(a),
+        _ => None,
+    })
 }
 
 /// A session's version, as plugins see it: it moves when its title, cost, usage, message count
@@ -223,7 +227,7 @@ pub(super) fn session_version_for(app: &App, info: &opencode_kit::model::Session
     let cost = app.session_cost(id);
     let messages = t.map(|t| t.messages.len());
     let err_status = last_error_status(t);
-    let status = session_status_for(app, info, busy, err_status.is_some());
+    let status = session_status_for(app, info, busy, has_assistant_failure(t));
     let usage = last.map(|(_, k)| (k.input, k.output, k.reasoning, k.cache_read, k.cache_write));
     let mut h = std::hash::DefaultHasher::new();
     (&info.title, info.updated, cost.to_bits(), messages, err_status, busy, status, usage, last.map(|(a, _)| (&a.id, a.completed)), (&info.model.provider, &info.model.id, &info.model.variant, &info.agent, session_project_id(app, info), app.held(id))).hash(&mut h);
@@ -309,8 +313,7 @@ fn build_session(lua: &Lua, app: &App, id: &str) -> mlua::Result<Value> {
     let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
     let last = last_usage(app, id);
     let busy = app.subtree_running(&info.id);
-    let err_status = last_error_status(t);
-    let status = session_status_for(app, info, busy, err_status.is_some());
+    let status = session_status_for(app, info, busy, has_assistant_failure(t));
     let version = (session_version(app, id) >> 11) as f64;
     let cost = app.session_cost(id);
     let held = app.held(id);
