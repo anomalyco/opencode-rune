@@ -848,3 +848,27 @@ string_enum! {
         Compact = "compact",
     }
 }
+
+string_enum! {
+    /// Whether a window tab holds a session or a new-session draft.
+    pub enum TabKind {
+        /// A session tab.
+        Session = "session",
+        /// A new-session draft tab.
+        Draft = "draft",
+    }
+}
+
+string_enum! {
+    /// Where a plugin WebSocket connection stands.
+    pub enum WsState {
+        /// Dialing the server and performing the WebSocket handshake.
+        Connecting = "connecting",
+        /// Connected and ready to send and receive frames.
+        Open = "open",
+        /// Close handshake in flight.
+        Closing = "closing",
+        /// Disconnected.
+        Closed = "closed",
+    }
+}
