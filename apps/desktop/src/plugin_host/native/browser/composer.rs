@@ -4,14 +4,19 @@ use mlua::{FromLua, Lua, Table, Value};
 use opencode_plugin_spec as spec;
 use rune::Tx;
 use rune_luau::Data;
+use session_view::composer::ComposerHost as _;
 
 use super::super::super::cx::{self, Dep};
 use super::super::super::services::{lazy_signals, method, with_app};
 use super::super::super::vm::Vmx;
 use crate::App;
 
+fn composer_editable(s: &App) -> bool {
+    s.has_composer() && !s.settings_open()
+}
+
 fn focus_composer(s: &mut App, tx: &mut Tx) {
-    if !s.has_composer() {
+    if !composer_editable(s) {
         return;
     }
     s.search.focused = false;
@@ -27,12 +32,17 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
     method(lua, t, "InsertPill", |_, (id, label): (String, String)| {
         with_app("Composer:InsertPill", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if !composer_editable(s) {
+                    return;
+                }
                 tx.instant();
                 if !s.composer.text.is_empty() && !s.composer.text.ends_with(char::is_whitespace) {
                     s.composer.insert(" ");
                 }
                 s.composer.insert_pill(id, &label);
                 s.composer.insert(" ");
+                s.composer.mark_edited();
+                s.composer_on_change(tx);
                 focus_composer(s, tx);
             }));
             Ok(())
@@ -77,13 +87,24 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
     })?;
     method(lua, t, "Text", |_, ()| {
         cx::read(Dep::ComposerText);
-        with_app("Composer:Text", |app| Ok(rune::Tracked::untracked(&app.composer).text.clone()))
+        with_app("Composer:Text", |app| Ok(app.composer.text.clone()))
     })?;
     method(lua, t, "SetText", |_, text: String| {
         with_app("Composer:SetText", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if !composer_editable(s) {
+                    return;
+                }
                 tx.instant();
-                s.composer.replace_text(text);
+                // Replace via select-all + insert to preserve undo history rather than wiping it.
+                let len = s.composer.text.len();
+                s.composer.set_selection(0, len);
+                s.composer.insert(&text);
+                if text.is_empty() && !s.composer.text.is_empty() {
+                    s.composer.replace_text(String::new());
+                }
+                s.composer.mark_edited();
+                s.composer_on_change(tx);
                 crate::plugin_host::bump();
             }));
             Ok(())
@@ -92,8 +113,13 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
     method(lua, t, "InsertText", |_, text: String| {
         with_app("Composer:InsertText", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if !composer_editable(s) {
+                    return;
+                }
                 tx.instant();
                 s.composer.insert(&text);
+                s.composer.mark_edited();
+                s.composer_on_change(tx);
                 crate::plugin_host::bump();
             }));
             Ok(())
@@ -102,6 +128,9 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
     method(lua, t, "Focus", |_, ()| {
         with_app("Composer:Focus", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if !composer_editable(s) {
+                    return;
+                }
                 tx.instant();
                 focus_composer(s, tx);
             }));
@@ -112,6 +141,18 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
         with_app("Composer:SetModel", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 use crate::pickers::{Effort, PickerHost as _};
+                if !composer_editable(s) {
+                    return;
+                }
+                let known = s
+                    .composer_ext
+                    .pickers
+                    .models
+                    .iter()
+                    .any(|m| m.provider == provider_id && m.id == model_id);
+                if !known {
+                    return;
+                }
                 tx.instant();
                 let scope = s.picker_scope();
                 let mut selection = s.selection();
@@ -146,11 +187,12 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             .map_err(|e| mlua::Error::runtime(format!("ComposerQuoteSpec: {e}")))?;
         with_app("Composer:AttachQuote", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                if crate::quote::QuoteHost::quote_session(s).is_none() {
+                if !composer_editable(s) || crate::quote::QuoteHost::quote_session(s).is_none() {
                     return;
                 }
-                let (text, truncated) = crate::quote::quote_text(&q.text);
-                if truncated || text.is_empty() {
+                // `quote_text` normalizes whitespace and truncates cleanly at `MAX_LEN`.
+                let (text, _truncated) = crate::quote::quote_text(&q.text);
+                if text.is_empty() {
                     return;
                 }
                 let mut obj = serde_json::Map::new();

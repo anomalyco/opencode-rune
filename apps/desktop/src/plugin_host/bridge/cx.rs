@@ -122,6 +122,24 @@ pub fn take_asked(app: &mut App) -> Vec<(Rc<str>, Request)> {
     std::mem::take(&mut *app.plugins.pending_requests.borrow_mut())
 }
 
+/// Drops queued requests for `plugin` when its VM stops or reloads, resolving any pending
+/// `PromptDialog` completers so coroutines do not hang or open modals after stop/reload.
+pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
+    let mut queue = app.plugins.pending_requests.borrow_mut();
+    let drained = std::mem::take(&mut *queue);
+    for (owner, req) in drained {
+        let drop_it = owner.as_ref() == plugin
+            && (!only_prompts || matches!(req, Request::PromptDialog(_)));
+        if drop_it {
+            if let Request::PromptDialog(dialog_req) = req {
+                dialog_req.cancel();
+            }
+        } else {
+            queue.push((owner, req));
+        }
+    }
+}
+
 /// Something a render read, whose change means the render must run again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Dep {
@@ -133,6 +151,8 @@ pub enum Dep {
     Models,
     Resource(Rc<str>, String),
     Store(Rc<str>, Rc<str>),
+    /// An ephemeral in-memory store value (`Store:Memory`).
+    MemoryStore(Rc<str>, Rc<str>),
     Editor(Rc<str>, usize),
     Popover(Rc<str>, String),
     /// Which row's list the plugin's open popover shows beside it.
@@ -195,6 +215,10 @@ pub enum Dep {
     ComposerText,
     /// The window's open tabs list, order, metadata, and active tab (`Tabs`).
     Tabs,
+    /// Known sessions on a specific non-active connected server (`Sessions:Get`/`List`).
+    PeerSessions(opencode_kit::servers::ServerKey),
+    /// Known sessions across all connected servers (`Sessions:List({ server = "*" })`).
+    AllSessions,
 }
 
 /// Records that the running render read `dep`. Outside a recorded render it does nothing.

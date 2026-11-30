@@ -10,10 +10,12 @@ use opencode_plugin_spec as spec;
 use rune::Tx;
 use rune_luau::Data;
 
-use super::session::{resolve_server_key, server_id};
+use super::session::server_id;
+use super::session_peer::{peer_root_of, resolve_server_key};
 use super::{lazy_signals, method, record, snapshot, with_app};
 use crate::plugin_host::cx::{self, Dep, Request};
 use crate::plugin_host::vm::Vmx;
+use crate::pickers::PickerHost as _;
 use crate::tabs::{Tab, TabKind};
 use crate::{App, Route};
 
@@ -63,8 +65,11 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let server_key = match s.server.as_deref() {
                 Some(key) if !key.is_empty() => {
                     let resolved = resolve_server_key(key);
+                    if crate::servers::runtime::signed_out(&resolved) {
+                        return Ok(None);
+                    }
                     let known = resolved == *active
-                        || crate::servers::runtime::listed().iter().any(|l| l.key == resolved);
+                        || crate::servers::runtime::listed().iter().any(|l| l.key == resolved && !l.signed_out);
                     if !known {
                         return Ok(None);
                     }
@@ -77,9 +82,16 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                 let root = if server_key == *active {
                     app.root_of(&sid).to_owned()
                 } else {
-                    sid.clone()
+                    peer_root_of(&server_key, &sid)
                 };
                 let uid = crate::tabs::session_uid(&server_key, &root);
+                if !focus && app.tab_layout() == crate::layout_state::TabLayout::Inbox {
+                    // Inbox layout does not create background session tabs.
+                    let existing = app.tabs.iter().any(|t| t.is(&server_key, &root) && !t.is_draft());
+                    if !existing {
+                        return Ok(None);
+                    }
+                }
                 Ok(Some((
                     uid,
                     Request::OpenTab {
@@ -162,6 +174,9 @@ pub(crate) fn apply_open(
     focus: bool,
     tx: &mut Tx,
 ) {
+    if crate::servers::runtime::signed_out(&server) {
+        return;
+    }
     tx.instant();
     if let Some(sid) = session_id {
         if focus {
@@ -178,37 +193,45 @@ pub(crate) fn apply_open(
             let active = crate::servers::runtime::active(app).clone();
             if server == active {
                 app.open_in_background(&sid);
-            } else if app.tab_layout() != crate::layout_state::TabLayout::Inbox
-                && !app.tabs.iter().any(|t| t.is(&server, &sid) && !t.is_draft())
-            {
-                let (title, dir) = crate::servers::runtime::peer(&server)
-                    .and_then(|peer| {
-                        peer.with_data(|sessions, _, _| {
-                            sessions
-                                .iter()
-                                .find(|s| s.id == sid)
-                                .map(|s| (s.title.clone(), s.directory.clone()))
+            } else if app.tab_layout() != crate::layout_state::TabLayout::Inbox {
+                let root = peer_root_of(&server, &sid);
+                if !app.tabs.iter().any(|t| t.is(&server, &root) && !t.is_draft()) {
+                    let (title, dir) = crate::servers::runtime::peer(&server)
+                        .and_then(|peer| {
+                            peer.with_data(|sessions, _, _| {
+                                sessions
+                                    .iter()
+                                    .find(|s| s.id == root)
+                                    .map(|s| (s.title.clone(), s.directory.clone()))
+                            })
                         })
-                    })
-                    .flatten()
-                    .unwrap_or_else(|| (String::new(), directory.unwrap_or_default()));
-                app.tabs.push(Tab::session(sid, title, dir).on(server));
-                app.save_tabs();
+                        .flatten()
+                        .unwrap_or_else(|| (String::new(), directory.unwrap_or_default()));
+                    app.tabs.push(Tab::session(root, title, dir).on(server));
+                    app.save_tabs();
+                }
             }
         }
         return;
     }
 
     let id = draft_id.unwrap_or_else(crate::tabs::draft_id);
-    let dir = directory
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| (*app.default_dir).clone());
+    let explicit_dir = directory.filter(|d| !d.is_empty());
     if focus {
         app.close_settings();
+        app.close_picker(false);
+        *app.opening = None;
         crate::servers::runtime::switch(app, &server);
-        if !dir.is_empty() {
+        let dir = if let Some(dir) = explicit_dir {
             *app.default_dir = dir.clone();
-        }
+            dir
+        } else {
+            app.projects
+                .first()
+                .map(|p| p.directory.clone())
+                .filter(|d| !d.is_empty() && !server.is_sidecar())
+                .unwrap_or_else(|| (*app.default_dir).clone())
+        };
         app.tabs.push(Tab::draft(id.clone(), dir.clone()).on(server));
         *app.route = Route::Draft(id);
         let _ = app.show_draft();
@@ -216,10 +239,29 @@ pub(crate) fn apply_open(
         if let Some(pid) = app.project_at(&dir).map(|p| p.id.clone()) {
             app.touch_project(&pid);
         }
-        app.composer.focused = app.fixture_run.stage.is_none() && !session_view::style::touch_controls();
+        if !crate::auto_focus_composer(tx) {
+            app.composer.focused = false;
+        } else if app.fixture_run.stage.is_none() {
+            app.search.focused = false;
+            app.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+            app.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            crate::plugin_host::blur_fields(app);
+            app.composer.focused = true;
+            tx.focus("prompt", tx.focus_visible());
+        }
         app.save_tabs();
         tx.settle();
     } else {
+        let dir = explicit_dir.unwrap_or_else(|| {
+            if server == *crate::servers::runtime::active(app) {
+                (*app.default_dir).clone()
+            } else {
+                crate::servers::runtime::with_server(app, &server, |s| {
+                    s.projects.first().map(|p| p.directory.clone()).unwrap_or_default()
+                })
+                .unwrap_or_default()
+            }
+        });
         app.tabs.push(Tab::draft(id, dir).on(server));
         app.save_tabs();
     }
@@ -242,7 +284,9 @@ pub(crate) fn apply_move(app: &mut App, tab_id: &str, index: i64, tx: &mut Tx) {
     if app.tabs.is_empty() {
         return;
     }
-    let to = (index.max(1) as usize - 1).min(app.tabs.len() - 1);
+    let to = usize::try_from(index.max(1) - 1)
+        .unwrap_or(usize::MAX)
+        .min(app.tabs.len() - 1);
     if from != to {
         tx.instant();
         app.move_tab(from, to);

@@ -393,18 +393,33 @@ fn notify_picker_inner(app: &mut App, kind: crate::pickers::Kind, only_new: bool
 
 /// Queues a server event for the plugins listening for its type, delivered on the next poll.
 pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
+    let dormant_hit = dormant::listens(app, ty);
+    let has_prefix_listener = app.plugins.running().any(|(_, p)| {
+        p.half.events.borrow().iter().any(|(_, prefix, _, _)| ty.starts_with(prefix.as_str()))
+    });
+    if !dormant_hit && !has_prefix_listener {
+        return;
+    }
     let srv = services::session::server_id(crate::servers::runtime::active(app));
-    if dormant::listens(app, ty) {
+    if dormant_hit {
         dormant::buffer_event(app, &srv, ty, data);
     }
-    let host = &app.plugins;
-    let wanted = host.running().any(|(_, p)| {
+    if !has_prefix_listener {
+        return;
+    }
+    let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));
+    let wanted = app.plugins.running().any(|(_, p)| {
         p.half.events.borrow().iter().any(|(_, prefix, server, _)| {
-            ty.starts_with(prefix.as_str()) && server.as_deref().is_none_or(|f| f == "*" || f == srv)
+            ty.starts_with(prefix.as_str())
+                && match server.as_deref() {
+                    Some("*") => true,
+                    Some(f) => f == srv,
+                    None => srv == window_srv,
+                }
         })
     });
     if wanted {
-        host.events.borrow_mut().push((srv, ty.to_owned(), data.clone()));
+        app.plugins.events.borrow_mut().push((srv, ty.to_owned(), data.clone()));
     }
 }
 
@@ -621,6 +636,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
     }
 
     fn register(&self, builder: &mut opencode_kernel::KernelBuilder<App>) {
+        builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.popover")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
@@ -645,6 +661,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 })
                 .above("dialog.move_recovery")
                 .with_key(dialog_key)
+                .after_key(ui::prompt_dialog::OVERLAY_ID)
                 .with_dismiss(requests::dismiss_dialog),
         );
         builder.register_overlay(

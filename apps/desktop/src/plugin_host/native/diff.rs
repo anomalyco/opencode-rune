@@ -172,7 +172,9 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
 }
 
 fn ensure_loaded_for_summary(app: &App, sid: &str) {
-    if !app.kernel.slots.get(&crate::review::REVIEW).sessions.contains_key(sid) {
+    if app.session(sid).is_some()
+        && !app.kernel.slots.get(&crate::review::REVIEW).sessions.contains_key(sid)
+    {
         let id = sid.to_owned();
         app.later(Box::new(move |s: &mut App, _: &mut Tx| {
             s.ensure_session_review(&id);

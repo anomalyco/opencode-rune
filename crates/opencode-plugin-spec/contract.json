@@ -1759,7 +1759,7 @@
       { "name": "server", "type": "string?", "since": "1.14", "doc": "Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server." }
     ] },
     { "name": "ServerEventOptions", "kind": "record", "rust": true, "doc": "Options for `Server:OnEvent`.", "fields": [
-      { "name": "server", "type": "string?", "since": "1.14", "doc": "Only fire for events from this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all servers)." }
+      { "name": "server", "type": "string?", "since": "1.14", "doc": "Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire." }
     ] },
     { "name": "SessionListOptions", "kind": "record", "rust": true, "doc": "Options for `Sessions:List`.", "fields": [
       { "name": "server", "type": "string?", "since": "1.14", "doc": "Filter to sessions on this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). Defaults to the active server." },
@@ -1846,7 +1846,7 @@
   ],
   "services": [
     { "name": "Sessions", "halves": ["window", "app"], "doc": "The sessions the app holds.", "members": [
-      { "name": "Get", "kind": "method", "sig": "(sessionId: string, server: string?) -> Session?", "doc": "A session by id, optionally on a specific server key (`ServerInfo.key`, `local` for the app's own server)." },
+      { "name": "Get", "kind": "method", "sig": "(sessionId: string, server: string?) -> Session?", "doc": "A session by id. Since 1.14, pass `server` (`ServerInfo.key`, `local` for the app's own server) to read from another connected server." },
       { "name": "List", "kind": "method", "sig": "(options: SessionListOptions?) -> { Session }", "since": "1.14", "doc": "Known sessions, optionally filtered by server (`*` for all connected servers) and directory." },
       { "name": "Routed", "kind": "method", "sig": "() -> Session?", "doc": "The session this window shows. Always nil in the app half." },
       { "name": "Open", "kind": "method", "sig": "() -> { Session }", "doc": "The sessions of open tabs." },
@@ -1861,9 +1861,9 @@
     ] },
     { "name": "Server", "halves": ["window", "app"], "doc": "The OpenCode server this window works with: the server of the session or draft it shows, so a panel in a tab from another server talks to that server. A path that starts with `local:` goes to the app's own server. In the app half, the app's own server.", "members": [
       { "name": "RequestAsync", "kind": "method", "sig": "(method: HttpMethod, path: string, body: any?, options: ServerRequestOptions?) -> ServerResponse", "yields": true, "doc": "Sends a request with a JSON body, off the UI thread. Pass `options.server` to target any connected server." },
-      { "name": "Resource", "kind": "method", "sig": "(path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource", "doc": "A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Pass `options.server` to target any connected server." },
+      { "name": "Resource", "kind": "method", "sig": "(path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource", "doc": "A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Since 1.14, pass `options` (or an options table as the 3rd argument) with `server` to target any connected server." },
       { "name": "Invalidate", "kind": "method", "sig": "(prefix: string) -> ()", "doc": "Drops this plugin's cached reads whose path starts with `prefix`." },
-      { "name": "OnEvent", "kind": "method", "sig": "(prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>", "doc": "A signal for the server's events whose type starts with `prefix`. Pass `options.server` to filter to a specific connected server." },
+      { "name": "OnEvent", "kind": "method", "sig": "(prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>", "doc": "A signal for server events whose type starts with `prefix`. Fires for the window's active server by default; since 1.14, pass `options.server` for a specific connected server or `*` for all connected servers." },
       { "name": "EncodeUri", "kind": "method", "sig": "(text: string) -> string", "doc": "Percent-encodes text for a path or query." },
       { "name": "Version", "kind": "method", "sig": "() -> string?", "doc": "The version it reported." },
       { "name": "IsLocal", "kind": "method", "sig": "() -> boolean", "doc": "It runs on this machine." },

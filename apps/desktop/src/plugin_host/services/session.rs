@@ -5,11 +5,12 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use mlua::{FromLua, Lua, Table, Value};
-use opencode_kit::servers::ServerKey;
 use opencode_plugin_spec as spec;
 use rune::Tx;
 use rune_luau::Data;
 
+pub(crate) use super::session_peer::{live_server, resolve_server_key};
+use super::session_peer::{peer_session_value, push_peer_sessions};
 use super::{lazy_signals, method, record, snapshot, with_app};
 use crate::App;
 use crate::plugin_host::cx::{self, Dep};
@@ -28,50 +29,24 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()
     }
 }
 
-/// Resolves a plugin server key (`ServerInfo.key`, `"local"` for sidecar) into a `ServerKey`.
-pub fn resolve_server_key(key: &str) -> ServerKey {
-    if key == opencode_kit::servers::ServerScope::LOCAL {
-        ServerKey::sidecar()
-    } else {
-        ServerKey::new(key)
-    }
-}
-
-/// Returns a live `opencode_kit::client::Server` handle for `key` across all connected servers.
-pub(crate) fn live_server(app: &App, key: &ServerKey) -> Option<opencode_kit::client::Server> {
-    if crate::servers::runtime::signed_out(key) {
-        return None;
-    }
-    if *key == *crate::servers::runtime::active(app)
-        && let crate::Source::Live { server, .. } = &*app.source
-    {
-        return Some(server.clone());
-    }
-    if key.is_sidecar() {
-        return crate::servers::runtime::own_server();
-    }
-    crate::servers::runtime::listed()
-        .into_iter()
-        .find(|l| l.key == *key && !l.signed_out)
-        .map(|l| l.server)
-}
-
 fn sessions(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     method(lua, t, "Get", |lua, (id, server): (String, Option<String>)| {
-        cx::read(Dep::Session(id.clone()));
-        if server.is_some() {
-            cx::read(Dep::Servers);
-        }
         with_app("Sessions:Get", |app| match server.as_deref().filter(|s| !s.is_empty()) {
             Some(srv) => {
                 let key = resolve_server_key(srv);
                 if key == *crate::servers::runtime::active(app) {
+                    cx::read(Dep::Session(id.clone()));
                     session_value(lua, app, &id)
                 } else {
+                    cx::read(Dep::Servers);
+                    cx::read(Dep::PeerSessions(key.clone()));
                     peer_session_value(lua, app, &key, &id)
                 }
             }
-            None => session_value(lua, app, &id),
+            None => {
+                cx::read(Dep::Session(id.clone()));
+                session_value(lua, app, &id)
+            }
         })
     })?;
     method(lua, t, "List", |lua, opts: Option<Value>| {
@@ -81,10 +56,6 @@ fn sessions(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                 .map_err(|e| mlua::Error::runtime(format!("SessionListOptions: {e}")))?,
             _ => Default::default(),
         };
-        cx::read(Dep::Sessions);
-        if opts.server.is_some() {
-            cx::read(Dep::Servers);
-        }
         with_app("Sessions:List", |app| {
             let list = lua.create_table()?;
             let dir_filter = opts.directory.as_deref().filter(|d| !d.is_empty());
@@ -101,44 +72,31 @@ fn sessions(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                 }
                 Ok(())
             };
-            let push_peer = |list: &Table, key: &ServerKey| -> mlua::Result<()> {
-                let Some(peer) = crate::servers::runtime::peer(key) else {
-                    return Ok(());
-                };
-                let rows: Vec<_> = peer
-                    .with_data(|sessions, running, transcripts| {
-                        sessions
-                            .iter()
-                            .filter(|s| dir_filter.is_none_or(|d| s.directory == d))
-                            .map(|s| {
-                                let busy = running.contains(&s.id);
-                                let msgs = transcripts.get(&s.id).map(|t| t.messages.len());
-                                (s.clone(), busy, msgs)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (info, busy, msgs) in rows {
-                    list.raw_push(peer_session_record(lua, key, &info, busy, msgs)?)?;
-                }
-                Ok(())
-            };
             match opts.server.as_deref().filter(|s| !s.is_empty()) {
-                None => push_active(&list)?,
+                None => {
+                    cx::read(Dep::Sessions);
+                    push_active(&list)?;
+                }
                 Some("*") => {
+                    cx::read(Dep::Sessions);
+                    cx::read(Dep::Servers);
+                    cx::read(Dep::AllSessions);
                     push_active(&list)?;
                     for listed in crate::servers::runtime::listed() {
-                        if listed.key != active {
-                            push_peer(&list, &listed.key)?;
+                        if !listed.signed_out && listed.key != active {
+                            push_peer_sessions(lua, &list, &listed.key, dir_filter)?;
                         }
                     }
                 }
                 Some(srv) => {
                     let key = resolve_server_key(srv);
                     if key == active {
+                        cx::read(Dep::Sessions);
                         push_active(&list)?;
                     } else {
-                        push_peer(&list, &key)?;
+                        cx::read(Dep::Servers);
+                        cx::read(Dep::PeerSessions(key.clone()));
+                        push_peer_sessions(lua, &list, &key, dir_filter)?;
                     }
                 }
             }
@@ -314,64 +272,9 @@ pub fn server_id(key: &opencode_kit::servers::ServerKey) -> String {
     key.scope().as_str().to_owned()
 }
 
-/// Session `id` on a non-active connected server `key`, read from its shared `ServerPeer`
-/// (falling back to a matching open tab's saved title/folder when its peer hasn't loaded it yet).
-fn peer_session_value(lua: &Lua, app: &App, key: &ServerKey, id: &str) -> mlua::Result<Value> {
-    if let Some(peer) = crate::servers::runtime::peer(key)
-        && let Some(Some((info, busy, msgs))) = peer.with_data(|sessions, running, transcripts| {
-            sessions.iter().find(|s| s.id == id).map(|s| {
-                (s.clone(), running.contains(&s.id), transcripts.get(&s.id).map(|t| t.messages.len()))
-            })
-        })
-    {
-        return peer_session_record(lua, key, &info, busy, msgs);
-    }
-    if let Some(tab) = app.tabs.iter().find(|t| !t.is_draft() && t.server == *key && t.id == id) {
-        return other_server_session(lua, app, tab);
-    }
-    Ok(Value::Nil)
-}
-
-fn peer_session_record(
-    lua: &Lua,
-    key: &ServerKey,
-    info: &opencode_kit::model::SessionInfo,
-    busy: bool,
-    messages: Option<usize>,
-) -> mlua::Result<Value> {
-    let mut h = std::hash::DefaultHasher::new();
-    (&info.title, &info.directory, info.updated, busy, messages, &info.model.provider, &info.model.id, &info.model.variant, &info.agent).hash(&mut h);
-    let version = h.finish();
-    snapshot(lua, &format!("session:{}:{}", server_id(key), info.id), version, || {
-        record(lua, 15, |s| {
-            s.str(c"id", &info.id);
-            s.str(c"serverId", &server_id(key));
-            s.str(c"directory", &info.directory);
-            s.str(c"title", &info.title);
-            s.opt_str(c"parentId", info.parent.as_deref());
-            s.opt_str(c"projectId", (!info.project.is_empty() && info.project != "global").then_some(info.project.as_str()));
-            s.opt_str(c"agent", (!info.agent.is_empty()).then_some(info.agent.as_str()));
-            s.opt_str(c"variant", (!info.model.variant.is_empty() && info.model.variant != "default").then_some(info.model.variant.as_str()));
-            s.bool(c"busy", busy);
-            s.num(c"version", (version >> 11) as f64);
-            s.num(c"cost", 0.0);
-            if !info.model.id.is_empty() {
-                s.str(c"providerId", &info.model.provider);
-                s.str(c"modelId", &info.model.id);
-            }
-            s.num(c"created", info.created as f64);
-            s.num(c"updated", info.updated as f64);
-            if let Some(m) = messages {
-                s.num(c"messages", m as f64);
-            }
-        })
-        .map(Value::Table)
-    })
-}
-
 /// Tab `tab`'s session on a server the window isn't working with: its saved title and folder,
 /// busy while its mark says so.
-fn other_server_session(lua: &Lua, app: &App, tab: &crate::tabs::Tab) -> mlua::Result<Value> {
+pub(super) fn other_server_session(lua: &Lua, app: &App, tab: &crate::tabs::Tab) -> mlua::Result<Value> {
     let busy = app.checkout.snap(&tab.server, &tab.id) == Some(crate::TabStatus::Busy);
     let mut h = std::hash::DefaultHasher::new();
     (&tab.title, &tab.directory, busy).hash(&mut h);
@@ -568,10 +471,14 @@ fn server(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         let explicit_server = opts.server.filter(|s| !s.is_empty());
         with_app("Server:Resource", |app| {
             // Each server's reads are cached apart: a panel in a tab from another server reads that
-            // server's answer, never this one's.
-            let target = match explicit_server.as_deref() {
-                Some(srv) => resolve_server_key(srv),
-                None => crate::servers::runtime::active(app).clone(),
+            // server's answer, never this one's. Strip any `local:` prefix when an explicit server
+            // is named, matching `Server:RequestAsync`.
+            let (target, path) = match explicit_server.as_deref() {
+                Some(srv) => (
+                    resolve_server_key(srv),
+                    path.strip_prefix("local:").map_or_else(|| path.clone(), str::to_owned),
+                ),
+                None => (crate::servers::runtime::active(app).clone(), path.clone()),
             };
             let key = resource_key(&target, &path);
             cx::read(Dep::Resource(plugin.clone(), key.clone()));

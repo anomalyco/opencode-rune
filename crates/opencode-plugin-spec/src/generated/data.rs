@@ -1205,7 +1205,7 @@ impl_record!(ServerResourceOptions, ["server"], [], []);
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ServerEventOptions {
-    /// Only fire for events from this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all servers).
+    /// Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire.
     pub server: Option<String>,
 }
 impl_record!(ServerEventOptions, ["server"], [], []);

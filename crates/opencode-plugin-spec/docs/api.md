@@ -139,7 +139,7 @@ The sessions the app holds. Halves: window, app.
 
 | Member | Type | Description |
 |---|---|---|
-| `:Get` | `(sessionId: string, server: string?) -> Session?` | A session by id, optionally on a specific server key (`ServerInfo.key`, `local` for the app's own server). |
+| `:Get` | `(sessionId: string, server: string?) -> Session?` | A session by id. Since 1.14, pass `server` (`ServerInfo.key`, `local` for the app's own server) to read from another connected server. |
 | `:List` | `(options: SessionListOptions?) -> { Session }` | Known sessions, optionally filtered by server (`*` for all connected servers) and directory. Since 1.14. |
 | `:Routed` | `() -> Session?` | The session this window shows. Always nil in the app half. |
 | `:Open` | `() -> { Session }` | The sessions of open tabs. |
@@ -164,9 +164,9 @@ The OpenCode server this window works with: the server of the session or draft i
 | Member | Type | Description |
 |---|---|---|
 | `:RequestAsync` | `(method: HttpMethod, path: string, body: any?, options: ServerRequestOptions?) -> ServerResponse` | Sends a request with a JSON body, off the UI thread. Pass `options.server` to target any connected server. Yields. |
-| `:Resource` | `(path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource` | A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Pass `options.server` to target any connected server. |
+| `:Resource` | `(path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource` | A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Since 1.14, pass `options` (or an options table as the 3rd argument) with `server` to target any connected server. |
 | `:Invalidate` | `(prefix: string) -> ()` | Drops this plugin's cached reads whose path starts with `prefix`. |
-| `:OnEvent` | `(prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>` | A signal for the server's events whose type starts with `prefix`. Pass `options.server` to filter to a specific connected server. |
+| `:OnEvent` | `(prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>` | A signal for server events whose type starts with `prefix`. Fires for the window's active server by default; since 1.14, pass `options.server` for a specific connected server or `*` for all connected servers. |
 | `:EncodeUri` | `(text: string) -> string` | Percent-encodes text for a path or query. |
 | `:Version` | `() -> string?` | The version it reported. |
 | `:IsLocal` | `() -> boolean` | It runs on this machine. |
@@ -3687,7 +3687,7 @@ Options for `Server:OnEvent`.
 
 | Field | Type | Description |
 |---|---|---|
-| `server` | `string?` | Only fire for events from this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all servers). Since 1.14. |
+| `server` | `string?` | Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire. Since 1.14. |
 
 ### SessionListOptions
 

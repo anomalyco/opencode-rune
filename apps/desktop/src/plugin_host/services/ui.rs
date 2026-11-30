@@ -336,7 +336,7 @@ fn dialog_confirm(lua: &Lua, p: &Rc<str>, a: MultiValue, done: Completer) -> mlu
             plugin: p.clone(),
             title: s.title,
             body: s.body,
-            confirm_label: s.confirm_label.unwrap_or_else(|| opencode_i18n::t!("common.ok").to_owned()),
+            confirm_label: s.confirm_label.unwrap_or_else(|| opencode_i18n::t!("ui.common.confirm").to_owned()),
             cancel_label: s.cancel_label.unwrap_or_else(|| opencode_i18n::t!("common.cancel").to_owned()),
             destructive: s.destructive == Some(true),
             done,

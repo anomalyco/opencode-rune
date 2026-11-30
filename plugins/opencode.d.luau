@@ -5775,7 +5775,7 @@ export type ServerResourceOptions = {
 
 --- Options for `Server:OnEvent`.
 export type ServerEventOptions = {
-    --- Only fire for events from this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all servers).
+    --- Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire.
     server: string?,
 }
 
@@ -5885,7 +5885,7 @@ export type DiffSummary = {
 
 --- The sessions the app holds. Both halves: `ctx:GetService("Sessions")`.
 export type SessionsService = {
-    --- A session by id, optionally on a specific server key (`ServerInfo.key`, `local` for the app's own server).
+    --- A session by id. Since 1.14, pass `server` (`ServerInfo.key`, `local` for the app's own server) to read from another connected server.
     Get: (self: SessionsService, sessionId: string, server: string?) -> Session?,
     --- Known sessions, optionally filtered by server (`*` for all connected servers) and directory.
     List: (self: SessionsService, options: SessionListOptions?) -> { Session },
@@ -5915,11 +5915,11 @@ export type ModelsService = {
 export type ServerService = {
     --- Sends a request with a JSON body, off the UI thread. Pass `options.server` to target any connected server. Yields: call it from a handler, a task or a signal callback.
     RequestAsync: (self: ServerService, method: HttpMethod, path: string, body: any?, options: ServerRequestOptions?) -> ServerResponse,
-    --- A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Pass `options.server` to target any connected server.
+    --- A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Since 1.14, pass `options` (or an options table as the 3rd argument) with `server` to target any connected server.
     Resource: (self: ServerService, path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource,
     --- Drops this plugin's cached reads whose path starts with `prefix`.
     Invalidate: (self: ServerService, prefix: string) -> (),
-    --- A signal for the server's events whose type starts with `prefix`. Pass `options.server` to filter to a specific connected server.
+    --- A signal for server events whose type starts with `prefix`. Fires for the window's active server by default; since 1.14, pass `options.server` for a specific connected server or `*` for all connected servers.
     OnEvent: (self: ServerService, prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>,
     --- Percent-encodes text for a path or query.
     EncodeUri: (self: ServerService, text: string) -> string,

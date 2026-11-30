@@ -118,6 +118,15 @@ pub fn fire_watched(app: &App, i: usize, vm: u64) -> bool {
             }
             continue;
         }
+        if name == "Composer.TextChanged" {
+            let text = rune::Tracked::untracked(&app.composer).text.as_str();
+            let v = hash((text.len(), text));
+            let was = half.seen.borrow_mut().insert(name.clone(), v);
+            if was.is_some_and(|w| w != v) {
+                fired |= super::super::fire_named(app, i, &name, Data::String(text.to_owned()));
+            }
+            continue;
+        }
         let Some((v, payload)) = observe(app, &half.id, &name) else { continue };
         let was = half.seen.borrow_mut().insert(name.clone(), v);
         if was.is_some_and(|w| w != v) {
@@ -143,8 +152,8 @@ fn observe(app: &App, plugin: &str, name: &str) -> Option<(u64, Data)> {
             Some((hash(kind), kind.map_or(Data::Nil, |k| Data::String(k.to_owned()))))
         }
         "Composer.TextChanged" => {
-            let text = rune::Tracked::untracked(&app.composer).text.clone();
-            Some((hash(&text), Data::String(text)))
+            let text = rune::Tracked::untracked(&app.composer).text.as_str();
+            Some((hash((text.len(), text)), Data::Nil))
         }
         "Tabs.Changed" => Some((super::tabs::tabs_version(app), Data::Nil)),
         "Diff.Changed" => {
@@ -197,11 +206,10 @@ fn observe(app: &App, plugin: &str, name: &str) -> Option<(u64, Data)> {
                 let text = super::super::editors::text_in(app, plugin, index);
                 Some((hash(&text), Data::String(text)))
             } else if let Some(store) = n.strip_prefix("Store.").and_then(|s| s.strip_suffix(".Changed")) {
-                let payload = store
-                    .strip_prefix("mem:")
-                    .and_then(|name| super::store::memory_value(plugin, name))
-                    .unwrap_or(Data::Nil);
-                Some((store_version(plugin, store), payload))
+                Some((store_version(plugin, store), Data::Nil))
+            } else if let Some(name) = n.strip_prefix("MemoryStore.").and_then(|s| s.strip_suffix(".Changed")) {
+                let payload = super::store::memory_value(plugin, name).unwrap_or(Data::Nil);
+                Some((super::store::memory_version(plugin, name), Data::List(vec![payload])))
             } else if let Some(session) = n.strip_prefix("Diff.").and_then(|s| s.strip_suffix(".Changed")) {
                 Some((hash(super::super::native::diff::version(app, session)), Data::Nil))
             } else {
