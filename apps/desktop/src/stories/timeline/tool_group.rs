@@ -526,8 +526,8 @@ fn codemode_flattened_experiment_scene(s: &mut App) {
     use serde_json::json;
     let sid = crate::stories::fixture_ids::TOUR;
     tour(s, None, &[]);
-    let dir = s.session(sid).map(|i| i.directory.clone()).unwrap_or_default();
-    crate::session::meta::flags::set_fixture(s, &dir, "full_codemode", true);
+    let dir = s.session(sid).map(|i| i.directory.clone());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
     s.settings.new_code_mode_timeline = Some(true);
     let Some(t) = s.transcripts.get_mut(sid) else { return };
     let exec = Part::Tool {
