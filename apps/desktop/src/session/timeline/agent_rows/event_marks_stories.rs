@@ -241,7 +241,7 @@ fn switch_compaction_separators_scene(s: &mut App) {
             id: "msg_sc_cmp1".into(),
             created: 4,
             status: CompactionStatus::Failed,
-            auto: false,
+            manual: true,
             native: false,
             summary: String::new(),
             error: Some(("provider.error".into(), "Context limit exceeded".into())),
