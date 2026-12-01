@@ -250,7 +250,8 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
         }
         None => {}
     }
-    let scheme = crate::launch::product().scheme();
+    let product = crate::launch::product();
+    let scheme = product.scheme();
     if let Some(session_id) = session_link(url, scheme) {
         let ready = ready_servers(s);
         let effects = s
