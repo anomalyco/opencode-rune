@@ -28,7 +28,7 @@ pub(crate) struct Call {
 /// takes it.
 pub(crate) fn waker(tx: Sender<Msg>, pending: Arc<AtomicBool>) -> rune::Waker {
     Arc::new(move || {
-        if !pending.swap(true, Ordering::AcqRel) {
+        if !pending.swap(true, Ordering::SeqCst) {
             tx.send(Msg::Wake).ok();
         }
     })

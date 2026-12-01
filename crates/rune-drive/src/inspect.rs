@@ -109,7 +109,7 @@ fn ids(elements: &[ElementInfo], named: &[&ElementInfo]) -> Vec<String> {
         .enumerate()
         .map(|(i, e)| match e.key.as_deref().filter(|k| !k.is_empty()) {
             Some(key) if unique(key) => key.to_owned(),
-            Some(key) => scoped(e, key).unwrap_or_else(|| e.path.clone()),
+            Some(key) => scoped(e, key).or_else(|| Some(e.path.clone()).filter(|p| !p.is_empty())).unwrap_or_else(|| format!("element-{}", i + 1)),
             None if !e.path.is_empty() => e.path.clone(),
             None => format!("element-{}", i + 1),
         })

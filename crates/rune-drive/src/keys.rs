@@ -8,9 +8,8 @@ use crate::protocol::{Direction, Modifiers};
 /// (`Key::Command`), as Rune reports Ctrl+C off macOS; Space stays text with its modifiers, as Rune
 /// reports it. A name that is neither fails rather than being typed.
 pub(crate) fn press(key: &str, modifiers: Modifiers) -> Result<KeyEvent, String> {
-    let lower = key.to_lowercase();
-    let name = lower.strip_prefix("arrow_").or_else(|| lower.strip_prefix("arrow")).filter(|n| !n.is_empty()).unwrap_or(&lower);
-    let named = match name {
+    let name = key.to_lowercase();
+    let named = match name.as_str() {
         "return" | "enter" | "linefeed" => Some(Key::Enter),
         "tab" => Some(Key::Tab),
         "backspace" => Some(Key::Backspace),
@@ -21,10 +20,10 @@ pub(crate) fn press(key: &str, modifiers: Modifiers) -> Result<KeyEvent, String>
         "pageup" | "pgup" => Some(Key::PageUp),
         "pagedown" | "pgdn" => Some(Key::PageDown),
         "escape" | "esc" => Some(Key::Escape),
-        "up" => Some(Key::Up),
-        "down" => Some(Key::Down),
-        "left" => Some(Key::Left),
-        "right" => Some(Key::Right),
+        "up" | "arrow_up" | "arrowup" => Some(Key::Up),
+        "down" | "arrow_down" | "arrowdown" => Some(Key::Down),
+        "left" | "arrow_left" | "arrowleft" => Some(Key::Left),
+        "right" | "arrow_right" | "arrowright" => Some(Key::Right),
         "space" | " " => Some(Key::Text(" ".into())),
         _ => name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=24).contains(n)).map(Key::Function),
     };

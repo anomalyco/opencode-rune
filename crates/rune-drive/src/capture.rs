@@ -17,7 +17,7 @@ impl Pixels {
     /// so the request gets an error and the app keeps serving.
     pub(crate) fn new() -> Result<Pixels, String> {
         let gpu = Gpu::try_new(Gpu::instance(), None).map_err(|error| format!("ui.captureImage: no GPU to render with: {error}"))?;
-        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let renderer = Renderer::try_new(&gpu.device, OFFSCREEN_FORMAT).map_err(|error| format!("ui.captureImage: cannot make a renderer: {error}"))?;
         Ok(Pixels { gpu, renderer, target: None })
     }
 

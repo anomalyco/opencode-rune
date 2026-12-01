@@ -111,7 +111,7 @@ impl Host {
         while let Some(current) = msg.take() {
             match current {
                 Msg::Wake => {
-                    pending.store(false, Ordering::Release);
+                    pending.store(false, Ordering::SeqCst);
                     due = true;
                 }
                 Msg::Call(call) => {
@@ -206,6 +206,10 @@ impl Host {
         // The input's handlers, then what they queued.
         self.frame(rt);
         self.frame(rt);
+        // Held through the frames that dispatch the pointer event, so its handlers see them.
+        if matches!(request, Request::Mouse(_)) {
+            rt.physical_input(PhysicalInput::Modifiers(rune::Mods::default()));
+        }
         Ok(inspect(&rt.elements()).state())
     }
 
@@ -231,8 +235,8 @@ impl Host {
 }
 
 /// `ui.mouse`: the event at (x, y) with its modifiers held, as a window reports them before the
-/// button; a wheel notch moves content the other way to the scroll's direction (scrolling down
-/// shows what is below, so content moves up).
+/// button (`answer` releases them once the event's frames ran); a wheel notch moves content the
+/// other way to the scroll's direction (scrolling down shows what is below, so content moves up).
 fn mouse_input<S: 'static>(rt: &mut Runtime<S>, mouse: &Mouse) {
     let (x, y) = (mouse.x, mouse.y);
     let mods = keys::mods(mouse.modifiers);
@@ -257,5 +261,4 @@ fn mouse_input<S: 'static>(rt: &mut Runtime<S>, mouse: &Mouse) {
             rt.wheel_event(WheelEvent::new(dx, dy).at(x, y).mods(mods));
         }
     }
-    rt.physical_input(PhysicalInput::Modifiers(rune::Mods::default()));
 }
