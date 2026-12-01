@@ -418,6 +418,11 @@ pub fn run_native() {
         #[cfg(feature = "office")]
         office::engine::set_home(engine);
     }
+    // Drive's run has no window: none of a window launch's platform hooks (the Mac app's launch,
+    // the notification identity, the GPU warm-up, the app icon) apply.
+    if drive {
+        return launch::drive::run();
+    }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
     telemetry::startup("launch.gpu", rune::prewarm_gpu);
@@ -427,9 +432,6 @@ pub fn run_native() {
     // (p50, visible desktop), for a hand-over ~50 ms sooner that nobody sees.
     telemetry::startup("launch.icon", launch::apply_app_icon);
     let diagnostics = diagnostics::Diagnostics::default();
-    if drive {
-        return launch::drive::run();
-    }
     if !headless() {
         launch::defer();
         rune::marks::mark("windows.launch");
