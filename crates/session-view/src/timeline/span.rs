@@ -354,6 +354,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
         out.push(RowSpec { key: format!("u-{}", item.id), content: RowContent::Pending { id: item.id.clone(), pending_key, above, below, top, fold: fold(&item.id) }, streaming: false, under: 0.0, divider: None });
         prev = Some(&item.text);
     }
+    dividers::pair_switches(t, &mut out);
     dividers::stack(t, &mut out);
     rhythm::space(t, &mut out);
     out
