@@ -204,71 +204,93 @@ fn activity_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, a: &activity::Acti
     for ns in &a.chips {
         r = r.child(crate::tools::codemode::namespace_chip(p, ns));
     }
-    let has_tail = !a.others.is_empty() || !a.other_chips.is_empty();
-    let append_tail = |mut r: El| -> El {
-        if !has_tail {
+    let append_other_chips = |mut r: El, needs_sep: bool| -> El {
+        if a.other_chips.is_empty() {
             return r;
         }
-        r = r.child(text("\u{00b7}").key("sep").font(UI).color(p.muted));
-        if !a.others.is_empty() {
-            let mut text_others = a.others.join(", ");
-            if !a.other_chips.is_empty() {
-                text_others.push(',');
-            }
-            r = r.child(text(text_others).key("others").font(UI).color(p.text).shrink().min_w(0.0).truncate_fade());
+        if needs_sep {
+            r = r.child(text("\u{00b7}").key("sep").font(UI).color(p.muted));
         }
-        if !a.other_chips.is_empty() {
-            if let Some(verb) = &a.other_chips_verb {
-                r = r.child(text(verb.clone()).key("other-chips-verb").font(UI).color(p.text));
-            }
-            for ns in &a.other_chips {
-                r = r.child(crate::tools::codemode::namespace_chip(p, ns));
-            }
+        if let Some(verb) = &a.other_chips_verb {
+            r = r.child(text(verb.clone()).key("other-chips-verb").font(UI).color(p.text));
+        }
+        for ns in &a.other_chips {
+            r = r.child(crate::tools::codemode::namespace_chip(p, ns));
         }
         r
     };
-    if a.chips.is_empty() && let Some(count) = rolling_count(s, p, key, "main", &a.main) {
-        return append_tail(r.child(count));
-    }
-    if !a.main.is_empty() && a.other_chips.is_empty() && !a.others.is_empty() {
-        let mut body = a.main.clone();
-        let sep_start = body.len();
-        body.push_str("  \u{00b7}  ");
-        let sep_end = body.len();
-        body.push_str(&a.others.join(", "));
-        return r.child(
-            text(body)
-                .key("detail")
-                .font(UI)
-                .color(p.text)
-                .spans(vec![Span::new(sep_start, sep_end).color(p.muted)])
-                .shrink()
-                .min_w(0.0)
-                .truncate_fade(),
-        );
+    // Join `lead` with any `others` into one shrinking text run so truncation cuts from the
+    // right end of `others` before squeezing the main headline (#1451).
+    let joined_detail = |lead: &str, key: &'static str| -> Option<El> {
+        let mut body = lead.to_owned();
+        let mut spans = Vec::new();
+        if !a.others.is_empty() {
+            if !body.is_empty() {
+                let sep_start = body.len();
+                body.push_str("  \u{00b7}  ");
+                let sep_end = body.len();
+                spans.push(Span::new(sep_start, sep_end).color(p.muted));
+            }
+            body.push_str(&a.others.join(", "));
+            if !a.other_chips.is_empty() {
+                body.push(',');
+            }
+        }
+        if body.is_empty() {
+            return None;
+        }
+        let mut t = text(body).key(key).font(UI).color(p.text).shrink().min_w(0.0).truncate_fade();
+        if !spans.is_empty() {
+            t = t.spans(spans);
+        }
+        Some(t)
+    };
+    if a.chips.is_empty()
+        && let Some((digits, main_rest)) = rolling_count(s, p, key, "main", &a.main)
+    {
+        let tail = joined_detail(main_rest, "unit");
+        let combined = match tail {
+            Some(t) => row().key(format!("odo-wrap-{key}-main")).center_y().shrink().min_w(0.0).child(digits).child(t),
+            None => digits,
+        };
+        return append_other_chips(r.child(combined), a.others.is_empty());
     }
     if !a.main.is_empty() {
-        r = r.child(text(a.main.clone()).key("detail").font(UI).color(p.text).shrink().min_w(0.0).truncate_fade());
+        if let Some(detail) = joined_detail(&a.main, "detail") {
+            r = r.child(detail);
+        }
+        return append_other_chips(r, a.others.is_empty());
     }
-    append_tail(r)
+    if !a.others.is_empty() {
+        r = r.child(text("\u{00b7}").key("sep").font(UI).color(p.muted));
+        if let Some(others) = joined_detail("", "others") {
+            r = r.child(others);
+        }
+        return append_other_chips(r, false);
+    }
+    append_other_chips(r, true)
 }
 
-/// A group's count, as an odometer (`odometer::odometer`) keyed by the group's `key` and
-/// `slot`, so "Ran 2 commands" rolls to "Ran 3 commands" instead of snapping: `words` when they
-/// start with a number and Smooth timeline is on (`smooth_timeline` is false under reduced motion,
-/// falling back to plain tabular text).
-fn rolling_count<S: TimelineHost>(s: &S, p: &Pal, key: &str, slot: &str, words: &str) -> Option<El> {
+/// Splits a leading numeral off `words` into an odometer (`odometer::odometer_staggered`) keyed
+/// by `key` and `slot`, plus the static remainder, so "Ran 1 command" rolls only its digits
+/// while the unit words stay static. Returns `None` when `smooth_timeline` is off.
+fn rolling_count<'a, S: TimelineHost>(s: &S, p: &Pal, key: &str, slot: &str, words: &'a str) -> Option<(El, &'a str)> {
     if !s.smooth_timeline() {
         return None;
     }
-    let n = words.split_whitespace().next()?.parse::<f64>().ok()?;
-    Some(crate::odometer::odometer_staggered(format!("odo-{key}-{slot}"), words.to_owned(), n, UI, p.text))
+    let (num, rest) = match words.find(char::is_whitespace) {
+        Some(i) => (&words[..i], &words[i..]),
+        None => (words, ""),
+    };
+    let n = num.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let digits = crate::odometer::odometer_staggered(format!("odo-{key}-{slot}"), num.to_owned(), n, UI, p.text);
+    Some((digits, rest))
 }
 
 /// "Used 2 Thoughts" or "Updates" (`UsedTitle`).
 fn used_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, l: &Label) -> El {
     let words = |key: &'static str, words: &str| (!words.is_empty()).then(|| text(words.to_owned()).key(key).font(UI).color(p.muted));
-    let count = |n: usize| rolling_count(s, p, key, "count", &n.to_string()).unwrap_or_else(|| text(n.to_string()).key("count").font(UI.features("'tnum' 1")).color(p.text));
+    let count = |n: usize| rolling_count(s, p, key, "count", &n.to_string()).map(|(d, _)| d).unwrap_or_else(|| text(n.to_string()).key("count").font(UI.features("'tnum' 1")).color(p.text));
     row().key("words").gap(4.0).center_y().shrink().min_w(0.0)
         .children(words("used", &l.before))
         .children(l.count.map(count))

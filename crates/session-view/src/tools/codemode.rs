@@ -456,7 +456,7 @@ pub fn codemode_search_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) 
         let marker = "__OPENCODE_LOADED_TOOLS__";
         let template = opencode_i18n::t!("ui.timeline.codemode.loadedTools", name = marker);
         let (before, after) = template.split_once(marker).unwrap_or(("Loaded", "tools"));
-        let item = loaded_item(s, p, before.trim(), &[(ns.to_owned(), d.busy())], Some(after.trim()).filter(|a| !a.is_empty()));
+        let item = loaded_item(s, p, before.trim(), &[(ns, d.busy(), None)], Some(after.trim()).filter(|a| !a.is_empty()));
         let row_el = match repeat {
             Some(b) => row().key(format!("tool-{}", c.id)).w_full().min_h(28.0).gap(6.0).center_y().child(item.shrink().min_w(0.0)).child(b),
             None => item.key(format!("tool-{}", c.id)),

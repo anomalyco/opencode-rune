@@ -269,7 +269,7 @@ pub(super) fn top_of(row: &mut RowContent) -> Option<&mut f32> {
     }
 }
 
-/// Extra bottom tail room past the 36 pt Working lane: constant `0.0` under any agent output
+/// Extra bottom tail room past `working::LANE`: constant `0.0` under any agent output
 /// (lines and prose alike) so Working never bobs up and down as tools and prose alternate;
 /// `L - S` only right under a prompt before the turn's first output arrives.
 pub(super) fn tail_extra(t: &Transcript, rows: &[RowSpec]) -> f32 {

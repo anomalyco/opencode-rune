@@ -299,11 +299,12 @@ pub fn row<S: TimelineHost>(s: &S, p: &Pal, session: &str, live: bool, words: &'
         .child(inner)
 }
 
-/// Desktop's Working lane under a turn (`h-9 pt-3`): its row is the bottom 24 of 36.
-/// Official's `StatusLane` (`timeline-next.css:523-541`) lays the 16 pt label flush at its top
+/// Desktop's Working lane under a turn: sits `S` (16 pt) below a card or code block, ~`M` (19–22 pt)
+/// below prose or activity rows, and `L` (32 pt, with `tail_extra = L - S`) below a prompt.
+/// Official's `StatusLane` (`timeline-next.css:586-605`) lays the 16 pt label flush at its top
 /// gap without the extra 4 pt centering of a 24 pt box (`LANE_TEXT_TOP`).
-pub const LANE_PAD: f32 = 12.0;
-pub const LANE_TEXT_TOP: f32 = 11.0;
+pub const LANE_PAD: f32 = 17.0;
+pub const LANE_TEXT_TOP: f32 = 16.0;
 pub const H: f32 = 24.0;
 pub const LANE: f32 = LANE_PAD + H;
 /// The status line's height (`--line-height-compact`).

@@ -478,11 +478,12 @@ pub fn timeline_row_builds() -> usize {
     ROW_BUILDS.get()
 }
 
-/// Desktop's `tailSize`, the room under the timeline's last row (`virtualizer.tsx:156-160`, its
-/// `paddingEnd`): 36 pt Working lane, 14 pt gap, 32 pt activity pill (44 on touch) and 10 pt
-/// composer gap. The run's turn's tail (`tail::turn_tail`) holds the Working lane, and
-/// activity pills float inside the rest so they never push rows above or double-count the lane.
-const TAIL: f32 = 92.0;
+/// Room below the Working lane under the timeline's last row (`virtualizer.tsx:156-160`,
+/// `paddingEnd` minus the lane): 14 pt gap, 32 pt activity pill (44 on touch), and 10 pt
+/// composer gap. The run's turn's tail (`tail::turn_tail`) holds `working::LANE`, and
+/// activity pills float inside this room so changing `working::LANE` never steals from the gap.
+const TAIL_BELOW_LANE: f32 = 56.0;
+const TAIL_BELOW_LANE_TOUCH: f32 = 68.0;
 
 /// The timeline, running down to the composer under the pills' `lane` (`jump::over`): at its end
 /// its last row stands over the lane, clear of the fade into the composer. A session `header`
@@ -511,7 +512,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         .pt(crate::style::timeline_top())
         // Constant: Working's clearance over the activity pill lives in the run's turn's tail
         // (`RowContent::TurnTail`), which glides, so the room under the timeline never snaps.
-        .pb(((if crate::style::hover_none() { 104.0 } else { TAIL }) - crate::working::LANE).max(fade_floor))
+        .pb((if crate::style::hover_none() { TAIL_BELOW_LANE_TOUCH } else { TAIL_BELOW_LANE }).max(fade_floor))
         // One selection across the whole timeline, as a page's: a drag runs from a prompt
         // through tools and replies, Cmd+A takes every message, and Shift+Arrow / Home / End
         // extend it (Rune's `selection_extend_key`, as a browser's page). No caret browsing: a
