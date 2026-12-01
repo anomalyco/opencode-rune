@@ -301,7 +301,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         let close_at = buf.len();
         buf.push(')');
         spans.push(rune::Span::new(close_at, buf.len()).color(p.faint));
-        words = words.child(
+        words = words.child(crate::style::align_baseline(
             readable(
                 p,
                 text(buf)
@@ -314,7 +314,9 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
             )
             .shrink()
             .min_w(0.0),
-        );
+            UI,
+            CHIP_FONT,
+        ));
     }
     if let Some(badge) = repeat_badge(p, repeat) {
         words = words.child(badge);

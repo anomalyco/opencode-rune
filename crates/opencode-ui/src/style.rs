@@ -34,6 +34,24 @@ pub const CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0);
 /// command, Execute's calls.
 pub const TOOL_CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
+/// Vertical offset in points that places single-line `font` onto `reference`'s baseline inside a
+/// `center_y()` row, matching CSS `align-items: baseline`
+/// (`packages/session-ui/src/components/basic-tool.css:74`, `shell-submessage.css:5`).
+pub fn baseline_shift(reference: TextStyle, font: TextStyle) -> f32 {
+    let split = |s: TextStyle| {
+        let (a, d) = rune::text::primary_extents(s).unwrap_or((0.8, 0.2));
+        (a - d.abs()) * s.size
+    };
+    (split(reference) - split(font)) * 0.5
+}
+
+/// Shifts a single-line text element in `font` vertically onto `reference`'s baseline within a
+/// `center_y()` row without changing the row's layout height.
+pub fn align_baseline(el: El, reference: TextStyle, font: TextStyle) -> El {
+    let dy = baseline_shift(reference, font);
+    if dy.abs() < 0.01 { el } else { el.mt(dy).mb(-dy) }
+}
+
 /// `--container-session`: 744 including 24 px padding on each side.
 pub const CONTENT_W: f32 = 696.0;
 
