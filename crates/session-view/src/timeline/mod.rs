@@ -260,8 +260,8 @@ impl RowSpec {
                         });
                     }
                 }
-                // A live thought group (`Thinking`) reads the turn's working state every build.
-                RowContent::Turn { start, end, block, live, shimmers, pt, .. } if (self.key.starts_with("c-") || self.key.starts_with("th-")) && !*shimmers => {
+                // Live thoughts and expanded standalone thoughts (async math/diagrams) stay unmemoized.
+                RowContent::Turn { start, end, block, live, shimmers, pt, .. } if !*shimmers && (self.key.starts_with("c-") || self.key.strip_prefix("th-").is_some_and(|r| !s.expanded().contains(&format!("r-{r}")))) => {
                     let open = s.expanded().contains(&self.key);
                     let fold = crate::disclosure::fold(k).duration.to_bits();
                     let feather = k.get(&crate::disclosure::FOLD_FEATHER).to_bits();
@@ -723,7 +723,7 @@ pub fn turn_rows(out: &mut Vec<RowSpec>, steps: &[Entry], start: usize, end: usi
         let tool = !matches!(b, Block::Text { .. });
         let pt = part_gap(prev, tool);
         let shimmers = match &b {
-            Block::Thought { live: true, .. } => true,
+            Block::Thought { live: thinking, steps, .. } => *thinking || (live && steps.iter().any(|st| matches!(st, Step::Thought { secs: None, .. }))),
             Block::Group { steps, .. } => {
                 live && !steps.is_empty()
                     && steps.iter().all(|st| matches!(st, Step::Thought { .. }))

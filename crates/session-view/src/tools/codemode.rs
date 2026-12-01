@@ -94,9 +94,7 @@ fn script_summary(metadata: &Value, status: &ToolStatus) -> Option<String> {
     {
         return Some(opencode_i18n::t!("ui.timeline.script.backgrounded").to_owned());
     }
-    let Some(raw) = metadata["toolCalls"].as_array() else {
-        return None;
-    };
+    let raw = metadata["toolCalls"].as_array()?;
     let total = raw.len();
     if total == 0 {
         return None;
