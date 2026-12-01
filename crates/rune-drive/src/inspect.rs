@@ -4,7 +4,7 @@
 //! role), in tree order, numbered from 1. `ui.state` lists the interactive ones with the same
 //! numbers, so a semantic node's `element` is a `ui.click` target.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::ElementInfo;
 use serde_json::{Map, Value, json};
@@ -51,20 +51,10 @@ pub(crate) fn inspect(elements: &[ElementInfo]) -> Inspected {
     let editing = shown.iter().any(|e| e.edit_range.is_some() || (e.focused && editor(e)));
     let texts = shown.iter().filter_map(|e| e.text.as_deref().map(plain).filter(|t| !t.trim().is_empty())).collect();
     let named: Vec<&ElementInfo> = shown.into_iter().filter(|e| e.key.is_some() || label(e).is_some() || !matches!(e.role, "" | "group" | "none" | "generic")).collect();
-    let mut keys: HashMap<&str, usize> = HashMap::new();
-    for e in &named {
-        if let Some(key) = e.key.as_deref() {
-            *keys.entry(key).or_default() += 1;
-        }
-    }
+    let ids = ids(elements, &named);
     let mut by_path: HashMap<&str, String> = HashMap::new();
     let mut nodes = Vec::with_capacity(named.len());
-    for (i, e) in named.iter().enumerate() {
-        let id = match e.key.as_deref() {
-            Some(key) if !key.is_empty() && keys.get(key) == Some(&1) => key.to_owned(),
-            _ if !e.path.is_empty() => e.path.clone(),
-            _ => format!("element-{}", i + 1),
-        };
+    for (i, (e, id)) in named.iter().zip(ids).enumerate() {
         let mut parent = None;
         let mut path = e.path.as_str();
         while let Some((up, _)) = path.rsplit_once('/') {
@@ -92,6 +82,61 @@ pub(crate) fn inspect(elements: &[ElementInfo]) -> Inspected {
         });
     }
     Inspected { nodes, editing, texts }
+}
+
+/// Each node's semantic id, unique in the snapshot: its key while no other node has it, else
+/// `<nearest uniquely keyed ancestor>/<key>` (steady while the rest of the tree changes), else its
+/// path; a clash left over gets `#2`, `#3`, … in tree order.
+fn ids(elements: &[ElementInfo], named: &[&ElementInfo]) -> Vec<String> {
+    let mut keys: HashMap<&str, usize> = HashMap::new();
+    for key in named.iter().filter_map(|e| e.key.as_deref()).filter(|k| !k.is_empty()) {
+        *keys.entry(key).or_default() += 1;
+    }
+    let unique = |key: &str| keys.get(key) == Some(&1);
+    let key_at: HashMap<&str, &str> = elements.iter().filter_map(|e| Some((e.path.as_str(), e.key.as_deref()?))).collect();
+    let scoped = |e: &ElementInfo, key: &str| {
+        let mut path = e.path.as_str();
+        while let Some((up, _)) = path.rsplit_once('/') {
+            if let Some(owner) = key_at.get(up).filter(|k| unique(k)) {
+                return Some(format!("{owner}/{key}"));
+            }
+            path = up;
+        }
+        None
+    };
+    let candidates: Vec<String> = named
+        .iter()
+        .enumerate()
+        .map(|(i, e)| match e.key.as_deref().filter(|k| !k.is_empty()) {
+            Some(key) if unique(key) => key.to_owned(),
+            Some(key) => scoped(e, key).unwrap_or_else(|| e.path.clone()),
+            None if !e.path.is_empty() => e.path.clone(),
+            None => format!("element-{}", i + 1),
+        })
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for id in &candidates {
+        *counts.entry(id.as_str()).or_default() += 1;
+    }
+    // Two keyed siblings under one owner share a scoped id: both take their paths instead.
+    let preferred: Vec<String> = candidates
+        .iter()
+        .zip(named)
+        .map(|(id, e)| if counts.get(id.as_str()) > Some(&1) && e.key.is_some() && !e.path.is_empty() { e.path.clone() } else { id.clone() })
+        .collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    preferred
+        .into_iter()
+        .map(|id| {
+            let mut unique = id.clone();
+            let mut n = 2;
+            while !taken.insert(unique.clone()) {
+                unique = format!("{id}#{n}");
+                n += 1;
+            }
+            unique
+        })
+        .collect()
 }
 
 fn editor(e: &ElementInfo) -> bool {
