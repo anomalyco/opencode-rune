@@ -443,6 +443,10 @@ fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_h
 
 fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx) {
     // `pinned-area.tsx:546-562` (opencode#66576, opencode#67499): Rename, PinMenuItems, Mark read/unread, ---, Copy >, Export…, ---, Close tab.
+    crate::session_menu::hydrate(s);
+    let target = Target::on(&r.server, &r.session_id, Spot::Row);
+    let (server, id) = (r.server.clone(), r.session_id.clone());
+    let pin = r.clone();
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
     let (server, id) = (r.server.clone(), r.session_id.clone());
     let pin = r.clone();
