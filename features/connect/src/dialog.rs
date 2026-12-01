@@ -512,7 +512,7 @@ fn connect_transition(d: &Dialog, p: &Provider, step: &Step, (next, effects): co
     // A sign-in with a preset default model selects it and closes instead of opening the Models step
     // (`packages/app/src/providers/connect/dialog-machine.ts:758-767`, `opencode#67447`).
     if let Some(choice) = catalog.as_ref().and_then(|c| c.sign_in_model.clone()) {
-        let done = Dialog { completed: true, closed: true, ..moved };
+        let done = Dialog { completed: true, provider: Some(Provider { closed: true, ..moved_p }), ..moved };
         return (
             done,
             [
