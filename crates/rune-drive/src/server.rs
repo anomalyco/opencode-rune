@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Sender, SyncSender};
 
 use serde_json::Value;
 use tungstenite::Message;
+use tungstenite::handshake::server::{ErrorResponse, Request as Upgrade, Response};
 
 use crate::protocol::{self, Envelope, Request};
 
@@ -49,7 +50,7 @@ pub(crate) fn listen(addr: SocketAddr, tx: Sender<Msg>, version: String) -> std:
 }
 
 fn serve(stream: TcpStream, tx: &Sender<Msg>, version: &str) {
-    let Ok(mut socket) = tungstenite::accept(stream) else { return };
+    let Ok(mut socket) = tungstenite::accept_hdr(stream, no_browsers) else { return };
     loop {
         let input = match socket.read() {
             Ok(Message::Text(text)) => text.to_string(),
@@ -63,6 +64,18 @@ fn serve(stream: TcpStream, tx: &Sender<Msg>, version: &str) {
             return;
         }
     }
+}
+
+/// A browser sends `Origin` with every WebSocket upgrade and Drive's client sends none: refusing
+/// it keeps a web page the person has open from driving the app through the loopback port.
+#[allow(clippy::result_large_err)]
+fn no_browsers(request: &Upgrade, response: Response) -> Result<Response, ErrorResponse> {
+    if !request.headers().contains_key(tungstenite::http::header::ORIGIN) {
+        return Ok(response);
+    }
+    let mut refused = ErrorResponse::new(Some("cross-origin WebSocket upgrades are refused".to_owned()));
+    *refused.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+    Err(refused)
 }
 
 fn respond(input: &str, tx: &Sender<Msg>, version: &str) -> Option<Value> {

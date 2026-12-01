@@ -18,8 +18,10 @@
 //! let env = rune::Env::new(drive.manifest().dark, drive.manifest().scale);
 //! let mut rt = rune::Runtime::new((), view, drive.manifest().size, env);
 //! rt.set_live_waker(drive.waker());
-//! drive.run(rt, |_| {});
+//! drive.run(rt, rune_drive::TurnScope::none(), |_| {});
 //! ```
+
+#![forbid(unsafe_code)]
 
 mod capture;
 mod host;
@@ -29,5 +31,5 @@ mod manifest;
 mod protocol;
 mod server;
 
-pub use host::Drive;
+pub use host::{Drive, TurnScope};
 pub use manifest::Manifest;

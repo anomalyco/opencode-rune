@@ -13,10 +13,12 @@ pub(crate) struct Pixels {
 }
 
 impl Pixels {
-    pub(crate) fn new() -> Pixels {
-        let gpu = Gpu::headless();
+    /// Fails, rather than panicking, when no GPU adapter (or software rasterizer) is available,
+    /// so the request gets an error and the app keeps serving.
+    pub(crate) fn new() -> Result<Pixels, String> {
+        let gpu = Gpu::try_new(Gpu::instance(), None).map_err(|error| format!("ui.captureImage: no GPU to render with: {error}"))?;
         let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        Pixels { gpu, renderer, target: None }
+        Ok(Pixels { gpu, renderer, target: None })
     }
 
     /// The current frame as `Frontend.CapturedImageFrame`.
@@ -44,6 +46,7 @@ fn encode(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
     encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(rgba).map_err(|e| e.to_string())?;
