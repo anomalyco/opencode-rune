@@ -63,7 +63,7 @@ pub fn namespace_chip(p: &Pal, name: &str) -> El {
         // and lay out the 1 pt border outside the 5 pt horizontal padding (`timeline-next.css:713-726`).
         .border(1.0, p.border.alpha(p.border.a * 0.7))
         .border_layout()
-        .child(crate::style::align_baseline(text(name.to_owned()).font(CHIP_FONT).color(p.text), UI, CHIP_FONT))
+        .child(text(name.to_owned()).font(CHIP_FONT).color(p.text))
 }
 
 /// Unflattened `Script` row (`ScriptTool`, `timeline-next/tools/script.tsx`), used for 0-call
@@ -270,7 +270,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     };
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(title);
     if split_tool_namespace(c.name).is_some() {
-        words = words.child(namespace_chip(p, c.name));
+        words = words.child(crate::style::align_baseline(namespace_chip(p, c.name), UI, CHIP_FONT));
     }
     if !entries.is_empty() && !(expandable && d.open()) {
         // Build the entire `(k1: v1, k2: v2, ...)` preview as one styled text run so earlier

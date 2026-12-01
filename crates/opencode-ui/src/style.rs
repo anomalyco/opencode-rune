@@ -34,16 +34,36 @@ pub const CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0);
 /// command, Execute's calls.
 pub const TOOL_CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
+/// Cached primary-font `(ascent, descent)` per em, reset when Rune's font epoch changes so
+/// per-frame callers (live tools, notices, event rows) avoid repeated fontique queries.
+fn cached_extents(s: TextStyle) -> (f32, f32) {
+    type Key = (rune::Family, u32, bool);
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, std::collections::HashMap<Key, (f32, f32)>)> =
+            std::cell::RefCell::new((0, std::collections::HashMap::new()));
+    }
+    let epoch = rune::text::font_epoch();
+    let key = (s.family, s.weight.to_bits(), s.italic);
+    CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != epoch {
+            guard.0 = epoch;
+            guard.1.clear();
+        }
+        *guard.1.entry(key).or_insert_with(|| rune::text::primary_extents(s).unwrap_or((0.8, 0.2)))
+    })
+}
+
 /// Vertical offset in points that places single-line `font` onto `reference`'s baseline inside a
 /// `center_y()` row, matching CSS `align-items: baseline`
-/// (`packages/session-ui/src/components/basic-tool.css:74`, `shell-submessage.css:5`).
+/// (`packages/session-ui/src/components/basic-tool.css:79`, `shell-submessage.css:5`).
 ///
-/// Mirrors Parley's quantized line metrics (`rune-text/src/layout/inline_fit.rs`): ascent and
-/// descent are rounded at the effective display scale and top half-leading is floored.
+/// Mirrors Parley's quantized `BoxMetrics::from_font` (`rune-text/src/layout/inline_fit.rs`):
+/// ascent and descent are rounded at the effective display scale and top half-leading is floored.
 pub fn baseline_shift(reference: TextStyle, font: TextStyle) -> f32 {
     let scale = crate::scroller::device_scale().max(1e-3);
     let from_center = |s: TextStyle| {
-        let (a, d) = rune::text::primary_extents(s).unwrap_or((0.8, 0.2));
+        let (a, d) = cached_extents(s);
         let asc = (a * s.size * scale).round();
         let desc = (d.abs() * s.size * scale).round();
         let line = s.line_px() * scale;

@@ -258,10 +258,9 @@ pub(crate) fn output_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &st
     }
     let name_font = if flat { UI.lh(20.0) } else { TOOL_CODE };
     let name_color = if flat { p.muted } else { p.text };
-    let args_el = text(opencode_i18n::plural!("ui.tool.execute.lines", lines)).key("args").font(TOOL_CODE).color(p.muted).group_color(p.text);
     line = line
         .child(text(opencode_i18n::t!("ui.tool.execute.output")).key("name").font(name_font).color(name_color))
-        .child(if flat { crate::style::align_baseline(args_el, name_font, TOOL_CODE) } else { args_el });
+        .child(text(opencode_i18n::plural!("ui.tool.execute.lines", lines)).key("args").font(TOOL_CODE).color(p.muted).group_color(p.text));
     let c = col().key(if flat { format!("script-output-{id}") } else { "output-item".into() }).w_full().child(line);
     if open {
         c.child(crate::disclosure::reveal(
