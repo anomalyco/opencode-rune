@@ -546,20 +546,18 @@ fn open_group_menu(s: &mut App, key: &str, at: rune::PopupAnchor, tx: &mut Tx) {
 /// Builds a `drag::Event::Move` in the list's zoomed view-point coordinate space
 /// (`packages/app/src/shell/titlebar/tab-groups-ui.tsx`: `moveEvent.clientY - listRect.top`).
 /// `d.start_y` is element-local (`0..h`), whereas `on_layout_tx` rects and `d.window_point()`
-/// share zoomed view points, so the press origin in view points is `d.window_point()[1] - d.dy`.
+/// share zoomed view points; `drag::step` computes `content_y = y - list_top` and compensates
+/// `offset_y` for pre-slop and mid-drag scrolls via `press_top - list_top`.
 fn drag_move(s: &App, d: &Drag, now: f64) -> drag::Event {
     let pt = d.window_point();
-    let needs_geom = tg::state(s).drag.needs_geometry(d.dx, d.dy);
-    let (geometry, list_top) = if needs_geom {
-        measure_geometry(s)
+    let (geometry, list_top) = if tg::state(s).drag.needs_geometry(d.dx, d.dy) {
+        let geom = measure_geometry(s);
+        let top = geom.as_ref().map(|g| g.list_top);
+        (geom, top)
     } else {
         (None, current_list_top(s))
     };
-    let grab = match (needs_geom, list_top) {
-        (true, Some(top)) => pt[1] - d.dy - top,
-        _ => 0.0,
-    };
-    drag::Event::Move { x: pt[0], dx: d.dx, dy: d.dy, grab, list_top, geometry, now }
+    drag::Event::Move { x: pt[0], y: pt[1], dx: d.dx, dy: d.dy, list_top, geometry, now }
 }
 
 fn current_list_top(s: &App) -> Option<f32> {
@@ -575,6 +573,7 @@ fn header_drag(s: &mut App, key: &str, d: &mut Drag, tx: &mut Tx) {
         Phase::Down => drag::Event::Down {
             source: drag::Source::Group { group_key: key.to_owned() },
             touch: session_view::style::touch_controls(),
+            list_top: current_list_top(s),
         },
         Phase::Move => drag_move(s, d, now),
         Phase::Up if d.cancelled() => drag::Event::Cancel,
@@ -609,6 +608,7 @@ fn tab_drag(
         Phase::Down => drag::Event::Down {
             source: drag::Source::Tab { tab_key: tkey.to_owned(), group_key, manual_id },
             touch: session_view::style::touch_controls(),
+            list_top: current_list_top(s),
         },
         Phase::Move => drag_move(s, d, now),
         Phase::Up if d.cancelled() => drag::Event::Cancel,
@@ -617,11 +617,11 @@ fn tab_drag(
     tg::drag_step(s, event, tx);
 }
 
-fn measure_geometry(s: &App) -> (Option<drag::Geometry>, Option<f32>) {
+fn measure_geometry(s: &App) -> Option<drag::Geometry> {
     let items = tg::metas(s);
-    let Some(groups) = tg::groups(s, &items) else { return (None, None) };
+    let Some(groups) = tg::groups(s, &items) else { return None };
     let rects = s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow();
-    let Some(list_rect) = rects.get("list").copied() else { return (None, None) };
+    let list_rect = rects.get("list").copied()?;
     let top = list_rect[1];
     let mut blocks = Vec::new();
     let mut rows = Vec::new();
@@ -677,15 +677,14 @@ fn measure_geometry(s: &App) -> (Option<drag::Geometry>, Option<f32>) {
         }
     }
     let next_color = tg::model::next_manual_color(&tg::state(s).doc.manual_groups);
-    let geom = drag::Geometry {
+    Some(drag::Geometry {
         list_left: list_rect[0],
         list_top: top,
         freeform: tg::effective_mode(s) == Mode::None,
         next_color: Some(next_color),
         blocks,
         rows,
-    };
-    (Some(geom), Some(top))
+    })
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
