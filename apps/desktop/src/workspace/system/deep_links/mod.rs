@@ -200,9 +200,9 @@ fn advance_confirm(attempt: u64, mut queued: Vec<Queued>) -> DeepLinkConfirm {
 
 /// Per-window explicit state machine for sequential cross-server session deep-link lookups
 /// (`openSession`, `packages/app/src/shell/deep-links/deep-links.tsx:97-116`, `opencode#64180`).
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct SessionLookups {
+pub(crate) struct SessionLookups {
+    #[cfg(not(target_arch = "wasm32"))]
     state: LookupState,
 }
 
@@ -217,8 +217,7 @@ enum LookupState {
     },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-static LOOKUPS: opencode_kernel::Slot<SessionLookups> = opencode_kernel::Slot::new();
+pub(crate) static LOOKUPS: opencode_kernel::Slot<SessionLookups> = opencode_kernel::Slot::new();
 
 /// `App::on_open_url`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -336,15 +335,17 @@ fn open_session(s: &mut App, session_id: String, tx: &mut Tx) -> bool {
         s.open(&session_id, tx);
         return true;
     }
-    let state = &mut s.kernel.slots.get_mut(&LOOKUPS).state;
-    match state {
+    let start_probe = match &mut s.kernel.slots.get_mut(&LOOKUPS).state {
         LookupState::Probing { queued, .. } => {
             queued.push_back(session_id);
+            None
         }
-        LookupState::Idle => {
-            let rx = spawn_session_probe(s, session_id);
-            *state = LookupState::Probing { rx, queued: std::collections::VecDeque::new() };
-        }
+        LookupState::Idle => Some(session_id),
+    };
+    if let Some(id) = start_probe {
+        let rx = spawn_session_probe(s, id);
+        s.kernel.slots.get_mut(&LOOKUPS).state =
+            LookupState::Probing { rx, queued: std::collections::VecDeque::new() };
     }
     false
 }
@@ -372,7 +373,7 @@ fn spawn_session_probe(
     }
     let waker = (*s.waker).clone();
     let (send, recv) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let _ = rune::task::spawn("deep-link-session", move || {
         let path = format!("/api/session/{session_id}");
         let mut found = None;
         for (key, server) in candidates {
@@ -386,7 +387,7 @@ fn spawn_session_probe(
         }
         let _ = send.send(found);
         if let Some(w) = waker {
-            w.wake();
+            w();
         }
     });
     recv
@@ -403,18 +404,12 @@ fn poll_session_lookups(s: &mut App, tx: &mut Tx) -> bool {
         },
     };
     let Some(result) = done else { return false };
-    let next_id = match &mut s.kernel.slots.get_mut(&LOOKUPS).state {
-        LookupState::Probing { queued, .. } => queued.pop_front(),
+    let next = match &mut s.kernel.slots.get_mut(&LOOKUPS).state {
+        LookupState::Probing { queued, .. } => queued.pop_front().map(|id| (id, std::mem::take(queued))),
         LookupState::Idle => None,
     };
-    let next_state = match next_id {
-        Some(id) => {
-            let queued = match std::mem::take(&mut s.kernel.slots.get_mut(&LOOKUPS).state) {
-                LookupState::Probing { queued, .. } => queued,
-                LookupState::Idle => std::collections::VecDeque::new(),
-            };
-            LookupState::Probing { rx: spawn_session_probe(s, id), queued }
-        }
+    let next_state = match next {
+        Some((id, queued)) => LookupState::Probing { rx: spawn_session_probe(s, id), queued },
         None => LookupState::Idle,
     };
     s.kernel.slots.get_mut(&LOOKUPS).state = next_state;
