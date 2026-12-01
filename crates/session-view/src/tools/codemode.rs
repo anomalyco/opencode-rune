@@ -63,7 +63,7 @@ pub fn namespace_chip(p: &Pal, name: &str) -> El {
         // and lay out the 1 pt border outside the 5 pt horizontal padding (`timeline-next.css:713-726`).
         .border(1.0, p.border.alpha(p.border.a * 0.7))
         .border_layout()
-        .child(text(name.to_owned()).font(CHIP_FONT).color(p.text))
+        .child(crate::style::align_baseline(text(name.to_owned()).font(CHIP_FONT).color(p.text), UI, CHIP_FONT))
 }
 
 /// Unflattened `Script` row (`ScriptTool`, `timeline-next/tools/script.tsx`), used for 0-call

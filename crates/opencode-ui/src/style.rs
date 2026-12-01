@@ -37,12 +37,20 @@ pub const TOOL_CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tra
 /// Vertical offset in points that places single-line `font` onto `reference`'s baseline inside a
 /// `center_y()` row, matching CSS `align-items: baseline`
 /// (`packages/session-ui/src/components/basic-tool.css:74`, `shell-submessage.css:5`).
+///
+/// Mirrors Parley's quantized line metrics (`rune-text/src/layout/inline_fit.rs`): ascent and
+/// descent are rounded at the effective display scale and top half-leading is floored.
 pub fn baseline_shift(reference: TextStyle, font: TextStyle) -> f32 {
-    let split = |s: TextStyle| {
+    let scale = crate::scroller::device_scale().max(1e-3);
+    let from_center = |s: TextStyle| {
         let (a, d) = rune::text::primary_extents(s).unwrap_or((0.8, 0.2));
-        (a - d.abs()) * s.size
+        let asc = (a * s.size * scale).round();
+        let desc = (d.abs() * s.size * scale).round();
+        let line = s.line_px() * scale;
+        let over = asc + ((line - asc - desc) * 0.5).floor();
+        over - line * 0.5
     };
-    (split(reference) - split(font)) * 0.5
+    (from_center(reference) - from_center(font)) / scale
 }
 
 /// Shifts a single-line text element in `font` vertically onto `reference`'s baseline within a
