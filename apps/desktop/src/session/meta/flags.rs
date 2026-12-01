@@ -3,8 +3,8 @@
 //!
 //! Explicit per-`(server, canonical_dir)` state machine:
 //! `Idle -> Pending -> Loaded(map) | Retry { at_ms, attempt, previous }`, plus `Dormant(map)`
-//! after `location.shutdown` (kept until `config.updated` or an explicit sync, never woken by
-//! reconnect). Directory keys normalize Windows separators/drive-letter case and alias requested
+//! after `location.shutdown` (kept until `config.updated` or an explicit sync, i.e. opening the
+//! location again from elsewhere; never woken by reconnect or by staying on it). Directory keys normalize Windows separators/drive-letter case and alias requested
 //! paths to the server-returned canonical `location.directory`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -29,8 +29,8 @@ enum FlagEntry {
         previous: Option<BTreeMap<String, bool>>,
     },
     Loaded(BTreeMap<String, bool>),
-    /// Invalidated by `location.shutdown`; keeps last values without refetching on reconnect.
-    Dormant(BTreeMap<String, bool>),
+    /// Invalidated by `location.shutdown`; keeps last values (if any) without refetching on reconnect.
+    Dormant(Option<BTreeMap<String, bool>>),
     /// Transient transport/5xx/location error; retries with bounded exponential backoff.
     Retry {
         at_ms: i64,
@@ -42,7 +42,8 @@ enum FlagEntry {
 impl FlagEntry {
     fn map(&self) -> Option<&BTreeMap<String, bool>> {
         match self {
-            FlagEntry::Loaded(m) | FlagEntry::Dormant(m) => Some(m),
+            FlagEntry::Loaded(m) => Some(m),
+            FlagEntry::Dormant(m) => m.as_ref(),
             FlagEntry::Pending { previous, .. } | FlagEntry::Retry { previous, .. } => previous.as_ref(),
             FlagEntry::Idle => None,
         }
@@ -50,8 +51,8 @@ impl FlagEntry {
 
     fn take_previous(self) -> Option<BTreeMap<String, bool>> {
         match self {
-            FlagEntry::Loaded(m) | FlagEntry::Dormant(m) => Some(m),
-            FlagEntry::Pending { previous, .. } | FlagEntry::Retry { previous, .. } => previous,
+            FlagEntry::Loaded(m) => Some(m),
+            FlagEntry::Pending { previous, .. } | FlagEntry::Retry { previous, .. } | FlagEntry::Dormant(previous) => previous,
             FlagEntry::Idle => None,
         }
     }
@@ -70,6 +71,10 @@ pub(crate) struct LocationFlags {
     aliases: HashMap<(ServerKey, String), String>,
     /// Preserves raw directory string to send back to the server on refresh.
     raw_dirs: HashMap<Key, String>,
+    /// The location each server's window last ensured, so reopening a dormant one wakes it.
+    shown: HashMap<ServerKey, Key>,
+    /// Wall-clock ms of the retry wake already armed, so polls don't re-push it.
+    armed_retry_ms: Option<i64>,
 }
 
 impl LocationFlags {
@@ -79,6 +84,23 @@ impl LocationFlags {
         };
         let canonical = self.aliases.get(&(server.clone(), norm.clone())).cloned().unwrap_or(norm);
         Key { server: server.clone(), directory: Some(canonical) }
+    }
+
+    fn next_retry_ms(&self) -> Option<i64> {
+        self.entries
+            .values()
+            .filter_map(|e| match e {
+                FlagEntry::Retry { at_ms, .. } => Some(*at_ms),
+                _ => None,
+            })
+            .min()
+    }
+
+    fn refresh(&mut self, key: Key) -> Effect {
+        let previous = self.entries.remove(&key).and_then(FlagEntry::take_previous);
+        let fetch_dir = self.raw_dirs.get(&key).cloned().or_else(|| key.directory.clone());
+        self.entries.insert(key, FlagEntry::Pending { attempt: 0, previous });
+        Effect::Fetch(fetch_dir)
     }
 }
 
@@ -103,9 +125,12 @@ fn step(state: &mut LocationFlags, event: Event) -> Vec<Effect> {
     match event {
         Event::Ensure { server, raw_dir, now_ms } => {
             let key = state.resolve_key(&server, raw_dir.as_deref());
+            let reopened = state.shown.get(&server) != Some(&key);
+            state.shown.insert(server, key.clone());
             let retry_attempt = match state.entries.get(&key) {
                 None | Some(FlagEntry::Idle) => Some(0),
                 Some(FlagEntry::Retry { at_ms, attempt, .. }) if now_ms >= *at_ms => Some(*attempt),
+                Some(FlagEntry::Dormant(_)) if reopened => Some(0),
                 Some(FlagEntry::Pending { .. } | FlagEntry::Loaded(_) | FlagEntry::Dormant(_) | FlagEntry::Retry { .. }) => None,
             };
             let Some(attempt) = retry_attempt else {
@@ -121,6 +146,10 @@ fn step(state: &mut LocationFlags, event: Event) -> Vec<Effect> {
         Event::Answered { server, raw_dir, outcome, now_ms } => {
             let req_norm = raw_dir.as_deref().and_then(normalize_dir);
             let req_key = state.resolve_key(&server, raw_dir.as_deref());
+            // Shut down while the fetch was in flight: stay dormant until explicitly reopened.
+            if matches!(state.entries.get(&req_key), Some(FlagEntry::Dormant(_))) {
+                return Vec::new();
+            }
             let prev_entry = state.entries.remove(&req_key);
             let (attempt, previous) = match prev_entry {
                 Some(FlagEntry::Pending { attempt, previous }) => (attempt, previous),
@@ -172,11 +201,13 @@ fn step(state: &mut LocationFlags, event: Event) -> Vec<Effect> {
         }
         Event::ConfigUpdated { server, raw_dir } => {
             if let Some(raw) = raw_dir {
+                // Only locations this window tracks; a dormant one is tracked, so it wakes.
                 let key = state.resolve_key(&server, Some(&raw));
-                let previous = state.entries.remove(&key).and_then(FlagEntry::take_previous);
-                state.raw_dirs.insert(key.clone(), raw.clone());
-                state.entries.insert(key, FlagEntry::Pending { attempt: 0, previous });
-                return vec![Effect::Fetch(Some(raw))];
+                if !state.entries.contains_key(&key) {
+                    return Vec::new();
+                }
+                state.raw_dirs.entry(key.clone()).or_insert(raw);
+                return vec![state.refresh(key)];
             }
             // Global config update: refresh every non-dormant tracked location on this server.
             let keys: Vec<Key> = state
@@ -185,27 +216,25 @@ fn step(state: &mut LocationFlags, event: Event) -> Vec<Effect> {
                 .filter(|(k, v)| k.server == server && !matches!(v, FlagEntry::Dormant(_)))
                 .map(|(k, _)| k.clone())
                 .collect();
-            let mut effects = Vec::with_capacity(keys.len());
-            for key in keys {
-                let previous = state.entries.remove(&key).and_then(FlagEntry::take_previous);
-                let fetch_dir = state.raw_dirs.get(&key).cloned().or_else(|| key.directory.clone());
-                state.entries.insert(key, FlagEntry::Pending { attempt: 0, previous });
-                effects.push(Effect::Fetch(fetch_dir));
-            }
-            effects
+            keys.into_iter().map(|key| state.refresh(key)).collect()
         }
         Event::LocationShutdown { server, raw_dir } => {
             let key = state.resolve_key(&server, Some(&raw_dir));
-            if let Some(prev) = state.entries.remove(&key).and_then(FlagEntry::take_previous) {
-                state.entries.insert(key, FlagEntry::Dormant(prev));
+            if let Some(entry) = state.entries.remove(&key) {
+                state.entries.insert(key, FlagEntry::Dormant(entry.take_previous()));
             }
             Vec::new()
         }
         Event::ServerReconnected(server) => {
-            // Reset active entries so reconnect reads fresh flags, while keeping Dormant entries
+            // Refetch active entries, keeping their last values meanwhile; Dormant entries stay
             // untouched so an evicted location is not booted again (`solid-flag.test.ts:95-113`).
-            state.entries.retain(|k, v| k.server != server || matches!(v, FlagEntry::Dormant(_)));
-            Vec::new()
+            let keys: Vec<Key> = state
+                .entries
+                .iter()
+                .filter(|(k, v)| k.server == server && !matches!(v, FlagEntry::Dormant(_)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().map(|key| state.refresh(key)).collect()
         }
     }
 }
@@ -247,7 +276,7 @@ fn dispatch(s: &mut App, effects: Vec<Effect>) {
 }
 
 /// Polls flag loading (and backoff retries) for the active session's directory on the active live server.
-pub(crate) fn poll(s: &mut App) -> bool {
+pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
     if !matches!(&*s.source, Source::Live { requests: Some(_), .. }) {
         return false;
     }
@@ -263,7 +292,22 @@ pub(crate) fn poll(s: &mut App) -> bool {
     let now_ms = *s.now_ms;
     let effects = step(s.kernel.slots.get_mut(&FLAGS), Event::Ensure { server, raw_dir, now_ms });
     dispatch(s, effects);
+    arm_retry(s, tx);
     false
+}
+
+/// Wakes an idle window for the earliest backoff retry, arming each deadline once.
+fn arm_retry(s: &mut App, tx: &mut rune::Tx) {
+    let now_ms = *s.now_ms;
+    let clock = *s.clock;
+    let store = s.kernel.slots.get_mut(&FLAGS);
+    let next = store.next_retry_ms();
+    if let Some(at_ms) = next
+        && next != store.armed_retry_ms
+    {
+        tx.wake_at(clock + at_ms.saturating_sub(now_ms).max(0) as f64 / 1000.0);
+    }
+    store.armed_retry_ms = next;
 }
 
 /// Records a `Request::Flags` reply for the active server.
@@ -298,10 +342,11 @@ pub(crate) fn on_sse_event(s: &mut App, ty: &str, data: &serde_json::Value) -> b
     }
 }
 
-/// Drops active cached flags for the active server so reconnect reads fresh values (skipping dormant ones).
+/// Refetches the active server's flags after a reconnect, keeping last values meanwhile (skipping dormant ones).
 pub(crate) fn reset_server(s: &mut App) {
     let server = crate::servers::runtime::active(s).clone();
-    let _ = step(s.kernel.slots.get_mut(&FLAGS), Event::ServerReconnected(server));
+    let effects = step(s.kernel.slots.get_mut(&FLAGS), Event::ServerReconnected(server));
+    dispatch(s, effects);
 }
 
 /// Sets a feature flag directly for stories and headless verification scenes.
@@ -330,7 +375,8 @@ pub(crate) fn flag(s: &App, session: &str, name: &str) -> bool {
         let key = store.resolve_key(server, dir);
         store.entries.get(&key).and_then(FlagEntry::map).and_then(|m| m.get(name).copied())
     };
-    lookup(directory).or_else(|| lookup(None)).unwrap_or(false)
+    // A session in another directory never borrows the default location's flags.
+    lookup(directory).unwrap_or(false)
 }
 
 /// The server's `full_codemode` flag (`packages/app/src/session/timeline/message-timeline.tsx:126`).
