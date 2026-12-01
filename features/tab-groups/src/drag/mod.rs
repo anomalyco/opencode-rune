@@ -79,6 +79,7 @@ impl StripRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geometry {
     pub list_left: f32,
+    pub list_top: f32,
     pub freeform: bool,
     pub next_color: Option<Color>,
     pub blocks: Vec<Block>,
@@ -120,32 +121,35 @@ pub struct Shifts {
     pub lane_shift: Option<LaneShift>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Active {
+    pub source: Source,
+    pub geometry: Geometry,
+    pub grab: f32,
+    pub x: f32,
+    pub content_y: f32,
+    pub offset_y: f32,
+    pub dwell_candidate: Option<String>,
+    pub dwell_due: Option<f64>,
+    pub armed_combine: Option<String>,
+    pub indicator: Option<Indicator>,
+    pub intent: Option<Intent>,
+    pub shifts: Shifts,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum State {
     #[default]
     Idle,
     Pending { source: Source, touch: bool },
-    Dragging {
-        source: Source,
-        geometry: Geometry,
-        grab: f32,
-        x: f32,
-        content_y: f32,
-        offset_y: f32,
-        dwell_candidate: Option<String>,
-        dwell_due: Option<f64>,
-        armed_combine: Option<String>,
-        indicator: Option<Indicator>,
-        intent: Option<Intent>,
-        shifts: Shifts,
-    },
+    Dragging(Box<Active>),
     /// Trailing click suppression right after a drag ends (`suppress-click`).
     Dropped,
 }
 
 pub enum Event {
     Down { source: Source, touch: bool },
-    Move { x: f32, dx: f32, dy: f32, grab: f32, geometry: Option<Geometry>, now: f64 },
+    Move { x: f32, dx: f32, dy: f32, grab: f32, list_top: Option<f32>, geometry: Option<Geometry>, now: f64 },
     Tick { now: f64 },
     Up,
     Cancel,
@@ -165,46 +169,56 @@ impl State {
         matches!(self, State::Dragging { .. })
     }
 
+    /// Whether a pointer move past the drag slop needs fresh list geometry
+    /// (`selectNeedsDragMeasurement`, `tab-group-drag-machine.ts`).
+    pub fn needs_geometry(&self, dx: f32, dy: f32) -> bool {
+        matches!(self, State::Pending { touch, .. } if dx.hypot(dy) >= if *touch { 8.0 } else { 4.0 })
+    }
+
     pub fn dragging_group(&self, key: &str) -> Option<f32> {
         match self {
-            State::Dragging { source: Source::Group { group_key }, offset_y, .. } if group_key == key => Some(*offset_y),
+            State::Dragging(a) => match &a.source {
+                Source::Group { group_key } if group_key == key => Some(a.offset_y),
+                _ => None,
+            },
             _ => None,
         }
     }
 
     pub fn dragging_tab(&self, key: &str) -> Option<(f32, Option<LaneShift>)> {
         match self {
-            State::Dragging { source: Source::Tab { tab_key, .. }, offset_y, shifts, .. } if tab_key == key => {
-                Some((*offset_y, shifts.lane_shift))
-            }
+            State::Dragging(a) => match &a.source {
+                Source::Tab { tab_key, .. } if tab_key == key => Some((a.offset_y, a.shifts.lane_shift)),
+                _ => None,
+            },
             _ => None,
         }
     }
 
     pub fn group_shift(&self, key: &str) -> f32 {
         match self {
-            State::Dragging { shifts, .. } => shifts.group_shift_y.get(key).copied().unwrap_or(0.0),
+            State::Dragging(a) => a.shifts.group_shift_y.get(key).copied().unwrap_or(0.0),
             _ => 0.0,
         }
     }
 
     pub fn header_shift(&self, key: &str) -> f32 {
         match self {
-            State::Dragging { shifts, .. } => shifts.header_shift_y.get(key).copied().unwrap_or(0.0),
+            State::Dragging(a) => a.shifts.header_shift_y.get(key).copied().unwrap_or(0.0),
             _ => 0.0,
         }
     }
 
     pub fn tab_shift(&self, key: &str) -> f32 {
         match self {
-            State::Dragging { shifts, .. } => shifts.tab_shift_y.get(key).copied().unwrap_or(0.0),
+            State::Dragging(a) => a.shifts.tab_shift_y.get(key).copied().unwrap_or(0.0),
             _ => 0.0,
         }
     }
 
     pub fn indicator(&self) -> Option<&Indicator> {
         match self {
-            State::Dragging { indicator, .. } => indicator.as_ref(),
+            State::Dragging(a) => a.indicator.as_ref(),
             _ => None,
         }
     }
@@ -225,7 +239,7 @@ impl State {
 
     pub fn dwell_due(&self) -> Option<f64> {
         match self {
-            State::Dragging { dwell_due, .. } => *dwell_due,
+            State::Dragging(a) => a.dwell_due,
             _ => None,
         }
     }
@@ -237,7 +251,7 @@ pub fn step(state: &mut State, event: Event) -> Effect {
             *state = State::Pending { source, touch };
             Effect::None
         }
-        (State::Pending { source, touch }, Event::Move { x, dx, dy, grab, geometry, now }) => {
+        (State::Pending { source, touch }, Event::Move { x, dx, dy, grab, geometry, now, .. }) => {
             if dx.hypot(dy) < if touch { 8.0 } else { 4.0 } {
                 *state = State::Pending { source, touch };
                 return Effect::None;
@@ -250,81 +264,44 @@ pub fn step(state: &mut State, event: Event) -> Effect {
             *state = next;
             Effect::Redraw { wake_after: wake }
         }
-        (
-            State::Dragging {
-                source,
-                geometry,
-                grab,
-                dwell_candidate,
-                dwell_due,
-                armed_combine,
-                ..
-            },
-            Event::Move { x, dy, now, .. },
-        ) => {
-            let content_y = grab + dy;
+        (State::Dragging(active), Event::Move { x, dy, list_top, now, .. }) => {
+            let Active { source, geometry, grab, dwell_candidate, dwell_due, armed_combine, .. } = *active;
+            let scroll_dy = list_top.map_or(0.0, |t| geometry.list_top - t);
+            let eff_dy = dy + scroll_dy;
+            let content_y = grab + eff_dy;
             let kept_armed = armed_combine.filter(|k| combine_locked(k, &geometry, x, content_y));
-            let (next, wake) = start_or_update(source, geometry, grab, x, dy, dwell_candidate, dwell_due, kept_armed, now);
+            let (next, wake) = start_or_update(source, geometry, grab, x, eff_dy, dwell_candidate, dwell_due, kept_armed, now);
             *state = next;
             Effect::Redraw { wake_after: wake }
         }
-        (
-            State::Dragging {
-                source,
-                geometry,
-                grab,
-                x,
-                content_y,
-                offset_y,
-                dwell_candidate: Some(candidate),
-                dwell_due: Some(due),
-                ..
-            },
-            Event::Tick { now },
-        ) => {
+        (State::Dragging(mut active), Event::Tick { now }) if active.dwell_candidate.is_some() && active.dwell_due.is_some() => {
+            let due = active.dwell_due.unwrap_or(now);
             if now < due {
                 let rem = Duration::from_secs_f64((due - now).max(0.005));
-                *state = State::Dragging {
-                    source,
-                    geometry,
-                    grab,
-                    x,
-                    content_y,
-                    offset_y,
-                    dwell_candidate: Some(candidate),
-                    dwell_due: Some(due),
-                    armed_combine: None,
-                    indicator: None,
-                    intent: None,
-                    shifts: Shifts::default(),
-                };
+                *state = State::Dragging(active);
                 return Effect::Redraw { wake_after: Some(rem) };
             }
-            let hit = hit::hit_test(&source, &geometry, x, content_y, Some(candidate.as_str()));
-            *state = State::Dragging {
-                source,
-                geometry,
-                grab,
-                x,
-                content_y,
-                offset_y,
-                dwell_candidate: None,
-                dwell_due: None,
-                armed_combine: Some(candidate),
-                indicator: hit.indicator,
-                intent: hit.intent,
-                shifts: hit.shifts,
+            let Some(candidate) = active.dwell_candidate.take() else {
+                *state = State::Dragging(active);
+                return Effect::None;
             };
+            active.dwell_due = None;
+            let hit = hit::hit_test(&active.source, &active.geometry, active.x, active.content_y, Some(candidate.as_str()));
+            active.armed_combine = Some(candidate);
+            active.indicator = hit.indicator;
+            active.intent = hit.intent;
+            active.shifts = hit.shifts;
+            *state = State::Dragging(active);
             Effect::Redraw { wake_after: None }
         }
-        (State::Dragging { geometry, intent, .. }, Event::Up) => {
+        (State::Dragging(active), Event::Up) => {
             *state = State::Dropped;
-            match intent {
-                Some(intent) => Effect::Commit { blocks: geometry.blocks, intent },
+            match active.intent {
+                Some(intent) => Effect::Commit { blocks: active.geometry.blocks, intent },
                 None => Effect::Redraw { wake_after: None },
             }
         }
-        (State::Dragging { .. }, Event::Cancel) => Effect::Redraw { wake_after: None },
+        (State::Dragging(_), Event::Cancel) => Effect::Redraw { wake_after: None },
         (State::Idle | State::Pending { .. }, Event::Press) => Effect::Click,
         (State::Dropped, Event::Press) => Effect::None,
         (State::Pending { .. }, Event::Up | Event::Cancel) => Effect::None,
@@ -359,7 +336,7 @@ fn start_or_update(
         (Some(cand), _) => (Some(cand.clone()), Some(now + COMBINE_DWELL_SECS), Some(Duration::from_secs_f64(COMBINE_DWELL_SECS))),
         (None, _) => (None, None, None),
     };
-    let next = State::Dragging {
+    let next = State::Dragging(Box::new(Active {
         source,
         geometry,
         grab,
@@ -372,7 +349,7 @@ fn start_or_update(
         indicator: hit.indicator,
         intent: hit.intent,
         shifts: hit.shifts,
-    };
+    }));
     (next, wake)
 }
 
