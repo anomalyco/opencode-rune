@@ -21,10 +21,12 @@ const TITLE: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 const DESCRIPTION: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 /// The list's group labels: 12 on 18 at 440, tracking 0.05, faint.
 const GROUP: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
+
 /// The integrations the list offers, in the TUI's groups: connected first (popular order, then
 /// alphabetical), then the remaining popular ones in their order, then the rest by name. MCP
-/// sign-ins live in the MCPs dialog (`packages/app/src/providers/connect/dialog.tsx:288,316`,
-/// `opencode#66897`).
+/// sign-ins live in the MCPs dialog (`providers/connect/dialog.tsx:288,316`, `opencode#66897`).
+/// Go is listed only with a saved Go key, before OpenCode (`providers/connect/dialog.tsx`, `#65466`).
+// `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
 const POPULAR: [&str; 9] = ["opencode-go", "opencode", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
 
 fn popular_rank(id: &str) -> usize {
@@ -33,6 +35,7 @@ fn popular_rank(id: &str) -> usize {
 
 /// Muted note beside OpenCode Go while unconnected (`providerNote`, `#65466`).
 fn provider_note(id: &str) -> Option<&'static str> {
+    (id == "opencode-go").then(|| opencode_i18n::t!("dialog.provider.opencodeGo.tagline"))
 }
 
 pub struct Row {
