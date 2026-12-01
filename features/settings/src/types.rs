@@ -4,6 +4,8 @@
 
 use rune::{FontSmoothing, SmoothingSupport};
 
+use crate::Settings;
+
 pub use opencode_runtime::{DockPlacement, NotifyKind, NotifyKinds, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN, step_zoom};
 
 /// Desktop's colour scheme preference (`appearance`).
@@ -295,6 +297,22 @@ pub fn css_family(name: &str) -> String {
         return name.to_owned();
     }
     format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The sans and mono font family lists `settings` picks, as `AppSpec::families` and
+/// `Tx::set_font_families` take them: a typed family before the default.
+pub fn families(settings: &Settings) -> (String, String) {
+    let pick = |custom: &str, chosen: &Font, base: &Font| {
+        if custom.is_empty() {
+            chosen.family.to_owned()
+        } else {
+            format!("{}, {}", css_family(custom), base.family)
+        }
+    };
+    (
+        pick(&settings.ui_font_name, &UI_FONTS[settings.ui_font.min(UI_FONTS.len() - 1)], &UI_FONTS[0]),
+        pick(&settings.code_font_name, &CODE_FONTS[settings.code_font.min(CODE_FONTS.len() - 1)], &CODE_FONTS[0]),
+    )
 }
 
 /// A Windows shell the user can turn OSC 133 prompt marks on for (Settings › Preferences).

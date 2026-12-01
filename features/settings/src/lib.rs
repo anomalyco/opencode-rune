@@ -38,7 +38,7 @@ pub use jobs::{SettingsJob, SettingsReply, SettingsRequest, apply_reply, execute
 pub use prefs::{BackgroundActivity, Choice, FileLinks, FollowUp, Navigation, Organize, QuestionSubmitKey, SOUNDS, Sounds, StartIn, TabGrouping, TimelineWidth, TitlebarPosition, Worktree};
 pub use types::{
     CODE_FONTS, DockPlacement, Font, NotifyKind, NotifyKinds, ReduceMotion, Scheme, TERMINAL_FONTS, TabLayout, TerminalMarkShell, TextRenderer, UI_FONTS, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN,
-    css_family, custom_name, font_index, step_zoom,
+    css_family, custom_name, families, font_index, step_zoom,
 };
 
 /// Overlay stack identifier for the Settings screen (`opencode_kernel::OverlayStack`).
@@ -120,6 +120,9 @@ pub struct Settings {
     pub tab_groups: Option<bool>,
     /// Experimental › Sidebar sections (`rune.settings`): opt-in.
     pub sidebar_sections: Option<bool>,
+    /// Experimental › Sync pinned sessions (Rune's own, `rune.settings`): which sessions are
+    /// pinned follows each server's `pins` space. `None` until toggled; off by default.
+    pub pin_sync: Option<bool>,
     /// Smooth timeline motion: eased live deliveries, streamed text reveals, and rolling counts.
     /// `None` until the user toggles it (`smoothTimelineV2`): the old `smoothTimeline` key saved
     /// its `false` default for everyone, so it isn't read. Read [`Settings::smooth_timeline`].
@@ -211,6 +214,7 @@ impl Default for Settings {
             question_composer: None,
             tab_groups: None,
             sidebar_sections: None,
+            pin_sync: None,
             smooth_timeline: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
@@ -253,6 +257,7 @@ impl Settings {
         if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
+            if let Some(on) = self.pin_sync { m.insert("pinSync".into(), json!(on)); }
         }
         v
     }
@@ -260,6 +265,11 @@ impl Settings {
     /// Experimental › Sidebar sections: off unless turned on.
     pub fn sidebar_sections(&self) -> bool {
         self.sidebar_sections.unwrap_or(false)
+    }
+
+    /// Experimental › Sync pinned sessions: off unless turned on.
+    pub fn pin_sync(&self) -> bool {
+        self.pin_sync.unwrap_or(false)
     }
 
     /// Experimental › Tab groups (`general.tabGroups`, #64407): opt-in (`false` by default) in
@@ -356,6 +366,7 @@ impl Settings {
             question_composer: v["questionComposer"].as_bool(),
             tab_groups: v["tabGroups"].as_bool(),
             sidebar_sections: v["sidebarSections"].as_bool(),
+            pin_sync: v["pinSync"].as_bool(),
             smooth_timeline: v["smoothTimelineV2"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: v["terminal"]["marks"]
@@ -457,22 +468,6 @@ impl Settings {
             Scheme::Dark => true,
         }
     }
-}
-
-/// The sans and mono font family lists `settings` picks, as `AppSpec::families` and
-/// `Tx::set_font_families` take them: a typed family before the default.
-pub fn families(settings: &Settings) -> (String, String) {
-    let pick = |custom: &str, chosen: &Font, base: &Font| {
-        if custom.is_empty() {
-            chosen.family.to_owned()
-        } else {
-            format!("{}, {}", css_family(custom), base.family)
-        }
-    };
-    (
-        pick(&settings.ui_font_name, &UI_FONTS[settings.ui_font.min(UI_FONTS.len() - 1)], &UI_FONTS[0]),
-        pick(&settings.code_font_name, &CODE_FONTS[settings.code_font.min(CODE_FONTS.len() - 1)], &CODE_FONTS[0]),
-    )
 }
 
 /// A saved theme id: one of Desktop's, or a plugin's (`<plugin>:<id>`), kept as written since
