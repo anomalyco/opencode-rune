@@ -38,16 +38,20 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
     };
     let lines = |t: &str| t.split('\n').count();
-    let (formatted_out, out_is_json) = if d.error.is_none() && !d.output.is_empty() {
+    // Gate JSON parsing/formatting and the code-vs-console renderer on the raw output size so
+    // oversized outputs never allocate a full JSON tree and indentation never drops line numbers.
+    let large_out = d.output.len() > 4096;
+    let (formatted_out, out_is_json) = if d.error.is_none() && !d.output.is_empty() && !large_out {
         format_execute_output(&d.output)
     } else {
         (String::new(), false)
     };
+    let shown_out = if formatted_out.is_empty() { d.output.as_str() } else { formatted_out.as_str() };
     // Code and output or error share one number gutter, sized to the longer block, so their
     // content starts on the same column (`numberDigits`, opencode#66295).
     let under = match &d.error {
         Some(e) => lines(e),
-        None if !formatted_out.is_empty() => lines(&formatted_out),
+        None if !shown_out.is_empty() && !large_out => lines(shown_out),
         None => 0,
     };
     let digits = lines(&d.code).max(under).to_string().len();
@@ -60,13 +64,13 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
             let view = super::diff::code(p, e, None, digits, Some(p.danger));
             sections = sections.child(section(s, p, &d.id, "error", opencode_i18n::t!("ui.tool.execute.error"), e, opencode_i18n::t!("ui.toolErrorCard.copyError"), view));
         }
-        None if !formatted_out.is_empty() => {
-            let view = if formatted_out.len() > 4096 {
-                super::console::output_view::<S>(p, session, id, &formatted_out, true)
+        None if !shown_out.is_empty() => {
+            let view = if large_out {
+                super::console::output_view::<S>(p, session, id, shown_out, true)
             } else {
-                super::diff::code(p, &formatted_out, out_is_json.then_some("json"), digits, None)
+                super::diff::code(p, shown_out, out_is_json.then_some("json"), digits, None)
             };
-            sections = sections.child(section(s, p, &d.id, "output", opencode_i18n::t!("ui.tool.execute.output"), &formatted_out, opencode_i18n::t!("ui.tool.execute.copyOutput"), view));
+            sections = sections.child(section(s, p, &d.id, "output", opencode_i18n::t!("ui.tool.execute.output"), shown_out, opencode_i18n::t!("ui.tool.execute.copyOutput"), view));
         }
         None => {}
     }
