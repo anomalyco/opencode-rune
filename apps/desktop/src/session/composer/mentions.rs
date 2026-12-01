@@ -326,7 +326,7 @@ mod chip_stories {
         s.finish_stream();
         let id = sid(s);
         if let Some(t) = s.transcripts.get_mut(&id) {
-            t.messages.push(Message::User { id: ASK.into(), text: "Did the review pass?".into() });
+            t.messages.push(Message::User { id: ASK.into(), text: "Did the review pass?".into(), origin: None });
         }
         crate::genui::demo::stream(s, REPLY, &words(), 0.0);
         while let Some((_, ty, data)) = s.fixture_run.playback.pop_front() {

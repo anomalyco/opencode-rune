@@ -22,7 +22,7 @@ fn add_wide(app: &mut App, sid: &str, table: bool) {
         .collect::<Vec<_>>()
         .join("\n");
     let text = if table { format!("Its stages:\n\n| {head} |\n| {rule} |\n{rows}") } else { format!("The pipeline:\n\n```rust\n{code}\n```") };
-    t.messages.push(Message::User { id: "msg_zzscrollwide0".into(), text: "Show me the pipeline and its stages".into() });
+    t.messages.push(Message::User { id: "msg_zzscrollwide0".into(), text: "Show me the pipeline and its stages".into(), origin: None });
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzscrollwide1".into(), completed: Some(1), parts: vec![Part::Text { text }], ..Default::default() }));
 }
 

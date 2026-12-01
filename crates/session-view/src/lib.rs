@@ -388,6 +388,15 @@ pub trait TimelineHost: Sized + 'static {
         false
     }
     fn open_session(&mut self, _id: &str, _tx: &mut Tx) {}
+    /// Live name for automation `id`, if the host has automations loaded.
+    fn automation_name(&self, _id: &str) -> Option<String> {
+        None
+    }
+    /// Whether an automation provenance header can navigate to the automations view.
+    fn can_open_automation(&self) -> bool {
+        false
+    }
+    fn open_automation(&mut self, _id: &str, _tx: &mut Tx) {}
     /// What session `id`, named in a reply or a prompt, stands for: `None` while the host doesn't
     /// know it, and for good when the server doesn't either, so it stays text. A host that
     /// looks one up remembers asking, as this runs on every build of the row.

@@ -37,7 +37,7 @@ pub fn add_long_group(s: &mut App, session: &str) {
             }
         })
         .collect();
-    t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Look through the reconnect code again before you merge.".into() });
+    t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Look through the reconnect code again before you merge.".into(), origin: None });
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: Some(1), parts, ..Default::default() }));
     let answer = vec![Part::Text { text: "Read it all again: the watchdog and the backoff hold up.".into() }];
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold2".into(), completed: Some(2), parts: answer, ..Default::default() }));
@@ -304,13 +304,13 @@ fn long_summary_scene(s: &mut App) {
     long_main_parts.push(tool_part("call_ls_cc_2", "browser.tabs.open"));
 
     t.messages = vec![
-        Message::User { id: "msg_ls_u1".into(), text: "Check collapsed summary headers.".into() },
+        Message::User { id: "msg_ls_u1".into(), text: "Check collapsed summary headers.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_ls_a1".into(), completed: Some(1), parts: short_parts, ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_ls_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Short header baseline above.".into() }], ..Default::default() }),
-        Message::User { id: "msg_ls_u2".into(), text: "Run the full browser verification pass.".into() },
+        Message::User { id: "msg_ls_u2".into(), text: "Run the full browser verification pass.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_ls_a3".into(), completed: Some(3), parts: overflow_parts, ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_ls_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Overflowing secondary tool list above.".into() }], ..Default::default() }),
-        Message::User { id: "msg_ls_u3".into(), text: "Update the long filenames too.".into() },
+        Message::User { id: "msg_ls_u3".into(), text: "Update the long filenames too.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_ls_a5".into(), completed: Some(5), parts: long_main_parts, ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_ls_a6".into(), completed: Some(6), parts: vec![Part::Text { text: "Long main filenames plus secondary tools above.".into() }], ..Default::default() }),
     ];

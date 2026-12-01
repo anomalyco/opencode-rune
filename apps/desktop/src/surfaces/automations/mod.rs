@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
+use opencode_kit::model::{AutomationInfo, AutomationStatus};
 use opencode_kit::servers::ServerKey;
 use rune::{Icon, TextEdit, Tx};
 
@@ -53,6 +54,8 @@ pub struct State {
     pub fixture_mode: bool,
     pub query: TextEdit,
     pub selected: Option<String>,
+    /// Deferred deep-link target when `open_by_id` ran before rows finished loading.
+    pub pending_open_id: Option<String>,
     pub show_done: bool,
     /// The long prompts, code and outputs the reader opened in the inspector.
     pub folds: fold::Folds,
@@ -71,6 +74,7 @@ impl Default for State {
             fixture_mode: false,
             query: TextEdit::default(),
             selected: None,
+            pending_open_id: None,
             show_done: false,
             folds: fold::Folds::default(),
             mutate: MutatePhase::Idle,
@@ -112,6 +116,41 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     }
     *s.route = Route::Automations;
     tx.instant();
+}
+
+fn find_row<'a>(s: &'a App, id: &str) -> Option<(&'a ServerKey, &'a AutomationInfo)> {
+    let st = s.kernel.slots.get(&AUTOMATIONS);
+    let active = crate::servers::runtime::active(s);
+    let at = |k: &'a ServerKey, srv: &'a ServerState| srv.rows.iter().find(|r| r.id == id).map(|r| (k, r));
+    st.servers.get_key_value(active).and_then(|(k, srv)| at(k, srv)).or_else(|| st.servers.iter().find_map(|(k, srv)| at(k, srv)))
+}
+
+/// Looks up a loaded automation's name by id, checking the active server first.
+pub fn name_of(s: &App, id: &str) -> Option<String> {
+    find_row(s, id).map(|(_, r)| r.name.clone()).filter(|n| !n.trim().is_empty())
+}
+
+/// Opens /automations and selects automation `id`, pre-seeding the active server key when rows
+/// haven't loaded yet and expanding the Done group if the matched automation is Done.
+pub fn open_by_id(s: &mut App, id: &str, tx: &mut Tx) {
+    let (key, done, pending) = match find_row(s, id) {
+        Some((srv, row)) => (source::entry_key(srv, id), row.status == AutomationStatus::Done, None),
+        None => (source::entry_key(crate::servers::runtime::active(s), id), false, Some(id.to_owned())),
+    };
+    let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+    if pending.is_some() {
+        // Its rows aren't loaded yet: mark every server due so `source::poll` fetches now and
+        // `loading` stays true until they arrive, instead of dropping the pending open.
+        for srv in st.servers.values_mut() {
+            srv.phase = source::FetchPhase::Idle;
+        }
+    }
+    st.selected = Some(key);
+    st.pending_open_id = pending;
+    if done {
+        st.show_done = true;
+    }
+    open(s, tx);
 }
 
 /// Opens the session referenced by an automation (model.ts:openSession).

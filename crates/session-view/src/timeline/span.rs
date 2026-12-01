@@ -333,25 +333,26 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
     // the server delivers it to the end of the transcript: the turn it starts opens its own tail
     // under it, and the tail above seals in place.
     let mut prev = match messages.last() {
-        Some(Message::User { text, .. }) if steps.is_empty() && !inp.runs_off && !waits => Some(text.as_str()),
+        Some(Message::User { text, origin: None, .. }) if steps.is_empty() && !inp.runs_off && !waits => Some(text.as_str()),
         _ => None,
     };
     let pending = &inp.pending;
     // Each run of joined steers shows one Pending, under its last: the bottom run's is the
     // session's, so it glides down as a steer joins and holds as the run's first delivers, and
     // a run above it, which a steer that couldn't join (one bringing files) left, is its first's.
-    let last_run = (1..pending.len()).rev().find(|&k| !prompts_join(&pending[k - 1].text, pending[k])).unwrap_or(0);
+    let last_run = (1..pending.len()).rev().find(|&k| model::inbox_origin(&pending[k - 1].id).is_some() || !prompts_join(&pending[k - 1].text, pending[k])).unwrap_or(0);
     let mut head = String::new();
     for (k, item) in pending.iter().enumerate() {
+        let item_origin = model::inbox_origin(&item.id);
         let above = prev.is_some_and(|x| prompts_join(x, item));
-        let below = pending.get(k + 1).is_some_and(|n| prompts_join(&item.text, n));
+        let below = item_origin.is_none() && pending.get(k + 1).is_some_and(|n| prompts_join(&item.text, n));
         if !above || head.is_empty() {
             head.clone_from(&item.id);
         }
         let pending_key = if k >= last_run { format!("pending-{}", t.session) } else { format!("pending-{head}") };
-        let top = prompt_images(&mut out, &item.id, older, above);
+        let top = prompt_images(&mut out, &item.id, older, above, item_origin.as_ref().is_some_and(model::Origin::is_incoming));
         out.push(RowSpec { key: format!("u-{}", item.id), content: RowContent::Pending { id: item.id.clone(), pending_key, above, below, top, fold: fold(&item.id) }, streaming: false, under: 0.0, divider: None });
-        prev = Some(&item.text);
+        prev = item_origin.is_none().then_some(item.text.as_str());
     }
     dividers::stack(t, &mut out);
     rhythm::space(t, &mut out);

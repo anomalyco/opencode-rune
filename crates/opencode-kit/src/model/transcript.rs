@@ -162,12 +162,23 @@ impl Transcript {
         match ty {
             "session.prompted" | "session.user.message" => {
                 let id = s(&d["messageID"]);
-                if !id.is_empty() && !self.messages.iter().any(|m| m.id() == id) {
-                    set_user_created(&id, d["time"]["created"].as_i64().unwrap_or(now));
-                    let text = s(&d["text"]);
-                    crate::mention::record(&id, &text, d);
-                    self.messages.push(Message::User { id, text });
+                if id.is_empty() {
+                    return false;
                 }
+                if let Some(existing) = self.messages.iter_mut().find(|m| m.id() == id) {
+                    if let Message::User { origin, .. } = existing
+                        && origin.is_none()
+                    {
+                        *origin = crate::origin::Origin::parse(&d["metadata"]);
+                        return origin.is_some();
+                    }
+                    return false;
+                }
+                set_user_created(&id, d["time"]["created"].as_i64().unwrap_or(now));
+                let text = s(&d["text"]);
+                let origin = crate::origin::Origin::parse(&d["metadata"]);
+                crate::mention::record(&id, &text, d);
+                self.messages.push(Message::User { id, text, origin });
             }
             "session.step.started" => {
                 let (model, agent) = (model_of(&d["model"]), d["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned));

@@ -353,7 +353,7 @@ fn copy_rows(s: &dyn FindHost, current: &str, key: &CopyKey, copying: Copying, l
                     push(&mut next, &mut hash, &a.id, n, kind, text);
                 }
             }
-            Message::User { id, text } if !text.trim().is_empty() || !opencode_kit::model::user_comments(id).is_empty() => {
+            Message::User { id, text, .. } if !text.trim().is_empty() || !opencode_kit::model::user_comments(id).is_empty() => {
                 let shown = s.bubble_text(id, text);
                 push(&mut next, &mut hash, id, 0, Kind::Bubble, &shown);
             }

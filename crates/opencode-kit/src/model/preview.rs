@@ -12,13 +12,13 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolStatus};
+use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Origin, Outcome, Part, Retry, StepError, Tokens, ToolStatus};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
 
 /// Bumped with every change to the layout.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// An inline file larger than this keeps its name and kind but not its bytes (the server's
 /// copy fills it in once it answers): a preview stays a few pages of the database.
 const INLINE_MAX: usize = 32 * 1024;
@@ -255,12 +255,54 @@ impl<'a> R<'a> {
     }
 }
 
+fn write_origin(w: &mut W, origin: Option<&Origin>) {
+    match origin {
+        None => w.0.push(0),
+        Some(Origin::Session { session_id }) => {
+            w.0.push(1);
+            w.s(session_id);
+        }
+        Some(Origin::Automation { automation_id, name, run }) => {
+            w.0.push(2);
+            w.s(automation_id);
+            w.os(name.as_deref());
+            w.oi(run.map(|n| n as i64));
+        }
+        Some(Origin::Voice { label, transcript }) => {
+            w.0.push(3);
+            w.os(label.as_deref());
+            w.os(transcript.as_deref().filter(|t| t.len() <= INLINE_MAX));
+        }
+        Some(Origin::External { label, url }) => {
+            w.0.push(4);
+            w.s(label);
+            w.os(url.as_deref());
+        }
+    }
+}
+
+fn read_origin(r: &mut R<'_>) -> Option<Option<Origin>> {
+    Some(match r.u8()? {
+        0 => None,
+        1 => Some(Origin::Session { session_id: r.s()? }),
+        2 => Some(Origin::Automation {
+            automation_id: r.s()?,
+            name: r.os()?,
+            run: r.oi()?.and_then(|n| u64::try_from(n).ok()),
+        }),
+        3 => Some(Origin::Voice { label: r.os()?, transcript: r.os()? }),
+        4 => Some(Origin::External { label: r.s()?, url: r.os()? }),
+        _ => return None,
+    })
+}
+
 fn message(w: &mut W, m: &Message) {
     match m {
-        Message::User { id, text } => {
+        Message::User { id, text, origin } => {
             w.0.push(0);
             w.s(id);
             w.s(text);
+            write_origin(w, origin.as_ref());
             user_extras(w, id);
         }
         Message::Assistant(a) => {
@@ -303,9 +345,9 @@ fn message(w: &mut W, m: &Message) {
 fn read_message(r: &mut R<'_>, extras: Extras) -> Option<Message> {
     Some(match r.u8()? {
         0 => {
-            let (id, text) = (r.s()?, r.s()?);
+            let (id, text, origin) = (r.s()?, r.s()?, read_origin(r)?);
             match extras { Extras::Restore => read_user_extras(r, &id)?, Extras::Skip => skip_extras(r)? }
-            Message::User { id, text }
+            Message::User { id, text, origin }
         }
         1 => Message::Assistant(read_assistant(r)?),
         2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant(r)?) },

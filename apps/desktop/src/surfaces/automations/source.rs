@@ -394,19 +394,44 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
 
     let open = *s.route == Route::Automations && !s.settings_open();
-    let (any_rows, has_sel, fixture_mode) = {
+    let (any_rows, has_sel, loading, fixture_mode, pending_open_id) = {
         let st = s.kernel.slots.untracked(&AUTOMATIONS);
-        (st.servers.values().any(|srv| !srv.rows.is_empty()), st.selected.is_some(), st.fixture_mode)
+        let loading = st.servers.is_empty()
+            || st.servers.values().any(|srv| matches!(srv.phase, FetchPhase::Idle | FetchPhase::Pending));
+        (
+            st.servers.values().any(|srv| !srv.rows.is_empty()),
+            st.selected.is_some(),
+            loading,
+            st.fixture_mode,
+            st.pending_open_id.clone(),
+        )
     };
+    if let Some(id) = pending_open_id {
+        if let Some((srv, row)) = super::find_row(s, &id) {
+            let key = entry_key(srv, &id);
+            let done = row.status == AutomationStatus::Done;
+            let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+            st.selected = Some(key);
+            if done {
+                st.show_done = true;
+            }
+            st.pending_open_id = None;
+            changed = true;
+        } else if !loading {
+            s.kernel.slots.get_mut(&AUTOMATIONS).pending_open_id = None;
+        }
+    }
     if any_rows && (open || changed || has_sel) {
         let all = entries(s);
         let filtered = filtered_entries(s, &all);
         let want_sel = selected_entry(s, &filtered).map(|e| e.key);
-        if s.kernel.slots.untracked(&AUTOMATIONS).selected != want_sel {
+        let cur = s.kernel.slots.untracked(&AUTOMATIONS).selected.clone();
+        let waiting_for_sel = loading && cur.as_deref().is_some_and(|k| !filtered.iter().any(|e| e.key == k));
+        if !waiting_for_sel && cur != want_sel {
             s.kernel.slots.get_mut(&AUTOMATIONS).selected = want_sel;
             changed = true;
         }
-    } else if !any_rows && has_sel {
+    } else if !any_rows && has_sel && !loading {
         s.kernel.slots.get_mut(&AUTOMATIONS).selected = None;
         changed = true;
     }
@@ -622,6 +647,7 @@ pub fn seed_fixture(s: &mut App, rows: Vec<AutomationInfo>, offered_dirs: &[&str
     st.servers = servers;
     st.query = Default::default();
     st.selected = None;
+    st.pending_open_id = None;
     st.show_done = false;
     st.folds = Default::default();
     st.mutate = MutatePhase::Idle;

@@ -29,7 +29,7 @@ pub fn messages() -> Vec<Message> {
     ];
     let thinking = vec![Part::Reasoning { text: "Waiting on the builds".into(), started: 0, completed: None }];
     vec![
-        Message::User { id: "msg_zzshellfold0".into(), text: "Build me some programs to look at".into() },
+        Message::User { id: "msg_zzshellfold0".into(), text: "Build me some programs to look at".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_zzshellfold1".into(), completed: Some(1), parts, ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_zzshellfold2".into(), parts: thinking, ..Default::default() }),
     ]

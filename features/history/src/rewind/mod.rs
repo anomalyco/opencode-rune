@@ -254,8 +254,13 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
     if !can_rewind_session(host, session) || host.rewind().busy(session) {
         return;
     }
-    // An undelivered inbox prompt has no history to rewind: withdraw it into the composer.
+    // An undelivered inbox prompt has no history to rewind: withdraw it into the composer,
+    // except incoming prompts which cancel without overwriting the user's draft.
     if let Some(item) = host.inbox(session).and_then(|i| i.items.iter().find(|x| x.id == message_id)).cloned() {
+        if model::inbox_origin(&item.id).is_some_and(|o| o.is_incoming()) {
+            host.withdraw_pending(session, message_id);
+            return;
+        }
         let mut draft = draft_from_message(host, &item.id, &item.text);
         if draft.files.is_empty() {
             draft.files = item.files;
@@ -265,9 +270,11 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
         step_revert(host, session, Event::Requested { operation, now });
         return;
     }
-    let Some(body) = host.transcript(session).and_then(|t| {
+    let Some((body, incoming)) = host.transcript(session).and_then(|t| {
         t.messages.iter().find_map(|m| match m {
-            Message::User { id, text } if id == message_id => Some(text.clone()),
+            Message::User { id, text, origin } if id == message_id => {
+                Some((text.clone(), origin.as_ref().is_some_and(model::Origin::is_incoming)))
+            }
             _ => None,
         })
     }) else {
@@ -275,21 +282,30 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
     };
 
     let prior = host.session(session).and_then(|i| i.revert.clone());
-    let prior_draft = host.capture_draft(session);
-    let restored = draft_from_message(host, message_id, &body);
+    // An incoming prompt isn't the user's own words, and rewinding it leaves the composer (and
+    // its `!` shell mode) alone: there's no draft to put back and none to restore.
+    let prior_draft = (!incoming).then(|| host.capture_draft(session));
+    let restored = (!incoming).then(|| draft_from_message(host, message_id, &body));
     let stopped = host.stop_running_family(session);
     let attempt = host.rewind_mut().sessions.entry(session.to_owned()).or_default().next_attempt();
 
-    // Shown on the press: the rows leave, the prompt comes back, the toast offers Undo.
+    // Shown on the press: the rows leave, the prompt comes back (unless incoming), the toast offers Undo.
     if host.is_simulated() {
         host.clear_playback(session);
     }
     host.set_session_revert(session, Some(message_id.to_owned()));
-    host.exit_shell();
-    host.apply_draft(session, restored.clone());
+    if let Some(restored) = &restored {
+        host.exit_shell();
+        host.apply_draft(session, restored.clone());
+    }
     let toast = host.toast_rewound(UndoRewind { session: session.to_owned(), attempt });
 
-    let rollback = Rollback { revert: prior.clone(), stopped, draft: Some(prior_draft.clone()), toast: Some(toast) };
+    let rollback = Rollback {
+        revert: prior.clone(),
+        stopped,
+        draft: prior_draft.clone(),
+        toast: Some(toast),
+    };
     let operation = Operation::Rewind { message: message_id.to_owned(), prior, draft: prior_draft, restored, rollback };
     let now = host.clock();
     step_revert(host, session, Event::Requested { operation, now });
@@ -337,14 +353,18 @@ pub fn redo(host: &mut dyn RewindHost, tx: &mut Tx) -> bool {
 /// tabs, and puts back the unsent draft that was in the composer. An older toast's Undo, or
 /// one whose rewind another boundary replaced, does nothing.
 pub fn undo_rewind(host: &mut dyn RewindHost, undo: UndoRewind, _tx: &mut Tx) {
-    let (attempt, prior) = match host.rewind().sessions.get(&undo.session).map(|r| r.state.clone()) {
-        Some(State::Restored { attempt, prior, .. }) if attempt == undo.attempt => (attempt, prior),
-        Some(State::Running { attempt, operation: Operation::Rewind { prior, .. }, .. }) if attempt == undo.attempt => (attempt, prior),
+    let (attempt, prior, held_draft) = match host.rewind().sessions.get(&undo.session).map(|r| r.state.clone()) {
+        Some(State::Restored { attempt, prior, draft, .. }) if attempt == undo.attempt => (attempt, prior, draft.is_some()),
+        Some(State::Running { attempt, operation: Operation::Rewind { prior, draft, .. }, .. }) if attempt == undo.attempt => {
+            (attempt, prior, draft.is_some())
+        }
         _ => return,
     };
     let rollback = Rollback {
         revert: host.session(&undo.session).and_then(|i| i.revert.clone()),
-        draft: Some(host.capture_draft(&undo.session)),
+        // A rewind of an incoming prompt holds no draft, so its Undo mustn't roll one back over
+        // whatever the composer holds now.
+        draft: held_draft.then(|| host.capture_draft(&undo.session)),
         ..Rollback::default()
     };
     host.set_session_revert(&undo.session, prior);
@@ -408,9 +428,11 @@ fn revert_effect(host: &mut dyn RewindHost, session: &str, effect: Effect) {
         Effect::RestoreDraft { draft } => host.apply_draft(session, draft),
         // The server holds the boundary of a rewind that was rolled back: it shows, and its
         // prompt comes back unless something was typed over the rolled-back draft since.
-        Effect::Land { attempt, boundary, rolled_back, restored } => {
+        Effect::Land { attempt, boundary, draft } => {
             host.set_session_revert(session, Some(boundary));
-            if host.capture_draft(session).same_words(&rolled_back) {
+            if let Some((rolled_back, restored)) = draft
+                && host.capture_draft(session).same_words(&rolled_back)
+            {
                 host.exit_shell();
                 host.apply_draft(session, restored);
             }
@@ -680,7 +702,7 @@ fn message_body(host: &dyn RewindHost, session: &str, mid: &str) -> Option<Strin
     let t = host.transcript(session)?;
     let shown = t.visible_len(revert);
     t.messages[..shown].iter().find_map(|m| match m {
-        Message::User { id, text } if id == mid => Some(text.clone()),
+        Message::User { id, text, .. } if id == mid => Some(text.clone()),
         _ => None,
     })
 }

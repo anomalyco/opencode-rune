@@ -283,7 +283,7 @@ fn jump_by(host: &mut dyn MessageNavHost, sid: &str, current: Option<String>, of
     let more = host.more_above(sid);
     let words = host.transcript(sid).and_then(|t| {
         t.messages.iter().enumerate().find_map(|(i, m)| match m {
-            Message::User { id, text } if *id == prompt => Some(turn_words(turn_of(t, i), more, text)),
+            Message::User { id, text, .. } if *id == prompt => Some(turn_words(turn_of(t, i), more, text)),
             _ => None,
         })
     });
