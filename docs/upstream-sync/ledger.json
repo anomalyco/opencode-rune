@@ -2,12 +2,12 @@
   "generated_at": "2026-12-01",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "fc18f0a280e3dc94f1d183a05154d8f54cf2cd4f",
+  "upstream_head": "92f399384e9489753ee81de982deb54f415f140a",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "0f4694fea3",
-  "post_1114_commit_count": 1020,
-  "post_1114_in_ledger": 369,
+  "rune_desktop_head": "49846737d5",
+  "post_1114_commit_count": 1022,
+  "post_1114_in_ledger": 371,
   "post_1114_skipped": 651,
   "post_1114_skipped_breakdown": {
     "test-only": 45,
@@ -18,13 +18,13 @@
     "server-core-ai-codemode-internal": 392
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 390,
+  "total_ledger_rows": 392,
   "status_counts": {
     "have it": 287,
     "not applicable": 101,
     "differs on purpose": 1,
     "partly": 1,
-    "missing": 0
+    "missing": 2
   },
   "rows": [
     {
@@ -9940,6 +9940,78 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-370",
+      "window": "post-1120",
+      "pr": 67515,
+      "sha": "2c17863be2",
+      "title": "feat(session-ui): gate flattened Code Mode timeline behind New Code Mode timeline experiment",
+      "merged": "2026-12-01",
+      "packages": [
+        "app",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/app/src/settings/experimental/experimental.tsx",
+        "packages/app/src/settings/model.tsx",
+        "packages/session-ui/src/timeline-next/projection.ts",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/timeline-next.css",
+        "packages/session-ui/src/timeline-next/tools/script.tsx",
+        "packages/session-ui/src/timeline-next/tools/tool-display.tsx"
+      ],
+      "summary": "Adds the Experimental 'New Code Mode timeline' toggle (newCodeModeTimeline, default false) that flattens Code Mode execute scripts into native timeline rows even under full_codemode (keeping script file diff cards and edit deduplication), adds hover-only </> ExecuteDetails actions on flattened rows, and tightens open context-group spacing to 12 px.",
+      "size": "L",
+      "status": "missing",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "features/settings/src/{lib,prefs,pages/experimental,search/mod}.rs",
+        "crates/session-view/src/{lib,traits}.rs",
+        "crates/session-view/src/turns/{codemode,mod,view}.rs",
+        "crates/session-view/src/tools/{details,mod,codemode,error}.rs",
+        "crates/session-view/src/timeline/{span,projection,group_hash,mod}.rs",
+        "apps/desktop/src/shell/view/session/host.rs",
+        "apps/desktop/src/stories/timeline/tool_group.rs"
+      ],
+      "status_evidence": "Open PR #2012 ports newCodeModeTimeline setting/UI/search/i18n, TimelineHost::flatten_code_mode, projection/folding/memo gating, 12 pt uniform group spacing, hover </> ExecuteDetails actions across flattened tool rows, and --scene codemode-flattened-experiment; awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2012"
+    },
+    {
+      "id": "UP-371",
+      "window": "post-1120",
+      "pr": 67519,
+      "sha": "92f399384e",
+      "title": "fix(session-ui): one separator for switches and failed compactions",
+      "merged": "2026-12-01",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/projection.ts",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/separator.tsx",
+        "packages/session-ui/src/timeline-next/compaction.tsx",
+        "packages/session-ui/src/timeline/timeline-row.ts"
+      ],
+      "summary": "Collapses consecutive agent/model/location switch notices before one prompt into at most one agent+model separator and one location separator (dropping round-trip switches that return to the starting state, resolving multi-model switches from the first switch's previous), and omits the 'Compacting' start separator on failed compactions.",
+      "size": "M",
+      "status": "missing",
+      "rune_files": [
+        "crates/opencode-kit/src/model/{notice,preview}.rs",
+        "crates/session-view/src/compaction.rs",
+        "crates/session-view/src/timeline/{dividers,span,mod,delivery,rhythm}.rs",
+        "crates/session-view/src/turn_errors.rs",
+        "apps/desktop/src/session/timeline/agent_rows/event_marks_stories.rs"
+      ],
+      "status_evidence": "Open PR #2015 ports failed-compaction single ending divider, NoticeKind::Moved.previous, dividers::pair_switches (net-switch cancellation + paired alongside/from RowContent::Notice), turn_errors::switched_divider, and --scene switch-compaction-separators; awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2015"
     }
   ],
   "browser_security_review": {
