@@ -7,21 +7,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use rune::{PointerButton, Runtime};
+use rune::{PhysicalInput, PointerButton, Runtime, WheelEvent};
 use serde_json::{Value, json};
 
 use crate::capture::Pixels;
 use crate::inspect::inspect;
 use crate::manifest::Manifest;
-use crate::protocol::{Button, Direction, MouseAction, Request};
-use crate::server::{self, Msg};
 use crate::keys;
+use crate::protocol::{Button, Direction, Mouse, MouseAction, Request};
+use crate::server::{self, Msg};
 
 /// Points a scroll step moves, as one wheel notch.
 const SCROLL_STEP: f32 = 40.0;
 /// Frames while something moves; otherwise the loop sleeps until a wake, a timer or a request.
 const ANIMATION_FRAME: Duration = Duration::from_millis(33);
 const IDLE_WAKE: Duration = Duration::from_secs(1);
+
+/// The app's turn scope (`rune::App::turn_scope`): what a window host runs around each turn that
+/// reaches the app's state, here each frame and each request's input.
+pub struct TurnScope<S> {
+    pub enter: fn(&mut S),
+    pub leave: fn(&mut S),
+}
+
+impl<S> TurnScope<S> {
+    /// No scope: the app keeps no per-turn state.
+    pub fn none() -> TurnScope<S> {
+        TurnScope { enter: |_| {}, leave: |_| {} }
+    }
+}
 
 /// A started endpoint, before its runtime runs.
 pub struct Drive {
@@ -57,27 +71,24 @@ impl Drive {
     }
 
     /// Runs `rt` until the process ends: its first frame, then `ready` (as a window's
-    /// `App::on_ready`), then a frame for every wake, timer, animation step and request.
-    pub fn run<S: 'static>(self, mut rt: Runtime<S>, ready: impl FnOnce(&mut Runtime<S>)) {
+    /// `App::on_ready`), then a frame for every wake, timer, animation step and request. Each turn
+    /// (the frames and requests between two sleeps) runs inside `scope`.
+    pub fn run<S: 'static>(self, mut rt: Runtime<S>, scope: TurnScope<S>, ready: impl FnOnce(&mut Runtime<S>)) {
         let mut host = Host { size: self.manifest.size, scale: self.manifest.scale, pixels: None, last: Instant::now() };
+        (scope.enter)(&mut rt.state);
         host.frame(&mut rt);
         ready(&mut rt);
         host.frame(&mut rt);
+        (scope.leave)(&mut rt.state);
         loop {
-            let mut next = match self.rx.recv_timeout(host.timeout(&rt)) {
+            let first = match self.rx.recv_timeout(host.timeout(&rt)) {
                 Ok(msg) => Some(msg),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            self.pending.store(false, Ordering::Release);
-            host.frame(&mut rt);
-            while let Some(msg) = next.take() {
-                if let Msg::Call(call) = msg {
-                    let answer = host.answer(&mut rt, &call.request);
-                    call.reply.send(answer).ok();
-                }
-                next = self.rx.try_recv().ok();
-            }
+            (scope.enter)(&mut rt.state);
+            host.turn(&mut rt, first, || self.rx.try_recv().ok(), &self.pending);
+            (scope.leave)(&mut rt.state);
         }
     }
 }
@@ -90,6 +101,36 @@ struct Host {
 }
 
 impl Host {
+    /// One turn: what woke the loop and every message already queued behind it. A wake (or the
+    /// timer) is due a frame, run before the next request is answered or, when none follows, at the
+    /// end; each wake taken clears `pending`, so the app's next wake sends a message again.
+    fn turn<S: 'static>(&mut self, rt: &mut Runtime<S>, first: Option<Msg>, mut next: impl FnMut() -> Option<Msg>, pending: &AtomicBool) {
+        // Time passed while the loop slept: a timer's, an animation's or the first request's frame.
+        let mut due = true;
+        let mut msg = first;
+        while let Some(current) = msg.take() {
+            match current {
+                Msg::Wake => {
+                    pending.store(false, Ordering::Release);
+                    due = true;
+                }
+                Msg::Call(call) => {
+                    // The frame a request sees is current: what woke the app before it has run.
+                    if due {
+                        self.frame(rt);
+                        due = false;
+                    }
+                    let answer = self.answer(rt, &call.request);
+                    call.reply.send(answer).ok();
+                }
+            }
+            msg = next();
+        }
+        if due {
+            self.frame(rt);
+        }
+    }
+
     fn timeout<S: 'static>(&self, rt: &Runtime<S>) -> Duration {
         if rt.animating {
             return ANIMATION_FRAME;
@@ -119,11 +160,15 @@ impl Host {
             Request::Matches(text) => return Ok(json!(inspect(&rt.elements()).matches(text))),
             Request::CaptureImage => {
                 self.settle(rt);
-                return self.pixels.get_or_insert_with(Pixels::new).capture(rt, self.size, self.scale);
+                if self.pixels.is_none() {
+                    self.pixels = Some(Pixels::new()?);
+                }
+                let Some(pixels) = self.pixels.as_mut() else { return Err("no GPU".into()) };
+                return pixels.capture(rt, self.size, self.scale);
             }
             Request::Handshake(_) => return Err("simulation.handshake is answered by the endpoint".into()),
             Request::Type(text) => text.chars().for_each(|c| rt.key(keys::text(c))),
-            Request::Press(key, modifiers) => rt.key(keys::press(key, *modifiers)),
+            Request::Press(key, modifiers) => rt.key(keys::press(key, *modifiers)?),
             Request::Enter => rt.key(keys::enter()),
             Request::Arrow(direction) => rt.key(keys::arrow(*direction)),
             Request::Focus(target) => {
@@ -139,32 +184,16 @@ impl Host {
                 let r = node.rect;
                 // Drive sends 0, 0 for a semantic node that `ui.state` doesn't list: its centre.
                 let (x, y) = if semantic.is_some() && *x == 0.0 && *y == 0.0 { (r[2] / 2.0, r[3] / 2.0) } else { (*x, *y) };
-                self.click(rt, r[0] + x.clamp(0.0, r[2]), r[1] + y.clamp(0.0, r[3]));
+                if x < 0.0 || y < 0.0 || x >= r[2] || y >= r[3] {
+                    return Err(format!("ui.click: offset ({x}, {y}) is outside the element's {} by {} points", r[2], r[3]));
+                }
+                self.click(rt, r[0] + x, r[1] + y);
             }
             Request::Mouse(mouse) => {
-                let (x, y) = (mouse.x, mouse.y);
-                if x >= self.size.0 || y >= self.size.1 {
+                if mouse.x >= self.size.0 || mouse.y >= self.size.1 {
                     return Err("mouse position must be within the viewport".into());
                 }
-                match mouse.action {
-                    MouseAction::Move => rt.pointer_move(x, y),
-                    MouseAction::Down(Button::Left) => rt.pointer_down(x, y),
-                    MouseAction::Up(Button::Left) => rt.pointer_up(x, y),
-                    MouseAction::Down(Button::Right) => rt.secondary_down(x, y),
-                    MouseAction::Up(Button::Right) => rt.secondary_up(x, y),
-                    MouseAction::Down(Button::Middle) => rt.button_down(x, y, PointerButton::Middle),
-                    MouseAction::Up(Button::Middle) => rt.button_up(x, y, PointerButton::Middle),
-                    MouseAction::Scroll(direction) => {
-                        let (dx, dy) = match direction {
-                            Direction::Up => (0.0, -SCROLL_STEP),
-                            Direction::Down => (0.0, SCROLL_STEP),
-                            Direction::Left => (-SCROLL_STEP, 0.0),
-                            Direction::Right => (SCROLL_STEP, 0.0),
-                        };
-                        rt.pointer_move(x, y);
-                        rt.wheel_xy(x, y, dx, dy);
-                    }
-                }
+                mouse_input(rt, mouse);
             }
             Request::Resize(width, height) => {
                 if !(*width >= 1.0 && *height >= 1.0 && width.fract() == 0.0 && height.fract() == 0.0) {
@@ -199,4 +228,34 @@ impl Host {
             rt.frame(0.05);
         }
     }
+}
+
+/// `ui.mouse`: the event at (x, y) with its modifiers held, as a window reports them before the
+/// button; a wheel notch moves content the other way to the scroll's direction (scrolling down
+/// shows what is below, so content moves up).
+fn mouse_input<S: 'static>(rt: &mut Runtime<S>, mouse: &Mouse) {
+    let (x, y) = (mouse.x, mouse.y);
+    let mods = keys::mods(mouse.modifiers);
+    rt.physical_input(PhysicalInput::Modifiers(mods));
+    match mouse.action {
+        MouseAction::Move => rt.pointer_move(x, y),
+        MouseAction::Down(Button::Left) => rt.pointer_down(x, y),
+        MouseAction::Up(Button::Left) => rt.pointer_up(x, y),
+        MouseAction::Down(Button::Right) => rt.secondary_down(x, y),
+        MouseAction::Up(Button::Right) => rt.secondary_up(x, y),
+        MouseAction::Down(Button::Middle) => rt.button_down(x, y, PointerButton::Middle),
+        MouseAction::Up(Button::Middle) => rt.button_up(x, y, PointerButton::Middle),
+        MouseAction::Scroll(direction) => {
+            // `wheel_xy`'s positive deltas move content right and down.
+            let (dx, dy) = match direction {
+                Direction::Up => (0.0, SCROLL_STEP),
+                Direction::Down => (0.0, -SCROLL_STEP),
+                Direction::Left => (SCROLL_STEP, 0.0),
+                Direction::Right => (-SCROLL_STEP, 0.0),
+            };
+            rt.pointer_move(x, y);
+            rt.wheel_event(WheelEvent::new(dx, dy).at(x, y).mods(mods));
+        }
+    }
+    rt.physical_input(PhysicalInput::Modifiers(rune::Mods::default()));
 }

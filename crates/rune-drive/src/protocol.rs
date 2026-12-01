@@ -62,6 +62,8 @@ pub(crate) struct Mouse {
     pub(crate) action: MouseAction,
     pub(crate) x: f32,
     pub(crate) y: f32,
+    /// Held while the event happens (`modifiers.shift`, `.alt`, `.ctrl`).
+    pub(crate) modifiers: Modifiers,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,7 +171,10 @@ fn mouse(params: &Value) -> Result<Mouse, String> {
         Some("scroll") => MouseAction::Scroll(direction(&params["direction"]).ok_or("ui.mouse: params.direction: expected up, down, left or right")?),
         _ => return Err("ui.mouse: params.action: expected move, down, up or scroll".into()),
     };
-    Ok(Mouse { action, x: position("x")?, y: position("y")? })
+    let held = &params["modifiers"];
+    let on = |key: &str| held[key].as_bool().unwrap_or(false);
+    let modifiers = Modifiers { ctrl: on("ctrl"), shift: on("shift"), alt: on("alt"), logo: false };
+    Ok(Mouse { action, x: position("x")?, y: position("y")?, modifiers })
 }
 
 pub(crate) fn success(id: Option<Value>, result: Value) -> Option<Value> {
