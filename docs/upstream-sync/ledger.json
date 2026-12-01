@@ -2,29 +2,29 @@
   "generated_at": "2026-12-02",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "c31dca429a353902e85e40043813353dafc9be02",
+  "upstream_head": "60085922be521b900e0dedff8f8be664cb350dd3",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "2a66c109bf",
-  "post_1114_commit_count": 1053,
-  "post_1114_in_ledger": 379,
-  "post_1114_skipped": 674,
+  "rune_desktop_head": "21e565fe1f",
+  "post_1114_commit_count": 1056,
+  "post_1114_in_ledger": 381,
+  "post_1114_skipped": 675,
   "post_1114_skipped_breakdown": {
     "test-only": 46,
     "ci-bench-deps": 37,
     "docs-site-data": 117,
     "tui-only": 39,
     "cli-acp-only": 28,
-    "server-core-ai-codemode-internal": 407
+    "server-core-ai-codemode-internal": 408
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 400,
+  "total_ledger_rows": 402,
   "status_counts": {
     "have it": 293,
     "not applicable": 105,
     "differs on purpose": 1,
     "partly": 1,
-    "missing": 0
+    "missing": 2
   },
   "rows": [
     {
@@ -10219,6 +10219,64 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-380",
+      "window": "post-1120",
+      "pr": 67608,
+      "sha": "4afcc8e6be",
+      "title": "feat(app): time out session deep-link lookups and toast when not found",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/deep-links/session.ts",
+        "packages/app/src/shell/deep-links/deep-links.tsx",
+        "packages/app/src/shell/deep-links/machine.ts"
+      ],
+      "summary": "Tightens session/<id> deep-link validation (^ses[A-Za-z0-9._-]+$, <= 256, no ..), probes all servers in parallel in [own, ...others] priority order with a 15-second timeout, resolves subagent parent chains to their root session tab, and shows a 'This session cannot be found' toast on miss or timeout.",
+      "size": "M",
+      "status": "missing",
+      "rune_files": [
+        "apps/desktop/src/workspace/system/deep_links/{mod,parse,session}.rs"
+      ],
+      "status_evidence": "Open PR #2070 ports strict session_link validation, parallel priority-ordered lookup with 15 s timeout and root-chain resolution in deep_links/session.rs, session.error.notFound toast, and --scene deep-link-session-not-found; awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2070"
+    },
+    {
+      "id": "UP-381",
+      "window": "post-1120",
+      "pr": 66907,
+      "sha": "eaffc676b1",
+      "title": "chore(app): update OpenMono to 1.001",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/public/assets/OpenMono-OFL.txt",
+        "packages/app/src/assets/fonts/OpenMono-Regular-latin.woff2",
+        "packages/app/src/index.css"
+      ],
+      "summary": "Updates bundled OpenMono font subsets from 1.000 to 1.001 (adding the U+10C0DE OpenCode logo glyph in Regular/Bold/Italic and updating OpenMono-OFL.txt).",
+      "size": "S",
+      "status": "missing",
+      "rune_files": [
+        "apps/desktop/assets/fonts/OpenMono-Regular.ttf",
+        "apps/desktop/assets/fonts/OpenMono-Bold.ttf",
+        "apps/desktop/assets/fonts/OpenMono-Italic.ttf",
+        "apps/desktop/assets/fonts/OpenMono-Icons.ttf",
+        "apps/desktop/assets/fonts/OpenMono-OFL.txt"
+      ],
+      "status_evidence": "Open PR #2073 rebuilds OpenMono-{Regular,Bold,Italic,Icons}.ttf from official eaffc676b1 woff2 subsets (Version 1.001, U+10C0DE present, exact OpenMono / OpenMono Icons family names) and updates OpenMono-OFL.txt; awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2073"
     }
   ],
   "browser_security_review": {
