@@ -673,17 +673,16 @@ pub fn shows(files: &[Attachment]) -> bool {
     files.iter().any(|f| f.is_image() || f.unavailable().is_some())
 }
 
-/// Tool-returned images as a compact `88 pt`-tall `3:2` horizontal thumbnail strip
-/// (`packages/session-ui/src/tools/tool-result-images.tsx`, `message-part.css:775-830`):
-/// `132x88` tiles with `6 pt` corners, `8 pt` gap, `0.5 pt` hover hairline, and lightbox preview.
-/// Server-unavailable placeholders show as named chips.
+/// Images in the transcript, right-aligned for a user: one at its own shape (at most 320×240
+/// points, 2× pixels), several in a bento block (`bento`) as wide as the timeline's column less
+/// `inset`, the room the caller indents it by. A ref still on its way holds a tile;
+/// one whose bytes are gone shows the server's placeholder as a chip.
 ///
 /// `key` names the gallery, and must be unique in the window: each image's shared-element id
 /// is its place in it ([`gallery_id`]), which a refreshed page keeps.
-pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment], end: bool, _inset: f32, message: Option<&str>) -> Option<El> {
-    const TILE_H: f32 = 88.0;
-    const TILE_W: f32 = 132.0;
-    const TILE_RADIUS: f32 = 6.0;
+///
+/// `message`: the message the images belong to, whose items follow theirs in a right-click menu.
+pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment], end: bool, inset: f32, message: Option<&str>) -> Option<El> {
     let images: Vec<&Attachment> = files.iter().filter(|f| shows(std::slice::from_ref(f))).collect();
     if images.is_empty() {
         return None;
@@ -691,6 +690,9 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
     let strip: Arc<[Attachment]> = images.iter().map(|&f| f.clone()).collect();
     let store = s.media_store();
     enum TileState { Ready(Image), Loading, Failed }
+    // Pictures (ready, loading, or failed) intentionally render in the bento block (differs on
+    // purpose from official's 88 px strip); server-unavailable placeholders show as named chips
+    // (`tool-result-images.tsx:78-94`, `message-part.css:821`).
     let mut shown = Vec::new();
     let mut chips = Vec::new();
     for (i, f) in images.into_iter().enumerate() {
@@ -705,11 +707,17 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
             }
         }
     }
+    let sizes: Vec<_> = shown
+        .iter()
+        .map(|(_, _, f, st)| if matches!(st, TileState::Ready(_)) { store.thumbnail_size(f) } else { (160.0, 120.0) })
+        .collect();
+    let ((bw, bh), tiles) = bento::tiles(&sizes, crate::genui::width(s) - inset);
+    let mut block = el().key(key).size(bw, bh);
     // Inset shadows paint beneath `pixels_fit`, so mirror official's `&::after` hairline overlay
     // (`packages/session-ui/src/components/message-part.css:801-815`): 0.5 pt `border-base` at rest,
     // fading to `border-strong` on hover (`transition: box-shadow 0.15s ease`).
     let ring = |name: &'static str, color: Color| {
-        el().key(name).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(TILE_RADIUS).box_shadow(Pal::ring_in(color)).inert().a11y_hidden()
+        el().key(name).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(bento::RADIUS).box_shadow(Pal::ring_in(color)).inert().a11y_hidden()
     };
     let bordered = |e: El, interactive: bool| {
         if interactive {
@@ -721,26 +729,22 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
             e.child(ring("border", p.border))
         }
     };
-    let mut strip_row = row().key(key).w_full().flex_wrap().gap(8.0);
-    if end {
-        strip_row = strip_row.justify_end();
-    }
-    let has_tiles = !shown.is_empty();
-    for (i, k, f, st) in shown {
-        let tile = el().key(k.clone()).label(f.name.clone()).size(TILE_W, TILE_H).radius(TILE_RADIUS).fill(p.layer2);
-        strip_row = strip_row.child(match st {
+    for ((i, k, f, st), [x, y, w, h]) in shown.into_iter().zip(tiles) {
+        let tile = el().key(k.clone()).label(f.name.clone()).size(w, h).radius(bento::RADIUS).fill(p.layer2);
+        block = block.child(match st {
             TileState::Ready(img) => {
-                let held = el().key(format!("{k}-held")).size(TILE_W, TILE_H);
-                // The tile crops to its 3:2 slot (`object-fit: cover`).
-                let thumb = bordered(tile.pixels_fit(img.pixels(), SurfaceFit::Fill), true);
+                let held = el().key(format!("{k}-held")).size(w, h).absolute(x, y);
+                // The tile crops to its slot rather than letterboxing inside it.
+                let thumb = bordered(tile.pixels_fit(img.pixels(), SurfaceFit::Fill).absolute(x, y), true);
                 // `[data-slot="tool-result-image"] { cursor: zoom-in }` (`message-part.css:772,799`).
                 opens(s, thumb, held, Strip::new(key, strip.clone(), i), img, message).cursor(rune::Cursor::ZoomIn)
             }
-            TileState::Loading => bordered(tile, false),
+            TileState::Loading => bordered(tile.absolute(x, y), false),
             TileState::Failed => {
                 let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"));
                 let failed = tile
                     .center()
+                    .absolute(x, y)
                     .child(rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint));
                 if f.media.is_some() {
                     let retry = f.clone();
@@ -759,9 +763,9 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
             }
         });
     }
-    let mut out = col().w_full().gap(8.0);
-    if has_tiles {
-        out = out.child(strip_row);
+    let mut out = col().w_full().pb(8.0).gap(8.0);
+    if bh > 0.0 {
+        out = out.child(if end { row().w_full().justify_end().child(block) } else { block });
     }
     if !chips.is_empty() {
         let mut r = row().key(format!("{key}-chips")).w_full().gap(8.0).flex_wrap().children(chips);
