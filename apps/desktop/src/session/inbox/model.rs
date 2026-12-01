@@ -234,7 +234,11 @@ impl App {
         // then goes back to Archived (`inbox.tsx` `sections`, opencode#66327).
         let mut needs: Vec<_> = rest.iter().filter(|e| e.waiting()).copied().collect();
         needs.sort_by_key(|e| e.since.unwrap_or(i64::MAX));
-        let mut settled: Vec<_> = active().filter(|e| matches!(e.status, InboxStatus::Done | InboxStatus::Failed | InboxStatus::Ready)).collect();
+        let cutoffs = &self.kernel.slots.get(&crate::restore::RESTORE).inbox_server_cutoffs;
+        let cutoff_of = |e: &Entry<'_>| cutoffs.as_ref().and_then(|m| m.get(e.server.as_str()).copied());
+        let mut settled: Vec<_> = active()
+            .filter(|e| matches!(e.status, InboxStatus::Done | InboxStatus::Failed | InboxStatus::Ready) && super::cutoff::passes_cutoff(e.session, e.since, cutoff_of(e)))
+            .collect();
         settled.sort_by_key(|e| std::cmp::Reverse(e.since.unwrap_or(0)));
         let more = settled.len() > RECENT_LIMIT;
         if !expanded {
@@ -248,7 +252,11 @@ impl App {
             let start = |e: &Entry<'_>| working_since(e.session).unwrap_or(i64::MAX);
             start(a).cmp(&start(b)).then_with(|| a.session.id.cmp(&b.session.id))
         });
-        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.archived.is_some() && !e.waiting()).copied().collect();
+        let mut filed: Vec<_> = rest
+            .iter()
+            .filter(|e| e.session.archived.is_some() && !e.waiting() && (self.inbox_selected(e) || super::cutoff::archived_passes_cutoff(e.session, cutoff_of(e))))
+            .copied()
+            .collect();
         filed.sort_by_key(|e| std::cmp::Reverse(e.session.archived.unwrap_or(0)));
         let selected_archived = filed.iter().position(|e| self.inbox_selected(e));
         let listed = peek_slice(&filed, archived, selected_archived);
@@ -622,7 +630,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     {
         tx.focus(key, ring);
     }
-    let mut changed = settle_now(s, tx);
+    let mut changed = settle_now(s, tx) | super::cutoff::sync(s);
     if s.sidebar_inbox.redraw {
         s.sidebar_inbox.redraw = false;
         changed = true;
@@ -778,22 +786,4 @@ fn same_path(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// The layout's test scene: Home with the fixture's sessions in the Inbox, one in each state. The
-/// fixture already has a permission waiting, two runs and two unread; this adds a question
-/// waiting, a failed run and when the runs started.
-fn scene(s: &mut App) {
-    *s.layout = crate::layout_state::Shell::at_rest(TabLayout::Inbox);
-    s.settings.tab_layout = TabLayout::Inbox;
-    let now = *s.now_ms;
-    s.requests.insert(("ses_fx0003aaaaaaaaaaaaaaaaaa".into(), "que_fx0001".into()));
-    for (id, busy) in [("ses_fx0006aaaaaaaaaaaaaaaaaa", 95_000), ("ses_fx0018aaaaaaaaaaaaaaaaaa", 12_000)] {
-        if let Some(info) = s.sessions.iter_mut().find(|i| i.id == id) {
-            info.busy = Some(now - busy);
-        }
-    }
-    if let Some(info) = s.sessions.iter_mut().find(|i| i.id == "ses_fx0007aaaaaaaaaaaaaaaaaa") {
-        info.outcome = Some("failed".into());
-    }
-}
 
-rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [("layout-inbox", scene)]);
