@@ -577,12 +577,14 @@ pub fn toolbar<H: QuoteHost + 'static>(s: &H, p: &Pal, cx: &mut Cx<H>) -> Option
     let scale = cx.env().scale;
     let x = crate::snap_device_px(placed.x, origin[0], scale);
     let y = crate::snap_device_px(placed.y, origin[1], scale);
-    Some(
-        bar_with::<H>(p, placed.truncated, |s: &mut H, tx: &mut Tx| add(s, !tx.mods().alt, tx))
-            .absolute(x, y)
-            .paint_contained([origin[0] + x, origin[1] + y])
-            .opacity(placed.opacity),
-    )
+    let mut bar = bar_with::<H>(p, placed.truncated, |s: &mut H, tx: &mut Tx| add(s, !tx.mods().alt, tx))
+        .absolute(x, y)
+        .unmirrored()
+        .opacity(placed.opacity);
+    if placed.opacity > 0.0 && x.is_finite() && y.is_finite() {
+        bar = bar.paint_contained([origin[0] + x, origin[1] + y]);
+    }
+    Some(bar)
 }
 
 fn bar_button_shell(p: &Pal) -> El {

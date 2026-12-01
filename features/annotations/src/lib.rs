@@ -22,7 +22,7 @@ pub use quote::{FollowUp, OUTLINE_QUOTE, Pending, QuoteHost, Quotes, SendResult}
 /// device pixels and pairing it with `El::paint_contained` keeps the outer frame, icons, and text
 /// baselines locked in phase across fractional scales and zoom levels instead of jittering ±1 px.
 pub(crate) fn snap_device_px(v: f32, origin: f32, scale: f32) -> f32 {
-    if scale > 0.0 && scale.is_finite() {
+    if scale > 0.0 && scale.is_finite() && v.is_finite() && origin.is_finite() {
         ((origin + v) * scale + 0.5).floor() / scale - origin
     } else {
         v
