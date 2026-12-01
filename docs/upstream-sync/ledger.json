@@ -2,29 +2,29 @@
   "generated_at": "2026-12-02",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "2c3c40e70b66bfa428157a04ff0612fc9dcb333f",
+  "upstream_head": "c31dca429a353902e85e40043813353dafc9be02",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "21bca358d8",
-  "post_1114_commit_count": 1050,
-  "post_1114_in_ledger": 378,
-  "post_1114_skipped": 672,
+  "rune_desktop_head": "731ccce4bd",
+  "post_1114_commit_count": 1053,
+  "post_1114_in_ledger": 379,
+  "post_1114_skipped": 674,
   "post_1114_skipped_breakdown": {
     "test-only": 46,
     "ci-bench-deps": 37,
     "docs-site-data": 117,
     "tui-only": 39,
-    "cli-acp-only": 27,
-    "server-core-ai-codemode-internal": 406
+    "cli-acp-only": 28,
+    "server-core-ai-codemode-internal": 407
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 399,
+  "total_ledger_rows": 400,
   "status_counts": {
     "have it": 291,
     "not applicable": 105,
     "differs on purpose": 1,
     "partly": 1,
-    "missing": 1
+    "missing": 2
   },
   "rows": [
     {
@@ -10196,6 +10196,31 @@
       "risks": "none",
       "workstream": "UPSTREAM",
       "open_pr_note": "open PR #2054"
+    },
+    {
+      "id": "UP-379",
+      "window": "post-1120",
+      "pr": 67594,
+      "sha": "18f5774097",
+      "title": "fix(client): keep AppImage runtime env out of the background service",
+      "merged": "2026-12-01",
+      "packages": [
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/service-contender.ts"
+      ],
+      "summary": "Strips APPIMAGE, APPDIR, ARGV0, and OWD inherited from Desktop's Linux AppImage runtime before spawning the background opencode service so child tools do not mistake Desktop's AppImage for their own.",
+      "size": "XS",
+      "status": "missing",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/shell_env.rs"
+      ],
+      "status_evidence": "Open PR #2062 strips APPIMAGE, APPDIR, ARGV0, and OWD in apps/desktop/src/workspace/servers/sidecar/shell_env.rs (service_env, cached_service_env, login_env, and probe_shell); awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2062"
     }
   ],
   "browser_security_review": {
