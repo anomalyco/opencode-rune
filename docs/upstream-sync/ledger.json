@@ -2,25 +2,25 @@
   "generated_at": "2026-12-03",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "85d9d7620e928131a94b6f6b6a8ad55f91f0e0c6",
+  "upstream_head": "a29a8102675217a409d779891014c3cf83bb6016",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "ca36d4511c",
-  "post_1114_commit_count": 1114,
-  "post_1114_in_ledger": 405,
-  "post_1114_skipped": 709,
+  "rune_desktop_head": "9a58bd2394",
+  "post_1114_commit_count": 1116,
+  "post_1114_in_ledger": 406,
+  "post_1114_skipped": 710,
   "post_1114_skipped_breakdown": {
     "test-only": 48,
     "ci-bench-deps": 40,
     "docs-site-data": 120,
     "tui-only": 40,
     "cli-acp-only": 30,
-    "server-core-ai-codemode-internal": 431
+    "server-core-ai-codemode-internal": 432
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 426,
+  "total_ledger_rows": 427,
   "status_counts": {
-    "have it": 311,
+    "have it": 312,
     "not applicable": 111,
     "differs on purpose": 1,
     "partly": 1,
@@ -10936,7 +10936,7 @@
       ],
       "summary": "Replaces the Appearance theme dropdown with a rich swatch grid picker supporting live hover/keyboard preview and revert on cancel.",
       "size": "L",
-      "status": "missing",
+      "status": "have it",
       "rune_files": [
         "crates/opencode-ui/src/theme_swatch.rs",
         "features/settings/src/pages/theme_picker.rs",
@@ -10944,11 +10944,10 @@
         "apps/desktop/src/dialogs/settings/feature.rs",
         "apps/desktop/src/shell/view/mod.rs"
       ],
-      "status_evidence": "Open PR #2180 adds 5-band theme swatches, explicit theme-picker state machine with 180 ms hover warmup / 35 ms settle and live preview, searchable popover overlay, and i18n keys; awaiting CI and merge.",
+      "status_evidence": "PR #2180 (dev 9a58bd2394) adds 5-band theme swatches, explicit theme-picker state machine with 180 ms hover warmup / 35 ms settle and live preview, searchable popover overlay, and i18n keys.",
       "depends_on": "none",
       "risks": "none",
-      "workstream": "UPSTREAM",
-      "open_pr_note": "open PR #2180"
+      "workstream": "UPSTREAM"
     },
     {
       "id": "UP-405",
@@ -10979,10 +10978,38 @@
         "apps/desktop/src/shell/view/{sidebar,titlebar}.rs",
         "crates/opencode-i18n/locales/official/en.json"
       ],
-      "status_evidence": "Claimed for staged port (PR 1: contract, settings.v3 navigation schema, seed, Experimental toggle, Sidebar settings page, i18n; PR 2: pure navigationView projection, Sessions list/rows, Customize menu, and Tabs/groups wiring).",
+      "status_evidence": "Open PR #2187 (Part 1) adds the New navigation contract, settings.v3 navigation schema, first-enable seeding, Experimental toggle, Sidebar settings UI, Settings search entries, and 95 navigation.* i18n keys; Part 2 (Sessions list/rows, Customize menu, Tabs/groups) follows.",
       "depends_on": "none",
       "risks": "XL experiment (+5667/-127 across 30 files); staged into clean reviewable PRs.",
-      "workstream": "UPSTREAM"
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2187 (Part 1)"
+    },
+    {
+      "id": "UP-406",
+      "window": "post-1120",
+      "pr": 67800,
+      "sha": "a29a810267",
+      "title": "feat(gui-plugins): show the folder path before the file name in the file viewer",
+      "merged": "2026-12-02",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/file/artifact-toolbar.tsx",
+        "packages/gui-plugins/src/file/artifact-view.css"
+      ],
+      "summary": "Shows the relative folder path in faint ink with a trailing slash before the file name in the file viewer toolbar, with full path tooltip.",
+      "size": "XS",
+      "status": "missing",
+      "rune_files": [
+        "features/files/src/viewer.rs",
+        "features/files/src/viewer/toolbar.rs"
+      ],
+      "status_evidence": "Open PR #2189 computes the relative directory from the session root and displays it in faint ink with a trailing slash before the file name in artifact_toolbar; awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2189"
     }
   ],
   "browser_security_review": {
