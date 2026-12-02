@@ -3,6 +3,7 @@ pub(crate) mod agent_start;
 pub(crate) mod compaction;
 pub(crate) mod find;
 pub(crate) mod gallery;
+pub(crate) mod image_update;
 pub(crate) mod fold;
 pub(crate) mod motion_audit;
 pub(crate) mod odometer;

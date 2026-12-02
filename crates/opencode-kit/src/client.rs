@@ -19,11 +19,11 @@ use serde_json::Value;
 
 use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
-
 mod automations;
 pub mod browser_rpc;
 mod downloads;
 mod http;
+pub use http::ConditionalBytes;
 mod hub;
 mod ids;
 mod jobs;
@@ -710,7 +710,7 @@ impl Server {
         if resp.status().as_u16() != 200 {
             let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let body = resp.body_mut().with_config().limit(64 << 10).read_to_vec().unwrap_or_default();
-            let answer = http::Answer { status: resp.status().as_u16(), content_type, location, body, first_byte: Instant::now() };
+            let answer = http::Answer { status: resp.status().as_u16(), content_type, location, etag: None, body, first_byte: Instant::now() };
             return Err(answer.json("GET", "/api/event").err().unwrap_or_else(|| down(WireKind::Shape("an empty answer".into()))));
         }
         if !content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream") {

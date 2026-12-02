@@ -591,8 +591,8 @@ impl App {
         let files = server.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let home = (!self.home.is_empty()).then(|| (*self.home).clone());
-        self.composer_ext.attach.markdown.set_fetch(
-            std::sync::Arc::new(move |directory: &str, path: &str| {
+        self.composer_ext.attach.markdown.set_conditional_fetch(
+            std::sync::Arc::new(move |directory: &str, path: &str, etag: Option<&str>| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if files.is_local() {
                     let root = opencode_feature_open_in::pinned_local_root(directory, home.as_deref())
@@ -603,8 +603,17 @@ impl App {
                     }
                 }
                 let encoded = crate::review::data::encode_fs_path(path);
+                let url = format!("/api/fs/read/{encoded}?location%5Bdirectory%5D={}", crate::switcher::encode(directory));
                 files
-                    .get_bytes(&format!("/api/fs/read/{encoded}?location%5Bdirectory%5D={}", crate::switcher::encode(directory)))
+                    .get_bytes_if_modified(&url, etag)
+                    .map(|res| match res {
+                        opencode_kit::client::ConditionalBytes::NotModified { etag } => {
+                            session_view::images::markdown::FileFetchResult::NotModified { etag }
+                        }
+                        opencode_kit::client::ConditionalBytes::Modified { bytes, etag } => {
+                            session_view::images::markdown::FileFetchResult::Modified { bytes, etag }
+                        }
+                    })
                     .map_err(|e| e.kind.to_string())
             }),
             std::sync::Arc::new(crate::web_fetch::get),

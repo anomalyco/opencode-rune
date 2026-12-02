@@ -86,6 +86,7 @@ impl App {
         }
         if *self.route != Route::here(id.to_owned()) {
             crate::shell::memory_reclaim::on_tab_switched(self);
+            self.composer_ext.attach.markdown.invalidate_all_files();
         }
         *self.route = Route::here(id.to_owned());
         crate::narrow::follow_route(self, tx);

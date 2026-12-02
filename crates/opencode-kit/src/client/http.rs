@@ -17,9 +17,18 @@ pub(crate) struct Answer {
     pub status: u16,
     pub content_type: String,
     pub location: Option<String>,
+    pub etag: Option<String>,
     pub body: Vec<u8>,
     /// When its headers were in.
     pub first_byte: Instant,
+}
+
+/// Result of a conditional byte read (`If-None-Match`) against `/api/fs/read/*`.
+pub enum ConditionalBytes {
+    /// Server answered `304 Not Modified`; the caller's cached bytes remain current.
+    NotModified { etag: Option<String> },
+    /// Server answered `200` with the file's bytes and current `ETag`, if present.
+    Modified { bytes: Vec<u8>, etag: Option<String> },
 }
 
 /// Standard inline body budget for multi-message session pages.
@@ -94,7 +103,7 @@ impl Server {
         let mut resp = sent.map_err(|e| fail(transport(e)))?;
         let first_byte = Instant::now();
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let (status, content_type, location) = (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"));
+        let (status, content_type, location, etag) = (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"), header("etag"));
         // An error's body is only its explanation: a little of it is enough.
         let length = header("content-length").and_then(|s| s.parse::<u64>().ok());
         let body = if method == "HEAD" {
@@ -140,7 +149,7 @@ impl Server {
             // ureq enforces the limit on decoded bytes, not just the advertised transfer length.
             resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| fail(transport(e)))?
         };
-        Ok(Answer { status, content_type, location, body, first_byte })
+        Ok(Answer { status, content_type, location, etag, body, first_byte })
     }
 
     /// Reads a session message page with optional `media:` ref negotiation (`explicit_open`) and
@@ -173,6 +182,27 @@ impl Server {
     /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
     pub fn get_bytes_with_limit(&self, path: &str, limit: u64) -> Result<Vec<u8>, WireError> {
         self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?.bytes("GET", path)
+    }
+
+    /// Conditional raw bytes from `path` (`/api/fs/read/*`): sends `If-None-Match` when `etag` is
+    /// known so unchanged files answer `304 Not Modified` without transferring bytes (matches
+    /// official `packages/server/src/handlers/fs.ts:124-137`).
+    pub fn get_bytes_if_modified(&self, path: &str, etag: Option<&str>) -> Result<ConditionalBytes, WireError> {
+        let header;
+        let headers: &[(&str, &str)] = match etag {
+            Some(tag) if !tag.is_empty() => {
+                header = [("If-None-Match", tag)];
+                &header
+            }
+            _ => &[],
+        };
+        let answer = self.exchange("GET", path, None, Some(Duration::from_secs(60)), headers)?;
+        if answer.status == 304 {
+            return Ok(ConditionalBytes::NotModified { etag: answer.etag });
+        }
+        let next_etag = answer.etag.clone();
+        let bytes = answer.bytes("GET", path)?;
+        Ok(ConditionalBytes::Modified { bytes, etag: next_etag })
     }
 
     pub(crate) fn dress<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>) -> ureq::RequestBuilder<B> {

@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::{App, Route, Source, pickers, servers};
 
+mod images;
 pub mod incoming;
 pub mod stream;
 mod text_block;
@@ -560,6 +561,7 @@ impl App {
         changed |= done.status | self.status_landed(ty, data);
         changed |= self.note_review_event(ty, data);
         crate::files::watch::on_event(self, ty, data, &sid);
+        changed |= self.note_markdown_images_event(ty, data, &sid);
         if ty.starts_with("pty.") || ty.starts_with("persistent-pty.") {
             changed |= self.apply_pty_event(ty, data);
         }

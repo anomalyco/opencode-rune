@@ -108,6 +108,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             // change made meanwhile went unreported.
             crate::files::watch::connected(s);
             crate::files::watch::reread(s);
+            s.composer_ext.attach.markdown.invalidate_all_files();
         }
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
