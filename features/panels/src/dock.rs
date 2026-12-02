@@ -75,7 +75,7 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
 
     let h = bottom_height(host);
     let max_h = bottom_pane_max(host, cx);
-    let handle = el()
+    let handle = rune::el()
         .key("bottom-resize")
         .w_full()
         .h(8.0)
