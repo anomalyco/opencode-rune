@@ -393,6 +393,17 @@ fn fetch(
     Ok(())
 }
 
+fn is_loopback(url: &str) -> bool {
+    let authority = url.trim().split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(authority, |(h, _)| h)
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, p)| if p.parse::<u16>().is_ok() { h } else { authority })
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn send(
     r: &spec::HttpRequest,
     req_bytes: Option<Vec<u8>>,
@@ -400,7 +411,10 @@ fn send(
     vm: u64,
 ) -> Data {
     let timeout = Duration::from_secs_f64(r.timeout.unwrap_or(30.0).max(0.1));
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(timeout)).http_status_as_error(false).build().into();
+    let config = net_trust::agent_config_for(&r.url).timeout_global(Some(timeout)).http_status_as_error(false);
+    // Bypass HTTP_PROXY for loopback targets (127.0.0.1, localhost, [::1]) so SSH/WSL
+    // /api/info probes never leak Basic auth credentials to an outbound proxy.
+    let agent: ureq::Agent = if is_loopback(&r.url) { config.proxy(None) } else { config }.build().into();
     let method = r.method.map_or("GET", |m| m.as_str());
     let mut req = ureq::http::Request::builder().method(method).uri(r.url.as_str());
     for (k, v) in r.headers.iter().flatten() {
