@@ -177,25 +177,16 @@ impl GroupsDoc {
 #[derive(Default)]
 pub struct Store {
     pub doc: GroupsDoc,
-    pub hydrated: bool,
 }
 
-pub fn hydrate(s: &mut App) {
-    if super::state(s).groups.hydrated {
-        return;
-    }
-    if let Some(v) = crate::storage::json(crate::restore::GLOBAL, KEY) {
-        let doc = GroupsDoc::from_json(&v);
-        let st = &mut super::state_mut(s).groups;
-        st.doc = doc;
-        st.hydrated = true;
-    } else if crate::storage::ready() {
-        super::state_mut(s).groups.hydrated = true;
-    }
+pub fn restore(s: &mut App) {
+    let doc = crate::storage::json(crate::restore::GLOBAL, KEY)
+        .map(|v| GroupsDoc::from_json(&v))
+        .unwrap_or_default();
+    super::state_mut(s).groups.doc = doc;
 }
 
 pub fn update(s: &mut App, f: impl FnOnce(&mut GroupsDoc) -> bool) {
-    hydrate(s);
     if !f(&mut super::state_mut(s).groups.doc) {
         return;
     }

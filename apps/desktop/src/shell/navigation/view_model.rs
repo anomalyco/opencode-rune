@@ -669,7 +669,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         .into_iter()
         .filter_map(|id| {
             let t = s.tabs.iter().find(|t| t.is_draft() && t.id == id)?;
-            let preview = s.draft_text(&t.id).unwrap_or_else(|| t!("sidebar.newSession").to_owned());
+            let preview = s.draft_text(&t.id).unwrap_or_else(|| t!("command.session.new").to_owned());
             Some(NavDraft {
                 key: format!("draft:{}", t.id),
                 uid: t.uid(),

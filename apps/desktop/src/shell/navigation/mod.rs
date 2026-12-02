@@ -40,15 +40,5 @@ impl Feature<App> for NewNavigationFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&NEW_NAV);
-        builder.add_setup("new_navigation.hydrate", |s, _| {
-            groups::hydrate(s);
-        });
-        builder.schedule(crate::tick::stage::INGEST_HYDRATE, "new_navigation.hydrate_poll", |s, _, _| {
-            if !state(s).groups.hydrated {
-                groups::hydrate(s);
-                return state(s).groups.hydrated;
-            }
-            false
-        });
     }
 }

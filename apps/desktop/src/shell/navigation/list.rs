@@ -23,6 +23,20 @@ use crate::{App, Route};
 const SECTION_HEAD: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 const SUB_META: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
 
+/// Desktop's `pin` glyph (`packages/ui/src/icons/catalog.ts`).
+static PIN: rune::Icon = rune::Icon {
+    name: "pin",
+    view: 16.0,
+    body: r#"<path d="M9.5 2.5L13.5 6.5M10.5 3.5L7.5 6.5H5.5L9.5 10.5V8.5L12.5 5.5M7.5 8.5L2.5 13.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
+/// Hide-until-reply glyph (eye with diagonal slash, matching `packages/ui/src/icons/catalog.ts` eye).
+static EYE_OFF: rune::Icon = rune::Icon {
+    name: "eye-off",
+    view: 16.0,
+    body: r#"<path d="M2.5 2.5L13.5 13.5M6.3 6.3A2 2 0 0 0 9.7 9.7M4.2 5.4C2.9 6.2 2 7.1 1.5 8C2.5 9.5 4.5 12 8 12C9.2 12 10.3 11.7 11.2 11.1M7 4.1C7.3 4 7.7 4 8 4C11.5 4 13.5 6.5 14.5 8C14.1 8.6 13.5 9.3 12.8 10" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
 /// Visible row UIDs in exact rendered top-to-bottom order (for `App::nav_order`).
 pub fn visible_uids(s: &App) -> Vec<String> {
     let input = collect_input(s);
@@ -40,6 +54,7 @@ pub fn view(s: &App, p: &Pal) -> El {
 
     let home_active = *s.route == Route::Home && !s.settings_open();
     let auto_active = *s.route == Route::Automations && !s.settings_open();
+    let (_, home_glyph) = crate::view::sidebar::pinned_area::home_label(s);
     let actions = col()
         .key("nav-sessions-actions")
         .w_full()
@@ -56,8 +71,10 @@ pub fn view(s: &App, p: &Pal) -> El {
                 }),
         )
         .child(
-            action_btn(p, "nav-home", &ic::HOME, t!("home.title"), home_active)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.toggle_home(tx)),
+            action_btn(p, "nav-home", home_glyph, t!("home.title"), home_active)
+                .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    s.toggle_home(tx);
+                }),
         )
         .child(
             action_btn(p, "nav-automations", &crate::automations::CLOCK, t!("automations.title"), auto_active)
@@ -407,9 +424,9 @@ fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction]) -> Option<El>
         let (srv, id, pinned, archived) = (sr.session.server.clone(), sr.session.id.clone(), sr.pinned, sr.archived);
         let (glyph, label) = match act {
             RowAction::Archive => (&ic::ARCHIVE, if archived { t!("navigation.rowAction.undo.archive") } else { t!("navigation.rowAction.archive") }),
-            RowAction::Pin => (&ic::PIN, if pinned { t!("navigation.rowAction.undo.pin") } else { t!("navigation.rowAction.pin") }),
+            RowAction::Pin => (&PIN, if pinned { t!("navigation.rowAction.undo.pin") } else { t!("navigation.rowAction.pin") }),
             RowAction::MarkRead => (&ic::CHECK, if sr.status == Status::Unread { t!("navigation.rowAction.markRead") } else { t!("navigation.rowAction.undo.markRead") }),
-            RowAction::HideUntilReply => (&ic::EYE_OFF, t!("navigation.rowAction.hideUntilReply")),
+            RowAction::HideUntilReply => (&EYE_OFF, t!("navigation.rowAction.hideUntilReply")),
         };
         let btn = el()
             .key(format!("nav-act-{}-{}", act.name(), sr.uid))
