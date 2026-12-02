@@ -256,8 +256,15 @@ pub fn deferred() -> bool {
 }
 
 /// What [`First::fetch`] reads; the projects' answer says whether the server is OpenCode's.
-const FIRST_READS: [&str; 7] =
-    ["/api/project", "/api/session?limit=120", "/api/model", "/api/agent", "/api/provider", "/api/session/active", "/api/config"];
+const FIRST_READS: [&str; 7] = [
+    "/api/project",
+    opencode_kit::client::SESSION_INDEX_PATH,
+    "/api/model",
+    "/api/agent",
+    "/api/provider",
+    "/api/session/active",
+    "/api/config",
+];
 
 /// The page, as it starts: the browser asks for the first reads while the module starts and
 /// draws its first frame, and `on_ready`'s reads take up the answers.

@@ -21,6 +21,13 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// delay between failed or dropped stream attempts, and the minimum uptime that resets `attempt`.
 pub(super) const RECONNECT_DELAY_MS: u64 = 1_000;
 
+/// Bounded root-session index read (`packages/app/src/home/sessions/index.ts:9-28`:
+/// `HOME_SESSION_PAGE_LIMIT = 500`, `order: "desc"`, `parentID: null`). Also passes
+/// `archived=false` (matching `packages/app/src/shell/titlebar/recent-sessions.tsx:543`):
+/// archiving advances `time.updated`, so omitting it lets recently archived sessions crowd
+/// active roots out of the 500-row page; Inbox and Search fetch archived sessions separately.
+pub const SESSION_INDEX_PATH: &str = "/api/session?parentID=null&archived=false&order=desc&limit=500";
+
 /// Lifecycle of one `/api/event` stream worker, matching `packages/client/src/solid/connection.ts`:
 /// - `connectTimeout = 2_000` (`CONNECT_TIMEOUT`), `reconnectDelay = 1_000` (`RECONNECT_DELAY_MS`),
 ///   `defaultIdleTimeout = 45_000` (`EVENTS_IDLE`).
@@ -477,7 +484,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
             wake();
             ok
         };
-        let sessions = |server: &Server| server.get("/api/session?limit=120").map(|v| model::parse_sessions(&v));
+        let sessions = |server: &Server| server.get(SESSION_INDEX_PATH).map(|v| model::parse_sessions(&v));
         if let Err(e) = rune::task::serve("opencode-fetch", req_rx, move |r| {
                     let ok = match r {
                         Request::Session(id) => match server.read(&format!("/api/session/{id}/message?limit=80&order=desc")) {
