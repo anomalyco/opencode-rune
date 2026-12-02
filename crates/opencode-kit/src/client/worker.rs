@@ -466,7 +466,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
         // HTTP request or durability gate holds its own lane, never the dispatcher.
         let mut lanes = std::collections::HashMap::new();
         if let Err(e) = rune::task::serve("opencode-write", write_rx, move |w| {
-            let key = w.session().map(str::to_owned);
+            let key = w.lane();
             let lane = lanes.entry(key).or_insert_with(|| rune::task::queue("opencode-write-session", handle.clone()));
             if let Err(error) = lane.send(w) {
                 // No worker available: retain the write and its receipt, even if this

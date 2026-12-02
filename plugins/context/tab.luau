@@ -319,7 +319,8 @@ local function startExport(env: Env, sid: string)
                 if err and err ~= "" then err else I18n:T("export.failed.description")
             )
         end
-        local res = env.Server:RequestAsync("GET", `/api/session/{sid}`)
+        -- Matches `packages/app/src/session/export.ts:11` (60 s export timeout).
+        local res = env.Server:RequestAsync("GET", `/api/session/{sid}`, nil, { timeout = 60 })
         if not res.ok then
             return failed(res.error)
         end
@@ -331,7 +332,7 @@ local function startExport(env: Env, sid: string)
             local path = if cursor
                 then `/api/session/{sid}/message?limit=200&cursor={env.Server:EncodeUri(cursor)}`
                 else messagesPath(sid)
-            local page = env.Server:RequestAsync("GET", path)
+            local page = env.Server:RequestAsync("GET", path, nil, { timeout = 60 })
             if not page.ok then
                 return failed(page.error)
             end

@@ -235,10 +235,38 @@ pub enum Write {
     StartInNewWorktree { session: String, project: String, from: String, branch: Option<String>, prompt: Prompt },
 }
 
+/// Ordering lane for a [`Write`] (`worker.rs`):
+/// - `Session(id)`: ordered per-session mutations (prompts, creates, reverts, forks, inbox, metadata).
+/// - `Control(id)`: urgent control replies (`Interrupt`, `Background`, `Permission`, `Form`,
+///   `CancelForm`) that must never queue behind long-running shell/command executions.
+/// - `Shell(id)`: long-running `POST /api/session/:id/shell` runs, isolated from both prompts and
+///   controls so an active shell never starves prompts, Stop, permissions, or forms.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum WriteLane {
+    Session(Option<String>),
+    Control(String),
+    Shell(String),
+}
+
 impl Write {
     /// The ordering lane, including writes held for durable storage or tracked by a caller.
     /// Session-less operations keep their own serial lane.
-    pub(super) fn session(&self) -> Option<&str> {
+    pub(super) fn lane(&self) -> WriteLane {
+        match self {
+            Self::Interrupt(session)
+            | Self::Background { session, .. }
+            | Self::Permission { session, .. }
+            | Self::Form { session, .. }
+            | Self::CancelForm { session, .. } => WriteLane::Control(session.clone()),
+            Self::Shell { session, .. } => WriteLane::Shell(session.clone()),
+            Self::Tracked { write, .. } => write.lane(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Gated { write, .. } => write.lane(),
+            _ => WriteLane::Session(self.session().map(str::to_owned)),
+        }
+    }
+
+    fn session(&self) -> Option<&str> {
         match self {
             Self::Prompt { session, .. } | Self::Permission { session, .. }
             | Self::Form { session, .. } | Self::CancelForm { session, .. }

@@ -1,13 +1,46 @@
 //! Session revert and fork operations on [`Server`] (`packages/app/src/session/{revert,fork}.ts`,
 //! `packages/app/src/composer/submit.ts`).
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::client::{Prompt, Server};
 use crate::wire_error::{WireError, WireKind};
 use crate::model::{self, Delivery, SessionInfo};
 
+/// `REVERT_TIMEOUT_MS = 30_000` (`packages/app/src/session/revert.ts`).
+const REVERT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `FORK_TIMEOUT_MS = 30_000` (`packages/app/src/session/fork.ts`).
+const FORK_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Server {
+    /// Runs `command` in the session's directory; the server reports it as `shell.*` events.
+    /// Blocks until the command finishes (`packages/app/src/composer/submit.ts`), with no 15 s cap.
+    pub fn shell(&self, session: &str, id: Option<&str>, command: &str) -> Result<(), WireError> {
+        let mut body = serde_json::json!({ "command": command });
+        if let Some(id) = id {
+            body["id"] = id.into();
+        }
+        self.write_raw("POST", &format!("/api/session/{session}/shell"), Some(body.to_string().into_bytes()), None).map(|_| ())
+    }
+
+    /// `session.update` with a title: the body is `{"title": …}` and nothing else.
+    /// An empty title asks the server to regenerate the title with a model call (90 s timeout,
+    /// `packages/app/src/session/commands/regenerate-title-machine.ts:4`).
+    pub fn rename_session(&self, session: &str, title: &str) -> Result<(), WireError> {
+        let timeout = if title.is_empty() { Duration::from_secs(90) } else { Duration::from_secs(15) };
+        self.write_within("PATCH", &format!("/api/session/{session}"), Some(serde_json::json!({ "title": title })), timeout).map(|_| ())
+    }
+
+    /// `worktree.remove`: deletes the worktree `directory` of `project`, waiting up to 60 s when
+    /// non-forced (`WORKSPACE_DELETE_TIMEOUT_MS`) or 120 s when forced (`WORKSPACE_REMOVE_TIMEOUT_MS`).
+    pub fn remove_worktree_force(&self, project: &str, directory: &str, force: bool) -> Result<(), WireError> {
+        let body = serde_json::json!({ "projectID": project, "directory": directory, "force": force });
+        let timeout = Duration::from_secs(if force { 120 } else { 60 });
+        self.write_within("DELETE", "/api/worktree", Some(body), timeout).map(|_| ())
+    }
+
     /// Marks `session` read up to `idle` (`POST /api/session/:id/view`, Desktop's `session.view`).
     pub fn view(&self, session: &str, idle: i64) -> Result<(), WireError> {
         self.write("POST", &format!("/api/session/{session}/view"), Some(serde_json::json!({ "idle": idle }))).map(|_| ())
@@ -30,18 +63,18 @@ impl Server {
 
     /// Waits for `session`'s active run to settle (`POST /api/experimental/session/:id/wait`).
     pub fn wait(&self, session: &str) -> Result<(), WireError> {
-        self.write("POST", &format!("/api/experimental/session/{session}/wait"), None).map(|_| ())
+        self.write_within("POST", &format!("/api/experimental/session/{session}/wait"), None, REVERT_TIMEOUT).map(|_| ())
     }
 
     /// Moves `session` to `directory` (`POST /api/session/:id/move`), waiting up to 30 s
     /// (Desktop's `WORKSPACE_MOVE_TIMEOUT_MS`).
     pub fn move_session(&self, session: &str, directory: &str) -> Result<(), WireError> {
-        self.write_within("POST", &format!("/api/session/{session}/move"), Some(serde_json::json!({ "directory": directory })), std::time::Duration::from_secs(30)).map(|_| ())
+        self.write_within("POST", &format!("/api/session/{session}/move"), Some(serde_json::json!({ "directory": directory })), Duration::from_secs(30)).map(|_| ())
     }
 
     /// Stages a revert at `message` (`POST /api/session/:id/revert/stage`).
     pub fn revert_stage(&self, session: &str, message: &str) -> Result<Value, WireError> {
-        self.write("POST", &format!("/api/session/{session}/revert/stage"), Some(serde_json::json!({ "messageID": message })))
+        self.write_within("POST", &format!("/api/session/{session}/revert/stage"), Some(serde_json::json!({ "messageID": message })), REVERT_TIMEOUT)
     }
 
     /// Desktop's rewind sequence: `interrupt`, `wait`, then `revert/stage` at `message`.
@@ -53,12 +86,12 @@ impl Server {
 
     /// Clears a staged revert (`DELETE /api/session/:id/revert`), restoring reverted messages.
     pub fn revert_clear(&self, session: &str) -> Result<(), WireError> {
-        self.write("DELETE", &format!("/api/session/{session}/revert"), None).map(|_| ())
+        self.write_within("DELETE", &format!("/api/session/{session}/revert"), None, REVERT_TIMEOUT).map(|_| ())
     }
 
     /// Commits a staged revert (`POST /api/session/:id/revert/commit`).
     pub fn revert_commit(&self, session: &str) -> Result<(), WireError> {
-        self.write("POST", &format!("/api/session/{session}/revert/commit"), None).map(|_| ())
+        self.write_within("POST", &format!("/api/session/{session}/revert/commit"), None, REVERT_TIMEOUT).map(|_| ())
     }
 
     /// Desktop's take-back of an unanswered prompt after Stop (`session/revert.ts:293-304`): `wait`,
@@ -68,7 +101,7 @@ impl Server {
     pub fn take_back(&self, session: &str, message: &str) -> Result<(), WireError> {
         self.wait(session)?;
         let stage = serde_json::json!({ "messageID": message, "files": false });
-        self.write("POST", &format!("/api/session/{session}/revert/stage"), Some(stage))?;
+        self.write_within("POST", &format!("/api/session/{session}/revert/stage"), Some(stage), REVERT_TIMEOUT)?;
         self.revert_commit(session)
     }
 
@@ -101,7 +134,7 @@ impl Server {
             None => serde_json::json!({}),
         };
         let path = format!("/api/session/{session}/fork");
-        let v = self.write("POST", &path, Some(body))?;
+        let v = self.write_within("POST", &path, Some(body), FORK_TIMEOUT)?;
         let info = model::parse_session(v.get("data").unwrap_or(&v));
         if info.id.is_empty() { Err(WireError::new("POST", &path, WireKind::Shape("no session in the reply".into()))) } else { Ok(info) }
     }

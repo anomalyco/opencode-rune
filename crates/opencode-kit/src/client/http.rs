@@ -168,6 +168,16 @@ impl Server {
         Ok((value, crate::client::ReadTiming { first_byte, bytes, parsing }))
     }
 
+    /// `GET path` of OpenCode's JSON within `timeout`.
+    pub fn get_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, None, timeout).map(|(v, _)| v)
+    }
+
+    /// Like [`Server::read`], waiting up to `timeout` for the answer.
+    pub fn read_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, self.media_refs.then_some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
     /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office
     /// documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap; matches official
     /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
