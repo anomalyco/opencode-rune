@@ -202,8 +202,8 @@ pub fn section<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         current.clone()
     };
 
-    let anchor = "settings-title-model";
-    let menu_open = s.popup().open_at(anchor);
+    const ANCHOR: &str = "settings-title-model";
+    let menu_open = s.popup().open_at(ANCHOR);
     let mut trigger_label = row().center_y().gap(4.0).shrink().min_w(0.0);
     if let Some(m) = selected {
         trigger_label = trigger_label
@@ -216,7 +216,7 @@ pub fn section<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     }
 
     let trigger = row()
-        .key(anchor)
+        .key(ANCHOR)
         .role("button")
         .label_static(t!("settings.models.titleModel.title"))
         .expanded(menu_open)
@@ -229,9 +229,9 @@ pub fn section<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .fill(if menu_open { p.pressed } else { Color::TRANSPARENT })
         .hover(if menu_open { p.pressed } else { p.layer2 })
         .press(p.pressed)
-        .menu_button(anchor, |s: &mut H, tx: &mut Tx| {
+        .menu_button(ANCHOR, |s: &mut H, tx: &mut Tx| {
             let menu = build_menu(s);
-            popup::open(s, menu, anchor, tx, |s: &mut H, picked, tx| {
+            popup::open(s, menu, ANCHOR, tx, |s: &mut H, picked, tx| {
                 if let Some(val) = picked {
                     tx.instant();
                     select(s, val.to_owned());
