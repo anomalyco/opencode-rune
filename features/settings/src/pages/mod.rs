@@ -17,6 +17,7 @@ pub mod projects;
 pub mod providers;
 pub mod servers;
 pub mod shortcuts;
+pub mod theme_picker;
 pub mod timeline;
 pub mod worktrees;
 
@@ -180,6 +181,8 @@ pub struct State {
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
     pub fonts: appearance::Fields,
+    /// Appearance's theme picker popover with swatches and live preview (`opencode#67752`).
+    pub theme_picker: theme_picker::State,
     /// About's wordmark, which scrambles each time the page shows.
     pub wordmark: about::Wordmark,
     /// About's third-party notices dialog state.
@@ -205,6 +208,7 @@ impl State {
         self.accounts.blur();
         self.find.query.focused = false;
         self.fonts.blur();
+        self.theme_picker.blur();
         self.shortcuts.filter.focused = false;
         self.projects.filter.focused = false;
         self.project.name.focused = false;
@@ -261,6 +265,9 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
             project::load(host, &dir, *tab);
         }
         _ => {}
+    }
+    if host.settings_pages().page == Page::Appearance && page != Page::Appearance {
+        theme_picker::dispose(host);
     }
     if host.settings_pages().page == Page::Models && page != Page::Models {
         models::cancel_reveal(host);
