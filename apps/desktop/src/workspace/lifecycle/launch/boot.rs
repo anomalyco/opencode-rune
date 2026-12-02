@@ -666,6 +666,18 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
     let mut missing: Vec<String> = s.running.iter().filter_map(|id| s.missing_ancestor(id)).collect();
     missing.sort();
     missing.dedup();
+    // Restored subagent, archived Inbox, or older routed session outside the active-root index:
+    // verify via `Lookup` so valid sessions load metadata/ancestors and 404s fall back to Home.
+    let routed_lookup = match &*s.route {
+        Route::Session { id, server }
+            if server == crate::servers::runtime::active(s)
+                && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == *id)
+                && !s.sessions.iter().any(|x| x.id == *id) =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    };
     s.set_media_fetch();
     if let (Source::Live { server, requests, writes, .. }, Some(waker)) = (&mut *s.source, (*s.waker).clone()) {
         s.pages.set(session_pages::Pages::live(server.clone(), waker.clone(), s.launch.early_page.take(), s.composer_ext.attach.store.image_cache()));
@@ -676,14 +688,8 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         for t in s.tabs.iter().filter(|t| !t.is_draft() && !s.sessions.iter().any(|x| x.id == t.id)) {
             r.send(Request::Info(t.id.clone())).ok();
         }
-        // Restored subagent, archived Inbox, or older routed sessions outside the active-root index:
-        // verify via `Lookup` so valid sessions load their metadata/ancestors and 404s fall back to Home.
-        if let Route::Session { id, server } = &*s.route
-            && server == crate::servers::runtime::active(s)
-            && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == *id)
-            && !s.sessions.iter().any(|x| x.id == *id)
-        {
-            r.send(Request::Lookup(id.clone())).ok();
+        if let Some(id) = routed_lookup {
+            r.send(Request::Lookup(id)).ok();
         }
         for id in missing {
             r.send(Request::Info(id)).ok();

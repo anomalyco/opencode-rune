@@ -492,27 +492,27 @@ pub(crate) struct Archive {
 /// One-shot fetch of the newest archived root sessions (`ARCHIVED_LIMIT`): mirrors [`Branches`]'s
 /// bounded backoff retries (`BRANCH_RETRY_LIMIT`) on failure before resting as `Failed`.
 #[derive(Default)]
-enum ArchivedFetch { #[default] Idle, Loading { failures: u32, landed: ArchivedSlot }, Retrying { failures: u32, due: f64 }, Loaded, Failed }
-enum ArchivedEvent { Poll { now: f64 }, Landed { result: Result<Vec<SessionInfo>, ()>, now: f64 }, SpawnFailed, Reset }
-enum ArchivedEffect { Spawn(ArchivedSlot), WakeAfter(Duration), Loaded(Vec<SessionInfo>) }
+enum ArchivedFetch { #[default] Idle, Loading { failures: u32, started_ms: i64, landed: ArchivedSlot }, Retrying { failures: u32, due: f64 }, Loaded, Failed }
+enum ArchivedEvent { Poll { now: f64, now_ms: i64 }, Landed { result: Result<Vec<SessionInfo>, ()>, now: f64 }, SpawnFailed, Reset }
+enum ArchivedEffect { Spawn(ArchivedSlot), WakeAfter(Duration), Loaded { list: Vec<SessionInfo>, started_ms: i64 } }
 
 impl ArchivedFetch {
-    fn begin(&mut self, failures: u32) -> Option<ArchivedEffect> {
+    fn begin(&mut self, failures: u32, started_ms: i64) -> Option<ArchivedEffect> {
         let slot: ArchivedSlot = Arc::new(Mutex::new(None));
-        *self = Self::Loading { failures, landed: Arc::clone(&slot) };
+        *self = Self::Loading { failures, started_ms, landed: Arc::clone(&slot) };
         Some(ArchivedEffect::Spawn(slot))
     }
 
     fn step(&mut self, event: ArchivedEvent) -> Option<ArchivedEffect> {
         match (std::mem::take(self), event) {
-            (Self::Idle, ArchivedEvent::Poll { .. }) => self.begin(0),
-            (Self::Retrying { failures, due }, ArchivedEvent::Poll { now }) if due <= now + 1e-9 => self.begin(failures),
-            (Self::Retrying { failures, due }, ArchivedEvent::Poll { now }) => {
+            (Self::Idle, ArchivedEvent::Poll { now_ms, .. }) => self.begin(0, now_ms),
+            (Self::Retrying { failures, due }, ArchivedEvent::Poll { now, now_ms }) if due <= now + 1e-9 => self.begin(failures, now_ms),
+            (Self::Retrying { failures, due }, ArchivedEvent::Poll { now, .. }) => {
                 *self = Self::Retrying { failures, due };
                 Some(ArchivedEffect::WakeAfter(Duration::from_secs_f64((due - now).max(0.0))))
             }
-            (Self::Loading { failures, .. }, ArchivedEvent::Landed { result, now }) => match result {
-                Ok(list) => { *self = Self::Loaded; Some(ArchivedEffect::Loaded(list)) }
+            (Self::Loading { failures, started_ms, .. }, ArchivedEvent::Landed { result, now }) => match result {
+                Ok(list) => { *self = Self::Loaded; Some(ArchivedEffect::Loaded { list, started_ms }) }
                 Err(()) if failures >= BRANCH_RETRY_LIMIT => { *self = Self::Failed; None }
                 Err(()) => {
                     let delay = (BRANCH_RETRY_DELAY * f64::from(1u32 << failures)).min(BRANCH_RETRY_MAX_DELAY);
@@ -673,10 +673,11 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if let Some(result) = landed {
         let archive = s.sidebar_inbox.archives.entry(here).or_default();
         return match archive.fetch.step(ArchivedEvent::Landed { result, now }) {
-            Some(ArchivedEffect::Loaded(list)) => {
-                // What was archived here while the read ran stays, ahead of what it read.
-                let read: Vec<SessionInfo> = list.into_iter().filter(|r| !archive.list.iter().any(|a| a.id == r.id)).collect();
-                archive.list.extend(read);
+            Some(ArchivedEffect::Loaded { list, started_ms }) => {
+                // Keep sessions archived locally while the read ran ahead of the fresh server page.
+                let mut next: Vec<SessionInfo> = archive.list.drain(..).filter(|a| a.archived.is_some_and(|t| t >= started_ms) && !list.iter().any(|r| r.id == a.id)).collect();
+                next.extend(list);
+                archive.list = next;
                 true
             }
             Some(ArchivedEffect::WakeAfter(after)) => { tx.wake_after(after); false }
@@ -685,10 +686,9 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     if resting { return false; }
     let Source::Live { server, .. } = &*s.source else { return false };
-    let server = server.clone();
-    let wake = (*s.waker).clone();
+    let (server, wake, now_ms) = (server.clone(), (*s.waker).clone(), *s.now_ms);
     let archive = s.sidebar_inbox.archives.entry(here).or_default();
-    match archive.fetch.step(ArchivedEvent::Poll { now }) {
+    match archive.fetch.step(ArchivedEvent::Poll { now, now_ms }) {
         Some(ArchivedEffect::Spawn(slot)) => {
             if rune::task::spawn("inbox-archived", move || {
                 let result = server.get("/api/session?parentID=null&archived=true&limit=50").map(|v| opencode_kit::model::parse_sessions(&v)).map_err(|_| ());

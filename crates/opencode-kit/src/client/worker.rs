@@ -515,10 +515,11 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                             Ok(v) => send(Incoming::Info(model::parse_session(v.get("data").unwrap_or(&v)))),
                             Err(e) => send(Incoming::Failed(e)),
                         },
-                        // A miss (deleted, another server's) says so quietly, not as a status.
+                        // A 404 miss (deleted, another server's) says so quietly; transient failures stay silent.
                         Request::Lookup(id) => match server.get(&format!("/api/session/{id}")) {
                             Ok(v) => send(Incoming::Info(model::parse_session(v.get("data").unwrap_or(&v)))),
-                            Err(_) => send(Incoming::LookupMissing(id)),
+                            Err(e) if e.status() == Some(404) => send(Incoming::LookupMissing(id)),
+                            Err(_) => true,
                         },
                         Request::Active => match server.get("/api/session/active") {
                             Ok(v) => {

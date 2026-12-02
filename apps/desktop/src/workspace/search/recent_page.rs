@@ -169,6 +169,7 @@ impl App {
         for info in &mut list {
             if let Some(&old) = viewed.get(&info.id) { info.viewed = info.viewed.max(old); }
         }
+        let here = crate::servers::runtime::active(self).clone();
         let mut verify = Vec::new();
         for old in self.sessions.drain(..) {
             if self.recent_page.times.contains_key(&old.id) { continue; }
@@ -177,9 +178,8 @@ impl App {
                 && prev_listed.contains(&old.id)
                 && (complete || new_oldest.is_some_and(|oldest| old.active_ms() >= oldest));
             if vanished {
-                let here = crate::servers::runtime::active(self);
-                let open = self.tabs.iter().any(|t| !t.is_draft() && t.server == *here && t.id == old.id)
-                    || matches!(&*self.route, crate::Route::Session { id, server } if server == here && *id == old.id);
+                let open = self.tabs.iter().any(|t| !t.is_draft() && t.server == here && t.id == old.id)
+                    || matches!(&*self.route, crate::Route::Session { id, server } if server == &here && *id == old.id);
                 if !open { continue; }
                 verify.push(old.id.clone());
             }
