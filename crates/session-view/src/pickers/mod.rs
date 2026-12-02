@@ -183,6 +183,10 @@ pub struct Pickers {
     /// `/api/provider`'s ids in its order: the connected providers (`global-sync/utils.ts`
     /// `normalizeProviderList`).
     pub provider_order: Vec<String>,
+    /// Whether `/api/provider` (or a fixture/saved catalog) has populated `provider_order`.
+    pub providers_loaded: bool,
+    /// Whether `/api/model` (or a fixture/saved catalog) has populated `models`.
+    pub models_loaded: bool,
     /// Each provider's `integrationID` from `/api/provider`, used to group Console workspace
     /// providers together (`providers/catalog/console.ts` `consoleProviderGroup`).
     pub provider_integrations: HashMap<String, String>,
@@ -291,6 +295,8 @@ impl Pickers {
         self.load_limits(&fixture["models"]);
         // A fixture may name its providers too, as the server's `/api/provider` does.
         self.load_providers(&fixture["providers"]);
+        self.providers_loaded = true;
+        self.models_loaded = true;
         self.agents = fixture["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     }
 
@@ -299,6 +305,9 @@ impl Pickers {
     /// its id; the groups stay keyed by the id. A list that names nothing leaves
     /// the headers as they are, and a fixture may give one too.
     pub fn load_providers(&mut self, providers: &Value) {
+        if providers.is_array() {
+            self.providers_loaded = true;
+        }
         self.provider_order = providers.as_array().into_iter().flatten().filter_map(|p| p["id"].as_str()).map(str::to_owned).collect();
         self.providers = providers.as_array().into_iter().flatten().filter_map(|p| {
             let (id, name) = (p["id"].as_str()?, p["name"].as_str()?);
@@ -354,6 +363,9 @@ impl Pickers {
     }
 
     pub fn load_models(&mut self, models: &Value) {
+        if models.is_array() {
+            self.models_loaded = true;
+        }
         let now = wall_ms();
         let s = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_owned();
         let listed: Vec<&Value> = models.as_array().into_iter().flatten()
@@ -397,6 +409,12 @@ impl Pickers {
                 variant: m["variant"].as_str().unwrap_or("").to_owned(),
             }),
         });
+    }
+
+    /// Whether both the provider and model catalogs have loaded for the active server.
+    /// Callers must not treat an unloaded catalog as "no paid provider connected".
+    pub fn catalog_loaded(&self) -> bool {
+        self.providers_loaded && self.models_loaded
     }
 
     /// Whether any connected provider beyond keyless free OpenCode Zen models is available

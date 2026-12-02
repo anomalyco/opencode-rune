@@ -361,6 +361,8 @@ impl Half {
         swap(&mut a.models, &mut b.models);
         swap(&mut a.providers, &mut b.providers);
         swap(&mut a.provider_order, &mut b.provider_order);
+        swap(&mut a.providers_loaded, &mut b.providers_loaded);
+        swap(&mut a.models_loaded, &mut b.models_loaded);
         swap(&mut a.configured, &mut b.configured);
         swap(&mut a.limits, &mut b.limits);
         swap(&mut a.paid, &mut b.paid);

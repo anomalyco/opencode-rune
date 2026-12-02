@@ -122,17 +122,18 @@ pub(crate) fn on_step_failed(s: &mut App, data: &Value) -> bool {
     let retry_after_ms = data["error"]["retryAfterMs"]
         .as_i64()
         .or_else(|| data["error"]["retryAfterMs"].as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x as i64));
-    let changed = dispatch(s, Event::LimitHit { created_ms, retry_after_ms });
-    if replaces_composer(s) {
+    let mut changed = dispatch(s, Event::LimitHit { created_ms, retry_after_ms });
+    if replaces_composer(s) && s.composer.focused {
         s.composer.focused = false;
+        changed = true;
     }
     changed
 }
 
-/// Whether the free-tier limit currently holds (unexpired and no paid provider connected).
+/// Whether the free-tier limit currently holds (catalog loaded, unexpired, and no paid provider).
 pub(crate) fn active(s: &App) -> bool {
     let State::Active { reset_at } = s.kernel.slots.get(&FREE_LIMIT).state else { return false };
-    if s.composer_ext.pickers.has_paid_provider() {
+    if !s.composer_ext.pickers.catalog_loaded() || s.composer_ext.pickers.has_paid_provider() {
         return false;
     }
     reset_at.is_none_or(|at| at > *s.now_ms)
@@ -144,10 +145,11 @@ pub(crate) fn replaces_composer(s: &App) -> bool {
 }
 
 /// Hydrates persisted free-limit state once storage is ready and wakes once when an active limit
-/// expires (zero idle wakes when inactive or when a paid provider is connected).
+/// expires (zero idle wakes when inactive, unloaded, or when a paid provider is connected).
+/// Scheduled in `DERIVE_COMPOSER` so `arm_expiry` and focus release observe post-ingest catalogs.
 fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
     let state = s.kernel.slots.get(&FREE_LIMIT).state;
-    match state {
+    let mut changed = match state {
         State::Unloaded => {
             if s.persists() && !crate::storage::is_ready() {
                 return false;
@@ -170,12 +172,22 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
             false
         }
         State::Clear | State::Active { reset_at: None } => false,
+    };
+    if replaces_composer(s) {
+        if s.composer.focused || tx.focused() == Some("prompt") {
+            tx.blur();
+        }
+        if s.composer.focused {
+            s.composer.focused = false;
+            changed = true;
+        }
     }
+    changed
 }
 
 fn arm_expiry(s: &App, tx: &mut Tx) {
     let State::Active { reset_at: Some(at) } = s.kernel.slots.get(&FREE_LIMIT).state else { return };
-    if s.composer_ext.pickers.has_paid_provider() {
+    if !s.composer_ext.pickers.catalog_loaded() || s.composer_ext.pickers.has_paid_provider() {
         return;
     }
     let remaining_ms = (at - *s.now_ms).max(0) as u64;
@@ -270,28 +282,17 @@ impl Feature<App> for FreeLimitFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&FREE_LIMIT);
-        builder.schedule(crate::tick::stage::INGEST_HYDRATE, "free_limit.poll", poll);
+        builder.schedule(crate::tick::stage::DERIVE_COMPOSER, "free_limit.poll", poll);
     }
 }
 
 fn scene(s: &mut App, reset_at: Option<i64>) {
     crate::scenes::open_scene(s);
     // Keep only a free OpenCode model so `has_paid_provider()` stays false in the scene.
-    s.composer_ext.pickers.provider_order = vec!["opencode".into()];
-    s.composer_ext.pickers.models = vec![crate::pickers::Model {
-        key: "opencode:big-pickle".into(),
-        id: "big-pickle".into(),
-        provider: "opencode".into(),
-        group: "OpenCode".into(),
-        name: "Big Pickle".into(),
-        variants: Vec::new(),
-        hidden: false,
-        free: true,
-        latest: false,
-        inputs: Default::default(),
-        tools: true,
-        speed: None,
-    }];
+    s.composer_ext.pickers.load_providers(&json!([{ "id": "opencode", "name": "OpenCode" }]));
+    s.composer_ext.pickers.load_models(&json!([
+        { "id": "big-pickle", "providerID": "opencode", "name": "Big Pickle", "cost": [{ "input": 0.0 }], "capabilities": { "tools": true } }
+    ]));
     dispatch(s, Event::Seed(State::Active { reset_at }));
 }
 

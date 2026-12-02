@@ -75,6 +75,20 @@ pub(crate) fn save(s: &App) {
     agents.sort();
     agents.into_iter().filter_map(|a| pickers.agent_models.get(a)).cloned().for_each(&mut want);
     let paid = |m: &opencode_kit::model::Model| pickers.paid.contains(&m.key);
+    // Preserve paid-provider status on Frame 1 when the user's only provider is "opencode" and
+    // their open tabs happen to be on free models (`has_paid_provider` inspects `!m.free`).
+    let paid_opencode = |m: &opencode_kit::model::Model| m.provider == "opencode" && paid(m) && !m.free;
+    if !pickers.provider_order.iter().any(|id| id != "opencode")
+        && let Some(paid_oc) = pickers.models.iter().find(|m| paid_opencode(m))
+        && !wanted.iter().take(MODELS).any(|w| pickers.models.iter().any(|x| x.id == w.id && x.provider == w.provider && paid_opencode(x)))
+    {
+        let witness = ModelRef { id: paid_oc.id.clone(), provider: paid_oc.provider.clone(), variant: String::new() };
+        if wanted.len() >= MODELS {
+            wanted[MODELS - 1] = witness;
+        } else {
+            wanted.push(witness);
+        }
+    }
     let models: Vec<Value> = wanted
         .iter()
         .take(MODELS)
