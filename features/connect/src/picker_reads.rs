@@ -23,12 +23,13 @@ const MIN_GAP_SECS: f64 = 1.0;
 /// Maximum number of per-directory agent slots kept per server.
 const MAX_AGENT_LOCATIONS: usize = 32;
 
-/// One of the four catalogs the composer's pickers read.
+/// One of the catalogs the composer's pickers and Connect/Settings read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerList {
     Providers,
     Config,
     Models,
+    Integrations,
     Agents,
 }
 
@@ -37,12 +38,20 @@ enum GlobalList {
     Providers,
     Config,
     Models,
+    Integrations,
 }
 
-const GLOBAL_LISTS: [GlobalList; 3] = [
+const BOOT_GLOBAL_LISTS: [GlobalList; 3] = [
     GlobalList::Providers,
     GlobalList::Config,
     GlobalList::Models,
+];
+
+const GLOBAL_LISTS: [GlobalList; 4] = [
+    GlobalList::Providers,
+    GlobalList::Config,
+    GlobalList::Models,
+    GlobalList::Integrations,
 ];
 
 impl GlobalList {
@@ -51,6 +60,7 @@ impl GlobalList {
             Self::Providers => 0,
             Self::Config => 1,
             Self::Models => 2,
+            Self::Integrations => 3,
         }
     }
 
@@ -59,6 +69,7 @@ impl GlobalList {
             Self::Providers => PickerList::Providers,
             Self::Config => PickerList::Config,
             Self::Models => PickerList::Models,
+            Self::Integrations => PickerList::Integrations,
         }
     }
 
@@ -67,9 +78,18 @@ impl GlobalList {
             return false;
         };
         match self {
-            Self::Providers => host.load_providers(list),
+            Self::Providers => {
+                host.load_providers(list);
+                let server = host.server_key();
+                host.catalogs_mut().sync_default_providers(&server, crate::catalog::parse_providers(list));
+            }
             Self::Config => host.load_config(list),
             Self::Models => host.load_models(list),
+            Self::Integrations => {
+                let server = host.server_key();
+                host.catalogs_mut()
+                    .sync_default_integrations(&server, opencode_kit::integration::parse_integrations(list));
+            }
         }
         true
     }
@@ -81,6 +101,7 @@ impl PickerList {
             Self::Providers => Some(GlobalList::Providers),
             Self::Config => Some(GlobalList::Config),
             Self::Models => Some(GlobalList::Models),
+            Self::Integrations => Some(GlobalList::Integrations),
             Self::Agents => None,
         }
     }
@@ -90,6 +111,7 @@ impl PickerList {
             Self::Providers => "/api/provider".to_owned(),
             Self::Config => "/api/config".to_owned(),
             Self::Models => "/api/model".to_owned(),
+            Self::Integrations => "/api/integration".to_owned(),
             Self::Agents => format!("/api/agent{}", location_query(dir)),
         }
     }
@@ -420,9 +442,9 @@ fn step_agents(state: &mut AgentLocations, event: AgentEvent<'_>) -> Effects<Age
 /// is tracked per workspace directory.
 #[derive(Default)]
 pub struct PickerReads {
-    seq: [Seq; 3],
-    due: [Option<f64>; 3],
-    last_sent: [Option<f64>; 3],
+    seq: [Seq; 4],
+    due: [Option<f64>; 4],
+    last_sent: [Option<f64>; 4],
     agents: AgentLocations,
 }
 
@@ -508,7 +530,7 @@ fn run_agent_effects(host: &mut dyn ConnectHost, effects: Effects<AgentEffect>, 
 /// for any list that didn't arrive.
 pub fn first(host: &mut dyn ConnectHost, replies: [Option<Value>; 4]) {
     let [providers, config, models, agents] = replies;
-    for (list, reply) in GLOBAL_LISTS.into_iter().zip([providers, config, models]) {
+    for (list, reply) in BOOT_GLOBAL_LISTS.into_iter().zip([providers, config, models]) {
         let generation = {
             let pr = host.picker_reads_mut();
             pr.due[list.idx()] = None;
@@ -696,6 +718,9 @@ pub(crate) fn apply(host: &mut dyn ConnectHost, reply: PickerReadReply, tx: &mut
     }
     if global.apply(host, value.as_ref()) {
         tx.instant();
+        if matches!(global, GlobalList::Providers | GlobalList::Integrations) {
+            crate::catalogs_changed(host, tx);
+        }
         host.on_models_changed(tx);
     } else if !client_error
         && let Some(next) = read.failed()

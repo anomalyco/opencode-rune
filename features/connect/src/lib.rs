@@ -24,9 +24,11 @@ use rune::machine::Effects;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
 use opencode_kit::model::Model;
+use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
-    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, provider_infos, seed_catalogs, sync_catalogs,
+    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, invalidate_catalogs,
+    on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
 };
 pub use picker_reads::{PickerList, PickerRead, PickerReads};
 pub use run::{ConnectJob, ConnectReply, ConnectRequest, apply_reply, execute_request};
@@ -294,6 +296,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn connect_mut(&mut self) -> &mut Connect;
     fn catalogs(&self) -> &Catalogs;
     fn catalogs_mut(&mut self) -> &mut Catalogs;
+
+    /// Active server key that catalog caches belong to.
+    fn server_key(&self) -> ServerKey {
+        ServerKey::sidecar()
+    }
 
     /// Folder for a composer-launched sign-in (the active session's or draft's directory).
     fn active_directory(&self) -> String;

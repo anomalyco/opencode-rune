@@ -32,6 +32,10 @@ impl ConnectHost for App {
         self.kernel.slots.get_mut(&CATALOGS)
     }
 
+    fn server_key(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn active_directory(&self) -> String {
         match &*self.route {
             crate::Route::Session { id, .. } => self.session(id).map(|s| s.directory.clone()).unwrap_or_default(),
@@ -270,6 +274,11 @@ impl App {
     /// Reads `dir`'s integrations, providers, and model list again.
     pub(crate) fn sync_catalogs(&mut self, dir: Option<String>) {
         sync_catalogs(self, dir);
+    }
+
+    /// Drops cached integrations and providers for `key` when its server connection is replaced.
+    pub(crate) fn forget_server_catalogs(&mut self, key: &opencode_kit::servers::ServerKey) {
+        self.kernel.slots.get_mut(&CATALOGS).invalidate(key, None);
     }
 }
 

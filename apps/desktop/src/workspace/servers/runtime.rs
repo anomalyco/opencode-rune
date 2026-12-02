@@ -357,15 +357,7 @@ impl Half {
         swap(&mut self.request_reads, &mut s.request_reads);
         swap(&mut self.used, &mut s.project_state.used);
         swap(&mut self.branches, &mut s.sidebar_inbox.branches);
-        let (a, b) = (&mut self.pickers, &mut s.composer_ext.pickers);
-        swap(&mut a.models, &mut b.models);
-        swap(&mut a.providers, &mut b.providers);
-        swap(&mut a.provider_order, &mut b.provider_order);
-        swap(&mut a.configured, &mut b.configured);
-        swap(&mut a.limits, &mut b.limits);
-        swap(&mut a.paid, &mut b.paid);
-        swap(&mut a.agents, &mut b.agents);
-        swap(&mut a.agent_models, &mut b.agent_models);
+        self.pickers.swap_server_catalog(&mut s.composer_ext.pickers);
     }
 }
 
@@ -740,6 +732,7 @@ fn refit(s: &mut App) {
         s.checkout.parked.retain(|(k, ..)| *k != key);
         s.launch.forget(key.as_str());
         s.services.server_links.forget(key.as_str());
+        s.forget_server_catalogs(&key);
         crate::session::meta::flags::connection_replaced(s, &key);
     }
     let key = s.checkout.active.clone();
@@ -754,6 +747,7 @@ fn refit(s: &mut App) {
         peer::keep_reading(s, kept);
         s.checkout.meta = meta;
         peer::enter(s);
+        s.forget_server_catalogs(&key);
         crate::session::meta::flags::connection_replaced(s, &key);
     }
     if let Some(l) = listed.iter().find(|l| l.key == key) {

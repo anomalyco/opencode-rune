@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::{App, Route, Source, pickers, servers};
 
 pub mod incoming;
+mod invalidate;
 pub mod stream;
 mod text_block;
 
@@ -630,54 +631,7 @@ impl App {
             let active_server = crate::servers::runtime::active(self).clone();
             crate::surfaces::browser::rpc::on_session_lifecycle(self, &active_server, ty, &sid);
         }
-        if let Some(list) = match ty {
-            "provider.updated" => Some(crate::connect::PickerList::Providers),
-            "model.updated" => Some(crate::connect::PickerList::Models),
-            "config.updated" => Some(crate::connect::PickerList::Config),
-            _ => None,
-        } {
-            // Only react to global updates or updates for the active/default location, and
-            // coalesce bursts per single resource (`packages/app/src/runtime/server/sync.tsx:163`,
-            // `packages/client/src/solid/data.ts:346-356,1460-1528`).
-            let loc = data["eventLocation"]["directory"].as_str();
-            let active_dir = match &*self.route {
-                Route::Session { id, .. } => self.session(id).map(|i| i.directory.as_str()),
-                Route::Draft(_) => Some(self.draft_dir()),
-                Route::Home | Route::Automations => None,
-            };
-            if loc.is_none() || loc == crate::start_location::server_directory(self) || loc == active_dir {
-                let now = *self.clock;
-                crate::connect::picker_reads::schedule(self, list, now);
-            }
-        }
-        if ty == "command.updated" {
-            // Refresh composer slash commands on both location-scoped and locationless deferred
-            // plugin registrations (`packages/client/src/solid/data.ts:1522-1540`, `opencode#66813`).
-            let loc = data["eventLocation"]["directory"].as_str();
-            self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.invalidate(loc);
-            changed = true;
-        }
-        if ty == "skill.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(loc);
-            crate::settings::pages::extensions::on_skill_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, loc);
-            changed = true;
-        }
-        if ty == "agent.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            let now = *self.clock;
-            let server_dir = crate::start_location::server_directory(self).map(str::to_owned);
-            if crate::connect::picker_reads::on_agent_updated(self, loc, server_dir.as_deref(), now) {
-                changed = true;
-            }
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(loc);
-        }
-        if ty == "config.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            crate::settings::pages::extensions::on_config_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, loc);
-        }
+        changed |= self.invalidate_catalogs_on_event(ty, data);
         changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
         if done.project { self.list_unlisted_worktrees(); }
         if done.project || done.renamed {
