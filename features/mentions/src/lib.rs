@@ -480,11 +480,12 @@ pub fn sync_search(host: &mut dyn MentionsHost, tx: &mut Tx) {
     });
 }
 
-/// Parses a direct session-ID query word (`ses_...` or `@session:ses_...`), matching
-/// `packages/util/src/session-mention.ts::parseSessionID` and rejecting whitespace/path chars.
-fn parse_session_id_word(text: &str) -> Option<&str> {
+/// Parses a direct session-ID query word (`ses_...`, `session:ses_...`, or `@session:ses_...`),
+/// matching `packages/util/src/session-mention.ts::parseSessionID` (including `session:` after
+/// `trigger()` strips the leading `@`) and rejecting whitespace/path chars.
+pub(crate) fn parse_session_id_word(text: &str) -> Option<&str> {
     let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("@session:") {
+    if let Some(rest) = trimmed.strip_prefix("@session:").or_else(|| trimmed.strip_prefix("session:")) {
         return rest
             .strip_prefix("ses_")
             .filter(|s| s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
