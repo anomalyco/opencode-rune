@@ -408,6 +408,11 @@ impl Server {
     /// Sends what [`Server::prepare`] made: the agent and model switches, then the prompt.
     pub fn send_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         self.apply_choice(session, prompt)?;
+        self.post_prepared(session, prompt, request)
+    }
+
+    /// Posts the already-prepared command or prompt body after [`Self::apply_choice`].
+    pub(crate) fn post_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         match request {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).map(|_| None),
             Prepared::Prompt(body) => {
@@ -417,10 +422,11 @@ impl Server {
             }
         }
     }
+
     /// Desktop's `applySelection`: a prompt that runs now (a steer, or any prompt to an idle
     /// session) switches the session's agent, then its model, before it's admitted. A queued one
     /// mustn't reconfigure the turn it waits behind, so it only records its choice.
-    fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
+    pub(crate) fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
         if prompt.delivery == Some(Delivery::Queue) {
             return Ok(());
         }

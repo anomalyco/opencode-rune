@@ -236,16 +236,14 @@ pub enum Write {
 }
 
 /// Ordering lane for a [`Write`] (`worker.rs`):
-/// - `Session(id)`: ordered per-session mutations (prompts, creates, reverts, forks, inbox, metadata).
+/// - `Session(id)`: ordered per-session mutations (prompts, shells, creates, reverts, forks, inbox,
+///   metadata), keeping shells and prompts in Enter-press order (`packages/app/src/composer/submit.ts`).
 /// - `Control(id)`: urgent control replies (`Interrupt`, `Background`, `Permission`, `Form`,
 ///   `CancelForm`) that must never queue behind long-running shell/command executions.
-/// - `Shell(id)`: long-running `POST /api/session/:id/shell` runs, isolated from both prompts and
-///   controls so an active shell never starves prompts, Stop, permissions, or forms.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum WriteLane {
     Session(Option<String>),
     Control(String),
-    Shell(String),
 }
 
 impl Write {
@@ -258,7 +256,6 @@ impl Write {
             | Self::Permission { session, .. }
             | Self::Form { session, .. }
             | Self::CancelForm { session, .. } => WriteLane::Control(session.clone()),
-            Self::Shell { session, .. } => WriteLane::Shell(session.clone()),
             Self::Tracked { write, .. } => write.lane(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Gated { write, .. } => write.lane(),

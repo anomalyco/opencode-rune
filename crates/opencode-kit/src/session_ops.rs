@@ -105,9 +105,9 @@ impl Server {
         self.revert_commit(session)
     }
 
-    /// Sends `prompt` from a staged revert (`composer/submit.ts`): switches agent, commits the
-    /// staged revert, switches model, then sends the prompt or command.
-    pub fn send_from_revert(&self, session: &str, prompt: &Prompt) -> Result<Option<String>, WireError> {
+    /// Pre-work for sending `prompt` from a staged revert (`composer/submit.ts`): switches agent,
+    /// commits the staged revert, and switches model synchronously on the session lane.
+    pub(crate) fn prepare_from_revert(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
         if prompt.delivery != Some(Delivery::Queue)
             && let Some(agent) = &prompt.agent
         {
@@ -119,6 +119,13 @@ impl Server {
         {
             self.switch_model(session, m)?;
         }
+        Ok(())
+    }
+
+    /// Sends `prompt` from a staged revert (`composer/submit.ts`): switches agent, commits the
+    /// staged revert, switches model, then sends the prompt or command.
+    pub fn send_from_revert(&self, session: &str, prompt: &Prompt) -> Result<Option<String>, WireError> {
+        self.prepare_from_revert(session, prompt)?;
         if prompt.command.is_some() {
             return self.write_bytes(&format!("/api/session/{session}/command"), prompt.command_body().to_string().into_bytes(), crate::client::Expect::Command).map(|_| None);
         }
