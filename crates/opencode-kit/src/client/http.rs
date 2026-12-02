@@ -178,6 +178,29 @@ impl Server {
         self.get_json(path, self.media_refs.then_some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
     }
 
+    /// Non-speculative message/inbox read for an explicitly opened session: always attaches
+    /// `X-OpenCode-Capabilities: experimental-media-uri` so the server may return `media:<hash>`
+    /// refs instead of multi-megabyte inline payloads (`packages/client/src/solid/data.ts`,
+    /// matching `read_message_page(..., explicit_open = true, ...)`).
+    pub fn read_media_refs(&self, path: &str) -> Result<Value, WireError> {
+        self.read_media_refs_within(path, Duration::from_secs(15))
+    }
+
+    /// Like [`Server::read_media_refs`], waiting up to `timeout` for the answer.
+    pub fn read_media_refs_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, Some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
+    /// Reads a session message page with inline payloads (no `media:` ref capability header) for
+    /// self-contained session exports; raises the body budget to `SINGLE_MESSAGE_INLINE_LIMIT`
+    /// when `single_message` is true.
+    pub(crate) fn read_inline_page(&self, path: &str, single_message: bool) -> Result<Value, WireError> {
+        let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?
+            .json("GET", path)
+            .map(|(v, _, _)| v)
+    }
+
     /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office
     /// documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap; matches official
     /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
