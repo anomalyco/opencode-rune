@@ -21,9 +21,13 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// delay between failed or dropped stream attempts, and the minimum uptime that resets `attempt`.
 pub(super) const RECONNECT_DELAY_MS: u64 = 1_000;
 
+/// Page size of [`SESSION_INDEX_PATH`] (`HOME_SESSION_PAGE_LIMIT = 500`,
+/// `packages/app/src/home/sessions/index.ts:9`).
+pub const SESSION_INDEX_LIMIT: usize = 500;
+
 /// Bounded root-session index read (`packages/app/src/home/sessions/index.ts:9-28`:
 /// `HOME_SESSION_PAGE_LIMIT = 500`, `order: "desc"`, `parentID: null`). Also passes
-/// `archived=false` (matching `packages/app/src/shell/titlebar/recent-sessions.tsx:543`):
+/// `archived=false` (matching `packages/app/src/shell/titlebar/recent-sessions.tsx:306`):
 /// archiving advances `time.updated`, so omitting it lets recently archived sessions crowd
 /// active roots out of the 500-row page; Inbox and Search fetch archived sessions separately.
 pub const SESSION_INDEX_PATH: &str = "/api/session?parentID=null&archived=false&order=desc&limit=500";

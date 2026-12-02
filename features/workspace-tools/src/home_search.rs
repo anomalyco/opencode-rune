@@ -18,7 +18,7 @@ use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 pub const HOME_SESSION_LIMIT: usize = 64;
 
 /// Per-directory index limit (`HOME_SESSION_INDEX_LIMIT = HOME_SESSION_LIMIT + SESSION_RECENT_LIMIT`,
-/// `packages/app/src/home/sessions/index.ts:18`, `global-sync/types.ts:44`).
+/// `packages/app/src/home/sessions/index.ts:18`, `global-sync/types.ts:46`).
 pub const HOME_SESSION_INDEX_LIMIT: usize = HOME_SESSION_LIMIT + 50;
 
 /// `HOME_SESSION_LOOKUP_TIMEOUT_MS`.

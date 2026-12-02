@@ -493,7 +493,7 @@ pub(crate) struct Archive {
 /// bounded backoff retries (`BRANCH_RETRY_LIMIT`) on failure before resting as `Failed`.
 #[derive(Default)]
 enum ArchivedFetch { #[default] Idle, Loading { failures: u32, landed: ArchivedSlot }, Retrying { failures: u32, due: f64 }, Loaded, Failed }
-enum ArchivedEvent { Poll { now: f64 }, Landed { result: Result<Vec<SessionInfo>, ()>, now: f64 }, SpawnFailed }
+enum ArchivedEvent { Poll { now: f64 }, Landed { result: Result<Vec<SessionInfo>, ()>, now: f64 }, SpawnFailed, Reset }
 enum ArchivedEffect { Spawn(ArchivedSlot), WakeAfter(Duration), Loaded(Vec<SessionInfo>) }
 
 impl ArchivedFetch {
@@ -520,7 +520,7 @@ impl ArchivedFetch {
                     Some(ArchivedEffect::WakeAfter(Duration::from_secs_f64(delay)))
                 }
             },
-            (Self::Loading { failures: 0, .. }, ArchivedEvent::SpawnFailed) => { *self = Self::Idle; None }
+            (Self::Loading { failures: 0, .. }, ArchivedEvent::SpawnFailed) | (_, ArchivedEvent::Reset) => { *self = Self::Idle; None }
             (Self::Loading { failures, .. }, ArchivedEvent::SpawnFailed) => { *self = Self::Retrying { failures, due: 0.0 }; None }
             (state, _) => { *self = state; None }
         }
@@ -606,14 +606,13 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     };
     if s.tab_layout() != TabLayout::Inbox {
         rune::Tracked::untracked(&s.sidebar_inbox).tick_wake.set(TickWake::Idle);
-        if draft_dir.is_none() && hovered.is_none() && revealed.is_empty() {
-            return false;
-        }
+        let archived = needs_archived(s) && load_archived(s, now, tx);
+        if draft_dir.is_none() && hovered.is_none() && revealed.is_empty() { return archived; }
         let server = crate::servers::runtime::active(s).clone();
         s.sidebar_inbox.branches.enqueue_draft(&server, draft_dir);
         s.sidebar_inbox.branches.observe(&server, hovered.into_iter().chain(revealed));
         let waker = (*s.waker).clone();
-        return s.sidebar_inbox.branches.poll(&server, &s.source, waker.as_ref(), now, tx);
+        return archived | s.sidebar_inbox.branches.poll(&server, &s.source, waker.as_ref(), now, tx);
     }
     // A working root's pending requests load in `session_status::poll`, so a run waiting on a
     // person shows in Needs attention rather than Working (`inbox-settle-machine`).
@@ -703,13 +702,14 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     false
 }
 
-/// The runtime is about to leave the server the window is checked out on: while the inbox shows,
-/// its root sessions' rows, for while the window works against another server. Their folders'
-/// branches load on that server (its own `Branches`, which its half keeps).
+fn needs_archived(s: &App) -> bool { s.tab_layout() == TabLayout::Inbox || (s.settings.new_navigation_enabled() && s.settings.new_navigation.archived) }
+pub(crate) fn reset_archived(s: &mut App) {
+    let here = crate::servers::runtime::active(s).clone();
+    if let Some(a) = s.sidebar_inbox.archives.get_mut(&here) { a.fetch.step(ArchivedEvent::Reset); }
+}
+/// Snapshots this server's Inbox rows before leaving checkout, for multi-server Inbox rendering.
 pub fn snap(s: &mut App) {
-    if s.tab_layout() != TabLayout::Inbox {
-        return;
-    }
+    if s.tab_layout() != TabLayout::Inbox { return; }
     let key = crate::servers::runtime::active(s).clone();
     let mut rows: Vec<Row> = s
         .sessions
@@ -746,14 +746,14 @@ pub fn snap(s: &mut App) {
     s.sidebar_inbox.servers.sort_by_key(|(k, _)| order.iter().position(|o| o == k));
 }
 
-/// `runtime::poll`, for a server the window isn't checked out on: its rows' branches load.
+/// `runtime::poll`, for a server the window isn't checked out on: branches and archived roots load.
 pub fn poll_branches(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    if s.tab_layout() != TabLayout::Inbox {
-        return false;
-    }
+    let archived = needs_archived(s) && load_archived(s, now, tx);
+    if archived { snap(s); }
+    if s.tab_layout() != TabLayout::Inbox { return archived; }
     let server = crate::servers::runtime::active(s).clone();
     let waker = (*s.waker).clone();
-    s.sidebar_inbox.branches.poll(&server, &s.source, waker.as_ref(), now, tx)
+    archived | s.sidebar_inbox.branches.poll(&server, &s.source, waker.as_ref(), now, tx)
 }
 
 /// The age beside a row: "now" under a minute ("12s" while working), then m, h, d.
