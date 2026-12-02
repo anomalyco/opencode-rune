@@ -143,18 +143,21 @@ fn server_shell(srv: &Server, env_shell: Option<&str>) -> Option<String> {
         .filter(|(_, path)| path.as_bytes().get(1) == Some(&b':'))
         .collect();
     if let Some(configured) = configured_shell(srv) {
-        let stem = Path::new(&configured)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| configured.to_ascii_lowercase());
-        if let Some((_, path)) = listed.iter().find(|(n, p)| {
-            p.eq_ignore_ascii_case(&configured)
-                || n.eq_ignore_ascii_case(&configured)
-                || n.eq_ignore_ascii_case(&stem)
-        }) {
-            return Some(path.clone());
+        if configured.contains(['\\', '/']) || configured.as_bytes().get(1) == Some(&b':') {
+            if let Some((_, path)) = listed.iter().find(|(_, p)| p.eq_ignore_ascii_case(&configured)) {
+                return Some(path.clone());
+            }
+            return (configured.as_bytes().get(1) == Some(&b':')).then_some(configured);
         }
-        return (configured.as_bytes().get(1) == Some(&b':')).then_some(configured);
+        let bare = configured
+            .len()
+            .checked_sub(4)
+            .filter(|&i| configured.is_char_boundary(i) && configured[i..].eq_ignore_ascii_case(".exe"))
+            .map_or(configured.as_str(), |i| &configured[..i]);
+        return listed
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&configured) || n.eq_ignore_ascii_case(bare))
+            .map(|(_, p)| p.clone());
     }
     let from_env = env_shell
         .filter(|s| srv.is_local() && cfg!(windows) && !s.is_empty())

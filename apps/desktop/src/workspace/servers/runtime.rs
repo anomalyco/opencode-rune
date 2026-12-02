@@ -726,18 +726,18 @@ fn refit(s: &mut App) {
         Some(l) => meta.base != l.server.base || meta.auth.as_deref() != l.server.auth_header() || matches!(meta.listing, Listing::Listed(a) if a != l.attempt),
         None => meta.listing != Listing::Unlisted,
     };
-    let gone: Vec<ServerKey> = s.checkout.parked.iter().filter(|(k, m, _)| stale(k, m)).map(|(k, ..)| k.clone()).collect();
-    for key in gone {
+    let gone: Vec<(ServerKey, String)> = s.checkout.parked.iter().filter(|(k, m, _)| stale(k, m)).map(|(k, m, _)| (k.clone(), m.base.clone())).collect();
+    for (key, old_base) in gone {
         with_server(s, &key, peer::leave_server);
         s.checkout.parked.retain(|(k, ..)| *k != key);
         s.launch.forget(key.as_str());
         s.services.server_links.forget(key.as_str());
-        s.forget_server_catalogs(&key);
-        crate::session::meta::flags::connection_replaced(s, &key);
+        s.forget_server_caches(&key, &old_base);
     }
     let key = s.checkout.active.clone();
     let probing_own = key.is_sidecar() && matches!(s.launch.phase(key.as_str()), Some(crate::launch::Phase::Probing { .. }));
     if !probing_own && stale(&key, &s.checkout.meta) {
+        let old_base = s.checkout.meta.base.clone();
         // The same server under a new listing (it signed us out, moved, or took us back): what the
         // window read of it stays on screen in the new half, rather than blanking until it reloads.
         let kept = peer::reading(s);
@@ -747,8 +747,7 @@ fn refit(s: &mut App) {
         peer::keep_reading(s, kept);
         s.checkout.meta = meta;
         peer::enter(s);
-        s.forget_server_catalogs(&key);
-        crate::session::meta::flags::connection_replaced(s, &key);
+        s.forget_server_caches(&key, &old_base);
     }
     if let Some(l) = listed.iter().find(|l| l.key == key) {
         s.checkout.meta.listing = Listing::Listed(l.attempt);

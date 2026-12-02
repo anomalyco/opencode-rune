@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::integration::{Integration, location_query};
+use opencode_kit::path::{same as same_path, trim as trim_path};
 use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use serde_json::Value;
@@ -66,18 +67,15 @@ impl Catalogs {
         self.providers.insert((server.clone(), slot(dir)), list);
     }
 
-    /// Replaces `server`'s default-slot providers from a server-wide `/api/provider` read and
-    /// clears stale per-directory entries for `server` so Settings › Providers and Connect never
-    /// render outdated lists (`packages/client/src/solid/data.ts:1489-1520`).
+    /// Updates `server`'s default-slot providers from a server-wide `/api/provider` read without
+    /// clobbering per-directory entries (`packages/client/src/solid/data.ts:1489-1520`).
     pub fn sync_default_providers(&mut self, server: &ServerKey, list: Vec<ProviderInfo>) {
-        self.providers.retain(|(k, _), _| k != server);
         self.providers.insert((server.clone(), String::new()), list);
     }
 
-    /// Replaces `server`'s default-slot integrations from a server-wide `/api/integration` read
-    /// and clears stale per-directory entries for `server`.
+    /// Updates `server`'s default-slot integrations from a server-wide `/api/integration` read
+    /// without clobbering per-directory entries.
     pub fn sync_default_integrations(&mut self, server: &ServerKey, list: Vec<Integration>) {
-        self.integrations.retain(|(k, _), _| k != server);
         self.integrations.insert((server.clone(), String::new()), list);
     }
 
@@ -86,9 +84,9 @@ impl Catalogs {
     pub fn invalidate(&mut self, server: &ServerKey, dir: Option<&str>) {
         match dir.filter(|d| !d.is_empty()) {
             Some(d) => {
-                let key = (server.clone(), d.to_owned());
-                self.integrations.remove(&key);
-                self.providers.remove(&key);
+                let same = |k: &str| !k.is_empty() && same_path(trim_path(k), trim_path(d));
+                self.integrations.retain(|(s, k), _| s != server || !same(k));
+                self.providers.retain(|(s, k), _| s != server || !same(k));
             }
             None => {
                 self.integrations.retain(|(k, _), _| k != server);
@@ -176,29 +174,40 @@ pub fn invalidate_catalogs(host: &mut dyn ConnectHost, dir: Option<&str>) {
 }
 
 /// Handles SSE `credential.updated`, `credential.switched`, and `integration.updated` events
-/// (`packages/client/src/solid/data.ts:1489-1520, 1572-1588`): invalidates cached catalog entries
-/// for the affected server/location and schedules coalesced refreshes of integrations, providers,
-/// and models when the update applies globally or to the active/default location.
+/// (`packages/client/src/solid/data.ts:1489-1520, 1572-1588`): preserves cached default/active/open
+/// entries until the debounced refetch lands so Settings and Connect never flash disconnected,
+/// drops only an unaffected non-default directory entry when named, and schedules coalesced
+/// refreshes of integrations, providers, and models.
 pub fn on_credential_or_integration_updated(
     host: &mut dyn ConnectHost,
     loc: Option<&str>,
     server_dir: Option<&str>,
     active_dir: Option<&str>,
     now: f64,
-) {
+    mut tx: Option<&mut Tx>,
+) -> bool {
+    let dir_eq = |a: &str, b: &str| same_path(trim_path(a), trim_path(b));
     let server = host.server_key();
-    let global_or_default = loc.is_none() || loc == server_dir;
-    host.catalogs_mut().invalidate(&server, if global_or_default { None } else { loc });
-    if global_or_default || loc == active_dir {
-        crate::picker_reads::schedule(host, PickerList::Integrations, now);
-        crate::picker_reads::schedule(host, PickerList::Providers, now);
-        crate::picker_reads::schedule(host, PickerList::Models, now);
-        if let Some(dir) = crate::connect_dir(host).filter(|d| !d.is_empty()).map(str::to_owned)
-            && (loc.is_none() || loc == Some(dir.as_str()))
-        {
-            sync_catalogs(host, Some(dir));
+    let open_dir = crate::connect_dir(host).filter(|d| !d.is_empty()).map(str::to_owned);
+    if let Some(dir) = loc.filter(|d| !d.is_empty()) {
+        let is_default = server_dir.is_some_and(|s| dir_eq(s, dir));
+        let is_active = active_dir.is_some_and(|a| dir_eq(a, dir));
+        let is_open = open_dir.as_deref().is_some_and(|o| dir_eq(o, dir));
+        if !is_default && !is_active && !is_open {
+            host.catalogs_mut().invalidate(&server, Some(dir));
         }
     }
+    let mut armed = false;
+    for list in [PickerList::Integrations, PickerList::Providers, PickerList::Models] {
+        armed |= crate::picker_reads::on_updated(host, list, loc, server_dir, now, tx.as_deref_mut());
+    }
+    if let Some(dir) = open_dir
+        && active_dir.is_none_or(|a| !dir_eq(a, &dir))
+        && loc.is_none_or(|l| dir_eq(l, &dir))
+    {
+        sync_catalogs(host, Some(dir));
+    }
+    armed
 }
 
 /// Reads `dir`'s integrations, providers, and model list again.
@@ -214,12 +223,14 @@ pub(crate) fn sync_catalogs_with(host: &mut dyn ConnectHost, dir: Option<String>
 }
 
 /// Executes the off-thread reads for one catalog sync against `server`.
+/// All four endpoints scope to `dir` via `?location[directory]=…`
+/// (`packages/client/src/solid/data.ts:1067`, `packages/protocol/src/groups/model.ts`).
 pub(crate) fn fetch_read(server: &Server, dir: Option<&str>) -> CatalogRead {
     let q = location_query(dir);
     CatalogRead {
         integrations: server.integrations(dir).ok(),
         providers: server.get(&format!("/api/provider{q}")).ok(),
-        models: server.get("/api/model").ok(),
+        models: server.get(&format!("/api/model{q}")).ok(),
         agents: server.get(&format!("/api/agent{q}")).ok(),
     }
 }
@@ -234,13 +245,13 @@ pub(crate) fn apply_read(host: &mut dyn ConnectHost, dir: Option<&str>, read: Ca
     }
     if let Some(p) = &read.providers {
         host.catalogs_mut().insert_providers(&server, dir, parse_providers(p));
-        host.load_providers(p.get("data").unwrap_or(p));
+        crate::picker_reads::seed(host, PickerList::Providers, dir, p);
     }
     if let Some(m) = &read.models {
-        host.load_models(m.get("data").unwrap_or(m));
+        crate::picker_reads::seed(host, PickerList::Models, dir, m);
     }
     if let Some(agents) = &read.agents {
-        crate::picker_reads::seed_agents(host, dir, agents);
+        crate::picker_reads::seed(host, PickerList::Agents, dir, agents);
     }
     tx.instant();
     crate::catalogs_changed(host, tx);

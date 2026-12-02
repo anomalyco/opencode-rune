@@ -1,13 +1,14 @@
 //! SSE catalog and resource invalidations (`packages/client/src/solid/data.ts:346-356,1460-1588`).
 
+use rune::Tx;
 use serde_json::Value;
 
-use crate::{App, Route, Source};
+use crate::{App, Source};
 
 impl App {
     /// Invalidates and schedules refreshes for server-scoped catalogs, slash commands, mentions,
     /// extensions, and terminal shell detection on `*.updated` / `credential.*` SSE events.
-    pub(super) fn invalidate_catalogs_on_event(&mut self, ty: &str, data: &Value) -> bool {
+    pub(super) fn invalidate_catalogs_on_event(&mut self, ty: &str, data: &Value, mut tx: Option<&mut Tx>) -> bool {
         if !matches!(
             ty,
             "provider.updated"
@@ -28,36 +29,38 @@ impl App {
         let loc = data["eventLocation"]["directory"].as_str();
         let server = crate::servers::runtime::active(self).clone();
         let server_dir = crate::start_location::server_directory(self).map(str::to_owned);
-        let active_dir = match &*self.route {
-            Route::Session { id, .. } => self.session(id).map(|i| i.directory.clone()),
-            Route::Draft(_) => Some(self.draft_dir().to_owned()),
-            Route::Home | Route::Automations => None,
-        };
+        let active_dir = crate::connect::ConnectHost::agent_directory(self);
         let now = *self.clock;
 
         if let Some(list) = match ty {
             "provider.updated" => Some(crate::connect::PickerList::Providers),
             "model.updated" => Some(crate::connect::PickerList::Models),
             "config.updated" => Some(crate::connect::PickerList::Config),
+            "agent.updated" => Some(crate::connect::PickerList::Agents),
             _ => None,
         } {
-            // Only react to global updates or updates for the active/default location, and
-            // coalesce bursts per single resource (`packages/app/src/runtime/server/sync.tsx:163`,
+            // Scope catalog invalidation and debounced refetches per directory
+            // (`packages/app/src/runtime/server/sync.tsx:163`,
             // `packages/client/src/solid/data.ts:346-356,1460-1528`).
-            if loc.is_none() || loc == server_dir.as_deref() || loc == active_dir.as_deref() {
-                crate::connect::picker_reads::schedule(self, list, now);
+            if crate::connect::picker_reads::on_updated(self, list, loc, server_dir.as_deref(), now, tx.as_deref_mut()) {
+                changed = true;
+            }
+            if ty == "agent.updated" {
+                self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(&server, loc);
             }
         }
         if matches!(ty, "credential.updated" | "credential.switched" | "integration.updated") {
             // `packages/client/src/solid/data.ts:1489-1520, 1572-1588`
-            crate::connect::on_credential_or_integration_updated(
+            if crate::connect::on_credential_or_integration_updated(
                 self,
                 loc,
                 server_dir.as_deref(),
                 active_dir.as_deref(),
                 now,
-            );
-            changed = true;
+                tx,
+            ) {
+                changed = true;
+            }
         }
         if ty == "command.updated" {
             // Refresh composer slash commands on both location-scoped and locationless deferred
@@ -75,12 +78,6 @@ impl App {
             // `packages/client/src/solid/data.ts:1569-1571`
             self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(&server, loc);
             changed = true;
-        }
-        if ty == "agent.updated" {
-            if crate::connect::picker_reads::on_agent_updated(self, loc, server_dir.as_deref(), now) {
-                changed = true;
-            }
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(&server, loc);
         }
         if ty == "config.updated" {
             crate::settings::pages::extensions::on_config_updated(self);

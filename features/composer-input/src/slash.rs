@@ -209,6 +209,12 @@ impl Slash {
         }
     }
 
+    /// Drops all cached `/api/command` slots for `server` when its connection is removed or replaced.
+    pub fn forget_server(&mut self, server: &ServerKey) {
+        self.slots.retain(|(k, _), _| k != server);
+        *self.projection.get_mut() = None;
+    }
+
     fn active_commands(&self, live: bool, server: &ServerKey, dir: &str) -> &[Command] {
         if !live {
             return &self.fixture;

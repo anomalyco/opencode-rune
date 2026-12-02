@@ -276,9 +276,16 @@ impl App {
         sync_catalogs(self, dir);
     }
 
-    /// Drops cached integrations and providers for `key` when its server connection is replaced.
-    pub(crate) fn forget_server_catalogs(&mut self, key: &opencode_kit::servers::ServerKey) {
+    /// Drops server-scoped caches (catalogs, slash commands, mentions, terminal shell, flags)
+    /// when `key`'s connection is removed or replaced in `servers::runtime::refit`.
+    pub(crate) fn forget_server_caches(&mut self, key: &opencode_kit::servers::ServerKey, old_base: &str) {
         self.kernel.slots.get_mut(&CATALOGS).invalidate(key, None);
+        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.forget_server(key);
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).forget_server(key);
+        if !old_base.is_empty() {
+            crate::terminal::invalidate_terminal_shell(self, Some(old_base));
+        }
+        crate::session::meta::flags::connection_replaced(self, key);
     }
 }
 

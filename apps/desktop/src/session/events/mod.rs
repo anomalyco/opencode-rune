@@ -312,7 +312,7 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
-        self.react(e)
+        self.react_with(e, Some(tx))
     }
 
     fn showing_here(&self, sid: &str) -> bool {
@@ -552,6 +552,10 @@ impl App {
     /// An event the server's copy took, in this window: what it shows and does. True when its
     /// view changed.
     pub(crate) fn react(&mut self, e: &StreamEvent) -> bool {
+        self.react_with(e, None)
+    }
+
+    fn react_with(&mut self, e: &StreamEvent, tx: Option<&mut Tx>) -> bool {
         let (ty, data, done) = (e.ty.as_str(), &e.data, &e.done);
         let sid = data["sessionID"].as_str().unwrap_or("").to_owned();
         if matches!(*self.source, Source::Fixture) { self.fixture_run.served.record(ty, data); }
@@ -631,7 +635,7 @@ impl App {
             let active_server = crate::servers::runtime::active(self).clone();
             crate::surfaces::browser::rpc::on_session_lifecycle(self, &active_server, ty, &sid);
         }
-        changed |= self.invalidate_catalogs_on_event(ty, data);
+        changed |= self.invalidate_catalogs_on_event(ty, data, tx);
         changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
         if done.project { self.list_unlisted_worktrees(); }
         if done.project || done.renamed {

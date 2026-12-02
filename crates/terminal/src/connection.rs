@@ -119,7 +119,9 @@ fn transition(state: Connection, event: Event) -> (Connection, Effects<Effect>) 
             (Live { controller, pane: Pane::Sized(size) }, flush(size, controller, held))
         }
         // A persistent PTY that is already gone closes with 4404 during `onOpen` before `attached`
-        // (`packages/server/src/handlers/persistent-pty.ts:205-233`), so `Restoring` accepts `Exited` too.
+        // (`packages/server/src/handlers/persistent-pty.ts:205-233`). Official `connection-machine.ts`
+        // ignores exit while `Restoring` (falling through to "Terminal disconnected"); handling
+        // `Event::Exited` in `Restoring` intentionally fixes that bug.
         (Restoring { .. } | Replaying { .. } | Live { .. }, Event::Exited { code }) => (Exited { code }, Effects::none()),
         (Replaying { desired, held, .. }, Event::ControllerChanged { ours }) => (Replaying { controller: ours, desired, held }, Effects::none()),
         (Live { controller, pane }, Event::ControllerChanged { ours }) if controller != ours => {
