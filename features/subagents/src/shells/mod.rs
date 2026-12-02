@@ -250,8 +250,12 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
         "shell.created" => {
             let info = &data["info"];
             let session = info["metadata"]["sessionID"].as_str().unwrap_or("");
-            let directory = data["location"]["directory"]
+            // `event_line()` copies top-level `location` into `data["eventLocation"]`
+            // (`crates/opencode-kit/src/client.rs`); fixtures may provide `data["location"]`.
+            let directory = data["eventLocation"]["directory"]
                 .as_str()
+                .filter(|d| !d.is_empty())
+                .or_else(|| data["location"]["directory"].as_str().filter(|d| !d.is_empty()))
                 .map(str::to_owned)
                 .or_else(|| host.session_info(session).map(|i| i.directory.clone()))
                 .unwrap_or_default();
@@ -273,6 +277,16 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
     }
 }
 
+/// Whether `err` means the shell itself is gone (`ShellNotFoundError` on `GET /api/shell/:id/output`,
+/// `packages/server/src/handlers/shell.ts`) rather than a retryable `LocationNotFoundError` or transport error.
+fn is_shell_missing(err: &opencode_kit::wire_error::WireError) -> bool {
+    matches!(
+        &err.kind,
+        opencode_kit::wire_error::WireKind::Status { status: 404, tag: Some(tag), .. }
+            if tag == "ShellNotFoundError"
+    )
+}
+
 /// Executes a [`SubagentRequest`] off the UI thread against the live [`Server`].
 pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply {
     match request {
@@ -285,12 +299,12 @@ pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply 
         }
         SubagentRequest::ReadPanelOutput { id, directory, attempt, cursor } => {
             let path = format!("/api/shell/{}/output?{}&cursor={cursor}", encode_component(&id), location(&directory));
-            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| e.status() == Some(404));
+            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| is_shell_missing(&e));
             SubagentReply::PanelOutput { id, attempt, page }
         }
         SubagentRequest::ReadFollowOutput { id, directory, generation, attempt, cursor } => {
             let path = format!("/api/shell/{}/output?{}&cursor={cursor}", encode_component(&id), location(&directory));
-            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| e.status() == Some(404));
+            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| is_shell_missing(&e));
             SubagentReply::FollowOutput { id, generation, attempt, page }
         }
         SubagentRequest::LoadEnded { id, directory, attempt } => {
@@ -308,7 +322,7 @@ pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply 
             SubagentReply::Ended { attempt, info }
         }
         SubagentRequest::Stop { attempt, target } => {
-            let cancel = |job: &str| srv.cancel_job(job).is_ok();
+            let cancel = |job: &str| matches!(srv.cancel_job(job), Ok(JobEndpoint::Supported(())));
             let ok = match target {
                 StopTarget::Shell { id, directory } => srv.write("DELETE", &format!("/api/shell/{}?{}", encode_component(&id), location(&directory)), None).is_ok(),
                 StopTarget::Subagent { session, interrupt, jobs } => {

@@ -117,7 +117,19 @@ impl App {
             self.workspace_panes.browser.next_preview_gen =
                 self.workspace_panes.browser.next_preview_gen.wrapping_add(1).max(1);
             let generation = self.workspace_panes.browser.next_preview_gen;
-            let directory = sid.map(|id| self.link_directory(id)).filter(|d| !d.is_empty());
+            let active = crate::servers::runtime::active(self);
+            let directory = sid.and_then(|id| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == id && t.server == server_key)
+                    .map(|t| t.directory.clone())
+                    .filter(|d| !d.is_empty())
+                    .or_else(|| {
+                        (server_key == *active)
+                            .then(|| self.link_directory(id))
+                            .filter(|d| !d.is_empty())
+                    })
+            });
             self.workspace_panes.browser.preview_bindings.insert(
                 tab_id,
                 PreviewTabBinding {

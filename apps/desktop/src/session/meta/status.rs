@@ -450,17 +450,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     };
     if let Some(open_id) = active_open.as_deref() {
         s.read_open_requests(open_id);
-        let dir = s.session(open_id).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
-        s.read_global_forms(dir.as_deref());
-    } else if let Route::Draft(id) = &*s.route {
-        let active = crate::servers::runtime::active(s);
-        let dir = s
-            .tabs
-            .iter()
-            .find(|t| t.id == *id && t.server == *active)
-            .map(|t| t.directory.clone())
-            .filter(|d| !d.is_empty());
-        if let Some(dir) = dir {
+        // Sync location-scoped global forms only for open sessions with a known directory
+        // (`packages/app/src/session/requests/model.ts:94-99`).
+        if let Some(dir) = s.session(open_id).map(|i| i.directory.clone()).filter(|d| !d.is_empty()) {
             s.read_global_forms(Some(&dir));
         }
     }

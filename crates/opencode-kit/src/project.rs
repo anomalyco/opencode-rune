@@ -215,7 +215,15 @@ pub fn directory_vcs(directory: &str) -> Option<bool> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|(root, _)| crate::path::contains(root, directory))
+        .filter(|(root, vcs)| {
+            if **vcs {
+                crate::path::contains(root, directory)
+            } else {
+                // Only match non-VCS roots (such as "global" `/` or `$HOME`) exactly so
+                // they never shadow cold Git worktrees from hitting the `/api/location` fallback.
+                crate::path::same(crate::path::trim(root), crate::path::trim(directory))
+            }
+        })
         .max_by_key(|(root, _)| crate::path::trim(root).len())
         .map(|(root, vcs)| (crate::path::trim(root).len(), *vcs));
     let sandbox_match = sandbox_store()
