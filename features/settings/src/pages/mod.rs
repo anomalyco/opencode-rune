@@ -172,6 +172,9 @@ pub struct State {
     pub models_reveal: models::Reveal,
     /// Per-server cached global `agents.title.model` (`opencode#67747`).
     pub title_model: models_title::State,
+    /// Active drag-to-toggle paint state on Settings > Models (`opencode#67754`).
+    pub models_paint: opencode_ui::model_paint::PaintTracker,
+
     /// Whether the OpenCode Console workspace provider list is expanded on Providers.
     pub console_expanded: bool,
     pub tab: ExtensionsTab,
@@ -271,6 +274,7 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
     }
     if host.settings_pages().page == Page::Models && page != Page::Models {
         models::cancel_reveal(host);
+        host.settings_pages_mut().models_paint.reset();
     }
     if host.settings_pages().page == Page::About {
         host.settings_pages_mut().wordmark.activate(false);
