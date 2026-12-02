@@ -617,6 +617,7 @@ pub fn view(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
             let card = col()
                 .key("browser-comment-editor")
                 .absolute(left, top)
+                .paint_contained_self()
                 .w(width)
                 .radius(8.0)
                 .fill(p.layer1)

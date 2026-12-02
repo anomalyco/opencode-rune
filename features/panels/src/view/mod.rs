@@ -175,7 +175,7 @@ fn side_region_in<H: PanelsHost + 'static>(
         .key("side-column")
         .pin(Some(bleed), Some(layer_top), None, Some(col_bottom - (layer_top - top)))
         .w(w)
-        .paint_contained([main[0], layer_top])
+        .paint_contained_self()
         .opacity(if col_open { 1.0 } else { 0.0 })
         .opacity_motion(if col_open { OPEN_FADE } else { CLOSE_FADE });
     if on_session {

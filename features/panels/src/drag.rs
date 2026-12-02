@@ -353,6 +353,8 @@ pub fn layer(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
     let chip = el()
         .key("pane-drag-title")
         .absolute(at[0] + 12.0, at[1] + 12.0)
+        .unmirrored()
+        .paint_contained_self()
         .max_w(240.0)
         .h(28.0)
         .px(10.0)
