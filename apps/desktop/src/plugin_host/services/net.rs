@@ -355,9 +355,11 @@ fn rpc(lua: &Lua, a: MultiValue, done: Completer, app_half: bool) -> mlua::Resul
         return Ok(());
     }
     let (explicit_server, params) = decode_server_opts(lua, options)?;
+    // `packages/protocol/src/groups/rpc.ts:7-18`, `packages/server/src/handlers/rpc.ts:8-12`:
+    // RPC POST bodies wrap the argument under `{ "input": ... }` (or `{}` when omitted).
     let body = match input {
-        Value::Nil => None,
-        other => Some(Data::from_lua(other, lua)?.to_json()),
+        Value::Nil => Some(serde_json::json!({})),
+        other => Some(serde_json::json!({ "input": Data::from_lua(other, lua)?.to_json() })),
     };
     let path = format!(
         "/api/rpc/{}/{}",
@@ -411,10 +413,17 @@ fn send(
     vm: u64,
 ) -> Data {
     let timeout = Duration::from_secs_f64(r.timeout.unwrap_or(30.0).max(0.1));
-    let config = net_trust::agent_config_for(&r.url).timeout_global(Some(timeout)).http_status_as_error(false);
     // Bypass HTTP_PROXY for loopback targets (127.0.0.1, localhost, [::1]) so SSH/WSL
-    // /api/info probes never leak Basic auth credentials to an outbound proxy.
-    let agent: ureq::Agent = if is_loopback(&r.url) { config.proxy(None) } else { config }.build().into();
+    // /api/info probes never leak Basic auth credentials to an outbound proxy; keep OS TLS
+    // roots configured on non-loopback requests so `http://` -> `https://` redirects verify.
+    let config = if is_loopback(&r.url) {
+        net_trust::agent_config_for(&r.url).proxy(None)
+    } else {
+        net_trust::agent_config()
+    }
+    .timeout_global(Some(timeout))
+    .http_status_as_error(false);
+    let agent: ureq::Agent = config.build().into();
     let method = r.method.map_or("GET", |m| m.as_str());
     let mut req = ureq::http::Request::builder().method(method).uri(r.url.as_str());
     for (k, v) in r.headers.iter().flatten() {

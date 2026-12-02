@@ -10,11 +10,10 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
-use std::rc::Rc;
 use std::time::Duration;
 
 pub use http;
@@ -528,11 +527,9 @@ impl Drop for TimeoutGuard {
     }
 }
 
-fn arm_timeout(window: &web_sys::Window, abort: &web_sys::AbortController, timed_out: &Rc<Cell<bool>>, limit: Duration) -> Option<TimeoutGuard> {
+fn arm_timeout(window: &web_sys::Window, abort: &web_sys::AbortController, limit: Duration) -> Option<TimeoutGuard> {
     let abort = abort.clone();
-    let flag = Rc::clone(timed_out);
     let callback = Closure::<dyn FnMut()>::new(move || {
-        flag.set(true);
         abort.abort();
     });
     let ms = limit.as_millis().min(i32::MAX as u128) as i32;
@@ -610,15 +607,14 @@ fn fetch(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>,
         Ok(request) => window.fetch_with_request(&request),
         Err(_) => return Some(Err(Error::Io(CONN_FAILED.to_owned()))),
     };
-    let timed_out = Rc::new(Cell::new(false));
-    let _guard = timeout.and_then(|limit| arm_timeout(&window, &abort, &timed_out, limit));
+    let _guard = timeout.and_then(|limit| arm_timeout(&window, &abort, limit));
     let entry = read_ahead(&promise, url);
     let result: js_sys::Promise = field(&entry, "promise").unchecked_into();
     let waited = rune::task::wait(&result)?;
     drop(_guard);
     match waited {
         Ok(done) => Some(Ok(answer(&done))),
-        Err(_) if timed_out.get() => Some(Err(Error::Timeout(Timeout))),
+        Err(_) if abort.signal().aborted() => Some(Err(Error::Timeout(Timeout))),
         Err(_) => Some(Err(Error::Io(CONN_FAILED.to_owned()))),
     }
 }

@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use ureq::unversioned::transport::Connector;
 use serde_json::Value;
 
 use super::Incoming;
@@ -99,7 +101,7 @@ fn parse_payload(payload: &str) -> Result<Option<Incoming>, WireError> {
     let mut data = v["data"].take();
     // Compaction and notice events keep `eventID`; execution events use `executionEventID` for sound dedup.
     if let Some(id) = v["id"].as_str() {
-        if ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty) {
+        if ty.starts_with("session.compaction.") || ty == "session.shell.started" || crate::model::is_notice_event(&ty) {
             data["eventID"] = id.into();
         } else if ty.starts_with("session.execution.") {
             data["executionEventID"] = id.into();
@@ -165,7 +167,7 @@ struct HandshakeConnector {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl ureq::unversioned::transport::Connector<()> for HandshakeConnector {
+impl Connector<()> for HandshakeConnector {
     type Out = HandshakeTransport;
 
     fn connect(
@@ -173,7 +175,7 @@ impl ureq::unversioned::transport::Connector<()> for HandshakeConnector {
         details: &ureq::unversioned::transport::ConnectionDetails,
         chained: Option<()>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        let Some(inner) = self.inner.connect(details, chained)? else {
+        let Some(inner) = Connector::connect(&self.inner, details, chained)? else {
             return Ok(None);
         };
         Ok(Some(HandshakeTransport { inner, gate: Arc::clone(&self.gate) }))

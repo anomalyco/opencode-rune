@@ -173,15 +173,17 @@
   // Matches `packages/app/src/runtime/server/api.ts:9-20` and
   // `packages/server/src/middleware/authorization.ts:22-38`: `?auth_token=` is
   // `base64("opencode:<password>")`, while `?password=` is raw plaintext.
+  // Unlike official `authFromToken`, fall back to `raw` when not valid UTF-8 `user:password`
+  // so legacy plaintext tokens still work without decoding alphanumeric strings into garbage.
   function decodeAuthToken(raw) {
     if (raw === null) return null;
     try {
       const normalized = raw.trim().replace(/ /g, '+').replace(/-/g, '+').replace(/_/g, '/');
       const padded = normalized.padEnd(normalized.length + (4 - normalized.length % 4) % 4, '=');
       const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
-      const decoded = new TextDecoder().decode(bytes);
+      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       const colon = decoded.indexOf(':');
-      return colon >= 0 ? decoded.slice(colon + 1) : decoded;
+      return colon >= 0 ? decoded.slice(colon + 1) : raw;
     } catch {
       return raw;
     }

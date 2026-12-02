@@ -61,14 +61,14 @@ pub(super) fn wake_reconnects() {
 }
 
 /// Browser page lifecycle state for one event stream (`packages/client/src/solid/connection.ts:219-240`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageState {
     /// Tab is visible; `last_activity` is the last wire activity (or stream open/resume).
     Foreground { last_activity: Instant },
     /// Tab is hidden (`visibilitychange`); `last_activity` is the last wire activity.
     Background { last_activity: Instant },
     /// Page entered `pagehide` (bfcache or unload); stream is suspended until `pageshow`.
-    Suspended,
+    /// `wake`, when present, resolves the parked [`wait_until_resumed`] future.
+    Suspended { wake: Option<js_sys::Function> },
 }
 
 enum PageEvent {
@@ -84,72 +84,105 @@ enum PageEffect {
     None,
     /// Wake any sleeping retry without disturbing an active stream.
     Wake,
-    /// Abort the active stream and stay parked until `pageshow`.
+    /// Abort any active stream (connecting or connected) and stay parked until `pageshow`.
     Suspend,
-    /// Abort any active stream and immediately reconnect/resync.
+    /// Abort an already-connected stream (leaving an in-flight handshake alone, matching
+    /// official `resync()` in `packages/client/src/solid/connection.ts`) and wake retries.
     Resync,
 }
 
-fn page_step(state: &mut PageState, event: PageEvent) -> PageEffect {
+fn page_step(state: &mut PageState, event: PageEvent) -> (PageEffect, Option<js_sys::Function>) {
     let threshold = Duration::from_millis(RESUME_IDLE_MS);
-    match (*state, event) {
+    let prev = std::mem::replace(state, PageState::Suspended { wake: None });
+    match (prev, event) {
         (PageState::Foreground { .. }, PageEvent::Activity { now }) => {
             *state = PageState::Foreground { last_activity: now };
-            PageEffect::None
+            (PageEffect::None, None)
         }
         (PageState::Background { .. }, PageEvent::Activity { now }) => {
             *state = PageState::Background { last_activity: now };
-            PageEffect::None
+            (PageEffect::None, None)
         }
-        (PageState::Suspended, PageEvent::Activity { .. }) => PageEffect::None,
+        (PageState::Suspended { wake }, PageEvent::Activity { .. }) => {
+            *state = PageState::Suspended { wake };
+            (PageEffect::None, None)
+        }
 
+        (PageState::Suspended { wake }, PageEvent::PageHide) => {
+            *state = PageState::Suspended { wake };
+            (PageEffect::Suspend, None)
+        }
         (_, PageEvent::PageHide) => {
-            *state = PageState::Suspended;
-            PageEffect::Suspend
+            *state = PageState::Suspended { wake: None };
+            (PageEffect::Suspend, None)
         }
-        (PageState::Suspended, PageEvent::PageShow { now }) => {
+        (PageState::Suspended { wake }, PageEvent::PageShow { now }) => {
             *state = PageState::Foreground { last_activity: now };
-            PageEffect::Resync
+            (PageEffect::Resync, wake)
         }
-        (PageState::Foreground { last_activity } | PageState::Background { last_activity }, PageEvent::PageShow { now }) => {
-            let stale = now.duration_since(last_activity) >= threshold;
+        (PageState::Foreground { .. } | PageState::Background { .. }, PageEvent::PageShow { now }) => {
             *state = PageState::Foreground { last_activity: now };
-            if stale { PageEffect::Resync } else { PageEffect::Wake }
+            (PageEffect::Wake, None)
         }
         (PageState::Foreground { last_activity }, PageEvent::VisibilityChanged { visible: false, .. }) => {
             *state = PageState::Background { last_activity };
-            PageEffect::None
+            (PageEffect::None, None)
         }
         (PageState::Background { last_activity }, PageEvent::VisibilityChanged { visible: true, now }) => {
             let stale = now.duration_since(last_activity) >= threshold;
             *state = PageState::Foreground { last_activity: now };
-            if stale { PageEffect::Resync } else { PageEffect::Wake }
+            (if stale { PageEffect::Resync } else { PageEffect::Wake }, None)
         }
-        (PageState::Suspended, PageEvent::VisibilityChanged { visible: true, now }) => {
+        (PageState::Suspended { wake }, PageEvent::VisibilityChanged { visible: true, now }) => {
             *state = PageState::Foreground { last_activity: now };
-            PageEffect::Resync
+            (PageEffect::Resync, wake)
         }
-        (_, PageEvent::VisibilityChanged { .. }) => PageEffect::None,
+        (prev, PageEvent::VisibilityChanged { .. }) => {
+            *state = prev;
+            (PageEffect::None, None)
+        }
 
-        (PageState::Suspended, PageEvent::Online { .. }) => PageEffect::None,
+        (PageState::Suspended { wake }, PageEvent::Online { .. }) => {
+            *state = PageState::Suspended { wake };
+            (PageEffect::None, None)
+        }
         (PageState::Background { .. }, PageEvent::Online { now }) => {
             *state = PageState::Background { last_activity: now };
-            PageEffect::Resync
+            (PageEffect::Resync, None)
         }
         (PageState::Foreground { .. }, PageEvent::Online { now }) => {
             *state = PageState::Foreground { last_activity: now };
-            PageEffect::Resync
+            (PageEffect::Resync, None)
+        }
+    }
+}
+
+/// Phase of the current `/api/event` attempt registered with [`PageControl`].
+enum ActiveStream {
+    /// Opening HTTP connection / awaiting `server.connected` handshake.
+    Connecting { token: u64, abort: web_sys::AbortController },
+    /// `server.connected` received; stream is live.
+    Connected { token: u64, abort: web_sys::AbortController },
+}
+
+impl ActiveStream {
+    fn token(&self) -> u64 {
+        match self {
+            Self::Connecting { token, .. } | Self::Connected { token, .. } => *token,
+        }
+    }
+
+    fn into_abort(self) -> web_sys::AbortController {
+        match self {
+            Self::Connecting { abort, .. } | Self::Connected { abort, .. } => abort,
         }
     }
 }
 
 struct PageControl {
     state: PageState,
-    /// Current stream attempt's token and abort controller so lifecycle hooks can cancel it.
-    active: Option<(u64, web_sys::AbortController)>,
+    active: Option<ActiveStream>,
     next_token: u64,
-    /// Resolves a parked `Suspended` wait when the page resumes.
-    wake: Option<js_sys::Function>,
     /// Bumped on `Wake`, `Suspend`, or `Resync` to interrupt retry sleeps immediately.
     revision: u64,
 }
@@ -157,17 +190,28 @@ struct PageControl {
 fn apply_page_event(control: &Rc<RefCell<PageControl>>, event: PageEvent) {
     let (effect, abort, wake) = {
         let mut ctrl = control.borrow_mut();
-        let effect = page_step(&mut ctrl.state, event);
+        let (effect, wake) = page_step(&mut ctrl.state, event);
         match effect {
-            PageEffect::None => (effect, None, None),
+            PageEffect::None => (effect, None, wake),
             PageEffect::Wake => {
                 ctrl.revision = ctrl.revision.wrapping_add(1);
-                (effect, None, ctrl.wake.take())
+                (effect, None, wake)
             }
-            PageEffect::Suspend | PageEffect::Resync => {
+            PageEffect::Suspend => {
                 ctrl.revision = ctrl.revision.wrapping_add(1);
-                let abort = ctrl.active.take().map(|(_, a)| a);
-                (effect, abort, ctrl.wake.take())
+                let abort = ctrl.active.take().map(ActiveStream::into_abort);
+                (effect, abort, wake)
+            }
+            PageEffect::Resync => {
+                ctrl.revision = ctrl.revision.wrapping_add(1);
+                let abort = match ctrl.active.take() {
+                    Some(ActiveStream::Connected { abort, .. }) => Some(abort),
+                    other => {
+                        ctrl.active = other;
+                        None
+                    }
+                };
+                (effect, abort, wake)
             }
         }
     };
@@ -183,7 +227,7 @@ fn apply_page_event(control: &Rc<RefCell<PageControl>>, event: PageEvent) {
 }
 
 fn is_suspended(control: &Rc<RefCell<PageControl>>) -> bool {
-    matches!(control.borrow().state, PageState::Suspended)
+    matches!(control.borrow().state, PageState::Suspended { .. })
 }
 
 fn page_revision(control: &Rc<RefCell<PageControl>>) -> u64 {
@@ -261,7 +305,7 @@ impl StreamGuard {
             let mut ctrl = control.borrow_mut();
             ctrl.next_token = ctrl.next_token.wrapping_add(1);
             let token = ctrl.next_token;
-            ctrl.active = Some((token, abort.clone()));
+            ctrl.active = Some(ActiveStream::Connecting { token, abort: abort.clone() });
             token
         };
         Self { abort, reader: None, control: Rc::clone(control), token }
@@ -269,6 +313,13 @@ impl StreamGuard {
 
     fn set_reader(&mut self, reader: web_sys::ReadableStreamDefaultReader) {
         self.reader = Some(reader);
+    }
+
+    fn mark_connected(&self) {
+        let mut ctrl = self.control.borrow_mut();
+        if matches!(ctrl.active.as_ref(), Some(ActiveStream::Connecting { token, .. }) if *token == self.token) {
+            ctrl.active = Some(ActiveStream::Connected { token: self.token, abort: self.abort.clone() });
+        }
     }
 
     fn abort(&self) -> &web_sys::AbortController {
@@ -284,7 +335,7 @@ impl Drop for StreamGuard {
     fn drop(&mut self) {
         {
             let mut ctrl = self.control.borrow_mut();
-            if ctrl.active.as_ref().is_some_and(|(t, _)| *t == self.token) {
+            if ctrl.active.as_ref().is_some_and(|a| a.token() == self.token) {
                 ctrl.active = None;
             }
         }
@@ -301,8 +352,8 @@ impl Drop for StreamGuard {
 async fn wait_until_resumed(control: &Rc<RefCell<PageControl>>) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         let mut ctrl = control.borrow_mut();
-        if matches!(ctrl.state, PageState::Suspended) {
-            ctrl.wake = Some(resolve);
+        if let PageState::Suspended { wake } = &mut ctrl.state {
+            *wake = Some(resolve);
         } else {
             resolve.call0(&JsValue::NULL).ok();
         }
@@ -323,7 +374,6 @@ pub(super) fn read_events(server: &Server, idle: Duration, inbox_tx: &Sender<Inc
             state: initial_page,
             active: None,
             next_token: 0,
-            wake: None,
             revision: 0,
         }));
         let _listeners = PageListeners::attach(&control);
@@ -464,6 +514,7 @@ async fn events(
             for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
                 match effect {
                     StreamEffect::DeliverHandshake(h) => {
+                        guard.mark_connected();
                         let msg = match h {
                             Handshake::Opened => Incoming::Opened,
                             Handshake::Reconnected => Incoming::Reconnected,
