@@ -147,9 +147,6 @@ pub(super) fn session_link_key(url: &str, server_url: Option<&str>) -> String {
     {
         return art;
     }
-    if let Some(item) = browser_policy::preview::artifact_address(url) {
-        return format!("artifact://{}/{}", item.id, item.path);
-    }
     let norm = normalize_local_host(url);
     page_key(&norm).unwrap_or(norm)
 }
@@ -261,14 +258,13 @@ pub(super) fn classify_session_link(raw: &str, opts: &Options<'_>) -> Option<Cla
         .unwrap_or(cleaned);
     if address.starts_with("artifact://") {
         let item = browser_policy::preview::artifact_address(&address)?;
-        let canonical = format!("artifact://{}/{}", item.id, item.path);
         let name = file_name_from_path(&item.path);
         return Some(ClassifiedLink {
-            key: canonical.clone(),
-            url: canonical.clone(),
+            key: address.clone(),
+            url: address.clone(),
             kind: LinkKind::Console,
             title: if name.is_empty() { "Artifact".into() } else { name },
-            detail: canonical,
+            detail: address,
             origin: None,
             fallback_icon: "file-document",
         });

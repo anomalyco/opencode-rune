@@ -357,8 +357,9 @@ impl HomeSearch {
 }
 
 /// Desktop's `looksLikeSessionID` (`packages/util/src/session-mention.ts:23-30`):
-/// `value.length > 20 && value.startsWith("ses_")`, rejecting whitespace and URI
-/// path/query/fragment delimiters (`/`, `?`, `#`).
+/// `value.length > 20 && value.startsWith("ses_")`, plus a deliberate safety guard beyond
+/// official `parseSessionID` rejecting whitespace and URI path/query/fragment delimiters
+/// (`/`, `?`, `#`).
 pub fn looks_like_session_id(s: &str) -> bool {
     s.len() > 20
         && s.starts_with("ses_")

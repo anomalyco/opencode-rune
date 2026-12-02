@@ -188,9 +188,9 @@ impl Server {
     /// extension (`ext`, or derived from the HTTP `Content-Type` header for extensionless server
     /// media endpoints such as `/api/experimental/blob/:id/content` and `/api/experimental/media/:hash`).
     pub fn download_media_temp(&self, path: &str, ext: &str) -> Result<TempMediaFile, String> {
-        if !is_extensionless_media_path(path)
-            && let Some(safe_ext) = find_allowed_ext(ext, ALLOWED_VIDEO_EXTS)
-        {
+        if !is_extensionless_media_path(path) && !ext.is_empty() {
+            let safe_ext = find_allowed_ext(ext, ALLOWED_VIDEO_EXTS)
+                .ok_or_else(|| "unsupported video extension".to_owned())?;
             let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
             return TempMediaFile::write(&bytes, safe_ext);
         }
@@ -206,9 +206,9 @@ impl Server {
     /// extension (`ext`, or derived from the HTTP `Content-Type` header for extensionless server
     /// media endpoints such as `/api/experimental/blob/:id/content` and `/api/experimental/media/:hash`).
     pub fn download_audio_temp(&self, path: &str, ext: &str) -> Result<TempMediaFile, String> {
-        if !is_extensionless_media_path(path)
-            && let Some(safe_ext) = find_allowed_ext(ext, ALLOWED_AUDIO_EXTS)
-        {
+        if !is_extensionless_media_path(path) && !ext.is_empty() {
+            let safe_ext = find_allowed_ext(ext, ALLOWED_AUDIO_EXTS)
+                .ok_or_else(|| "unsupported audio extension".to_owned())?;
             let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
             return TempMediaFile::write(&bytes, safe_ext);
         }

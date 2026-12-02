@@ -131,7 +131,7 @@ impl Server {
                 };
                 match self.read_inline_page(&path, page_limit == 1) {
                     Ok(v) => break (path, v),
-                    Err(e) if matches!(e.kind, WireKind::TooLarge { .. }) && page_limit > 1 => {
+                    Err(e) if matches!(e.kind, WireKind::TooLarge { .. } | WireKind::PartialOutput { .. }) && page_limit > 1 => {
                         page_limit = match page_limit {
                             200 => 50,
                             50 => 10,
