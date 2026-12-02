@@ -254,6 +254,7 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
             let uid = tab.map(|x| x.uid.as_str()).unwrap_or_default();
             let shown = closable(host, t);
             let at = shown.iter().position(|x| x.uid == uid);
+            let subagent = known.is_some_and(|i| i.parent.is_some());
             let known = known.is_some() || known_elsewhere;
             let close = [
                 item("close", opencode_i18n::t!("common.closeTab"), true),
@@ -279,7 +280,6 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
             }
             // `tab-nav.tsx:667-695` (opencode#66576, opencode#67748): Rename, Regenerate title, extras, Mark read/unread, ---, Copy >, Export..., ---, Close..., ---, Delete...
             let regenerating = host.menus().generating(&t.server, &t.id);
-            let subagent = known.is_some_and(|i| i.parent.is_some());
             let copy_sub = copy::submenu(host, &t.server, &t.id);
             [
                 item("rename", opencode_i18n::t!("common.rename"), known && !regenerating),
