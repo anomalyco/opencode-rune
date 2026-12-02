@@ -365,7 +365,7 @@ pub fn seed(
                 next.mode = NavMode::Sessions;
                 next.group_by = GroupBy::Project;
             }
-            Organize::List | Organize::Consolidated => {
+            Organize::List | Organize::Projects | Organize::Consolidated => {
                 next.mode = NavMode::Tabs;
                 next.tab_position = TabPosition::Side;
             }
