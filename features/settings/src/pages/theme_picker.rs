@@ -115,6 +115,13 @@ impl State {
         }
     }
 
+    pub(crate) fn query_mut(&mut self) -> Option<&mut TextEdit> {
+        match self {
+            Self::Open { query, .. } => Some(query),
+            Self::Closed => None,
+        }
+    }
+
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Opened { committed_id } => {
@@ -444,11 +451,13 @@ pub fn overlay<H: SettingsHost + 'static>(s: &H, p: &Pal, _cx: &Cx<H>) -> Vec<El
     let has_query = !query.text.is_empty();
 
     let input = popover::search_field(p, INPUT_KEY, query, t!("settings.appearance.theme.search"))
-        .on_edit(|s: &mut H, edit, tx: &mut Tx| {
-            let q = edit.text.clone();
-            if let State::Open { query, .. } = &mut s.settings_pages_mut().theme_picker {
-                *query = edit;
-            }
+        .on_edit(|s: &mut H| s.settings_pages_mut().theme_picker_query_mut())
+        .on_input_change(|s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            let q = match &s.settings_pages().theme_picker {
+                State::Open { query, .. } => query.text.clone(),
+                State::Closed => return,
+            };
             dispatch(s, Event::QueryChanged { filtered_ids: filtered_theme_ids(&q) }, tx);
         })
         .on_input_key(|s: &mut H, ev, tx: &mut Tx| key(s, ev, tx));
@@ -483,7 +492,7 @@ pub fn overlay<H: SettingsHost + 'static>(s: &H, p: &Pal, _cx: &Cx<H>) -> Vec<El
         .pr(8.0)
         .gap(8.0)
         .center_y()
-        .child(icon(&ic::SEARCH, 14.0).color(p.icon_muted))
+        .child(icon(&ic::MAGNIFYING_GLASS, 14.0).color(p.icon_muted))
         .child(input)
         .children(clear);
 
