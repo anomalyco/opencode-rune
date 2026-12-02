@@ -8,10 +8,26 @@ use crate::App;
 use crate::question::reply::Action;
 
 impl App {
-    /// The open requests in a session's family (a subagent's question shows on its root).
+    /// The open requests in a session's family (a subagent's question shows on its root), plus
+    /// location-matching global forms (`sessionID == "global"`, e.g. MCP elicitations).
     pub fn pending_for(&self, id: &str) -> Vec<&Pending> {
         let root = self.root_of(id);
-        self.pending.iter().filter(|p| self.root_of(p.session()) == root).collect()
+        let dir = self.session(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty());
+        self.pending
+            .iter()
+            .filter(|p| {
+                self.root_of(p.session()) == root
+                    || (p.session() == "global"
+                        && match (p.directory(), dir) {
+                            (Some(fdir), Some(sdir)) => opencode_kit::path::same(
+                                opencode_kit::path::trim(fdir),
+                                opencode_kit::path::trim(sdir),
+                            ),
+                            (None, _) => true,
+                            _ => false,
+                        })
+            })
+            .collect()
     }
 
     pub(crate) fn add_pending(&mut self, p: Pending) -> bool {
