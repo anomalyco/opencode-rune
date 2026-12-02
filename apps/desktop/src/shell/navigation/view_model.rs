@@ -718,6 +718,13 @@ pub fn collect_input(s: &App) -> ViewInput {
 }
 
 fn session_status(s: &App, server: &ServerKey, info: &opencode_kit::model::SessionInfo) -> Status {
+    let (permission, form) = s.family_requests(&info.id);
+    if permission.is_some() {
+        return Status::Approval;
+    }
+    if form.is_some() {
+        return Status::Question;
+    }
     let muted = crate::session_menu::preferences::muted(server, &info.id);
     match s.tab_status(&info.id) {
         Some(TabStatus::Attention) => Status::Approval,
