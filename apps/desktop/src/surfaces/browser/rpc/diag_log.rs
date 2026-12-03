@@ -100,7 +100,11 @@ fn spawn_writer(logs_dir: PathBuf) -> SyncSender<LogItem> {
                         }
                     } else {
                         if dedupe.len() >= MAX_DEDUPE_KEYS {
-                            dedupe.clear();
+                            for (k, (_, c)) in dedupe.drain() {
+                                if c > 0 {
+                                    emit_repeated(&logs_dir, k.0, &k.1, c);
+                                }
+                            }
                         }
                         dedupe.insert(map_key, (now, 0));
                     }
@@ -300,14 +304,13 @@ fn format_tunnel_diag(diag: &TunnelDiag) -> (&'static str, &'static str, Option<
                 "retryable": retryable,
             }),
         ),
-        TunnelDiag::StreamClosed { code, replaced, reason } => (
+        TunnelDiag::StreamClosed { code, replaced } => (
             if *replaced { "info" } else { "warn" },
             "tunnel stream closed",
             None,
             json!({
                 "code": code,
                 "replaced": replaced,
-                "reason": reason,
             }),
         ),
         TunnelDiag::SuspendedChanged { suspended } => (

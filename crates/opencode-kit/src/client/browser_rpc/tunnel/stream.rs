@@ -2,11 +2,11 @@
 //! plus an explicit negotiated transport state machine and per-target `tunnel.grant` barrier for
 //! [`super::proxy::TunnelProxy`].
 //!
-//! Unlike official `packages/gui-plugins/src/browser/network.ts:166-174` — which latches any
-//! prewarm error forever and relies on a reverse-proxy idle timeout to eventually drop the held
-//! `attach` HTTP call — `TransportController` retries transient prewarm failures (`Transport`,
-//! transient `Ticket` / 408 / 429 / 5xx) in-place with capped exponential backoff while keeping
-//! permanent failures (`Auth`, `Tls`, `Blocked`, `Protocol`) non-downgrading and terminal.
+//! Matches `packages/gui-plugins/src/browser/network-machine.ts`: retries transient prewarm
+//! failures (`Transport`, transient `Ticket` / 408 / 429 / 5xx) in-place with capped exponential
+//! backoff (6 attempts), notifies `on_stream_closed` if transient retries exhaust so the host can
+//! re-register cleanly, and keeps permanent failures (`Auth`, `Tls`, `Blocked`, `Protocol`)
+//! non-downgrading and terminal.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,15 +25,13 @@ use super::super::types::{
 use super::client::{PREWARM_WAIT_TIMEOUT, open_authenticated_websocket};
 use super::diag::{
     TransportModeTag, TunnelDiag, TunnelDiagSink, UpgradePhase, classify_upgrade_cause,
-    sanitize_token,
+    is_retryable_upgrade_error, prewarm_backoff,
 };
 use crate::client::Server;
 
 const GRANT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MODE_WAIT_SLICE: Duration = Duration::from_millis(100);
 const MAX_PREWARM_ATTEMPTS: u32 = 6;
-const RETRY_BASE_MS: u64 = 1_000;
-const RETRY_MAX_MS: u64 = 30_000;
 
 /// Explicit negotiated transport state machine for one remote attachment.
 enum TransportState {
@@ -42,7 +40,7 @@ enum TransportState {
     /// Prewarm worker is running attempt `attempt` (1-based).
     Prewarming { attempt: u32 },
     /// Transient prewarm failure; worker waits on `cv` until `next_at` before attempt `attempt + 1`.
-    Retrying { attempt: u32, next_at: Instant, last: TunnelUpgradeError },
+    Retrying { attempt: u32, next_at: Instant },
     /// Prewarmed multiplexed binary WebSocket is live.
     Stream(Arc<ClientMux>),
     /// Permanent non-downgrading failure (or retries exhausted; never falls back to legacy RPC).
@@ -95,29 +93,6 @@ enum TransportEffect {
     NotifyStreamClosed(MuxCloseInfo),
 }
 
-fn is_retryable_upgrade_error(err: &TunnelUpgradeError) -> bool {
-    match err.kind {
-        TunnelUpgradeFailureKind::Transport => true,
-        TunnelUpgradeFailureKind::Ticket => match err.status_code {
-            Some(408 | 429) => true,
-            Some(400..=499) => false,
-            _ => true,
-        },
-        TunnelUpgradeFailureKind::Auth
-        | TunnelUpgradeFailureKind::Tls
-        | TunnelUpgradeFailureKind::Blocked
-        | TunnelUpgradeFailureKind::Protocol => false,
-    }
-}
-
-fn prewarm_backoff(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(5);
-    let base = RETRY_BASE_MS.saturating_mul(1u64 << shift).min(RETRY_MAX_MS);
-    // Small deterministic spread (0..250 ms) without extra RNG dependency.
-    let jitter = u64::from(attempt.wrapping_mul(73) % 250);
-    Duration::from_millis((base + jitter).min(RETRY_MAX_MS))
-}
-
 fn step_transport(state: &mut TransportState, event: TransportEvent) -> TransportEffect {
     match event {
         TransportEvent::Activate { server_advertised, forced_legacy } => {
@@ -135,16 +110,20 @@ fn step_transport(state: &mut TransportState, event: TransportEvent) -> Transpor
             if !matches!(*state, TransportState::Prewarming { .. }) {
                 return TransportEffect::None;
             }
-            if is_retryable_upgrade_error(&error) && attempt < MAX_PREWARM_ATTEMPTS {
+            let retryable = is_retryable_upgrade_error(&error);
+            if retryable && attempt < MAX_PREWARM_ATTEMPTS {
                 let delay = prewarm_backoff(attempt);
-                *state = TransportState::Retrying {
-                    attempt,
-                    next_at: now + delay,
-                    last: error,
-                };
+                *state = TransportState::Retrying { attempt, next_at: now + delay };
                 return TransportEffect::ScheduleRetry { delay };
             }
             *state = TransportState::Failed(error);
+            if retryable {
+                return TransportEffect::NotifyStreamClosed(MuxCloseInfo {
+                    code: 1006,
+                    replaced: false,
+                    reason: String::new(),
+                });
+            }
             TransportEffect::None
         }
         TransportEvent::RetryReady => {
@@ -189,12 +168,21 @@ fn step_transport(state: &mut TransportState, event: TransportEvent) -> Transpor
 }
 
 /// Thread-safe controller for negotiated transport state and per-target `tunnel.grant` gates.
+type StreamClosedSlot = Arc<Mutex<Option<Box<dyn FnOnce(MuxCloseInfo) + Send + 'static>>>>;
+
+enum PrewarmAttempt {
+    Connected(Arc<ClientMux>),
+    Disposed,
+    Failed(UpgradePhase, TunnelUpgradeError),
+}
+
 pub(super) struct TransportController {
     server: Server,
     location: LocationRef,
     session_id: String,
     connection_id: String,
     diag: Option<TunnelDiagSink>,
+    prewarm_abort: AbortHandle,
     state: Mutex<TransportState>,
     cv: Condvar,
     grants: Mutex<BTreeMap<(String, u16), Arc<(Mutex<bool>, Condvar)>>>,
@@ -214,6 +202,7 @@ impl TransportController {
             session_id,
             connection_id,
             diag,
+            prewarm_abort: AbortHandle::new(),
             state: Mutex::new(TransportState::Pending),
             cv: Condvar::new(),
             grants: Mutex::new(BTreeMap::new()),
@@ -275,15 +264,16 @@ impl TransportController {
         on_reset_pools: Arc<dyn Fn() + Send + Sync + 'static>,
     ) {
         let mut ready_cb = Some(on_stream_ready);
-        let mut closed_cb = Some(on_stream_closed);
+        let closed_slot: StreamClosedSlot = Arc::new(Mutex::new(Some(on_stream_closed)));
         loop {
             let attempt = match *self.state.lock().unwrap_or_else(PoisonError::into_inner) {
                 TransportState::Prewarming { attempt } => attempt,
                 _ => return,
             };
             self.emit_diag(TunnelDiag::PrewarmStarted { attempt });
-            match self.attempt_prewarm_once(&mut closed_cb, &on_reset_pools) {
-                Ok(mux) => {
+            match self.attempt_prewarm_once(&closed_slot, &on_reset_pools) {
+                PrewarmAttempt::Disposed => return,
+                PrewarmAttempt::Connected(mux) => {
                     let effect = {
                         let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                         step_transport(&mut g, TransportEvent::StreamReady(mux))
@@ -299,13 +289,16 @@ impl TransportController {
                     }
                     return;
                 }
-                Err((phase, err)) => {
+                PrewarmAttempt::Failed(phase, err) => {
                     let kind = err.kind;
                     let status = err.status_code;
                     let cause = classify_upgrade_cause(kind, status, &err.message);
                     let retryable = is_retryable_upgrade_error(&err);
                     let effect = {
                         let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if matches!(*g, TransportState::Disposed) {
+                            return;
+                        }
                         step_transport(
                             &mut g,
                             TransportEvent::PrewarmAttemptFailed {
@@ -334,6 +327,20 @@ impl TransportController {
                             let _ = step_transport(&mut g, TransportEvent::RetryReady);
                             drop(g);
                             self.cv.notify_all();
+                        }
+                        TransportEffect::NotifyStreamClosed(info) => {
+                            self.emit_diag(TunnelDiag::PrewarmFailed {
+                                attempt,
+                                kind,
+                                phase,
+                                status,
+                                cause,
+                                retryable,
+                            });
+                            if let Some(cb) = closed_slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                                cb(info);
+                            }
+                            return;
                         }
                         _ => {
                             self.emit_diag(TunnelDiag::PrewarmFailed {
@@ -368,45 +375,50 @@ impl TransportController {
 
     fn attempt_prewarm_once(
         self: &Arc<Self>,
-        closed_cb: &mut Option<Box<dyn FnOnce(MuxCloseInfo) + Send + 'static>>,
+        closed_slot: &StreamClosedSlot,
         on_reset_pools: &Arc<dyn Fn() + Send + Sync + 'static>,
-    ) -> Result<Arc<ClientMux>, (UpgradePhase, TunnelUpgradeError)> {
-        let abort = AbortHandle::new();
-        let issued = self
-            .server
-            .browser_rpc_tunnel_ticket(
-                &self.location,
-                &self.session_id,
-                &self.connection_id,
-                STREAM_PROTOCOL_VERSION,
-                &abort,
-            )
-            .map_err(|err| (UpgradePhase::Ticket, err))?;
+    ) -> PrewarmAttempt {
+        let issued = match self.server.browser_rpc_tunnel_ticket(
+            &self.location,
+            &self.session_id,
+            &self.connection_id,
+            STREAM_PROTOCOL_VERSION,
+            &self.prewarm_abort,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                if self.prewarm_abort.is_aborted() {
+                    return PrewarmAttempt::Disposed;
+                }
+                return PrewarmAttempt::Failed(UpgradePhase::Ticket, err);
+            }
+        };
         if matches!(*self.state.lock().unwrap_or_else(PoisonError::into_inner), TransportState::Disposed) {
-            return Err((
-                UpgradePhase::Ticket,
-                TunnelUpgradeError::new(TunnelUpgradeFailureKind::Protocol, "Browser attachment disposed."),
-            ));
+            return PrewarmAttempt::Disposed;
         }
-        let ws = open_authenticated_websocket(
+        let ws = match open_authenticated_websocket(
             &self.server,
             &self.location,
             &self.session_id,
             &self.connection_id,
             &issued,
-        )
-        .map_err(|err| (UpgradePhase::Handshake, err))?;
+        ) {
+            Ok(ws) => ws,
+            Err(err) => {
+                if self.prewarm_abort.is_aborted() {
+                    return PrewarmAttempt::Disposed;
+                }
+                return PrewarmAttempt::Failed(UpgradePhase::Handshake, err);
+            }
+        };
         if matches!(*self.state.lock().unwrap_or_else(PoisonError::into_inner), TransportState::Disposed) {
-            return Err((
-                UpgradePhase::Handshake,
-                TunnelUpgradeError::new(TunnelUpgradeFailureKind::Protocol, "Browser attachment disposed."),
-            ));
+            return PrewarmAttempt::Disposed;
         }
 
         let ctrl_closed = self.clone();
         let reset_pools = on_reset_pools.clone();
-        let on_closed = closed_cb.take();
-        ClientMux::spawn(
+        let slot = closed_slot.clone();
+        match ClientMux::spawn(
             ws,
             MuxConfig::default(),
             Box::new(move |info| {
@@ -414,7 +426,6 @@ impl TransportController {
                 ctrl_closed.emit_diag(TunnelDiag::StreamClosed {
                     code: info.code,
                     replaced: info.replaced,
-                    reason: sanitize_token(&info.reason, 64),
                 });
                 let effect = {
                     let mut g = ctrl_closed.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -422,13 +433,18 @@ impl TransportController {
                 };
                 ctrl_closed.cv.notify_all();
                 if let TransportEffect::NotifyStreamClosed(notify_info) = effect
-                    && let Some(cb) = on_closed
+                    && let Some(cb) = slot.lock().unwrap_or_else(PoisonError::into_inner).take()
                 {
                     cb(notify_info);
                 }
             }),
-        )
-        .map_err(|msg| (UpgradePhase::MuxSpawn, TunnelUpgradeError::new(TunnelUpgradeFailureKind::Transport, msg)))
+        ) {
+            Ok(mux) => PrewarmAttempt::Connected(mux),
+            Err(msg) => PrewarmAttempt::Failed(
+                UpgradePhase::MuxSpawn,
+                TunnelUpgradeError::new(TunnelUpgradeFailureKind::Transport, msg),
+            ),
+        }
     }
 
     /// Fires `tunnel.grant` on a worker thread and installs a short per-origin gate so any
@@ -513,9 +529,6 @@ impl TransportController {
                     | TransportState::Retrying { .. } => {
                         let now = Instant::now();
                         if now >= deadline {
-                            if let TransportState::Retrying { last, .. } = &*g {
-                                return Err(last.message.clone());
-                            }
                             return Err("Browser stream tunnel timed out while connecting.".into());
                         }
                         let wait = deadline.saturating_duration_since(now).min(MODE_WAIT_SLICE);
@@ -555,6 +568,7 @@ impl TransportController {
 
     /// Cleanly detaches and closes any live [`ClientMux`] (`1000`, `"desktop detached"`).
     pub fn dispose(&self) {
+        self.prewarm_abort.abort();
         let effect = {
             let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             step_transport(&mut g, TransportEvent::Dispose)

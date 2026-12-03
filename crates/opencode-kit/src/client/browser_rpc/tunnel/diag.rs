@@ -3,9 +3,10 @@
 //! without leaking paths, credentials, tickets, cookies, or query strings.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::super::stream_wire::ResetCode;
-use super::super::types::TunnelUpgradeFailureKind;
+use super::super::types::{TunnelUpgradeError, TunnelUpgradeFailureKind};
 
 /// App-agnostic observer invoked on tunnel lifecycle, prewarm retry/failure, and local proxy
 /// rejection events. Must be non-blocking (callers run on proxy/mux worker threads).
@@ -140,7 +141,6 @@ pub enum TunnelDiag {
     StreamClosed {
         code: u16,
         replaced: bool,
-        reason: String,
     },
     SuspendedChanged {
         suspended: bool,
@@ -159,6 +159,33 @@ pub enum TunnelDiag {
         port: u16,
         code: ResetCode,
     },
+}
+
+const RETRY_BASE_MS: u64 = 1_000;
+const RETRY_MAX_MS: u64 = 30_000;
+
+/// Whether a prewarm upgrade error is transient and eligible for bounded in-place retry.
+pub fn is_retryable_upgrade_error(err: &TunnelUpgradeError) -> bool {
+    match err.kind {
+        TunnelUpgradeFailureKind::Transport => true,
+        TunnelUpgradeFailureKind::Ticket => match err.status_code {
+            Some(408 | 429) => true,
+            Some(400..=499) => false,
+            _ => true,
+        },
+        TunnelUpgradeFailureKind::Auth
+        | TunnelUpgradeFailureKind::Tls
+        | TunnelUpgradeFailureKind::Blocked
+        | TunnelUpgradeFailureKind::Protocol => false,
+    }
+}
+
+/// Capped exponential backoff (1..30 s) with small deterministic jitter for transient prewarm retries.
+pub fn prewarm_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    let base = RETRY_BASE_MS.saturating_mul(1u64 << shift).min(RETRY_MAX_MS);
+    let jitter = u64::from(attempt.wrapping_mul(73) % 250);
+    Duration::from_millis((base + jitter).min(RETRY_MAX_MS))
 }
 
 /// Clips and sanitizes a short diagnostic token to printable ASCII without control characters.
