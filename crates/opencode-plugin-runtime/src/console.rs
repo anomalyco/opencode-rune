@@ -84,6 +84,29 @@ pub fn clear() {
     VERSION.set(VERSION.get() + 1);
 }
 
+/// Returns all buffered lines emitted by `plugin`, oldest first.
+pub fn lines_for(plugin: &str) -> Vec<Line> {
+    LINES.with_borrow(|lines| {
+        lines
+            .iter()
+            .filter(|l| l.plugin == plugin)
+            .cloned()
+            .collect()
+    })
+}
+
+/// Removes all buffered lines emitted by `plugin`.
+pub fn clear_for(plugin: &str) {
+    let removed = LINES.with_borrow_mut(|lines| {
+        let before = lines.len();
+        lines.retain(|l| l.plugin != plugin);
+        lines.len() != before
+    });
+    if removed {
+        VERSION.set(VERSION.get() + 1);
+    }
+}
+
 /// The first `name.js:line` or `name.ts:line` in a message.
 fn location(message: &str) -> Option<(String, u32)> {
     let at = [message.find(".js:"), message.find(".ts:")]

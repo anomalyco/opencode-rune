@@ -87,6 +87,8 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_slot(&services::ui::LAYOUT_SCROLL);
         builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
         builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
+        builder.register_slot(&ui::inspector::PLUGIN_INSPECTOR);
+        builder.add_setup("plugin_host.inspector", ui::inspector::on_setup);
         builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
         builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
         builder.register_slot(&services::timeline::TIMELINE_NAV);
@@ -165,6 +167,16 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 .above("plugin.dialog")
                 .with_key(ui::prompt_dialog::key)
                 .with_dismiss(ui::prompt_dialog::dismiss),
+        );
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new(ui::inspector::OVERLAY_ID)
+                .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    ui::inspector::view(s, p, cx)
+                })
+                .above(ui::prompt_dialog::OVERLAY_ID)
+                .with_key(ui::inspector::key)
+                .with_dismiss(ui::inspector::dismiss),
         );
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.trust")
