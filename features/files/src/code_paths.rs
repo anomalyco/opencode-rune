@@ -221,9 +221,22 @@ pub(crate) fn execute_resolve_code_link(srv: &Server, dir: &str, path: &str) -> 
 
 /// Checks whether workspace path `target` exists inside `dir` by listing its parent folder.
 pub(crate) fn execute_check_code_path(srv: &Server, dir: &str, target: &str) -> bool {
+    if crate::data::is_machine_file(target) {
+        return machine_file_exists(srv, target);
+    }
     let parent = opencode_kit::path::parent(target);
     super::data::fetch_live_dir(srv, dir, parent)
         .is_some_and(|entries| entries.iter().any(|(p, is_dir)| !is_dir && p == target))
+}
+
+/// Whether machine file `path` exists, by listing its folder on its machine (a check moves no
+/// content, as for a local one).
+fn machine_file_exists(srv: &Server, path: &str) -> bool {
+    use opencode_kit::machine_path::{canonical, parse};
+    let (Some(p), Some(want)) = (parse(path), canonical(path)) else { return false };
+    let folder = format!("{}:{}", p.machine, opencode_kit::path::parent(p.path));
+    srv.machine_files(&folder)
+        .is_ok_and(|entries| entries.iter().any(|(e, is_dir)| !is_dir && canonical(e).as_deref() == Some(want.as_str())))
 }
 
 /// `checkFileLinkExists` with no base: `~` names the server's `home` (no until it is known,
@@ -232,6 +245,10 @@ pub(crate) fn execute_check_code_path(srv: &Server, dir: &str, target: &str) -> 
 fn reply_path_exists(srv: &Server, dir: &str, home: &str, code: &str) -> bool {
     if browser_policy::is_raw_unc_href(code) {
         return false;
+    }
+    let machine = path_line_suffix(code.trim()).0;
+    if crate::data::is_machine_file(machine) {
+        return machine_file_exists(srv, machine);
     }
     let (path, _) = file_link(code);
     let home = home.replace('\\', "/");
@@ -308,7 +325,7 @@ pub fn check_code_paths(host: &mut dyn FilesHost, sid: &str, path: &str) {
         let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
         for code in todo {
             let target = match classify(&code, &base, &dir, &home) {
-                Link::Inside { path, .. } => Some(path),
+                Link::Inside { path, .. } | Link::Machine { path, .. } => Some(path),
                 Link::Web(_) | Link::Heading(_) | Link::Outside { .. } | Link::Skill { .. } => None,
             };
             let known_exists = target.as_ref().is_some_and(|t| ws.known_files.contains(t));
@@ -392,7 +409,8 @@ pub fn open_code_path(host: &mut dyn FilesHost, code: &str, tx: &mut Tx) {
     }
     let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
     let (path, lines) = file_link(code);
-    if path.is_empty() || is_absolute_link(&path) || path.starts_with('~') || path.starts_with("//") {
+    let machine = crate::data::is_machine_file(path_line_suffix(code.trim()).0);
+    if machine || path.is_empty() || is_absolute_link(&path) || path.starts_with('~') || path.starts_with("//") {
         return open_link(host, &sid, None, code, tx);
     }
     let dir = link_directory(host, &sid);
