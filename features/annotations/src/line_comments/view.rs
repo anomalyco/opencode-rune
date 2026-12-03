@@ -356,7 +356,7 @@ fn menu_button(host: &dyn LineCommentsHost, p: &Pal, spot: &Spot, c: &LineCommen
     let b = if v1 {
         // A ghost small IconButton whose glyph `[data-slot=icon-svg] { color: var(--white) }`
         // whitens (`line-comment-styles.ts:39-41`).
-        // `ReviewCommentMenu` uses `outline-dots` (`packages/session-ui/src/components/session-review.tsx:145`, `opencode#67967`).
+        // `ReviewCommentMenu` switched from `dot-grid` to `outline-dots` (`packages/session-ui/src/components/session-review.tsx:145`, `opencode#67967`).
         el().key(anchor.clone()).size(24.0, 24.0).radius(6.0).center().child(icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 16.0).color(Color::WHITE))
     } else {
         el().key(anchor.clone()).size(20.0, 20.0).padding(2.0).radius(4.0).center().child(icon(&OVERFLOW, 16.0).color(p.icon_muted))
