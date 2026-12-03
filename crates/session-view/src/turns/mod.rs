@@ -92,7 +92,7 @@ pub enum Calls {
 }
 
 /// Which sub-item inside a transcript entry/part a [`Loc`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocKind {
     Direct,
     Notice,
@@ -103,7 +103,7 @@ pub enum LocKind {
 }
 
 /// Where a group's step comes from so virtual rows reconstruct it without re-folding the turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Loc {
     pub entry: u32,
     pub part: u32,
