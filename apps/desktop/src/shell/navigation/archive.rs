@@ -12,7 +12,7 @@ use super::view_model::{ListView, NavSession, Row, Status, collect_input, projec
 use crate::App;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-/// `AUTO_ARCHIVE_INTERVAL`: 15 minutes between periodic auto-archive sweeps.
+/// `AUTO_ARCHIVE_INTERVAL` (`model.ts`): 15 minutes between periodic auto-archive sweeps.
 const AUTO_ARCHIVE_INTERVAL_S: f64 = 15.0 * 60.0;
 
 fn auto_archive_days(setting: AutoArchive) -> Option<i64> {
