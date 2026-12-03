@@ -5,13 +5,45 @@
 // Usage:
 //   bun scripts/new-plugin.mjs <name> [--ts|--js] [--dir <parent-dir>] [--force]
 
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DTS_SOURCE = join(REPO_ROOT, "plugins", "opencode.d.ts");
-const CONTRACT_VERSION = "1.15";
+const CONTRACT_JSON = join(REPO_ROOT, "crates", "opencode-plugin-spec", "contract.json");
+const BUILTINS_DIR = join(REPO_ROOT, "plugins");
+
+function readContractVersion() {
+  if (!existsSync(CONTRACT_JSON)) {
+    throw new Error(`missing contract specification at ${CONTRACT_JSON}`);
+  }
+  const spec = JSON.parse(readFileSync(CONTRACT_JSON, "utf8"));
+  if (!spec || typeof spec.contract !== "string" || !spec.contract.trim()) {
+    throw new Error(`invalid "contract" version in ${CONTRACT_JSON}`);
+  }
+  return spec.contract.trim();
+}
+
+function listBuiltinIds() {
+  const ids = new Set();
+  if (!existsSync(BUILTINS_DIR)) {
+    return ids;
+  }
+  for (const entry of readdirSync(BUILTINS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const manifestPath = join(BUILTINS_DIR, entry.name, "plugin.toml");
+    if (!existsSync(manifestPath)) {
+      continue;
+    }
+    const raw = readFileSync(manifestPath, "utf8");
+    const m = raw.match(/^\s*id\s*=\s*"([^"]+)"/m);
+    ids.add(m ? m[1] : entry.name);
+  }
+  return ids;
+}
 
 function usage() {
   return [
@@ -22,7 +54,7 @@ function usage() {
     "  --ts                 Generate a TypeScript plugin (init.ts, default)",
     "  --js                 Generate a JavaScript plugin (init.js)",
     "  --dir <parent-dir>   Parent directory to create <name>/ in (default: ./local-plugins)",
-    "  --force              Overwrite an existing plugin directory",
+    "  --force              Overwrite an existing plugin directory or shadow a built-in plugin id",
     "  -h, --help           Show this help message",
     "",
     "Examples:",
@@ -51,13 +83,13 @@ function parseArgs(argv) {
       force = true;
     } else if (arg === "--dir") {
       const next = argv[++i];
-      if (!next) {
+      if (!next || next.startsWith("-")) {
         throw new Error("missing value for --dir");
       }
       dir = resolve(next);
     } else if (arg.startsWith("--dir=")) {
       const val = arg.slice("--dir=".length);
-      if (!val) {
+      if (!val || val.startsWith("-")) {
         throw new Error("missing value for --dir");
       }
       dir = resolve(val);
@@ -99,13 +131,13 @@ function writeUtf8Lf(filePath, content) {
   writeFileSync(filePath, normalized.endsWith("\n") ? normalized : `${normalized}\n`, "utf8");
 }
 
-function makeManifest(id, title, entry) {
+function makeManifest(id, title, entry, contractVersion) {
   return [
     `id = ${JSON.stringify(id)}`,
     `name = ${JSON.stringify(title)}`,
     `version = "0.1.0"`,
     `description = ${JSON.stringify(`${title} plugin for OpenCode (Rune)`)}`,
-    `contract = ${JSON.stringify(CONTRACT_VERSION)}`,
+    `contract = ${JSON.stringify(contractVersion)}`,
     `entry = ${JSON.stringify(entry)}`,
   ].join("\n");
 }
@@ -165,6 +197,7 @@ export default plugin.defineWindow((ctx) => {
     title: ${JSON.stringify(`Open ${title}`)},
     description: ${JSON.stringify(`Opens the ${title} panel and shows a toast`)},
     group: ${JSON.stringify(title)},
+    requiresSession: true,
     run: () => {
       Layout.OpenPanel("main");
       Toast.Info(${JSON.stringify(title)}, "Panel opened");
@@ -175,7 +208,7 @@ export default plugin.defineWindow((ctx) => {
     id: "main",
     title: ${JSON.stringify(title)},
     description: ${JSON.stringify(`Starter panel for ${id}`)},
-    icon: "sparkles",
+    icon: "code",
     render: (view) => {
       return view.Memo(
         "panel-body",
@@ -283,6 +316,7 @@ export default plugin.defineWindow((ctx) => {
     title: ${JSON.stringify(`Open ${title}`)},
     description: ${JSON.stringify(`Opens the ${title} panel and shows a toast`)},
     group: ${JSON.stringify(title)},
+    requiresSession: true,
     run: () => {
       Layout.OpenPanel("main");
       Toast.Info(${JSON.stringify(title)}, "Panel opened");
@@ -293,7 +327,7 @@ export default plugin.defineWindow((ctx) => {
     id: "main",
     title: ${JSON.stringify(title)},
     description: ${JSON.stringify(`Starter panel for ${id}`)},
-    icon: "sparkles",
+    icon: "code",
     render: (view) => {
       return view.Memo(
         "panel-body",
@@ -371,7 +405,13 @@ function makeTsconfig(lang) {
 }
 
 function quoteShellPath(p) {
-  return /\s/.test(p) ? `"${p}"` : p;
+  if (/^[A-Za-z0-9_./:\\-]+$/.test(p)) {
+    return p;
+  }
+  if (process.platform === "win32") {
+    return `"${p.replace(/"/g, '""')}"`;
+  }
+  return `'${p.replace(/'/g, "'\\''")}'`;
 }
 
 function main() {
@@ -397,23 +437,48 @@ function main() {
     process.exit(1);
   }
 
+  let contractVersion;
+  try {
+    contractVersion = readContractVersion();
+  } catch (err) {
+    console.error(`error: ${err.message}`);
+    process.exit(1);
+  }
+
+  const builtins = listBuiltinIds();
+  if (builtins.has(opts.name) && !opts.force) {
+    console.error(
+      `error: plugin id "${opts.name}" shadows a built-in plugin in plugins/${opts.name}/plugin.toml.`,
+    );
+    console.error("Choose a different id or pass --force if you intentionally want to override it.");
+    process.exit(1);
+  }
+
   if (!existsSync(DTS_SOURCE)) {
     console.error(`error: missing ambient types at ${DTS_SOURCE}`);
     process.exit(1);
   }
 
   const targetDir = join(opts.dir, opts.name);
-  if (existsSync(targetDir) && !opts.force) {
-    console.error(`error: directory already exists: ${targetDir}`);
-    console.error("Pass --force to overwrite it.");
-    process.exit(1);
+  if (existsSync(targetDir)) {
+    if (!opts.force) {
+      console.error(`error: directory already exists: ${targetDir}`);
+      console.error("Pass --force to overwrite it.");
+      process.exit(1);
+    }
+    if (!statSync(targetDir).isDirectory()) {
+      console.error(`error: target path exists and is not a directory: ${targetDir}`);
+      process.exit(1);
+    }
   }
 
   const entry = opts.lang === "ts" ? "init.ts" : "init.js";
+  const oppositeEntry = opts.lang === "ts" ? "init.js" : "init.ts";
   const title = toTitle(opts.name);
 
   mkdirSync(targetDir, { recursive: true });
-  writeUtf8Lf(join(targetDir, "plugin.toml"), makeManifest(opts.name, title, entry));
+  rmSync(join(targetDir, oppositeEntry), { force: true });
+  writeUtf8Lf(join(targetDir, "plugin.toml"), makeManifest(opts.name, title, entry, contractVersion));
   writeUtf8Lf(
     join(targetDir, entry),
     opts.lang === "ts" ? makeInitTs(opts.name, title) : makeInitJs(opts.name, title),
