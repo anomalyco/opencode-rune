@@ -140,6 +140,11 @@ impl Plugin {
         self.life.script()
     }
 
+    /// Live VM heap usage in bytes (`0` when the plugin has no running script).
+    pub fn memory_bytes(&self) -> usize {
+        self.script().map_or(0, Script::memory)
+    }
+
     /// The window half's script when `half.contribs` belongs to its current VM, preventing
     /// cross-VM `JsFn` calls if a VM swap has not been adopted yet.
     pub fn adopted_script(&self) -> Option<&Script> {
