@@ -443,6 +443,11 @@ pub trait TimelineHost: Sized + 'static {
     fn user_glow_at(&self, _id: &str) -> Option<f64> {
         None
     }
+    /// Paint-only arrival lift. Hosts using `Arrivals` return `Arrivals::glow` here so a
+    /// growing prompt's text stays memoized; timestamp-only hosts keep the legacy path.
+    fn user_glow(&self, _id: &str) -> Option<&rune::Live<f32>> {
+        None
+    }
     fn user_menu_open_on(&self, _id: &str) -> bool {
         false
     }

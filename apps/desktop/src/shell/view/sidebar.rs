@@ -156,7 +156,7 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
         _ => (1.0 - FADE_FLOOR, SIDEBAR_SPRING.into()),
     };
     let row_h = chrome().row_h;
-    let body = contents_region(s, p, chrome().top() - row_h, surface, peek_shown);
+    let body = contents_region(s, p, chrome().top() - row_h, peek_shown);
     let dim = el()
         .key("sidebar-dim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -210,7 +210,7 @@ fn surface_width(s: &App) -> f32 {
 
 /// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
 /// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
-fn contents_region(s: &App, p: &Pal, top: f32, surface: f32, peek_shown: bool) -> El {
+fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
     let inputs = (
         (p.theme, p.generation, p.dark),
         format!("{:?}", chrome()),
@@ -218,7 +218,6 @@ fn contents_region(s: &App, p: &Pal, top: f32, surface: f32, peek_shown: bool) -
         crate::plugin_host::surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
         crate::keymap::overrides::version(),
-        surface.to_bits(),
         peek_shown,
     );
     rune::region_with("sidebar-contents", inputs, || contents(s, p, top, peek_shown))

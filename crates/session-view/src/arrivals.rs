@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use opencode_kit::model::{Message, Transcript};
-use rune::Tx;
+use rune::{Live, Tx};
 use rune::machine::Effects;
 use rune_knobs::Knobs;
 
@@ -38,7 +38,20 @@ pub enum Arrivals {
     Idle,
     /// Session `session` shows. `growing`: its prompts growing in, with when each landed on the
     /// app clock. `landing`: how its rows land at the next poll.
-    Tracking { session: String, growing: HashMap<String, f64>, landing: Landing },
+    Tracking { session: String, growing: HashMap<String, Glow>, landing: Landing },
+}
+
+/// A growing prompt's clock and paint-only lift. Publishing opacity never changes row inputs.
+#[derive(Clone, Debug)]
+pub struct Glow {
+    at: f64,
+    opacity: Live<f32>,
+}
+
+impl PartialEq for Glow {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.opacity.source.id() == other.opacity.source.id()
+    }
 }
 
 /// How the tracked session's rows land at the next poll.
@@ -97,7 +110,7 @@ impl Arrivals {
             }
             Event::Arrived { id, now } => {
                 let Arrivals::Tracking { growing, .. } = self else { return Effects::none() };
-                growing.insert(id.to_owned(), now);
+                growing.insert(id.to_owned(), Glow { at: now, opacity: Live::new(0.0) });
                 Effects::one(Effect::Frame)
             }
             Event::Gone(ids) => {
@@ -112,7 +125,7 @@ impl Arrivals {
                 if std::mem::take(landing) == Landing::Settling {
                     effects.push(Effect::Settle);
                 }
-                growing.retain(|_, at| now - *at < secs);
+                growing.retain(|_, glow| now - glow.at < secs);
                 if !growing.is_empty() {
                     effects.push(Effect::Frame);
                 }
@@ -154,13 +167,19 @@ impl Arrivals {
     /// When prompt `id` landed, while it grows in.
     pub fn glow_at(&self, id: &str) -> Option<f64> {
         match self {
-            Arrivals::Tracking { growing, .. } => growing.get(id).copied(),
+            Arrivals::Tracking { growing, .. } => growing.get(id).map(|glow| glow.at),
             Arrivals::Idle => None,
         }
     }
 
-    /// A frame on: a first load settles, finished glows drop, and a frame follows while any
-    /// glows. True when what shows changed.
+    /// Bind this to the lift under a prompt; its words can stay memoized while it fades.
+    pub fn glow(&self, id: &str) -> Option<&Live<f32>> {
+        match self {
+            Arrivals::Tracking { growing, .. } => growing.get(id).map(|glow| &glow.opacity),
+            Arrivals::Idle => None,
+        }
+    }
+
     /// Whether `poll` has anything to do: rows growing or landing. Polls write nothing otherwise.
     pub fn busy(&self) -> bool {
         matches!(self, Arrivals::Tracking { growing, landing, .. } if !growing.is_empty() || *landing != Landing::default())
@@ -168,17 +187,24 @@ impl Arrivals {
 
     /// `held`: the open timeline's place, which the settle keeps (`jump::held`).
     pub fn poll(&mut self, k: &Knobs, now: f64, tx: &mut Tx, held: Option<&(String, String, f32)>) -> bool {
-        let mut glowing = false;
-        for effect in self.step(Event::Frame { now, secs: crate::knobs::glow_secs(k) }) {
+        if !self.busy() { return false; }
+        let secs = crate::knobs::glow_secs(k);
+        if let Arrivals::Tracking { growing, .. } = self {
+            for glow in growing.values() {
+                let elapsed = now - glow.at;
+                glow.opacity.set(if elapsed >= secs { 0.0 } else { crate::knobs::glow(k, elapsed) });
+            }
+        }
+        for effect in self.step(Event::Frame { now, secs }) {
             match effect {
                 Effect::Settle => crate::jump::settle_held(tx, held),
                 Effect::Frame => {
                     tx.wake_after(std::time::Duration::ZERO);
-                    glowing = true;
                 }
             }
         }
-        glowing
+        // Timestamp-only embedders still redraw. Live-bound rows reuse their memoized words,
+        // and the final frame removes the finished lift even when no other state changes.
+        true
     }
 }
-

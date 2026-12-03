@@ -20,6 +20,11 @@ fn open(s: &mut App, play: &mut rune::Play<'_, App>) {
     crate::open_scene(s);
     s.finish_stream();
     crate::scenes::side_tabs(s);
+    if *s.fixture_run.variant == 1 {
+        *s.sidebar_open = true;
+        play.instant();
+        return;
+    }
     *s.sidebar_open = false;
     play.instant();
     play.after(0.6, |s, tx| s.queue_peek(at_edge(true), tx));
@@ -60,10 +65,11 @@ fn view(s: &App, p: &Pal) -> El {
         .clip_soft(0.0)
         .child(sidebar(s, p))
         .child(panel)
+        .children((*s.sidebar_open).then(|| resize_handle(*s.sidebar_w)))
         .children(peek(s))
         .children(chrome().sidebar_header().then(|| sidebar_toggle(s, p, *s.sidebar_open, *s.sidebar_w)))
 }
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Sidebar/Peek", scene: |s| stage(s, view), knobs: &[super::PEEK_KNOBS], keys: KEYS, variants: &[] },
+    Story { path: "Sidebar/Peek", scene: |s| stage(s, view), knobs: &[super::PEEK_KNOBS], keys: KEYS, variants: &[("Peek", 0), ("Resize", 1)] },
 ]);

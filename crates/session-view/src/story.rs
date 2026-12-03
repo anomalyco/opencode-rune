@@ -129,6 +129,9 @@ impl TimelineHost for Host {
     fn user_glow_at(&self, id: &str) -> Option<f64> {
         self.arrivals.glow_at(id)
     }
+    fn user_glow(&self, id: &str) -> Option<&rune::Live<f32>> {
+        self.arrivals.glow(id)
+    }
     crate::delegate_view_state!(view);
 }
 
@@ -368,4 +371,3 @@ fn arg(flag: &str) -> Option<String> {
     }
     None
 }
-

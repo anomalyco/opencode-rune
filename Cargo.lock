@@ -5760,6 +5760,7 @@ dependencies = [
  "opencode-runtime",
  "opencode-search",
  "opencode-ui",
+ "procwatch",
  "pulldown-cmark",
  "rune",
  "rune-kit",

@@ -34,6 +34,7 @@ tempfile = "3"
 wasm-bindgen = "0.2"
 
 [dev-dependencies]
+procwatch.workspace = true
 rune = { workspace = true, features = ["metal-backend"] }
 rune-knobs = { workspace = true, features = ["panel"] }
 

@@ -4,7 +4,7 @@
 //! (`cursor <= arrived`), Markdown-safe (never flashes unclosed `*`, `` ` ``, `[label](url`, or
 //! dangling block markers), strictly monotonic, and draining over 80 ms when a turn ends.
 
-use std::collections::{HashMap, HashSet};
+use std::{cell::Cell, collections::{HashMap, HashSet}};
 
 use rune::Tx;
 
@@ -24,7 +24,8 @@ pub struct Hold {
     drip: HashMap<String, HashMap<String, HashMap<usize, Drip>>>,
     poll: Poll,
     pending: Vec<(usize, usize)>,
-    last_poll: f64,
+    // Bookkeeping only: advancing the clock must not invalidate the timeline's regions.
+    last_poll: Cell<f64>,
     /// Keys that already completed a drip so switching tabs back to a live session never replays
     /// an already-settled short preamble from 0.
     seen: HashSet<PartKey>,
@@ -114,7 +115,9 @@ impl Drip {
             (DripPhase::Draining { started_at, from }, false) if self.shown < len => DripPhase::Draining { started_at, from },
             _ => DripPhase::Done,
         };
-        let dt = (now - self.last_tick).clamp(0.0, 0.1);
+        // A missed frame leaves bytes in the bucket, rather than releasing 100 ms at once.
+        // The adaptive rate drains that backlog over subsequent display frames.
+        let dt = (now - self.last_tick).clamp(0.0, 2.0 * step_dt);
         self.last_tick = now;
         let target = match self.phase {
             DripPhase::Streaming => {
@@ -186,36 +189,40 @@ impl Hold {
 /// Advances Adaptive Drip for the active session's live turn with zero string clones.
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     if !crate::experiments::drip(s.knobs()) {
-        s.line_hold_mut().poll = Poll::Unversioned;
-        s.line_hold_mut().pending.clear();
-        if s.line_hold().drip.is_empty() {
+        let hold = s.line_hold();
+        if matches!(hold.poll, Poll::Unversioned) && hold.pending.is_empty() && hold.drip.is_empty() {
             return false;
         }
-        s.line_hold_mut().drip.clear();
-        return true;
+        let hold = s.line_hold_mut();
+        let changed = !hold.drip.is_empty();
+        hold.poll = Poll::Unversioned;
+        hold.pending.clear();
+        hold.drip.clear();
+        return changed;
     }
-    let Some(sid) = s.active_session_id().map(str::to_owned) else {
+    let Some(sid) = s.active_session_id() else {
         return false;
     };
-    let live = s.is_session_live(&sid);
+    let live = s.is_session_live(sid);
     if !live && s.line_hold().drip.is_empty() {
         return false;
     }
     let reduced = s.reduced_motion();
-    let stopped = s.is_session_stopped(&sid);
+    let stopped = s.is_session_stopped(sid);
     let instant = reduced || (!live && stopped);
-    let version = s.transcript_version(&sid);
+    let version = s.transcript_version(sid);
     let prior = match &s.line_hold().poll {
-        Poll::Current { session, version, live: l, instant: i, len } if session == &sid && *l == live && *i == instant => Some((*version, *len)),
+        Poll::Current { session, version, live: l, instant: i, len } if session == sid && *l == live && *i == instant => Some((*version, *len)),
         _ => None,
     };
     if prior.is_some_and(|(v, _)| Some(v) == version) && s.line_hold().pending.is_empty() {
-        s.line_hold_mut().last_poll = now;
+        s.line_hold().last_poll.set(now);
         return false;
     }
     let from = prior.map_or(0, |(v, _)| {
-        if Some(v) == version { usize::MAX } else { s.transcript_changed_from(&sid, v).unwrap_or(0) }
+        if Some(v) == version { usize::MAX } else { s.transcript_changed_from(sid, v).unwrap_or(0) }
     });
+    let sid = sid.to_owned();
     let step_dt = drip_step(s.display_hz());
     let mut hold = std::mem::take(s.line_hold_mut());
     let mut changed = false;
@@ -249,7 +256,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             let d = hold.drip.entry(sid.clone()).or_default().entry(a.id.clone()).or_default().entry(i)
                 .or_insert_with(|| Drip::new(text.len(), live, already_seen, instant, now));
             // Skipped settled parts still experience the same per-frame dt on their next delta.
-            if existing { d.last_tick = hold.last_poll; }
+            if existing { d.last_tick = hold.last_poll.get(); }
             d.message = mi;
             let (c, wake) = d.step(text, live, instant, now, step_dt);
             changed |= c;
@@ -281,7 +288,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         (Some(version), Some(len)) => Poll::Current { session: sid, version, live, instant, len },
         _ => Poll::Unversioned,
     };
-    hold.last_poll = now;
+    hold.last_poll.set(now);
     *s.line_hold_mut() = hold;
     if next.is_finite() {
         tx.wake_after(std::time::Duration::from_secs_f64(next.max(0.0)));
