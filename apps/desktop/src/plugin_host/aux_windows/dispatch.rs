@@ -63,7 +63,7 @@ impl WrapState {
     fn active_target(&self) -> Option<&AuxTarget> {
         match self {
             Self::Unwrapped => None,
-            Self::Wrapped { frames } => frames.last().and_then(Option::as_ref),
+            Self::Wrapped { frames } => frames.iter().rev().find_map(Option::as_ref),
         }
     }
 

@@ -79,7 +79,7 @@ pub fn options(half: Rc<Half>) -> ScriptOptions {
     let kind = half.kind;
     let strict_props = cfg!(debug_assertions)
         || crate::flag("--plugin-hot")
-        || half.tier != crate::plugin_host::Tier::Bundled;
+        || half.tier == crate::plugin_host::Tier::Dev;
     let log_half = half.clone();
     let around_half = half.clone();
     let mut options = ScriptOptions::new()

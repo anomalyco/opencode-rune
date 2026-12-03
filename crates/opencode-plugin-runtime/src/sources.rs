@@ -333,9 +333,16 @@ pub fn script_sources(
     } else {
         entry
     };
+    let entry_is_ts = entry.ends_with(".ts") && !entry.ends_with(".d.ts");
     files
         .iter()
-        .filter(|(p, _)| is_script(p) || p.ends_with(".json"))
+        .filter(|(p, _)| {
+            if entry_is_ts {
+                is_script(p) || p.ends_with(".json")
+            } else {
+                p.ends_with(".js") || p.ends_with(".json")
+            }
+        })
         .fold(rune_psychoscript::Sources::new(), |s, (p, text)| {
             s.with(p, text.as_str())
         })
