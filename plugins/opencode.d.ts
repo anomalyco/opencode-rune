@@ -11036,6 +11036,10 @@ interface UiLibrary {
     hex(color: string): HexColor;
     /** A node for each item, as children to pass on: `build(item, index)`, memoized per item as `view.Memo` is, by its key and version. A render builds again only the items whose version changed. `key` and `version` are field names (`"id"`) or functions of the item. An item's key becomes its node's key, so keep keys unique in the render. Put everything the row draws with, the theme among it, in its version. */
     each<T>(items: T[], key: string | ((item: T, index: number) => string | number), version: string | ((item: T, index: number) => MemoVersion), build: (item: T, index: number) => UiNode): UiNode[];
+    /** JSX element factory (`__rune_jsx`): creates a UI node or invokes a function component. */
+    h: typeof __rune_jsx;
+    /** JSX Fragment sentinel (`__rune_frag`, used by `<>...</>`). */
+    readonly Fragment: typeof __rune_frag;
 }
 
 /** `require("@opencode/plugin")`: defines a plugin's halves. */
@@ -11132,6 +11136,79 @@ declare var AbortController: {
     readonly prototype: AbortController;
     new (): AbortController;
 };
+
+/** JSX Fragment sentinel (`<>...</>`). */
+declare const __rune_frag: unique symbol;
+/** JSX element factory lowered automatically from `.tsx` and `.jsx` files. */
+declare function __rune_jsx(
+    tag: string | typeof __rune_frag | ((props: any) => any),
+    props?: Record<string, any> | null,
+    ...children: any[]
+): UiNode;
+
+/** Ambient JSX type definitions for zero-build `.tsx` and `.jsx` PsychoScript plugins. */
+declare namespace JSX {
+    type Element = UiNode;
+    interface ElementChildrenAttribute {
+        children: {};
+    }
+    interface IntrinsicElements {
+        box: UiBoxProps & { children?: any };
+        row: UiBoxProps & { children?: any };
+        col: UiBoxProps & { children?: any };
+        frame: UiFrameProps & { children?: any };
+        spacer: UiSpacerProps & { children?: any };
+        divider: UiDividerProps & { children?: any };
+        text: UiTextProps & { children?: any };
+        rich: UiTextProps & { children?: any };
+        icon: UiIconProps & { children?: any };
+        image: UiImageProps & { children?: any };
+        video: UiVideoProps & { children?: any };
+        surface: UiSurfaceProps & { children?: any };
+        metric: UiMetricProps & { children?: any };
+        shimmer: UiTextProps & { children?: any };
+        keybind: UiKeybindProps & { children?: any };
+        button: UiButtonProps & { children?: any };
+        iconButton: UiIconButtonProps & { children?: any };
+        switch: UiSwitchProps & { children?: any };
+        checkbox: UiCheckboxProps & { children?: any };
+        radio: UiRadioProps & { children?: any };
+        field: UiFieldProps & { children?: any };
+        listbox: UiListboxProps & { children?: any };
+        option: UiOptionProps & { children?: any };
+        select: UiSelectProps & { children?: any };
+        segmented: UiSegmentedProps & { children?: any };
+        loader: UiLoaderProps & { children?: any };
+        progressCircle: UiProgressCircleProps & { children?: any };
+        serverIndicator: UiServerIndicatorProps & { children?: any };
+        pill: UiPillProps & { children?: any };
+        badge: UiBadgeProps & { children?: any };
+        settingsRow: UiSettingsRowProps & { children?: any };
+        settingsList: UiSettingsListProps & { children?: any };
+        flyoutRow: UiFlyoutRowProps & { children?: any };
+        dialogHeader: UiDialogHeaderProps & { children?: any };
+        tooltip: UiTooltipProps & { children?: any };
+        dragItem: UiDragItemProps & { children?: any };
+        dropZone: UiDropZoneProps & { children?: any };
+        splitPane: UiSplitPaneProps & { children?: any };
+        code: UiCodeProps & { children?: any };
+        markdown: UiMarkdownProps & { children?: any };
+        virtualList: UiVirtualListProps & { children?: any };
+        terminalSurface: UiTerminalSurfaceProps & { children?: any };
+        terminalTabLabel: UiTerminalTabLabelProps & { children?: any };
+        browserSurface: UiBrowserSurfaceProps & { children?: any };
+        codeView: UiCodeViewProps & { children?: any };
+        diffView: UiDiffViewProps & { children?: any };
+        fileTree: UiFileTreeProps & { children?: any };
+        panelSidebar: UiPanelSidebarProps & { children?: any };
+        openInButton: UiOpenInButtonProps & { children?: any };
+        officePages: UiOfficePagesProps & { children?: any };
+        officeSheet: UiOfficeSheetProps & { children?: any };
+        genUi: UiGenUiProps & { children?: any };
+        embed: UiEmbedProps & { children?: any };
+        [name: string]: any;
+    }
+}
 
 /** CommonJS module object for plugin entrypoints and local modules. */
 declare var module: { exports: any };
