@@ -290,5 +290,5 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .child(content)
         .child(footer);
 
-    vec![sized_modal("navigation-layout-modal", p, DialogSize::XLarge, Fit::Fixed, dialog_window(cx, *s.zoom), card)]
+    sized_modal("navigation-layout-modal", p, DialogSize::XLarge, Fit::Fixed, dialog_window(cx, *s.zoom), card)
 }
