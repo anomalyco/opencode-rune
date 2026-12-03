@@ -72,6 +72,8 @@ fn events() -> Vec<(f64, &'static str, Value)> {
 
 fn open(s: &mut App, _: &mut Play<App>) {
     s.finish_stream();
+    // Smooth timeline animates a delivered steer, which is when the line flies.
+    s.settings.smooth_timeline = Some(true);
     let id = sid(s);
     s.running.insert(id.clone());
     let at = *s.clock + 0.3;
