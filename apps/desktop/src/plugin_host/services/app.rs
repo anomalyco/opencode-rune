@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::record;
 use super::{
     HostCtx, JsError, JsResult, Val, arg_f64, arg_opt_i64, arg_opt_str, arg_str, async_method,
-    json_to_val, lazy_signals, method, with_app,
+    json_to_val, lazy_signals, method,
 };
 use crate::plugin_host::cx::{self, Request};
 use crate::plugin_host::plugin::Kind;
@@ -193,10 +193,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
         let path = arg_str(ctx, args, 0)?;
         Ok(Val::bool(open_confined_path(&pid_open, &path)))
     });
-    method(ctx, obj, "Now", |_, _| {
-        cx::read(cx::Dep::Now);
-        with_app("System.Now", |app| Ok(Val::num(*app.now_ms as f64)))
-    });
+    method(ctx, obj, "Now", |_, _| Ok(Val::num(opencode_platform::wall_ms_f64())));
     method(ctx, obj, "UtcOffset", |_, args| {
         let ms = arg_f64(args, 0)?;
         Ok(Val::num(f64::from(rune::LocalTime::at(ms as i64).offset)))

@@ -204,10 +204,11 @@ impl Images {
     }
 
     /// Updates an existing RGBA image or surface in place (`Images:UpdateRgba`) without allocating
-    /// a new ID or copying the frame buffer a second time. Uses Rune's `ImageCache::rgba_into`
-    /// (latest-wins, off-thread mip generation for large frames, wakes the window when ready).
+    /// a new ID or copying the frame buffer a second time. Uses Rune's streaming `Pixels::set`
+    /// path directly (straight-alpha sRGB RGBA8, in-place `Vec` swap with zero `Arc` copy, no
+    /// off-thread mip chain, immediate same-frame GPU upload).
     pub fn update_rgba(&mut self, plugin: &str, vm: Option<u64>, id: u32, bytes: Vec<u8>, width: u32, height: u32) -> bool {
-        let Some(cache) = self.cache().cloned() else { return false };
+        let StoreState::Started { waker, .. } = &self.state else { return false };
         let Some(needed) = Self::valid_surface_bytes(width, height) else { return false };
         if bytes.len() != needed {
             return false;
@@ -220,21 +221,23 @@ impl Images {
         if (!is_surface && count >= MAX_PLUGIN_SURFACES) || used.saturating_add(needed) > MAX_PLUGIN_SURFACE_BYTES {
             return false;
         }
+        let wake_upgrade = (!is_surface).then(|| waker.clone());
         let now = self.next_tick();
-        let bytes: Arc<[u8]> = Arc::from(bytes);
         let Some(entry) = self.map.get_mut(&id) else { return false };
         entry.last_used.set(now);
         match &mut entry.load {
             Load::Surface { pixels, size, .. } => {
                 *size = [width, height];
-                cache.rgba_into(pixels, width, height, bytes);
+                pixels.set(width, height, bytes);
             }
             _ => {
-                let pixels = Pixels::new();
-                cache.rgba_into(&pixels, width, height, bytes);
+                let pixels = Pixels::from_rgba(width, height, bytes);
                 self.next_surface_gen = self.next_surface_gen.wrapping_add(1).max(1);
                 entry.vm = vm;
                 entry.load = Load::Surface { pixels, size: [width, height], handle_gen: self.next_surface_gen };
+                if let Some(wake) = wake_upgrade {
+                    wake();
+                }
             }
         }
         true
