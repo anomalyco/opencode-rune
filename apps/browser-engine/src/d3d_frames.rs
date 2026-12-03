@@ -25,8 +25,6 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11Device5,
     ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Query, ID3D11Texture2D,
 };
-
-use crate::frame_crop::{PaintFrame, RepaintEvent, RepaintNeed, classify, step_repaint, trace_enabled};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIFactory4,
@@ -35,12 +33,14 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::{HSTRING, Interface};
 
+use crate::frame_crop::{PaintFrame, RepaintEffect, RepaintEvent, RepaintNeed, classify, step_repaint, trace_enabled};
+
 /// Shared texture ring depth per tab: 5 absorbs high-refresh (165-240 Hz) swap-chain + IPC jitter
 /// while staying well inside Rune's 16-entry opened-texture cache.
 const SLOTS: usize = 5;
 /// Bound on previous-generation slots kept open across rapid resizes until the host signals the
 /// release fence past their frame id, so in-flight `SharedFrame` NT handles never vanish mid-draw.
-const MAX_RETIRED: usize = SLOTS * 2;
+const MAX_RETIRED: usize = 4;
 
 enum CopySync {
     /// Zero-spin GPU fence + Win32 auto-reset event (D3D11.4).
@@ -255,6 +255,7 @@ impl TabFrames {
     }
 
     fn completed_read(&self) -> u64 {
+        // SAFETY: `r.fence` is an owned live `ID3D11Fence` created on `self.gpu.device`.
         self.release
             .as_ref()
             .map_or(0, |r| unsafe { r.fence.GetCompletedValue() })
@@ -272,7 +273,8 @@ impl TabFrames {
     /// Copies CEF's shared texture `cef_handle` (valid during this paint only) into a free
     /// texture as frame `frame_id`. Crops unscaled `content_rect` sub-rectangles to strip
     /// `FrameSinkVideoCapturer` resize pillarboxes/letterboxes and skips scaled intermediate
-    /// frames. None when skipped, failed, or every texture is still unread.
+    /// frames (failing open after bounded retries). None when skipped, failed, or every texture
+    /// is still unread.
     pub fn copy(&mut self, cef_handle: HANDLE, info: &AcceleratedPaintInfo, frame_id: u64) -> Option<Copied> {
         let source: ID3D11Texture2D = unsafe { self.gpu.device.cast::<ID3D11Device1>().ok()?.OpenSharedResource1(cef_handle) }.ok()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -297,13 +299,17 @@ impl TabFrames {
                 info.extra.source_size.height,
             );
         }
-        let (out_w, out_h, crop) = match kind {
-            PaintFrame::Full => (desc.Width, desc.Height, None),
-            PaintFrame::Cropped(rect) => (rect.width, rect.height, Some(rect)),
+        let (out_w, out_h, crop, was_fallback) = match kind {
+            PaintFrame::Full => (desc.Width, desc.Height, None, false),
+            PaintFrame::Cropped(rect) => (rect.width, rect.height, Some(rect), false),
             PaintFrame::ScaledDrop => {
                 self.prune_retired();
-                step_repaint(&mut self.repaint, RepaintEvent::SkippedTransient { now: Instant::now() });
-                return None;
+                if step_repaint(&mut self.repaint, RepaintEvent::SkippedTransient { now: Instant::now() })
+                    != RepaintEffect::PresentFallback
+                {
+                    return None;
+                }
+                (desc.Width, desc.Height, None, true)
             }
         };
         // Ensure the shared release fence exists before `resize()` inspects completed reads.
@@ -326,6 +332,9 @@ impl TabFrames {
                 bottom: rect.y + rect.height,
                 back: 1,
             };
+            // SAFETY: `classify()` verified `rect.x + rect.width <= desc.Width`,
+            // `rect.y + rect.height <= desc.Height`, and `slot.texture` was sized to
+            // `(rect.width, rect.height)`.
             unsafe {
                 self.gpu.context.CopySubresourceRegion(&slot.texture, 0, 0, 0, 0, &source, 0, Some(&src_box));
             }
@@ -336,7 +345,9 @@ impl TabFrames {
             return None;
         }
         slot.frame = frame_id;
-        step_repaint(&mut self.repaint, RepaintEvent::Delivered);
+        if !was_fallback {
+            step_repaint(&mut self.repaint, RepaintEvent::Delivered);
+        }
         Some(Copied {
             width: out_w,
             height: out_h,
@@ -345,9 +356,14 @@ impl TabFrames {
         })
     }
 
-    /// Whether this tab is waiting on a texture slot or a fallback resize repaint.
-    pub fn waits_for_repaint(&self) -> bool {
-        self.repaint != RepaintNeed::Idle
+    /// Re-arms transient resize filtering if a prior mismatch failed open.
+    pub fn on_resize(&mut self) {
+        step_repaint(&mut self.repaint, RepaintEvent::Resized);
+    }
+
+    /// Earliest instant at which the engine loop should wake to poll this tab's repaint state.
+    pub fn wake_at(&self, now: Instant, slot_retry: Duration) -> Option<Instant> {
+        self.repaint.wake_at(now, slot_retry)
     }
 
     /// Prunes retired slots and steps the repaint state machine; returns `true` when the caller
@@ -356,6 +372,7 @@ impl TabFrames {
         self.prune_retired();
         let has_free_slot = self.has_free();
         step_repaint(&mut self.repaint, RepaintEvent::Poll { now, has_free_slot })
+            == RepaintEffect::Invalidate
     }
 
     /// Whether a texture is free for the next frame.
@@ -386,11 +403,14 @@ impl TabFrames {
     fn resize(&mut self, width: u32, height: u32) -> Option<()> {
         let read = self.completed_read();
         self.retired.retain(|s| s.frame > read);
-        for slot in self.slots.drain(..) {
-            if slot.frame > read {
-                self.retired.push(slot);
-            }
+        // The host's `NativeSurface` keeps only the newest pushed frame, so retaining the single
+        // highest unread slot from the outgoing generation is sufficient to keep any in-flight
+        // handle open while bounding retired VRAM.
+        if let Some(newest_unread) = self.slots.drain(..).filter(|s| s.frame > read).max_by_key(|s| s.frame) {
+            self.retired.push(newest_unread);
+            self.retired.sort_by_key(|s| s.frame);
         }
+        self.size = (0, 0);
         if self.retired.len() > MAX_RETIRED {
             let excess = self.retired.len() - MAX_RETIRED;
             self.retired.drain(..excess);
@@ -408,6 +428,7 @@ impl TabFrames {
             CPUAccessFlags: 0,
             MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
         };
+        let mut new_slots = Vec::with_capacity(SLOTS);
         for i in 0..SLOTS {
             let mut texture = None;
             unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.ok()?;
@@ -421,8 +442,9 @@ impl TabFrames {
                 )
             }
             .ok()?;
-            self.slots.push(Slot { texture, _handle: Owned(handle), name, frame: 0 });
+            new_slots.push(Slot { texture, _handle: Owned(handle), name, frame: 0 });
         }
+        self.slots = new_slots;
         self.size = (width, height);
         Some(())
     }

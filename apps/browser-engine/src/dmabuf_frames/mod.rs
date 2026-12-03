@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cef::sys::cef_color_type_t;
 use cef::{AcceleratedPaintInfo, BrowserHost, ImplBrowserHost, PaintElementType};
 
-use crate::frame_crop::{FrameRect, PaintFrame, RepaintEvent, RepaintNeed, classify, step_repaint};
+use crate::frame_crop::{FrameRect, PaintFrame, RepaintEffect, RepaintEvent, RepaintNeed, classify, step_repaint, trace_enabled};
 use crate::output::{Output, Paint};
 use crate::wire::EngineMsg;
 
@@ -85,7 +85,7 @@ struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn import(gpu: &'a Gpu, info: &AcceleratedPaintInfo, crop: FrameRect) -> Result<Self, String> {
-        let size = (info.extra.coded_size.width as u32, info.extra.coded_size.height as u32);
+        let size = (info.extra.coded_size.width.max(0) as u32, info.extra.coded_size.height.max(0) as u32);
         if info.plane_count != 1 || size.0 == 0 || size.1 == 0 {
             return Err(format!("CEF gave {} planes at {}x{}", info.plane_count, size.0, size.1));
         }
@@ -525,16 +525,21 @@ impl TabFrames {
         }
     }
 
-    pub fn waits_for_repaint(&self) -> bool {
-        self.repaint != RepaintNeed::Idle
+    pub fn on_resize(&mut self) {
+        step_repaint(&mut self.repaint, RepaintEvent::Resized);
+    }
+
+    pub fn wake_at(&self, now: std::time::Instant, slot_retry: std::time::Duration) -> Option<std::time::Instant> {
+        self.repaint.wake_at(now, slot_retry)
     }
 
     pub fn poll_repaint(&mut self, now: std::time::Instant) -> bool {
         step_repaint(&mut self.repaint, RepaintEvent::Poll { now, has_free_slot: true })
+            == RepaintEffect::Invalidate
     }
 
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
-        if matches!(event, Event::Released) {
+        if matches!(event, Event::Released | Event::ReadBack | Event::ProducerFailed(_)) {
             step_repaint(&mut self.repaint, RepaintEvent::Cleared);
         }
         step(&mut self.state, event)
@@ -547,12 +552,32 @@ impl TabFrames {
         }
         let coded_w = info.extra.coded_size.width.max(0) as u32;
         let coded_h = info.extra.coded_size.height.max(0) as u32;
-        let crop = match classify(info, coded_w, coded_h) {
-            PaintFrame::Full => FrameRect { x: 0, y: 0, width: coded_w, height: coded_h },
-            PaintFrame::Cropped(rect) => rect,
+        let kind = classify(info, coded_w, coded_h);
+        if trace_enabled() && kind != PaintFrame::Full {
+            eprintln!(
+                "browser-frame id={} kind={kind:?} coded={}x{} content=({},{},{}x{}) has_src={} src={}x{}",
+                frame_id,
+                coded_w,
+                coded_h,
+                info.extra.content_rect.x,
+                info.extra.content_rect.y,
+                info.extra.content_rect.width,
+                info.extra.content_rect.height,
+                info.extra.has_source_size,
+                info.extra.source_size.width,
+                info.extra.source_size.height,
+            );
+        }
+        let (crop, was_fallback) = match kind {
+            PaintFrame::Full => (FrameRect { x: 0, y: 0, width: coded_w, height: coded_h }, false),
+            PaintFrame::Cropped(rect) => (rect, false),
             PaintFrame::ScaledDrop => {
-                step_repaint(&mut self.repaint, RepaintEvent::SkippedTransient { now: std::time::Instant::now() });
-                return Vec::new();
+                if step_repaint(&mut self.repaint, RepaintEvent::SkippedTransient { now: std::time::Instant::now() })
+                    != RepaintEffect::PresentFallback
+                {
+                    return Vec::new();
+                }
+                (FrameRect { x: 0, y: 0, width: coded_w, height: coded_h }, true)
             }
         };
         let gpu = self.gpu.clone();
@@ -566,7 +591,9 @@ impl TabFrames {
             State::Readback => {
                 return match source.read_back(frame_id) {
                     Ok(paint) => {
-                        step_repaint(&mut self.repaint, RepaintEvent::Delivered);
+                        if !was_fallback {
+                            step_repaint(&mut self.repaint, RepaintEvent::Delivered);
+                        }
                         vec![Effect::SendBgra(paint)]
                     }
                     Err(e) => self.step(Event::ProducerFailed(e)),
@@ -590,7 +617,9 @@ impl TabFrames {
         };
         match buffers.copy(&source, slot) {
             Ok(()) => {
-                step_repaint(&mut self.repaint, RepaintEvent::Delivered);
+                if !was_fallback {
+                    step_repaint(&mut self.repaint, RepaintEvent::Delivered);
+                }
                 effects.extend(self.step(Event::Copied { slot, frame_id }));
             }
             Err(e) => return self.step(Event::ProducerFailed(e)),

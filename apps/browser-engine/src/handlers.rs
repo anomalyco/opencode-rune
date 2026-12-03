@@ -260,20 +260,24 @@ wrap_render_handler! {
                         info.extra.content_rect.width, info.extra.content_rect.height,
                     );
                 }
-                if kind == crate::frame_crop::PaintFrame::Full {
+                let present = if kind == crate::frame_crop::PaintFrame::Full {
                     crate::frame_crop::step_repaint(&mut self.frames.lock().unwrap(), crate::frame_crop::RepaintEvent::Delivered);
+                    true
+                } else {
+                    // macOS forwards IOSurfaces zero-copy without a crop pass: skip transient
+                    // padded/scaled frames until Chromium reallocates, failing open after retries.
+                    crate::frame_crop::step_repaint(
+                        &mut self.frames.lock().unwrap(),
+                        crate::frame_crop::RepaintEvent::SkippedTransient { now: std::time::Instant::now() },
+                    ) == crate::frame_crop::RepaintEffect::PresentFallback
+                };
+                if present {
                     let port = self.mach_port.load(Ordering::Relaxed);
                     unsafe {
                         let _ = mach_tx::send_surface(
                             port, self.tab_id, id, tex_w, tex_h, info.shared_texture_io_surface,
                         );
                     }
-                } else {
-                    // macOS sends the raw IOSurface zero-copy; skip padded/scaled resize frames.
-                    crate::frame_crop::step_repaint(
-                        &mut self.frames.lock().unwrap(),
-                        crate::frame_crop::RepaintEvent::SkippedTransient { now: std::time::Instant::now() },
-                    );
                 }
             }
             #[cfg(windows)]
