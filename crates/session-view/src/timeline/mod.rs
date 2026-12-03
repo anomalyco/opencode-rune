@@ -19,6 +19,7 @@ pub mod parts;
 mod projection;
 pub mod rhythm;
 mod span;
+mod turn_cache;
 pub mod tail;
 mod wrap;
 
