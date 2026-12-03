@@ -134,8 +134,9 @@ fn location(message: &str) -> Option<(String, u32)> {
         .filter_map(|suffix| message.find(suffix).map(|pos| (pos, suffix.len())))
         .min_by_key(|&(pos, _)| pos)?;
     let start = message[..at]
-        .rfind(|c: char| c.is_whitespace() || c == '[' || c == '"' || c == '@' || c == '(')
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rfind(|&(_, c)| c.is_whitespace() || matches!(c, '[' | '"' | '@' | '('))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let digits: String = message[at + suffix_len..]
         .chars()
         .take_while(char::is_ascii_digit)

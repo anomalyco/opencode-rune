@@ -61,7 +61,7 @@ fn route_event(tag: u64, event: RoutedEvent, tx: Option<&mut Tx>) -> bool {
         return false;
     };
     // Already running inside the owning parent window's `cx::enter` (e.g. `onScroll` delivered
-    // during `Script::poll` on the parent, or headless mode): execute synchronously.
+    // during `Script::poll` on the parent): execute synchronously.
     let on_parent = cx::with_app(|app| !super::is_aux(app)).unwrap_or(false);
     if on_parent {
         return event.run(tx);

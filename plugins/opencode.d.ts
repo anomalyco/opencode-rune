@@ -11149,64 +11149,72 @@ declare function __rune_jsx(
 /** Ambient JSX type definitions for zero-build `.tsx` and `.jsx` PsychoScript plugins. */
 declare namespace JSX {
     type Element = UiNode;
+    type ElementType =
+        | keyof IntrinsicElements
+        | ((props: any) => UiNode | UiNode[] | string | number | boolean | null | undefined);
+    interface IntrinsicAttributes {
+        key?: string | number;
+    }
     interface ElementChildrenAttribute {
         children: {};
     }
+    type TextChild = string | number | boolean | null | undefined | TextChild[];
+    type RichChild = UiRichItem | boolean | null | undefined | RichChild[];
+    type Child = UiNode | string | number | boolean | null | undefined | Child[];
     interface IntrinsicElements {
-        box: UiBoxProps & { children?: any };
-        row: UiBoxProps & { children?: any };
-        col: UiBoxProps & { children?: any };
-        frame: UiFrameProps & { children?: any };
-        spacer: UiSpacerProps & { children?: any };
-        divider: UiDividerProps & { children?: any };
-        text: UiTextProps & { children?: any };
-        rich: UiTextProps & { children?: any };
-        icon: UiIconProps & { children?: any };
-        image: UiImageProps & { children?: any };
-        video: UiVideoProps & { children?: any };
-        surface: UiSurfaceProps & { children?: any };
-        metric: UiMetricProps & { children?: any };
-        shimmer: UiTextProps & { children?: any };
-        keybind: UiKeybindProps & { children?: any };
-        button: UiButtonProps & { children?: any };
-        iconButton: UiIconButtonProps & { children?: any };
-        switch: UiSwitchProps & { children?: any };
-        checkbox: UiCheckboxProps & { children?: any };
-        radio: UiRadioProps & { children?: any };
-        field: UiFieldProps & { children?: any };
-        listbox: UiListboxProps & { children?: any };
-        option: UiOptionProps & { children?: any };
-        select: UiSelectProps & { children?: any };
-        segmented: UiSegmentedProps & { children?: any };
-        loader: UiLoaderProps & { children?: any };
-        progressCircle: UiProgressCircleProps & { children?: any };
-        serverIndicator: UiServerIndicatorProps & { children?: any };
-        pill: UiPillProps & { children?: any };
-        badge: UiBadgeProps & { children?: any };
-        settingsRow: UiSettingsRowProps & { children?: any };
-        settingsList: UiSettingsListProps & { children?: any };
-        flyoutRow: UiFlyoutRowProps & { children?: any };
-        dialogHeader: UiDialogHeaderProps & { children?: any };
-        tooltip: UiTooltipProps & { children?: any };
-        dragItem: UiDragItemProps & { children?: any };
-        dropZone: UiDropZoneProps & { children?: any };
-        splitPane: UiSplitPaneProps & { children?: any };
-        code: UiCodeProps & { children?: any };
-        markdown: UiMarkdownProps & { children?: any };
-        virtualList: UiVirtualListProps & { children?: any };
-        terminalSurface: UiTerminalSurfaceProps & { children?: any };
-        terminalTabLabel: UiTerminalTabLabelProps & { children?: any };
-        browserSurface: UiBrowserSurfaceProps & { children?: any };
-        codeView: UiCodeViewProps & { children?: any };
-        diffView: UiDiffViewProps & { children?: any };
-        fileTree: UiFileTreeProps & { children?: any };
-        panelSidebar: UiPanelSidebarProps & { children?: any };
-        openInButton: UiOpenInButtonProps & { children?: any };
-        officePages: UiOfficePagesProps & { children?: any };
-        officeSheet: UiOfficeSheetProps & { children?: any };
-        genUi: UiGenUiProps & { children?: any };
-        embed: UiEmbedProps & { children?: any };
-        [name: string]: any;
+        box: UiBoxProps & { children?: Child };
+        row: UiBoxProps & { children?: Child };
+        col: UiBoxProps & { children?: Child };
+        frame: UiFrameProps & { children?: Child };
+        spacer: UiSpacerProps;
+        divider: UiDividerProps;
+        text: UiTextProps & { children?: TextChild };
+        rich: UiTextProps & { children?: RichChild };
+        icon: UiIconProps & { children: IconName };
+        image: UiImageProps & { children?: Child };
+        video: UiVideoProps;
+        surface: UiSurfaceProps & { children?: Child };
+        metric: UiMetricProps;
+        shimmer: UiTextProps & { children?: TextChild };
+        keybind: UiKeybindProps;
+        button: UiButtonProps;
+        iconButton: UiIconButtonProps;
+        switch: UiSwitchProps;
+        checkbox: UiCheckboxProps;
+        radio: UiRadioProps;
+        field: UiFieldProps;
+        listbox: UiListboxProps & { children?: Child };
+        option: UiOptionProps & { children?: Child };
+        select: UiSelectProps;
+        segmented: UiSegmentedProps;
+        loader: UiLoaderProps;
+        progressCircle: UiProgressCircleProps;
+        serverIndicator: UiServerIndicatorProps;
+        pill: UiPillProps;
+        badge: UiBadgeProps;
+        settingsRow: UiSettingsRowProps & { children?: Child };
+        settingsList: UiSettingsListProps & { children?: Child };
+        flyoutRow: UiFlyoutRowProps;
+        dialogHeader: UiDialogHeaderProps;
+        tooltip: UiTooltipProps & { children?: Child };
+        dragItem: UiDragItemProps & { children?: Child };
+        dropZone: UiDropZoneProps & { children?: Child };
+        splitPane: UiSplitPaneProps & { children?: Child };
+        code: Omit<UiCodeProps, "content"> & { content?: string; children?: TextChild };
+        markdown: UiMarkdownProps;
+        virtualList: UiVirtualListProps;
+        terminalSurface: UiTerminalSurfaceProps;
+        terminalTabLabel: UiTerminalTabLabelProps;
+        browserSurface: UiBrowserSurfaceProps;
+        codeView: UiCodeViewProps;
+        diffView: UiDiffViewProps & { children?: Child };
+        fileTree: UiFileTreeProps;
+        panelSidebar: UiPanelSidebarProps & { children?: Child };
+        openInButton: UiOpenInButtonProps;
+        officePages: UiOfficePagesProps;
+        officeSheet: UiOfficeSheetProps;
+        genUi: UiGenUiProps;
+        embed: UiEmbedProps;
     }
 }
 

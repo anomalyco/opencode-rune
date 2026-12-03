@@ -208,14 +208,36 @@ pub fn definitions(c: &Contract) -> Result<String, String> {
     o.line("/** Ambient JSX type definitions for zero-build `.tsx` and `.jsx` PsychoScript plugins. */");
     o.line("declare namespace JSX {");
     o.line("    type Element = UiNode;");
+    o.line("    type ElementType =");
+    o.line("        | keyof IntrinsicElements");
+    o.line("        | ((props: any) => UiNode | UiNode[] | string | number | boolean | null | undefined);");
+    o.line("    interface IntrinsicAttributes {");
+    o.line("        key?: string | number;");
+    o.line("    }");
     o.line("    interface ElementChildrenAttribute {");
     o.line("        children: {};");
     o.line("    }");
+    o.line("    type TextChild = string | number | boolean | null | undefined | TextChild[];");
+    o.line("    type RichChild = UiRichItem | boolean | null | undefined | RichChild[];");
+    o.line("    type Child = UiNode | string | number | boolean | null | undefined | Child[];");
     o.line("    interface IntrinsicElements {");
     for n in &c.nodes {
-        o.line(&format!("        {}: {} & {{ children?: any }};", n.name, n.props));
+        let entry = match n.name.as_str() {
+            "icon" => format!("{} & {{ children: IconName }}", n.props),
+            "text" | "shimmer" => format!("{} & {{ children?: TextChild }}", n.props),
+            "code" => format!(r#"Omit<{}, "content"> & {{ content?: string; children?: TextChild }}"#, n.props),
+            "rich" => format!("{} & {{ children?: RichChild }}", n.props),
+            _ if n.sig.contains("children:")
+                || n.sig.contains("rows:")
+                || n.sig.contains("control:")
+                || n.sig.contains("fallback:") =>
+            {
+                format!("{} & {{ children?: Child }}", n.props)
+            }
+            _ => n.props.clone(),
+        };
+        o.line(&format!("        {}: {entry};", n.name));
     }
-    o.line("        [name: string]: any;");
     o.line("    }");
     o.line("}");
     o.blank();

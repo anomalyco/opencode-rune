@@ -491,7 +491,7 @@ export default plugin.defineWindow((ctx) => {
     description: ${JSON.stringify(`Starter TSX panel for ${id}`)},
     icon: "code",
     render: (view) =>
-      view.Memo(\`panel-body\`, \`\${state.clicks}:\${state.status}\`, () => (
+      view.Memo("panel-body", \`\${state.clicks}:\${state.status}\`, () => (
         <col w="full" h="full" pad={16} gap={12}>
           <row gap={8} align="center">
             <icon size={16} color="text-interactive">
@@ -550,7 +550,7 @@ function makeTsconfig(lang) {
     target: "ES2022",
     module: "Preserve",
     moduleResolution: "Bundler",
-    ...(isTsx
+    ...(!isJs
       ? {
           jsx: "react",
           jsxFactory: "__rune_jsx",
@@ -569,7 +569,7 @@ function makeTsconfig(lang) {
     ? ["./opencode.d.ts", "./init.js", "./**/*.js"]
     : isTsx
       ? ["./opencode.d.ts", "./init.tsx", "./**/*.ts", "./**/*.tsx"]
-      : ["./opencode.d.ts", "./init.ts", "./**/*.ts"];
+      : ["./opencode.d.ts", "./init.ts", "./**/*.ts", "./**/*.tsx"];
   return JSON.stringify({ compilerOptions, include }, null, 2);
 }
 
@@ -645,7 +645,7 @@ function main() {
   const title = toTitle(opts.name);
 
   mkdirSync(targetDir, { recursive: true });
-  for (const stale of ["init.ts", "init.tsx", "init.js"]) {
+  for (const stale of ["init.ts", "init.tsx", "init.js", "init.jsx"]) {
     if (stale !== entry) {
       rmSync(join(targetDir, stale), { force: true });
     }
