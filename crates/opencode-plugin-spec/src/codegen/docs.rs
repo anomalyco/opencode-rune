@@ -66,6 +66,7 @@ pub fn api(c: &Contract) -> String {
             o.line(&format!("| `{}` | {} | {} |", m.name, member_type(m), cell(&m.doc)));
         }
         let services: Vec<String> = c.services_for(half).map(|s| format!("[`{}`](#{})", s.name, s.name.to_lowercase())).collect();
+        o.line(&format!("| `services` | `{}` | Lazy host services map for destructuring (`const {{ Server, I18n }} = ctx.services`). |", if half == "app" { "AppServices" } else { "WindowServices" }));
         o.line(&format!("| `GetService` | `(name) => <Name>Service` | One of: {}. |", services.join(", ")));
         for k in c.contributions_for(half) {
             o.line(&format!("| `{}` | `(spec: {}) => {}` | {} |", k.method, k.spec, k.returns(), cell(&k.doc)));
@@ -78,7 +79,7 @@ pub fn api(c: &Contract) -> String {
 
     o.line("## Contributions");
     o.blank();
-    o.line("Every `Add*` method returns a handle the host withdraws with the plugin half. Callbacks run on the UI thread; render callbacks (`render`, `label`, `show`, `match`) must be synchronous and must not yield, and event/command handlers may be `async` and `await` Promises.");
+    o.line("Every `Add*` method returns a handle the host withdraws with the plugin half. Callbacks run on the UI thread; render callbacks (`render`, `label`, `show`, `match`) must be synchronous, and event/command handlers may be `async` and `await` Promises.");
     o.blank();
     o.line("| Kind | Method | Halves | Spec | Desktop's name |");
     o.line("|---|---|---|---|---|");
@@ -90,7 +91,7 @@ pub fn api(c: &Contract) -> String {
 
     o.line("## Services");
     o.blank();
-    o.line("Get one with `ctx.GetService(\"Name\")`. Methods named `…Async` return a `Promise<T>`: call them with `await` from an async handler, a task or a signal callback, never from a render.");
+    o.line("Get one with `ctx.GetService(\"Name\")` or destructure lazily from `ctx.services` (`const { Server, I18n } = ctx.services`). Methods named `…Async` return a `Promise<T>`: call them with `await` from an async handler, a task or a signal callback, never from a render.");
     o.blank();
     for s in &c.services {
         o.line(&format!("### {}", s.name));
