@@ -144,7 +144,8 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool) 
     }
 
     let mut actions = row().key("auto-detail-actions").gap(8.0).center_y();
-    if info.status == AutomationStatus::Active {
+    // Event watches run only when their event arrives (`packages/app/src/automations/view.tsx`).
+    if info.status == AutomationStatus::Active && !matches!(info.trigger, AutomationTrigger::Event { .. }) {
         let target = entry.clone();
         actions = actions.child(
             button(t!("automations.action.runNow"), ButtonVariant::Neutral)
