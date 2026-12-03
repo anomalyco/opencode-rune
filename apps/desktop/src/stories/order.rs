@@ -50,6 +50,7 @@ pub(crate) const ORDER: &[&str] = &[
     "Timeline/Question answers",
     "Timeline/Compaction",
     "Timeline/Working",
+    "Timeline/Status line move",
     "Timeline/Stop",
     "Timeline/Motion audit",
     "Timeline/Steer and Pending",
