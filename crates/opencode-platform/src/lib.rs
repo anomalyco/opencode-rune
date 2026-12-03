@@ -20,4 +20,4 @@ pub mod web_fetch;
 
 pub use host::{PlatformInfo, PlatformPaths};
 pub use storage::{DocLookup, StoragePort};
-pub use wall::{wall_ms, wall_ms_f64};
+pub use wall::wall_ms;

@@ -193,7 +193,14 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
         let path = arg_str(ctx, args, 0)?;
         Ok(Val::bool(open_confined_path(&pid_open, &path)))
     });
-    method(ctx, obj, "Now", |_, _| Ok(Val::num(opencode_platform::wall_ms_f64())));
+    method(ctx, obj, "Now", |_, _| {
+        // Match `tick.rs`: fixture/story/demo runs use the deterministic `app.now_ms` clock,
+        // while live windows and the `app` half read live integer Unix ms from `wall_ms()`.
+        let ms = cx::with_app(|app| (!app.live()).then(|| *rune::Tracked::untracked(&app.now_ms) as f64))
+            .flatten()
+            .unwrap_or_else(|| opencode_platform::wall_ms() as f64);
+        Ok(Val::num(ms))
+    });
     method(ctx, obj, "UtcOffset", |_, args| {
         let ms = arg_f64(args, 0)?;
         Ok(Val::num(f64::from(rune::LocalTime::at(ms as i64).offset)))
