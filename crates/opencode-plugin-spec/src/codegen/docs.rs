@@ -48,7 +48,7 @@ pub fn api(c: &Contract) -> String {
         if g.kind == MemberKind::Library {
             members(&mut o, &g.members);
         } else {
-            o.line(&format!("`{}{}`", g.name, cell(&sig::ts_type(g.sig.as_deref().unwrap_or("() -> ()")))));
+            o.line(&code(&format!("{}{}", g.name, cell(&sig::ts_type(g.sig.as_deref().unwrap_or("() -> ()"))))));
             o.blank();
         }
     }
@@ -108,7 +108,7 @@ pub fn api(c: &Contract) -> String {
     o.line("| Constructor | Category | Props | Description |");
     o.line("|---|---|---|---|");
     for n in &c.nodes {
-        o.line(&format!("| `ui.{}{}` | {} | [`{}`](#{}) | {} |", n.name, cell(&sig::ts_type(&n.sig)), n.category, n.props, n.props.to_lowercase(), cell(&format!("{}{}", n.doc, note(&n.since, &None)))));
+        o.line(&format!("| {} | {} | [`{}`](#{}) | {} |", code(&format!("ui.{}{}", n.name, cell(&sig::ts_type(&n.sig)))), n.category, n.props, n.props.to_lowercase(), cell(&format!("{}{}", n.doc, note(&n.since, &None)))));
     }
     o.blank();
     o.line("### Native nodes");
@@ -192,7 +192,7 @@ fn type_section(o: &mut Out, t: &TypeDef) {
     o.blank();
     match t.kind {
         TypeKind::Alias => {
-            o.line(&format!("`type {} = {}`", t.name, sig::ts_type(t.ty.as_deref().unwrap_or(""))));
+            o.line(&code(&format!("type {} = {}", t.name, sig::ts_type(t.ty.as_deref().unwrap_or("")))));
             o.blank();
         }
         TypeKind::Record => {
@@ -207,7 +207,7 @@ fn type_section(o: &mut Out, t: &TypeDef) {
             o.line("| Field | Type | Description |");
             o.line("|---|---|---|");
             for f in &t.fields {
-                o.line(&format!("| `{}` | `{}` | {}{} |", f.name, cell(&sig::ts_type(&f.ty)), cell(&f.doc), note(&f.since, &f.deprecated)));
+                o.line(&format!("| `{}` | {} | {}{} |", f.name, code(&cell(&sig::ts_type(&f.ty))), cell(&f.doc), note(&f.since, &f.deprecated)));
             }
             o.blank();
         }
@@ -234,8 +234,8 @@ fn members(o: &mut Out, list: &[Member]) {
 fn member_type(m: &Member) -> String {
     let generics = sig::ts_generics(m.generics.as_deref(), false);
     match m.kind {
-        MemberKind::Field => format!("`{}`", cell(&sig::ts_type(m.ty.as_deref().unwrap_or("any")))),
-        MemberKind::Signal => format!("`Signal<{}>`", cell(&sig::ts_signal_payload(m.payload.as_deref().unwrap_or("()")))),
+        MemberKind::Field => code(&cell(&sig::ts_type(m.ty.as_deref().unwrap_or("any")))),
+        MemberKind::Signal => code(&format!("Signal<{}>", cell(&sig::ts_signal_payload(m.payload.as_deref().unwrap_or("()"))))),
         _ => {
             let rendered = m
                 .sig
@@ -243,9 +243,29 @@ fn member_type(m: &Member) -> String {
                 .and_then(|s| sig::parse_sig(s).ok())
                 .map(|s| format!("{generics}({}) => {}", sig::ts_params(&s.params), sig::ts_return(&s.ret, m.yields, false)))
                 .unwrap_or_else(|| sig::ts_type(m.sig.as_deref().unwrap_or("() -> ()")));
-            format!("`{}`", cell(&rendered))
+            code(&cell(&rendered))
         }
     }
+}
+
+/// Wraps `s` in a CommonMark inline code span, using a longer backtick fence with padding spaces
+/// whenever `s` itself contains backticks (e.g. template literal types like `#\${string}`).
+fn code(s: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    if max_run == 0 {
+        return format!("`{s}`");
+    }
+    let fence = "`".repeat(max_run + 1);
+    format!("{fence} {s} {fence}")
 }
 
 /// "Since 1.2." and "Deprecated: …" notes.

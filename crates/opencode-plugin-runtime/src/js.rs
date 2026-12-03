@@ -521,8 +521,6 @@ pub fn map(fields: impl IntoIterator<Item = (&'static str, Data)>) -> Data {
     Data::Map(fields.into_iter().filter(|(_, v)| *v != Data::Nil).map(|(k, v)| (k.to_owned(), v)).collect())
 }
 
-
-
 /// A cached server read (`Server.Resource`): its ticket, and the answer's text and JSON as pinned
 /// JS values, built once per answer generation.
 #[derive(Default)]

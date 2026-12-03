@@ -11,7 +11,7 @@ Contract versions are `MAJOR.MINOR`. This is contract `1.15`.
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
 - A host runs a plugin whose contract has the same major version. When the plugin targets a newer minor version than the host, the host still loads it and logs one warning in the console.
-- Unknown optional keys in a `ui.*` props object or a spec object log one warning per key in the console and fall back to the default. They never raise an error.
+- Unknown optional keys in a `ui.*` props object or a spec object log one warning per key in the console and fall back to the default. They never throw an error.
 - A deprecated property, method or token carries `@deprecated` in opencode.d.ts and in the docs, and keeps working for the whole 1.x line. Only contract 2.0 can remove it.
 - Names never change meaning within a major version: a token, enum value or method keeps its behavior and its type.
 
@@ -1467,6 +1467,16 @@ What a `UiEvent` reports.
 | `"drag"` | A pointer drag gesture updated on an element with `onDrag`. Since 1.15. |
 | `"link"` | An inline link inside `ui.rich` was activated (`href` holds its target). Since 1.15. |
 
+### DragPhase
+
+A pointer drag gesture's phase (`onDrag`).
+
+| Value | Meaning |
+|---|---|
+| `"down"` | The pointer pressed down to start the drag. |
+| `"move"` | The pointer moved during the drag. |
+| `"up"` | The pointer was released to end the drag. |
+
 ### MenuEntryKind
 
 A kind of menu entry.
@@ -1762,7 +1772,7 @@ How `Http.FetchAsync` returns the response body.
 
 A literal `#RRGGBB` or `#RRGGBBAA` color string (or validated via `ui.hex(...)`). Prefer a `SemanticToken`: a literal color does not follow the theme.
 
-`type HexColor = `#${string}``
+`` type HexColor = `#${string}` ``
 
 ### Color
 
@@ -1786,7 +1796,7 @@ A memo's version. The host rebuilds the memo only when it changes.
 
 A length in logical points, `"full"` to fill the parent, or a percentage string such as `"50%"`.
 
-`type UiSize = number | "full" | `${number}%``
+`` type UiSize = number | "full" | `${number}%` ``
 
 ### UiNode
 
@@ -1798,7 +1808,7 @@ Opaque: the host owns it, and JavaScript sees no fields.
 
 An event handler function passed to an `on*` property (plain JS function or wrapped with `view.Handler`). May be `async` and `await` Promises.
 
-`type UiHandler = (ev?: UiEvent) => void | Promise<void>`
+`type UiHandler = (event: UiEvent) => void`
 
 ### ImageId
 
@@ -1927,11 +1937,11 @@ What a handler receives.
 | `size` | `number \| undefined` | Updated first-pane size in logical points for `ui.splitPane` `onResize`. Since 1.15. |
 | `cancelled` | `boolean \| undefined` | True when a drag gesture ended via cancellation (Escape or focus loss). Since 1.15. |
 | `href` | `string \| undefined` | Link target for an `onLink` event from `ui.rich`. Since 1.15. |
-| `phase` | `string \| undefined` | Drag gesture phase (`start`, `move`, or `end`) for `onDrag`. Since 1.15. |
+| `phase` | `DragPhase \| undefined` | Drag gesture phase (`down`, `move`, or `up`) for `onDrag`. Since 1.15. |
 | `maxX` | `number \| undefined` | Maximum horizontal scroll offset in logical points for `onScroll`. Since 1.15. |
 | `maxY` | `number \| undefined` | Maximum vertical scroll offset in logical points for `onScroll`. Since 1.15. |
-| `fx` | `number \| undefined` | Normalized horizontal scroll fraction in `[0, 1]` for `onScroll`. Since 1.15. |
-| `fy` | `number \| undefined` | Normalized vertical scroll fraction in `[0, 1]` for `onScroll`. Since 1.15. |
+| `fx` | `number \| undefined` | Normalized horizontal drag fraction in `[0, 1]` for `onDrag`. Since 1.15. |
+| `fy` | `number \| undefined` | Normalized vertical fraction in `[0, 1]` for `onScroll` and `onDrag`. Since 1.15. |
 
 ### Editor
 
@@ -2101,7 +2111,6 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `layout` | `boolean \| undefined` | Animates layout bounds changes (suppressed under reduced motion). Since 1.15. |
 | `matched` | `string \| undefined` | Matched-geometry transition identifier shared across states. Since 1.15. |
 | `matchedCrop` | `boolean \| undefined` | Crops the element during a matched-geometry transition. Since 1.15. |
-| `maxLines` | `number \| undefined` | Maximum number of visible lines for text elements. Since 1.15. |
 | `color` | `Color \| undefined` | The default text and icon color for descendants. |
 
 ### UiFrameProps
@@ -2697,6 +2706,7 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `rowKey` | `((index: number) => string) \| undefined` | A stable identity for row `index`, so rows keep their state as the list changes. Defaults to the index. |
 | `gap` | `number \| undefined` | Space between rows. |
 | `onVisibleRows` | `UiHandler \| undefined` | Runs as the visible rows change, with `event.first` and `event.last`. |
+| `onScroll` | `UiHandler \| undefined` | Runs when the virtual list scrolls (`event.y`, `event.maxY`, `event.fy`). Since 1.15. |
 | `scrollToIndex` | `number \| undefined` | 0-based row index to scroll into view (matching `renderRow` and `onVisibleRows`). When changed to a valid index in `0..count - 1`, the host scrolls that row into view. Since 1.15. |
 
 ### UiTerminalSurfaceProps

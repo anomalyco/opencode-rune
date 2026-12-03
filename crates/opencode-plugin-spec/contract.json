@@ -7,7 +7,7 @@
       "A plugin names the contract it targets in plugin.toml: `contract = \"1.0\"`.",
       "Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.",
       "A host runs a plugin whose contract has the same major version. When the plugin targets a newer minor version than the host, the host still loads it and logs one warning in the console.",
-      "Unknown optional keys in a `ui.*` props object or a spec object log one warning per key in the console and fall back to the default. They never raise an error.",
+      "Unknown optional keys in a `ui.*` props object or a spec object log one warning per key in the console and fall back to the default. They never throw an error.",
       "A deprecated property, method or token carries `@deprecated` in opencode.d.ts and in the docs, and keeps working for the whole 1.x line. Only contract 2.0 can remove it.",
       "Names never change meaning within a major version: a token, enum value or method keeps its behavior and its type."
     ]
@@ -394,6 +394,11 @@
       { "value": "drag", "since": "1.15", "doc": "A pointer drag gesture updated on an element with `onDrag`." },
       { "value": "link", "since": "1.15", "doc": "An inline link inside `ui.rich` was activated (`href` holds its target)." }
     ] },
+    { "name": "DragPhase", "rust": true, "doc": "A pointer drag gesture's phase (`onDrag`).", "values": [
+      { "value": "down", "doc": "The pointer pressed down to start the drag." },
+      { "value": "move", "doc": "The pointer moved during the drag." },
+      { "value": "up", "doc": "The pointer was released to end the drag." }
+    ] },
     { "name": "MenuEntryKind", "rust": true, "doc": "A kind of menu entry.", "values": [
       { "value": "item", "doc": "A row the user can pick. The default." },
       { "value": "group", "doc": "A group title over the rows that follow." },
@@ -552,7 +557,7 @@
     { "name": "MemoVersion", "kind": "alias", "type": "string | number | boolean | nil", "doc": "A memo's version. The host rebuilds the memo only when it changes." },
     { "name": "UiSize", "kind": "alias", "type": "number | \"full\" | `${number}%`", "doc": "A length in logical points, `\"full\"` to fill the parent, or a percentage string such as `\"50%\"`." },
     { "name": "UiNode", "kind": "opaque", "doc": "An element a `ui.*` constructor built. Pass it to a parent or return it from a render." },
-    { "name": "UiHandler", "kind": "alias", "type": "(ev: UiEvent?) -> () | Promise<()>", "doc": "An event handler function passed to an `on*` property (plain JS function or wrapped with `view.Handler`). May be `async` and `await` Promises." },
+    { "name": "UiHandler", "kind": "alias", "type": "(event: UiEvent) -> ()", "doc": "An event handler function passed to an `on*` property (plain JS function or wrapped with `view.Handler`). May be `async` and `await` Promises." },
     { "name": "ImageId", "kind": "opaque", "doc": "An image the host holds, for `ui.image` and `ui.surface`." },
     { "name": "VideoId", "kind": "opaque", "doc": "A video playback handle from the `Video` service, for `ui.video`." },
     { "name": "PluginHalf", "kind": "opaque", "doc": "What `plugin.defineWindow` and `plugin.defineApp` return. Export it from the entry module (`module.exports = ...`)." },
@@ -626,11 +631,11 @@
       { "name": "size", "type": "number?", "since": "1.15", "doc": "Updated first-pane size in logical points for `ui.splitPane` `onResize`." },
       { "name": "cancelled", "type": "boolean?", "since": "1.15", "doc": "True when a drag gesture ended via cancellation (Escape or focus loss)." },
       { "name": "href", "type": "string?", "since": "1.15", "doc": "Link target for an `onLink` event from `ui.rich`." },
-      { "name": "phase", "type": "string?", "since": "1.15", "doc": "Drag gesture phase (`start`, `move`, or `end`) for `onDrag`." },
+      { "name": "phase", "type": "DragPhase?", "since": "1.15", "doc": "Drag gesture phase (`down`, `move`, or `up`) for `onDrag`." },
       { "name": "maxX", "type": "number?", "since": "1.15", "doc": "Maximum horizontal scroll offset in logical points for `onScroll`." },
       { "name": "maxY", "type": "number?", "since": "1.15", "doc": "Maximum vertical scroll offset in logical points for `onScroll`." },
-      { "name": "fx", "type": "number?", "since": "1.15", "doc": "Normalized horizontal scroll fraction in `[0, 1]` for `onScroll`." },
-      { "name": "fy", "type": "number?", "since": "1.15", "doc": "Normalized vertical scroll fraction in `[0, 1]` for `onScroll`." }
+      { "name": "fx", "type": "number?", "since": "1.15", "doc": "Normalized horizontal drag fraction in `[0, 1]` for `onDrag`." },
+      { "name": "fy", "type": "number?", "since": "1.15", "doc": "Normalized vertical fraction in `[0, 1]` for `onScroll` and `onDrag`." }
     ] },
     { "name": "Editor", "kind": "object", "doc": "A host-owned text field's content: typing, IME, selection and undo stay in the host and survive a hot reload.", "members": [
       { "name": "Text", "kind": "method", "sig": "() -> string", "doc": "The field's text." },
@@ -764,7 +769,6 @@
       { "name": "layout", "type": "boolean?", "since": "1.15", "doc": "Animates layout bounds changes (suppressed under reduced motion)." },
       { "name": "matched", "type": "string?", "since": "1.15", "doc": "Matched-geometry transition identifier shared across states." },
       { "name": "matchedCrop", "type": "boolean?", "since": "1.15", "doc": "Crops the element during a matched-geometry transition." },
-      { "name": "maxLines", "type": "integer?", "since": "1.15", "doc": "Maximum number of visible lines for text elements." },
       { "name": "color", "type": "Color?", "doc": "The default text and icon color for descendants." }
     ] },
     { "name": "UiFrameProps", "kind": "record", "extends": ["UiBoxProps"], "doc": "`ui.frame` props: a layout container whose border takes layout space snapped to device pixels (`box-sizing: border-box`).", "fields": [
@@ -1094,6 +1098,7 @@
       { "name": "rowKey", "type": "((index: number) -> string)?", "doc": "A stable identity for row `index`, so rows keep their state as the list changes. Defaults to the index." },
       { "name": "gap", "type": "number?", "doc": "Space between rows." },
       { "name": "onVisibleRows", "type": "UiHandler?", "doc": "Runs as the visible rows change, with `event.first` and `event.last`." },
+      { "name": "onScroll", "type": "UiHandler?", "since": "1.15", "doc": "Runs when the virtual list scrolls (`event.y`, `event.maxY`, `event.fy`)." },
       { "name": "scrollToIndex", "type": "integer?", "since": "1.15", "doc": "0-based row index to scroll into view (matching `renderRow` and `onVisibleRows`). When changed to a valid index in `0..count - 1`, the host scrolls that row into view." }
     ] },
     { "name": "UiTerminalSurfaceProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.terminalSurface` props. Native: the VT parser, scrollback, glyph grid, IME and PTY stream stay in the host.", "fields": [

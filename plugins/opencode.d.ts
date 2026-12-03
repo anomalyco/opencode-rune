@@ -216,6 +216,9 @@ type UpdaterPhase = "disabled" | "idle" | "checking" | "up-to-date" | "downloadi
 /** What a `UiEvent` reports. */
 type UiEventKind = "press" | "middle-press" | "hover" | "submit" | "change" | "select" | "visible-rows" | "pointer-down" | "pointer-move" | "pointer-up" | "scroll" | "key-down" | "key-up" | "drag" | "link";
 
+/** A pointer drag gesture's phase (`onDrag`). */
+type DragPhase = "down" | "move" | "up";
+
 /** A kind of menu entry. */
 type MenuEntryKind = "item" | "group" | "separator";
 
@@ -340,7 +343,7 @@ type MemoVersion = string | number | boolean | null | undefined;
 type UiSize = number | "full" | `${number}%`;
 
 /** An event handler function passed to an `on*` property (plain JS function or wrapped with `view.Handler`). May be `async` and `await` Promises. */
-type UiHandler = (ev?: UiEvent) => void | Promise<void>;
+type UiHandler = (event: UiEvent) => void;
 
 /** A scheduled task handle returned by `task.spawn`, `task.defer`, or `task.delay`. */
 interface TaskHandle {
@@ -550,10 +553,10 @@ interface UiEvent {
      */
     href?: string;
     /**
-     * Drag gesture phase (`start`, `move`, or `end`) for `onDrag`.
+     * Drag gesture phase (`down`, `move`, or `up`) for `onDrag`.
      * @since 1.15
      */
-    phase?: string;
+    phase?: DragPhase;
     /**
      * Maximum horizontal scroll offset in logical points for `onScroll`.
      * @since 1.15
@@ -565,12 +568,12 @@ interface UiEvent {
      */
     maxY?: number;
     /**
-     * Normalized horizontal scroll fraction in `[0, 1]` for `onScroll`.
+     * Normalized horizontal drag fraction in `[0, 1]` for `onDrag`.
      * @since 1.15
      */
     fx?: number;
     /**
-     * Normalized vertical scroll fraction in `[0, 1]` for `onScroll`.
+     * Normalized vertical fraction in `[0, 1]` for `onScroll` and `onDrag`.
      * @since 1.15
      */
     fy?: number;
@@ -1011,11 +1014,6 @@ interface UiBoxProps {
      * @since 1.15
      */
     matchedCrop?: boolean;
-    /**
-     * Maximum number of visible lines for text elements.
-     * @since 1.15
-     */
-    maxLines?: number;
     /** The default text and icon color for descendants. */
     color?: Color;
 }
@@ -1283,11 +1281,6 @@ interface UiFrameProps {
      * @since 1.15
      */
     matchedCrop?: boolean;
-    /**
-     * Maximum number of visible lines for text elements.
-     * @since 1.15
-     */
-    maxLines?: number;
     /** The default text and icon color for descendants. */
     color?: Color;
     /** Stack direction: `"col"` (default), `"row"` or `"box"`. */
@@ -3054,11 +3047,6 @@ interface UiListboxProps {
      * @since 1.15
      */
     matchedCrop?: boolean;
-    /**
-     * Maximum number of visible lines for text elements.
-     * @since 1.15
-     */
-    maxLines?: number;
     /** The default text and icon color for descendants. */
     color?: Color;
     /** Stack direction: `"col"` (default), `"row"` or `"box"`. */
@@ -3358,11 +3346,6 @@ interface UiOptionProps {
      * @since 1.15
      */
     matchedCrop?: boolean;
-    /**
-     * Maximum number of visible lines for text elements.
-     * @since 1.15
-     */
-    maxLines?: number;
     /** The default text and icon color for descendants. */
     color?: Color;
     /** Stack direction: `"col"` (default), `"row"` or `"box"`. */
@@ -4969,6 +4952,11 @@ interface UiVirtualListProps {
     gap?: number;
     /** Runs as the visible rows change, with `event.first` and `event.last`. */
     onVisibleRows?: UiHandler;
+    /**
+     * Runs when the virtual list scrolls (`event.y`, `event.maxY`, `event.fy`).
+     * @since 1.15
+     */
+    onScroll?: UiHandler;
     /**
      * 0-based row index to scroll into view (matching `renderRow` and `onVisibleRows`). When changed to a valid index in `0..count - 1`, the host scrolls that row into view.
      * @since 1.15

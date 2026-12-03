@@ -82,15 +82,15 @@ pub struct UiEvent {
     pub cancelled: Option<bool>,
     /// Link target for an `onLink` event from `ui.rich`.
     pub href: Option<String>,
-    /// Drag gesture phase (`start`, `move`, or `end`) for `onDrag`.
-    pub phase: Option<String>,
+    /// Drag gesture phase (`down`, `move`, or `up`) for `onDrag`.
+    pub phase: Option<DragPhase>,
     /// Maximum horizontal scroll offset in logical points for `onScroll`.
     pub max_x: Option<f64>,
     /// Maximum vertical scroll offset in logical points for `onScroll`.
     pub max_y: Option<f64>,
-    /// Normalized horizontal scroll fraction in `[0, 1]` for `onScroll`.
+    /// Normalized horizontal drag fraction in `[0, 1]` for `onDrag`.
     pub fx: Option<f64>,
-    /// Normalized vertical scroll fraction in `[0, 1]` for `onScroll`.
+    /// Normalized vertical fraction in `[0, 1]` for `onScroll` and `onDrag`.
     pub fy: Option<f64>,
 }
 impl_record!(UiEvent, ["kind", "key", "entered", "text", "checked", "path", "value", "first", "last", "shift", "alt", "mod", "x", "y", "nx", "ny", "width", "height", "button", "buttons", "inside", "ctrl", "meta", "dx", "dy", "precise", "keyName", "data", "group", "placement", "size", "cancelled", "href", "phase", "maxX", "maxY", "fx", "fy"], [], []);

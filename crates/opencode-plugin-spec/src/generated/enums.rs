@@ -722,6 +722,18 @@ string_enum! {
 }
 
 string_enum! {
+    /// A pointer drag gesture's phase (`onDrag`).
+    pub enum DragPhase {
+        /// The pointer pressed down to start the drag.
+        Down = "down",
+        /// The pointer moved during the drag.
+        Move = "move",
+        /// The pointer was released to end the drag.
+        Up = "up",
+    }
+}
+
+string_enum! {
     /// A kind of menu entry.
     pub enum MenuEntryKind {
         /// A row the user can pick. The default.

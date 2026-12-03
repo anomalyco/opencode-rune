@@ -262,7 +262,6 @@ pub static UI_BOX_PROPS: PropsSpec = PropsSpec::new("UiBoxProps", Some(&UI_LAYOU
     PropSpec::new("layout", PropType::Bool, false),
     PropSpec::new("matched", PropType::String, false),
     PropSpec::new("matchedCrop", PropType::Bool, false),
-    PropSpec::new("maxLines", PropType::Integer, false),
     PropSpec::new("color", PropType::Color, false),
 ]);
 
@@ -749,5 +748,6 @@ pub static UI_VIRTUAL_LIST_PROPS: PropsSpec = PropsSpec::new("UiVirtualListProps
     PropSpec::new("rowKey", PropType::Function, false),
     PropSpec::new("gap", PropType::Number, false),
     PropSpec::new("onVisibleRows", PropType::Handler, false),
+    PropSpec::new("onScroll", PropType::Handler, false),
     PropSpec::new("scrollToIndex", PropType::Integer, false),
 ]);

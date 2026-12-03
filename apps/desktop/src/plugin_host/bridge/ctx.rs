@@ -34,22 +34,22 @@ return (function(make, redraw) {
 const LAZY_SERVICES_JS: &str = r#"
 return (function(ctx, namesCsv, getService) {
   Object.defineProperty(ctx, "services", {
-    enumerable: true,
+    enumerable: false,
     configurable: true,
     get() {
       const names = namesCsv.split(",");
-      const out = {};
+      const out = Object.create(null);
       for (let i = 0; i < names.length; i++) {
         const key = names[i];
         if (!key) continue;
         Object.defineProperty(out, key, {
-          enumerable: true,
+          enumerable: false,
           configurable: true,
           get() {
             const svc = getService(key);
             Object.defineProperty(out, key, {
               value: svc,
-              enumerable: true,
+              enumerable: false,
               writable: false,
               configurable: true,
             });
@@ -59,7 +59,7 @@ return (function(ctx, namesCsv, getService) {
       }
       Object.defineProperty(ctx, "services", {
         value: out,
-        enumerable: true,
+        enumerable: false,
         writable: false,
         configurable: true,
       });
@@ -81,6 +81,7 @@ fn service_names_csv(kind: Kind) -> &'static str {
             .iter()
             .copied()
             .filter(|s| s.halves().contains(&target))
+            .filter(|s| cfg!(feature = "office") || *s != ServiceName::Office)
             .map(ServiceName::as_str)
             .collect::<Vec<_>>()
             .join(",")
