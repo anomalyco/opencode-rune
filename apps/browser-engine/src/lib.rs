@@ -33,6 +33,7 @@ mod cookies;
 mod diagnostics;
 mod favicon;
 mod frame_authority;
+mod frame_crop;
 mod find;
 mod input_fps;
 mod input_guard;

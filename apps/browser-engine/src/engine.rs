@@ -284,6 +284,11 @@ impl EngineManager {
                         if let Some(ring) = &t.frames {
                             let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
                         }
+                        #[cfg(target_os = "macos")]
+                        crate::frame_crop::step_repaint(
+                            &mut t.frames.lock().unwrap(),
+                            crate::frame_crop::RepaintEvent::Cleared,
+                        );
                         if !tab_lifecycle && t.render_mode.is_awake() {
                             t.host.invalidate(PaintElementType::default());
                         }
@@ -499,21 +504,24 @@ impl EngineManager {
             }
             HostMsg::Resize { tab_id, width_pt, height_pt, scale } => {
                 if let Some(t) = self.tabs.get(&tab_id) {
-                    let changed = {
+                    let (changed, scale_changed) = {
                         let mut v = t.view_state.lock().unwrap();
+                        let sc = (v.scale - scale).abs() > 0.01;
                         let d = (v.width_pt - width_pt).abs() > 0.5
                             || (v.height_pt - height_pt).abs() > 0.5
-                            || (v.scale - scale).abs() > 0.01;
+                            || sc;
                         if d {
                             v.width_pt = width_pt.max(1.0);
                             v.height_pt = height_pt.max(1.0);
                             v.scale = scale.max(1.0);
                         }
-                        d
+                        (d, sc)
                     };
                     if changed {
                         t.host.notify_move_or_resize_started();
-                        t.host.notify_screen_info_changed();
+                        if scale_changed {
+                            t.host.notify_screen_info_changed();
+                        }
                         t.host.was_resized();
                         self.on_tab_resize_extensions(tab_id, width_pt, height_pt);
                     }
@@ -1137,7 +1145,7 @@ impl EngineManager {
         #[cfg(target_os = "linux")]
         let frames: FrameRing = self.transport.frames().map(|f| Arc::new(Mutex::new(f)));
         #[cfg(target_os = "macos")]
-        let frames: FrameRing = ();
+        let frames: FrameRing = Arc::new(Mutex::new(crate::frame_crop::RepaintNeed::Idle));
         #[cfg(any(windows, target_os = "linux"))]
         let shared_texture = frames.is_some();
         #[cfg(target_os = "macos")]

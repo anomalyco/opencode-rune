@@ -191,6 +191,11 @@ fn apply_render_effect(
             if let Some(ring) = &t.frames {
                 let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
             }
+            #[cfg(target_os = "macos")]
+            crate::frame_crop::step_repaint(
+                &mut t.frames.lock().unwrap(),
+                crate::frame_crop::RepaintEvent::Cleared,
+            );
             None
         }
     }

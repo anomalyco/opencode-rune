@@ -5,7 +5,6 @@
 use std::sync::atomic::Ordering;
 
 use cef::ImplBrowserHost;
-#[cfg(windows)]
 use cef::PaintElementType;
 
 use super::EngineManager;
@@ -21,25 +20,50 @@ impl EngineManager {
         }
     }
 
-    /// Whether a tab dropped a frame and waits for the app to free a texture (`poll_frames`).
+    /// Whether a tab waits for a free texture slot or a fallback resize repaint (`poll_frames`).
     pub fn waits_for_texture(&self) -> bool {
         #[cfg(windows)]
-        return self.tabs.values().any(|t| t.frames.as_ref().is_some_and(|ring| ring.lock().unwrap().dropped));
-        // Linux: the app's read repaints the tab (`HostMsg::FrameRead`); nothing waits on a timer.
-        #[cfg(not(windows))]
-        false
+        return self
+            .tabs
+            .values()
+            .any(|t| t.frames.as_ref().is_some_and(|ring| ring.lock().unwrap().waits_for_repaint()));
+        #[cfg(target_os = "linux")]
+        return self
+            .tabs
+            .values()
+            .any(|t| t.frames.as_ref().is_some_and(|ring| ring.lock().unwrap().waits_for_repaint()));
+        #[cfg(target_os = "macos")]
+        return self
+            .tabs
+            .values()
+            .any(|t| *t.frames.lock().unwrap() != crate::frame_crop::RepaintNeed::Idle);
     }
 
-    /// Windows: repaints each tab that dropped a frame while the app had every one unread,
-    /// once it has read one.
+    /// Prunes retired shared textures and runs fallback repaints for tabs waiting on a free
+    /// texture slot or an unscaled post-resize frame.
     pub fn poll_frames(&mut self) {
-        crate::input_fps::relax(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        crate::input_fps::relax(now);
         #[cfg(windows)]
         for t in self.tabs.values() {
             let Some(ring) = &t.frames else { continue };
-            let mut ring = ring.lock().unwrap();
-            if ring.dropped && ring.has_free() {
-                ring.dropped = false;
+            if ring.lock().unwrap().poll_repaint(now) {
+                t.host.invalidate(PaintElementType::default());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        for t in self.tabs.values() {
+            let Some(ring) = &t.frames else { continue };
+            if ring.lock().unwrap().poll_repaint(now) {
+                t.host.invalidate(PaintElementType::default());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for t in self.tabs.values() {
+            if crate::frame_crop::step_repaint(
+                &mut t.frames.lock().unwrap(),
+                crate::frame_crop::RepaintEvent::Poll { now, has_free_slot: true },
+            ) {
                 t.host.invalidate(PaintElementType::default());
             }
         }
