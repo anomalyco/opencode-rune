@@ -415,7 +415,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
         let ws = app.kernel.slots.get(&crate::files::FILES).sessions.get(&sid).unwrap_or(&empty);
         let notes: std::rc::Rc<dyn crate::code_view::notes::LineNotes<App>> =
             crate::line_comments::host::Notes::new(&sid, crate::line_comments::Surface::Files);
-        Ok(col().w_full().grow(1.0).min_h(0.0).child(crate::files::viewer::code_area(app, &pal, &sid, ws, &path, true, Some(notes))))
+        Ok(col().key(format!("file-doc-{sid}-{path}")).w_full().grow(1.0).min_h(0.0).child(crate::files::viewer::code_area(app, &pal, &sid, ws, &path, true, Some(notes))))
     })
     .ok_or_else(|| "ui.codeView draws only in a render".to_owned())?
 }

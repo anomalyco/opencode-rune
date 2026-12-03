@@ -267,6 +267,11 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     let instance = if all[k].list.is_some() { ctx.tab.id.as_str() } else { "" };
     let suffix = if ctx.mobile { ":mobile" } else { "" };
     let spec = &all[k].spec;
+    // Built-in Files tabs share one sidebar tree/filter across `file:open` and `file://<path>`;
+    // keying the surface by pane and the wrapper without `instance` keeps the sidebar mounted
+    // (preserving its scroll position) while keeping split panes independent.
+    let shared_file = !ctx.mobile && ctx.plugin == "file" && app.plugins.is_builtin_plugin(ctx.plugin);
+    let surface = if shared_file { format!("panel:{}:{}:{}", spec.id, ctx.session_id, ctx.pane.name()) } else { format!("panel:{}:{}:{instance}{suffix}", spec.id, ctx.session_id) };
     #[cfg(not(target_arch = "wasm32"))]
     let track_surface = (ctx.visible && !ctx.mobile).then(|| {
         (
@@ -274,7 +279,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
             crate::surfaces::browser::poll::begin_panel_surface_render(),
         )
     });
-    let body = render_surface(app, p, i, &format!("panel:{}:{}:{instance}{suffix}", spec.id, ctx.session_id), f, data);
+    let body = render_surface(app, p, i, &surface, f, data);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((renders_before, guard)) = track_surface {
         guard.finish(
@@ -284,7 +289,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
             app.plugins.renders.get() != renders_before,
         );
     }
-    let key = if instance.is_empty() { format!("plugin-{}-{}", ctx.plugin, spec.id) } else { format!("plugin-{}-{}-{instance}", ctx.plugin, spec.id) };
+    let key = if instance.is_empty() || shared_file { format!("plugin-{}-{}", ctx.plugin, spec.id) } else { format!("plugin-{}-{}-{instance}", ctx.plugin, spec.id) };
     #[cfg(not(target_arch = "wasm32"))]
     let review_bar = if ctx.plugin == crate::surfaces::browser::PLUGIN
         && app.plugins.is_builtin_plugin(ctx.plugin)
