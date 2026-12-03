@@ -10,11 +10,16 @@
 //!   lengths, xxh3), the key, the text. The magic is stored last, so a record cut short by a kill
 //!   has none; a record from an earlier use of the half has another generation. Either ends the
 //!   scan. A head never spans two segments.
+//! - **Kinds:** `RNJR` stores UTF-8 text (including empty text); `RNJD` is a tombstone with
+//!   no text payload and a kind-specific checksum. Unknown kinds stop scanning. Existing
+//!   `RNJR` records keep their encoding and checksum, but older readers stop at `RNJD`;
+//!   they do not understand tombstones.
 
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 const HEADER_MAGIC: u32 = u32::from_le_bytes(*b"RNJH");
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"RNJR");
+const TOMBSTONE_MAGIC: u32 = u32::from_le_bytes(*b"RNJD");
 pub(super) const REC_HEAD: usize = 40;
 const SLOT: usize = 64;
 
@@ -50,6 +55,7 @@ pub(super) struct Found {
     pub len: usize,
     pub seq: u64,
     pub key: String,
+    /// `None` only for a valid tombstone, never for malformed UTF-8.
     pub text: Option<String>,
 }
 
@@ -138,8 +144,12 @@ impl Region {
         Some(p)
     }
 
-    /// Writes one record at `start` (from [`Region::place`]); the magic goes last.
-    pub fn write_record(&self, start: Pos, gen_: u64, seq: u64, key: &str, text: &str) {
+    /// Writes text or a tombstone at `start` (from [`Region::place`]); the kind goes last.
+    pub fn write_record(&self, start: Pos, gen_: u64, seq: u64, key: &str, text: Option<&str>) {
+        let (magic, text) = match text {
+            Some(text) => (RECORD_MAGIC, text),
+            None => (TOMBSTONE_MAGIC, ""),
+        };
         let len = record_len(key.len(), text.len());
         let mut head = [0u8; REC_HEAD];
         head[4..8].copy_from_slice(&(len as u32).to_le_bytes());
@@ -147,16 +157,18 @@ impl Region {
         head[16..24].copy_from_slice(&seq.to_le_bytes());
         head[24..28].copy_from_slice(&(key.len() as u32).to_le_bytes());
         head[28..32].copy_from_slice(&(text.len() as u32).to_le_bytes());
-        head[32..40].copy_from_slice(&sum(seq, key.as_bytes(), text.as_bytes()).to_le_bytes());
+        head[32..40].copy_from_slice(&sum(magic, seq, key.as_bytes(), text.as_bytes()).to_le_bytes());
         let body = Pos { seg: start.seg, off: start.off + 4 };
         let after = self.put(body, &head[4..]);
         let after = self.put(after, key.as_bytes());
         self.put(after, text.as_bytes());
-        self.publish(start);
+        self.publish(start, magic);
     }
 
-    /// Copies the record at `from` (`len` bytes) to `to`, giving it generation `gen_`.
+    /// Copies the record at `from` (`len` bytes) to `to`, preserving its kind under `gen_`.
     pub fn copy_record(&self, from: Pos, len: usize, to: Pos, gen_: u64) {
+        let mut magic = [0u8; 4];
+        if self.get(from, &mut magic).is_none() { return; }
         let mut buf = [0u8; 4096];
         let (mut src, mut dst, mut left) = (Pos { seg: from.seg, off: from.off + 4 }, Pos { seg: to.seg, off: to.off + 4 }, len - 4);
         let mut first = true;
@@ -172,45 +184,53 @@ impl Region {
             src = next;
             left -= n;
         }
-        self.publish(to);
+        self.publish(to, u32::from_le_bytes(magic));
     }
 
-    fn publish(&self, start: Pos) {
+    fn publish(&self, start: Pos, magic: u32) {
         fence(Ordering::Release);
         // SAFETY: record heads start 4-byte aligned inside one segment (segments start 4 bytes
         // into a page, and every record length is a multiple of 4).
-        unsafe { AtomicU32::from_ptr(self.ptr(start).cast()).store(RECORD_MAGIC, Ordering::Release) };
+        unsafe { AtomicU32::from_ptr(self.ptr(start).cast()).store(magic, Ordering::Release) };
     }
 
-    /// Every valid record of half `h` written under generation `gen_`, in order.
-    pub fn scan(&self, h: usize, gen_: u64, out: &mut Vec<Found>) {
-        let mut p = self.start(h);
+    /// Scans the valid prefix under `gen_`, returning its end for non-destructive appends.
+    pub fn scan(&self, h: usize, gen_: u64, out: &mut Vec<Found>) -> Pos {
+        let mut end = self.start(h);
+        let mut p = end;
         let half = self.half(h);
         loop {
             if self.segs[p.seg].len - p.off < REC_HEAD {
                 p = Pos { seg: p.seg + 1, off: 0 };
             }
             if !half.contains(&p.seg) {
-                return;
+                return end;
             }
             let mut head = [0u8; REC_HEAD];
             if self.get(p, &mut head).is_none() {
-                return;
+                return end;
             }
             let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap_or_default());
             let long = |i: usize| u64::from_le_bytes(head[i..i + 8].try_into().unwrap_or_default());
-            let (len, seq, klen, tlen) = (word(4) as usize, long(16), word(24) as usize, word(28) as usize);
-            if word(0) != RECORD_MAGIC || long(8) != gen_ || len != record_len(klen, tlen) || self.place(h, p, len).is_none_or(|(s, _)| s != p) {
-                return;
+            let (magic, len, seq, klen, tlen) = (word(0), word(4) as usize, long(16), word(24) as usize, word(28) as usize);
+            if !matches!(magic, RECORD_MAGIC | TOMBSTONE_MAGIC) || (magic == TOMBSTONE_MAGIC && tlen != 0) || long(8) != gen_ || len != record_len(klen, tlen) || self.place(h, p, len).is_none_or(|(s, _)| s != p) {
+                return end;
             }
             let mut body = vec![0u8; klen + tlen];
-            if self.get(Pos { seg: p.seg, off: p.off + REC_HEAD }, &mut body).is_none() || sum(seq, &body[..klen], &body[klen..]) != long(32) {
-                return;
+            if self.get(Pos { seg: p.seg, off: p.off + REC_HEAD }, &mut body).is_none() || sum(magic, seq, &body[..klen], &body[klen..]) != long(32) {
+                return end;
             }
-            let text = String::from_utf8(body.split_off(klen)).ok();
-            let Ok(key) = String::from_utf8(body) else { return };
-            let Some((_, end)) = self.place(h, p, len) else { return };
+            let bytes = body.split_off(klen);
+            let text = if magic == TOMBSTONE_MAGIC {
+                None
+            } else {
+                let Ok(text) = String::from_utf8(bytes) else { return end };
+                Some(text)
+            };
+            let Ok(key) = String::from_utf8(body) else { return end };
+            let Some((_, next)) = self.place(h, p, len) else { return end };
             out.push(Found { half: h, at: p, len, seq, key, text });
+            end = next;
             p = end;
         }
     }
@@ -254,6 +274,8 @@ pub(super) fn record_len(klen: usize, tlen: usize) -> usize {
     (REC_HEAD + klen + tlen).div_ceil(4) * 4
 }
 
-fn sum(seq: u64, key: &[u8], text: &[u8]) -> u64 {
-    twox_hash::XxHash3_64::oneshot_with_seed(twox_hash::XxHash3_64::oneshot_with_seed(seq, key), text)
+fn sum(magic: u32, seq: u64, key: &[u8], text: &[u8]) -> u64 {
+    let payload = twox_hash::XxHash3_64::oneshot_with_seed(twox_hash::XxHash3_64::oneshot_with_seed(seq, key), text);
+    // Preserve existing text checksums, while a kind-only change cannot turn empty text into deletion.
+    if magic == TOMBSTONE_MAGIC { payload ^ u64::from(TOMBSTONE_MAGIC) } else { payload }
 }

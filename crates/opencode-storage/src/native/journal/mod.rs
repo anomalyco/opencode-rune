@@ -13,7 +13,9 @@
 //! everything is, so the next launch reads only its header. A power cut can lose what the OS
 //! hadn't written of the mapped pages; the database's synced checkpoints bound that as before.
 
+mod entry;
 mod layout;
+mod recovery;
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -21,6 +23,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use entry::State as Entry;
 use layout::{Found, Header, Pos, Region, Seg};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -70,18 +73,12 @@ impl Location {
     }
 }
 
-/// A draft the journal holds: its newest text.
+/// A draft the journal holds: its newest text, or an explicit deletion.
 #[derive(Clone, Debug)]
 pub struct Recovered {
     pub key: String,
     pub seq: u64,
-    pub text: String,
-}
-
-struct Entry {
-    seq: u64,
-    /// Where its newest text is; none when its newest change has no record (cleared, too large).
-    at: Option<(usize, Pos, usize)>,
+    pub text: Option<String>,
 }
 
 struct Inner {
@@ -91,6 +88,7 @@ struct Inner {
     gen_counter: u64,
     head: Pos,
     index: HashMap<String, Entry>,
+    recovery: recovery::State,
 }
 
 pub(crate) struct Journal {
@@ -155,7 +153,7 @@ pub fn latest(key: &str) -> u64 {
     }
     // SAFETY: `busy` was acquired with `Acquire`, giving exclusive access to `j.inner` until `busy` is released below.
     #[allow(unsafe_code)]
-    let seq = unsafe { &*j.inner.get() }.index.get(key).map_or(0, |e| e.seq);
+    let seq = unsafe { &*j.inner.get() }.index.get(key).map_or(0, Entry::latest);
     j.busy.store(false, Ordering::Release);
     seq
 }
@@ -181,7 +179,7 @@ pub(crate) fn forget_window(namespace: &str) {
         // SAFETY: `busy` was acquired with `Acquire`, giving exclusive access to `j.inner` until `busy` is released below.
         #[allow(unsafe_code)]
         let inner = unsafe { &*j.inner.get() };
-        let keys = inner.index.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, e)| (k.clone(), e.seq)).collect();
+        let keys = inner.index.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, e)| (k.clone(), e.latest())).collect();
         j.busy.store(false, Ordering::Release);
         keys
     };
@@ -203,7 +201,8 @@ pub(crate) fn finish(saved: bool) {
     #[allow(unsafe_code)]
     let inner = unsafe { &mut *j.inner.get() };
     let settled = j.settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let all = inner.index.iter().all(|(k, e)| e.at.is_none() || settled.get(k).is_some_and(|s| *s >= e.seq));
+    let replayed = recovery::step(&mut inner.recovery, recovery::Event::Committed(&settled)) == recovery::Effect::AllowReuse;
+    let all = replayed && inner.index.iter().all(|(k, e)| e.unsettled(settled.get(k).copied()).is_none());
     drop(settled);
     if saved && all {
         inner.reset(j.seq.load(Ordering::Acquire));
@@ -230,18 +229,20 @@ pub(crate) fn is_clean() -> bool {
 
 impl Inner {
     fn write(&mut self, j: &Journal, key: &str, seq: u64, text: Option<&str>) {
-        let at = text.and_then(|t| self.append(j, key, seq, t));
+        // Official removePersisted (packages/app/src/runtime/persistence/storage.ts) also removes
+        // older sources. A deletion needs its own record so replay cannot bring those words back.
+        let at = self.append(j, key, seq, text);
         match self.index.get_mut(key) {
-            Some(e) => *e = Entry { seq, at },
+            Some(e) => { entry::step(e, entry::Event::AppendFinished { seq, at }); }
             None => {
-                self.index.insert(key.to_owned(), Entry { seq, at });
+                self.index.insert(key.to_owned(), Entry::new(seq, at));
             }
         }
     }
 
-    /// Appends a record in the active half, moving to the other half when it's full.
-    fn append(&mut self, j: &Journal, key: &str, seq: u64, text: &str) -> Option<(usize, Pos, usize)> {
-        let len = layout::record_len(key.len(), text.len());
+    /// Appends a change in the active half, reusing the other half only after recovery is saved.
+    fn append(&mut self, j: &Journal, key: &str, seq: u64, text: Option<&str>) -> Option<(usize, Pos, usize)> {
+        let len = layout::record_len(key.len(), text.map_or(0, str::len));
         if self.header.clean {
             self.header.clean = false;
             self.header.hseq += 1;
@@ -251,7 +252,9 @@ impl Inner {
         let (start, end) = match self.region.place(active, self.head, len) {
             Some(p) => p,
             None => {
-                self.switch(j, key);
+                if !self.switch(j, key) {
+                    return None;
+                }
                 let active = self.header.active as usize;
                 self.region.place(active, self.head, len)?
             }
@@ -264,8 +267,23 @@ impl Inner {
 
     /// The other half becomes active under a new generation; the newest record of every draft
     /// the database may not hold yet is copied into it (`except`: the one being written now).
-    fn switch(&mut self, j: &Journal, except: &str) {
+    fn switch(&mut self, j: &Journal, except: &str) -> bool {
+        let settled = j.settled.try_lock().ok();
+        if let Some(done) = &settled {
+            recovery::step(&mut self.recovery, recovery::Event::Committed(done));
+        }
+        // After an interrupted switch, either half may hold a recovered draft's only copy.
+        // A full half must not invalidate it while reconciliation is still pending or failed.
+        if recovery::step(&mut self.recovery, recovery::Event::ReuseRequested) == recovery::Effect::Preserve {
+            return false;
+        }
         let to = 1 - self.header.active as usize;
+        let committed = |key: &String| settled.as_ref().and_then(|s| s.get(key)).copied();
+        // A missed append or copy can leave a draft's last record in the target half, including
+        // `except` when its replacement never fit. Don't invalidate that fallback's generation.
+        if self.index.iter_mut().any(|(key, e)| entry::step(e, entry::Event::ReuseRequested { half: to, settled: committed(key) }) == entry::Effect::Preserve) {
+            return false;
+        }
         self.gen_counter += 1;
         self.header.gens[to] = self.gen_counter;
         self.header.active = to as u32;
@@ -273,23 +291,21 @@ impl Inner {
         self.header.seq_hint = j.seq.load(Ordering::Acquire);
         self.region.write_header(&self.header);
         self.head = self.region.start(to);
-        let settled = j.settled.try_lock().ok();
-        let mut keep: Vec<(&String, &mut Entry)> = self.index.iter_mut().filter(|(k, e)| e.at.is_some() && *k != except && settled.as_ref().is_none_or(|s| s.get(*k).is_none_or(|r| *r < e.seq))).collect();
-        keep.sort_by_key(|(_, e)| std::cmp::Reverse(e.seq));
-        for (_, e) in keep {
-            let Some((from_half, from, len)) = e.at else { continue };
-            if from_half == to {
-                continue;
+        let mut keep: Vec<_> = self.index.iter_mut().filter_map(|(key, e)| {
+            if key == except { return None; }
+            let record = e.unsettled(committed(key))?;
+            Some((e, record))
+        }).collect();
+        keep.sort_by_key(|(_, record)| std::cmp::Reverse(record.seq));
+        for (e, record) in keep {
+            if let Some((start, end)) = self.region.place(to, self.head, record.len) {
+                self.region.copy_record(record.at, record.len, start, self.header.gens[to]);
+                self.head = end;
+                entry::step(e, entry::Event::Copied { half: to, at: start });
             }
-            match self.region.place(to, self.head, len) {
-                Some((start, end)) => {
-                    self.region.copy_record(from, len, start, self.header.gens[to]);
-                    self.head = end;
-                    e.at = Some((to, start, len));
-                }
-                None => e.at = None,
-            }
+            // If it doesn't fit, its source remains valid; the next reuse request protects it.
         }
+        true
     }
 
     /// Both halves get new generations (every record before is gone) and the header says clean.
@@ -351,20 +367,24 @@ pub(crate) fn attach(db: &Path, loc: &Location, fresh: bool, now_us: u64) -> Res
         return Err("too few pages".into());
     }
     let region = Region { base, segs };
-    let (header, found) = match region.read_header() {
+    let (header, found, head) = match region.read_header() {
         Some(h) if !fresh && h.instance == loc.instance => {
             let mut found = Vec::new();
+            let mut head = region.start(h.active as usize);
             if !h.clean {
                 for half in 0..2 {
-                    region.scan(half, h.gens[half], &mut found);
+                    let end = region.scan(half, h.gens[half], &mut found);
+                    if half == h.active as usize {
+                        head = end;
+                    }
                 }
             }
-            (h, found)
+            (h, found, head)
         }
         _ if fresh => {
             let h = Header { hseq: 1, instance: loc.instance, gens: [1, 2], active: 0, clean: true, seq_hint: 0 };
             region.write_header(&h);
-            (h, Vec::new())
+            (h, Vec::new(), region.start(0))
         }
         _ => return Err("the journal at the recorded place isn't this database's".into()),
     };
@@ -375,19 +395,16 @@ pub(crate) fn attach(db: &Path, loc: &Location, fresh: bool, now_us: u64) -> Res
             newest.insert(f.key.clone(), f);
         }
     }
+    let recovered: Vec<Recovered> = newest.values().map(|f| Recovered { key: f.key.clone(), seq: f.seq, text: f.text.clone() }).collect();
+    let recovery = recovery::State::new(&recovered);
     let gen_counter = header.gens[0].max(header.gens[1]);
-    let mut inner = Inner { _map: map, head: region.start(header.active as usize), region, header, gen_counter, index: HashMap::new() };
-    let recovered: Vec<Recovered> = newest.values().filter_map(|f| Some(Recovered { key: f.key.clone(), seq: f.seq, text: f.text.clone()? })).collect();
+    // Appending resumes after the valid prefix. Both source generations remain readable until
+    // reconciliation commits, even if another kill interrupts this open before stage B.
+    let mut inner = Inner { _map: map, head, region, header, gen_counter, index: HashMap::new(), recovery };
     for f in newest.into_values() {
-        inner.index.insert(f.key, Entry { seq: f.seq, at: Some((f.half, f.at, f.len)) });
+        inner.index.insert(f.key, Entry::new(f.seq, Some((f.half, f.at, f.len))));
     }
     let j = Journal { busy: AtomicBool::new(false), open: AtomicBool::new(true), seq: AtomicU64::new(top), inner: UnsafeCell::new(inner), settled: Mutex::new(HashMap::new()), instance: loc.instance };
-    // A journal that held records starts this run on a fresh half: they're copied forward.
-    if !recovered.is_empty() {
-        // SAFETY: `j` is local and not yet published to `JOURNAL`, and `switch` only reads `j.seq` and `j.settled`, never `j.inner`.
-        #[allow(unsafe_code)]
-        unsafe { &mut *j.inner.get() }.switch(&j, "");
-    }
     // What the windows typed while this was decided goes in first, then it's published (under the
     // lock `hold` takes, so no key falls between the two and every later key has a later seq).
     let mut e = early();
@@ -702,13 +719,18 @@ pub(crate) fn reconcile(conn: &Connection, recovered: &[Recovered], now_ms: i64)
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         for r in recovered {
             if decide(r)? {
-                let (stored, chunks) = super::sql::encode_text(&r.text);
-                for (id, data) in &chunks {
-                    if !super::sql::insert_blob(&tx, id, data, now_ms)? {
-                        super::sql::touch_blob(&tx, id, now_ms)?;
+                match &r.text {
+                    Some(text) => {
+                        let (stored, chunks) = super::sql::encode_text(text);
+                        for (id, data) in &chunks {
+                            if !super::sql::insert_blob(&tx, id, data, now_ms)? {
+                                super::sql::touch_blob(&tx, id, now_ms)?;
+                            }
+                        }
+                        super::sql::put_document(&tx, &r.key, Some(&stored))?;
                     }
+                    None => super::sql::put_document(&tx, &r.key, None)?,
                 }
-                super::sql::put_document(&tx, &r.key, Some(&stored))?;
                 put_rev(&tx, &r.key, r.seq)?;
                 written.push(r.key.clone());
             }

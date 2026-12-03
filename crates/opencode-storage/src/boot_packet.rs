@@ -70,8 +70,9 @@ pub struct BootPacket {
     /// Nanoseconds from the open's start to the packet, and the parts.
     pub read_ns: u64,
     pub decode_ns: u64,
-    /// Shown drafts the journal held newer than the record: the first frame shows these.
-    pub(crate) overlay: Vec<(String, String)>,
+    /// Shown drafts newer than the record: `None` masks a deleted draft, `Some` holds its
+    /// serialized document (including an explicitly stored empty string).
+    pub(crate) overlay: Vec<(String, Option<String>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -162,7 +163,7 @@ impl BootPacket {
     /// A visible draft's text (`draft_document(window, tab_key)`).
     pub fn document(&self, key: &str) -> Option<&str> {
         if let Some((_, text)) = self.overlay.iter().find(|(k, _)| k == key) {
-            return Some(text);
+            return text.as_deref();
         }
         self.of(Kind::Document).find(|e| self.str_of(&e.a) == key).map(|e| self.str_of(&e.value))
     }
@@ -202,10 +203,17 @@ impl BootPacket {
             }
         }
         for (key, text) in &self.overlay {
-            cache.docs.entry(key.clone()).or_insert_with(|| crate::cache::Doc::Present(text.as_str().into()));
+            if let Some(text) = text {
+                cache.docs.entry(key.clone()).or_insert_with(|| crate::cache::Doc::Present(text.as_str().into()));
+            }
         }
         for e in self.of(Kind::Document) {
-            cache.docs.entry(self.str_of(&e.a).to_owned()).or_insert_with(|| crate::cache::Doc::Present(self.str_of(&e.value).into()));
+            let key = self.str_of(&e.a);
+            // Even a deletion masks the record; this merge must not remove newer cache edits.
+            if self.overlay.iter().any(|(k, _)| k == key) {
+                continue;
+            }
+            cache.docs.entry(key.to_owned()).or_insert_with(|| crate::cache::Doc::Present(self.str_of(&e.value).into()));
         }
         for (id, f) in self.frames() {
             cache.windows.entry(id.to_owned()).or_insert(f);
@@ -237,10 +245,19 @@ impl BootPacket {
     /// record rebuilt by a run without the journal (a held run, `owe.want_journal`) has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shown_entries(&self) -> impl Iterator<Item = (u8, &[u8], &[u8], &[u8])> + '_ {
+        let mut documents: std::collections::BTreeMap<&str, &str> = self.of(Kind::Document).map(|e| (self.str_of(&e.a), self.str_of(&e.value))).collect();
+        for (key, text) in &self.overlay {
+            match text.as_deref() {
+                Some(text) => { documents.insert(key.as_str(), text); }
+                None => { documents.remove(key.as_str()); }
+            }
+        }
+        // Compare effective documents in key order, including journal-only values, not masked bytes.
         self.entries
             .iter()
-            .filter(|e| e.kind != Kind::Journal as u8 && e.kind != Kind::JournalOwner as u8)
+            .filter(|e| e.kind != Kind::Journal as u8 && e.kind != Kind::JournalOwner as u8 && e.kind != Kind::Document as u8)
             .map(|e| (e.kind, &self.bytes[e.a.clone()], &self.bytes[e.b.clone()], &self.bytes[e.value.clone()]))
+            .chain(documents.into_iter().map(|(key, text)| (Kind::Document as u8, key.as_bytes(), &[][..], text.as_bytes())))
     }
 }
 

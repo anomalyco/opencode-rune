@@ -143,8 +143,8 @@ impl BootPacket {
     }
 
     /// The drafts the journal holds that are newer than what the record shows: the first frame
-    /// shows them. Only drafts the record knows the revision of (shown ones); stage B decides
-    /// the rest against the database.
+    /// shows them, including deletions (`None`) that mask the record's document. Only drafts the
+    /// record knows the revision of (shown ones); stage B decides the rest against the database.
     pub(crate) fn apply_journal(&mut self, recovered: &[super::journal::Recovered]) {
         for r in recovered {
             if self.draft_rev(&r.key).is_some_and(|rev| r.seq > rev) {
