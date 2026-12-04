@@ -98,6 +98,27 @@ pub(crate) fn state_mut(s: &mut App) -> &mut NavState {
     s.kernel.slots.get_mut(&NEW_NAV)
 }
 
+fn focus_in_panes(tx: &rune::Tx) -> bool {
+    tx.focused().is_none_or(|f| {
+        f == "nav-sessions-panes"
+            || f.starts_with("nav-row-")
+            || f.starts_with("nav-draft-")
+            || f.starts_with("nav-sec-hdr-")
+            || f.starts_with("nav-more-")
+    })
+}
+
+/// Cancels any pending `DeferredFocus` in the root capture-phase preview before native list
+/// typeahead or element key handlers can consume unrelated keys.
+pub(crate) fn note_key_preview(s: &App, ev: &rune::KeyEvent, tx: &rune::Tx) {
+    let nav_step = ev.mods == rune::Mods::default()
+        && matches!(ev.key, rune::Key::Home | rune::Key::End | rune::Key::Up | rune::Key::Down)
+        && focus_in_panes(tx);
+    if !nav_step {
+        *state(s).deferred_focus.borrow_mut() = DeferredFocus::Idle;
+    }
+}
+
 pub struct NewNavigationFeature;
 
 impl Feature<App> for NewNavigationFeature {
@@ -120,14 +141,7 @@ impl Feature<App> for NewNavigationFeature {
             if !tx.input_waiting()
                 && let DeferredFocus::Row(key) = std::mem::take(&mut *state(s).deferred_focus.borrow_mut())
             {
-                let in_panes = tx.focused().is_none_or(|f| {
-                    f == "nav-sessions-panes"
-                        || f.starts_with("nav-row-")
-                        || f.starts_with("nav-draft-")
-                        || f.starts_with("nav-sec-hdr-")
-                        || f.starts_with("nav-more-")
-                });
-                if in_panes && !s.composer.focused && !s.settings_open() && !s.popup.is_open() {
+                if focus_in_panes(tx) && !s.composer.focused && !s.settings_open() && !s.popup.is_open() {
                     tx.focus(key, true);
                     changed = true;
                 }

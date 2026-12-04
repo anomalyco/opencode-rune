@@ -155,6 +155,7 @@ fn handle_panes_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let bottom = s.settings.new_navigation.running_at_bottom;
     let stops = focus_stops(&view, bottom);
     if stops.is_empty() {
+        *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Idle;
         return false;
     }
     let target_idx = match ev.key {

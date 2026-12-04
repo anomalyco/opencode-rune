@@ -152,6 +152,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let root = root.dir(ui_direction());
     root.on_key_preview(|s: &mut App, ev, tx| {
             s.inbox_focus.note_key(ev);
+            crate::shell::navigation::note_key_preview(s, ev, tx);
             tx.live_only();
             false
         })
@@ -164,6 +165,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
         .on_window_focus(|s: &mut App, focused, tx| {
             s.plugins.window_blurred.set(!focused);
             if !focused {
+                *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
                 #[cfg(not(target_arch = "wasm32"))]
                 s.workspace_panes.browser.host.close_extension_popup();
                 s.clear_app_link_reviews();

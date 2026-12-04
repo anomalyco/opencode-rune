@@ -5,9 +5,6 @@ use crate::{App, Route, knobs};
 
 pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.inbox_focus.note_key(ev);
-    if ev.mods != rune::Mods::default() || !matches!(ev.key, Key::Home | Key::End | Key::Up | Key::Down) {
-        *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
-    }
     // A key chord in progress, or one this key starts, takes the key before anything else
     // (`createAppKeymap` reads keys on the document, in the capture phase).
     if crate::key_sequence::window_key(s, ev, tx) {

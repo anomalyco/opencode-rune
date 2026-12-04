@@ -230,7 +230,6 @@ enum QueueEvent { Stop, Health(LaneHealthEvent) }
 impl Default for QueueState { fn default() -> Self { Self::Running(Box::default()) } }
 
 impl QueueState {
-    fn is_running(&self) -> bool { matches!(self, Self::Running(_)) }
     fn step(&mut self, event: QueueEvent) -> Option<Box<Queue>> {
         match (self, event) {
             (state @ Self::Running(_), QueueEvent::Stop) => match std::mem::replace(state, Self::Stopped) {
@@ -256,7 +255,8 @@ pub struct FetchOpts {
 
 type Shared = Arc<(Mutex<QueueState>, Condvar)>;
 pub type Fetch = Arc<dyn Fn(&str, FetchOpts) -> Result<Value, opencode_kit::wire_error::WireError> + Send + Sync>;
-pub type PageResult = Result<Arc<Page>, (Key, bridge::ReadOf, opencode_kit::wire_error::WireError)>;
+pub type PageOutcome = Result<Arc<Page>, (Key, bridge::ReadOf, bool, opencode_kit::wire_error::WireError)>;
+pub type PageResult = (u64, PageOutcome);
 
 pub struct Pages {
     shared: Shared,
@@ -328,6 +328,10 @@ impl Pages {
 
     pub(crate) fn clear_ready(&self) {
         if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { q.reset_ready(); }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        match &*self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => q.epoch, QueueState::Stopped => 0 }
     }
 
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
@@ -638,7 +642,7 @@ impl crate::App {
     }
 
     /// Steps `id`'s history and carries out what it asks for. True when what shows changed.
-    fn step_history(&mut self, id: &str, event: HistoryEvent<'_>, tx: &mut rune::Tx) -> bool {
+    pub(super) fn step_history(&mut self, id: &str, event: HistoryEvent<'_>, tx: &mut rune::Tx) -> bool {
         let server = self.pages.server().to_owned();
         let effects = self.pages.histories.step(&server, id, event);
         let mut changed = false;
@@ -649,11 +653,7 @@ impl crate::App {
                     if let Some(pages) = &self.pages.pool { pages.history(key, cursor, limit); }
                 }
                 HistoryEffect::WakeAfter(after) => tx.wake_after(after),
-                HistoryEffect::Settle => {
-                    if self.route == crate::Route::here(id.to_owned()) {
-                        session_view::jump::settle(self, tx);
-                    }
-                }
+                HistoryEffect::Settle => { if self.route == crate::Route::here(id.to_owned()) { session_view::jump::settle(self, tx); } }
                 HistoryEffect::Repaint => changed = true,
             }
         }
@@ -661,9 +661,10 @@ impl crate::App {
     }
 
     pub fn poll_pages(&mut self, tx: &mut rune::Tx) -> bool {
-        let results: Vec<_> = self.pages.pool.as_ref().map(|p| p.results.try_iter().collect()).unwrap_or_default();
+        let (current_epoch, results): (u64, Vec<_>) = self.pages.pool.as_ref().map(|p| (p.epoch(), p.results.try_iter().collect())).unwrap_or_default();
         let mut changed = self.read_shown_session(tx);
-        for result in results {
+        for (epoch, result) in results {
+            if epoch != current_epoch { changed |= self.discard_obsolete_page(result, tx); continue; }
             // A late speculative response cannot rewind a transcript reconciled by an
             // explicit read while the speculative lane was still in flight.
             if let Ok(page) = &result && !page.explicit_open && self.pages.sync.live(&page.key.id) { continue; }
@@ -675,15 +676,11 @@ impl crate::App {
             }
             match result {
                 Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || self.transcripts.contains_key(&page.key.id) => { self.show_page(&page, tx); changed = true; }
-                Err((key, bridge::ReadOf::Newest, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) && error.status() == Some(404) => {
+                Err((key, bridge::ReadOf::Newest, _, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) && error.status() == Some(404) => {
                     *self.opening = None;
-                    if self.queue.starts.has(&key.id) {
-                        changed = true;
-                    } else {
-                        changed |= crate::session_state::missing(self, &key.id, tx);
-                    }
+                    if self.queue.starts.has(&key.id) { changed = true; } else { changed |= crate::session_state::missing(self, &key.id, tx); }
                 }
-                Err((key, bridge::ReadOf::Newest, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) => {
+                Err((key, bridge::ReadOf::Newest, _, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) => {
                     *self.diag.status = error.to_string();
                     // What the timeline's loading row says: why, from the typed error (`crate::errors`).
                     let server = crate::servers::runtime::label(crate::servers::runtime::active(self));
@@ -696,19 +693,17 @@ impl crate::App {
                     }
                     changed = true;
                 }
-                Err((key, bridge::ReadOf::Newest, error)) if self.route == crate::Route::here(key.id.clone()) && error.status() == Some(404) => {
-                    if !self.queue.starts.has(&key.id) {
-                        changed |= crate::session_state::missing(self, &key.id, tx);
-                    }
+                Err((key, bridge::ReadOf::Newest, _, error)) if self.route == crate::Route::here(key.id.clone()) && error.status() == Some(404) => {
+                    if !self.queue.starts.has(&key.id) { changed |= crate::session_state::missing(self, &key.id, tx); }
                 }
-                Err((key, bridge::ReadOf::Newest, error)) if self.route == crate::Route::here(key.id.clone()) => {
+                Err((key, bridge::ReadOf::Newest, _, error)) if self.route == crate::Route::here(key.id.clone()) => {
                     self.pages.bridges.remove(&key.id);
                     // A busy server is waited out; only silence that lasts is told (below).
                     if error.transient() { eprintln!("opencode-rune: session read failed: {error}"); continue; }
                     crate::status_toast::failed_wire(self, "Couldn't load this session", &error);
                     changed = true;
                 }
-                Err((key, bridge::ReadOf::Before(cursor), error)) => {
+                Err((key, bridge::ReadOf::Before(cursor), _, error)) => {
                     // Always settle an in-flight bridge or history read even after switching tabs,
                     // so `History::Filling` / `Loading` never hang until timeout.
                     if self.pages.bridges.get(&key.id).is_some_and(|h| h.awaits(&cursor)) {
