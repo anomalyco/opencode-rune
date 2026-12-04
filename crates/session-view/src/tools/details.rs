@@ -260,6 +260,8 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     // The clip goes on a child: on the card it would clip the card's own shadow too.
     let mut body = col()
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .clip_rounded(RADIUS)
         .child(build_header(p, &sp, &d, close))
         .child(el().key("head-rule").w_full().h(hairline).fill(p.border))

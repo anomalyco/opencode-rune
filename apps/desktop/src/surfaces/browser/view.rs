@@ -139,7 +139,7 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                         .border_layout()
                         .elevate(p.overlay)
                         .on_press(|_: &mut App| {})
-                        .child(col().clip_rounded(8.0).child(surface));
+                        .child(col().clip_rounded((8.0 - session_view::scroller::border_width(1.0)).max(0.0)).child(surface));
                     el().key("browser-ext-popup-backdrop")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .on_press(|app: &mut App| {

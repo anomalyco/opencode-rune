@@ -346,11 +346,15 @@ fn build_detail_layout<H: 'static>(p: &Pal, name: &str, error: &str, buttons: De
     col()
         .key("mcp-error")
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .child(header)
         .child(
             col()
                 .key("mcp-error-details")
                 .w_full()
+                .shrink()
+                .min_h(0.0)
                 .px(16.0)
                 .pb(16.0)
                 .gap(12.0)
@@ -360,11 +364,16 @@ fn build_detail_layout<H: 'static>(p: &Pal, name: &str, error: &str, buttons: De
                     col()
                         .w_full()
                         .max_h(240.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .radius(6.0)
+                        .fill(p.layer3)
+                        .clip_rounded(6.0),
+                    col()
+                        .w_full()
                         .py(8.0)
                         .px(12.0)
-                        .radius(6.0)
-                        .fill(p.layer3),
-                    text(error.to_owned()).font(ERROR).color(p.text).wrap_anywhere().selectable(true).selection_style(p.field_selection),
+                        .child(text(error.to_owned()).font(ERROR).color(p.text).wrap_anywhere().selectable(true).selection_style(p.field_selection)),
                 ))
                 .child(actions),
         )
