@@ -201,6 +201,11 @@ pub fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key: &str,
     // the bubble to land. A steer flying to `Pending` under a running turn leaves that turn be.
     let landing = fades.is_some_and(|f| row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)));
     let (status_el, working_drawn) = status_row(s, p, session, &tk, words, thought_heading, thought_toggle, working, delay_working_in, hint_lane, landing, fades, retry);
+    // Once the reply has words the turn seals into its settled lane, which lays out taller (the
+    // gap under Copy) than this one; riding that row's growing bottom would lift the retiring
+    // line 9 pt onto Copy's slot. It keeps its own place instead: never above its layout, still
+    // riding down while the row shrinks. (Rune follow-up: leaving nodes shouldn't ride_bottom.)
+    let status_el = if has_text { status_el.ride_bottom(f32::MAX) } else { status_el };
     // Collapse empty tool-only lanes once Working finishes its 90 ms exit.
     let lane_h = if !has_text && !interrupted && !working && !working_drawn && !has_retry {
         0.0

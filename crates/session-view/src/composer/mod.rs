@@ -649,7 +649,14 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                             .fill(composer_fill(p).alpha(0.92))
                                             .child(text(gt.to_owned()).font(TextStyle::new(12.0, 440.0).lh(18.0)).color(ghost_color(kind)).truncate())
                                     });
-                                    col().key("editor-pad").w_full().pr(SCROLLBAR).child(
+                                    // While the field springs open to new lines its layout already
+                                    // holds them, so the scroll fade sees nothing hidden and the
+                                    // moving bottom edge would slice them: `prompt-clip` feathers
+                                    // that edge over the field's own 8 pt bottom padding, empty at
+                                    // rest. A node fades only its descendants (Rune's
+                                    // `paint/build/finish.rs`), so the fade sits on a wrapper; the
+                                    // ghost text beside it and the scroll bar stay whole.
+                                    col().key("editor-pad").w_full().pr(SCROLLBAR).child(col().key("prompt-clip").w_full().clip_fade_linear(0.0, 0.0, 0.0, 8.0).child(
                                         named_prompt(s, prompt_dir(
                                             crate::style::field(
                                                 s.composer_edit(),
@@ -669,12 +676,6 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         .w_full()
                                         .min_h(20.0 + 16.0 + 8.0)
                                         .animate_edit_layout()
-                                        // While it springs open to new lines its layout already holds
-                                        // them, so the scroll fade sees nothing hidden and the moving
-                                        // bottom edge would slice them: feather that edge over its own
-                                        // 8 pt bottom padding, empty at rest. On the field itself, so
-                                        // the ghost text and the scroll bar beside it stay whole.
-                                        .clip_fade_linear(0.0, 0.0, 0.0, 8.0)
                                         .placeholder(placeholder_text, placeholder_color)
                                         .caret(p.text, p.selection).selection_style(p.field_selection)
                                         .spellcheck(s.composer_spellcheck() && !s.composer_shell_mode())
@@ -694,7 +695,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                                 s.composer_send(tx);
                                             }
                                         }),
-                                    )
+                                    ))
                                     .children(ghost_overlay)
                                 },
                     )),
