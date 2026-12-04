@@ -63,7 +63,9 @@ impl App {
         .unwrap_or(false);
         if sent {
             // Beyond Desktop: the toast offers it back, tab and all, and so does ⌘Z.
-            crate::undo::archived(self, (here, id.to_owned()), by);
+            // As it showed: the page shown (a tab or not, as under the Inbox layout), a tab behind it, or neither.
+            let shown = if archive_current { super::moves::TabWas::Shown } else { was };
+            crate::undo::archived(self, (here, id.to_owned()), shown, by);
         }
     }
 
@@ -79,6 +81,11 @@ impl App {
     /// Unarchive (`inbox.unarchive`): beyond Desktop, which waits for the server, it comes back
     /// to its group at once; a refusal files it again (`archive_moves`).
     pub fn unarchive_session(&mut self, id: &str) {
+        self.unarchive_session_sent(id);
+    }
+
+    /// [`Self::unarchive_session`]; whether its write went.
+    pub(crate) fn unarchive_session_sent(&mut self, id: &str) -> bool {
         let was = self.session(id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id)).and_then(|i| i.archived);
         self.unarchive_session_locally(id);
         let sent = self.write(opencode_kit::client::Write::Unarchive(id.to_owned()));
@@ -86,6 +93,7 @@ impl App {
             // Putting an archived session back opens no tab: nothing here acts on the window.
             self.archive_move_sent(id, super::moves::Was::Archived(at), sent, &mut Tx::default());
         }
+        sent
     }
 
     /// Shows the session as restored: off the archived list, and among the sessions, not

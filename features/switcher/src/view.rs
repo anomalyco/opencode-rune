@@ -530,31 +530,9 @@ fn row_button<H: SwitcherHost + 'static>(s: &H, p: &Pal, e: &Entry) -> Option<(E
         let (shell, w) = ghost_button_shell(p, "unhide", t!("sidebar.recent.unhide"));
         return Some((shell.on_press_tx(move |s: &mut H, tx: &mut Tx| crate::unhide_and_close(s, &server, &id, tx)), w));
     }
-    let id = unarchive_target(s, e)?;
+    let (server, id) = crate::unarchive::unarchive_target(s, e)?;
     let (shell, w) = ghost_button_shell(p, "unarchive", t!("sidebar.inbox.unarchive"));
-    Some((shell.on_press_tx(move |s: &mut H, tx: &mut Tx| unarchive_row(s, &id, tx)), w))
-}
-
-/// An archived row's Unarchive: the session is listed again without opening, and the row shows it
-/// at once (undimmed, or gone from the archived list); the server's answer files it for good.
-fn unarchive_row(host: &mut dyn SwitcherHost, id: &str, tx: &mut Tx) {
-    tx.instant();
-    if !host.unarchive_session(id.to_owned()) {
-        return;
-    }
-    if let Some(s) = host.switcher_mut().loaded.iter_mut().find(|s| s.id == id) {
-        s.archived = None;
-    }
-}
-
-fn unarchive_target(s: &dyn SwitcherHost, e: &Entry) -> Option<String> {
-    if !e.archived || !matches!(s.switcher().mode, SwitcherMode::Sessions | SwitcherMode::Archived | SwitcherMode::QuickOpen) {
-        return None;
-    }
-    match &e.action {
-        Action::Session(id) => Some(id.clone()),
-        _ => None,
-    }
+    Some((shell.on_press_tx(move |s: &mut H, tx: &mut Tx| crate::unarchive::unarchive_row(s, &server, &id, tx)), w))
 }
 
 /// A full text row's line of context (`UI_SMALL`, `text-faint`): what matched in the accent, an

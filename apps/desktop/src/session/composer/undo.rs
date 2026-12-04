@@ -14,7 +14,7 @@ use opencode_kit::servers::ServerKey;
 use rune::{KeyEvent, Tx};
 
 use crate::App;
-use crate::archive_trail::{self, Archived, Batch};
+use crate::archive_trail::{self, Archived, Batch, TabWas};
 
 /// How long an offer's toast shows.
 pub const SECS: f64 = 8.0;
@@ -149,10 +149,11 @@ pub fn offer_now(s: &mut App, title: &str, what: Undoable) {
     let _ = s.composer_ext.undos.step(Event::Offered { toast, what });
 }
 
-/// `session` was just archived (`by`): the toast offering the newest archives back counts it
-/// in while it shows, else a toast of its own offers it. A story's archive, which goes nowhere,
-/// is offered too (its Undo puts it back in the story); a fixture's isn't.
-pub fn archived(s: &mut App, session: Archived, by: By) {
+/// `session` was just archived (`by`), having shown as `was`: the toast offering the newest
+/// archives back counts it in while it shows, else a toast of its own offers it. A story's
+/// archive, which goes nowhere, is offered too (its Undo puts it back in the story); a fixture's
+/// isn't.
+pub fn archived(s: &mut App, session: Archived, was: TabWas, by: By) {
     if !s.live() && s.fixture_run.stage.is_none() {
         return;
     }
@@ -163,7 +164,7 @@ pub fn archived(s: &mut App, session: Archived, by: By) {
         toast
     });
     let now = *s.clock;
-    let event = archive_trail::Event::Archived { toast, session, redo: by == By::Redo, now };
+    let event = archive_trail::Event::Archived { toast, session, was, redo: by == By::Redo, now };
     if let Some(archive_trail::Effect::Count { count, .. }) = s.composer_ext.undos.trail.step(event)
         && open.is_some()
     {
@@ -208,6 +209,10 @@ pub fn pressed(s: &mut App, toast: u64, tx: &mut Tx) {
 /// nothing, so holding ⌘Z can't empty the trail. Whether it took the key.
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(redo) = undo_chord(ev) else { return false };
+    // Settings, a dialog, a menu or Search sessions has the keys: ⌘Z is theirs, or nothing.
+    if s.settings_open() || !s.kernel.overlays.is_empty() {
+        return false;
+    }
     if !s.composer_ext.undos.trail.can(redo, *s.clock) {
         return false;
     }
@@ -247,12 +252,15 @@ pub fn undo_chord(ev: &KeyEvent) -> Option<bool> {
     }
 }
 
-/// The Archive shortcut (⇧⌘S) was pressed: it runs unless a press came less than
+/// The Archive shortcut (⇧⌘S) was pressed: it runs unless a press that archived came less than
 /// `archive_trail::HOLD_SECS` before, which would archive the session the last one opened. A
-/// held press says so by showing the archive toast again. Whether it ran.
+/// held press says so by showing the archive toast again. One with nothing to archive (Home, a
+/// draft, Settings, a subagent's page, a session archived already) neither waits on the hold nor
+/// starts it. Whether it ran.
 pub fn shortcut(s: &mut App, tx: &mut Tx) -> bool {
+    let archives = matches!(s.open_root_archived(), Some((_, false)));
     let event = archive_trail::Event::Shortcut { repeat: tx.key_repeat(), now: *s.clock };
-    if let Some(archive_trail::Effect::Held) = s.composer_ext.undos.trail.step(event) {
+    if archives && let Some(archive_trail::Effect::Held) = s.composer_ext.undos.trail.step(event) {
         if let Some((toast, count)) = s.composer_ext.undos.trail.newest().filter(|(t, _)| s.composer_ext.undos.offers(*t)) {
             crate::status_toast::retitle(s, toast, &archived_title(count), SECS);
         }
@@ -261,11 +269,23 @@ pub fn shortcut(s: &mut App, tx: &mut Tx) -> bool {
     crate::commands::run_bind(s, crate::keymap::Bind::ArchiveSession, tx)
 }
 
-/// Brings `batch` back, each session's tab where it was; the first archived shows, as it did.
+/// Brings `batch` back, each session as it showed: a tab behind the page goes back in its
+/// place, a session with no tab is only listed again, and the page shown opens again (the first
+/// archived, as it did). The Inbox layout keeps no tabs: its page opens as its row would.
 fn restore(s: &mut App, batch: Batch, tx: &mut Tx) {
-    for (server, session) in batch.sessions.into_iter().rev() {
+    for ((server, session), was) in batch.sessions.into_iter().rev() {
         crate::servers::runtime::with_server(s, &server, |s| s.unarchive_session(&session));
-        s.reopen_closed(Some(&session), false, tx);
+        match was {
+            TabWas::Absent => {}
+            TabWas::Behind => {
+                s.put_back_closed(&session);
+            }
+            TabWas::Shown if s.tab_layout() == crate::layout_state::TabLayout::Inbox => {
+                crate::servers::runtime::switch(s, &server);
+                s.open(&session, tx);
+            }
+            TabWas::Shown => s.reopen_closed(Some(&session), false, tx),
+        }
     }
 }
 

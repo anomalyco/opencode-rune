@@ -174,6 +174,23 @@ impl SwitcherHost for App {
         App::unarchive_session_locally(self, id);
     }
 
+    fn unarchive_row(&mut self, server: &ServerKey, id: &str) -> bool {
+        // A session the window never listed (the server found it, or another server's list has
+        // it) is listed first, archived, so its move has somewhere to come back to.
+        let seed = self.switcher().known_session(server, id).cloned();
+        crate::servers::runtime::with_server(self, server, |s| {
+            if s.session(id).is_none()
+                && !s.inbox_archived().iter().any(|a| a.id == id)
+                && let Some(info) = seed
+            {
+                s.sessions.push(info);
+            }
+            s.session_search.invalidate();
+            s.unarchive_session_sent(id)
+        })
+        .unwrap_or(false)
+    }
+
     fn palette_commands(&self) -> Vec<PaletteCommand> {
         App::palette_commands(self)
             .into_iter()
