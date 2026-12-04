@@ -193,6 +193,7 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         .radius(6.0)
         .fill(drawing.surface)
         .border(0.5, drawing.surface_border)
+        .border_layout()
         .clip_rounded(6.0)
         .motion(spring)
         .transition(Transition::none())
