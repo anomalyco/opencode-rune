@@ -486,8 +486,8 @@ impl App {
             let side_closing = self.kernel.slots.get(&crate::panels::SIDE).closing.session().is_some();
             let same_track = matches!(
                 &vis.track,
-                PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis, .. }
-                    if *prev_sid == session_id && *prev_panes == panes && *prev_vis == current
+                PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis, visible_panes: prev_vp }
+                    if *prev_sid == session_id && *prev_panes == panes && *prev_vis == current && *prev_vp == current_panes
             );
             if matches!(vis.slide, CloseSlide::Idle)
                 && !side_closing
@@ -502,7 +502,7 @@ impl App {
         let mut effective = current.clone();
         let pane_vps = rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports.get();
         let prev_visible: Vec<u64> = self.workspace_panes.browser.host.visible_tabs().to_vec();
-        let current_scale = (self.plugins.panel_scale.get() / (*self.zoom).max(0.01)).max(1.0);
+        let current_scale = (crate::windows::view_scale(self) / (*self.zoom).clamp(0.25, 4.0)).max(1.0);
         {
             let browser = &mut *self.workspace_panes.browser;
             let vis = &mut browser.visibility;

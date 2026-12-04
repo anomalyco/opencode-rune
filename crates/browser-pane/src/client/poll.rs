@@ -8,7 +8,7 @@ use crate::protocol::{EngineMsg, HostMsg};
 
 use super::{BrowserHost, BrowserTab, CdpEvent, MAX_QUEUED_CDP_EVENTS, MAX_TAB_FILES};
 
-/// Bounded hidden-tab snapshot LRU matching `apps/browser-engine/src/engine/lifecycle.rs`.
+/// Bounded host-authoritative hidden-tab snapshot LRU (evictions emit `HostMsg::DropHiddenFrame`).
 const MAX_RETAINED_HIDDEN_SURFACES: usize = 6;
 
 impl BrowserTab {
@@ -537,9 +537,10 @@ impl BrowserHost {
 
     /// Host-authoritative hidden-tab snapshot retention & LRU eviction. Only live, confirmed
     /// engine tabs enter the bounded LRU; eviction clears the desktop surface, forgets the Linux
-    /// dmabuf pool, transitions residency to `HiddenSnapshot::Dropped`, and sends
-    /// `HostMsg::DropHiddenFrame` so engine and host can never desync.
-    fn release_or_retain_hidden(&mut self, tab_id: u64) {
+    /// dmabuf pool, transitions residency to `HiddenSnapshot::Dropped`, and records the evicted
+    /// tab id in `drops` so the caller emits `HostMsg::DropHiddenFrame` strictly after
+    /// `SetVisibleTabs` / `SetTabUnthrottled` puts the tab into `TabRenderMode::Hidden`.
+    fn release_or_retain_hidden(&mut self, tab_id: u64, drops: &mut Vec<u64>) {
         let can_retain = self.is_connected()
             && self.caps.retain_hidden_frame()
             && self
@@ -556,9 +557,7 @@ impl BrowserHost {
                     crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::DropHiddenSnapshot);
                 }
                 self.forget_dmabuf_pool(evicted);
-                if self.is_connected() && self.caps.retain_hidden_frame() {
-                    self.send(HostMsg::DropHiddenFrame { tab_id: evicted });
-                }
+                drops.push(evicted);
             }
         } else {
             self.retained_hidden.retain(|&x| x != tab_id);
@@ -567,9 +566,7 @@ impl BrowserHost {
                 crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::DropHiddenSnapshot);
             }
             self.forget_dmabuf_pool(tab_id);
-            if self.is_connected() && self.caps.retain_hidden_frame() {
-                self.send(HostMsg::DropHiddenFrame { tab_id });
-            }
+            drops.push(tab_id);
         }
     }
 
@@ -627,8 +624,9 @@ impl BrowserHost {
             .copied()
             .filter(|old_id| !next.contains(old_id) && can_release && !self.unthrottled_tabs.contains(old_id))
             .collect();
+        let mut drops = Vec::new();
         for old_id in hiding {
-            self.release_or_retain_hidden(old_id);
+            self.release_or_retain_hidden(old_id, &mut drops);
         }
         self.visible_tabs = next;
         self.sync_all_residency(rune::time::Instant::now());
@@ -637,6 +635,11 @@ impl BrowserHost {
         }
         if self.caps.tab_lifecycle() {
             self.send(HostMsg::SetVisibleTabs { tab_ids: self.visible_tabs.clone() });
+            if self.caps.retain_hidden_frame() {
+                for tab_id in drops {
+                    self.send(HostMsg::DropHiddenFrame { tab_id });
+                }
+            }
         } else if let Some(&first) = self.visible_tabs.first()
             && self.focused_tab != Some(first)
         {
@@ -655,14 +658,20 @@ impl BrowserHost {
         if !changed {
             return;
         }
+        let mut drops = Vec::new();
         if active {
             self.retained_hidden.retain(|&x| x != tab_id);
         } else if self.caps.tab_lifecycle() && !self.visible_tabs.contains(&tab_id) {
-            self.release_or_retain_hidden(tab_id);
+            self.release_or_retain_hidden(tab_id, &mut drops);
         }
         self.sync_tab_residency(tab_id, rune::time::Instant::now());
         if self.is_connected() && self.caps.tab_lifecycle() {
             self.send(HostMsg::SetTabUnthrottled { tab_id, active });
+            if self.caps.retain_hidden_frame() {
+                for dropped_id in drops {
+                    self.send(HostMsg::DropHiddenFrame { tab_id: dropped_id });
+                }
+            }
         }
     }
 }
