@@ -433,12 +433,7 @@ impl App {
         crate::tabs::groups::remember_auto(self);
         let uid = self.tabs[i].uid();
         let shown = self.current_tab().as_deref() == Some(uid.as_str());
-        let next_visible = if shown {
-            crate::tabs::groups::next_visible_after_closing(self, &uid)
-                .or_else(|| crate::tabs::sections::next_visible_after_closing(self, &uid))
-        } else {
-            None
-        };
+        let next = if shown { self.next_tab_after_closing(&uid) } else { None };
         let tab = self.tabs.remove(i);
         let (id, server, closed_session) = (tab.id.clone(), tab.server.clone(), tab.kind == TabKind::Session);
         match tab.kind {
@@ -475,12 +470,7 @@ impl App {
             }
         }
         if shown {
-            let fallback_next = self.tabs[i..]
-                .iter()
-                .find(|t| self.tab_visible(t))
-                .or_else(|| self.tabs[..i].iter().rev().find(|t| self.tab_visible(t)))
-                .map(Tab::uid);
-            match next_visible.or(fallback_next) {
+            match next {
                 Some(next) => self.select_tab(&next, tx),
                 None => {
                     self.close_picker(false);
@@ -532,12 +522,14 @@ impl App {
     }
 
     /// Puts closed tab `target` back at its old index without showing it: the page stays where
-    /// it is.
-    pub(crate) fn put_back_closed(&mut self, target: &str) {
-        let Some(entry) = self.gestures.closed.take(&self.tabs, Some(target)) else { return };
+    /// it is. Its uid, if it was kept.
+    pub(crate) fn put_back_closed(&mut self, target: &str) -> Option<String> {
+        let entry = self.gestures.closed.take(&self.tabs, Some(target))?;
         let at = entry.index.min(self.tabs.len());
+        let uid = entry.tab.uid();
         self.tabs.insert(at, entry.tab);
         self.save_tabs();
+        Some(uid)
     }
 
     /// Whether session `id` had a prompt, so "Recently closed" lists it once closed (Desktop's

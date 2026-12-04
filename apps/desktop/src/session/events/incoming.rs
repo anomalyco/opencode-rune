@@ -71,6 +71,12 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
                     crate::session_state::missing(s, &open_id, tx);
                 }
+                // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
+                // archive here does (`tabs::strip_motion`), unless its page was showing: that
+                // page changes, and lands at once.
+                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+                    tx.animated();
+                }
                 reacted | gone | moved
             }
             crate::events::Heard::Message(m) => message(s, (**m).clone(), tx),

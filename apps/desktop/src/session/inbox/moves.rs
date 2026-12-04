@@ -94,7 +94,9 @@ impl App {
                 crate::undo::withdraw_archived(s, &server, &session);
                 match tab {
                     TabWas::Absent => {}
-                    TabWas::Behind => s.put_back_closed(&session),
+                    TabWas::Behind => {
+                        s.put_back_closed(&session);
+                    }
                     TabWas::Shown => s.reopen_closed(Some(&session), false, tx),
                 }
             }
