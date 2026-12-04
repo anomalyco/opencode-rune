@@ -35,7 +35,7 @@ use rune::{Chord, Direction, El, Key, KeyEvent, Latest, Phase, PointerEvent, Tex
 use opencode_ui::palette::Pal;
 
 pub use entries::{
-    Action, COMMAND_SEARCH_ID, COMMON, COMMON_VIEW, Entry, HOME_COMMON, MATCHES, Move, RECENT, RECENT_SESSIONS, active, entries, matches, merged_roots, merged_roots_for, move_for, project_label,
+    ARCHIVED_SEARCH_ID, Action, COMMAND_SEARCH_ID, COMMON, COMMON_VIEW, Entry, HOME_COMMON, MATCHES, Move, RECENT, RECENT_SESSIONS, active, entries, matches, merged_roots, merged_roots_for, move_for, project_label,
     rank, target,
 };
 pub use poll::{fetch_live_find, poll};

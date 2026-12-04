@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 
 use rune::{Anim, Curve, Easing, Key, KeyEvent, LiveRegion, Tx};
-use rune_kit::{ToastEffect, ToastEvent, ToastPage, ToastStackState};
+use rune_kit::{ToastEffect, ToastEvent, ToastPage, ToastStackState, ToastTimer};
 
 use super::{DURATION, Entry, FailureNotice, MOVE, STACK, Shown, ToastAction, ToastHost};
 
@@ -158,6 +158,28 @@ pub fn show<S: ToastHost>(s: &mut S, entry: Entry<S::CustomAction>, secs: Option
         e.id = front;
     }
     front
+}
+
+/// Toast `id`, if it still shows, says `title` now and starts its `secs` again, pulsing as a
+/// toast shown again in front does: a count that grows while it shows ("3 sessions archived")
+/// changes in place instead of stacking a toast per step. Whether it still showed.
+pub fn retitle<S: ToastHost>(s: &mut S, id: u64, title: &str, secs: f64) -> bool {
+    let now = s.clock();
+    let Some(e) = s.toast_mut().stack.entries_mut().iter_mut().find(|e| e.id == id) else { return false };
+    if let Shown::Status(entry) = &mut e.options {
+        entry.title = title.to_owned();
+    }
+    e.timer = match e.timer {
+        ToastTimer::Forever => ToastTimer::Forever,
+        ToastTimer::Paused { .. } => ToastTimer::Paused { left: secs },
+        ToastTimer::Running { .. } => ToastTimer::Running { due: now + secs },
+    };
+    s.set_status(title.to_owned());
+    s.announce(title.to_owned(), LiveRegion::Polite);
+    if !s.reduced_motion() {
+        s.toast_mut().pulse.step(PulseEvent::Start { id, now });
+    }
+    true
 }
 
 /// Shows a message that leaves after [`DURATION`] s.

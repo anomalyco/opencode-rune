@@ -449,6 +449,15 @@ impl Feature<App> for SwitcherFeature {
             )
             .bind_id(Bind::SessionSearch.id()),
         );
+        // Beyond Desktop, which shows archived sessions only typed into a session search or in
+        // the Inbox's Archived section: the archived ones alone, newest first, each restored as
+        // it's picked (`SwitcherMode::Archived`).
+        builder.add_command(CommandEntry::<App>::from_key(
+            crate::switcher::ARCHIVED_SEARCH_ID,
+            opencode_i18n::key!("rune.command.session.archived"),
+            crate::commands::order::SESSIONS_ARCHIVED,
+            |s, tx| s.open_archived_search(tx),
+        ));
         // `quick.open` (`titlebar.tsx`): the session search with recent projects ahead.
         builder.add_command(
             CommandEntry::<App>::from_key(
