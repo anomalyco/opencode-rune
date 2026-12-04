@@ -116,6 +116,13 @@ impl BrowserHost {
             return false;
         };
         if let Some(f) = send_freeze {
+            if f {
+                self.retained_hidden.retain(|&x| x != tab_id);
+                if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+                    t.surface.clear();
+                }
+                self.forget_dmabuf_pool(tab_id);
+            }
             self.send(HostMsg::FreezeTab { tab_id, frozen: f });
             true
         } else {
@@ -153,6 +160,7 @@ impl BrowserHost {
         t.sent_resize = None;
         t.scroll_cursor = Default::default();
         t.find.step(crate::find::FindEvent::DocumentChanged);
+        self.retained_hidden.retain(|&x| x != tab_id);
         self.forget_dmabuf_pool(tab_id);
         self.pending_opens.retain(|(tid, _)| *tid != tab_id);
         self.cancel_download_save_requests(tab_id);

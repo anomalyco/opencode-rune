@@ -608,6 +608,9 @@ pub enum EngineMsg {
         /// Linux: CEF initialized with X11 Ozone (`ozone-platform=x11`), whose clipboard is X11.
         #[serde(default)]
         x11_clipboard: bool,
+        /// The engine retains a bounded LRU of single last-frame snapshots across tab switches.
+        #[serde(default)]
+        retain_hidden_frame: bool,
     },
     ProfileCookies {
         request_id: u64,

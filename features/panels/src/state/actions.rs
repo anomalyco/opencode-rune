@@ -497,6 +497,7 @@ pub fn select_side_tab(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
         let view = view_session(host, &sid);
         prov.focus(host, &view, tab_id, false);
     }
+    host.on_side_visibility_changed();
 }
 
 pub fn move_side_tab(host: &mut dyn PanelsHost, key: &str, pane: SessionPane, before: Option<&str>, tx: &mut Tx) {
@@ -614,9 +615,11 @@ pub fn close_side_tab(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
         if let Some(effects) = effects {
             run_closing(effects, tx);
         }
+        host.on_side_visibility_changed();
         return;
     }
     if was_pane == SessionPane::Bottom {
+        host.on_side_visibility_changed();
         return;
     }
     // Remaining tabs close the gap at once (docs/kit-design.md: immediate).
@@ -630,6 +633,7 @@ pub fn close_side_tab(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
     {
         prov.focus(host, &view, &tid, false);
     }
+    host.on_side_visibility_changed();
 }
 
 pub fn reopen_closed_side_tab(host: &mut dyn PanelsHost, key: Option<&str>, tx: &mut Tx) -> bool {

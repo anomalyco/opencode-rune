@@ -279,6 +279,9 @@ pub struct BrowserVisibilityState {
     track: PaneTrack,
     /// Armed wake deadline for browser poll timers (`Cell` so reading/updating avoids `Tracked` writes).
     pub poll_wake: std::cell::Cell<BrowserPollWake>,
+    /// Last laid-out `(width_pt, height_pt, scale)` observed per `SessionPane` for pre-resizing
+    /// newly revealed hidden tabs ahead of `SetVisibleTabs`.
+    pub pane_viewports: std::cell::Cell<[Option<(f32, f32, f32)>; 3]>,
 }
 
 impl App {
@@ -330,14 +333,16 @@ impl App {
     /// (including third-party plugin tabs rendering `ui.browserSurface` and `pane_active`
     /// fallbacks; empty when on Home, Settings, narrow layout, hidden/minimized window, or
     /// covered by New Tab).
-    pub fn visible_browser_tabs(&self) -> Vec<u64> {
+    fn visible_browser_tabs_with_pane(&self) -> Vec<(Option<SessionPane>, u64)> {
         if self.workspace_panes.browser.host.tabs().is_empty() {
             return Vec::new();
         }
-        let mut visible: Vec<u64> = crate::plugin_host::native::embeds::active_mounted_tab_ids(self)
-            .into_iter()
-            .filter(|&id| self.workspace_panes.browser.host.tab(id).is_some())
-            .collect();
+        let mut visible: Vec<(Option<SessionPane>, u64)> =
+            crate::plugin_host::native::embeds::active_mounted_tab_ids(self)
+                .into_iter()
+                .filter(|&id| self.workspace_panes.browser.host.tab(id).is_some())
+                .map(|id| (None, id))
+                .collect();
         if self.window.hidden
             || self.workspace_panes.browser.visibility.window.is_hidden()
             || self.settings_open()
@@ -378,16 +383,16 @@ impl App {
                 && plugin == PLUGIN
                 && let Ok(id) = tid.parse::<u64>()
                 && self.workspace_panes.browser.host.tab(id).is_some()
-                && !visible.contains(&id)
+                && !visible.iter().any(|(_, x)| *x == id)
             {
-                visible.push(id);
+                visible.push((Some(pane), id));
             }
             if let Some(drawn) = panel_surfaces.get(&(reg.session_id.clone(), key)) {
                 for &id in drawn {
                     if self.workspace_panes.browser.host.tab(id).is_some()
-                        && !visible.contains(&id)
+                        && !visible.iter().any(|(_, x)| *x == id)
                     {
-                        visible.push(id);
+                        visible.push((Some(pane), id));
                     }
                 }
             }
@@ -395,8 +400,25 @@ impl App {
         visible
     }
 
-    /// Computes effective visible tabs (honoring the 400 ms close-slide animation) and updates
-    /// `BrowserHost::set_visible_tabs` (deduplicated; read-only no-op when unchanged).
+    pub fn visible_browser_tabs(&self) -> Vec<u64> {
+        self.visible_browser_tabs_with_pane().into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Snapshots a closing browser tab's laid-out viewport into `pane_viewports` before close so
+    /// the replacement tab revealed by middle-click / close pre-resizes before waking.
+    pub(crate) fn note_closing_browser_tab_viewport(&self, pane: SessionPane, tab_id: u64) {
+        let host = &self.workspace_panes.browser.host;
+        if let Some(vp) = host.tab(tab_id).and_then(browser_pane::BrowserTab::laid_viewport) {
+            let cell = &rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports;
+            let mut vps = cell.get();
+            vps[pane as usize] = Some(vp);
+            cell.set(vps);
+        }
+    }
+
+    /// Computes effective visible tabs (honoring the 400 ms close-slide animation), pre-resizes
+    /// newly revealed hidden tabs to their pane's latest viewport ahead of `SetVisibleTabs`, and
+    /// updates `BrowserHost::set_visible_tabs` (deduplicated; read-only no-op when unchanged).
     pub fn sync_visible_browser_tabs(&mut self) {
         let hard_hidden = self.window.hidden
             || self.workspace_panes.browser.visibility.window.is_hidden()
@@ -404,7 +426,28 @@ impl App {
             || self.narrow();
         let session_id = self.panel_session_id().map(str::to_owned);
         let panes = OpenPanes::from_open(self.side_open(), self.bottom_open());
-        let current = self.visible_browser_tabs();
+        let current_with_pane = self.visible_browser_tabs_with_pane();
+        let current: Vec<u64> = current_with_pane.iter().map(|&(_, id)| id).collect();
+
+        // Keep `pane_viewports` fresh via interior mutability without dirtying `Tracked<BrowserPane>`.
+        {
+            let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
+            let mut vps = browser.visibility.pane_viewports.get();
+            let mut updated = false;
+            for &(pane, id) in &current_with_pane {
+                if let Some(p) = pane
+                    && browser.host.visible_tabs().contains(&id)
+                    && let Some(vp) = browser.host.tab(id).and_then(browser_pane::BrowserTab::laid_viewport)
+                    && vps[p as usize] != Some(vp)
+                {
+                    vps[p as usize] = Some(vp);
+                    updated = true;
+                }
+            }
+            if updated {
+                browser.visibility.pane_viewports.set(vps);
+            }
+        }
 
         // Fast read-only exit: avoid dirtying `Tracked<BrowserPane>` when nothing changed.
         {
@@ -426,6 +469,8 @@ impl App {
 
         let now = Instant::now();
         let mut effective = current.clone();
+        let pane_vps = rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports.get();
+        let prev_visible: Vec<u64> = self.workspace_panes.browser.host.visible_tabs().to_vec();
         {
             let browser = &mut *self.workspace_panes.browser;
             let vis = &mut browser.visibility;
@@ -452,6 +497,16 @@ impl App {
                 {
                     effective.push(id);
                 }
+            }
+        }
+        // Pre-resize newly visible hidden tabs strictly before `SetVisibleTabs` so CEF wakes
+        // directly at the target pane's current dimensions instead of painting a stale size first.
+        for &(pane, id) in &current_with_pane {
+            if let Some(p) = pane
+                && !prev_visible.contains(&id)
+                && let Some((w, h, sc)) = pane_vps[p as usize]
+            {
+                self.workspace_panes.browser.host.pre_resize_tab(id, w, h, sc);
             }
         }
         self.workspace_panes.browser.host.set_visible_tabs(&effective);

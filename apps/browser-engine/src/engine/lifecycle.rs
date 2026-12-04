@@ -16,6 +16,26 @@ use serde_json::json;
 use super::{EngineManager, ManagedTab};
 use crate::wire::EngineMsg;
 
+/// Maximum hidden tabs retaining a single last-frame snapshot for instant 0 ms tab switching
+/// (matches `crates/browser-pane/src/client/poll.rs::MAX_RETAINED_HIDDEN_SURFACES`).
+const MAX_RETAINED_HIDDEN: usize = 6;
+
+fn release_tab_gpu_slots(t: &mut ManagedTab) {
+    #[cfg(windows)]
+    if let Some(ring) = &t.frames {
+        ring.lock().unwrap().release_slots();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ring) = &t.frames {
+        let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
+    }
+    #[cfg(target_os = "macos")]
+    crate::frame_crop::step_repaint(
+        &mut t.frames.lock().unwrap(),
+        crate::frame_crop::RepaintEvent::Cleared,
+    );
+}
+
 /// Whether the connected host drives visibility explicitly (`SetVisibleTabs` / `SetTabUnthrottled`)
 /// or uses legacy single-active `FocusTab` semantics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,23 +45,54 @@ pub(crate) enum LifecycleMode {
     Explicit,
 }
 
+/// Pending viewport change received while a tab was hidden (`was_hidden(1)`), applied right
+/// after `was_hidden(0)` on wake because Chromium OSR ignores/defers resizes while hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HiddenResize {
+    #[default]
+    Clean,
+    Dimensions,
+    ScaleAndDimensions,
+}
+
+impl HiddenResize {
+    fn merge(self, scale_changed: bool) -> Self {
+        if scale_changed || self == Self::ScaleAndDimensions {
+            Self::ScaleAndDimensions
+        } else {
+            Self::Dimensions
+        }
+    }
+}
+
 /// Explicit per-tab rendering mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabRenderMode {
-    Hidden { frozen: bool },
+    Hidden { frozen: bool, resized: HiddenResize },
     AwakeBackground,
     Visible,
 }
 
 impl Default for TabRenderMode {
     fn default() -> Self {
-        Self::Hidden { frozen: false }
+        Self::Hidden { frozen: false, resized: HiddenResize::Clean }
     }
 }
 
 impl TabRenderMode {
     pub(crate) fn is_awake(self) -> bool {
         !matches!(self, Self::Hidden { .. })
+    }
+
+    pub(crate) fn is_frozen(self) -> bool {
+        matches!(self, Self::Hidden { frozen: true, .. })
+    }
+
+    /// Records a viewport resize received while hidden so `Wake` applies it right after `was_hidden(0)`.
+    pub(crate) fn note_hidden_resize(&mut self, scale_changed: bool) {
+        if let Self::Hidden { resized, .. } = self {
+            *resized = resized.merge(scale_changed);
+        }
     }
 }
 
@@ -54,7 +105,7 @@ enum RenderModeEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderModeEffect {
     None,
-    Wake { visible: bool, unfreeze: bool },
+    Wake { visible: bool, unfreeze: bool, resized: HiddenResize },
     BecameVisible,
     BecameBackground,
     Sleep,
@@ -64,13 +115,13 @@ enum RenderModeEffect {
 
 fn step_render_mode(state: &mut TabRenderMode, event: RenderModeEvent) -> RenderModeEffect {
     match (*state, event) {
-        (TabRenderMode::Hidden { frozen }, RenderModeEvent::Sync { visible: true, .. }) => {
+        (TabRenderMode::Hidden { frozen, resized }, RenderModeEvent::Sync { visible: true, .. }) => {
             *state = TabRenderMode::Visible;
-            RenderModeEffect::Wake { visible: true, unfreeze: frozen }
+            RenderModeEffect::Wake { visible: true, unfreeze: frozen, resized }
         }
-        (TabRenderMode::Hidden { frozen }, RenderModeEvent::Sync { visible: false, held: true }) => {
+        (TabRenderMode::Hidden { frozen, resized }, RenderModeEvent::Sync { visible: false, held: true }) => {
             *state = TabRenderMode::AwakeBackground;
-            RenderModeEffect::Wake { visible: false, unfreeze: frozen }
+            RenderModeEffect::Wake { visible: false, unfreeze: frozen, resized }
         }
         (TabRenderMode::Hidden { .. }, RenderModeEvent::Sync { visible: false, held: false }) => {
             RenderModeEffect::None
@@ -84,15 +135,15 @@ fn step_render_mode(state: &mut TabRenderMode, event: RenderModeEvent) -> Render
             RenderModeEffect::BecameBackground
         }
         (TabRenderMode::Visible | TabRenderMode::AwakeBackground, RenderModeEvent::Sync { visible: false, held: false }) => {
-            *state = TabRenderMode::Hidden { frozen: false };
+            *state = TabRenderMode::Hidden { frozen: false, resized: HiddenResize::Clean };
             RenderModeEffect::Sleep
         }
-        (TabRenderMode::Hidden { frozen: false }, RenderModeEvent::SetFrozen(true)) => {
-            *state = TabRenderMode::Hidden { frozen: true };
+        (TabRenderMode::Hidden { frozen: false, resized }, RenderModeEvent::SetFrozen(true)) => {
+            *state = TabRenderMode::Hidden { frozen: true, resized };
             RenderModeEffect::Freeze
         }
-        (TabRenderMode::Hidden { frozen: true }, RenderModeEvent::SetFrozen(false)) => {
-            *state = TabRenderMode::Hidden { frozen: false };
+        (TabRenderMode::Hidden { frozen: true, resized }, RenderModeEvent::SetFrozen(false)) => {
+            *state = TabRenderMode::Hidden { frozen: false, resized };
             RenderModeEffect::UnfreezeHidden
         }
         _ => RenderModeEffect::None,
@@ -122,6 +173,7 @@ fn apply_render_effect(
     match effect {
         RenderModeEffect::None => None,
         RenderModeEffect::Freeze => {
+            release_tab_gpu_slots(t);
             EngineManager::send_internal_cdp_with(
                 next_cdp_id,
                 &t.host,
@@ -139,7 +191,7 @@ fn apply_render_effect(
             );
             Some(false)
         }
-        RenderModeEffect::Wake { visible, unfreeze } => {
+        RenderModeEffect::Wake { visible, unfreeze, resized } => {
             if unfreeze {
                 EngineManager::send_internal_cdp_with(
                     next_cdp_id,
@@ -156,6 +208,20 @@ fn apply_render_effect(
             };
             t.host.set_windowless_frame_rate(fps);
             t.host.was_hidden(0);
+            match resized {
+                HiddenResize::Clean => {}
+                HiddenResize::Dimensions => {
+                    t.screen_info_sync.step(crate::frame_crop::ScreenInfoEvent::Resized {
+                        now: std::time::Instant::now(),
+                    });
+                    t.host.was_resized();
+                }
+                HiddenResize::ScaleAndDimensions => {
+                    t.screen_info_sync.step(crate::frame_crop::ScreenInfoEvent::Cleared);
+                    t.host.notify_screen_info_changed();
+                    t.host.was_resized();
+                }
+            }
             if visible && focused {
                 t.host.set_focus(1);
             }
@@ -177,20 +243,19 @@ fn apply_render_effect(
         }
         RenderModeEffect::Sleep => {
             // Gate render handler first so late in-flight Viz frames cannot reallocate GPU
-            // slots or repopulate the desktop surface after release.
+            // slots or repopulate the desktop surface while hidden.
             t.awake.store(false, Ordering::Release);
             t.screen_info_sync.step(crate::frame_crop::ScreenInfoEvent::Cleared);
             crate::input_fps::clear(id);
             t.host.set_focus(0);
             t.host.was_hidden(1);
             t.host.set_windowless_frame_rate(1);
+            // Retain 1 last-frame slot (dropping 4/5 streaming slots on Windows) for instant
+            // Frame-0 tab switching; `EngineManager::sync_tab_visibility` enforces the bounded
+            // LRU cap and `RenderModeEffect::Freeze` / disconnect release the last slot too.
             #[cfg(windows)]
             if let Some(ring) = &t.frames {
-                ring.lock().unwrap().release_slots();
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(ring) = &t.frames {
-                let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
+                ring.lock().unwrap().retain_latest_slot();
             }
             #[cfg(target_os = "macos")]
             crate::frame_crop::step_repaint(
@@ -206,11 +271,12 @@ impl EngineManager {
     pub(super) fn on_hello_lifecycle(&mut self, tab_lifecycle: bool) {
         self.lifecycle_mode = if tab_lifecycle { LifecycleMode::Explicit } else { LifecycleMode::Legacy };
         self.unthrottled_tabs.clear();
+        self.retained_hidden.clear();
         // Reset any previously frozen tabs so engine and newly connected host start in sync.
         let frozen_ids: Vec<u64> = self
             .tabs
             .iter()
-            .filter_map(|(&id, t)| (t.render_mode == TabRenderMode::Hidden { frozen: true }).then_some(id))
+            .filter_map(|(&id, t)| (t.render_mode.is_frozen()).then_some(id))
             .collect();
         for id in frozen_ids {
             self.handle_freeze_tab(id, false);
@@ -218,6 +284,14 @@ impl EngineManager {
         if tab_lifecycle {
             self.visible_tabs.clear();
             self.sync_tab_visibility();
+            // A fresh host connection has no previously cached hidden surfaces: release all
+            // hidden GPU slots so we start clean with zero orphaned memory.
+            for t in self.tabs.values_mut() {
+                if !t.render_mode.is_awake() {
+                    release_tab_gpu_slots(t);
+                }
+            }
+            self.retained_hidden.clear();
         }
     }
 
@@ -225,11 +299,16 @@ impl EngineManager {
         self.unthrottled_tabs.clear();
         self.visible_tabs.clear();
         self.sync_tab_visibility();
+        self.retained_hidden.clear();
+        for t in self.tabs.values_mut() {
+            release_tab_gpu_slots(t);
+        }
     }
 
     pub(super) fn on_tab_closed_lifecycle(&mut self, tab_id: u64) {
         self.visible_tabs.remove(&tab_id);
         self.unthrottled_tabs.remove(&tab_id);
+        self.retained_hidden.retain(|&id| id != tab_id);
         if self.focused_tab == Some(tab_id) {
             self.focused_tab = None;
         }
@@ -241,7 +320,7 @@ impl EngineManager {
         if self
             .tabs
             .get(&tab_id)
-            .is_some_and(|t| t.render_mode == TabRenderMode::Hidden { frozen: true })
+            .is_some_and(|t| t.render_mode.is_frozen())
         {
             self.handle_freeze_tab(tab_id, false);
         }
@@ -272,6 +351,9 @@ impl EngineManager {
         let focused = self.focused_tab == Some(tab_id);
         let ext_change = if let Some(t) = self.tabs.get_mut(&tab_id) {
             let effect = step_render_mode(&mut t.render_mode, RenderModeEvent::SetFrozen(frozen));
+            if effect == RenderModeEffect::Freeze {
+                self.retained_hidden.retain(|&x| x != tab_id);
+            }
             let notify = apply_render_effect(next_cdp_id, tab_id, t, false, focused, effect);
             notify.filter(|_| !t.isolated && !t.is_popup)
         } else {
@@ -458,16 +540,38 @@ impl EngineManager {
         let focused_tab = self.focused_tab;
         let next_cdp_id = &self.next_cdp_id;
         let mut ext_frozen_updates: Vec<(u64, bool)> = Vec::new();
+        let mut newly_slept: Vec<u64> = Vec::new();
+        let mut newly_woke: Vec<u64> = Vec::new();
         for (&id, t) in &mut self.tabs {
             let visible = t.is_popup || self.visible_tabs.contains(&id);
             let held = self.unthrottled_tabs.contains(&id)
                 || (legacy && t.prompts.agent_driven.load(Ordering::Relaxed));
             let effect = step_render_mode(&mut t.render_mode, RenderModeEvent::Sync { visible, held });
+            match effect {
+                RenderModeEffect::Sleep => newly_slept.push(id),
+                RenderModeEffect::Wake { .. } | RenderModeEffect::BecameVisible => newly_woke.push(id),
+                _ => {}
+            }
             if let Some(is_frozen) = apply_render_effect(next_cdp_id, id, t, visible, focused_tab == Some(id), effect)
                 && !t.isolated
                 && !t.is_popup
             {
                 ext_frozen_updates.push((id, is_frozen));
+            }
+        }
+        for id in newly_woke {
+            self.retained_hidden.retain(|&x| x != id);
+        }
+        for id in newly_slept {
+            self.retained_hidden.retain(|&x| x != id);
+            self.retained_hidden.push_back(id);
+        }
+        while self.retained_hidden.len() > MAX_RETAINED_HIDDEN {
+            let Some(evicted) = self.retained_hidden.pop_front() else { break };
+            if let Some(t) = self.tabs.get_mut(&evicted)
+                && !t.render_mode.is_awake()
+            {
+                release_tab_gpu_slots(t);
             }
         }
         if !ext_frozen_updates.is_empty()

@@ -6,7 +6,17 @@ use crate::installer::EngineStatus;
 use crate::machine::{EngineCaps, EngineEffect, EngineEvent};
 use crate::protocol::{EngineMsg, HostMsg};
 
-use super::{BrowserHost, CdpEvent, MAX_QUEUED_CDP_EVENTS, MAX_TAB_FILES};
+use super::{BrowserHost, BrowserTab, CdpEvent, MAX_QUEUED_CDP_EVENTS, MAX_TAB_FILES};
+
+/// Bounded hidden-tab snapshot LRU matching `apps/browser-engine/src/engine/lifecycle.rs`.
+const MAX_RETAINED_HIDDEN_SURFACES: usize = 6;
+
+impl BrowserTab {
+    /// Last viewport `(width_pt, height_pt, scale)` sent to the engine when not device-emulated.
+    pub fn laid_viewport(&self) -> Option<(f32, f32, f32)> {
+        self.sent_resize.filter(|_| self.device.is_none())
+    }
+}
 
 impl BrowserHost {
     /// Processes incoming messages from the sidecar; returns `true` only when visible UI metadata changed.
@@ -62,6 +72,7 @@ impl BrowserHost {
                     tab_hibernation,
                     host_clipboard,
                     x11_clipboard,
+                    retain_hidden_frame,
                     ..
                 } => {
                     if !matches!(
@@ -74,7 +85,7 @@ impl BrowserHost {
                         downloads, policy, prompts, popups, find, context_menu,
                         partitions, remote_proxy, agent_tools, preview, extensions,
                         permission_sync, frame_authority, cookies, agent_files, passkeys, trace_isolation,
-                        menu_extras, tab_lifecycle, tab_hibernation, host_clipboard, x11_clipboard,
+                        menu_extras, tab_lifecycle, tab_hibernation, host_clipboard, x11_clipboard, retain_hidden_frame,
                     };
                     self.sync_site_permissions();
                     if cookies && self.share_sign_ins {
@@ -84,6 +95,7 @@ impl BrowserHost {
                     // A new engine starts with an empty downloads folder and numbers its files
                     // from 1 again: the last one's files are gone. Held prompts replay if live.
                     self.download_save_requests.clear();
+                    self.retained_hidden.clear();
                     let now = rune::time::Instant::now();
                     for t in &mut self.tabs {
                         t.files.clear();
@@ -91,6 +103,9 @@ impl BrowserHost {
                         t.scroll_cursor = Default::default();
                         t.find.step(crate::find::FindEvent::DocumentChanged);
                         let awake = self.visible_tabs.contains(&t.id) || self.unthrottled_tabs.contains(&t.id);
+                        if !awake {
+                            t.surface.clear();
+                        }
                         crate::residency::step(
                             &mut t.residency,
                             crate::residency::ResidencyEvent::EngineReset {
@@ -232,6 +247,7 @@ impl BrowserHost {
                     self.tab_favicons.remove(&tab_id);
                     self.visible_tabs.retain(|&x| x != tab_id);
                     self.unthrottled_tabs.remove(&tab_id);
+                    self.retained_hidden.retain(|&x| x != tab_id);
                     let fatal_close = if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
                         let removed = self.tabs.remove(pos);
                         removed.surface.clear();
@@ -519,9 +535,62 @@ impl BrowserHost {
         }
     }
 
+    /// Retains `tab_id`'s last painted surface in the bounded hidden-tab LRU when the engine
+    /// supports `Ready.retain_hidden_frame` (preventing Frame-0 blank flashes on tab switch and
+    /// middle-click close), evicting and clearing the oldest entry past `MAX_RETAINED_HIDDEN_SURFACES`.
+    /// Older engines without `retain_hidden_frame` clear immediately as before.
+    fn release_or_retain_hidden(&mut self, tab_id: u64) {
+        if self.caps.retain_hidden_frame() {
+            self.retained_hidden.retain(|&x| x != tab_id);
+            self.retained_hidden.push_back(tab_id);
+            while self.retained_hidden.len() > MAX_RETAINED_HIDDEN_SURFACES {
+                let Some(evicted) = self.retained_hidden.pop_front() else { break };
+                if let Some(t) = self.tabs.iter().find(|t| t.id == evicted) {
+                    t.surface.clear();
+                }
+                self.forget_dmabuf_pool(evicted);
+            }
+        } else {
+            if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+                t.surface.clear();
+            }
+            self.forget_dmabuf_pool(tab_id);
+        }
+    }
+
+    /// Sends `HostMsg::Resize` ahead of `HostMsg::SetVisibleTabs` for a tab about to become
+    /// visible at `(width_pt, height_pt, scale)` so CEF wakes already sized to the target pane
+    /// instead of painting a stale-width frame first. Skips device-emulated tabs.
+    pub fn pre_resize_tab(&mut self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
+        if !self.is_connected() || width_pt < 1.0 || height_pt < 1.0 || scale < 1.0 {
+            return;
+        }
+        let mut should_send = false;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if t.device.is_some() || !t.has_engine_tab {
+                return;
+            }
+            let changed = t.sent_resize.is_none_or(|(pw, ph, ps)| {
+                (pw - width_pt).abs() > 0.5
+                    || (ph - height_pt).abs() > 0.5
+                    || (ps - scale).abs() > 0.01
+            });
+            if changed {
+                t.viewport_pt = (width_pt, height_pt);
+                t.scale = scale;
+                t.sent_resize = Some((width_pt, height_pt, scale));
+                should_send = true;
+            }
+        }
+        if should_send {
+            self.send(HostMsg::Resize { tab_id, width_pt, height_pt, scale });
+        }
+    }
+
     /// Updates the exact set of visible browser pane tabs (deduplicated; no-op if unchanged).
-    /// Clears desktop-side retained surfaces (and Linux dmabuf pools) only when the engine
-    /// supports `Ready.tab_lifecycle` and the hiding tab is not held awake by an RPC hold.
+    /// When `Ready.retain_hidden_frame` is advertised, recently-hidden tabs retain their last
+    /// painted frame up to `MAX_RETAINED_HIDDEN_SURFACES` so switching tabs or closing a tab
+    /// never flashes blank on Frame 0.
     pub fn set_visible_tabs(&mut self, ids: &[u64]) {
         let mut next = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -532,14 +601,18 @@ impl BrowserHost {
         if self.visible_tabs == next {
             return;
         }
+        for &id in &next {
+            self.retained_hidden.retain(|&x| x != id);
+        }
         let can_release = self.caps.tab_lifecycle();
-        for &old_id in &self.visible_tabs {
-            if !next.contains(&old_id) && can_release && !self.unthrottled_tabs.contains(&old_id) {
-                if let Some(t) = self.tabs.iter().find(|t| t.id == old_id) {
-                    t.surface.clear();
-                }
-                self.forget_dmabuf_pool(old_id);
-            }
+        let hiding: Vec<u64> = self
+            .visible_tabs
+            .iter()
+            .copied()
+            .filter(|old_id| !next.contains(old_id) && can_release && !self.unthrottled_tabs.contains(old_id))
+            .collect();
+        for old_id in hiding {
+            self.release_or_retain_hidden(old_id);
         }
         self.visible_tabs = next;
         self.sync_all_residency(rune::time::Instant::now());
@@ -556,8 +629,7 @@ impl BrowserHost {
     }
 
     /// Sets or clears the explicit agent RPC unthrottle hold on `tab_id` (deduplicated per tab,
-    /// gated on `Ready.tab_lifecycle`). When a hidden tab releases its hold, clears its retained
-    /// surface and Linux dmabuf pool as well.
+    /// gated on `Ready.tab_lifecycle`).
     pub fn set_tab_unthrottled(&mut self, tab_id: u64, active: bool) {
         let changed = if active {
             self.unthrottled_tabs.insert(tab_id)
@@ -567,12 +639,12 @@ impl BrowserHost {
         if !changed {
             return;
         }
+        if active {
+            self.retained_hidden.retain(|&x| x != tab_id);
+        }
         self.sync_tab_residency(tab_id, rune::time::Instant::now());
         if !active && self.caps.tab_lifecycle() && !self.visible_tabs.contains(&tab_id) {
-            if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
-                t.surface.clear();
-            }
-            self.forget_dmabuf_pool(tab_id);
+            self.release_or_retain_hidden(tab_id);
         }
         if self.is_connected() && self.caps.tab_lifecycle() {
             self.send(HostMsg::SetTabUnthrottled { tab_id, active });

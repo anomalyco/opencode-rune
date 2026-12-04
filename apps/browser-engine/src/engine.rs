@@ -77,6 +77,7 @@ pub struct EngineManager {
     hibernated_downloads: HashMap<u64, Vec<u64>>,
     visible_tabs: HashSet<u64>,
     unthrottled_tabs: HashSet<u64>,
+    retained_hidden: std::collections::VecDeque<u64>,
     focused_tab: Option<u64>,
     lifecycle_mode: lifecycle::LifecycleMode,
     mach_port: Arc<AtomicU32>,
@@ -152,6 +153,7 @@ impl EngineManager {
             hibernated_downloads: HashMap::new(),
             visible_tabs: HashSet::new(),
             unthrottled_tabs: HashSet::new(),
+            retained_hidden: std::collections::VecDeque::new(),
             focused_tab: None,
             lifecycle_mode: lifecycle::LifecycleMode::Legacy,
             mach_port: Arc::new(AtomicU32::new(0)),
@@ -246,6 +248,7 @@ impl EngineManager {
                     menu_extras: true,
                     tab_lifecycle: true,
                     tab_hibernation: true,
+                    retain_hidden_frame: true,
                     host_clipboard: true,
                     #[cfg(target_os = "linux")]
                     x11_clipboard: crate::linux_gpu::is_x11(),
