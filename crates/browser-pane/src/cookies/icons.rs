@@ -84,7 +84,10 @@ fn candidates(id: &str) -> Vec<PathBuf> {
         "floorp" => &["Floorp"],
         _ => &[],
     };
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
     names
         .iter()
         .flat_map(|name| {
@@ -268,12 +271,23 @@ fn windows_icon(path: &Path) -> Option<AppIcon> {
     pixels.flatten()
 }
 
-/// The bundle's own icon: the `.icns` its `Info.plist` names (`CFBundleIconFile`, a plain file name
-/// in `Contents/Resources`, else `AppIcon` or the only `.icns` there), as the PNG it holds closest to
-/// 64 px. The bundle is read through its real path, as official reads Safari's
-/// (`/Applications/Safari.app` is a symlink); every file in it through a bounded, non-symlink,
-/// non-blocking regular-file read (`database::read_regular_bounded`): `Info.plist` at most 1 MiB, the
-/// `.icns` at most 16 MiB.
+/// The `<string>` value immediately following `<key>{key}</key>` in an XML plist, without crossing
+/// into later keys if the entry is self-closing (`<string/>`) or non-string.
+#[cfg(target_os = "macos")]
+fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let tag = format!("<key>{key}</key>");
+    let at = plist.find(&tag)?;
+    let rest = plist[at + tag.len()..].trim_start().strip_prefix("<string>")?;
+    let end = rest.find("</string>")?;
+    Some(rest[..end].trim())
+}
+
+/// The bundle's own icon: the `.icns` its `Info.plist` names (`CFBundleIconFile` or
+/// `CFBundleIconName`, each a plain file name in `Contents/Resources`, else `AppIcon` or the only
+/// `.icns` there), as the PNG it holds closest to 64 px. The bundle is read through its real path,
+/// as official reads Safari's (`/Applications/Safari.app` is a symlink); every file in it through a
+/// bounded, non-symlink, non-blocking regular-file read (`database::read_regular_bounded`):
+/// `Info.plist` at most 1 MiB, the `.icns` at most 16 MiB.
 #[cfg(target_os = "macos")]
 fn bundle_icon(path: &Path) -> Option<AppIcon> {
     use super::database::read_regular_bounded;
@@ -282,36 +296,46 @@ fn bundle_icon(path: &Path) -> Option<AppIcon> {
 
     let bundle = std::fs::canonicalize(path).ok()?;
     let resources = bundle.join("Contents").join("Resources");
-    let named = read_regular_bounded(&bundle.join("Contents").join("Info.plist"), MAX_PLIST)
+    let plist = read_regular_bounded(&bundle.join("Contents").join("Info.plist"), MAX_PLIST)
         .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|plist| {
-            let at = plist.find("<key>CFBundleIconFile</key>")?;
-            let rest = &plist[at..];
-            let start = rest.find("<string>")? + "<string>".len();
-            let end = rest[start..].find("</string>")?;
-            let name = rest[start..start + end].trim().to_owned();
-            // A plain file name only: no separator, no `..`, nothing hidden.
-            let plain = !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.starts_with('.');
-            plain.then(|| if name.ends_with(".icns") { name } else { format!("{name}.icns") })
-        });
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let named: Vec<PathBuf> = plist
+        .as_deref()
+        .into_iter()
+        .flat_map(|text| ["CFBundleIconFile", "CFBundleIconName"].into_iter().filter_map(move |k| plist_string(text, k)))
+        .filter(|name| !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.starts_with('.'))
+        .map(|name| {
+            let has_ext = Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("icns"));
+            resources.join(if has_ext { name.to_owned() } else { format!("{name}.icns") })
+        })
+        .collect();
     let candidates: Vec<PathBuf> = named
-        .map(|n| resources.join(n))
         .into_iter()
         .chain(std::iter::once(resources.join("AppIcon.icns")))
         .chain(
             std::fs::read_dir(&resources)
                 .ok()
                 .map(|dir| {
-                    let icns: Vec<PathBuf> =
-                        dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "icns")).collect();
+                    let icns: Vec<PathBuf> = dir
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("icns")))
+                        .collect();
                     if icns.len() == 1 { icns } else { Vec::new() }
                 })
                 .unwrap_or_default(),
         )
         .collect();
-    let data = candidates.iter().find_map(|file| read_regular_bounded(file, MAX_ICNS).ok())?;
-    icns_png(&data).map(AppIcon::Png)
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for file in candidates {
+        if !unique.contains(&file) {
+            unique.push(file);
+        }
+    }
+    unique
+        .iter()
+        .find_map(|file| read_regular_bounded(file, MAX_ICNS).ok().and_then(|data| icns_png(&data)))
+        .map(AppIcon::Png)
 }
 
 /// A PNG's width and height from its `IHDR`, when the header is well formed.
@@ -326,11 +350,11 @@ fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 /// The PNG entry of an `.icns` file closest to 64 px, preferring larger: `ic12` (64), `ic07`
-/// (128), `ic13` (256), `ic08` (256), `ic11` (32), `ic09` (512).
+/// (128), `ic13` (256), `ic08` (256), `ic11` (32), `ic09` (512), `ic14` (512), `ic10` (1024).
 #[cfg(target_os = "macos")]
 fn icns_png(data: &[u8]) -> Option<Vec<u8>> {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    const ORDER: [&[u8; 4]; 6] = [b"ic12", b"ic07", b"ic13", b"ic08", b"ic11", b"ic09"];
+    const ORDER: [&[u8; 4]; 8] = [b"ic12", b"ic07", b"ic13", b"ic08", b"ic11", b"ic09", b"ic14", b"ic10"];
     if data.len() < 8 || &data[..4] != b"icns" {
         return None;
     }
@@ -339,11 +363,14 @@ fn icns_png(data: &[u8]) -> Option<Vec<u8>> {
     while at + 8 <= data.len() {
         let kind = &data[at..at + 4];
         let len = u32::from_be_bytes([data[at + 4], data[at + 5], data[at + 6], data[at + 7]]) as usize;
-        if len < 8 || at + len > data.len() {
+        let Some(end) = at.checked_add(len) else {
+            break;
+        };
+        if len < 8 || end > data.len() {
             break;
         }
-        entries.push((kind, &data[at + 8..at + len]));
-        at += len;
+        entries.push((kind, &data[at + 8..end]));
+        at = end;
     }
     ORDER
         .iter()
