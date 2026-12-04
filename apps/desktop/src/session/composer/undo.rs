@@ -277,15 +277,7 @@ pub fn shortcut(s: &mut App, tx: &mut Tx) -> bool {
 fn restore(s: &mut App, batch: Batch, tx: &mut Tx) {
     for ((server, session), was) in batch.sessions.into_iter().rev() {
         crate::servers::runtime::with_server(s, &server, |s| s.unarchive_session(&session));
-        match was {
-            TabWas::Absent => {}
-            TabWas::Behind => crate::tabs::strip_motion::put_back(s, &session, tx),
-            TabWas::Shown if s.tab_layout() == crate::layout_state::TabLayout::Inbox => {
-                crate::servers::runtime::switch(s, &server);
-                s.open(&session, tx);
-            }
-            TabWas::Shown => crate::tabs::strip_motion::reopen(s, &session, tx),
-        }
+        crate::tabs::strip_motion::restore(s, &server, &session, was, tx);
     }
 }
 

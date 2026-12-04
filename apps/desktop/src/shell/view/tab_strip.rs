@@ -36,7 +36,7 @@ pub(crate) struct Sections {
 /// (its width at the last layout) and keeps `trailing` (the `+` button) after its last tab.
 pub(crate) fn tab_strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Option<f32>, trailing: Option<El>) -> El {
     // A tab Undo brought back waits out of the strip until its page has opened (`strip_motion`).
-    let all: Vec<usize> = (0..s.tabs.len()).filter(|&i| s.tab_visible(&s.tabs[i]) && !crate::tabs::strip_motion::coming(s, &s.tabs[i])).collect();
+    let all: Vec<usize> = (0..s.tabs.len()).filter(|&i| s.tab_in_strip(&s.tabs[i])).collect();
     tab_strip_filtered(s, p, key, orientation, viewport, trailing, &all, Sections::default())
 }
 
