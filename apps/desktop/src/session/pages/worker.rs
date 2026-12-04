@@ -35,7 +35,7 @@ pub(super) fn worker(q: Shared, fetch: Fetch, out: Sender<PageResult>, wake: Wak
                 if let Some(i) = pick_job(&inner.jobs, foreground)
                     && let Some(job) = inner.jobs.remove(i)
                 {
-                    inner.active.insert((job.key.clone(), job.cursor.clone(), job.foreground));
+                    inner.active.insert((job.epoch, job.key.clone(), job.cursor.clone(), job.foreground));
                     break job;
                 }
                 if worked {
@@ -61,7 +61,7 @@ pub(super) fn take_now(q: &Shared, foreground: bool) -> Option<Job> {
     let QueueState::Running(inner) = &mut *state else { return None };
     let i = pick_job(&inner.jobs, foreground)?;
     let job = inner.jobs.remove(i)?;
-    inner.active.insert((job.key.clone(), job.cursor.clone(), job.foreground));
+    inner.active.insert((job.epoch, job.key.clone(), job.cursor.clone(), job.foreground));
     Some(job)
 }
 
@@ -99,7 +99,8 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
             {
                 let mut state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
                 if let QueueState::Running(inner) = &mut *state {
-                    if !page.history
+                    if job.epoch == inner.epoch
+                        && !page.history
                         && inner.ready.iter().all(|p| p.key.id != page.key.id
                             || (p.key.updated <= page.key.updated && (page.explicit_open || !p.explicit_open)))
                     {
@@ -110,7 +111,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
                         }
                     }
                     // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
-                    inner.active.remove(&(job.key.clone(), job.cursor.clone(), job.foreground));
+                    inner.active.remove(&(job.epoch, job.key.clone(), job.cursor.clone(), job.foreground));
                 }
             }
             if out.send(Ok(page)).is_ok() { wake(); }
@@ -170,10 +171,10 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
                 {
                     let mut state = q.0.lock().unwrap_or_else(PoisonError::into_inner);
                     if let QueueState::Running(inner) = &mut *state {
-                        if job.cursor.is_none() {
+                        if job.epoch == inner.epoch && job.cursor.is_none() {
                             inner.failed.insert(job.key.clone(), Instant::now() + Duration::from_secs(30));
                         }
-                        inner.active.remove(&(job.key.clone(), job.cursor.clone(), job.foreground));
+                        inner.active.remove(&(job.epoch, job.key.clone(), job.cursor.clone(), job.foreground));
                     }
                 }
                 let read_of = bridge::ReadOf::of(job.cursor.as_deref(), job.one);

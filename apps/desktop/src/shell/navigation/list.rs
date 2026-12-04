@@ -189,10 +189,16 @@ fn handle_panes_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
     let st = &stops[idx];
+    *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Idle;
     tx.scroll_into_view_in(st.scroll_key, st.vkey.clone());
-    tx.focus(st.elem_key.clone(), true);
-    *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Row(st.elem_key.clone());
-    tx.wake_after(Duration::ZERO);
+    tx.focus_when_shown(st.elem_key.clone(), true);
+    let elem_key = st.elem_key.clone();
+    tx.read_layout(elem_key.clone(), move |s: &mut App, rect, tx| {
+        if rect.is_none() {
+            *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Row(elem_key);
+            tx.wake_after(Duration::ZERO);
+        }
+    });
     true
 }
 
@@ -357,7 +363,7 @@ pub fn view(s: &App, p: &Pal) -> El {
                         }
                         NavLine::More { sec } => render_more_row(&pal, &built_view.sections[sec as usize]),
                     };
-                    el().w_full().pt(above).child(child)
+                    el().w_full().pt(above).child(child).focus_return("nav-sessions-panes")
                 },
             )
             .virtual_rows_version(version)

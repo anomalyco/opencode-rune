@@ -50,6 +50,7 @@ struct NavCacheStamp {
     new_worktree: CellVer,
     draft_composer: Option<[CellVer; 3]>,
     servers_ver: u64,
+    servers_health_ver: u64,
     sidecar_stamp: u64,
     plugin_servers_ver: u64,
     home_store_ver: u64,
@@ -116,9 +117,20 @@ impl Feature<App> for NewNavigationFeature {
         );
         builder.schedule(crate::tick::stage::REACT_SHELL, "new_navigation.poll", |s, now, tx| {
             let mut changed = false;
-            if let DeferredFocus::Row(key) = std::mem::take(&mut *state(s).deferred_focus.borrow_mut()) {
-                tx.focus(key, true);
-                changed = true;
+            if !tx.input_waiting()
+                && let DeferredFocus::Row(key) = std::mem::take(&mut *state(s).deferred_focus.borrow_mut())
+            {
+                let in_panes = tx.focused().is_none_or(|f| {
+                    f == "nav-sessions-panes"
+                        || f.starts_with("nav-row-")
+                        || f.starts_with("nav-draft-")
+                        || f.starts_with("nav-sec-hdr-")
+                        || f.starts_with("nav-more-")
+                });
+                if in_panes && !s.composer.focused && !s.settings_open() && !s.popup.is_open() {
+                    tx.focus(key, true);
+                    changed = true;
+                }
             }
             changed | archive::poll(s, now, tx)
         });
@@ -173,6 +185,7 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
         new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
         draft_composer,
         servers_ver: crate::servers::version(),
+        servers_health_ver: crate::servers::health::version(),
         sidecar_stamp: crate::servers::runtime::sidecar_stamp(),
         plugin_servers_ver: crate::plugin_host::server_sources::version(),
         home_store_ver: crate::projects::home::store_version(),

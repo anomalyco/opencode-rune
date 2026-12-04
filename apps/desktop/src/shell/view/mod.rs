@@ -151,12 +151,13 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // document root does (`language.tsx:397`); the caption buttons Rune draws stay put.
     let root = root.dir(ui_direction());
     root.on_key_preview(|s: &mut App, ev, tx| {
-            rune::Tracked::untracked(&s.sidebar_inbox).focus.note_key(ev);
+            s.inbox_focus.note_key(ev);
             tx.live_only();
             false
         })
         .on_any_press(|s: &mut App, _, _, tx| {
-            rune::Tracked::untracked(&s.sidebar_inbox).focus.note_pointer();
+            s.inbox_focus.note_pointer();
+            *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
             tx.live_only();
         })
         .on_key_up(|s: &mut App, ev, tx| crate::dictation::key_up(s, ev, tx))
