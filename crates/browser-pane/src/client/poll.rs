@@ -535,26 +535,41 @@ impl BrowserHost {
         }
     }
 
-    /// Retains `tab_id`'s last painted surface in the bounded hidden-tab LRU when the engine
-    /// supports `Ready.retain_hidden_frame` (preventing Frame-0 blank flashes on tab switch and
-    /// middle-click close), evicting and clearing the oldest entry past `MAX_RETAINED_HIDDEN_SURFACES`.
-    /// Older engines without `retain_hidden_frame` clear immediately as before.
+    /// Host-authoritative hidden-tab snapshot retention & LRU eviction. Only live, confirmed
+    /// engine tabs enter the bounded LRU; eviction clears the desktop surface, forgets the Linux
+    /// dmabuf pool, transitions residency to `HiddenSnapshot::Dropped`, and sends
+    /// `HostMsg::DropHiddenFrame` so engine and host can never desync.
     fn release_or_retain_hidden(&mut self, tab_id: u64) {
-        if self.caps.retain_hidden_frame() {
+        let can_retain = self.is_connected()
+            && self.caps.retain_hidden_frame()
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.id == tab_id && t.has_engine_tab && t.engine_confirmed);
+        if can_retain {
             self.retained_hidden.retain(|&x| x != tab_id);
             self.retained_hidden.push_back(tab_id);
             while self.retained_hidden.len() > MAX_RETAINED_HIDDEN_SURFACES {
                 let Some(evicted) = self.retained_hidden.pop_front() else { break };
-                if let Some(t) = self.tabs.iter().find(|t| t.id == evicted) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == evicted) {
                     t.surface.clear();
+                    crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::DropHiddenSnapshot);
                 }
                 self.forget_dmabuf_pool(evicted);
+                if self.is_connected() && self.caps.retain_hidden_frame() {
+                    self.send(HostMsg::DropHiddenFrame { tab_id: evicted });
+                }
             }
         } else {
-            if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+            self.retained_hidden.retain(|&x| x != tab_id);
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                 t.surface.clear();
+                crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::DropHiddenSnapshot);
             }
             self.forget_dmabuf_pool(tab_id);
+            if self.is_connected() && self.caps.retain_hidden_frame() {
+                self.send(HostMsg::DropHiddenFrame { tab_id });
+            }
         }
     }
 
@@ -562,9 +577,10 @@ impl BrowserHost {
     /// visible at `(width_pt, height_pt, scale)` so CEF wakes already sized to the target pane
     /// instead of painting a stale-width frame first. Skips device-emulated tabs.
     pub fn pre_resize_tab(&mut self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
-        if !self.is_connected() || width_pt < 1.0 || height_pt < 1.0 || scale < 1.0 {
+        if !self.is_connected() || width_pt < 1.0 || height_pt < 1.0 || scale <= 0.0 {
             return;
         }
+        let scale = scale.max(1.0);
         let mut should_send = false;
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             if t.device.is_some() || !t.has_engine_tab {
@@ -641,11 +657,10 @@ impl BrowserHost {
         }
         if active {
             self.retained_hidden.retain(|&x| x != tab_id);
-        }
-        self.sync_tab_residency(tab_id, rune::time::Instant::now());
-        if !active && self.caps.tab_lifecycle() && !self.visible_tabs.contains(&tab_id) {
+        } else if self.caps.tab_lifecycle() && !self.visible_tabs.contains(&tab_id) {
             self.release_or_retain_hidden(tab_id);
         }
+        self.sync_tab_residency(tab_id, rune::time::Instant::now());
         if self.is_connected() && self.caps.tab_lifecycle() {
             self.send(HostMsg::SetTabUnthrottled { tab_id, active });
         }

@@ -171,6 +171,9 @@ pub enum HostMsg {
     /// Closes the underlying CEF browser for `tab_id` to reclaim its renderer process while
     /// preserving completed downloads, staged uploads, and `ExtensionHost` discarded tab state.
     HibernateTab { tab_id: u64 },
+    /// Host-authoritative hidden-frame eviction: releases `tab_id`'s retained GPU snapshot
+    /// slots if `tab_id` is currently hidden.
+    DropHiddenFrame { tab_id: u64 },
     Navigate { tab_id: u64, url: String },
     Back { tab_id: u64 },
     Forward { tab_id: u64 },

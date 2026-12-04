@@ -77,7 +77,6 @@ pub struct EngineManager {
     hibernated_downloads: HashMap<u64, Vec<u64>>,
     visible_tabs: HashSet<u64>,
     unthrottled_tabs: HashSet<u64>,
-    retained_hidden: std::collections::VecDeque<u64>,
     focused_tab: Option<u64>,
     lifecycle_mode: lifecycle::LifecycleMode,
     mach_port: Arc<AtomicU32>,
@@ -153,7 +152,6 @@ impl EngineManager {
             hibernated_downloads: HashMap::new(),
             visible_tabs: HashSet::new(),
             unthrottled_tabs: HashSet::new(),
-            retained_hidden: std::collections::VecDeque::new(),
             focused_tab: None,
             lifecycle_mode: lifecycle::LifecycleMode::Legacy,
             mach_port: Arc::new(AtomicU32::new(0)),
@@ -351,6 +349,7 @@ impl EngineManager {
             HostMsg::SetTabUnthrottled { tab_id, active } => self.handle_set_tab_unthrottled(tab_id, active),
             HostMsg::FreezeTab { tab_id, frozen } => self.handle_freeze_tab(tab_id, frozen),
             HostMsg::HibernateTab { tab_id } => self.handle_hibernate_tab(tab_id),
+            HostMsg::DropHiddenFrame { tab_id } => self.handle_drop_hidden_frame(tab_id),
             HostMsg::Navigate { tab_id, url } => {
                 if let Some((is_preview, is_popup, snap_url, is_agent, isolated, ext_allowed, roots)) =
                     self.tabs.get(&tab_id).map(|t| {

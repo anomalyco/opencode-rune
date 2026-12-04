@@ -416,19 +416,24 @@ impl TabFrames {
     }
 
     /// Drops 4 of 5 streaming ring textures while a tab hides, retaining only the single newest
-    /// painted slot so switching back renders immediately on Frame 0 with zero blank flash.
+    /// painted slot (across active and retired generations) so switching back renders immediately
+    /// on Frame 0 with zero blank flash.
     pub fn retain_latest_slot(&mut self) {
-        self.retired.clear();
         step_repaint(&mut self.repaint, RepaintEvent::Cleared);
-        self.ring = match std::mem::replace(&mut self.ring, RingSlots::Empty) {
-            RingSlots::Empty => RingSlots::Empty,
-            RingSlots::Retained { slot } => RingSlots::Retained { slot },
-            RingSlots::Active { slots, .. } => {
-                match slots.into_iter().filter(|s| s.frame > 0).max_by_key(|s| s.frame) {
-                    Some(slot) => RingSlots::Retained { slot },
-                    None => RingSlots::Empty,
-                }
-            }
+        let retired = std::mem::take(&mut self.retired);
+        let active: Vec<Slot> = match std::mem::replace(&mut self.ring, RingSlots::Empty) {
+            RingSlots::Empty => Vec::new(),
+            RingSlots::Retained { slot } => vec![slot],
+            RingSlots::Active { slots, .. } => slots,
+        };
+        self.ring = match active
+            .into_iter()
+            .chain(retired)
+            .filter(|s| s.frame > 0)
+            .max_by_key(|s| s.frame)
+        {
+            Some(slot) => RingSlots::Retained { slot },
+            None => RingSlots::Empty,
         };
     }
 

@@ -42,7 +42,7 @@ impl EngineManager {
             crate::frame_crop::RepaintEvent::Resized,
         );
         if !t.render_mode.is_awake() {
-            t.render_mode.note_hidden_resize(scale_changed);
+            super::lifecycle::note_hidden_resize(&mut t.render_mode, scale_changed);
         } else {
             t.host.notify_move_or_resize_started();
             if scale_changed {

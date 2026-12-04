@@ -150,7 +150,16 @@ impl OpenPanes {
     }
 }
 
-/// Last observed pane visibility snapshot for detecting pane close-slide edges.
+fn pane_index(pane: SessionPane) -> usize {
+    match pane {
+        SessionPane::Side => 0,
+        SessionPane::Split => 1,
+        SessionPane::Bottom => 2,
+    }
+}
+
+/// Last observed pane visibility snapshot for detecting pane close-slide edges and snapshotting
+/// outgoing visible tabs' latest laid-out viewports on immediate tab switches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PaneTrack {
     #[default]
@@ -159,6 +168,7 @@ pub enum PaneTrack {
         session_id: Option<String>,
         panes: OpenPanes,
         visible: Vec<u64>,
+        visible_panes: Vec<(SessionPane, u64)>,
     },
 }
 
@@ -205,7 +215,7 @@ impl CloseSlide {
         }
         // Merge any newly dropped tabs when a pane closes on the same session (handles
         // sequential Side -> Bottom closes without overwriting the first slide).
-        if let PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis } = prev
+        if let PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis, .. } = prev
             && prev_sid.as_deref() == Some(sid)
             && prev_panes.any_closed(panes)
         {
@@ -392,7 +402,9 @@ impl App {
                     if self.workspace_panes.browser.host.tab(id).is_some()
                         && !visible.iter().any(|(_, x)| *x == id)
                     {
-                        visible.push((Some(pane), id));
+                        // Plugin-embedded `ui.browserSurface` widgets can be smaller than the full
+                        // pane; keep `None` so they neither overwrite nor inherit `pane_viewports`.
+                        visible.push((None, id));
                     }
                 }
             }
@@ -404,14 +416,18 @@ impl App {
         self.visible_browser_tabs_with_pane().into_iter().map(|(_, id)| id).collect()
     }
 
-    /// Snapshots a closing browser tab's laid-out viewport into `pane_viewports` before close so
-    /// the replacement tab revealed by middle-click / close pre-resizes before waking.
+    /// Snapshots an active closing browser tab's laid-out viewport into `pane_viewports` before
+    /// close so the replacement tab revealed by middle-click / close pre-resizes before waking.
+    /// Ignores inactive tabs so closing a hidden tab never poisons `pane_viewports` with stale data.
     pub(crate) fn note_closing_browser_tab_viewport(&self, pane: SessionPane, tab_id: u64) {
         let host = &self.workspace_panes.browser.host;
+        if !host.visible_tabs().contains(&tab_id) {
+            return;
+        }
         if let Some(vp) = host.tab(tab_id).and_then(browser_pane::BrowserTab::laid_viewport) {
             let cell = &rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports;
             let mut vps = cell.get();
-            vps[pane as usize] = Some(vp);
+            vps[pane_index(pane)] = Some(vp);
             cell.set(vps);
         }
     }
@@ -428,19 +444,34 @@ impl App {
         let panes = OpenPanes::from_open(self.side_open(), self.bottom_open());
         let current_with_pane = self.visible_browser_tabs_with_pane();
         let current: Vec<u64> = current_with_pane.iter().map(|&(_, id)| id).collect();
+        let current_panes: Vec<(SessionPane, u64)> = current_with_pane
+            .iter()
+            .filter_map(|&(pane, id)| pane.map(|p| (p, id)))
+            .collect();
 
-        // Keep `pane_viewports` fresh via interior mutability without dirtying `Tracked<BrowserPane>`.
+        // Keep `pane_viewports` fresh from both currently visible and outgoing visible browser
+        // tabs (via interior mutability so no-op polls never dirty `Tracked<BrowserPane>`).
         {
             let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
             let mut vps = browser.visibility.pane_viewports.get();
             let mut updated = false;
-            for &(pane, id) in &current_with_pane {
-                if let Some(p) = pane
-                    && browser.host.visible_tabs().contains(&id)
+            if let PaneTrack::Observed { visible_panes, .. } = &browser.visibility.track {
+                for &(p, id) in visible_panes {
+                    if browser.host.visible_tabs().contains(&id)
+                        && let Some(vp) = browser.host.tab(id).and_then(browser_pane::BrowserTab::laid_viewport)
+                        && vps[pane_index(p)] != Some(vp)
+                    {
+                        vps[pane_index(p)] = Some(vp);
+                        updated = true;
+                    }
+                }
+            }
+            for &(p, id) in &current_panes {
+                if browser.host.visible_tabs().contains(&id)
                     && let Some(vp) = browser.host.tab(id).and_then(browser_pane::BrowserTab::laid_viewport)
-                    && vps[p as usize] != Some(vp)
+                    && vps[pane_index(p)] != Some(vp)
                 {
-                    vps[p as usize] = Some(vp);
+                    vps[pane_index(p)] = Some(vp);
                     updated = true;
                 }
             }
@@ -455,7 +486,7 @@ impl App {
             let side_closing = self.kernel.slots.get(&crate::panels::SIDE).closing.session().is_some();
             let same_track = matches!(
                 &vis.track,
-                PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis }
+                PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis, .. }
                     if *prev_sid == session_id && *prev_panes == panes && *prev_vis == current
             );
             if matches!(vis.slide, CloseSlide::Idle)
@@ -471,6 +502,7 @@ impl App {
         let mut effective = current.clone();
         let pane_vps = rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports.get();
         let prev_visible: Vec<u64> = self.workspace_panes.browser.host.visible_tabs().to_vec();
+        let current_scale = (self.plugins.panel_scale.get() / (*self.zoom).max(0.01)).max(1.0);
         {
             let browser = &mut *self.workspace_panes.browser;
             let vis = &mut browser.visibility;
@@ -483,7 +515,12 @@ impl App {
                     }
                 }
             }
-            vis.track = PaneTrack::Observed { session_id, panes, visible: current };
+            vis.track = PaneTrack::Observed {
+                session_id,
+                panes,
+                visible: current,
+                visible_panes: current_panes.clone(),
+            };
         }
         // Also keep any live tab held by `side.closing` visible while its region slides shut.
         if !hard_hidden && let Some(sid) = self.panel_session_id() {
@@ -501,10 +538,11 @@ impl App {
         }
         // Pre-resize newly visible hidden tabs strictly before `SetVisibleTabs` so CEF wakes
         // directly at the target pane's current dimensions instead of painting a stale size first.
-        for &(pane, id) in &current_with_pane {
-            if let Some(p) = pane
-                && !prev_visible.contains(&id)
-                && let Some((w, h, sc)) = pane_vps[p as usize]
+        // Skip if the cached viewport's scale no longer matches the window's current display scale.
+        for &(p, id) in &current_panes {
+            if !prev_visible.contains(&id)
+                && let Some((w, h, sc)) = pane_vps[pane_index(p)]
+                && (sc - current_scale).abs() <= 0.01
             {
                 self.workspace_panes.browser.host.pre_resize_tab(id, w, h, sc);
             }

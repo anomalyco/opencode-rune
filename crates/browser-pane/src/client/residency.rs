@@ -68,7 +68,7 @@ impl BrowserHost {
         if self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id) {
             crate::residency::TabResidency::Active
         } else {
-            crate::residency::TabResidency::Hidden { since: Instant::now() }
+            crate::residency::TabResidency::Hidden { since: Instant::now(), snapshot: crate::residency::HiddenSnapshot::Dropped }
         }
     }
 
@@ -81,7 +81,7 @@ impl BrowserHost {
             let ev = if awake {
                 ResidencyEvent::BecameAwake
             } else {
-                ResidencyEvent::BecameHidden { now }
+                ResidencyEvent::BecameHidden { now, retain_snapshot: self.retained_hidden.contains(&t.id) }
             };
             step(&mut t.residency, ev);
         }
@@ -94,7 +94,7 @@ impl BrowserHost {
             let ev = if awake {
                 ResidencyEvent::BecameAwake
             } else {
-                ResidencyEvent::BecameHidden { now }
+                ResidencyEvent::BecameHidden { now, retain_snapshot: self.retained_hidden.contains(&t.id) }
             };
             step(&mut t.residency, ev);
         }
