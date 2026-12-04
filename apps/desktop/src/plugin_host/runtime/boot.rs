@@ -28,7 +28,7 @@ pub fn boot_builtin(app: &mut App, id: &str) {
     }
     stores::begin();
     if let Some(found) = sources::builtins().into_iter().find(|f| f.manifest.id == id) {
-        adopt_one(app, found, None);
+        adopt_one(app, found, None, None);
     }
 }
 
@@ -227,7 +227,7 @@ fn settle_later(app: &mut App) {
             .then(|| sources::files_hash(&found.manifest.id, &found.origin, found.tier))
             .flatten();
         match hash.and_then(|h| app.plugins.dormant.record(&found.manifest.id, &h)) {
-            Some(record) => adopt_one(app, found, Some(record)),
+            Some(record) => adopt_one(app, found, Some(record), None),
             None => app.plugins.boot.push_later(found),
         }
     }
@@ -438,8 +438,9 @@ fn start_one_later(app: &mut App, tx: &mut Tx) {
         && stores::answers_for(&first.manifest.id)
     {
         let (manifest, catalogs) = (first.manifest.clone(), first.origin.own_catalogs());
-        let sources = first.origin.own_scripts(&manifest.id, &entry);
-        app_half::ensure(app, first.tier, &manifest, catalogs, sources);
+        let folder = super::lifecycle::plugin_folder(&first.origin, &manifest.id);
+        let sources = first.origin.own_scripts(&folder, &entry);
+        app_half::ensure(app, first.tier, &manifest, catalogs, &first.origin, sources, None);
         app.later(Box::new(start_one_later));
         tx.instant();
         return;
@@ -468,17 +469,133 @@ fn spawn_read_folders(app: &mut App) {
     });
 }
 
+/// Precompiles and adopts a multi-plugin batch in deterministic `found` order while pipelining
+/// background compilation across CPU cores with main-thread VM startup:
+/// - Background workers (`std::thread::scope`) compile jobs `1..` in parallel (capped at 3
+///   outer workers so per-plugin `Sources::compile()` auto-parallelism never oversubscribes cores).
+/// - The main thread compiles `jobs[0]` immediately, then boots VMs in `found` order as each
+///   slot's `Compiled` bundle becomes ready — overlapping compilation with VM startup and
+///   sharing each plugin's `Compiled` bundle across both app and window halves.
+#[cfg(not(target_arch = "wasm32"))]
+fn adopt_pipelined(app: &mut App, found: Vec<sources::Found>) {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    let builtins: HashSet<&str> = sources::builtin_ids().collect();
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(found.len());
+    let mut slot_of: Vec<Option<usize>> = vec![None; found.len()];
+    let mut jobs: Vec<(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>)> =
+        Vec::with_capacity(found.len());
+    for (idx, f) in found.iter().enumerate() {
+        let id = f.manifest.id.as_str();
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let shadows = f.tier == Tier::User && builtins.contains(id);
+        let existing = app.plugins.find(id);
+        let replaces = existing.filter(|&i| app.plugins.list[i].tier > f.tier);
+        if existing.is_some() && replaces.is_none() && !shadows {
+            continue;
+        }
+        let trust = Trust::at_launch(
+            f.tier.needs_trust(),
+            f.hash.as_deref().unwrap_or_default(),
+            app.plugins.trusted.get(id),
+        );
+        if f.error.is_some()
+            || shadows
+            || id == "opencode"
+            || !runs_here(&f.manifest)
+            || app.plugins.disabled.contains(id)
+            || !trust.allows()
+        {
+            continue;
+        }
+        let folder = super::lifecycle::plugin_folder(&f.origin, id);
+        let sources = f.origin.own_scripts(&folder, &f.manifest.entry);
+        let prev = app_half::compiled_for(id, &f.origin);
+        slot_of[idx] = Some(jobs.len());
+        jobs.push((sources, prev));
+    }
+    if jobs.len() < 2 {
+        for f in found {
+            adopt_one(app, f, None, None);
+        }
+        return;
+    }
+
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let bg_workers = available.saturating_sub(1).clamp(1, 3).min(jobs.len() - 1);
+    let ready: Vec<(Mutex<Option<Option<rune_psychoscript::Compiled>>>, Condvar)> =
+        (0..jobs.len()).map(|_| (Mutex::new(None), Condvar::new())).collect();
+    let compile_job = |(sources, prev): &(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>)| match prev {
+        Some(p) => sources.compile_from(p).ok(),
+        None => sources.compile().ok(),
+    };
+    let next = AtomicUsize::new(1);
+
+    std::thread::scope(|scope| {
+        let jobs_ref = &jobs;
+        let ready_ref = &ready;
+        let next_ref = &next;
+        for _ in 0..bg_workers {
+            scope.spawn(move || loop {
+                let slot = next_ref.fetch_add(1, Ordering::Relaxed);
+                if slot >= jobs_ref.len() {
+                    break;
+                }
+                let compiled = compile_job(&jobs_ref[slot]);
+                let (lock, cv) = &ready_ref[slot];
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(compiled);
+                    cv.notify_one();
+                }
+            });
+        }
+
+        // Compile slot 0 directly on the main thread (no wake latency), then stream `adopt_one`
+        // in exact `found` order while background workers finish compiling slots `1..`.
+        let first_compiled = compile_job(&jobs[0]);
+        if let Ok(mut guard) = ready[0].0.lock() {
+            *guard = Some(first_compiled);
+        }
+        for (idx, f) in found.into_iter().enumerate() {
+            let compiled = slot_of[idx].and_then(|slot| {
+                let (lock, cv) = &ready[slot];
+                let mut guard = lock.lock().ok()?;
+                while guard.is_none() {
+                    guard = cv.wait(guard).ok()?;
+                }
+                guard.take().flatten()
+            });
+            adopt_one(app, f, None, compiled);
+        }
+    });
+}
+
 /// Takes plugins found in tier order (higher first) into the window and starts the ones that
 /// may run. One from `--plugin-dir` or an override with a built-in's id replaces the built-in;
 /// an installed one can't, and shows refused beside it.
 fn adopt(app: &mut App, found: Vec<sources::Found>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if found.len() >= 2 {
+        return adopt_pipelined(app, found);
+    }
     for found in found {
-        adopt_one(app, found, None);
+        adopt_one(app, found, None, None);
     }
 }
 
 /// [`adopt`] for one plugin; with `record`, one that may run sleeps until its first use instead.
-fn adopt_one(app: &mut App, found: sources::Found, record: Option<dormant::Record>) {
+fn adopt_one(
+    app: &mut App,
+    found: sources::Found,
+    record: Option<dormant::Record>,
+    precompiled: Option<rune_psychoscript::Compiled>,
+) {
     let builtins: Vec<&str> = sources::builtin_ids().collect();
     let id = found.manifest.id.clone();
     let shadows = found.tier == Tier::User && builtins.contains(&id.as_str());
@@ -513,6 +630,7 @@ fn adopt_one(app: &mut App, found: sources::Found, record: Option<dormant::Recor
         trust,
         hot: Hot::Idle,
         half: Half::new(&id, plugin::Kind::Window, found.tier),
+        precompiled,
     };
     let i = match replaces {
         Some(i) => {
