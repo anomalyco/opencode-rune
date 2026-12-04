@@ -184,9 +184,10 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .offset(if open { 0.0 } else { closed_x }, 0.0)
         .offset_motion(Spring::new(k.get(if open { &OPEN } else { &CLOSE }), 0.0));
     let label = if vertical { label.ml(1.0).mr(16.0) } else { label.ml(8.0).mr(1.0) };
+    let button_key = format!("plugin-titlebar-{key}");
     let inner = if vertical { row().child(glyph).child(label) } else { row().justify_end().child(label).child(glyph) };
     let mut button = inner
-        .key(format!("plugin-titlebar-{key}"))
+        .key(button_key.clone())
         .role("button")
         .label(pill.title.unwrap_or(pill.label))
         .h(side)
@@ -205,8 +206,8 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     } else if let Some(press) = press {
         // Held, the whole pill and its light squeeze in as the charge builds (below); let go,
         // it springs back. A pointer runs the command on letting go over the pill, however far
-        // it wandered while held (a drag would swallow the press); the keyboard and assistive
-        // tech press it as usual.
+        // it wandered while held (a drag would swallow the press), and not once it left the
+        // button or the window; a touch tap, the keyboard and assistive tech press it as usual.
         let press = std::rc::Rc::new(press);
         let on_up = press.clone();
         button = button
@@ -214,7 +215,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
                 Phase::Down => crate::plugin_host::ui::titlebar_pill::press(s, key, tx),
                 Phase::Up => {
                     let inside = d.x >= 0.0 && d.y >= 0.0 && d.x < d.w && d.y < d.h;
-                    let over = !d.cancelled() && inside && rune::Tracked::untracked(&s.plugins).titlebar_hover == Some(key);
+                    let over = !d.cancelled() && inside && tx.is_hovered(&button_key);
                     release(s, key, over, tx);
                     if over {
                         on_up(s, tx);
@@ -223,7 +224,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
                 Phase::Move => tx.live_only(),
             })
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                if tx.press_point().is_none() {
+                if tx.press_point().is_none() || tx.touch_tap() {
                     flare(s, key, tx);
                     press(s, tx);
                 }
