@@ -469,18 +469,44 @@ fn spawn_read_folders(app: &mut App) {
     });
 }
 
+/// Explicit per-slot compilation state for [`adopt_pipelined`], avoiding nested `Option`s and
+/// ensuring every slot terminates in either `Ready` or `Failed` so the UI thread can never hang.
+#[cfg(not(target_arch = "wasm32"))]
+enum CompileSlot {
+    Pending,
+    Failed,
+    Ready(rune_psychoscript::Compiled),
+}
+
+/// Stack size for scoped plugin-compiler workers, matching the main thread's 8 MiB stack
+/// (`apps/desktop/build.rs`) so deeply nested ASTs never overflow the Windows 1 MiB thread default.
+#[cfg(not(target_arch = "wasm32"))]
+const COMPILE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Precompiles and adopts a multi-plugin batch in deterministic `found` order while pipelining
 /// background compilation across CPU cores with main-thread VM startup:
-/// - Background workers (`std::thread::scope`) compile jobs `1..` in parallel (capped at 3
-///   outer workers so per-plugin `Sources::compile()` auto-parallelism never oversubscribes cores).
+/// - Background workers (`std::thread::scope`) compile jobs `1..` concurrently (capped at 3 outer
+///   workers: empirically optimal on multi-core hosts to balance cross-plugin parallelism against
+///   per-plugin `Sources::compile()` fan-out).
 /// - The main thread compiles `jobs[0]` immediately, then boots VMs in `found` order as each
 ///   slot's `Compiled` bundle becomes ready — overlapping compilation with VM startup and
 ///   sharing each plugin's `Compiled` bundle across both app and window halves.
 #[cfg(not(target_arch = "wasm32"))]
 fn adopt_pipelined(app: &mut App, found: Vec<sources::Found>) {
     use std::collections::HashSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
+
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if available <= 1 {
+        for f in found {
+            adopt_one(app, f, None, None);
+        }
+        return;
+    }
 
     let builtins: HashSet<&str> = sources::builtin_ids().collect();
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(found.len());
@@ -525,51 +551,119 @@ fn adopt_pipelined(app: &mut App, found: Vec<sources::Found>) {
         return;
     }
 
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
     let bg_workers = available.saturating_sub(1).clamp(1, 3).min(jobs.len() - 1);
-    let ready: Vec<(Mutex<Option<Option<rune_psychoscript::Compiled>>>, Condvar)> =
-        (0..jobs.len()).map(|_| (Mutex::new(None), Condvar::new())).collect();
+    let ready: Vec<(Mutex<CompileSlot>, Condvar)> =
+        (0..jobs.len()).map(|_| (Mutex::new(CompileSlot::Pending), Condvar::new())).collect();
     let compile_job = |(sources, prev): &(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>)| match prev {
         Some(p) => sources.compile_from(p).ok(),
         None => sources.compile().ok(),
     };
     let next = AtomicUsize::new(1);
+    // Sentinel `1` represents the spawn loop itself so a fast worker exiting early cannot
+    // prematurely fail untouched slots before sibling workers finish spawning.
+    let live_workers = AtomicUsize::new(1);
+
+    let fail_remaining = |ready_slice: &[(Mutex<CompileSlot>, Condvar)]| {
+        for (lock, cv) in ready_slice.iter().skip(1) {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, CompileSlot::Pending) {
+                *guard = CompileSlot::Failed;
+            }
+            drop(guard);
+            cv.notify_all();
+        }
+    };
+
+    struct SlotGuard<'a>(&'a (Mutex<CompileSlot>, Condvar));
+    impl Drop for SlotGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, CompileSlot::Pending) {
+                *guard = CompileSlot::Failed;
+            }
+            drop(guard);
+            self.0.1.notify_all();
+        }
+    }
+
+    struct WorkerGuard<'a> {
+        live: &'a AtomicUsize,
+        ready: &'a [(Mutex<CompileSlot>, Condvar)],
+    }
+    impl Drop for WorkerGuard<'_> {
+        fn drop(&mut self) {
+            if self.live.fetch_sub(1, Ordering::AcqRel) == 1 {
+                for (lock, cv) in self.ready.iter().skip(1) {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(*guard, CompileSlot::Pending) {
+                        *guard = CompileSlot::Failed;
+                    }
+                    drop(guard);
+                    cv.notify_all();
+                }
+            }
+        }
+    }
 
     std::thread::scope(|scope| {
         let jobs_ref = &jobs;
         let ready_ref = &ready;
         let next_ref = &next;
+        let live_ref = &live_workers;
         for _ in 0..bg_workers {
-            scope.spawn(move || loop {
-                let slot = next_ref.fetch_add(1, Ordering::Relaxed);
-                if slot >= jobs_ref.len() {
-                    break;
-                }
-                let compiled = compile_job(&jobs_ref[slot]);
-                let (lock, cv) = &ready_ref[slot];
-                if let Ok(mut guard) = lock.lock() {
-                    *guard = Some(compiled);
-                    cv.notify_one();
-                }
-            });
+            live_workers.fetch_add(1, Ordering::AcqRel);
+            let spawn_res = std::thread::Builder::new()
+                .name("plugin-compile".to_owned())
+                .stack_size(COMPILE_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    let _worker_guard = WorkerGuard { live: live_ref, ready: ready_ref };
+                    loop {
+                        let slot = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if slot >= jobs_ref.len() {
+                            break;
+                        }
+                        let slot_guard = SlotGuard(&ready_ref[slot]);
+                        let compiled = catch_unwind(AssertUnwindSafe(|| compile_job(&jobs_ref[slot])))
+                            .ok()
+                            .flatten();
+                        let mut guard = ready_ref[slot].0.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = match compiled {
+                            Some(c) => CompileSlot::Ready(c),
+                            None => CompileSlot::Failed,
+                        };
+                        drop(guard);
+                        drop(slot_guard);
+                    }
+                });
+            if spawn_res.is_err() {
+                live_workers.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        // Release the spawn-loop sentinel: if 0 workers spawned (or all already exited), mark any
+        // remaining `Pending` slots `Failed` so the main thread falls back cleanly without waiting.
+        if live_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            fail_remaining(&ready);
         }
 
         // Compile slot 0 directly on the main thread (no wake latency), then stream `adopt_one`
         // in exact `found` order while background workers finish compiling slots `1..`.
         let first_compiled = compile_job(&jobs[0]);
-        if let Ok(mut guard) = ready[0].0.lock() {
-            *guard = Some(first_compiled);
-        }
+        *ready[0].0.lock().unwrap_or_else(|e| e.into_inner()) = match first_compiled {
+            Some(c) => CompileSlot::Ready(c),
+            None => CompileSlot::Failed,
+        };
         for (idx, f) in found.into_iter().enumerate() {
             let compiled = slot_of[idx].and_then(|slot| {
                 let (lock, cv) = &ready[slot];
-                let mut guard = lock.lock().ok()?;
-                while guard.is_none() {
-                    guard = cv.wait(guard).ok()?;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*guard, CompileSlot::Pending) {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
-                guard.take().flatten()
+                match std::mem::replace(&mut *guard, CompileSlot::Failed) {
+                    CompileSlot::Ready(c) => Some(c),
+                    CompileSlot::Pending | CompileSlot::Failed => None,
+                }
             });
             adopt_one(app, f, None, compiled);
         }

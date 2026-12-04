@@ -103,13 +103,19 @@ fn start_loaded(app: &mut App, i: usize) {
         },
     };
     if let Some(entry) = &manifest.app {
-        let app_compiled = compiled.as_ref().ok().and_then(|c| c.with_entry(entry).ok());
-        let app_sources = if app_compiled.is_some() {
-            sources.clone().entry(entry)
-        } else {
-            origin.own_scripts(&folder, entry)
-        };
-        app_half::ensure(app, tier, &manifest, catalogs, &origin, app_sources, app_compiled);
+        let already_running = compiled
+            .as_ref()
+            .ok()
+            .map_or_else(|| app_half::runs(&id), |c| app_half::upgrade_compiled(&id, &origin, c));
+        if !already_running {
+            let app_compiled = compiled.as_ref().ok().and_then(|c| c.with_entry(entry).ok());
+            let app_sources = if app_compiled.is_some() {
+                sources.clone().entry(entry)
+            } else {
+                origin.own_scripts(&folder, entry)
+            };
+            app_half::ensure(app, tier, &manifest, catalogs, &origin, app_sources, app_compiled);
+        }
     }
     let options = vm::options(app.plugins.list[i].half.clone());
     let script = cx::enter(app, || match compiled {

@@ -21,21 +21,21 @@ use crate::plugin_host::{Catalogs, Origin, Tier, console, cx, services};
 /// so a window half only reuses bytecode matching the exact same embedded table or disk snapshot.
 #[derive(Clone)]
 enum OriginKey {
-    Embedded(*const (&'static str, &'static str)),
+    Embedded(&'static [(&'static str, &'static str)]),
     Dir(Arc<[(String, String)]>),
 }
 
 impl OriginKey {
     fn from_origin(origin: &Origin) -> Self {
         match origin {
-            Origin::Embedded(files, _) => Self::Embedded(files.as_ptr()),
+            Origin::Embedded(files, _) => Self::Embedded(files),
             Origin::Dir { files, .. } => Self::Dir(files.clone()),
         }
     }
 
     fn matches(&self, origin: &Origin) -> bool {
         match (self, origin) {
-            (Self::Embedded(a), Origin::Embedded(b, _)) => std::ptr::eq(*a, b.as_ptr()),
+            (Self::Embedded(a), Origin::Embedded(b, _)) => std::ptr::eq(*a, *b),
             (Self::Dir(a), Origin::Dir { files: b, .. }) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -46,7 +46,7 @@ pub struct AppHalf {
     pub script: Script,
     pub half: Rc<Half>,
     updater_rev: Cell<u64>,
-    compiled: Option<(OriginKey, Compiled)>,
+    compiled: RefCell<Option<(OriginKey, Compiled)>>,
 }
 
 /// Explicit shutdown state machine for the process-wide app halves.
@@ -153,7 +153,12 @@ pub fn ensure(
     }
     half.adopt(script.vm_id());
     HALVES.with_borrow_mut(|h| {
-        h.push(Rc::new(AppHalf { script, half, updater_rev: Cell::new(0), compiled: cached }))
+        h.push(Rc::new(AppHalf {
+            script,
+            half,
+            updater_rev: Cell::new(0),
+            compiled: RefCell::new(cached),
+        }))
     });
 }
 
@@ -164,9 +169,29 @@ pub fn compiled_for(id: &str, origin: &Origin) -> Option<Compiled> {
     HALVES.with_borrow(|h| {
         h.iter()
             .find(|a| &*a.half.id == id)
-            .and_then(|a| a.compiled.as_ref())
-            .filter(|(key, _)| key.matches(origin))
-            .map(|(_, c)| c.clone())
+            .and_then(|a| {
+                a.compiled
+                    .borrow()
+                    .as_ref()
+                    .filter(|(key, _)| key.matches(origin))
+                    .map(|(_, c)| c.clone())
+            })
+    })
+}
+
+/// If plugin `id`'s app half is already running, promotes its cached [`Compiled`] bundle to the
+/// eagerly compiled `compiled` bundle when its `OriginKey` matches `origin`, and returns `true`.
+/// Returns `false` when no app half is running yet for `id`.
+pub fn upgrade_compiled(id: &str, origin: &Origin, compiled: &Compiled) -> bool {
+    HALVES.with_borrow(|h| {
+        let Some(a) = h.iter().find(|a| &*a.half.id == id) else {
+            return false;
+        };
+        let mut slot = a.compiled.borrow_mut();
+        if slot.as_ref().is_some_and(|(key, _)| key.matches(origin)) {
+            *slot = Some((OriginKey::from_origin(origin), compiled.clone()));
+        }
+        true
     })
 }
 
