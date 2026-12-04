@@ -13,6 +13,7 @@
 pub mod story;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
+use opencode_kit::servers::ServerKey;
 use opencode_servers::tabs as doc;
 use rune::{LocalTime, Tx};
 use serde_json::{Value, json};
@@ -25,7 +26,7 @@ use crate::tabs::{Tab, tab_title};
 pub static SNOOZE: Slot<Snoozed> = Slot::new();
 
 /// The window's row for its snoozed tabs.
-const KEY: &str = "rune.snoozedTabs";
+pub const KEY: &str = "rune.snoozedTabs";
 
 /// How long a tab sleeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +69,11 @@ impl For {
             For::TomorrowMorning => {
                 let t = LocalTime::at(now_ms);
                 let into_day = (i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second)) * 1000 + now_ms.rem_euclid(1000);
-                now_ms - into_day + (24 + 9) * 60 * MIN
+                // 33 hours past today's midnight at today's offset; a daylight saving change
+                // between now and then moves the offset, so take the difference back out (a
+                // spring-forward night would otherwise land at 10:00, a fall-back one at 8:00).
+                let guess = now_ms - into_day + (24 + 9) * 60 * MIN;
+                guess + i64::from(t.offset - LocalTime::at(guess).offset) * 1000
             }
         }
     }
@@ -93,12 +98,32 @@ pub enum How {
     Undone { shown: bool },
 }
 
-/// The wake the window has asked for, so a poll asks once per deadline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The wake the window has asked for, so a poll asks once per deadline: for the tab due at
+/// `due_ms` (wall clock), at `at` on the window's own clock. That clock stops while the machine
+/// sleeps and the wall clock doesn't, so when they drift apart by more than [`DRIFT_SECS`] the wake
+/// is asked for again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Wake {
     #[default]
     Idle,
-    Armed { due_ms: i64 },
+    Armed { due_ms: i64, at: f64 },
+}
+
+/// How far the asked-for wake may stray from the wall clock's deadline before it's asked again.
+const DRIFT_SECS: f64 = 1.0;
+
+/// What the window shows: its tabs, and in the Inbox layout (which keeps no session tabs) the
+/// session its page shows. A snoozed session shown again by hand is no longer snoozed.
+#[derive(Clone, Copy)]
+pub struct Shown<'a> {
+    pub tabs: &'a [Tab],
+    pub routed: Option<(&'a ServerKey, &'a str)>,
+}
+
+impl Shown<'_> {
+    fn holds(&self, tab: &Tab) -> bool {
+        is_open(self.tabs, tab) || self.routed.is_some_and(|(server, id)| !tab.is_draft() && *server == tab.server && id == tab.id)
+    }
 }
 
 /// The window's snoozed tabs, oldest first.
@@ -115,8 +140,11 @@ pub enum Event<'a> {
     Snoozed(Away),
     /// Tab `uid` was asked back now.
     Wake { uid: String, how: How },
-    /// A poll at `now_ms`, with the strip's tabs (`open`) and whether the Lab is on.
-    Tick { now_ms: i64, open: &'a [Tab], on: bool },
+    /// Sessions `ids` on `server` were deleted.
+    Forget { server: &'a ServerKey, ids: &'a [String] },
+    /// A poll at `now_ms` (wall clock) and `clock` (the window's clock, seconds), with what the
+    /// window shows and whether the Lab is on.
+    Tick { now_ms: i64, clock: f64, shown: Shown<'a>, on: bool },
 }
 
 pub enum Effect {
@@ -124,8 +152,8 @@ pub enum Effect {
     Back(Away, How),
     /// Write the list to the window's row.
     Save,
-    /// Wake the window's poll at `due_ms` (epoch ms).
-    WakeAt(i64),
+    /// Wake the window's poll at `at` on its own clock (seconds).
+    WakeAt(f64),
 }
 
 fn is_open(open: &[Tab], tab: &Tab) -> bool {
@@ -153,14 +181,19 @@ impl Snoozed {
                 self.wake = Wake::Idle;
                 vec![Effect::Back(away, how), Effect::Save]
             }
-            Event::Tick { now_ms, open, on } => {
+            Event::Forget { server, ids } => {
+                let before = self.away.len();
+                self.away.retain(|a| a.tab.is_draft() || a.tab.server != *server || !ids.contains(&a.tab.id));
+                if self.away.len() == before { Vec::new() } else { vec![Effect::Save] }
+            }
+            Event::Tick { now_ms, clock, shown, on } => {
                 if self.away.is_empty() {
                     self.wake = Wake::Idle;
                     return Vec::new();
                 }
                 let before = self.away.len();
                 // Opened again by hand: no longer snoozed.
-                self.away.retain(|a| !is_open(open, &a.tab));
+                self.away.retain(|a| !shown.holds(&a.tab));
                 let (mut due, away): (Vec<Away>, Vec<Away>) = std::mem::take(&mut self.away).into_iter().partition(|a| !on || a.until_ms <= now_ms);
                 self.away = away;
                 due.sort_by_key(|a| a.until_ms);
@@ -168,12 +201,12 @@ impl Snoozed {
                 if self.away.len() != before {
                     out.push(Effect::Save);
                 }
-                match (self.wake, self.away.iter().map(|a| a.until_ms).min()) {
-                    (_, None) => self.wake = Wake::Idle,
-                    (Wake::Armed { due_ms }, Some(next)) if due_ms == next => {}
-                    (_, Some(next)) => {
-                        self.wake = Wake::Armed { due_ms: next };
-                        out.push(Effect::WakeAt(next));
+                match self.wanted(now_ms, clock) {
+                    None => self.wake = Wake::Idle,
+                    Some(_) if self.armed(now_ms, clock) => {}
+                    Some((due_ms, at)) => {
+                        self.wake = Wake::Armed { due_ms, at };
+                        out.push(Effect::WakeAt(at));
                     }
                 }
                 out
@@ -181,12 +214,31 @@ impl Snoozed {
         }
     }
 
-    /// Whether a [`Event::Tick`] with these would change nothing: none due or open again, and the
+    /// The next tab's deadline on the wall clock, and when that is on the window's clock now.
+    fn wanted(&self, now_ms: i64, clock: f64) -> Option<(i64, f64)> {
+        let next = self.away.iter().map(|a| a.until_ms).min()?;
+        Some((next, clock + (next - now_ms).max(0) as f64 / 1000.0))
+    }
+
+    /// Whether the wake asked for still lands on the next deadline: the same tab, and the two
+    /// clocks not drifted apart since (a sleep stops the window's clock, not the wall's).
+    fn armed(&self, now_ms: i64, clock: f64) -> bool {
+        match (self.wake, self.wanted(now_ms, clock)) {
+            (Wake::Armed { due_ms, at }, Some((next, want))) => due_ms == next && (at - want).abs() <= DRIFT_SECS,
+            _ => false,
+        }
+    }
+
+    /// Whether a [`Event::Tick`] with these would change nothing: none due or shown again, and the
     /// wake for the next one already asked for. The poll asks first, so a quiet frame writes nothing.
-    fn quiet(&self, now_ms: i64, open: &[Tab], on: bool) -> bool {
-        let next = self.away.iter().map(|a| a.until_ms).min();
-        let waiting = self.away.iter().all(|a| on && a.until_ms > now_ms && !is_open(open, &a.tab));
-        waiting && matches!((self.wake, next), (Wake::Armed { due_ms }, Some(n)) if due_ms == n)
+    fn quiet(&self, now_ms: i64, clock: f64, shown: Shown, on: bool) -> bool {
+        let waiting = self.away.iter().all(|a| on && a.until_ms > now_ms && !shown.holds(&a.tab));
+        waiting && self.armed(now_ms, clock)
+    }
+
+    /// Whether session `id` on `server` is snoozed.
+    fn holds(&self, server: &ServerKey, id: &str) -> bool {
+        self.away.iter().any(|a| !a.tab.is_draft() && a.tab.server == *server && a.tab.id == id)
     }
 
     /// The snoozed tabs, soonest back first.
@@ -253,12 +305,19 @@ pub fn restore(s: &mut App) {
 
 /// Brings back the tabs whose time came; `true` when one did.
 fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    let (now_ms, on) = (*s.now_ms, on(s));
-    let st = s.kernel.slots.untracked(&SNOOZE);
-    if st.away.is_empty() || st.quiet(now_ms, &s.tabs, on) {
+    if s.kernel.slots.untracked(&SNOOZE).away.is_empty() {
         return false;
     }
-    let effects = s.kernel.slots.get_mut(&SNOOZE).step(Event::Tick { now_ms, open: &s.tabs, on });
+    let (now_ms, clock, on) = (*s.now_ms, *s.clock, on(s));
+    let routed = match &*s.route {
+        crate::Route::Session { id, server } if s.tab_layout() == crate::layout_state::TabLayout::Inbox => Some((server.clone(), s.root_of(id).to_owned())),
+        _ => None,
+    };
+    let shown = Shown { tabs: &s.tabs, routed: routed.as_ref().map(|(server, id)| (server, id.as_str())) };
+    if s.kernel.slots.untracked(&SNOOZE).quiet(now_ms, clock, shown, on) {
+        return false;
+    }
+    let effects = s.kernel.slots.get_mut(&SNOOZE).step(Event::Tick { now_ms, clock, shown, on });
     let back = effects.iter().any(|e| matches!(e, Effect::Back(..)));
     run(s, effects, tx);
     back
@@ -269,7 +328,7 @@ fn run(s: &mut App, effects: Vec<Effect>, tx: &mut Tx) {
         match effect {
             Effect::Back(away, how) => back(s, away, how, tx),
             Effect::Save => save(s),
-            Effect::WakeAt(due_ms) => tx.wake_at(*s.clock + (due_ms - *s.now_ms).max(0) as f64 / 1000.0),
+            Effect::WakeAt(at) => tx.wake_at(at),
         }
     }
 }
@@ -288,13 +347,15 @@ fn back(s: &mut App, away: Away, how: How, tx: &mut Tx) {
         return;
     }
     let uid = away.tab.uid();
+    // A tab on a hidden server comes back to the list but isn't shown (`tabs.visible`).
+    let visible = s.tab_visible(&away.tab);
     let at = match how {
         How::Due | How::Picked => s.tabs.len(),
         How::Undone { .. } => away.index.min(s.tabs.len()),
     };
     s.tabs.insert(at, away.tab);
     s.save_tabs();
-    if matches!(how, How::Picked | How::Undone { shown: true }) {
+    if visible && matches!(how, How::Picked | How::Undone { shown: true }) {
         s.select_tab(&uid, tx);
     }
 }
@@ -317,6 +378,39 @@ pub fn snooze(s: &mut App, uid: &str, until_ms: i64, tx: &mut Tx) {
     run(s, effects, tx);
     let title = opencode_i18n::t!("rune.tabs.snooze.until", time = when(until_ms, *s.now_ms));
     crate::undo::offer_now(s, &title, crate::undo::Undoable::Snoozed { uid: uid.to_owned(), shown });
+}
+
+/// Whether session `id` on `server` is snoozed in this window.
+pub fn holds(s: &App, server: &ServerKey, id: &str) -> bool {
+    state(s).holds(server, id)
+}
+
+/// Whether this window holds snoozed tabs: a window closed with only those still holds something.
+pub fn any(s: &App) -> bool {
+    !state(s).away.is_empty()
+}
+
+/// How many snoozed tabs a window's saved row (`rune.snoozedTabs`, JSON text) holds.
+pub fn count_row(text: &str) -> usize {
+    serde_json::from_str::<Vec<Value>>(text).map_or(0, |list| list.len())
+}
+
+/// Sessions `ids` on `server` were deleted: their snoozed tabs go, never to come back broken.
+pub fn forget(s: &mut App, server: &ServerKey, ids: &[String]) {
+    if !state(s).away.iter().any(|a| a.tab.server == *server && ids.contains(&a.tab.id)) {
+        return;
+    }
+    let effects = s.kernel.slots.get_mut(&SNOOZE).step(Event::Forget { server, ids });
+    run(s, effects, &mut Tx::default());
+}
+
+/// The machine woke: the window's clock stood still while it slept, so the wake it asked for is
+/// late by as long. Wake the window now: its next frame reads both clocks fresh, brings back a tab
+/// whose time passed, and asks for the next wake again.
+pub fn on_power(s: &mut App, event: rune::PowerEvent, tx: &mut Tx) {
+    if matches!(event, rune::PowerEvent::DidWake { .. }) && any(s) {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
 }
 
 /// Brings snoozed tab `uid` back now.
@@ -345,7 +439,13 @@ pub fn rows(s: &App, keep: impl Fn(&str) -> bool) -> Vec<Item> {
     if !on(s) {
         return Vec::new();
     }
-    state(s).list().into_iter().filter(|a| keep(&title(s, a).0)).map(|a| row(s, a)).collect()
+    state(s)
+        .list()
+        .into_iter()
+        .filter(|a| !crate::servers::registry::is_hidden(s, &a.tab.server))
+        .filter(|a| keep(&title(s, a).0))
+        .map(|a| row(s, a))
+        .collect()
 }
 
 /// A snoozed tab's title and folder, read as its tab would.

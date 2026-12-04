@@ -355,6 +355,7 @@ impl SessionMenuHost for App {
         let open_gone = matches!(&*self.route, Route::Session { id: open, server: on } if on == server && (gone.contains(open) || gone.iter().any(|g| g == self.root_of(open))));
         self.tabs.retain(|t| t.is_draft() || t.server != *server || !gone.contains(&t.id));
         self.gestures.closed.remove(|id| gone.iter().any(|g| g == id));
+        crate::tabs::snooze::forget(self, server, gone);
         if open_gone {
             if let Some(next) = self.pick_inbox_successor(server, gone) {
                 self.open_inbox_session(&next, tx);

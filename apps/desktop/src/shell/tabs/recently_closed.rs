@@ -71,6 +71,8 @@ fn menu(s: &App, query: &str) -> Menu {
         s.sessions
             .iter()
             .filter(|i| i.parent.is_none() && !s.tabs.iter().any(|t| t.id == i.id) && !entries.iter().any(|e| e.tab.id == i.id) && matches(&i.title))
+            // A snoozed session is listed once, under Snoozed.
+            .filter(|i| !crate::tabs::snooze::holds(s, crate::servers::runtime::active(s), &i.id))
             .collect()
     };
     // Newest first (`compareSessionTime`), using clamped recency (`recent_page.active_ms`).
