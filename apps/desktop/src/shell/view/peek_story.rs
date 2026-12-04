@@ -20,15 +20,57 @@ fn open(s: &mut App, play: &mut rune::Play<'_, App>) {
     crate::open_scene(s);
     s.finish_stream();
     crate::scenes::side_tabs(s);
-    if *s.fixture_run.variant == 1 {
+    if *s.fixture_run.variant != 0 {
         *s.sidebar_open = true;
         play.instant();
+        match *s.fixture_run.variant {
+            2 => {
+                play.after(0.6, |s, tx| s.set_tab_layout(crate::layout_state::TabLayout::Inbox, tx));
+                play.after(1.8, |s, tx| s.set_tab_layout(crate::layout_state::TabLayout::Vertical, tx));
+            }
+            3 => scroll_lists(s, play),
+            _ => {}
+        }
         return;
     }
     *s.sidebar_open = false;
     play.instant();
     play.after(0.6, |s, tx| s.queue_peek(at_edge(true), tx));
     play.after(1.8, leave);
+}
+
+/// Two overflowing navigation surfaces: each starts at its own scroll position.
+fn scroll_lists(s: &mut App, play: &mut rune::Play<'_, App>) {
+    use crate::shell::navigation::{groups::{NavGroup, nav_key}, state_mut};
+
+    let dir = (*s.default_dir).clone();
+    for n in 1..=36 {
+        let tab = crate::tabs::Tab::session(format!("ses_sidebar_{n:02}"), format!("Sidebar tab {n}"), dir.clone());
+        let key = nav_key(&tab.server, &tab.id);
+        s.tabs.push(tab);
+        let group = format!("sidebar-group-{}", (n - 1) / 3);
+        let nav = state_mut(s);
+        if n % 3 == 1 {
+            nav.groups.doc.groups.push(NavGroup { id: group.clone(), name: format!("Group {}", (n - 1) / 3 + 1), color: crate::tabs::pins::PinColor::Gray });
+            nav.collapsed.insert(format!("tabgroup:{group}"));
+        }
+        nav.groups.doc.membership.insert(key, group);
+    }
+    s.settings.sidebar_organize = crate::settings::Organize::List;
+    s.settings.tab_groups = Some(true);
+    crate::tabs::groups::set_mode(s, crate::tabs::groups::Mode::Project);
+    play.after(0.5, |_, tx| tx.scroll_to_instant("tab-groups-scroll", 0.0, 160.0));
+    play.after(1.2, |s, tx| {
+        s.settings.new_navigation.enabled = true;
+        s.settings.new_navigation.mode = crate::settings::new_navigation::NavMode::Tabs;
+        tx.animated();
+    });
+    play.after(1.7, |_, tx| tx.scroll_to_instant("nav-tabs-scroll", 0.0, 80.0));
+    play.after(2.4, |s, tx| {
+        s.settings.new_navigation.enabled = false;
+        tx.animated();
+    });
+    play.after(2.9, |_, tx| tx.scroll_to_instant("tab-groups-scroll", 0.0, 240.0));
 }
 
 fn leave(s: &mut App, tx: &mut rune::Play<'_, App>) {
@@ -71,5 +113,5 @@ fn view(s: &App, p: &Pal) -> El {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Sidebar/Peek", scene: |s| stage(s, view), knobs: &[super::PEEK_KNOBS], keys: KEYS, variants: &[("Peek", 0), ("Resize", 1)] },
+    Story { path: "Sidebar/Peek", scene: |s| stage(s, view), knobs: &[super::PEEK_KNOBS], keys: KEYS, variants: &[("Peek", 0), ("Resize", 1), ("Switch lists", 2), ("Scroll lists", 3)] },
 ]);

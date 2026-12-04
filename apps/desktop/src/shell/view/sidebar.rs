@@ -219,6 +219,11 @@ fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
         crate::keymap::overrides::version(),
         peek_shown,
+        // Native gutters are measured after layout, outside Tracked state. A list must
+        // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
+        ["tab-groups-scroll", "customize-scroll", "recent-scroll", "consolidated-scroll",
+            crate::tabs::sections::SCROLL_KEY, "inbox-scroll", "inbox-working-rows"]
+            .map(|key| opencode_ui::scroller::gutter(key) > 0.0),
     );
     rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
@@ -238,6 +243,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
     let header_standalone = !has_native_header && !header_slots.is_empty();
     let mut header_slots_iter = Some(header_slots);
     col()
+        .key("sidebar-contents")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -301,7 +307,11 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         }))
         // The history header reads sidebar_w to decide which buttons fit. Its resize must
         // not rebuild the session list, whose rows only need the new layout constraints.
-        .child(rune::region_with("sidebar-list", inputs, || list(s, p)))
+        .child(rune::region_with("sidebar-list", inputs, || {
+            // A region owns its root key. Keep each surface's key below it so switches
+            // crossfade and different scrollers never share a node or scroll offset.
+            col().key("sidebar-list").w_full().grow(1.0).shrink().min_h(0.0).child(list(s, p))
+        }))
         .children(crate::plugin_host::sidebar_items(s, p))
 }
 
