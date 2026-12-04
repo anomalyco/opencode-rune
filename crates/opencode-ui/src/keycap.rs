@@ -183,8 +183,8 @@ pub fn cap(p: &Pal, label: &str, size: Size, tone: Tone) -> El {
     let upper = label.to_uppercase();
     let (side, pad, radius, _, font) = size.metrics();
     let (dx, dy) = optical_offset(&upper, font);
-    let glyph = text(upper).font(font).color(ink(p, tone)).offset(dx, dy);
     let single = upper.chars().count() <= 1;
+    let glyph = text(upper).font(font).color(ink(p, tone)).offset(dx, dy);
     let box_el = if single {
         row().w(side).h(side)
     } else {
