@@ -154,7 +154,7 @@ fn toggle<S: TimelineHost>(p: &Pal, id: &str, open: bool, past: bool) -> El {
 
 /// Opens or closes prompt `id`'s fold on the fold's spring (`Timeline disclosures`); what holds
 /// still is its top, or, closing one whose top is above the timeline, the toggle. The timeline's
-/// follow state goes through `disclosure::anchor_tall`, as every other disclosure's does.
+/// follow state goes through `disclosure::anchor`, as every other disclosure's does.
 pub fn flip<S: TimelineHost>(s: &mut S, id: &str, past: bool, tx: &mut Tx) {
     let k = key(id);
     let row = format!("u-{id}");
