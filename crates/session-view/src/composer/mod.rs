@@ -3,6 +3,7 @@
 //! `+` attach button, and instant Send / Stop button with `stop_glyph_swap()`.
 
 pub mod attachments;
+mod field_menu;
 pub use opencode_runtime::composer_mode as mode;
 pub use opencode_ui::prompt_history as history;
 
@@ -34,6 +35,7 @@ pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     if s.ends().at_end(session) {
         tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
         if s.smooth_timeline() {
             tx.unclipped_flights();
         }
@@ -51,6 +53,7 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
 pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     if s.ends().at_end(session) {
         tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
         if s.smooth_timeline() {
             tx.unclipped_flights();
         }
@@ -670,6 +673,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         .on_edit(S::composer_edit_mut)
                                         .pill_style(mention_pill_style(p))
                                         .on_pill_secondary(S::composer_on_pill_secondary)
+                                        .field_menu(field_menu::build::<S>, field_menu::pick::<S>)
                                         .on_input_change(S::composer_on_change)
                                         .on_input_key(S::composer_on_key)
                                         .on_input_paste(attachments::paste::<S>)
