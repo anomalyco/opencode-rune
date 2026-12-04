@@ -15,6 +15,9 @@ use rune_theme_opencode::icons as ic;
 use crate::App;
 use crate::palette::Pal;
 
+/// Scroller key shared with `sidebar::region_inputs` so native scrollbar gutters trigger a rebuild.
+pub(crate) const SCROLL_KEY: &str = "sidebar-archived-scroll";
+
 /// Whether the archived list shows in the tabs' place.
 pub static ARCHIVED_OPEN: Slot<bool> = Slot::new();
 
@@ -41,7 +44,7 @@ impl Feature<App> for ArchivedRowFeature {
                 |s, _, tx| {
                     set_open(s, false);
                     if tx.focused().is_some_and(|k| {
-                        k == "sidebar-archived-back" || k == "sidebar-archived-scroll" || k.starts_with("archived-unarchive-")
+                        k == "sidebar-archived-back" || k == SCROLL_KEY || k.starts_with("archived-unarchive-")
                     }) {
                         tx.focus("sidebar-archived", tx.focus_visible());
                     }
@@ -146,7 +149,7 @@ fn list(s: &App, p: &Pal) -> El {
         .min_h(0.0)
         .gap(2.0)
         .child(back)
-        .child(session_view::scroller::scroller("sidebar-archived-scroll").build::<App>(p, col().w_full().grow(1.0).min_h(0.0), rows))
+        .child(session_view::scroller::scroller(SCROLL_KEY).build::<App>(p, col().w_full().grow(1.0).min_h(0.0), rows))
 }
 
 /// One archived session: its title, muted, and Unarchive, which lists it again (a refusal files
