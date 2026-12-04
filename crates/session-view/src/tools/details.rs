@@ -1,8 +1,8 @@
 //! Execute's View code sheet (`ExecuteDetails`): an Editor Sheet (`10 pt` corners, `38 pt` header
-//! with exception-only status, continuous `36 pt` left gutter rail with `1, 2…` on code and
-//! `→` / `!` on output/error, horizontal scroll with no soft-wrap, independent per-zone scrolling,
-//! top-right hover-reveal copy icon with soft backdrop, and passive triple-click-to-copy).
-//! Escape or a click outside closes it.
+//! with exception-only status, continuous `36 pt` left gutter rail with `1, 2…` on code, `↪` on
+//! split >4 KB continuation chunks, and `→` / `!` on output/error, horizontal scroll, independent
+//! per-zone scrolling, top-right hover-reveal copy icon with soft backdrop, and passive
+//! triple-click-to-copy). Escape or a click outside closes it.
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -19,7 +19,7 @@ use super::log::Excerpt;
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
-use crate::scroller::{Bar, border_width, native_bar, scroller};
+use crate::scroller::{Bar, GUTTER as BAR_GUTTER, border_width, native_bar, scroller};
 use crate::style::{
     CODE, HOVER_FADE, INSTANT, UI, UI_MED, activity_ring_sized, align_baseline, hover_none,
     readable,
@@ -30,12 +30,12 @@ const HEADER_H: f32 = 38.0;
 const GUTTER_MIN_W: f32 = 36.0;
 const LINE_H: f32 = 22.0;
 const PAD_Y: f32 = 7.0;
+const OVERSIZED_BANNER_H: f32 = 28.0;
 const CODE_PL: f32 = 14.0;
 const CODE_PR: f32 = 38.0;
-const ZONE_SOLO_CAP: f32 = 360.0;
 
-const MAX_JSON_FORMAT_BYTES: usize = 16 * 1024;
-const MAX_SYNTAX_BYTES: usize = 32 * 1024;
+const MAX_JSON_FORMAT_BYTES: usize = 256 * 1024;
+const MAX_SYNTAX_BYTES: usize = 64 * 1024;
 const MAX_SHAPED_LINE_BYTES: usize = 4096;
 const VIRTUAL_LINES: usize = 120;
 
@@ -134,6 +134,80 @@ impl SheetPal {
     }
 }
 
+/// Independent per-zone scroll height budgets inside `max_dialog_h`.
+///
+/// When only Code is present (`second_natural` is `None`), Code gets the full body budget.
+/// When one zone fits within half of the available body height, it takes its exact natural height
+/// and the sibling gets all remaining height (`avail - short`) with no artificial cap, avoiding
+/// any height jump when a running script finishes with a short result. Only when both zones exceed
+/// `half` do they split `avail` evenly.
+fn zone_height_budget(
+    max_dialog_h: f32,
+    hairline: f32,
+    code_natural: f32,
+    second_natural: Option<f32>,
+) -> (f32, f32) {
+    let min_zone = LINE_H + 2.0 * PAD_Y;
+    let Some(on) = second_natural else {
+        return ((max_dialog_h - HEADER_H - hairline).max(min_zone), 0.0);
+    };
+    let avail = (max_dialog_h - HEADER_H - 2.0 * hairline).max(2.0 * min_zone);
+    let half = (avail * 0.5).floor();
+    if code_natural <= half {
+        (code_natural, (avail - code_natural).max(min_zone))
+    } else if on <= half {
+        ((avail - on).max(min_zone), on)
+    } else {
+        (half, avail - half)
+    }
+}
+
+/// Counts `(physical_lines, visual_rows)` in `raw`, splitting any physical line longer than
+/// [`MAX_SHAPED_LINE_BYTES`] on UTF-8 char boundaries so oversized single-line payloads wrap into
+/// readable continuation rows without dropping bytes.
+fn line_counts(raw: &str) -> (usize, usize) {
+    let (mut phys, mut vis) = (0usize, 0usize);
+    for line in raw.split('\n') {
+        phys += 1;
+        if line.len() <= MAX_SHAPED_LINE_BYTES {
+            vis += 1;
+        } else {
+            let mut cur = 0;
+            while cur < line.len() {
+                let next = line.floor_char_boundary((cur + MAX_SHAPED_LINE_BYTES).min(line.len()));
+                cur = if next > cur { next } else { line.ceil_char_boundary(cur + 1) };
+                vis += 1;
+            }
+        }
+    }
+    (phys, vis)
+}
+
+/// Monospace display columns for `s` (`\t` = 2 spaces, East Asian Wide / Emoji = 2 cols,
+/// combining / variation selectors = 0 cols, other chars = 1 col) so UTF-8 text never inflates
+/// horizontal scroll width by 2–4×.
+fn display_cols(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len() + s.bytes().filter(|&b| b == b'\t').count();
+    }
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        cols += match ch {
+            '\t' => 2,
+            '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}' | '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}' => 0,
+            '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{303E}' | '\u{3041}'..='\u{33BF}'
+            | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}'
+            | '\u{F900}'..='\u{FAFF}' | '\u{FE10}'..='\u{FE19}' | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF01}'..='\u{FF60}' | '\u{FFE0}'..='\u{FFE6}' | '\u{1F300}'..='\u{1FAFF}'
+            | '\u{20000}'..='\u{3FFFF}' => 2,
+            _ => 1,
+        };
+    }
+    cols
+}
+
 /// The open dialog, over the whole window: a scrim, and the Editor Sheet dialog.
 pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     let Some(open) = s.expanded().iter().find(|k| k.starts_with("execute-details:")).cloned() else { return Vec::new() };
@@ -151,41 +225,37 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         (String::new(), None)
     };
     let shown_out = if formatted_out.is_empty() { d.output.as_str() } else { formatted_out.as_str() };
-    let has_second_zone = d.error.is_some() || !shown_out.is_empty();
 
-    let count_lines = |t: &str| t.bytes().filter(|&b| b == b'\n').count() + 1;
-    let code_lines = count_lines(&d.code);
-    let second_lines = match &d.error {
-        Some(e) => count_lines(e),
+    let natural_rows_h = |vis_rows: usize| 2.0 * PAD_Y + vis_rows as f32 * LINE_H;
+    let (code_phys, code_vis) = line_counts(&d.code);
+    let code_natural = natural_rows_h(code_vis);
+
+    let (second_phys, second_natural) = match &d.error {
+        Some(e) => {
+            let (phys, vis) = line_counts(e);
+            (phys, Some(natural_rows_h(vis)))
+        }
         None if !shown_out.is_empty() => match Excerpt::new(shown_out) {
-            Excerpt::Whole(t) => count_lines(t),
-            Excerpt::Ends { .. } => 4,
+            Excerpt::Whole(t) => {
+                let (phys, vis) = line_counts(t);
+                (phys, Some(natural_rows_h(vis)))
+            }
+            Excerpt::Ends { first, last, .. } => {
+                let (_, vis_first) = line_counts(first);
+                let (_, vis_last) = line_counts(last);
+                (1, Some(OVERSIZED_BANNER_H + natural_rows_h(vis_first + 1 + vis_last)))
+            }
         },
-        None => 0,
+        None => (0, None),
     };
 
     // One shared gutter width across Code and Output/Error (`>= 36 pt`) so the vertical divider
     // runs in a single unbroken column from header to bottom edge.
-    let digits = code_lines.max(second_lines).to_string().len();
+    let digits = code_phys.max(second_phys).to_string().len();
     let gutter_ch = rune::text::measure("0", &[], GUTTER_FONT, None).0;
     let gutter_w = (12.0 + gutter_ch * digits.max(1) as f32).max(GUTTER_MIN_W);
 
-    // Independent per-zone scroll budgets: short zones shrink to fit while freeing height for a
-    // long sibling; when both zones are tall, they split `avail` cleanly so neither clips.
-    let natural_h = |lines: usize| 2.0 * PAD_Y + lines as f32 * LINE_H;
-    let (code_max_h, out_max_h) = if !has_second_zone {
-        ((max_dialog_h - HEADER_H - hairline).max(LINE_H + 2.0 * PAD_Y), 0.0)
-    } else {
-        let avail = (max_dialog_h - HEADER_H - 2.0 * hairline).max(2.0 * (LINE_H + 2.0 * PAD_Y));
-        let (half, cn, on) = ((avail * 0.5).floor(), natural_h(code_lines), natural_h(second_lines));
-        if cn <= half {
-            (cn, (avail - cn).min(ZONE_SOLO_CAP))
-        } else if on <= half {
-            ((avail - on).min(ZONE_SOLO_CAP), on)
-        } else {
-            (half, avail - half)
-        }
-    };
+    let (code_max_h, out_max_h) = zone_height_budget(max_dialog_h, hairline, code_natural, second_natural);
 
     let mut sheet = col()
         .key("execute-dialog")
@@ -206,34 +276,36 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
             p,
             &sp,
             ZoneSpec {
-                dialog_w: w, max_h: code_max_h, gutter_w, hairline, id: &d.id, part: "code",
-                region_label: opencode_i18n::t!("ui.tool.execute.code"), copy_text: &d.code,
-                copy_label: opencode_i18n::t!("ui.tool.execute.copyCode"), lead_glyph: None, is_error: false,
+                dialog_w: w, max_h: code_max_h, natural_h: code_natural, gutter_w, hairline,
+                id: &d.id, part: "code", region_label: opencode_i18n::t!("ui.tool.execute.code"),
+                copy_text: &d.code, copy_label: opencode_i18n::t!("ui.tool.execute.copyCode"),
+                lead_glyph: None, is_error: false,
             },
             ZoneContent::Text { raw: &d.code, lang: (d.code.len() <= MAX_SYNTAX_BYTES).then_some(("js", d.code.len())), ink: None },
         ));
 
-    if let Some(err) = &d.error {
+    if let Some((err, nat_h)) = d.error.as_ref().zip(second_natural) {
         sheet = sheet.child(el().key("zone-rule").w_full().h(hairline).fill(p.border)).child(zone(
             s,
             p,
             &sp,
             ZoneSpec {
-                dialog_w: w, max_h: out_max_h, gutter_w, hairline, id: &d.id, part: "error",
-                region_label: opencode_i18n::t!("ui.tool.execute.error"), copy_text: err,
-                copy_label: opencode_i18n::t!("ui.toolErrorCard.copyError"), lead_glyph: Some("!"), is_error: true,
+                dialog_w: w, max_h: out_max_h, natural_h: nat_h, gutter_w, hairline,
+                id: &d.id, part: "error", region_label: opencode_i18n::t!("ui.tool.execute.error"),
+                copy_text: err, copy_label: opencode_i18n::t!("ui.toolErrorCard.copyError"),
+                lead_glyph: Some("!"), is_error: true,
             },
             ZoneContent::Text { raw: err, lang: None, ink: Some(p.danger) },
         ));
-    } else if !shown_out.is_empty() {
+    } else if let Some(nat_h) = second_natural {
         let content = match Excerpt::new(shown_out) {
             Excerpt::Whole(whole) => {
-                let short_scalar = json_bytes.is_none() && second_lines <= 2 && whole.len() <= 64;
+                let short_scalar = json_bytes.is_none() && second_phys <= 2 && whole.len() <= 64;
                 let lang = json_bytes.filter(|&n| n <= MAX_SYNTAX_BYTES).map(|n| ("json", n));
                 ZoneContent::Text { raw: whole, lang, ink: short_scalar.then_some(p.term_fg) }
             }
             Excerpt::Ends { first, last, bytes } => ZoneContent::Oversized {
-                session: session.to_owned(), call_id: id.to_owned(), preview: format!("{first}\n…\n{last}"), bytes,
+                session: session.to_owned(), call_id: id.to_owned(), first: first.to_owned(), last: last.to_owned(), bytes,
             },
         };
         sheet = sheet.child(el().key("zone-rule").w_full().h(hairline).fill(p.border)).child(zone(
@@ -241,9 +313,10 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
             p,
             &sp,
             ZoneSpec {
-                dialog_w: w, max_h: out_max_h, gutter_w, hairline, id: &d.id, part: "output",
-                region_label: opencode_i18n::t!("ui.tool.execute.output"), copy_text: shown_out,
-                copy_label: opencode_i18n::t!("ui.tool.execute.copyOutput"), lead_glyph: Some("→"), is_error: false,
+                dialog_w: w, max_h: out_max_h, natural_h: nat_h, gutter_w, hairline,
+                id: &d.id, part: "output", region_label: opencode_i18n::t!("ui.tool.execute.output"),
+                copy_text: shown_out, copy_label: opencode_i18n::t!("ui.tool.execute.copyOutput"),
+                lead_glyph: Some("→"), is_error: false,
             },
             content,
         ));
@@ -292,6 +365,7 @@ fn build_header<S: TimelineHost>(p: &Pal, sp: &SheetPal, d: &Details, close: imp
 struct ZoneSpec<'a> {
     dialog_w: f32,
     max_h: f32,
+    natural_h: f32,
     gutter_w: f32,
     hairline: f32,
     id: &'a str,
@@ -305,7 +379,7 @@ struct ZoneSpec<'a> {
 
 enum ZoneContent<'a> {
     Text { raw: &'a str, lang: Option<(&'static str, usize)>, ink: Option<Color> },
-    Oversized { session: String, call_id: String, preview: String, bytes: usize },
+    Oversized { session: String, call_id: String, first: String, last: String, bytes: usize },
 }
 
 fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, content: ZoneContent<'_>) -> El {
@@ -318,6 +392,10 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
         rail_bg, rail_rule, num_ink, lead_glyph: spec.lead_glyph,
     };
 
+    let overflows_y = spec.natural_h - spec.max_h > 0.5;
+    let copy_right = if overflows_y { BAR_GUTTER + 2.0 } else { 7.0 };
+    let bg_right = if overflows_y { -(copy_right - BAR_GUTTER) } else { -copy_right };
+
     let copy_key = format!("copy-execute-{}-{}", spec.id, spec.part);
     let done = crate::copied::is_copied(s, &copy_key);
     let tip = if done { opencode_i18n::t!("ui.message.copied") } else { spec.copy_label };
@@ -326,26 +404,37 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
         .key("rail-bg").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(spec.gutter_w).fill(rail_bg).inert()
         .child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(spec.hairline).fill(rail_rule).inert());
 
-    let scroll_body = match content {
-        ZoneContent::Text { raw, lang, ink } => build_lines::<S>(p, raw, lang, ink, layout),
-        ZoneContent::Oversized { session, call_id, preview, bytes } => build_oversized::<S>(p, &session, &call_id, &preview, bytes, layout),
+    let (top_banner, scroll_body, viewport_max_h, overflows_x, allow_triple) = match content {
+        ZoneContent::Text { raw, lang, ink } => {
+            let (rows, min_w) = build_lines::<S>(p, raw, lang, ink, layout);
+            (None, rows, spec.max_h, min_w - spec.dialog_w > 0.5, true)
+        }
+        ZoneContent::Oversized { session, call_id, first, last, bytes } => {
+            let banner = oversized_banner::<S>(p, &session, &call_id, bytes, layout);
+            let (rows, min_w) = build_oversized_preview(p, &first, &last, layout);
+            let vp_h = (spec.max_h - OVERSIZED_BANNER_H).max(LINE_H + 2.0 * PAD_Y);
+            (Some(banner), rows, vp_h, min_w - spec.dialog_w > 0.5, false)
+        }
     };
 
-    let viewport = col()
-        .w_full().max_h(spec.max_h).shrink().min_h(0.0)
-        .focusable(true).tab_index(-1).no_focus_ring().role("region").label_static(spec.region_label)
-        .on_any_press({
-            let (copy_key, copied) = (copy_key.clone(), spec.copy_text.to_owned());
-            move |s: &mut S, btn, pe, tx| {
-                let inside = (0.0..=pe.w).contains(&pe.x) && (0.0..=pe.h).contains(&pe.y);
-                let on_copy_btn = pe.x >= pe.w - 33.0 && pe.y <= 32.0;
-                if !inside || on_copy_btn {
-                    tx.live_only();
-                    return;
-                }
-                crate::copied::observe_zone_press(s, &copy_key, btn, [pe.window_x, pe.window_y], &copied, tx);
+    let mut viewport = col()
+        .w_full().max_h(viewport_max_h).shrink().min_h(0.0)
+        .focusable(true).tab_index(-1).no_focus_ring().role("region").label_static(spec.region_label);
+
+    if allow_triple {
+        let (copy_key, copied) = (copy_key.clone(), spec.copy_text.to_owned());
+        viewport = viewport.on_any_press(move |s: &mut S, btn, pe, tx| {
+            let inside = (0.0..=pe.w).contains(&pe.x) && (0.0..=pe.h).contains(&pe.y);
+            let on_copy_btn = pe.x >= pe.w - (copy_right + 26.0) && pe.y <= 32.0;
+            let on_v_bar = overflows_y && pe.x >= pe.w - BAR_GUTTER;
+            let on_h_bar = overflows_x && pe.y >= pe.h - BAR_GUTTER;
+            if !inside || on_copy_btn || on_v_bar || on_h_bar {
+                tx.live_only();
+                return;
             }
+            crate::copied::observe_zone_press(s, &copy_key, btn, [pe.window_x, pe.window_y], &copied, tx);
         });
+    }
 
     let scroll_key = format!("execute-scroll-{}-{}", spec.id, spec.part);
     let scrolled = scroller(scroll_key).scroll_xy().bar(Bar::Styled(native_bar(p))).build::<S>(p, viewport, scroll_body);
@@ -365,16 +454,21 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
         .child(crate::copied::glyph(s, &copy_key, 14.0, if done { p.success } else { p.icon_muted }));
 
     let backdrop = el()
-        .key("copy-bg").pin(Some(-28.0), Some(-6.0), Some(-7.0), Some(-6.0))
+        .key("copy-bg").pin(Some(-28.0), Some(-6.0), Some(bg_right), Some(-6.0))
         .clip_fade_linear(28.0, 0.0, 0.0, 6.0).inert()
         .child(el().w_full().h_full().fill(band_bg));
     let idle = if done || hover_none() { 1.0 } else { 0.0 };
-    let copy_holder = el().key("copy-holder").size(24.0, 24.0).pin(None, Some(6.0), Some(7.0), None).group_opacity(idle, 1.0).child(backdrop).child(button);
+    let copy_holder = el()
+        .key("copy-holder").size(24.0, 24.0).pin(None, Some(6.0), Some(copy_right), None)
+        .group_opacity(idle, 1.0).child(backdrop).child(button);
 
     col()
         .key(spec.part).dir(Direction::Ltr).w_full().fill(band_bg)
         .hover_group_focus().hover_motion(HOVER_FADE, HOVER_FADE)
-        .child(rail_underlay).child(scrolled).child(copy_holder)
+        .child(rail_underlay)
+        .children(top_banner)
+        .child(scrolled)
+        .child(copy_holder)
 }
 
 #[derive(Clone, Copy)]
@@ -388,105 +482,173 @@ struct LineLayout {
     lead_glyph: Option<&'static str>,
 }
 
-fn gutter_cell(layout: LineLayout, n: usize) -> El {
-    let mark: Cow<'static, str> = match (n, layout.lead_glyph) {
-        (0, Some(g)) => Cow::Borrowed(g),
-        _ => Cow::Owned((n + 1).to_string()),
-    };
-    let label = align_baseline(text(mark.into_owned()).font(GUTTER_FONT).color(layout.num_ink), CODE_FONT, GUTTER_FONT);
-    row()
-        .key("g").w(layout.gutter_w).h(LINE_H).pr(8.0).justify_end().center_y()
-        .fill(layout.rail_bg).sticky_left(0.0).child(label)
-        .child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(layout.hairline).fill(layout.rail_rule).inert())
+#[derive(Clone, Copy)]
+enum GutterMark {
+    Glyph(&'static str),
+    Number(usize),
+    Blank,
 }
 
-fn shape_line(
+#[derive(Clone, Copy)]
+struct VisualRow {
+    start: usize,
+    end: usize,
+    mark: GutterMark,
+}
+
+fn expand_visual_rows(raw: &str, lead_glyph: Option<&'static str>) -> (Vec<VisualRow>, usize) {
+    let mut rows = Vec::new();
+    let (mut max_cols, mut at) = (0usize, 0usize);
+    for (phys_idx, line) in raw.split('\n').enumerate() {
+        let line_end = at + line.len();
+        let first_mark = match (phys_idx, lead_glyph) {
+            (0, Some(g)) => GutterMark::Glyph(g),
+            _ => GutterMark::Number(phys_idx + 1),
+        };
+        if line.len() <= MAX_SHAPED_LINE_BYTES {
+            max_cols = max_cols.max(display_cols(line));
+            rows.push(VisualRow { start: at, end: line_end, mark: first_mark });
+        } else {
+            let mut cur = 0usize;
+            while cur < line.len() {
+                let next = line.floor_char_boundary((cur + MAX_SHAPED_LINE_BYTES).min(line.len()));
+                let cut = if next > cur { next } else { line.ceil_char_boundary(cur + 1) };
+                let chunk = &line[cur..cut];
+                max_cols = max_cols.max(display_cols(chunk));
+                let mark = if cur == 0 { first_mark } else { GutterMark::Glyph("↪") };
+                rows.push(VisualRow { start: at + cur, end: at + cut, mark });
+                cur = cut;
+            }
+        }
+        at = line_end + 1;
+    }
+    (rows, max_cols)
+}
+
+fn gutter_cell(layout: LineLayout, mark: GutterMark) -> El {
+    let label_str: Option<Cow<'static, str>> = match mark {
+        GutterMark::Glyph(g) => Some(Cow::Borrowed(g)),
+        GutterMark::Number(n) => Some(Cow::Owned(n.to_string())),
+        GutterMark::Blank => None,
+    };
+    let mut cell = row()
+        .key("g").w(layout.gutter_w).h(LINE_H).pr(8.0).justify_end().center_y()
+        .fill(layout.rail_bg).sticky_left(0.0);
+    if let Some(s) = label_str {
+        cell = cell.child(align_baseline(text(s.into_owned()).font(GUTTER_FONT).color(layout.num_ink), CODE_FONT, GUTTER_FONT));
+    }
+    cell.child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(layout.hairline).fill(layout.rail_rule).inert())
+}
+
+fn shape_visual_row(
     p: &Pal,
-    raw_line: &str,
-    range: std::ops::Range<usize>,
+    raw: &str,
+    vrow: VisualRow,
     paint: Option<(&Side, &rune_kit::syntax::SyntaxTheme, usize)>,
     ink: Option<Color>,
     layout: LineLayout,
-    n: usize,
+    idx: usize,
 ) -> El {
-    let clipped = raw_line.len() > MAX_SHAPED_LINE_BYTES;
-    let slice = if clipped { &raw_line[..raw_line.floor_char_boundary(MAX_SHAPED_LINE_BYTES)] } else { raw_line };
+    let slice = &raw[vrow.start..vrow.end];
     let spans: Vec<Span> = match (ink, paint) {
-        (None, Some((side, theme, limit))) if range.start < limit => {
-            theme.spans(&side.within(range.start..(range.start + slice.len()).min(limit)), 0)
+        (None, Some((side, theme, limit))) if vrow.start < limit => {
+            theme.spans(&side.within(vrow.start..vrow.end.min(limit)), 0)
         }
         _ => Vec::new(),
     };
-    let (mut shown, spans) = expand_tabs(slice, spans);
-    if clipped {
-        shown.push('…');
-    }
+    let (shown, spans) = expand_tabs(slice, spans);
     let base_ink = ink.unwrap_or(p.syntax.parameter);
     row()
-        .key(format!("l-{n}")).h(LINE_H).items_start()
-        .child(gutter_cell(layout, n))
+        .key(format!("l-{idx}")).h(LINE_H).items_start()
+        .child(gutter_cell(layout, vrow.mark))
         .child(row().key("c").h(LINE_H).pl(CODE_PL).pr(CODE_PR).center_y().child(readable(p, text(shown).font(CODE_FONT).color(base_ink).spans(spans).nowrap())))
 }
 
-fn build_lines<S: TimelineHost>(p: &Pal, raw: &str, lang: Option<(&'static str, usize)>, ink: Option<Color>, layout: LineLayout) -> El {
+fn build_lines<S: TimelineHost>(
+    p: &Pal,
+    raw: &str,
+    lang: Option<(&'static str, usize)>,
+    ink: Option<Color>,
+    layout: LineLayout,
+) -> (El, f32) {
     let theme = syntax(p);
     let paint = lang.map(|(l, limit)| {
         let prefix = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
         (Side(rune_kit::syntax::highlight(Some(l), prefix)), limit)
     });
 
-    let mut offsets: Vec<(usize, usize)> = Vec::new();
-    let (mut max_cols, mut at) = (0usize, 0usize);
-    for line in raw.split('\n') {
-        let end = at + line.len();
-        offsets.push((at, end));
-        max_cols = max_cols.max(line.len().min(MAX_SHAPED_LINE_BYTES) + line.bytes().filter(|&b| b == b'\t').count());
-        at = end + 1;
-    }
-
+    let (vrows, max_cols) = expand_visual_rows(raw, layout.lead_glyph);
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * max_cols as f32 + CODE_PR);
     let list = col().key("rows").dir(Direction::Ltr).min_w(min_w).py(PAD_Y).selection_group(true);
 
-    if offsets.len() <= VIRTUAL_LINES {
+    if vrows.len() <= VIRTUAL_LINES {
         let mut list = list;
         let paint_ref = paint.as_ref().map(|(side, limit)| (side, &theme, *limit));
-        for (n, &(start, end)) in offsets.iter().enumerate() {
-            list = list.child(shape_line(p, &raw[start..end], start..end, paint_ref, ink, layout, n));
+        for (idx, &vrow) in vrows.iter().enumerate() {
+            list = list.child(shape_visual_row(p, raw, vrow, paint_ref, ink, layout, idx));
         }
-        return list;
+        return (list, min_w);
     }
 
-    let (count, raw_rc, offsets, pal) = (offsets.len(), Rc::<str>::from(raw), Rc::new(offsets), *p);
+    let (count, raw_rc, vrows, pal) = (vrows.len(), Rc::<str>::from(raw), Rc::new(vrows), *p);
     let version = (raw.len(), count, pal.theme, pal.generation, pal.dark, ink.is_some());
-    list.growth(GrowthSpec::default())
-        .virtual_rows(count, LINE_H, move |_: &S, n| Cow::Owned(format!("l-{n}")), move |_: &S, n| {
-            let (start, end) = offsets[n];
+    let el = list
+        .growth(GrowthSpec::default())
+        .virtual_rows(count, LINE_H, move |_: &S, idx| Cow::Owned(format!("l-{idx}")), move |_: &S, idx| {
             let paint_ref = paint.as_ref().map(|(side, limit)| (side, &theme, *limit));
-            shape_line(&pal, &raw_rc[start..end], start..end, paint_ref, ink, layout, n)
+            shape_visual_row(&pal, &raw_rc, vrows[idx], paint_ref, ink, layout, idx)
         })
-        .virtual_rows_version(version)
+        .virtual_rows_version(version);
+    (el, min_w)
 }
 
-fn build_oversized<S: TimelineHost>(p: &Pal, session: &str, call_id: &str, preview: &str, bytes: usize, layout: LineLayout) -> El {
+fn oversized_banner<S: TimelineHost>(p: &Pal, session: &str, call_id: &str, bytes: usize, layout: LineLayout) -> El {
     let (session, call_id) = (session.to_owned(), call_id.to_owned());
     let save = opencode_i18n::t!("rune.scale.save");
     let notice = opencode_i18n::t!("rune.scale.tooLarge", size = format!("{} B", opencode_i18n::integer(bytes as i64)));
-    let banner = row()
-        .key("oversized-banner").gap(8.0).pl(layout.gutter_w + CODE_PL).pr(CODE_PR).pb(4.0).center_y()
+    row()
+        .key("oversized-banner").w_full().h(OVERSIZED_BANNER_H).gap(8.0)
+        .pl(layout.gutter_w + CODE_PL).pr(CODE_PR + 24.0).pt(4.0).center_y()
         .child(text(notice).font(UI).color(p.muted))
         .child(
             row()
                 .key("save-raw").role("button").focusable(true).focus_default(p).label_static(save)
-                .px(8.0).min_h(24.0).center().radius(5.0).fill(p.layer2).hover(p.hover)
+                .px(8.0).min_h(22.0).center().radius(5.0).fill(p.layer2).hover(p.hover)
                 .on_press_tx(move |s: &mut S, tx| s.save_tool_output(&session, &call_id, tx))
                 .child(text(save).font(UI_MED).color(p.text)),
-        );
-    let mut rows = col().key("rows").dir(Direction::Ltr).min_w(layout.dialog_w).py(PAD_Y).child(banner);
-    for (n, line) in preview.split('\n').enumerate() {
-        rows = rows.child(shape_line(p, line, 0..line.len(), None, None, layout, n));
+        )
+}
+
+fn build_oversized_preview(p: &Pal, first: &str, last: &str, layout: LineLayout) -> (El, f32) {
+    let (first_rows, c1) = expand_visual_rows(first, layout.lead_glyph);
+    let (mut last_rows, c2) = expand_visual_rows(last, None);
+    for (i, r) in last_rows.iter_mut().enumerate() {
+        r.mark = if i == 0 { GutterMark::Blank } else { GutterMark::Glyph("↪") };
     }
-    rows
+    let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
+    let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * c1.max(c2).max(1) as f32 + CODE_PR);
+    let mut rows = col().key("rows").dir(Direction::Ltr).min_w(min_w).py(PAD_Y).selection_group(true);
+    let mut idx = 0usize;
+    for r in first_rows {
+        rows = rows.child(shape_visual_row(p, first, r, None, None, layout, idx));
+        idx += 1;
+    }
+    rows = rows.child(shape_visual_row(
+        p,
+        "…",
+        VisualRow { start: 0, end: "…".len(), mark: GutterMark::Glyph("⋮") },
+        None,
+        Some(p.faint),
+        layout,
+        idx,
+    ));
+    idx += 1;
+    for r in last_rows {
+        rows = rows.child(shape_visual_row(p, last, r, None, None, layout, idx));
+        idx += 1;
+    }
+    (rows, min_w)
 }
 
 /// Pretty-prints compact JSON results from Code Mode `execute` output while preserving any
