@@ -181,7 +181,10 @@ impl App {
         if marks.busy {
             return Some(TabStatus::Busy);
         }
-        if self.route == Route::here(id.to_owned()) && !crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), id) {
+        let here = crate::servers::runtime::active(self);
+        if matches!(&*self.route, Route::Session { server, id: open } if server == here && open == id)
+            && !crate::session_menu::unread::manual(self, here, id)
+        {
             return None;
         }
         if marks.attention {
@@ -198,7 +201,7 @@ impl App {
         let here = crate::servers::runtime::active(self);
         self.tabs
             .iter()
-            .position(|t| t.uid() == key)
+            .position(|t| t.uid_eq(key))
             .or_else(|| self.tabs.iter().position(|t| t.id == key && (t.is_draft() || t.server == *here)))
             .or_else(|| self.tabs.iter().position(|t| t.id == key))
     }
@@ -664,6 +667,16 @@ impl App {
                 }
                 Some(tabs::session_uid(server, self.root_of(id)))
             }
+            (Route::Session { id, server }, NavSurface::NewNavSessions) if !self.settings_open() => {
+                let target = if self.settings.new_navigation.subagents
+                    && !self.session(id).is_some_and(|i| crate::view::is_automation(&i.title))
+                {
+                    id.as_str()
+                } else {
+                    self.root_of(id)
+                };
+                Some(tabs::session_uid(server, target))
+            }
             (
                 Route::Session { id, server },
                 NavSurface::Inbox
@@ -671,7 +684,6 @@ impl App {
                 | NavSurface::ConsolidatedList
                 | NavSurface::ConsolidatedSections
                 | NavSurface::ConsolidatedTabs
-                | NavSurface::NewNavSessions
                 | NavSurface::NewNavTabs,
             ) if !self.settings_open() => Some(tabs::session_uid(server, self.root_of(id))),
             _ => self.current_tab(),
@@ -695,7 +707,7 @@ impl App {
         self.sessions
             .iter()
             .chain(self.inbox_archived())
-            .find(|s| tabs::session_uid(here, &s.id) == uid)
+            .find(|s| tabs::session_uid_eq(here, &s.id, uid))
             .map(|s| (here.clone(), s.id.clone()))
     }
 
@@ -727,8 +739,10 @@ impl App {
             self.nav_select(&id, tx);
             // A numbered pick scrolls the inbox's row into view; stepping doesn't (`inbox.tsx`
             // `navigate(key, reveal)`, `tab-strip.tsx` `createSessionRowNavigation`).
-            if self.nav_surface() == NavSurface::Inbox {
-                crate::view::inbox::reveal(self, &id, tx);
+            match self.nav_surface() {
+                NavSurface::Inbox => crate::view::inbox::reveal(self, &id, tx),
+                NavSurface::NewNavSessions => crate::shell::navigation::list::reveal(self, &id, tx),
+                _ => {}
             }
         }
     }

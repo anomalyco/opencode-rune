@@ -9,6 +9,9 @@ pub mod hide;
 pub mod layout_editor;
 pub mod list;
 pub mod migrate;
+pub mod model;
+mod row;
+pub mod source;
 pub mod tabs;
 pub mod view_model;
 
@@ -47,9 +50,11 @@ struct NavCacheStamp {
     new_worktree: CellVer,
     draft_composer: Option<[CellVer; 3]>,
     servers_ver: u64,
+    servers_health_ver: u64,
     sidecar_stamp: u64,
     plugin_servers_ver: u64,
     home_store_ver: u64,
+    project_sandboxes_ver: u64,
     prefs_gen: u64,
     unread_gen: u64,
     now_min: i64,
@@ -57,7 +62,20 @@ struct NavCacheStamp {
     locale: &'static str,
 }
 
-type NavCached = (NavCacheStamp, std::rc::Rc<view_model::ViewInput>, std::rc::Rc<view_model::ListView>);
+type NavCached = (
+    NavCacheStamp,
+    opencode_feature_settings::new_navigation::NavigationSettings,
+    std::rc::Rc<view_model::ViewInput>,
+    std::rc::Rc<view_model::ListView>,
+);
+
+/// Post-scroll focus target queued by `Home` / `End` on an unbuilt virtual row.
+#[derive(Default)]
+pub(crate) enum DeferredFocus {
+    #[default]
+    Idle,
+    Row(String),
+}
 
 #[derive(Default)]
 pub struct NavState {
@@ -67,6 +85,8 @@ pub struct NavState {
     pub filters: view_model::Filters,
     pub layout_editor: Option<RowLayout>,
     pub last_auto_archive: f64,
+    pub(crate) session_cache: std::cell::RefCell<source::SessionCache>,
+    pub(crate) deferred_focus: std::cell::RefCell<DeferredFocus>,
     view_cache: std::cell::RefCell<Option<NavCached>>,
 }
 
@@ -76,6 +96,27 @@ pub(crate) fn state(s: &App) -> &NavState {
 
 pub(crate) fn state_mut(s: &mut App) -> &mut NavState {
     s.kernel.slots.get_mut(&NEW_NAV)
+}
+
+fn focus_in_panes(tx: &rune::Tx) -> bool {
+    tx.focused().is_none_or(|f| {
+        f == "nav-sessions-panes"
+            || f.starts_with("nav-row-")
+            || f.starts_with("nav-draft-")
+            || f.starts_with("nav-sec-hdr-")
+            || f.starts_with("nav-more-")
+    })
+}
+
+/// Cancels any pending `DeferredFocus` in the root capture-phase preview before native list
+/// typeahead or element key handlers can consume unrelated keys.
+pub(crate) fn note_key_preview(s: &App, ev: &rune::KeyEvent, tx: &rune::Tx) {
+    let nav_step = ev.mods == rune::Mods::default()
+        && matches!(ev.key, rune::Key::Home | rune::Key::End | rune::Key::Up | rune::Key::Down)
+        && focus_in_panes(tx);
+    if !nav_step {
+        *state(s).deferred_focus.borrow_mut() = DeferredFocus::Idle;
+    }
 }
 
 pub struct NewNavigationFeature;
@@ -96,7 +137,16 @@ impl Feature<App> for NewNavigationFeature {
                 .with_dismiss(layout_editor::close),
         );
         builder.schedule(crate::tick::stage::REACT_SHELL, "new_navigation.poll", |s, now, tx| {
-            archive::poll(s, now, tx)
+            let mut changed = false;
+            if !tx.input_waiting()
+                && let DeferredFocus::Row(key) = std::mem::take(&mut *state(s).deferred_focus.borrow_mut())
+            {
+                if focus_in_panes(tx) && !s.composer.focused && !s.settings_open() && !s.popup.is_open() {
+                    tx.focus(key, true);
+                    changed = true;
+                }
+            }
+            changed | archive::poll(s, now, tx)
         });
     }
 }
@@ -149,23 +199,38 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
         new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
         draft_composer,
         servers_ver: crate::servers::version(),
+        servers_health_ver: crate::servers::health::version(),
         sidecar_stamp: crate::servers::runtime::sidecar_stamp(),
         plugin_servers_ver: crate::plugin_host::server_sources::version(),
         home_store_ver: crate::projects::home::store_version(),
+        project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
         prefs_gen: crate::session_menu::preferences::current_generation(),
         unread_gen: crate::session_menu::unread::current_generation(),
         now_min,
         settings_open,
         locale: opencode_i18n::locale().id(),
     };
-    let mut cache = nav_state.view_cache.borrow_mut();
-    if let Some((prev, input, list)) = cache.as_ref()
-        && *prev == stamp
     {
-        return (std::rc::Rc::clone(input), std::rc::Rc::clone(list));
+        let cache = nav_state.view_cache.borrow();
+        if let Some((prev, _, input, list)) = cache.as_ref()
+            && *prev == stamp
+        {
+            return (std::rc::Rc::clone(input), std::rc::Rc::clone(list));
+        }
     }
     let input = std::rc::Rc::new(view_model::collect_input(s));
-    let list = std::rc::Rc::new(view_model::project(&input, &s.settings.new_navigation));
-    *cache = Some((stamp, std::rc::Rc::clone(&input), std::rc::Rc::clone(&list)));
+    let nav_settings = &s.settings.new_navigation;
+    {
+        let mut cache = nav_state.view_cache.borrow_mut();
+        if let Some((prev_stamp, prev_settings, prev_input, prev_list)) = cache.as_mut()
+            && prev_settings == nav_settings
+            && prev_input.same_as(&input)
+        {
+            *prev_stamp = stamp;
+            return (std::rc::Rc::clone(prev_input), std::rc::Rc::clone(prev_list));
+        }
+    }
+    let list = std::rc::Rc::new(view_model::project(&input, nav_settings));
+    *nav_state.view_cache.borrow_mut() = Some((stamp, nav_settings.clone(), std::rc::Rc::clone(&input), std::rc::Rc::clone(&list)));
     (input, list)
 }

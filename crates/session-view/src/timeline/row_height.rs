@@ -6,12 +6,29 @@ use opencode_kit::model::{Message, Part, Transcript};
 use crate::{TimelineHost, palette::Pal};
 use super::{RowContent, RowSpec};
 
-pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal) -> u64 {
+pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, id: &str) -> u64 {
+    let max_w = crate::style::content_w();
+    // Track the host frame even while this tab's scroll is mounted. A lazy fallback drops
+    // that layout dependency until remount and causes extra region/layout passes on switches.
+    // Keep the actual viewport width in the seed key so narrower panes still invalidate it.
+    let frame_w = s.timeline_frame().and_then(|k| rune::memo::layout_with(k, |r| r[2]));
+    let viewport_w = rune::memo::layout_with(&format!("scroll-{id}"), |r| r[2]).or(frame_w);
+    let col_w = viewport_w.map(|w| (w - crate::style::sides()).clamp(0.0, max_w));
     let mut h = DefaultHasher::new();
-    (s.transcript_source_id(), s.content_width().to_bits(), crate::style::content_w().to_bits(),
-        crate::scroller::device_scale().to_bits(), p.generation, p.readable,
-        opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
-        s.timeline_detail(), s.wrap_code_blocks()).hash(&mut h);
+    (
+        s.transcript_source_id(),
+        s.content_width().to_bits(),
+        max_w.to_bits(),
+        col_w.map(f32::to_bits),
+        crate::scroller::device_scale().to_bits(),
+        p.generation,
+        p.readable,
+        opencode_ui::readability::stamp(),
+        opencode_i18n::locale().id(),
+        s.timeline_detail(),
+        s.wrap_code_blocks(),
+    )
+        .hash(&mut h);
     for (key, value) in &s.knobs().values { (key, value.to_bits()).hash(&mut h); }
     h.finish()
 }

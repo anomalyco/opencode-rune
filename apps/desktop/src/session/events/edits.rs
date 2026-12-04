@@ -1,7 +1,7 @@
 //! Per-session transcript edit ledger so interleaved subagent and background streams never
 //! collapse `transcript_changed_from` to `None` (`from = 0`) or rebuild an unrelated timeline.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +112,26 @@ struct MapEditSpan {
     session: String,
 }
 
+type CellStamp = (u32, u64);
+
+struct LastStampMemo {
+    shown: String,
+    transcripts: CellStamp,
+    sessions: CellStamp,
+    running: CellStamp,
+    out: (u32, u64, u64),
+}
+
+#[derive(Default)]
+struct ChildStampCache {
+    /// Cached confirmed loaded descendant IDs for `(shown, keys_epoch, sessions_stamp)`.
+    family: Option<(String, u64, CellStamp, Vec<String>)>,
+    /// Per-child `(own_version, is_running, summary_hash)`.
+    per_child: HashMap<String, (u64, bool, u64)>,
+    /// Fast whole-call memo when `(shown, transcripts_stamp, sessions_stamp, running_stamp)` is unchanged.
+    last: Option<LastStampMemo>,
+}
+
 /// Per-session edit ledger over `App::transcripts`. Unaccounted writes (stories, local echoes,
 /// bulk clears, server swaps) advance `Tracked::version(map)` past `accounted_to`, automatically
 /// rolling into a fresh globally unique epoch without manual bookkeeping at cold call sites.
@@ -124,12 +144,15 @@ pub(crate) struct TranscriptEdits {
     base_epoch: u64,
     /// Monotonic epoch returned for absent/removed session IDs without retaining tombstones.
     absent_epoch: u64,
+    /// Monotonic epoch rotated whenever keys are inserted into, removed from, or reset in `transcripts`.
+    keys_epoch: u64,
     /// Memoizes `(cell, map_ver, base_ep, absent_ep)` across read-only calls after an unaccounted write.
     unaccounted: Cell<(u32, u64, u64, u64)>,
     map_covered_from: u64,
     last_write_ver: u64,
     sessions: HashMap<String, SessionEditLog>,
     map_ring: VecDeque<MapEditSpan>,
+    stamp_cache: RefCell<ChildStampCache>,
 }
 
 impl TranscriptEdits {
@@ -139,9 +162,11 @@ impl TranscriptEdits {
             if uc == cell && uv == before && ubase != 0 && uabs != 0 {
                 self.base_epoch = ubase;
                 self.absent_epoch = uabs;
+                self.keys_epoch = ubase;
             } else {
                 self.base_epoch = next_epoch();
                 self.absent_epoch = next_epoch();
+                self.keys_epoch = next_epoch();
             }
             self.cell = cell;
             self.map_covered_from = before;
@@ -168,32 +193,56 @@ impl TranscriptEdits {
         self.map_ring.push_back(MapEditSpan { to_ver: ver, session: id.to_owned() });
     }
 
-    pub(crate) fn get_mut<'a>(
+    /// Mutates an existing loaded transcript `id`, atomically recording its earliest modified
+    /// message index when `f` returns `Some(at)`. Does not touch `map` when `id` is absent.
+    pub(crate) fn edit<R>(
         &mut self,
-        map: &'a mut rune::Tracked<HashMap<String, Transcript>>,
+        map: &mut rune::Tracked<HashMap<String, Transcript>>,
         id: &str,
-    ) -> Option<&'a mut Transcript> {
+        f: impl FnOnce(&mut Transcript) -> (Option<usize>, R),
+    ) -> Option<R> {
+        if !rune::Tracked::untracked(map).contains_key(id) {
+            return None;
+        }
         let (cell, before) = (rune::Tracked::id(map), rune::Tracked::version(map));
         let rows = &mut **map;
         self.sync_before_write(cell, before);
-        rows.get_mut(id)
+        let t = rows.get_mut(id)?;
+        let (dirty, out) = f(t);
+        if let Some(at) = dirty {
+            self.touched(id, at);
+        }
+        Some(out)
     }
 
-    pub(crate) fn get_or_insert_mut<'a>(
+    /// Mutates or inserts transcript `id` (`f` receives `(transcript, is_first_insert)`),
+    /// atomically recording `0` on fresh insert or `at` when `f` returns `Some(at)`.
+    pub(crate) fn edit_or_insert<R>(
         &mut self,
-        map: &'a mut rune::Tracked<HashMap<String, Transcript>>,
+        map: &mut rune::Tracked<HashMap<String, Transcript>>,
         id: &str,
-    ) -> &'a mut Transcript {
+        f: impl FnOnce(&mut Transcript, bool) -> (Option<usize>, R),
+    ) -> R {
         let (cell, before) = (rune::Tracked::id(map), rune::Tracked::version(map));
         let rows = &mut **map;
         self.sync_before_write(cell, before);
-        if !rows.contains_key(id) {
+        let first = !rows.contains_key(id);
+        if first {
             // A newly inserted or reopened session gets its own non-reusable epoch with
             // `prev_base: None` so prior versions from before a tab close never match.
+            self.keys_epoch = next_epoch();
             self.sessions.insert(id.to_owned(), SessionEditLog::new(None));
         }
-        rows.entry(id.to_owned())
-            .or_insert_with(|| Transcript { session: id.to_owned(), messages: Vec::new() })
+        let t = rows
+            .entry(id.to_owned())
+            .or_insert_with(|| Transcript { session: id.to_owned(), messages: Vec::new() });
+        let (dirty, out) = f(t, first);
+        if first {
+            self.touched(id, 0);
+        } else if let Some(at) = dirty {
+            self.touched(id, at);
+        }
+        out
     }
 
     pub(crate) fn remove(
@@ -209,15 +258,16 @@ impl TranscriptEdits {
         if removed {
             // Keep `base_epoch` untouched so every other open/loaded session retains warm caches;
             // rotate only `absent_epoch` for removed sessions (and if `id` ever reopens,
-            // `get_or_insert_mut` assigns a brand-new `next_epoch()`), while recording `id` in
+            // `edit_or_insert` assigns a brand-new `next_epoch()`), while recording `id` in
             // `map_ring` for `Sessions.Changed` watchers.
             self.absent_epoch = next_epoch();
+            self.keys_epoch = next_epoch();
             self.record_map_edit(id);
         }
     }
 
     /// Records that the preceding accounted write mutated `id` starting at message `at`.
-    pub(crate) fn touched(&mut self, id: &str, at: usize) {
+    fn touched(&mut self, id: &str, at: usize) {
         let base_ver = pack_version(self.base_epoch, 0);
         let ok = match self.sessions.get_mut(id) {
             Some(log) => log.note(at),
@@ -231,6 +281,7 @@ impl TranscriptEdits {
         if !ok {
             self.base_epoch = next_epoch();
             self.absent_epoch = next_epoch();
+            self.keys_epoch = next_epoch();
             self.map_covered_from = self.accounted_to;
             self.sessions.clear();
             self.map_ring.clear();
@@ -308,11 +359,51 @@ impl TranscriptEdits {
     }
 }
 
+impl TranscriptEdits {
+    fn keys_epoch(&self, cell: u32, now: u64) -> u64 {
+        if self.base_epoch != 0 && cell == self.cell && now == self.accounted_to {
+            self.keys_epoch
+        } else {
+            let (uc, uv, ubase, uabs) = self.unaccounted.get();
+            if uc == cell && uv == now && ubase != 0 && uabs != 0 {
+                ubase
+            } else {
+                let fresh = (next_epoch(), next_epoch());
+                self.unaccounted.set((cell, now, fresh.0, fresh.1));
+                fresh.0
+            }
+        }
+    }
+}
+
 fn first_line_trimmed(text: &str) -> Option<&str> {
     text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(|l| l.trim_start_matches(['#', '*', '-', ' ']))
+}
+
+fn hash_child_transcript(cid: &str, ct: &Transcript, is_running: bool) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    cid.hash(&mut h);
+    ct.messages.len().hash(&mut h);
+    for m in &ct.messages {
+        let Message::Assistant(a) = m else { continue };
+        (&a.id, a.created, a.completed, a.error.is_some(), a.failure.is_some(), a.parts.len()).hash(&mut h);
+        let settle_text = !is_running || a.completed.is_some();
+        for p in &a.parts {
+            match p {
+                Part::Tool { id, name, status, input, .. } => {
+                    (0u8, id.as_str(), std::mem::discriminant(status), crate::agent_rows::step_of(name, input)).hash(&mut h);
+                }
+                Part::Text { text } => {
+                    (1u8, !text.trim().is_empty(), settle_text.then(|| first_line_trimmed(text))).hash(&mut h);
+                }
+                Part::Reasoning { .. } => {}
+            }
+        }
+    }
+    h.finish()
 }
 
 impl App {
@@ -337,49 +428,69 @@ impl App {
     /// (last tool step and, once idle, first line of the child's final answer — never child
     /// text/reasoning token deltas while running).
     pub(crate) fn shown_transcript_stamp(&self, shown: &str) -> (u32, u64, u64) {
-        let cell = rune::Tracked::id(&self.transcripts);
-        let own = self.own_transcript_version(shown);
-        let running = rune::Tracked::untracked(&self.running);
-        let mut child_acc: u64 = 0;
-        for (cid, ct) in rune::Tracked::untracked(&self.transcripts) {
-            if cid == shown {
-                continue;
-            }
-            // Only include confirmed descendants of `shown`; skip evicted/archived or unrelated
-            // transcripts when `self.session(cid)` is `None` or belongs to another parent.
-            if !self.session(cid).is_some_and(|info| {
-                info.parent.as_deref() == Some(shown) || self.descends(cid, shown)
-            }) {
-                continue;
-            }
-            let is_running = running.contains(cid);
-            let mut h = std::hash::DefaultHasher::new();
-            cid.hash(&mut h);
-            ct.messages.len().hash(&mut h);
-            if let Some(a) = ct.messages.iter().rev().find_map(|m| match m {
-                Message::Assistant(a) => Some(a),
-                _ => None,
-            }) {
-                a.id.hash(&mut h);
-                a.completed.hash(&mut h);
-                a.error.is_some().hash(&mut h);
-                let tool = a.parts.iter().rev().find_map(|p| match p {
-                    Part::Tool { id, name, input, .. } => {
-                        Some((id.as_str(), crate::agent_rows::step_of(name, input)))
-                    }
-                    _ => None,
-                });
-                tool.hash(&mut h);
-                if !is_running {
-                    let line = a.parts.iter().rev().find_map(|p| match p {
-                        Part::Text { text } => first_line_trimmed(text),
-                        _ => None,
-                    });
-                    line.hash(&mut h);
-                }
-            }
-            child_acc = child_acc.wrapping_add(h.finish());
+        let t_stamp = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
+        let s_stamp = (rune::Tracked::id(&self.sessions), rune::Tracked::version(&self.sessions));
+        let r_stamp = (rune::Tracked::id(&self.running), rune::Tracked::version(&self.running));
+        let mut cache = self.transcript_edits.stamp_cache.borrow_mut();
+        if let Some(ref m) = cache.last
+            && m.shown == shown
+            && m.transcripts == t_stamp
+            && m.sessions == s_stamp
+            && m.running == r_stamp
+        {
+            return m.out;
         }
-        (cell, own, child_acc)
+        let transcripts = rune::Tracked::untracked(&self.transcripts);
+        let own = self.transcript_edits.own_version(t_stamp.0, t_stamp.1, shown, transcripts.contains_key(shown));
+        let keys_ep = self.transcript_edits.keys_epoch(t_stamp.0, t_stamp.1);
+        let family_hit = cache
+            .family
+            .as_ref()
+            .is_some_and(|(sh, ke, ss, _)| sh == shown && *ke == keys_ep && *ss == s_stamp);
+        if !family_hit {
+            let mut kids: Vec<String> = transcripts
+                .keys()
+                .filter(|cid| {
+                    cid.as_str() != shown
+                        && self.session(cid).is_some_and(|info| {
+                            info.parent.as_deref() == Some(shown) || self.descends(cid, shown)
+                        })
+                })
+                .cloned()
+                .collect();
+            kids.sort_unstable();
+            if cache.per_child.len() > transcripts.len().saturating_mul(2).saturating_add(16) {
+                cache.per_child.retain(|k, _| transcripts.contains_key(k));
+            }
+            cache.family = Some((shown.to_owned(), keys_ep, s_stamp, kids));
+        }
+        let running = rune::Tracked::untracked(&self.running);
+        let ChildStampCache { ref family, ref mut per_child, .. } = *cache;
+        let mut child_acc: u64 = 0;
+        if let Some((_, _, _, kids)) = family {
+            for cid in kids {
+                let Some(ct) = transcripts.get(cid) else { continue };
+                let c_own = self.transcript_edits.own_version(t_stamp.0, t_stamp.1, cid, true);
+                let is_running = running.contains(cid);
+                let hash = match per_child.get(cid) {
+                    Some(&(pv, pr, ph)) if pv == c_own && pr == is_running => ph,
+                    _ => {
+                        let h = hash_child_transcript(cid, ct, is_running);
+                        per_child.insert(cid.clone(), (c_own, is_running, h));
+                        h
+                    }
+                };
+                child_acc = child_acc.wrapping_add(hash);
+            }
+        }
+        let out = (t_stamp.0, own, child_acc);
+        cache.last = Some(LastStampMemo {
+            shown: shown.to_owned(),
+            transcripts: t_stamp,
+            sessions: s_stamp,
+            running: r_stamp,
+            out,
+        });
+        out
     }
 }

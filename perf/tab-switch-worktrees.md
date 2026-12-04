@@ -91,6 +91,24 @@ candidate equality before removing a duplicate.
 
 ## Attribution and limits
 
+### Integration with newer `dev`
+
+The branch subsequently integrated `29d4326e2`. PR #2441 already supplied a per-window
+shared session sweep with broader invalidation inputs, so the merge keeps that implementation
+and removes this branch's duplicate snapshot. The paired results above remain the original
+same-base experiment, not an isolated comparison against the newer `dev`.
+
+The newer viewport-width seed key initially raised this replay to 24.74 ms / 24.84 MiB
+median. A second control run reproduced the allocation increase (16.21 ms / 24.84 MiB).
+Reading the host frame eagerly alongside the scroll viewport, rather than only in the
+missing-scroll fallback, retains its layout dependency across mounts. The actual viewport
+column width stays in the key, preserving resize invalidation. With that change and no
+diagnostic printing, the final integrated replay is **7.19 ms / 6.62 MiB median**, with
+**6.05–8.29 ms** warm frames. This meets the median target, but not the original every-frame
+under-8-ms result. Raw final samples: [integrated replay](tab-switch-worktrees-merged.jsonl).
+All three required checks passed again after integration. The 1,349-worktree case above
+was measured before integration and has not been rerun on this newer base.
+
 `Runtime::key` enqueues input; actual dispatch happens inside `frame`. The profiler scopes
 `select_tab`, `poll` and plugin watchers at their real call sites. Scope triples are
 milliseconds, allocation count and allocated bytes. Scopes and Rune phases overlap
@@ -103,7 +121,8 @@ usage events, not a network SSE stream or token-by-token tool output. Image-heav
 reconnect behavior, GPU time and scrolled-up restoration were not measured here.
 
 The transcript/projection/Markdown-cache hypotheses did not explain the captured live
-sample. No transcript, Markdown, virtual-list or page-cache policy was changed for this fix.
+sample. The integrated patch also preserves a layout dependency for the newer row-height
+key; it does not change transcript, Markdown or page-cache retention policy.
 
 ## Verification
 
