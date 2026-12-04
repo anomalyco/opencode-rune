@@ -10,9 +10,11 @@
 //
 // Params (`rune_param`): 0 icon at the left end, 1 dark, 2 hover at, 3 leave at, 4 press at,
 // 5 charge at release, 6 released at, 7 arrival at, 8 busy, 9 hovered, 10 glow strength,
-// 11 flicker, 12 pill height, 13 clock on, 14 charge seconds, 16-18 cobalt glow, 20-22 ice
-// highlight (sRGB), 24-25 the icon's centre on the fx layer. Times are `Tx::clock` seconds;
-// -1e6 means never.
+// 11 flicker, 12 pill height, 13 clock on, 14 charge seconds, 15 now, 16-18 cobalt glow,
+// 20-22 ice highlight (sRGB), 24-25 the icon's centre on the fx layer. Times are `Tx::clock`
+// seconds from the pill's origin, "now" included (a `Live` the poll publishes); -1e6 means
+// never. `u_rune.time` pauses while the window idles, so it only paces the flicker and the
+// comet's spin.
 
 const TAU: f32 = 6.28318531;
 const PI: f32 = 3.14159265;
@@ -32,11 +34,15 @@ fn blend_space(rgb: vec3<f32>) -> vec3<f32> {
     return rune_srgb_to_linear(rgb);
 }
 
-// Light `k` of colour `rgb` over `acc`, premultiplied. `cover` under 1 adds light (a glow on
-// dark); higher it paints (a glow that still reads on a light pill).
+var<private> on_dark: bool;
+
+// Light `k` of colour `rgb` over `acc`, premultiplied. On dark it adds light (`cover` keeps
+// some coverage so it reads as glow); on a light pill it paints, never brighter than its
+// coverage, so no channel clips.
 fn lit(acc: vec4<f32>, rgb: vec3<f32>, k: f32, cover: f32) -> vec4<f32> {
     let kk = max(k, 0.0);
-    let src = vec4<f32>(blend_space(rgb) * kk, sat(kk * cover));
+    let a = sat(kk * cover);
+    let src = vec4<f32>(blend_space(rgb) * select(a, kk, on_dark), a);
     return src + acc * (1.0 - src.a);
 }
 
@@ -67,11 +73,12 @@ fn since(at: f32, t: f32) -> f32 {
 
 fn ig() -> Ig {
     var s: Ig;
-    let t = u_rune.time;
-    s.t = t;
+    let t = rune_param(15u);
+    s.t = u_rune.time;
     s.live = rune_param(13u) > 0.5;
     s.glyph_left = rune_param(0u) > 0.5;
     s.dark = rune_param(1u) > 0.5;
+    on_dark = s.dark;
     s.hovered = rune_param(9u) > 0.5;
     s.busy = rune_param(8u) > 0.5;
     s.power = rune_param(10u);
@@ -108,7 +115,7 @@ fn fs_pill(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let s = ig();
     let size = u_rune.size;
     let pt = in.uv * size;
-    let r = size.y * 0.5;
+    let r = max(size.y * 0.5, 1.0);
     let cx = clamp(pt.x, r, max(r, size.x - r));
     let rel = pt - vec2<f32>(cx, r);
     let d = length(rel) - r;
@@ -117,11 +124,12 @@ fn fs_pill(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let base = rune_sample(in.uv);
     let inside = sat(0.5 - d);
     let dk = s.dark;
-    let cover = select(0.6, 0.28, dk);
+    let cover = select(0.85, 0.28, dk);
     var acc = vec4<f32>(0.0);
 
     // A fine specular line just inside the top edge.
-    let band = exp(-pow((d + 0.85) / 0.5, 2.0)) * inside;
+    let bz = (d + 0.85) / 0.5;
+    let band = exp(-bz * bz) * inside;
     let top = sat(0.5 - 0.5 * n.y);
     acc = lit(acc, select(vec3<f32>(1.0), s.ice, dk), band * top * top * select(0.3, 0.2, dk), select(0.9, 0.45, dk));
     if (!s.live) { return acc + base * (1.0 - acc.a); }
@@ -130,7 +138,8 @@ fn fs_pill(in: RuneShaderIn) -> @location(0) vec4<f32> {
     if (s.hover_t >= 0.0 && s.hover_t < 1.2) {
         let along = select(size.x - pt.x, pt.x, s.glyph_left);
         let head = mix(r * 0.3, size.x + r * 0.5, ease_in_out(s.hover_t / 0.9));
-        let k = exp(-pow((along - head) / 6.0, 2.0)) * (1.0 - sat((s.hover_t - 0.8) / 0.35));
+        let hz = (along - head) / 6.0;
+        let k = exp(-hz * hz) * (1.0 - sat((s.hover_t - 0.8) / 0.35));
         acc = lit(acc, mix(s.glow, s.ice, 0.55), band * k * select(0.7, 0.75, dk), cover);
     }
 
@@ -162,9 +171,10 @@ fn fs_pill(in: RuneShaderIn) -> @location(0) vec4<f32> {
         let rad = 2.6 + s.side * 0.107;
         let v = pt - g;
         let head_a = s.t * TAU / 1.05 - PI * 0.5;
-        let ang = atan2(v.y, v.x);
+        let ang = atan2(v.y, select(v.x, 1e-5, abs(v.x) < 1e-5 && abs(v.y) < 1e-5));
         let behind = fract((head_a - ang) / TAU);
-        let tail = pow(sat(1.0 - behind / 0.6), 1.5);
+        let t0 = sat(1.0 - behind / 0.6);
+        let tail = t0 * sqrt(t0);
         let w = 0.3 + 0.45 * tail;
         let dr = length(v) - rad;
         let ring = exp(-dr * dr / (w * w)) * tail;
@@ -186,8 +196,8 @@ fn fs_fx(in: RuneShaderIn) -> @location(0) vec4<f32> {
     if (!s.live) { return vec4<f32>(0.0); }
     let pt = in.uv * u_rune.size;
     let g = vec2<f32>(rune_param(24u), rune_param(25u));
-    let r = s.side * 0.5;
-    let cover = select(0.55, 0.3, s.dark);
+    let r = max(s.side * 0.5, 1.0);
+    let cover = select(0.75, 0.3, s.dark);
     var acc = vec4<f32>(0.0);
 
     // Arrival: the pill pops in closed, a circle, and a soft aura swells off its edge and settles.
@@ -207,7 +217,8 @@ fn fs_fx(in: RuneShaderIn) -> @location(0) vec4<f32> {
         let toward = (pt.x - g.x) * select(-1.0, 1.0, s.glyph_left);
         let len = select(length(pt - g), abs(pt.y - g.y), toward > 0.0);
         let dist = max(len - r, 0.0);
-        let along = exp(-pow(max(toward, 0.0) / 14.0, 2.0));
+        let az = max(toward, 0.0) / 14.0;
+        let along = exp(-az * az);
         let env = sat(s.flare_t / 0.04) * exp(-s.flare_t * 6.5) * (0.6 + 0.5 * s.flare_power);
         acc = lit(acc, s.glow, exp(-dist * dist / 18.0) * env * 0.5 * smoothstep(r - 0.4, r + 0.6, len) * along * s.power, cover);
     }

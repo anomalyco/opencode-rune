@@ -62,9 +62,7 @@ pub fn hover(s: &mut App, key: &'static str, inside: bool, busy: bool, tx: &mut 
         return tx.live_only();
     }
     s.plugins.titlebar_hover = now;
-    if !busy {
-        s.plugins.titlebar_ignition.entry(key).or_default().hovered(inside, tx);
-    }
+    s.plugins.titlebar_ignition.entry(key).or_default().hovered(inside, busy, tx);
     tx.animated();
 }
 
@@ -95,19 +93,27 @@ fn flare(s: &mut App, key: &'static str, tx: &mut Tx) {
 }
 
 fn arrive(s: &mut App, key: &'static str, tx: &mut Tx) {
+    // Every layout lands here: read first, so a pill that has arrived writes nothing.
+    if rune::Tracked::untracked(&s.plugins).titlebar_ignition.get(key).is_some_and(Ignition::seen) {
+        return tx.live_only();
+    }
     let reduced = reduced(s);
     if !s.plugins.titlebar_ignition.entry(key).or_default().arrive(reduced, tx) {
         tx.live_only();
     }
 }
 
-/// Stops each pill's shader clock once its last moment has played out.
+/// Publishes "now" to each moving pill's shaders, and stops a pill's shader clock once its last
+/// moment has played out. Runs every frame, so it writes the plugins state only then.
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
-    for ig in s.plugins.titlebar_ignition.values_mut() {
-        changed |= ig.settle(now, tx);
+    let mut done = false;
+    for ig in rune::Tracked::untracked(&s.plugins).titlebar_ignition.values() {
+        done |= ig.tick(now, tx);
     }
-    changed
+    if done {
+        s.plugins.titlebar_ignition.values_mut().for_each(|ig| ig.settle(now));
+    }
+    done
 }
 
 /// `pill` as a titlebar (`vertical` false) or sidebar footer item; a press runs `press`.
@@ -128,10 +134,10 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let side = if vertical { 28.0 } else { 20.0 };
     let busy = pill.busy;
     let reduce = reduced(app);
-    let ig = app.plugins.titlebar_ignition.get(key).copied().unwrap_or_default();
+    let ig = app.plugins.titlebar_ignition.get(key).cloned().unwrap_or_default();
     let charging = ig.charging() && !busy;
     let primed = (hovered || charging) && !busy;
-    let live = !reduce && ig.running(hovered, busy);
+    let live = !reduce && ig.running(busy);
     let look = ignition::Look {
         glyph_left,
         dark: p.dark,
@@ -198,19 +204,29 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         button = button.layer_opacity(if reduce { 0.6 } else { 1.0 }).disabled(true);
     } else if let Some(press) = press {
         // Held, the whole pill and its light squeeze in as the charge builds (below); let go,
-        // it springs back.
+        // it springs back. A pointer runs the command on letting go over the pill, however far
+        // it wandered while held (a drag would swallow the press); the keyboard and assistive
+        // tech press it as usual.
+        let press = std::rc::Rc::new(press);
+        let on_up = press.clone();
         button = button
             .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
                 Phase::Down => crate::plugin_host::ui::titlebar_pill::press(s, key, tx),
                 Phase::Up => {
-                    let over = !d.cancelled() && d.x >= 0.0 && d.y >= 0.0 && d.x <= d.w && d.y <= d.h;
+                    let inside = d.x >= 0.0 && d.y >= 0.0 && d.x < d.w && d.y < d.h;
+                    let over = !d.cancelled() && inside && rune::Tracked::untracked(&s.plugins).titlebar_hover == Some(key);
                     release(s, key, over, tx);
+                    if over {
+                        on_up(s, tx);
+                    }
                 }
                 Phase::Move => tx.live_only(),
             })
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                flare(s, key, tx);
-                press(s, tx);
+                if tx.press_point().is_none() {
+                    flare(s, key, tx);
+                    press(s, tx);
+                }
             });
     }
     let group = el()

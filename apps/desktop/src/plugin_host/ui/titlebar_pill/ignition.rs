@@ -4,14 +4,17 @@
 //! itself, and only the soft auras as it arrives and when it's let go on a pointer-transparent
 //! layer around the icon.
 //!
-//! Each moment is a time stamped on the window clock (`Tx::clock`), and the shaders work out
-//! the rest from `u_rune.time`. The clock runs only while something moves (`Ignition::running`):
-//! a pill at rest draws nothing, and Reduce Motion never starts it.
+//! Each moment is a time stamped on the window clock (`Tx::clock`), measured from an origin
+//! the pill takes as it wakes from rest. The poll publishes "now" on the same clock to a `Live`
+//! uniform every frame while something moves, and the shaders work out the rest from it; Rune's
+//! own shader time (`u_rune.time`) pauses while the window idles, so it only paces the flicker
+//! and the comet's spin. The shader clock runs only while something moves
+//! (`Ignition::running`): a pill at rest draws nothing, and Reduce Motion never starts it.
 
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
-use rune::{ShaderSpec, ShaderUniforms, Tx};
+use rune::{Live, ShaderSpec, ShaderUniforms, Tx};
 
 const SOURCE: &str = include_str!("ignition.wgsl");
 static PILL: LazyLock<ShaderSpec> = LazyLock::new(|| ShaderSpec::with_entry_point(SOURCE, "fs_pill"));
@@ -35,8 +38,15 @@ pub fn fx_shader() -> &'static ShaderSpec {
 }
 
 /// One pill's light: when each moment happened on the window clock.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Ignition {
+    /// The window clock when the pill last woke from rest; every stamp the shaders see counts
+    /// from it, so their numbers stay small.
+    origin: f64,
+    /// Seconds since `origin` on the window clock, published by the poll while it moves.
+    elapsed: Live<f32>,
+    /// The pointer is over the pill.
+    inside: bool,
     hover_at: Option<f64>,
     leave_at: Option<f64>,
     press_at: Option<f64>,
@@ -50,8 +60,28 @@ pub struct Ignition {
     until: f64,
 }
 
+impl Default for Ignition {
+    fn default() -> Self {
+        Ignition {
+            origin: 0.0,
+            elapsed: Live::new(0.0),
+            inside: false,
+            hover_at: None,
+            leave_at: None,
+            press_at: None,
+            flare_at: None,
+            flare_power: 0.0,
+            arrive_at: None,
+            seen: false,
+            generation: 0,
+            until: 0.0,
+        }
+    }
+}
+
 impl Hash for Ignition {
     fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.origin.to_bits(), self.inside).hash(h);
         for t in [self.hover_at, self.leave_at, self.press_at, self.flare_at, self.arrive_at] {
             t.map(f64::to_bits).hash(h);
         }
@@ -67,8 +97,21 @@ impl Ignition {
     }
 
     /// Whether the shaders need the clock: primed, charging, installing or still settling.
-    pub fn running(&self, hovered: bool, busy: bool) -> bool {
-        hovered || busy || self.charging() || self.until > 0.0
+    pub fn running(&self, busy: bool) -> bool {
+        busy || self.moving()
+    }
+
+    /// Whether a moment is playing, so the shaders need "now".
+    fn moving(&self) -> bool {
+        self.inside || self.charging() || self.until > 0.0
+    }
+
+    /// A moment starts at `now`: from rest, the stamps count from here.
+    fn wake(&mut self, now: f64) {
+        if !self.moving() {
+            self.origin = now;
+        }
+        self.elapsed.set((now - self.origin) as f32);
     }
 
     fn keep(&mut self, until: f64, tx: &mut Tx) {
@@ -76,19 +119,27 @@ impl Ignition {
         tx.wake_at(self.until);
     }
 
-    pub fn hovered(&mut self, inside: bool, tx: &mut Tx) {
+    /// The pointer came in or left. Leaving an installing pill has nothing to fade: its pool is
+    /// already out.
+    pub fn hovered(&mut self, inside: bool, busy: bool, tx: &mut Tx) {
         let now = tx.clock();
+        self.wake(now);
+        self.inside = inside;
         if inside {
             self.hover_at = Some(now);
         } else {
             self.leave_at = Some(now);
             self.press_at = None;
-            self.keep(now + LEAVE_LIFE, tx);
+            if !busy {
+                self.keep(now + LEAVE_LIFE, tx);
+            }
         }
     }
 
     pub fn press(&mut self, tx: &mut Tx) {
-        self.press_at = Some(tx.clock());
+        let now = tx.clock();
+        self.wake(now);
+        self.press_at = Some(now);
     }
 
     /// The press let go: over the pill it flares with the charge it built in `charge_secs`.
@@ -109,6 +160,7 @@ impl Ignition {
         if self.flare_at == Some(now) {
             return;
         }
+        self.wake(now);
         self.flare_at = Some(now);
         self.flare_power = power;
         self.keep(now + FLARE_LIFE, tx);
@@ -122,19 +174,29 @@ impl Ignition {
         self.seen = true;
         if !reduced {
             let now = tx.clock();
+            self.wake(now);
             self.arrive_at = Some(now);
             self.keep(now + ARRIVE_LIFE, tx);
         }
         true
     }
 
-    /// Mount the pill afresh so it arrives again.
-    pub fn rearrive(&mut self) {
-        *self = Ignition { generation: self.generation + 1, ..Ignition::default() };
+    /// Whether the pill has arrived.
+    pub fn seen(&self) -> bool {
+        self.seen
     }
 
-    /// The poll: stops the clock once the last moment has played out. Returns whether it did.
-    pub fn settle(&mut self, now: f64, tx: &mut Tx) -> bool {
+    /// Mount the pill afresh so it arrives again.
+    pub fn rearrive(&mut self) {
+        *self = Ignition { generation: self.generation + 1, elapsed: self.elapsed.clone(), ..Ignition::default() };
+    }
+
+    /// The poll, through a shared borrow: publishes "now" while a moment plays and re-arms the
+    /// wake for the one still settling. Returns whether a moment has played out (`settle`).
+    pub fn tick(&self, now: f64, tx: &mut Tx) -> bool {
+        if self.moving() {
+            self.elapsed.set((now - self.origin) as f32);
+        }
         if self.until <= 0.0 {
             return false;
         }
@@ -142,8 +204,14 @@ impl Ignition {
             tx.wake_at(self.until);
             return false;
         }
-        self.until = 0.0;
         true
+    }
+
+    /// The last moment has played out: the clock stops.
+    pub fn settle(&mut self, now: f64) {
+        if self.until > 0.0 && now + 1e-6 >= self.until {
+            self.until = 0.0;
+        }
     }
 }
 
@@ -162,7 +230,7 @@ pub struct Look {
 
 /// The params `ignition.wgsl` reads, in its order.
 pub fn uniforms(ig: &Ignition, look: &Look) -> ShaderUniforms {
-    let at = |t: Option<f64>| t.map_or(-1.0e6, |t| t as f32);
+    let at = |t: Option<f64>| t.map_or(-1.0e6, |t| (t - ig.origin) as f32);
     let flag = |b: bool| if b { 1.0 } else { 0.0 };
     // Saturated cobalt glow and an ice-cyan highlight on dark; on light, cobalt and azure that
     // paint cleanly over the pale pill.
@@ -183,7 +251,7 @@ pub fn uniforms(ig: &Ignition, look: &Look) -> ShaderUniforms {
         .f32(look.side)
         .f32(flag(look.live))
         .f32(look.charge_secs)
-        .f32(0.0)
+        .live_f32(&ig.elapsed)
         .vec4(glow)
         .vec4(ice)
         .vec2(FX_GLYPH)
