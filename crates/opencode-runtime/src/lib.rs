@@ -18,6 +18,8 @@ pub mod server_pool;
 pub mod types;
 pub mod window;
 
+pub use opencode_client_core as client_core;
+
 pub use catalog::Catalog;
 pub use draft::{Entry, SavedDraft};
 pub use server_pool::ServerPool;

@@ -89,6 +89,7 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "16b7718d84cc00
 rune-perf = { git = "https://github.com/anomalyco/rune", rev = "16b7718d84cc00ef04933582937921fa7075603b" }
 rune-register = { git = "https://github.com/anomalyco/rune", rev = "16b7718d84cc00ef04933582937921fa7075603b" }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "16b7718d84cc00ef04933582937921fa7075603b" }
+opencode-client-core = { git = "https://github.com/anomalyco/client-core-rs", rev = "b8e5b51737353648ff2bbac7c62dece0d627c147" }
 base64 = "0.22"
 polling = "3.11"
 # Objects keep their keys in the order they arrive, as JavaScript's do: a tool's arguments list as

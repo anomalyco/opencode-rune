@@ -3139,6 +3139,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opencode-client-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/client-core-rs?rev=b8e5b51737353648ff2bbac7c62dece0d627c147#b8e5b51737353648ff2bbac7c62dece0d627c147"
+dependencies = [
+ "base64 0.22.1",
+ "memchr",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "opencode-code-view"
 version = "0.0.1"
 dependencies = [
@@ -3834,7 +3846,7 @@ dependencies = [
 name = "opencode-runtime"
 version = "0.0.1"
 dependencies = [
- "http",
+ "opencode-client-core",
  "opencode-i18n",
  "opencode-kit",
  "rune",
