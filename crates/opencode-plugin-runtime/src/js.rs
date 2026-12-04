@@ -284,9 +284,44 @@ pub fn arg_str_vec(ctx: &HostCtx<'_>, args: impl JsArgs, index: usize) -> JsResu
 #[derive(Default)]
 struct Snapshots(HashMap<String, (u64, JsObj)>);
 
-/// The record in `slot` built from `stamp`: `build` runs only when `stamp` moved, and the script
-/// receives its own deep copy of the pinned object (reusing pre-interned keys without re-hashing
-/// strings), so mutations by the script never corrupt the cached copy.
+const DEEP_FREEZE_JS: &str = r#"
+return (function() {
+  const freeze = Object.freeze;
+  const isFrozen = Object.isFrozen;
+  const keys = Object.keys;
+  const isArray = Array.isArray;
+  const isView = typeof ArrayBuffer === "function" && typeof ArrayBuffer.isView === "function"
+    ? ArrayBuffer.isView
+    : function() { return false; };
+  function deepFreeze(v, depth) {
+    if (depth >= 8 || v === null || typeof v !== "object" || isView(v) || isFrozen(v)) {
+      return v;
+    }
+    if (isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        deepFreeze(v[i], depth + 1);
+      }
+      return freeze(v);
+    }
+    const ks = keys(v);
+    for (let i = 0; i < ks.length; i++) {
+      deepFreeze(v[ks[i]], depth + 1);
+    }
+    return freeze(v);
+  }
+  return function(v) {
+    return deepFreeze(v, 0);
+  };
+})();
+"#;
+
+fn deep_freeze(ctx: &mut HostCtx<'_>, val: Val) -> JsResult<Val> {
+    crate::chunk::eval_call(ctx, "=@opencode/snapshot-freeze", DEEP_FREEZE_JS, &[val])
+}
+
+/// The record in `slot` built from `stamp`: `build` runs only when `stamp` moved, deeply
+/// freezing the result once on cache miss so cache hits return the pinned value in O(1) with
+/// zero copying while preventing scripts from mutating shared cached state.
 pub fn snapshot(
     ctx: &mut HostCtx<'_>,
     slot: &str,
@@ -301,10 +336,18 @@ pub fn snapshot(
         })
         .flatten();
     if let Some(kept) = hit {
-        let val = kept.val(ctx);
-        return Ok(deep_copy(ctx, val));
+        return Ok(kept.val(ctx));
     }
     let built = build(ctx)?;
+    if !built.is_obj_ref() {
+        ctx.with_user_data_mut::<Snapshots, _>(|s| { s.0.remove(slot); });
+        return Ok(built);
+    }
+    deep_freeze(ctx, built)?;
+    if !ctx.obj_is_frozen(built) {
+        ctx.with_user_data_mut::<Snapshots, _>(|s| { s.0.remove(slot); });
+        return Ok(built);
+    }
     let Some(pinned) = JsObj::pin(ctx, built) else {
         ctx.with_user_data_mut::<Snapshots, _>(|s| { s.0.remove(slot); });
         return Ok(built);
@@ -315,7 +358,7 @@ pub fn snapshot(
         }
         s.0.insert(slot.to_owned(), (stamp, pinned));
     });
-    Ok(deep_copy(ctx, built))
+    Ok(built)
 }
 
 /// Deep-copies plain JS objects, arrays, and byte arrays up to 8 levels deep using pre-interned keys.
