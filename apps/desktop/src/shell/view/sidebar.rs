@@ -208,23 +208,28 @@ fn surface_width(s: &App) -> f32 {
     *s.sidebar_w + if s.peek_state().shown() { GAP_ROOM } else { 0.0 }
 }
 
-/// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
-/// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
-fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
-    let inputs = (
+/// Untracked inputs shared by every sidebar cache boundary. Nested regions propagate
+/// Tracked/Cx reads, not input hashes: the outer region must see gutter changes too.
+pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
+    (
         (p.theme, p.generation, p.dark),
         format!("{:?}", chrome()),
         opencode_i18n::locale().id(),
         crate::plugin_host::surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
         crate::keymap::overrides::version(),
-        peek_shown,
         // Native gutters are measured after layout, outside Tracked state. A list must
         // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
         ["tab-groups-scroll", "customize-scroll", "recent-scroll", "consolidated-scroll",
             crate::tabs::sections::SCROLL_KEY, "inbox-scroll", "inbox-working-rows"]
             .map(|key| opencode_ui::scroller::gutter(key) > 0.0),
-    );
+    )
+}
+
+/// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
+/// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
+fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
+    let inputs = (region_inputs(s, p), peek_shown);
     rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
 

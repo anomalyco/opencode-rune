@@ -29,6 +29,7 @@ fn open(s: &mut App, play: &mut rune::Play<'_, App>) {
                 play.after(1.8, |s, tx| s.set_tab_layout(crate::layout_state::TabLayout::Vertical, tx));
             }
             3 => scroll_lists(s, play),
+            4 => overflow(s, play),
             _ => {}
         }
         return;
@@ -37,6 +38,25 @@ fn open(s: &mut App, play: &mut rune::Play<'_, App>) {
     play.instant();
     play.after(0.6, |s, tx| s.queue_peek(at_edge(true), tx));
     play.after(1.8, leave);
+}
+
+/// The measured native gutter appears and disappears a layout after the rows change.
+fn overflow(s: &mut App, play: &mut rune::Play<'_, App>) {
+    s.tabs.truncate(1);
+    s.settings.sidebar_organize = crate::settings::Organize::List;
+    s.settings.tab_groups = Some(true);
+    crate::tabs::groups::set_mode(s, crate::tabs::groups::Mode::Project);
+    play.after(0.6, |s, tx| {
+        let dir = (*s.default_dir).clone();
+        for n in 1..=24 {
+            s.tabs.push(crate::tabs::Tab::session(format!("ses_overflow_{n:02}"), format!("Overflow tab {n}"), dir.clone()));
+        }
+        tx.animated();
+    });
+    play.after(1.8, |s, tx| {
+        s.tabs.truncate(1);
+        tx.animated();
+    });
 }
 
 /// Two overflowing navigation surfaces: each starts at its own scroll position.
@@ -105,7 +125,7 @@ fn view(s: &App, p: &Pal) -> El {
         .fill(p.bg_deep)
         .box_shadow(Pal::ring_out(p.ring))
         .clip_soft(0.0)
-        .child(sidebar(s, p))
+        .child(sidebar_region(s, p))
         .child(panel)
         .children((*s.sidebar_open).then(|| resize_handle(*s.sidebar_w)))
         .children(peek(s))
@@ -113,5 +133,5 @@ fn view(s: &App, p: &Pal) -> El {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Sidebar/Peek", scene: |s| stage(s, view), knobs: &[super::PEEK_KNOBS], keys: KEYS, variants: &[("Peek", 0), ("Resize", 1), ("Switch lists", 2), ("Scroll lists", 3)] },
+    Story { path: "Sidebar/Peek", scene: |s| stage(s, view), knobs: &[super::PEEK_KNOBS], keys: KEYS, variants: &[("Peek", 0), ("Resize", 1), ("Switch lists", 2), ("Scroll lists", 3), ("Overflow", 4)] },
 ]);
