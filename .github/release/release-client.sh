@@ -43,7 +43,11 @@ request() {
   local response=$1 attempt=1 delay=2 reason
   shift
   while :; do
-    if STATUS=$(curl -sS --config "$work/session.curl" --speed-limit 1024 --speed-time 60 -o "$response" -w '%{http_code}' "$@"); then
+    # A multipart completion sends a few bytes and then waits while the service
+    # assembles the file, so it gets a long overall limit instead of a speed limit.
+    local limits=(--speed-limit 1024 --speed-time 60)
+    [ -z "${REQUEST_SLOW:-}" ] || limits=(--max-time 1200)
+    if STATUS=$(curl -sS --config "$work/session.curl" "${limits[@]}" -o "$response" -w '%{http_code}' "$@"); then
       case "$STATUS" in 429 | 5??) ;; *) return 0 ;; esac
       reason="HTTP $STATUS: $(head -c 300 "$response")"
     else
@@ -86,7 +90,7 @@ session() {
 # upload <app> <path> <name>: stores one file unless the service already has
 # exactly these bytes; refused by the service unless its sha256 matches.
 upload() {
-  local app=$1 path=$2 name=$3 sha256 size started id part chunk
+  local app=$1 path=$2 name=$3 sha256 size started
   sha256=$(sha256_of "$path")
   size=$(size_of "$path")
   if curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name" > /dev/null 2>&1; then
@@ -94,10 +98,36 @@ upload() {
     return
   fi
   started=$(date +%s)
+  # Each try runs as its own job, so a request that gives up (`die`) ends only that
+  # try and `set -e` still holds inside it (it is off inside an `if` or `||`). A
+  # failed try may still have stored the file (a completion whose answer was lost),
+  # so check before starting again with a fresh upload id.
+  local try
+  for try in 1 2 3; do
+    upload_once "$app" "$path" "$name" "$sha256" "$size" &
+    if wait $!; then
+      log "uploaded $name ($size bytes, $sha256) in $(($(date +%s) - started))s"
+      return 0
+    fi
+    if curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name" > /dev/null 2>&1; then
+      log "stored after an interrupted upload: $name ($sha256)"
+      return 0
+    fi
+    [ "$try" -lt 3 ] && log "upload of $name failed (try $try); starting again with a new upload"
+  done
+  log "upload of $name failed after $try tries"
+  return 1
+}
+
+# upload_once <app> <path> <name> <sha256> <size>: one whole upload, single or
+# multipart; exits non-zero (via `die`) when any request gives up.
+upload_once() {
+  local app=$1 path=$2 name=$3 sha256=$4 size=$5 id part chunk
   if [ "$size" -le "$SINGLE_LIMIT" ]; then
     api -X PUT -H "x-checksum-sha256: $sha256" --data-binary @"$path" "$RELEASE/$app/files/$name" > /dev/null
   else
     id=$(api -X POST "$RELEASE/$app/files/$name?uploads" | jq -er .upload)
+    [ -n "$id" ] || die "no upload id for $name"
     mkdir -p "$work/parts/$id"
     split -b "$PART_SIZE" "$path" "$work/parts/$id/part."
     part=1
@@ -105,9 +135,9 @@ upload() {
       api -X PUT --data-binary @"$chunk" "$RELEASE/$app/files/$name?upload=$id&part=$part" > /dev/null
       part=$((part + 1))
     done
-    api -X POST -H "x-checksum-sha256: $sha256" "$RELEASE/$app/files/$name?upload=$id" > /dev/null
+    REQUEST_SLOW=1 api -X POST -H "x-checksum-sha256: $sha256" "$RELEASE/$app/files/$name?upload=$id" > /dev/null
+    rm -rf "$work/parts/$id"
   fi
-  log "uploaded $name ($size bytes, $sha256) in $(($(date +%s) - started))s"
 }
 
 publish() {
@@ -232,7 +262,8 @@ publish() {
     case " $queued " in *" $key "*) continue ;; esac
     queued="$queued $key"
     while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do wait -n || true; done
-    { upload "$app" "$upath" "$ufile" || touch "$work/failed"; } &
+    # A subshell, so a `die` inside is recorded as a failure instead of ending the job silently.
+    { (upload "$app" "$upath" "$ufile") || touch "$work/failed"; } &
   done < <(jq -cn --argjson t "$pinned" --argjson p "$patch_pinned" '($t | .[] | select(.existing != true)), ($p | .[] | .[])')
   wait
   [ ! -e "$work/failed" ] || die "an upload failed"
