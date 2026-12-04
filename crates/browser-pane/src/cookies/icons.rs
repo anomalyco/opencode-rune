@@ -12,11 +12,13 @@ pub enum AppIcon {
     Png(Vec<u8>),
 }
 
-/// Where the browser `source_id` is installed, if anywhere this knows to look. On Windows only a
-/// path on a local drive counts (`local_disk`): a UNC or device path would make reading its icon
-/// sign in to another machine over SMB.
+/// Where the browser `source_id` is installed, if anywhere this knows to look. On Windows a
+/// candidate is an executable file on a local drive (`local_disk`: a UNC or device path would make
+/// reading its icon sign in to another machine over SMB). On macOS a candidate is an `.app` bundle
+/// directory, following symlinks so `/Applications/Safari.app` matches
+/// (`packages/gui-plugins/src/browser/profile/sources.ts` `applications`).
 pub fn application(source_id: &str) -> Option<PathBuf> {
-    let found = candidates(source_id).into_iter().find(|p| local_disk(p) && p.is_file());
+    let found = candidates(source_id).into_iter().find(|p| local_disk(p) && is_application(p));
     #[cfg(windows)]
     let found = found.or_else(|| app_path_name(source_id).and_then(windows_app_path));
     found
@@ -96,6 +98,25 @@ fn candidates(id: &str) -> Vec<PathBuf> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn candidates(_id: &str) -> Vec<PathBuf> {
     Vec::new()
+}
+
+/// True when `path` is the expected filesystem entry for an installed browser on this OS: an
+/// executable file on Windows, or an `.app` bundle directory on macOS (following symlinks because
+/// `/Applications/Safari.app` symlinks into a system volume).
+fn is_application(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.is_file()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        path.is_dir()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// A path on a local drive (`C:\..`, `\\?\C:\..`), never `\\host\share` or a device: elsewhere true.
