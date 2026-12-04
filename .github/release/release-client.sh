@@ -23,6 +23,15 @@ SINGLE_LIMIT=$((95 * 1024 * 1024))
 PART_SIZE=90m
 PARALLEL=${RELEASE_PARALLEL:-4}
 ATTEMPTS=6
+# The service answers an upload only once it has hashed and stored the file, and
+# no bytes flow while it does; only this much silence counts as a stalled request.
+SILENCE=300
+# Finishing a multipart upload reads the whole file twice and writes it once
+# before the service answers, so it is timed as a whole instead.
+FINISH_TIME=600
+# Whole multipart uploads to try per file: the service forgets an upload as soon
+# as it starts finishing it, so a failed finish is never retried as such.
+UPLOADS=3
 
 die() { echo "release: $*" >&2; exit 1; }
 log() { echo "release: $*" >&2; }
@@ -43,7 +52,7 @@ request() {
   local response=$1 attempt=1 delay=2 reason
   shift
   while :; do
-    if STATUS=$(curl -sS --config "$work/session.curl" --speed-limit 1024 --speed-time 60 -o "$response" -w '%{http_code}' "$@"); then
+    if STATUS=$(curl -sS --config "$work/session.curl" --connect-timeout 20 --speed-limit 1024 --speed-time "$SILENCE" -o "$response" -w '%{http_code}' "$@"); then
       case "$STATUS" in 429 | 5??) ;; *) return 0 ;; esac
       reason="HTTP $STATUS: $(head -c 300 "$response")"
     else
@@ -83,13 +92,28 @@ session() {
   log "publish session for $1/$2/$3 until $(printf '%s' "$body" | jq -r .expires_at)"
 }
 
-# upload <app> <path> <name>: stores one file unless the service already has
-# exactly these bytes; refused by the service unless its sha256 matches.
+# content_length <headers>: extracts the final Content-Length header value
+# portably across GNU awk, mawk, and BSD awk.
+content_length() {
+  printf '%s' "$1" | tr -d '\r' | awk 'tolower($1) == "content-length:" && $2 ~ /^[0-9]+$/ { v = $2 } END { print v }'
+}
+
+# stored <app> <sha256> <name> <size>: whether the service already has exactly
+# these bytes (the stored key carries the sha256 the service computed).
+stored() {
+  local head_out length
+  head_out=$(curl -fsSI --connect-timeout 20 --max-time 60 --retry 3 "$RELEASE/$1/files/$2/$3" 2> /dev/null) || return 1
+  length=$(content_length "$head_out")
+  [ "$length" = "$4" ]
+}
+
+# upload <app> <path> <name> <parts dir>: stores one file unless the service
+# already has exactly these bytes; refused by the service unless its sha256 matches.
 upload() {
-  local app=$1 path=$2 name=$3 sha256 size started id part chunk
+  local app=$1 path=$2 name=$3 parts=$4 sha256 size started attempt=1
   sha256=$(sha256_of "$path")
   size=$(size_of "$path")
-  if curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name" > /dev/null 2>&1; then
+  if stored "$app" "$sha256" "$name" "$size"; then
     log "already stored: $name ($sha256)"
     return
   fi
@@ -97,21 +121,70 @@ upload() {
   if [ "$size" -le "$SINGLE_LIMIT" ]; then
     api -X PUT -H "x-checksum-sha256: $sha256" --data-binary @"$path" "$RELEASE/$app/files/$name" > /dev/null
   else
-    id=$(api -X POST "$RELEASE/$app/files/$name?uploads" | jq -er .upload)
-    mkdir -p "$work/parts/$id"
-    split -b "$PART_SIZE" "$path" "$work/parts/$id/part."
-    part=1
-    for chunk in "$work/parts/$id"/part.*; do
-      api -X PUT --data-binary @"$chunk" "$RELEASE/$app/files/$name?upload=$id&part=$part" > /dev/null
-      part=$((part + 1))
+    mkdir -p "$parts"
+    split -b "$PART_SIZE" "$path" "$parts/part."
+    # A failed finish may still have stored the file; otherwise start a new upload.
+    until multipart "$app" "$name" "$sha256" "$parts"; do
+      stored "$app" "$sha256" "$name" "$size" && break
+      [ "$attempt" -lt "$UPLOADS" ] || die "giving up on $name after $attempt multipart uploads"
+      log "multipart upload $attempt of $name failed; starting a new one in $((attempt * 2))s"
+      sleep $((attempt * 2))
+      attempt=$((attempt + 1))
     done
-    api -X POST -H "x-checksum-sha256: $sha256" "$RELEASE/$app/files/$name?upload=$id" > /dev/null
+    rm -rf "$parts"
   fi
   log "uploaded $name ($size bytes, $sha256) in $(($(date +%s) - started))s"
 }
 
+# multipart <app> <name> <sha256> <parts dir>: one multipart upload. Returns 1
+# when the service lost the upload or finishing it failed. Runs as a condition,
+# where set -e is off, so every step checks for itself.
+multipart() {
+  local app=$1 name=$2 sha256=$3 id part=1 chunk resp
+  id=$(api -X POST "$RELEASE/$app/files/$name?uploads" | jq -er .upload) || die "could not start an upload of $name"
+  resp="$work/response.$id"
+  for chunk in "$4"/part.*; do
+    request "$resp" -X PUT --data-binary @"$chunk" "$RELEASE/$app/files/$name?upload=$id&part=$part"
+    case "$STATUS" in
+      2??) ;;
+      404)
+        log "upload $id of $name expired at part $part"
+        rm -f "$resp"
+        return 1
+        ;;
+      *)
+        local body
+        body=$(head -c 1000 "$resp")
+        rm -f "$resp"
+        die "HTTP $STATUS: $body ($name part $part)"
+        ;;
+    esac
+    part=$((part + 1))
+  done
+  if STATUS=$(curl -sS --config "$work/session.curl" --connect-timeout 20 --max-time "$FINISH_TIME" -o "$resp" -w '%{http_code}' \
+    -X POST -H "x-checksum-sha256: $sha256" "$RELEASE/$app/files/$name?upload=$id"); then
+    case "$STATUS" in
+      2??)
+        rm -f "$resp"
+        return 0
+        ;;
+      401 | 403)
+        local body
+        body=$(head -c 1000 "$resp")
+        rm -f "$resp"
+        die "HTTP $STATUS finishing $name: $body"
+        ;;
+    esac
+    log "HTTP $STATUS finishing $name: $(head -c 300 "$resp")"
+  else
+    log "finishing $name failed"
+  fi
+  rm -f "$resp"
+  return 1
+}
+
 publish() {
-  local app="" artifact="" release_file="" out="" verify=0 patches_file="" patches_dir="" targets=() existing_targets=() spec target path name rest sha256 size pinned='{}' patch_pinned='{}' channel version body manifest key queued=""
+  local app="" artifact="" release_file="" out="" verify=0 patches_file="" patches_dir="" targets=() existing_targets=() spec target path name rest sha256 size pinned='{}' patch_pinned='{}' channel version body manifest key queued="" queued_count=0 i
   while [ $# -gt 0 ]; do
     case "$1" in
       --app) app=$2; shift 2 ;;
@@ -153,9 +226,9 @@ publish() {
       [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] && [[ "$size" =~ ^[1-9][0-9]*$ ]] ||
       die "invalid --existing-target '$spec' (expected target=file=sha256=size)"
     local head_out actual_size
-    head_out=$(curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name") ||
+    head_out=$(curl -fsSI --connect-timeout 20 --max-time 60 --retry 3 "$RELEASE/$app/files/$sha256/$name") ||
       die "$target: existing file $name ($sha256) is not stored on $RELEASE/$app/files"
-    actual_size=$(printf '%s' "$head_out" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+[[:space:]]*$/ {v=$2} END{print v}')
+    actual_size=$(content_length "$head_out")
     [ "$actual_size" = "$size" ] || die "$target: stored $name has Content-Length '$actual_size', expected '$size'"
     pinned=$(printf '%s' "$pinned" | jq --arg target "$target" --arg file "$name" --arg sha256 "$sha256" --arg size "$size" \
       '.[$target] = {file: $file, sha256: $sha256, size: ($size | tonumber), existing: true}')
@@ -232,10 +305,12 @@ publish() {
     case " $queued " in *" $key "*) continue ;; esac
     queued="$queued $key"
     while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do wait -n || true; done
-    { upload "$app" "$upath" "$ufile" || touch "$work/failed"; } &
+    queued_count=$((queued_count + 1))
+    # Each worker marks its own success, so a worker that dies in any way fails the publish.
+    { upload "$app" "$upath" "$ufile" "$work/parts/$queued_count"; touch "$work/uploaded.$queued_count"; } &
   done < <(jq -cn --argjson t "$pinned" --argjson p "$patch_pinned" '($t | .[] | select(.existing != true)), ($p | .[] | .[])')
   wait
-  [ ! -e "$work/failed" ] || die "an upload failed"
+  for ((i = 1; i <= queued_count; i++)); do [ -e "$work/uploaded.$i" ] || die "an upload failed"; done
 
   body=$(jq --argjson pinned "$pinned" --argjson patches "$patch_pinned" \
     '. + {targets: ($pinned | to_entries | map({key: .key, value: ({file: .value.file, sha256: .value.sha256} + (if ($patches[.key] // [] | length) > 0 then {patches: ($patches[.key] | map(del(.size, .path)))} else {} end))}) | from_entries)}' "$release_file")
@@ -265,11 +340,11 @@ publish() {
       is_existing=$(printf '%s' "$expected" | jq -r '.existing // false')
       if [ "$is_existing" = true ]; then
         local head_out actual_size
-        head_out=$(curl -fsSI --retry 3 "$url") || die "$target: carried-forward file unreachable at $url"
-        actual_size=$(printf '%s' "$head_out" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+[[:space:]]*$/ {v=$2} END{print v}')
+        head_out=$(curl -fsSI --connect-timeout 20 --max-time 60 --retry 3 "$url") || die "$target: carried-forward file unreachable at $url"
+        actual_size=$(content_length "$head_out")
         [ "$actual_size" = "$(printf '%s' "$expected" | jq -r .size)" ] || die "$target: served Content-Length '$actual_size' differs from expected"
       else
-        curl -fsS --retry 3 -o "$work/served" "$url"
+        curl -fsS --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 -o "$work/served" "$url"
         [ "$(sha256_of "$work/served")" = "$(printf '%s' "$expected" | jq -r .sha256)" ] || die "$target: the service serves different bytes at $url"
       fi
     fi
@@ -291,7 +366,7 @@ publish() {
       if [ "$verify" = 1 ]; then
         purl=$(printf '%s' "$pub_patch" | jq -r .url)
         case "$purl" in https://*) ;; *) purl="${RELEASE%/release}$purl" ;; esac
-        curl -fsS --retry 3 -o "$work/served-patch" "$purl"
+        curl -fsS --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 -o "$work/served-patch" "$purl"
         [ "$(sha256_of "$work/served-patch")" = "$psha" ] || die "$target: the service serves different patch bytes at $purl"
       fi
     done < <(printf '%s' "$patch_pinned" | jq -c --arg t "$target" '.[$t][]?')
