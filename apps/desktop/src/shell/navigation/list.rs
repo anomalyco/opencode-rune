@@ -93,24 +93,107 @@ pub fn reveal(s: &App, uid: &str, tx: &mut Tx) {
     }
 }
 
-fn end_target(view: &ListView, running_at_bottom: bool, last: bool) -> Option<(&'static str, String, String)> {
-    let shelf = running_at_bottom.then(|| view.sections.iter().find(|s| s.kind == SectionKind::Working)).flatten();
-    let main_rows = view
-        .sections
-        .iter()
-        .filter(|s| !(running_at_bottom && s.kind == SectionKind::Working))
-        .flat_map(|s| s.rows.iter().map(|r| (SCROLL_KEY, r.vkey().to_owned(), r.element_key())));
-    let shelf_rows = shelf
-        .into_iter()
-        .flat_map(|s| s.rows.iter().map(|r| {
-            let ek = r.element_key();
-            (SHELF_SCROLL_KEY, ek.clone(), ek)
-        }));
-    if last {
-        main_rows.chain(shelf_rows).last()
-    } else {
-        main_rows.chain(shelf_rows).next()
+struct FocusStop {
+    scroll_key: &'static str,
+    vkey: String,
+    elem_key: String,
+    is_row: bool,
+}
+
+fn focus_stops(view: &ListView, running_at_bottom: bool) -> Vec<FocusStop> {
+    let mut out = Vec::with_capacity(view.order.len() + view.sections.len() * 2);
+    for sec in &view.sections {
+        if running_at_bottom && sec.kind == SectionKind::Working {
+            continue;
+        }
+        if sec.heading.is_some() {
+            out.push(FocusStop {
+                scroll_key: SCROLL_KEY,
+                vkey: sec.vhdr_key.clone(),
+                elem_key: format!("nav-sec-hdr-{}", sec.id),
+                is_row: false,
+            });
+        }
+        for r in &sec.rows {
+            out.push(FocusStop {
+                scroll_key: SCROLL_KEY,
+                vkey: r.vkey().to_owned(),
+                elem_key: r.element_key(),
+                is_row: true,
+            });
+        }
+        if sec.more > 0 {
+            out.push(FocusStop {
+                scroll_key: SCROLL_KEY,
+                vkey: sec.vmore_key.clone(),
+                elem_key: format!("nav-more-{}", sec.id),
+                is_row: false,
+            });
+        }
     }
+    if running_at_bottom
+        && let Some(sec) = view.sections.iter().find(|s| s.kind == SectionKind::Working)
+    {
+        for r in &sec.rows {
+            let ek = r.element_key();
+            out.push(FocusStop {
+                scroll_key: SHELF_SCROLL_KEY,
+                vkey: ek.clone(),
+                elem_key: ek,
+                is_row: true,
+            });
+        }
+    }
+    out
+}
+
+fn handle_panes_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods != Mods::default() || !matches!(ev.key, Key::Home | Key::End | Key::Up | Key::Down) {
+        return false;
+    }
+    let (_, view) = super::cached_view(s);
+    let bottom = s.settings.new_navigation.running_at_bottom;
+    let stops = focus_stops(&view, bottom);
+    if stops.is_empty() {
+        return false;
+    }
+    let target_idx = match ev.key {
+        Key::Home => stops.iter().position(|st| st.is_row),
+        Key::End => stops.iter().rposition(|st| st.is_row),
+        Key::Up | Key::Down => {
+            let pending = match &*super::state(s).deferred_focus.borrow() {
+                DeferredFocus::Row(k) => Some(k.clone()),
+                DeferredFocus::Idle => None,
+            };
+            let cur = pending.as_deref().or_else(|| tx.focused());
+            if cur == Some("nav-sessions-panes") {
+                Some(if ev.key == Key::Down { 0 } else { stops.len() - 1 })
+            } else {
+                let Some(pos) = stops.iter().position(|st| Some(st.elem_key.as_str()) == cur) else {
+                    return false;
+                };
+                let next = if ev.key == Key::Up {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(stops.len() - 1)
+                };
+                if next == pos && pending.is_none() {
+                    return true;
+                }
+                Some(next)
+            }
+        }
+        _ => None,
+    };
+    let Some(idx) = target_idx else {
+        return false;
+    };
+    let st = &stops[idx];
+    tx.scroll_into_view_in(st.scroll_key, st.vkey.clone());
+    tx.focus(st.elem_key.clone(), true);
+    *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Row(st.elem_key.clone());
+    tx.wake_after(Duration::ZERO);
+    true
 }
 
 /// Full Sessions-mode sidebar body: action buttons, Customize bar, virtualized scrollable sections,
@@ -319,20 +402,7 @@ pub fn view(s: &App, p: &Pal) -> El {
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.mods != Mods::default() || !matches!(ev.key, Key::Home | Key::End) {
-                return false;
-            }
-            let (_, view) = super::cached_view(s);
-            let bottom = s.settings.new_navigation.running_at_bottom;
-            let Some((scroll_key, vkey, elem_key)) = end_target(&view, bottom, ev.key == Key::End) else {
-                return false;
-            };
-            tx.scroll_into_view_in(scroll_key, vkey);
-            *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Row(elem_key);
-            tx.wake_after(Duration::ZERO);
-            true
-        })
+        .on_key(handle_panes_key)
         .child(scroller)
         .children(shelf);
 
