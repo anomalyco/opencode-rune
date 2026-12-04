@@ -33,15 +33,22 @@ impl Feature<App> for ArchivedRowFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&ARCHIVED_OPEN);
         builder.schedule(crate::tick::stage::REACT_SHELL, "archived-row.poll", |s, _, _| reconcile(s));
-        builder.register_escape_layer(EscapeLayer::<App>::new(
-            "escape.archived_list",
-            crate::overlays::escape_band::PAGE_POPOVER,
-            |s| (s.fixture_run.stage.is_some() || here(s)) && open(s),
-            |s, _, tx| {
-                set_open(s, false);
-                tx.focus("sidebar-archived", tx.focus_visible());
-            },
-        ));
+        builder.register_escape_layer(
+            EscapeLayer::<App>::new(
+                "escape.archived_list",
+                crate::overlays::escape_band::PAGE_POPOVER,
+                |s| (s.fixture_run.stage.is_some() || (here(s) && (*s.sidebar_open || s.peek_state().shown()))) && open(s),
+                |s, _, tx| {
+                    set_open(s, false);
+                    if tx.focused().is_some_and(|k| {
+                        k == "sidebar-archived-back" || k == "sidebar-archived-scroll" || k.starts_with("archived-unarchive-")
+                    }) {
+                        tx.focus("sidebar-archived", tx.focus_visible());
+                    }
+                },
+            )
+            .after("escape.permission"),
+        );
     }
 }
 
