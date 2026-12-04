@@ -214,8 +214,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
             .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
                 Phase::Down => crate::plugin_host::ui::titlebar_pill::press(s, key, tx),
                 Phase::Up => {
-                    let inside = d.x >= 0.0 && d.y >= 0.0 && d.x < d.w && d.y < d.h;
-                    let over = !d.cancelled() && inside && tx.is_hovered(&button_key);
+                    let over = !d.cancelled() && tx.is_hovered(&button_key);
                     release(s, key, over, tx);
                     if over {
                         on_up(s, tx);
