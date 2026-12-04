@@ -261,50 +261,38 @@ pub fn springing<S: TimelineHost>(s: &S) -> bool {
     !s.reduced_motion() && s.knobs().get(&FOLD_MOTION) < 0.5
 }
 
-/// The height a fold drew the last frame, `hint` when it is shut and so only its header is
-/// laid out: how far the fold would travel across the transcript when it flips. Read from the
-/// mounted row's drawn rect (`recall::Marks`, written by `drawn_rect_into`), which answers in a
-/// press handler where `rune::memo::layout_with` is always `None`.
-fn travel<S: TimelineHost>(s: &S, row: &str, open: bool, hint: f32) -> f32 {
-    if !open {
-        return hint;
-    }
+/// How far closing an open fold `row` would travel across the transcript: its drawn body height
+/// from the last frame, or `hint` when the row has not been measured yet. Read from the mounted
+/// row's drawn rect (`recall::Marks`, written by `drawn_rect_into`), which answers in a press
+/// handler where `rune::memo::layout_with` is always `None`.
+fn travel<S: TimelineHost>(s: &S, row: &str, hint: f32) -> f32 {
     let drawn = s.active_session_id().and_then(|id| s.ends().recall.marks(id).height(row));
     match drawn {
         // Less the 28 pt header the row keeps while shut (`turns::group`, `compaction`).
-        Some(h) => (h - 28.0).max(hint),
+        Some(h) => (h - 28.0).max(0.0),
         None => hint,
     }
 }
 
-/// Whether flipping a fold `row` at the timeline's pinned end would sweep rows above it by more
-/// than `End sweep cap` in one spring: `open` where it stands now, `hint` how tall its body is
-/// when it is shut and can't be measured. Closing bounds the sweep by how far the timeline is
-/// scrolled past its top (`scrolled_above`); opening subtracts empty room below the timeline
-/// (`spare_below`).
-pub fn sweeps_end<S: TimelineHost>(s: &S, row: &str, open: bool, hint: f32) -> bool {
+/// Whether closing an open fold `row` at the timeline's pinned end would sweep rows above it by
+/// more than `End sweep cap` in one spring. `hint` is the fallback body height when `row` has not
+/// been measured yet. Bounded by how far the timeline is scrolled past its top (`scrolled_above`).
+pub fn sweeps_end<S: TimelineHost>(s: &S, row: &str, hint: f32) -> bool {
     let Some(id) = s.active_session_id().filter(|id| s.ends().at_end(id)) else {
         return false;
     };
     let cap = s.knobs().get(&FOLD_TRAVEL_CAP);
-    let dist = travel(s, row, open, hint);
+    let dist = travel(s, row, hint);
     if dist <= cap {
         return false;
     }
     if s.more_above(id) {
         return true;
     }
-    let marks = s.ends().recall.marks(id);
-    let sweep = if open {
-        // Closing at the pinned end only pulls rows above down as far as the timeline is scrolled
-        // past its top: in a short or barely-overflowing session, collapsing a fold sweeps little
-        // or nothing above it and still folds smoothly on its spring.
-        marks.scrolled_above().map_or(dist, |above| dist.min(above))
-    } else {
-        // Opening at the pinned end expands downward into empty room below the timeline first;
-        // only travel past that room sweeps rows above upward.
-        marks.spare_below().map_or(dist, |spare| (dist - spare).max(0.0))
-    };
+    // Closing at the pinned end only pulls rows above down as far as the timeline is scrolled
+    // past its top: in a short or barely-overflowing session, collapsing a fold sweeps little
+    // or nothing above it and still folds smoothly on its spring.
+    let sweep = s.ends().recall.marks(id).scrolled_above().map_or(dist, |above| dist.min(above));
     sweep > cap
 }
 
@@ -317,14 +305,15 @@ pub fn set<S: TimelineHost>(key: String, default_open: bool, hold: String) -> im
     set_with(key, default_open, hold, 0.0)
 }
 
-/// [`set`] with `hint`, minimum body height estimate for the pinned-end collapse sweep cap.
+/// [`set`] with `hint`, fallback body height estimate when the open row has not been measured,
+/// for the pinned-end collapse sweep cap.
 pub fn set_with<S: TimelineHost>(key: String, default_open: bool, hold: String, hint: f32) -> impl Fn(&mut S, &mut Tx) + 'static {
     // The row its body draws in, for the pinned end's sweep cap (recall keeps its height).
     let measured = row_key(&key).unwrap_or_else(|| hold.clone());
     move |s: &mut S, tx: &mut Tx| {
         let open = is_open(s, &key, default_open);
         let opening = !open;
-        if springing(s) && !(open && sweeps_end(s, &measured, true, hint)) {
+        if springing(s) && !(open && sweeps_end(s, &measured, hint)) {
             fold_to(s, &key, opening, default_open);
             // Keep following the end while pinned (`anchorTo: "end"`,
             // `packages/app/src/session/timeline/virtualizer.tsx:401-403`).
@@ -345,7 +334,7 @@ pub fn collapse<S: TimelineHost>(key: String, default_open: bool, hold: String) 
         if !is_open(s, &key, default_open) || is_shutting(s, &key) {
             return;
         }
-        if springing(s) && !sweeps_end(s, &measured, true, 0.0) {
+        if springing(s) && !sweeps_end(s, &measured, 0.0) {
             fold_to(s, &key, false, default_open);
             anchor(s, tx, false, &hold, &hold);
         } else {
@@ -470,11 +459,12 @@ pub fn flip_fold<S: TimelineHost>(s: &mut S, key: &str) -> bool {
 /// whole height in a fifth of a second). `header`, the pressed trigger, holds as [`anchor`]
 /// says: scrolled up, opening holds `row` and closing holds `header`; at the pinned end,
 /// opening stays pinned and smoothly follows the bottom (`anchorTo: "end"`,
-/// `packages/app/src/session/timeline/virtualizer.tsx:401-403`). `hint`: the fold's minimum body
-/// height estimate for the pinned-end collapse sweep check. Returns whether `key` is now open.
+/// `packages/app/src/session/timeline/virtualizer.tsx:401-403`). `hint`: fallback body height
+/// estimate when the open row has not been measured, for the pinned-end collapse sweep check.
+/// Returns whether `key` is now open.
 pub fn press_fold<S: TimelineHost>(s: &mut S, tx: &mut Tx, key: &str, row: &str, header: &str, hint: f32) -> bool {
     let open = s.expanded().contains(key);
-    if springing(s) && !(open && sweeps_end(s, row, true, hint)) {
+    if springing(s) && !(open && sweeps_end(s, row, hint)) {
         let opening = flip_fold(s, key);
         anchor(s, tx, opening, row, header);
         opening
@@ -496,8 +486,8 @@ pub fn toggle_group<S: TimelineHost>(key: String) -> impl Fn(&mut S, &mut Tx) + 
     toggle_group_with(key, 0.0)
 }
 
-/// [`toggle_group`] with `hint`, minimum body height estimate (its steps' own floor) for the
-/// pinned-end collapse sweep cap.
+/// [`toggle_group`] with `hint`, fallback body height estimate when the open row has not been
+/// measured, for the pinned-end collapse sweep cap.
 pub fn toggle_group_with<S: TimelineHost>(key: String, hint: f32) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         press_fold(s, tx, &key, &key, &format!("{key}/trigger"), hint);
