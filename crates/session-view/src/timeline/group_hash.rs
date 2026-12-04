@@ -9,10 +9,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 use opencode_kit::model::{Message, Part, TextPhase, ToolStatus, Transcript};
-use serde_json::Value;
 
 use super::lru::SessionLru;
 use crate::TimelineHost;
@@ -21,120 +21,8 @@ use crate::turns::{self, Step};
 
 /// Sessions kept in the thread-local cache (matches `projection::KEPT`).
 const KEPT: usize = 16;
-/// Active/recent assistant messages keeping per-part settled tool detail hashes per session.
-const PART_KEPT: usize = 32;
-
-fn hash_leaf_guard(v: &Value, h: &mut impl Hasher) {
-    match v {
-        Value::Null => 0u8.hash(h),
-        Value::Bool(b) => (1u8, *b).hash(h),
-        Value::Number(n) => (2u8, n).hash(h),
-        Value::String(s) => {
-            let b = s.as_bytes();
-            (3u8, b.len(), non_empty_addr(s), &b[..b.len().min(16)], &b[b.len().saturating_sub(16)..]).hash(h);
-        }
-        Value::Array(arr) => (
-            4u8,
-            arr.len(),
-            if arr.is_empty() { 0 } else { arr.as_ptr().addr() },
-            arr.last().map_or(0, |x| std::ptr::from_ref(x).addr()),
-        )
-            .hash(h),
-        Value::Object(obj) => (
-            5u8,
-            obj.len(),
-            obj.iter().next().map_or(0, |(k, x)| non_empty_addr(k) ^ std::ptr::from_ref(x).addr()),
-            obj.iter().next_back().map_or(0, |(k, x)| non_empty_addr(k) ^ std::ptr::from_ref(x).addr()),
-        )
-            .hash(h),
-    }
-}
-
-fn hash_shallow_value(v: &Value, h: &mut impl Hasher) {
-    hash_leaf_guard(v, h);
-    match v {
-        Value::Object(obj) if obj.len() <= 16 => {
-            for (k, val) in obj {
-                (k.len(), non_empty_addr(k)).hash(h);
-                hash_leaf_guard(val, h);
-            }
-        }
-        Value::Object(obj) => {
-            for (k, val) in obj.iter().take(8).chain(obj.iter().rev().take(8)) {
-                (k.len(), non_empty_addr(k)).hash(h);
-                hash_leaf_guard(val, h);
-            }
-        }
-        Value::Array(arr) if arr.len() <= 16 => {
-            for val in arr {
-                hash_leaf_guard(val, h);
-            }
-        }
-        Value::Array(arr) => {
-            for val in arr.iter().take(8).chain(arr.iter().rev().take(8)) {
-                hash_leaf_guard(val, h);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn value_root_addr(v: &Value) -> usize {
-    match v {
-        Value::String(s) => non_empty_addr(s),
-        Value::Array(arr) => if arr.is_empty() { 0 } else { arr.as_ptr().addr() },
-        Value::Object(obj) => obj.iter().next().map_or(0, |(_, x)| std::ptr::from_ref(x).addr()),
-        _ => 0,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SettledToolGuard {
-    id_addr: usize,
-    input_addr: usize,
-    meta_addr: usize,
-    stamp: u64,
-}
-
-impl SettledToolGuard {
-    fn of(p: &Part) -> Option<Self> {
-        let Part::Tool { id, name, title, status, input, files, metadata } = p else {
-            return None;
-        };
-        if id.is_empty() || !matches!(status, ToolStatus::Completed | ToolStatus::Error) {
-            return None;
-        }
-        let mut h = DefaultHasher::new();
-        let files_addr = if files.is_empty() { 0 } else { files.as_ptr().addr() };
-        (id, name, title, std::mem::discriminant(status), files.len(), files_addr, opencode_kit::model::tool_ran(metadata)).hash(&mut h);
-        for f in files {
-            (&f.mime, &f.name, &f.media, f.bytes.len()).hash(&mut h);
-        }
-        hash_shallow_value(input, &mut h);
-        hash_shallow_value(metadata, &mut h);
-        let out = opencode_kit::model::tool_output(status, metadata).unwrap_or("").as_bytes();
-        let err = opencode_kit::model::tool_error(metadata).unwrap_or("").as_bytes();
-        (out.len(), &out[..out.len().min(32)], &out[out.len().saturating_sub(32)..]).hash(&mut h);
-        (err.len(), &err[..err.len().min(32)], &err[err.len().saturating_sub(32)..]).hash(&mut h);
-        Some(Self {
-            id_addr: non_empty_addr(id),
-            input_addr: value_root_addr(input),
-            meta_addr: value_root_addr(metadata),
-            stamp: h.finish(),
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SettledToolEntry {
-    guard: SettledToolGuard,
-    hash: u64,
-}
-
-struct MsgPartHashes {
-    msg_id_addr: usize,
-    parts: Vec<Option<SettledToolEntry>>,
-}
+/// Settled tool-part detail hashes kept per session, keyed by authoritative `Assistant::part_gen`.
+const PART_KEPT: usize = 512;
 
 struct SessionCache {
     version: u64,
@@ -146,7 +34,7 @@ struct SessionCache {
     last_id: Option<String>,
     per_msg: Vec<Option<u64>>,
     per_msg_detail: Vec<Option<u64>>,
-    part_detail: SessionLru<String, MsgPartHashes, PART_KEPT>,
+    part_detail: SessionLru<NonZeroU64, u64, PART_KEPT>,
     /// Cached summary range hash keyed by `(range.start, range.end, group) -> hash`.
     ranges: HashMap<(usize, usize, bool), u64>,
     /// Cached content-complete range hash keyed by `(range.start, range.end) -> hash`.
@@ -192,9 +80,6 @@ impl SessionCache {
 
     fn invalidate_from(&mut self, at: usize, version: u64, t: &Transcript) {
         let n = t.messages.len();
-        if n < self.len {
-            self.part_detail.retain(|id, _| t.messages.iter().any(|m| m.id() == id));
-        }
         self.per_msg.truncate(at.min(self.per_msg.len()));
         self.per_msg.resize(n, None);
         self.per_msg_detail.truncate(at.min(self.per_msg_detail.len()));
@@ -333,10 +218,6 @@ pub(super) fn detail_of<S: TimelineHost>(
     })
 }
 
-fn non_empty_addr(s: &str) -> usize {
-    if s.is_empty() { 0 } else { s.as_ptr().addr() }
-}
-
 fn detail_part_hash(p: &Part) -> u64 {
     let mut h = DefaultHasher::new();
     match p {
@@ -354,7 +235,7 @@ fn detail_part_hash(p: &Part) -> u64 {
     h.finish()
 }
 
-fn detail_message_hash(m: &Message, part_detail: Option<&mut SessionLru<String, MsgPartHashes, PART_KEPT>>) -> u64 {
+fn detail_message_hash(m: &Message, part_detail: Option<&mut SessionLru<NonZeroU64, u64, PART_KEPT>>) -> u64 {
     let mut h = DefaultHasher::new();
     match m {
         Message::User { id, text } => (0u8, id, text).hash(&mut h),
@@ -362,7 +243,7 @@ fn detail_message_hash(m: &Message, part_detail: Option<&mut SessionLru<String, 
         Message::Compaction(c) => (2u8, &c.id, std::mem::discriminant(&c.status), c.manual, &c.summary, c.native, &c.error, c.created).hash(&mut h),
         Message::Note { id, text, failed, step } => {
             (3u8, id, text, *failed).hash(&mut h);
-            detail_assistant_hash(step, None, &mut h);
+            detail_assistant_hash(step, part_detail, &mut h);
         }
         Message::Assistant(a) => {
             4u8.hash(&mut h);
@@ -374,7 +255,7 @@ fn detail_message_hash(m: &Message, part_detail: Option<&mut SessionLru<String, 
 
 fn detail_assistant_hash(
     a: &opencode_kit::model::Assistant,
-    part_detail: Option<&mut SessionLru<String, MsgPartHashes, PART_KEPT>>,
+    mut part_detail: Option<&mut SessionLru<NonZeroU64, u64, PART_KEPT>>,
     h: &mut impl Hasher,
 ) {
     (&a.id, a.completed, &a.error, &a.text_phases, a.parts.len()).hash(h);
@@ -383,53 +264,13 @@ fn detail_assistant_hash(
     } else {
         false.hash(h);
     }
-    let has_settled_tool = !a.id.is_empty() && a.parts.iter().any(|p| {
-        matches!(p, Part::Tool { id, status: ToolStatus::Completed | ToolStatus::Error, .. } if !id.is_empty())
-    });
-    match part_detail {
-        Some(pd) if has_settled_tool => {
-            let msg_addr = non_empty_addr(&a.id);
-            if pd.get(a.id.as_str()).is_none() {
-                pd.insert_or_evict(
-                    a.id.clone(),
-                    MsgPartHashes { msg_id_addr: msg_addr, parts: Vec::with_capacity(a.parts.len()) },
-                );
-            }
-            let Some(cached) = pd.get_mut(a.id.as_str()) else { return };
-            if cached.msg_id_addr != msg_addr || a.parts.len() < cached.parts.len() {
-                cached.msg_id_addr = msg_addr;
-                cached.parts.clear();
-            }
-            if cached.parts.len() < a.parts.len() {
-                cached.parts.resize(a.parts.len(), None);
-            }
-            for (slot, p) in cached.parts.iter_mut().zip(&a.parts) {
-                if let Some(guard) = SettledToolGuard::of(p) {
-                    let ph = match *slot {
-                        Some(entry) if entry.guard == guard => entry.hash,
-                        _ => {
-                            let hash = detail_part_hash(p);
-                            *slot = Some(SettledToolEntry { guard, hash });
-                            hash
-                        }
-                    };
-                    ph.hash(h);
-                } else {
-                    *slot = None;
-                    detail_part_hash(p).hash(h);
-                }
-            }
-        }
-        other => {
-            if let Some(pd) = other
-                && !a.id.is_empty()
-            {
-                pd.remove(a.id.as_str());
-            }
-            for p in &a.parts {
-                detail_part_hash(p).hash(h);
-            }
-        }
+    for (pi, p) in a.parts.iter().enumerate() {
+        let settled_tool = matches!(p, Part::Tool { status: ToolStatus::Completed | ToolStatus::Error, .. });
+        let ph = match (part_detail.as_deref_mut(), settled_tool.then(|| a.part_gen(pi)).flatten()) {
+            (Some(pd), Some(stamp)) => *pd.get_or_insert_with(stamp, || detail_part_hash(p)).0,
+            _ => detail_part_hash(p),
+        };
+        ph.hash(h);
     }
 }
 

@@ -44,6 +44,7 @@ impl<K: Eq + Hash, V, const N: usize> SessionLru<K, V, N> {
         self.map.remove(key).map(|s| s.value)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         self.map.retain(|k, s| keep(k, &mut s.value));
     }
