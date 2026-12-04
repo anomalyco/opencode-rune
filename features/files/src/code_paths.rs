@@ -230,13 +230,14 @@ pub(crate) fn execute_check_code_path(srv: &Server, dir: &str, target: &str) -> 
 }
 
 /// Whether machine file `path` exists, by listing its folder on its machine (a check moves no
-/// content, as for a local one).
+/// content, as for a local one). Entries are matched by name: the server lists them with `~`
+/// expanded and drives written with `/`, so their full paths needn't read as `path` does.
 fn machine_file_exists(srv: &Server, path: &str) -> bool {
-    use opencode_kit::machine_path::{canonical, parse};
-    let (Some(p), Some(want)) = (parse(path), canonical(path)) else { return false };
-    let folder = format!("{}:{}", p.machine, opencode_kit::path::parent(p.path));
-    srv.machine_files(&folder)
-        .is_ok_and(|entries| entries.iter().any(|(e, is_dir)| !is_dir && canonical(e).as_deref() == Some(want.as_str())))
+    use opencode_kit::path::{basename, parent};
+    let Some(p) = opencode_kit::machine_path::parse(path) else { return false };
+    let name = basename(p.path);
+    let folder = format!("{}:{}", p.machine, parent(p.path));
+    srv.machine_files(&folder).is_ok_and(|entries| entries.iter().any(|(e, is_dir)| !is_dir && basename(e) == name))
 }
 
 /// `checkFileLinkExists` with no base: `~` names the server's `home` (no until it is known,
