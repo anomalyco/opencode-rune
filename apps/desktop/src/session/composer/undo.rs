@@ -209,8 +209,9 @@ pub fn pressed(s: &mut App, toast: u64, tx: &mut Tx) {
 /// nothing, so holding ⌘Z can't empty the trail. Whether it took the key.
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(redo) = undo_chord(ev) else { return false };
-    // Settings, a dialog, a menu or Search sessions has the keys: ⌘Z is theirs, or nothing.
-    if s.settings_open() || !s.kernel.overlays.is_empty() {
+    // Settings, a dialog, a menu, a model picker, a lightbox, a plugin's popover or Search
+    // sessions has the keys: ⌘Z is theirs, or nothing.
+    if s.settings_open() || !s.kernel.overlays.is_empty() || crate::popup::modal_open_below_popup(s) || s.plugins.overlay.is_open() {
         return false;
     }
     if !s.composer_ext.undos.trail.can(redo, *s.clock) {
