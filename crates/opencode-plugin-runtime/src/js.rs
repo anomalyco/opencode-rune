@@ -279,7 +279,7 @@ pub fn arg_str_vec(ctx: &HostCtx<'_>, args: impl JsArgs, index: usize) -> JsResu
     Ok(out)
 }
 
-// ---- Snapshot cache & deep copy ---------------------------------------------------------------
+// ---- Snapshot cache ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct Snapshots(HashMap<String, (u64, JsObj)>);
@@ -290,24 +290,50 @@ return (function() {
   const isFrozen = Object.isFrozen;
   const keys = Object.keys;
   const isArray = Array.isArray;
-  const isView = typeof ArrayBuffer === "function" && typeof ArrayBuffer.isView === "function"
-    ? ArrayBuffer.isView
+  const ArrayBufferCtor = typeof ArrayBuffer === "function" ? ArrayBuffer : null;
+  const MapCtor = typeof Map === "function" ? Map : null;
+  const SetCtor = typeof Set === "function" ? Set : null;
+  const DateCtor = typeof Date === "function" ? Date : null;
+  const isView = ArrayBufferCtor && typeof ArrayBufferCtor.isView === "function"
+    ? ArrayBufferCtor.isView
     : function() { return false; };
+  function hasMutableSlots(v) {
+    if (isView(v)) return true;
+    if (ArrayBufferCtor && v instanceof ArrayBufferCtor) return true;
+    if (MapCtor && v instanceof MapCtor) return true;
+    if (SetCtor && v instanceof SetCtor) return true;
+    if (DateCtor && v instanceof DateCtor) return true;
+    return false;
+  }
   function deepFreeze(v, depth) {
-    if (depth >= 8 || v === null || typeof v !== "object" || isView(v) || isFrozen(v)) {
-      return v;
+    if (v === null || typeof v !== "object") {
+      return true;
+    }
+    if (depth >= 8 || hasMutableSlots(v)) {
+      return false;
+    }
+    if (isFrozen(v)) {
+      return true;
+    }
+    freeze(v);
+    if (!isFrozen(v)) {
+      return false;
     }
     if (isArray(v)) {
       for (let i = 0; i < v.length; i++) {
-        deepFreeze(v[i], depth + 1);
+        if (!deepFreeze(v[i], depth + 1)) {
+          return false;
+        }
       }
-      return freeze(v);
+      return true;
     }
     const ks = keys(v);
     for (let i = 0; i < ks.length; i++) {
-      deepFreeze(v[ks[i]], depth + 1);
+      if (!deepFreeze(v[ks[i]], depth + 1)) {
+        return false;
+      }
     }
-    return freeze(v);
+    return true;
   }
   return function(v) {
     return deepFreeze(v, 0);
@@ -315,13 +341,31 @@ return (function() {
 })();
 "#;
 
-fn deep_freeze(ctx: &mut HostCtx<'_>, val: Val) -> JsResult<Val> {
+fn deep_freeze(ctx: &mut HostCtx<'_>, val: Val) -> bool {
     crate::chunk::eval_call(ctx, "=@opencode/snapshot-freeze", DEEP_FREEZE_JS, &[val])
+        .ok()
+        .and_then(Val::as_bool)
+        == Some(true)
+}
+
+/// Returns `val` directly for frozen objects, or a fresh mutable outer array over the cached
+/// frozen elements when `val` is an array so callers can `.sort()` / `.reverse()` / `.push()`
+/// list snapshots without mutating shared cached state.
+fn return_snapshot(ctx: &mut HostCtx<'_>, val: Val) -> Val {
+    let Some(len) = ctx.array_len(val) else {
+        return val;
+    };
+    let mut elems = Vec::with_capacity(len);
+    for i in 0..len {
+        elems.push(ctx.array_get(val, i).unwrap_or(Val::UNDEFINED));
+    }
+    ctx.new_array_from(&elems)
 }
 
 /// The record in `slot` built from `stamp`: `build` runs only when `stamp` moved, deeply
-/// freezing the result once on cache miss so cache hits return the pinned value in O(1) with
-/// zero copying while preventing scripts from mutating shared cached state.
+/// freezing the result once on cache miss so object cache hits return the pinned value in O(1)
+/// with zero copying (and array cache hits shallow-copy only the outer array over frozen items)
+/// while preventing scripts from mutating shared cached state.
 pub fn snapshot(
     ctx: &mut HostCtx<'_>,
     slot: &str,
@@ -336,21 +380,21 @@ pub fn snapshot(
         })
         .flatten();
     if let Some(kept) = hit {
-        return Ok(kept.val(ctx));
+        let val = kept.val(ctx);
+        return Ok(return_snapshot(ctx, val));
     }
     let built = build(ctx)?;
-    if !built.is_obj_ref() {
-        ctx.with_user_data_mut::<Snapshots, _>(|s| { s.0.remove(slot); });
-        return Ok(built);
-    }
-    deep_freeze(ctx, built)?;
-    if !ctx.obj_is_frozen(built) {
-        ctx.with_user_data_mut::<Snapshots, _>(|s| { s.0.remove(slot); });
-        return Ok(built);
+    if !built.is_obj_ref() || !deep_freeze(ctx, built) || !ctx.obj_is_frozen(built) {
+        ctx.with_user_data_mut::<Snapshots, _>(|s| {
+            s.0.remove(slot);
+        });
+        return Ok(return_snapshot(ctx, built));
     }
     let Some(pinned) = JsObj::pin(ctx, built) else {
-        ctx.with_user_data_mut::<Snapshots, _>(|s| { s.0.remove(slot); });
-        return Ok(built);
+        ctx.with_user_data_mut::<Snapshots, _>(|s| {
+            s.0.remove(slot);
+        });
+        return Ok(return_snapshot(ctx, built));
     };
     ctx.with_user_data_or_default::<Snapshots, _>(|s| {
         if s.0.len() >= 256 {
@@ -358,42 +402,7 @@ pub fn snapshot(
         }
         s.0.insert(slot.to_owned(), (stamp, pinned));
     });
-    Ok(built)
-}
-
-/// Deep-copies plain JS objects, arrays, and byte arrays up to 8 levels deep using pre-interned keys.
-pub fn deep_copy(ctx: &mut HostCtx<'_>, v: Val) -> Val {
-    deep_copy_inner(ctx, v, 0)
-}
-
-fn deep_copy_inner(ctx: &mut HostCtx<'_>, v: Val, depth: usize) -> Val {
-    if depth >= 8 || !v.is_obj_ref() || ctx.is_fn(v) {
-        return v;
-    }
-    if let Some(bytes) = ctx.as_bytes(v) {
-        return ctx.new_bytes(&bytes);
-    }
-    if let Some(len) = ctx.array_len(v) {
-        let mut items = Vec::with_capacity(len);
-        for i in 0..len {
-            items.push(ctx.array_get(v, i).unwrap_or(Val::UNDEFINED));
-        }
-        for item in &mut items {
-            *item = deep_copy_inner(ctx, *item, depth + 1);
-        }
-        return ctx.new_array_from(&items);
-    }
-    if ctx.is_object(v) {
-        let mut fields = Vec::new();
-        ctx.obj_for_each(v, |name, val| fields.push((name.to_owned(), val)));
-        let out = ctx.new_object(fields.len());
-        for (name, val) in fields {
-            let copied = deep_copy_inner(ctx, val, depth + 1);
-            ctx.obj_set_str(out, &name, copied);
-        }
-        return out;
-    }
-    v
+    Ok(return_snapshot(ctx, built))
 }
 
 // ---- JSON, Data, ServerResource, Hashing, URI, UUID -------------------------------------------
