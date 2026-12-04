@@ -241,7 +241,7 @@ impl RowSpec {
                 }
                 RowContent::User { message, above, below, top, fold } => {
                     if let Message::User { id, text, .. } = &t.messages[*message]
-                        && (s.user_glow_at(id).is_none() || s.user_glow(id).is_some())
+                        && s.user_glow_at(id).is_none()
                         && !s.user_menu_open_on(id)
                         && model::user_comments(id).is_empty()
                         && opencode_kit::mention::user_mentions(id).is_empty()
@@ -258,8 +258,7 @@ impl RowSpec {
                         // A turn's place is only for its heading, which only a reader gets.
                         let (turn, more) = if s.assistive() { (turn_of(t, *message), s.more_above(&t.session)) } else { ((0, 0), false) };
                         let look = (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(), crate::style::hover_none());
-                        let glow = s.user_glow(id).map(|g| g.source.id());
-                        let ver = (&t.session, id.as_str(), text.as_str(), [*above, *below, fold.past, s.fold_user_messages(), open, shutting, self.streaming, s.smooth_timeline()], quotes, (look, fold.viewport.to_bits(), [top.to_bits(), self.room_under(s).to_bits()], crate::scroller::device_scale().to_bits()), find_ver, s.user_status_version(id), &meta, (crate::style::content_w().to_bits(), turn, more, s.assistive(), glow));
+                        let ver = (&t.session, id.as_str(), text.as_str(), [*above, *below, fold.past, s.fold_user_messages(), open, shutting, self.streaming, s.smooth_timeline()], quotes, (look, fold.viewport.to_bits(), [top.to_bits(), self.room_under(s).to_bits()], crate::scroller::device_scale().to_bits()), find_ver, s.user_status_version(id), &meta, (crate::style::content_w().to_bits(), turn, more, s.assistive()));
                         return rune::memo(self.key.clone(), ver, || {
                             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                             let run = Place { above: *above, below: *below, top: *top, fold: *fold };

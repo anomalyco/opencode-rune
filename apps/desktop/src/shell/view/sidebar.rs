@@ -220,12 +220,12 @@ fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
         crate::keymap::overrides::version(),
         peek_shown,
     );
-    rune::region_with("sidebar-contents", inputs, || contents(s, p, top, peek_shown))
+    rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
 
 /// What the sidebar holds, `w` wide from `top` down: the header line where the traffic lights
 /// share it, Home, Search sessions and New session, then the tabs (or the inbox).
-fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
+fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash::Hash) -> El {
     let chrome = chrome();
     let home = s.route == Route::Home && !s.settings_open();
     let new = || action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
@@ -299,7 +299,9 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
         .children((s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions).then(|| {
             if crate::tabs::groups::on(s) { tab_groups::controls(s, p) } else { el().key("tabs-gap").w_full().h(16.0) }
         }))
-        .child(list(s, p))
+        // The history header reads sidebar_w to decide which buttons fit. Its resize must
+        // not rebuild the session list, whose rows only need the new layout constraints.
+        .child(rune::region_with("sidebar-list", inputs, || list(s, p)))
         .children(crate::plugin_host::sidebar_items(s, p))
 }
 

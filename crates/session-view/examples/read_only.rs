@@ -15,10 +15,6 @@ use session_view::story::{
 };
 use session_view::KNOB_GROUPS;
 
-// Include allocations in frame-profile traces of this standalone story host, as in Desktop.
-#[global_allocator]
-static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
-
 fn fresh(real: &Host) -> Host {
     let mut h = Host {
         knobs: real.knobs.clone(),
@@ -73,7 +69,6 @@ fn side(s: &Host, knobs: &'static [rune_knobs::Group], active: bool, cx: &mut Cx
 
 fn playground() -> Playground<Host> {
     let mut pg = Playground::<Host>::new()
-        .enabled(true)
         .scenes(|name| name.contains('/'))
         .fresh(fresh)
         .keep(|stage, real| real.knobs = stage.knobs.clone())

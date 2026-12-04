@@ -129,16 +129,15 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         // The bubble stays in the timeline's direction, so its tightened corners always face the
         // timeline's outer wall; its lines read their own way inside it (`dir_by_paragraph`).
         .hover_motion(INSTANT, INSTANT);
-    let live_glow = (!pending).then(|| s.user_glow(id)).flatten();
-    if glow > 0.0 || live_glow.is_some() {
+    if glow > 0.0 {
         // A quiet surface lift under the text, with no glow rim.
         let lift = p.lift;
-        let layer = el().key("glow").absolute(0.0, 0.0).w_full().h_full().corners([10.0, top, end, 10.0])
-            .fill(lift.alpha(0.1)).opacity_motion(INSTANT);
-        bubble = bubble.child(match live_glow {
-            Some(opacity) => layer.live_opacity(opacity),
-            None => layer.opacity(glow),
-        });
+        bubble = bubble.child(
+            el().key("glow").absolute(0.0, 0.0).w_full().h_full().corners([10.0, top, end, 10.0])
+                .fill(lift.alpha(0.1))
+                .opacity(glow)
+                .opacity_motion(INSTANT),
+        );
     }
     let ink = if pending { p.muted } else { p.text };
     // Mentions read as badges (copying as their text); plain http(s) URLs become clickable links
