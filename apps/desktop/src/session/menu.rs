@@ -255,6 +255,8 @@ impl SessionMenuHost for App {
     }
 
     fn tab_menu_extra(&self, uid: &str) -> Vec<crate::session_menu::Line> {
+        // Experimental › Snooze tabs adds its submenu after the others.
+        let snooze = crate::tabs::snooze::menu_lines(self, uid);
         if self.settings.new_navigation_enabled() {
             let mut out = crate::shell::navigation::groups::tab_menu_lines(self, uid);
             if let Some(t) = self.tab(uid)
@@ -264,12 +266,18 @@ impl SessionMenuHost for App {
                 lead.extend(out);
                 out = lead;
             }
+            out.extend(snooze);
             return out;
         }
-        crate::tabs::groups::tab_menu(self, uid)
+        let mut out = crate::tabs::groups::tab_menu(self, uid);
+        out.extend(snooze);
+        out
     }
 
-    fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, _tx: &mut Tx) -> bool {
+    fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {
+            return true;
+        }
         if self.settings.new_navigation_enabled() {
             if let Some(t) = self.tab(uid)
                 && !t.is_draft()
