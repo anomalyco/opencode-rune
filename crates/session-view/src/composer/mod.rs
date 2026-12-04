@@ -608,6 +608,11 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                     .key("editor")
                     .transition(s.composer_face_transition())
                     .w_full()
+                    // While the editor springs open to new lines (`animate_edit_layout`), its
+                    // layout already holds them, so the scroll fade below sees nothing hidden and
+                    // the moving bottom edge would slice them. Feather that edge over the prompt's
+                    // own 8 pt bottom padding, which is empty at rest.
+                    .clip_fade_linear(0.0, 0.0, 0.0, 8.0)
                     .shrink()
                     .grow(if held.is_some() { 1.0 } else { 0.0 })
                     // `composer-scroll`: a plain `overflow-y: auto` box's bar (`editor.tsx:296-300`), in
