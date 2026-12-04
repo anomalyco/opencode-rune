@@ -207,20 +207,21 @@ fn embed_js_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
     let compiled = precompile_jobs(&jobs);
     let mut psbc_by_plugin: Vec<Vec<(&str, std::path::PathBuf)>> = vec![Vec::new(); bundles.len()];
     for ((plugin_idx, id, rel, _), result) in jobs.iter().zip(compiled) {
-        match result {
-            Ok(bytes) => {
-                let psbc_path = psbc_root.join(id).join(format!("{rel}.psbc"));
-                if let Some(parent) = psbc_path.parent() {
-                    std::fs::create_dir_all(parent).ok();
-                }
-                write_if_changed(&psbc_path, &bytes);
-                psbc_by_plugin[*plugin_idx].push((*rel, psbc_path));
-            }
-            Err(msg) => {
-                // Keep source on compile failure: the plugin console shows the original syntax error.
-                println!("cargo:warning=failed to precompile built-in plugin {id}/{rel}: {msg}");
+        let bytes = result.unwrap_or_else(|msg| panic!("failed to precompile built-in plugin {id}/{rel}: {msg}"));
+        let mut psbc_path = psbc_root.join(id);
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                psbc_path.push(format!("{part}.psbc"));
+            } else {
+                psbc_path.push(part);
             }
         }
+        if let Some(parent) = psbc_path.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create {}: {e}", parent.display()));
+        }
+        write_if_changed(&psbc_path, &bytes);
+        psbc_by_plugin[*plugin_idx].push((*rel, psbc_path));
     }
 
     for (bundle, psbc_files) in bundles.iter().zip(psbc_by_plugin) {
@@ -258,16 +259,14 @@ fn embed_js_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
 
     fn precompile_jobs(jobs: &[(usize, &str, &str, &str)]) -> Vec<Result<Vec<u8>, String>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        // Always run on 8 MiB worker threads (never the build script's 1 MiB Windows main stack).
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(jobs.len().max(1));
-        if workers <= 1 {
-            return jobs
-                .iter()
-                .map(|(_, _, rel, src)| rune_psychoscript::precompile_module(rel, src).map_err(|e| e.message))
-                .collect();
-        }
+            .clamp(1, jobs.len());
         let next = AtomicUsize::new(0);
         let run = || -> Vec<(usize, Result<Vec<u8>, String>)> {
             let mut local = Vec::new();
@@ -284,32 +283,25 @@ fn embed_js_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
         };
         let mut results: Vec<Option<Result<Vec<u8>, String>>> = (0..jobs.len()).map(|_| None).collect();
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers - 1);
-            for _ in 1..workers {
-                if let Ok(h) = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, run) {
-                    handles.push(h);
-                }
-            }
-            for (idx, res) in run() {
-                results[idx] = Some(res);
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let h = std::thread::Builder::new()
+                    .name("psbc-precompile".to_owned())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, run)
+                    .unwrap_or_else(|e| panic!("spawn psbc-precompile worker: {e}"));
+                handles.push(h);
             }
             for h in handles {
-                if let Ok(part) = h.join() {
-                    for (idx, res) in part {
-                        results[idx] = Some(res);
-                    }
+                let part = h.join().unwrap_or_else(|_| panic!("psbc-precompile worker panicked"));
+                for (idx, res) in part {
+                    results[idx] = Some(res);
                 }
             }
         });
         results
             .into_iter()
-            .enumerate()
-            .map(|(idx, slot)| {
-                slot.unwrap_or_else(|| {
-                    let (_, _, rel, src) = jobs[idx];
-                    rune_psychoscript::precompile_module(rel, src).map_err(|e| e.message)
-                })
-            })
+            .map(|slot| slot.unwrap_or_else(|| panic!("every precompile job must complete")))
             .collect()
     }
 
