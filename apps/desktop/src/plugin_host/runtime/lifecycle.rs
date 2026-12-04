@@ -446,6 +446,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         app.plugins.titlebar_focus = focused_pill.map(str::to_owned);
         changed = true;
     }
+    changed |= crate::plugin_host::ui::titlebar_pill::poll(app, now, tx);
     changed |= dormant::poll(app, tx);
     changed |= poll_restarts(app, tx);
     if app.plugins.boot.later().is_empty() {

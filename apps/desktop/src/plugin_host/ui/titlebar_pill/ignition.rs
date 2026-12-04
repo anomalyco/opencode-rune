@@ -1,0 +1,190 @@
+//! Ignition: the Update pill's light. Hovering lights a pool under the arrow, inside the pill,
+//! holding swells it, letting go flares it, and a comet loads in the icon's box while the update
+//! installs. `ignition.wgsl` draws it on the GPU: everything inside the capsule over the pill
+//! itself, and only the soft auras as it arrives and when it's let go on a pointer-transparent
+//! layer around the icon.
+//!
+//! Each moment is a time stamped on the window clock (`Tx::clock`), and the shaders work out
+//! the rest from `u_rune.time`. The clock runs only while something moves (`Ignition::running`):
+//! a pill at rest draws nothing, and Reduce Motion never starts it.
+
+use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
+
+use rune::{ShaderSpec, ShaderUniforms, Tx};
+
+const SOURCE: &str = include_str!("ignition.wgsl");
+static PILL: LazyLock<ShaderSpec> = LazyLock::new(|| ShaderSpec::with_entry_point(SOURCE, "fs_pill"));
+static FX: LazyLock<ShaderSpec> = LazyLock::new(|| ShaderSpec::with_entry_point(SOURCE, "fs_fx"));
+
+/// The fx layer's size, and where the icon's centre sits on it: room all round for the auras.
+pub const FX_SIZE: [f32; 2] = [72.0, 72.0];
+pub const FX_GLYPH: [f32; 2] = [36.0, 36.0];
+
+/// How long each moment keeps the clock running after it starts.
+const ARRIVE_LIFE: f64 = 1.3;
+const LEAVE_LIFE: f64 = 0.45;
+const FLARE_LIFE: f64 = 1.0;
+
+pub fn pill_shader() -> &'static ShaderSpec {
+    &PILL
+}
+
+pub fn fx_shader() -> &'static ShaderSpec {
+    &FX
+}
+
+/// One pill's light: when each moment happened on the window clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ignition {
+    hover_at: Option<f64>,
+    leave_at: Option<f64>,
+    press_at: Option<f64>,
+    flare_at: Option<f64>,
+    flare_power: f32,
+    arrive_at: Option<f64>,
+    seen: bool,
+    /// Bumped to mount the pill afresh, so it arrives again (the story's A).
+    pub generation: u32,
+    /// The clock keeps running until this time for a moment that's still playing out.
+    until: f64,
+}
+
+impl Hash for Ignition {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        for t in [self.hover_at, self.leave_at, self.press_at, self.flare_at, self.arrive_at] {
+            t.map(f64::to_bits).hash(h);
+        }
+        self.flare_power.to_bits().hash(h);
+        (self.seen, self.generation, self.until.to_bits()).hash(h);
+    }
+}
+
+impl Ignition {
+    /// Whether the pointer is holding the pill down.
+    pub fn charging(&self) -> bool {
+        self.press_at.is_some()
+    }
+
+    /// Whether the shaders need the clock: primed, charging, installing or still settling.
+    pub fn running(&self, hovered: bool, busy: bool) -> bool {
+        hovered || busy || self.charging() || self.until > 0.0
+    }
+
+    fn keep(&mut self, until: f64, tx: &mut Tx) {
+        self.until = self.until.max(until);
+        tx.wake_at(self.until);
+    }
+
+    pub fn hovered(&mut self, inside: bool, tx: &mut Tx) {
+        let now = tx.clock();
+        if inside {
+            self.hover_at = Some(now);
+        } else {
+            self.leave_at = Some(now);
+            self.press_at = None;
+            self.keep(now + LEAVE_LIFE, tx);
+        }
+    }
+
+    pub fn press(&mut self, tx: &mut Tx) {
+        self.press_at = Some(tx.clock());
+    }
+
+    /// The press let go: over the pill it flares with the charge it built in `charge_secs`.
+    pub fn release(&mut self, over: bool, charge_secs: f32, tx: &mut Tx) {
+        let now = tx.clock();
+        let held = self.press_at.take().map_or(0.0, |at| now - at);
+        if over {
+            self.flare((held as f32 / charge_secs.max(0.05)).clamp(0.0, 1.0), tx);
+        } else {
+            self.keep(now + LEAVE_LIFE, tx);
+        }
+    }
+
+    /// The flare as it's let go; a second call in the same event (the press after the drag's
+    /// release) keeps the first's charge.
+    pub fn flare(&mut self, power: f32, tx: &mut Tx) {
+        let now = tx.clock();
+        if self.flare_at == Some(now) {
+            return;
+        }
+        self.flare_at = Some(now);
+        self.flare_power = power;
+        self.keep(now + FLARE_LIFE, tx);
+    }
+
+    /// The pill's first layout: it arrives once. Returns whether that was now.
+    pub fn arrive(&mut self, reduced: bool, tx: &mut Tx) -> bool {
+        if self.seen {
+            return false;
+        }
+        self.seen = true;
+        if !reduced {
+            let now = tx.clock();
+            self.arrive_at = Some(now);
+            self.keep(now + ARRIVE_LIFE, tx);
+        }
+        true
+    }
+
+    /// Mount the pill afresh so it arrives again.
+    pub fn rearrive(&mut self) {
+        *self = Ignition { generation: self.generation + 1, ..Ignition::default() };
+    }
+
+    /// The poll: stops the clock once the last moment has played out. Returns whether it did.
+    pub fn settle(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.until <= 0.0 {
+            return false;
+        }
+        if now + 1e-6 < self.until {
+            tx.wake_at(self.until);
+            return false;
+        }
+        self.until = 0.0;
+        true
+    }
+}
+
+/// What the shaders need beyond the moments.
+pub struct Look {
+    pub glyph_left: bool,
+    pub dark: bool,
+    pub side: f32,
+    pub hovered: bool,
+    pub busy: bool,
+    pub live: bool,
+    pub glow: f32,
+    pub flicker: f32,
+    pub charge_secs: f32,
+}
+
+/// The params `ignition.wgsl` reads, in its order.
+pub fn uniforms(ig: &Ignition, look: &Look) -> ShaderUniforms {
+    let at = |t: Option<f64>| t.map_or(-1.0e6, |t| t as f32);
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    // Saturated cobalt glow and an ice-cyan highlight on dark; on light, cobalt and azure that
+    // paint cleanly over the pale pill.
+    let (glow, ice) = if look.dark { ([0.25, 0.43, 1.0, 1.0], [0.66, 0.9, 1.0, 1.0]) } else { ([0.14, 0.34, 1.0, 1.0], [0.04, 0.55, 1.0, 1.0]) };
+    ShaderUniforms::new()
+        .f32(flag(look.glyph_left))
+        .f32(flag(look.dark))
+        .f32(at(ig.hover_at))
+        .f32(at(ig.leave_at))
+        .f32(at(ig.press_at))
+        .f32(ig.flare_power)
+        .f32(at(ig.flare_at))
+        .f32(at(ig.arrive_at))
+        .f32(flag(look.busy))
+        .f32(flag(look.hovered))
+        .f32(look.glow)
+        .f32(look.flicker)
+        .f32(look.side)
+        .f32(flag(look.live))
+        .f32(look.charge_secs)
+        .f32(0.0)
+        .vec4(glow)
+        .vec4(ice)
+        .vec2(FX_GLYPH)
+}

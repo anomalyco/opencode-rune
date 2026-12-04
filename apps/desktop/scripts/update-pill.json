@@ -1,14 +1,16 @@
 {
   "events": [
-    {"t": 0.4, "type": "move", "x": 8, "y": 8},
-    {"t": 1.0, "type": "move", "key": "plugin-titlebar-wrap-story-update-side"},
-    {"t": 2.6, "type": "move", "x": 8, "y": 8},
-    {"t": 3.4, "type": "move", "key": "plugin-titlebar-wrap-story-update-top"},
-    {"t": 5.0, "type": "move", "x": 8, "y": 8},
-    {"t": 5.8, "type": "move", "key": "plugin-titlebar-wrap-story-update-side"},
-    {"t": 6.05, "type": "move", "x": 8, "y": 8},
-    {"t": 6.2, "type": "move", "key": "plugin-titlebar-wrap-story-update-side"},
-    {"t": 7.2, "type": "move", "x": 8, "y": 8},
-    {"t": 8.0, "type": "mark", "name": "end"}
+    {"t":0,"type":"move","x":8,"y":8},
+    {"t":1.7,"type":"move","key":"plugin-titlebar-wrap-story-update-side"},
+    {"t":3.3,"type":"down","key":"plugin-titlebar-wrap-story-update-side"},
+    {"t":4.7,"type":"up","key":"plugin-titlebar-wrap-story-update-side"},
+    {"t":7,"type":"key","name":"x"},
+    {"t":7.3,"type":"move","x":8,"y":8},
+    {"t":8,"type":"move","key":"plugin-titlebar-wrap-story-update-top"},
+    {"t":9.6,"type":"down","key":"plugin-titlebar-wrap-story-update-top"},
+    {"t":10.9,"type":"up","key":"plugin-titlebar-wrap-story-update-top"},
+    {"t":13,"type":"key","name":"x"},
+    {"t":13.3,"type":"move","x":8,"y":8},
+    {"t":14.2,"type":"mark","name":"end"}
   ]
 }

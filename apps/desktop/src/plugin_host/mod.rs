@@ -97,7 +97,7 @@ pub fn surfaces_version(app: &App) -> u64 {
     crate::files::view::tree_width_generation().hash(&mut h);
     crate::updater::revision(app).hash(&mut h);
     app.plugins.titlebar_hover.hash(&mut h);
-    app.plugins.titlebar_drops.hash(&mut h);
+    app.plugins.titlebar_ignition.hash(&mut h);
     app.plugins.titlebar_focus.hash(&mut h);
     (*app.appearance_state.reduced_motion).hash(&mut h);
     let (mut reads_timeline_active, mut reads_composer_focus) = (false, false);
@@ -235,8 +235,8 @@ pub struct PluginHost {
     pub dialog: Option<OpenDialog>,
     /// The titlebar item the pointer is over, whose pill opens to show its label.
     pub titlebar_hover: Option<&'static str>,
-    /// How many times each titlebar item's arrow has dropped in, which keys the arrow it shows.
-    pub titlebar_drops: BTreeMap<&'static str, u32>,
+    /// Each titlebar item's light: when it was hovered, held, let go and arrived.
+    pub titlebar_ignition: BTreeMap<&'static str, ui::titlebar_pill::Ignition>,
     /// The titlebar item holding keyboard focus, whose pill opens to show its label (`focus-within`).
     pub titlebar_focus: Option<String>,
     /// The window lost the system's focus (`ctx.FocusChanged`); a new window has it.

@@ -4,28 +4,35 @@
 //! label before the icon; in the sidebar's footer (`vertical`) 28 across with the label after it.
 //!
 //! It springs open and shut (Desktop snaps), its label sliding out from beside the icon as the
-//! pill widens and fading before the closing edge reaches it. Each hover drops a fresh arrow in
-//! from above as the last one falls out the bottom. Reduce Motion lands all of it at once.
+//! pill widens and fading before the closing edge reaches it. The Updater's pill is a little
+//! jewel (`ignition`): it pops in on a soft aura and rests still behind a fine specular edge. On
+//! hover the arrow dips into a pool of light that comes up inside the pill; held, the pill
+//! squeezes and the pool swells; let go, it flares, and a comet loads in the icon's box while
+//! the update installs. Reduce Motion lands all of it at once and draws none of the light.
 
 use opencode_ui::focus::FocusExt;
-use rune::{Curve, Easing, El, MotionIntent, Spring, SpringPair, Transition, Tx, el, row, text};
+use rune::{Curve, Easing, El, ElementShader, MotionIntent, Phase, Spring, SpringPair, Transition, Tx, el, row, text};
 use rune_knobs::{Group, Knob};
 
 use crate::App;
 use crate::palette::Pal;
 
+mod ignition;
+
+pub use ignition::Ignition;
+
 /// Desktop's default titlebar item icon: a download arrow (`titlebar-items.tsx`).
 pub static DOWNLOAD: rune::Icon = rune::Icon { name: "titlebar-download", view: 14.0, body: r#"<path d="M7 11V3M3.5 7.63128L7 11L10.5 7.63128" stroke="currentColor" fill="none"/>"# };
 
-pub const OPEN: Knob = Knob::new("Pill open", 0.12, 0.6, 0.3).step(0.01).about("Spring seconds to grow out");
-pub const BOUNCE: Knob = Knob::new("Pill bounce", 0.0, 0.4, 0.12).step(0.01).about("Overshoot as it grows out");
+pub const OPEN: Knob = Knob::new("Pill open", 0.12, 0.8, 0.42).step(0.01).about("Spring seconds to grow out");
+pub const BOUNCE: Knob = Knob::new("Pill bounce", 0.0, 0.6, 0.3).step(0.01).about("Overshoot as it grows out");
 pub const CLOSE: Knob = Knob::new("Pill close", 0.1, 0.5, 0.22).step(0.01).about("Spring seconds to shrink back");
-pub const DROP: Knob = Knob::choice("Arrow drop", &["Off", "On"], 1).about("Drop a fresh arrow in on hover")
-    .hints(&["The arrow stays still", "The arrow falls out and a new one lands"]);
-pub const LAND: Knob = Knob::new("Arrow land", 0.2, 0.8, 0.42).step(0.01).about("Spring seconds the new arrow lands in");
-pub const LAND_BOUNCE: Knob = Knob::new("Arrow bounce", 0.0, 0.5, 0.32).step(0.01).about("How much the landing arrow bounces");
+pub const DIP: Knob = Knob::new("Arrow dip", 0.0, 0.8, 0.55).step(0.01).about("Bounce as the arrow dips on hover");
+pub const GLOW: Knob = Knob::new("Glow", 0.0, 2.0, 1.0).step(0.05).about("Brightness of the pool and flare");
+pub const FLICKER: Knob = Knob::new("Flicker", 0.0, 2.0, 1.0).step(0.05).about("Slow shimmer in the lit pool");
+pub const CHARGE: Knob = Knob::new("Charge", 0.3, 2.0, 0.9).step(0.05).about("Seconds held to reach full charge");
 
-pub const GROUP: Group = Group::new("Update pill", "window", &[OPEN, BOUNCE, CLOSE, DROP, LAND, LAND_BOUNCE]);
+pub const GROUP: Group = Group::new("Update pill", "window", &[OPEN, BOUNCE, CLOSE, DIP, GLOW, FLICKER, CHARGE]);
 rune_register::register!(crate::knobs::GROUP_LIST: Group = [GROUP]);
 
 /// What a pill shows: its plugin's `show()` answer.
@@ -44,18 +51,63 @@ fn mix_srgb(a: rune::Color, b: rune::Color, n: f32) -> rune::Color {
     rune::Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: a.a * n + b.a * (1.0 - n) }
 }
 
-/// The pointer entered (`inside`) or left pill `key`; entering one that isn't `busy` drops a
-/// fresh arrow in.
+fn reduced(s: &App) -> bool {
+    *s.appearance_state.reduced_motion
+}
+
+/// The pointer entered (`inside`) or left pill `key`.
 pub fn hover(s: &mut App, key: &'static str, inside: bool, busy: bool, tx: &mut Tx) {
     let now = inside.then_some(key);
     if s.plugins.titlebar_hover == now || !(inside || s.plugins.titlebar_hover == Some(key)) {
         return tx.live_only();
     }
     s.plugins.titlebar_hover = now;
-    if inside && !busy && !*s.appearance_state.reduced_motion && s.diag.knobs.get(&DROP) > 0.5 {
-        *s.plugins.titlebar_drops.entry(key).or_default() += 1;
+    if !busy {
+        s.plugins.titlebar_ignition.entry(key).or_default().hovered(inside, tx);
     }
     tx.animated();
+}
+
+/// The pointer went down on pill `key`: it starts charging.
+pub fn press(s: &mut App, key: &'static str, tx: &mut Tx) {
+    if reduced(s) {
+        return;
+    }
+    s.plugins.titlebar_ignition.entry(key).or_default().press(tx);
+    tx.animated();
+}
+
+/// The press on pill `key` let go, over it (`over`) or not.
+pub fn release(s: &mut App, key: &'static str, over: bool, tx: &mut Tx) {
+    let charge = s.diag.knobs.get(&CHARGE);
+    let Some(ig) = s.plugins.titlebar_ignition.get_mut(key) else { return };
+    if ig.charging() {
+        ig.release(over, charge, tx);
+        tx.animated();
+    }
+}
+
+/// Pill `key` ran its command (a click or a key): it flares, if a release hadn't already.
+fn flare(s: &mut App, key: &'static str, tx: &mut Tx) {
+    if !reduced(s) {
+        s.plugins.titlebar_ignition.entry(key).or_default().flare(0.5, tx);
+    }
+}
+
+fn arrive(s: &mut App, key: &'static str, tx: &mut Tx) {
+    let reduced = reduced(s);
+    if !s.plugins.titlebar_ignition.entry(key).or_default().arrive(reduced, tx) {
+        tx.live_only();
+    }
+}
+
+/// Stops each pill's shader clock once its last moment has played out.
+pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    for ig in s.plugins.titlebar_ignition.values_mut() {
+        changed |= ig.settle(now, tx);
+    }
+    changed
 }
 
 /// `pill` as a titlebar (`vertical` false) or sidebar footer item; a press runs `press`.
@@ -68,33 +120,56 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let rest_fill = mix_srgb(tint, p.bg_deep, if p.dark { 0.20 } else { 0.10 });
     let hover_fill = mix_srgb(tint, p.bg_deep, if p.dark { 0.25 } else { 0.14 });
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
-    let closed_x = if vertical == rtl { 8.0 } else { -8.0 };
+    let glyph_left = vertical != rtl;
+    let closed_x = if glyph_left { -8.0 } else { 8.0 };
     let key = pill.key;
     let hovered = app.plugins.titlebar_hover == Some(key);
     let open = hovered || app.plugins.titlebar_focus.as_deref() == Some(key);
     let side = if vertical { 28.0 } else { 20.0 };
     let busy = pill.busy;
-    // Opening overshoots a touch past the label's 16 pt of room; closing never dips under the
-    // circle. The fill and label ride the same spring.
+    let reduce = reduced(app);
+    let ig = app.plugins.titlebar_ignition.get(key).copied().unwrap_or_default();
+    let charging = ig.charging() && !busy;
+    let primed = (hovered || charging) && !busy;
+    let live = !reduce && ig.running(hovered, busy);
+    let look = ignition::Look {
+        glyph_left,
+        dark: p.dark,
+        side,
+        hovered,
+        busy,
+        live,
+        glow: k.get(&GLOW),
+        flicker: k.get(&FLICKER),
+        charge_secs: k.get(&CHARGE),
+    };
+    // Opening overshoots past the label's 16 pt of room with an elastic follow-through; closing
+    // never dips under the circle. The fill and label ride the same spring.
     let spring = if open { Spring::new(k.get(&OPEN), k.get(&BOUNCE)) } else { Spring::new(k.get(&CLOSE), 0.0) };
     let glyph = if busy {
-        rune_kit::Loader::new().size(12.0).color(p.v2.icon_accent).build(crate::palette::kit(p))
+        // While it installs the comet on the fx layer is the loader; Reduce Motion keeps the plain one.
+        reduce.then(|| rune_kit::Loader::new().size(12.0).color(p.v2.icon_accent).build(crate::palette::kit(p)))
     } else {
-        let n = app.plugins.titlebar_drops.get(key).copied().unwrap_or(0);
-        let fall = side * 0.5;
-        let drop = Transition::asymmetric(
-            Transition::offset(0.0, -fall).combined(Transition::opacity()),
-            Transition::offset(0.0, fall).combined(Transition::opacity()),
+        // Primed, the arrow dips into the pool and bobs back on a bouncy spring; held, it sinks
+        // and squashes into it under a slow, heavy one. It shrinks into the comet as the update
+        // starts installing, and grows back out of it in place, never leaving an empty circle.
+        let (dip, squash) = if charging { (1.6, 0.86) } else if primed { (1.2, 1.0) } else { (0.0, 1.0) };
+        let swap = Transition::asymmetric(Transition::scale(0.5), Transition::scale(0.4).combined(Transition::opacity()))
+            .springs(SpringPair::new(Spring::new(0.34, 0.45), Spring::new(0.2, 0.0)));
+        let bob = Spring::new(0.38, k.get(&DIP));
+        Some(
+            rune::icon(pill.icon, 14.0)
+                .color(icon_color)
+                .key(format!("plugin-titlebar-arrow-{key}"))
+                .offset(0.0, dip)
+                .offset_motion(if charging { Spring::new(0.55, 0.0) } else { bob })
+                .scale(squash)
+                .scale_motion(if charging { Spring::new(0.6, 0.0) } else { Spring::new(0.3, 0.5) })
+                .transition(swap)
+                .motion_intent(MotionIntent::OVERSHOOT),
         )
-        .springs(SpringPair::new(Spring::new(k.get(&LAND), k.get(&LAND_BOUNCE)), Spring::new(0.16, 0.0)));
-        rune::icon(pill.icon, 14.0)
-            .color(icon_color)
-            .key(format!("plugin-titlebar-arrow-{key}-{n}"))
-            .transition(drop)
-            .enter_delay(0.05)
-            .motion_intent(MotionIntent::OVERSHOOT)
     };
-    let glyph = row().size(side, side).center().child(glyph);
+    let glyph = row().size(side, side).center().children(glyph);
     let label = text(pill.label.clone())
         .font(rune::TextStyle::new(11.0, 530.0).lh(16.0))
         .color(label_color)
@@ -120,11 +195,25 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         button = button.w(side);
     }
     if busy {
-        button = button.layer_opacity(0.6).disabled(true);
+        button = button.layer_opacity(if reduce { 0.6 } else { 1.0 }).disabled(true);
     } else if let Some(press) = press {
-        button = button.on_press_tx(press);
+        // Held, the whole pill and its light squeeze in as the charge builds (below); let go,
+        // it springs back.
+        button = button
+            .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => crate::plugin_host::ui::titlebar_pill::press(s, key, tx),
+                Phase::Up => {
+                    let over = !d.cancelled() && d.x >= 0.0 && d.y >= 0.0 && d.x <= d.w && d.y <= d.h;
+                    release(s, key, over, tx);
+                }
+                Phase::Move => tx.live_only(),
+            })
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                flare(s, key, tx);
+                press(s, tx);
+            });
     }
-    let mut group = el()
+    let group = el()
         .key(format!("plugin-titlebar-wrap-{key}"))
         .h(side)
         .min_w(side)
@@ -134,10 +223,30 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .no_window_drag()
         .motion(spring)
         .motion_intent(MotionIntent::OVERSHOOT)
+        .shader(ElementShader::new(ignition::pill_shader()).clock(live).uniforms(ignition::uniforms(&ig, &look)))
         .on_hover_change(move |s: &mut App, inside: bool, tx: &mut Tx| hover(s, key, inside, busy, tx))
         .child(button);
-    if !open {
-        group = group.w(side);
-    }
-    group
+    let group = if open { group } else { group.w(side) };
+    // The light that spills past the pill: a layer centred on the icon, there only while it moves.
+    let [fw, fh] = ignition::FX_SIZE;
+    let [gx, gy] = ignition::FX_GLYPH;
+    let (top, near) = (side / 2.0 - gy, side / 2.0 - gx);
+    let fx = live.then(|| {
+        let at = if glyph_left { el().pin(Some(near), Some(top), None, None) } else { el().pin(None, Some(top), Some(near), None) };
+        at.key(format!("plugin-titlebar-fx-{key}")).size(fw, fh).shader(ElementShader::new(ignition::fx_shader()).clock(true).uniforms(ignition::uniforms(&ig, &look)))
+    });
+    // Arrival: a springy pop from a dot on a soft aura (the fx layer).
+    let pop = Transition::scale(0.3).springs(SpringPair::new(Spring::new(0.5, 0.5), Spring::new(0.18, 0.0)));
+    let squeeze = row()
+        .h(side)
+        .child(group)
+        .children(fx)
+        .scale(if charging { 0.93 } else { 1.0 })
+        .scale_motion(if charging { Spring::new(0.75, 0.0) } else { Spring::new(0.42, 0.55) });
+    row()
+        .key(format!("plugin-titlebar-pill-{key}-{}", ig.generation))
+        .h(side)
+        .child(squeeze)
+        .transition(pop)
+        .on_layout_tx(move |s: &mut App, _: [f32; 4], tx: &mut Tx| arrive(s, key, tx))
 }
