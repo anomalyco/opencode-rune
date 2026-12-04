@@ -6,7 +6,9 @@
 //! new turn); "Idle" sends after a finished turn; "Busy" sends while a run works, landing as a
 //! Pending steer; "Typing" types the prompt in first, the composer growing a line at a time;
 //! "Dictated" drops it into the empty composer at once, as dictation does, the composer
-//! growing seven lines in one glide, then sends it while the last turn waits on a subagent.
+//! growing seven lines in one glide, then sends it while the last turn waits on a subagent;
+//! "Busy, before prose" sends it, then a short steer while its run works with no words yet,
+//! which lands as Pending under the running turn's status line.
 //! Recorded headless with `--playground 'Timeline/Submit' --variant NAME --video out.mp4`.
 
 use rune::{Play, TextEdit};
@@ -17,7 +19,7 @@ use crate::stories::{Story, Trigger, replay, sid};
 
 const KEYS: &[Trigger] = &[replay(open), Trigger { key: 's', label: "Send", run: |s, tx| send(s, tx) }];
 
-const VARIANTS: &[(&str, usize)] = &[("Waiting on a subagent", 0), ("Idle", 1), ("Busy", 2), ("Typing", 3), ("Waiting on a subagent, plain", 4), ("Dictated", 5)];
+const VARIANTS: &[(&str, usize)] = &[("Waiting on a subagent", 0), ("Idle", 1), ("Busy", 2), ("Typing", 3), ("Waiting on a subagent, plain", 4), ("Dictated", 5), ("Busy, before prose", 6)];
 
 /// Three paragraphs, about eight lines in the composer.
 const LONG: &str = "Sometimes on submission I see the Working indicator's text become transparent and really, really big, right as the message leaves the composer.
@@ -25,6 +27,9 @@ const LONG: &str = "Sometimes on submission I see the Working indicator's text b
 It's going to take up multiple lines, and I bet the pieces animate at different rates: the composer collapsing, the message rising and the timeline scrolling.
 
 Can you find out whether today's dev already fixes it, and fix it if not?";
+
+/// The steer "Busy, before prose" sends while the run has no words yet.
+const STEER: &str = "Also check the hotel network case.";
 
 fn open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
@@ -50,6 +55,13 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(0.4 + k as f64 * 0.03, move |s, _| *s.composer = TextEdit::new(&LONG[..end]));
         }
         tx.after(0.4 + n as f64 * 0.03 + 0.8, |s, tx| send(s, tx));
+    } else if v == 6 {
+        *s.composer = TextEdit::new(LONG);
+        tx.after(0.8, |s, tx| send(s, tx));
+        tx.after(1.9, |s, tx| {
+            *s.composer = TextEdit::new(STEER);
+            s.submit(false, tx);
+        });
     } else if v == 5 {
         *s.composer = TextEdit::new("");
         tx.after(0.4, |s, _| *s.composer = TextEdit::new(LONG));

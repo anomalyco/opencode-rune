@@ -39,11 +39,13 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
         if s.smooth_timeline() {
             tx.unclipped_flights();
         }
-        let gate = s.working_state().fades.pending_gate.clone();
+        let gate = s.working_state().fades.launch(local);
         tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     } else {
         // Re-attach follow immediately alongside the instant jump so a same-tick settle cannot
-        // snap back to the old scrolled-up anchor (`interaction.ts:183-199`).
+        // snap back to the old scrolled-up anchor (`interaction.ts:183-199`). The cut is one
+        // instant change, so nothing (the status line's match) flies across it.
+        tx.instant();
         s.ends_mut().set_at_end(session, true);
         tx.scroll_to_bottom_instant(format!("scroll-{session}"));
     }
@@ -57,7 +59,7 @@ pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, fro
         if s.smooth_timeline() {
             tx.unclipped_flights();
         }
-        let gate = s.working_state().fades.pending_gate.clone();
+        let gate = s.working_state().fades.launch(local);
         tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     }
 }
@@ -608,11 +610,6 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                     .key("editor")
                     .transition(s.composer_face_transition())
                     .w_full()
-                    // While the editor springs open to new lines (`animate_edit_layout`), its
-                    // layout already holds them, so the scroll fade below sees nothing hidden and
-                    // the moving bottom edge would slice them. Feather that edge over the prompt's
-                    // own 8 pt bottom padding, which is empty at rest.
-                    .clip_fade_linear(0.0, 0.0, 0.0, 8.0)
                     .shrink()
                     .grow(if held.is_some() { 1.0 } else { 0.0 })
                     // `composer-scroll`: a plain `overflow-y: auto` box's bar (`editor.tsx:296-300`), in
@@ -672,6 +669,12 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         .w_full()
                                         .min_h(20.0 + 16.0 + 8.0)
                                         .animate_edit_layout()
+                                        // While it springs open to new lines its layout already holds
+                                        // them, so the scroll fade sees nothing hidden and the moving
+                                        // bottom edge would slice them: feather that edge over its own
+                                        // 8 pt bottom padding, empty at rest. On the field itself, so
+                                        // the ghost text and the scroll bar beside it stay whole.
+                                        .clip_fade_linear(0.0, 0.0, 0.0, 8.0)
                                         .placeholder(placeholder_text, placeholder_color)
                                         .caret(p.text, p.selection).selection_style(p.field_selection)
                                         .spellcheck(s.composer_spellcheck() && !s.composer_shell_mode())
