@@ -244,9 +244,6 @@ pub fn view(s: &App, p: &Pal) -> El {
         let pal = *p;
         col()
             .key("nav-sessions-body")
-            .role("list")
-            .label_static(t!("navigation.setting.mode.sessions"))
-            .focus_group()
             .w_full()
             .pb(8.0)
             .growth(rune::GrowthSpec::default())
@@ -283,25 +280,7 @@ pub fn view(s: &App, p: &Pal) -> El {
             .virtual_rows_version(version)
     };
 
-    let viewport = col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.mods != Mods::default() || !matches!(ev.key, Key::Home | Key::End) {
-                return false;
-            }
-            let (_, view) = super::cached_view(s);
-            let bottom = s.settings.new_navigation.running_at_bottom;
-            let Some((scroll_key, vkey, elem_key)) = end_target(&view, bottom, ev.key == Key::End) else {
-                return false;
-            };
-            tx.scroll_into_view_in(scroll_key, vkey);
-            *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Row(elem_key);
-            tx.wake_after(Duration::ZERO);
-            true
-        });
+    let viewport = col().w_full().grow(1.0).shrink().min_h(0.0);
     let scroller = opencode_ui::scroller::scroller(SCROLL_KEY).hidden(viewport, body);
 
     let shelf = shelf_idx.map(|idx| {
@@ -326,10 +305,36 @@ pub fn view(s: &App, p: &Pal) -> El {
                     .child(text(label).font(SECTION_HEAD).color(p.muted)),
             )
             .child(opencode_ui::scroller::scroller(SHELF_SCROLL_KEY).hidden(
-                col().w_full().shrink().min_h(0.0).focus_group(),
+                col().w_full().shrink().min_h(0.0),
                 rows,
             ))
     });
+
+    let panes = col()
+        .key("nav-sessions-panes")
+        .role("list")
+        .label_static(t!("navigation.setting.mode.sessions"))
+        .focus_group()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.mods != Mods::default() || !matches!(ev.key, Key::Home | Key::End) {
+                return false;
+            }
+            let (_, view) = super::cached_view(s);
+            let bottom = s.settings.new_navigation.running_at_bottom;
+            let Some((scroll_key, vkey, elem_key)) = end_target(&view, bottom, ev.key == Key::End) else {
+                return false;
+            };
+            tx.scroll_into_view_in(scroll_key, vkey);
+            *super::state(s).deferred_focus.borrow_mut() = DeferredFocus::Row(elem_key);
+            tx.wake_after(Duration::ZERO);
+            true
+        })
+        .child(scroller)
+        .children(shelf);
 
     col()
         .key("nav-sessions-root")
@@ -339,8 +344,7 @@ pub fn view(s: &App, p: &Pal) -> El {
         .min_h(0.0)
         .child(actions)
         .child(bar)
-        .child(scroller)
-        .children(shelf)
+        .child(panes)
 }
 
 fn action_btn(p: &Pal, key: &'static str, glyph: &'static rune::Icon, label: &'static str, pressed: bool) -> El {

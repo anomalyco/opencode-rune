@@ -13,9 +13,10 @@ use super::view_model::{NavDraft, NavProject, NavServer, NavSession, Status, Vie
 use crate::tabs::pins::{self, PinItem};
 use crate::{App, Route, TabStatus};
 
-type StampPair = ((u32, u64), (u32, u64));
+type ProjectStamp = ((u32, u64), (u32, u64), u64);
 
 struct CachedSession {
+    projects_stamp: ProjectStamp,
     raw_project: String,
     raw_dir: String,
     nav: Rc<NavSession>,
@@ -24,7 +25,7 @@ struct CachedSession {
 #[derive(Default)]
 pub(crate) struct SessionCache {
     server: Option<ServerKey>,
-    projects_stamp: StampPair,
+    projects_stamp: ProjectStamp,
     projects: Option<Rc<[NavProject]>>,
     by_id: HashMap<String, CachedSession>,
 }
@@ -112,12 +113,13 @@ pub fn collect_input(s: &App) -> ViewInput {
         _ => None,
     };
     let has_cross_server_tabs = s.tabs.iter().any(|t| !t.is_draft() && t.server != here);
-    let projects_stamp: StampPair = (
+    let projects_stamp: ProjectStamp = (
         (rune::Tracked::id(&s.projects), rune::Tracked::version(&s.projects)),
         (
             s.kernel.slots.cell_id(&crate::new_worktree::NEW_WORKTREE),
             s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         ),
+        opencode_kit::model::project_sandboxes_version(),
     );
 
     let nav_state = super::state(s);
@@ -194,8 +196,8 @@ pub fn collect_input(s: &App) -> ViewInput {
         let hidden_at = crate::session_menu::preferences::hidden_at(&here, &info.id);
         let running_children = running_by_parent.get(info.id.as_str()).copied().unwrap_or(0);
 
-        if projects_fresh
-            && let Some(c) = cache.by_id.get_mut(info.id.as_str())
+        if let Some(c) = cache.by_id.get_mut(info.id.as_str())
+            && c.projects_stamp == projects_stamp
             && c.raw_project == info.project
             && c.raw_dir == info.directory
         {
@@ -277,6 +279,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         cache.by_id.insert(
             info.id.clone(),
             CachedSession {
+                projects_stamp,
                 raw_project: info.project.clone(),
                 raw_dir: info.directory.clone(),
                 nav: Rc::clone(&nav),

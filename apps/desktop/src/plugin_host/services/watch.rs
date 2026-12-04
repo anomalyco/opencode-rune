@@ -41,7 +41,8 @@ impl CachedSessionSweep {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SessionInputs {
     server: opencode_kit::servers::ServerKey,
-    shared: [Stamp; 8],
+    shared: [Stamp; 10],
+    sandboxes_ver: u64,
     transcript: Stamp,
 }
 
@@ -59,8 +60,11 @@ impl SessionInputs {
                 Stamp::of(&app.context_windows),
                 Stamp::of(&app.requests),
                 Stamp::of(&app.pending),
+                Stamp::of(&app.settings),
                 Stamp(slots.cell_id(&crate::permission::PERMISSION_SENT), slots.version(&crate::permission::PERMISSION_SENT)),
+                Stamp(slots.cell_id(&crate::new_worktree::NEW_WORKTREE), slots.version(&crate::new_worktree::NEW_WORKTREE)),
             ],
+            sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
             transcript: Stamp::of(&app.transcripts),
         }
     }
@@ -82,7 +86,12 @@ pub fn fire_watched(app: &App, i: usize, vm: u64) -> bool {
                 continue;
             }
             let edited = previous
-                .filter(|p| p.server == inputs.server && p.shared == inputs.shared && p.transcript.0 == inputs.transcript.0)
+                .filter(|p| {
+                    p.server == inputs.server
+                        && p.shared == inputs.shared
+                        && p.sandboxes_ver == inputs.sandboxes_ver
+                        && p.transcript.0 == inputs.transcript.0
+                })
                 .and_then(|p| app.transcript_edits.edited_sessions(inputs.transcript.0, p.transcript.1, inputs.transcript.1));
             let mut key_buf = String::with_capacity(64);
             let mut compare = |id: &str, v| {
