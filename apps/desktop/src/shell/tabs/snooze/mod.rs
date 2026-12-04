@@ -220,11 +220,13 @@ impl Snoozed {
         Some((next, clock + (next - now_ms).max(0) as f64 / 1000.0))
     }
 
-    /// Whether the wake asked for still lands on the next deadline: the same tab, and the two
-    /// clocks not drifted apart since (a sleep stops the window's clock, not the wall's).
+    /// Whether the wake asked for still lands on the next deadline: not yet spent (Rune drains every
+    /// wake at or before the clock before the poll, so one the wall clock reaches a few ms later
+    /// is asked for again), the same tab, and the two clocks not drifted apart since (a sleep
+    /// stops the window's clock, not the wall's).
     fn armed(&self, now_ms: i64, clock: f64) -> bool {
         match (self.wake, self.wanted(now_ms, clock)) {
-            (Wake::Armed { due_ms, at }, Some((next, want))) => due_ms == next && (at - want).abs() <= DRIFT_SECS,
+            (Wake::Armed { due_ms, at }, Some((next, want))) => clock < at && due_ms == next && (at - want).abs() <= DRIFT_SECS,
             _ => false,
         }
     }
