@@ -55,6 +55,14 @@ pub struct State {
 const STALL_AFTER: Duration = Duration::from_secs(30);
 
 impl State {
+    #[cfg(feature = "frame-profile")]
+    pub(crate) fn profile_take_requests(&self) -> usize {
+        let Some(pool) = &self.pool else { return 0 };
+        let mut guard = pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let QueueState::Running(q) = &mut *guard else { return 0 };
+        q.jobs.drain(..).count()
+    }
+
     pub fn set(&mut self, pages: Pages) {
         *self.wake.borrow_mut() = pages.wake.clone();
         self.histories.clear();
@@ -254,7 +262,7 @@ impl Drop for Pages {
 
 impl Pages {
     /// In-process delivery for deterministic stories/tests; no server or worker is started.
-    pub(crate) fn fixture(ready: Option<Arc<Page>>) -> (Self, Sender<PageResult>) {
+    pub(crate) fn fixture(ready: impl IntoIterator<Item = Arc<Page>>) -> (Self, Sender<PageResult>) {
         let (send, results) = channel();
         let mut q = Queue::default();
         q.ready.extend(ready);
