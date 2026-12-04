@@ -615,7 +615,11 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     false
 }
 
-fn needs_archived(s: &App) -> bool { s.tab_layout() == TabLayout::Inbox || (s.settings.new_navigation_enabled() && s.settings.new_navigation.archived) }
+fn needs_archived(s: &App) -> bool {
+    s.tab_layout() == TabLayout::Inbox
+        || (s.settings.new_navigation_enabled() && s.settings.new_navigation.archived)
+        || crate::shell::view::sidebar::archived::here(s)
+}
 pub(crate) fn reset_archived(s: &mut App) {
     let here = crate::servers::runtime::active(s).clone();
     if let Some(a) = s.sidebar_inbox.archives.get_mut(&here) { a.fetch.step(ArchivedEvent::Reset); }

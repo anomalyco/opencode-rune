@@ -6,6 +6,7 @@ use super::*;
 use crate::layout_state::{PeekEvent, SidebarPeekState};
 use opencode_i18n::t;
 
+pub(crate) mod archived;
 mod auto_sections;
 pub(crate) mod customized;
 mod menu;
@@ -383,6 +384,8 @@ fn list(s: &App, p: &Pal) -> El {
         NavSurface::Sections => sections::list(s, p, None),
         NavSurface::NewNavSessions => crate::shell::navigation::list::view(s, p),
         NavSurface::NewNavTabs => crate::shell::navigation::tabs::vertical(s, p),
+        // Under the plain side tabs, a quiet Archived row opens the archived list in their place.
+        NavSurface::PlainTabs if archived::here(s) => archived::side_tabs(s, p),
         NavSurface::Narrow | NavSurface::PlainTabs => tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None),
     }
 }

@@ -1,9 +1,8 @@
 //! The storybook's Sidebar › Archived sessions: where an archived session is found again from
-//! the side tabs, three ways, for a pick. A is a quiet Archived row under the tabs that opens
-//! the archived list in the sidebar's place (Mail's Archive mailbox); B is an Archived filter in
-//! Search sessions, so typing finds archived sessions beside the rest; C is the Inbox sidebar's
-//! own Archived fold (Desktop's way), its rows inline under the list. Each starts with three
-//! sessions archived. R replays.
+//! the side tabs. A is what the side tabs ship (`sidebar::archived`): a quiet Archived row under
+//! the tabs that opens the archived list in their place (Mail's Archive mailbox). B (an Archived
+//! filter in Search sessions) and C (the Inbox sidebar's own Archived fold) are the two not
+//! taken, kept to compare. Each starts with three sessions archived. R replays.
 
 use opencode_i18n::t;
 use rune::{El, Play, TextStyle, col, icon, row, text};
@@ -12,6 +11,7 @@ use rune_kit::shell::TabOrientation;
 
 use crate::App;
 use crate::palette::Pal;
+use crate::shell::view::sidebar::archived;
 use crate::stories::{Story, replay, sid};
 
 const VARIANTS: &[(&str, usize)] = &[
@@ -44,6 +44,7 @@ fn start(s: &mut App, tx: &mut Play<App>) {
     s.sidebar_inbox.heard_sessions();
     crate::inbox_model::settle_now(s, tx);
     s.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.archived_expanded = true;
+    archived::set_open(s, *s.fixture_run.variant == 1);
     tx.instant();
     // C's Archived fold is at the end of the Inbox's list.
     tx.after(0.3, |_, tx| tx.scroll_to_bottom("inbox-scroll"));
@@ -51,8 +52,7 @@ fn start(s: &mut App, tx: &mut Play<App>) {
 
 fn view(s: &App, p: &Pal) -> El {
     let shown = match *s.fixture_run.variant {
-        0 => sidebar(p, tabs(s, p).child(archived_row(s, p))),
-        1 => sidebar(p, opened(s, p)),
+        0 | 1 => sidebar(p, archived::side_tabs(s, p)),
         2 => search(s, p),
         _ => sidebar(p, crate::shell::view::inbox::inbox(s, p, (8.0, 8.0))),
     };
@@ -67,37 +67,6 @@ pub(super) fn sidebar(p: &Pal, list: El) -> El {
 /// The side tabs as they stand.
 pub(super) fn tabs(s: &App, p: &Pal) -> El {
     col().key("story-archived-tabs").w_full().grow(1.0).min_h(0.0).child(crate::shell::view::tab_strip::tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None))
-}
-
-/// A: under the tabs, one quiet row, its count after it.
-fn archived_row(s: &App, p: &Pal) -> El {
-    let n = s.inbox_archived().len();
-    row()
-        .key("story-archived-row")
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .hover(p.hover)
-        .child(icon(&ic::ARCHIVE, 16.0).color(p.faint))
-        .child(text(t!("sidebar.inbox.section.archived")).font(ROW).color(p.faint).grow(1.0))
-        .child(text(n.to_string()).font(SMALL).color(p.faint))
-}
-
-/// A, opened: the archived list in the tabs' place, a back row over it.
-fn opened(s: &App, p: &Pal) -> El {
-    let back = row()
-        .key("story-archived-back")
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&ic::CHEVRON_LEFT, 16.0).color(p.muted))
-        .child(text(t!("sidebar.inbox.section.archived")).font(ROW).color(p.text));
-    col().key("story-archived-opened").w_full().gap(2.0).child(back).children(s.inbox_archived().iter().map(|a| archived_line(p, &a.id, &a.title, false)))
 }
 
 /// An archived session's row: its title muted, Unarchive after it.
