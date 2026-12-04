@@ -5,6 +5,8 @@
 //! change; a plugin that made none of them costs one map lookup.
 
 use std::hash::{Hash, Hasher};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use rune_psychoscript::Data;
 
@@ -50,8 +52,35 @@ impl SessionInputs {
     }
 }
 
+struct SessionVersions {
+    inputs: SessionInputs,
+    versions: Rc<[(String, u64)]>,
+}
+
+thread_local! {
+    // One input snapshot, shared by all plugins watching this window/server. Cell identities
+    // distinguish windows and server swaps; replacing it bounds retention to one catalog.
+    static SESSION_VERSIONS: RefCell<Option<SessionVersions>> = const { RefCell::new(None) };
+}
+
+fn session_versions(app: &App, inputs: &SessionInputs) -> Rc<[(String, u64)]> {
+    SESSION_VERSIONS.with_borrow_mut(|cached| {
+        if let Some(cached) = cached.as_ref().filter(|c| &c.inputs == inputs) {
+            return cached.versions.clone();
+        }
+        let running = running_ancestors(app);
+        let versions: Rc<[(String, u64)]> = app.sessions.iter().map(|s| {
+            (s.id.clone(), super::session::session_version_for(app, s, running.contains(s.id.as_str())))
+        }).collect();
+        *cached = Some(SessionVersions { inputs: inputs.clone(), versions: versions.clone() });
+        versions
+    })
+}
+
 /// Fires plugin `i`'s watched signals whose state moved. True when any fired.
 pub fn fire_watched(app: &App, i: usize, vm: u64) -> bool {
+    #[cfg(feature = "frame-profile")]
+    let _profile = crate::tab_profile::scope("plugin_watches");
     let half = app.plugins.list[i].half.clone();
     let names: Vec<String> = half.signals.borrow().keys().filter(|(v, _)| *v == vm).map(|(_, n)| n.clone()).collect();
     if names.is_empty() {
@@ -98,14 +127,9 @@ pub fn fire_watched(app: &App, i: usize, vm: u64) -> bool {
                     }
                 }
             } else {
-                let running_ancestors = running_ancestors(app);
                 // Snapshot every version before dispatching the first change.
-                let versions: Vec<_> = app
-                    .sessions
-                    .iter()
-                    .map(|s| (s.id.as_str(), super::session::session_version_for(app, s, running_ancestors.contains(s.id.as_str()))))
-                    .collect();
-                for (id, v) in versions { compare(id, v); }
+                let versions = session_versions(app, &inputs);
+                for (id, v) in versions.iter() { compare(id, *v); }
             }
             continue;
         }
