@@ -19,6 +19,7 @@ pub mod parts;
 mod projection;
 pub mod rhythm;
 mod row_build;
+mod row_height;
 mod span;
 mod turn_cache;
 pub mod tail;
@@ -236,18 +237,8 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         stack = stack.virtualize(80.0)
             .children((0..specs.len()).filter_map(|i| specs.get(i)).map(|r| marks.row(&r.key, r.build(s, p, t, e.word_fade, latest_copy).key(r.key.clone()))));
     } else if t.is_some() {
-        use std::hash::{Hash, Hasher};
-        let mut shape = std::hash::DefaultHasher::new();
-        let revision = s.transcript_version(id);
-        (
-            specs.generation, revision, s.content_width().to_bits(), crate::scroller::device_scale().to_bits(),
-            p.generation, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
-            s.expanded().stamp(""),
-        ).hash(&mut shape);
-        (crate::style::content_w().to_bits(), s.timeline_detail(),
-            s.full_codemode(id), s.flatten_code_mode(), s.wrap_code_blocks()).hash(&mut shape);
-        for (key, value) in &s.knobs().values { (key, value.to_bits()).hash(&mut shape); }
-        let shape = shape.finish();
+        let layout = row_height::layout(s, p);
+        let height_id = id.to_owned();
         let (height_marks, height_keys) = (marks.clone(), specs.clone());
         let keys = specs.clone();
         let id = id.to_owned();
@@ -269,9 +260,11 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 // viewport takes focus then, without scrolling, so the scroll keys keep working
                 // (official `session/timeline/virtualizer.tsx`, opencode#65921), not a control
                 // somewhere else.
-                let row_el = s.with_transcript(&id, |t| r.build(s, &p, t, e.word_fade, latest_copy)).unwrap_or_else(col);
+                let (row_el, shape) = s.with_transcript(&id, |t| (
+                    r.build(s, &p, t, e.word_fade, latest_copy), row_height::shape(s, t, r, layout),
+                )).unwrap_or_else(|| (col(), None));
                 let row_el = if s.timeline_highlighted_row(&id) == Some(r.key.as_str()) { row_el.fill(p.accent.alpha(0.12)).radius(8.0) } else { row_el };
-                marks.row_shaped(&r.key, row_el, Some(shape)).focus_return(format!("scroll-{id}"))
+                marks.row_shaped(&r.key, row_el, shape).focus_return(format!("scroll-{id}"))
             },
         ).virtual_rows_version(version)
             // Desktop mounts the visible rows plus a small overscan (`packages/app/src/
@@ -282,7 +275,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             .virtual_overscan(0.5, 0.25)
             // Switching back starts from the heights this tab already drew, rather than
             // mounting a screenful of 80 pt estimates that may each be 2,000 pt replies.
-            .virtual_row_heights(move |_: &S, i| revision.and_then(|_| height_keys.get(i)).and_then(|r| height_marks.height_for(&r.key, shape)));
+            .virtual_row_heights(move |s: &S, i| s.with_transcript(&height_id, |t| {
+                let r = height_keys.get(i)?;
+                height_marks.height_for(&r.key, || row_height::shape(s, t, r, layout))
+            }).flatten());
     }
     if t.is_none() {
         if let Some(head)=s.partial_output(id) {

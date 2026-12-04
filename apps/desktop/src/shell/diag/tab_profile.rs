@@ -18,11 +18,13 @@ pub(crate) fn run() {
     // Exercise begin_open/poll_open with an in-process page lane. All three transcripts
     // are hydrated by the fixture; no real server, filesystem writes or network reads.
     let cached = rt.state.tabs.iter().map(|tab| std::sync::Arc::new(crate::session_pages::Page {
+        explicit_open: true,
         key: rt.state.page_key(&tab.id), messages: vec![], cursor: None, stubs: vec![],
         asked: 0, history: false, read_of: Default::default(), images: vec![], bytes: 0, read: Default::default(),
     })).collect::<Vec<_>>();
     let (pool, _sender) = crate::session_pages::Pages::fixture(cached);
     rt.state.pages.set(pool);
+    for tab in rt.state.tabs.iter() { rt.state.pages.sync.server_read(&tab.id); }
     sample(&mut rt, "first", None);
     for _ in 0..8 { rt.frame(1.0 / 60.0); }
     for round in 0..3 {
