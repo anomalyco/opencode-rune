@@ -1,5 +1,5 @@
 //! Opt-in CPU profile of the real numbered-tab shortcut and session-page path.
-//! Run with `--profile-tabs --snap --fixture FILE` in a frame-profile build.
+//! Run with `--profile-tabs --snap unused.png --fixture FILE` in a frame-profile build.
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use std::time::Instant;
@@ -7,9 +7,12 @@ use std::time::Instant;
 use crate::App;
 
 pub(crate) fn run() {
+    assert!(crate::arg("--fixture").is_some(), "--profile-tabs requires --fixture (give --snap its own filename)");
     let spec = crate::spec(App::new);
     let text = rune::text::TextSystem::for_window(spec.fonts, spec.families);
     let mut rt = Runtime::with_text((spec.init)(), spec.view, (1280.0, 820.0), Env::new(true, 2.0), text);
+    assert_eq!(rt.state.tabs.len(), 3, "expected the generated three-tab workload");
+    assert!(rt.state.tabs.iter().all(|tab| rt.state.transcripts.get(&tab.id).is_some_and(|t| t.messages.len() == 480)), "expected 480 messages in every tab");
     rt.poll = spec.poll;
     rt.on_key = spec.on_key;
     // Exercise begin_open/poll_open with an in-process page lane. All three transcripts

@@ -236,6 +236,19 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         stack = stack.virtualize(80.0)
             .children((0..specs.len()).filter_map(|i| specs.get(i)).map(|r| marks.row(&r.key, r.build(s, p, t, e.word_fade, latest_copy).key(r.key.clone()))));
     } else if t.is_some() {
+        use std::hash::{Hash, Hasher};
+        let mut shape = std::hash::DefaultHasher::new();
+        let revision = s.transcript_version(id);
+        (
+            specs.generation, revision, s.content_width().to_bits(), crate::scroller::device_scale().to_bits(),
+            p.generation, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
+            s.expanded().stamp(""),
+        ).hash(&mut shape);
+        (crate::style::content_w().to_bits(), s.timeline_detail(),
+            s.full_codemode(id), s.flatten_code_mode(), s.wrap_code_blocks()).hash(&mut shape);
+        for (key, value) in &s.knobs().values { (key, value.to_bits()).hash(&mut shape); }
+        let shape = shape.finish();
+        let (height_marks, height_keys) = (marks.clone(), specs.clone());
         let keys = specs.clone();
         let id = id.to_owned();
         let p = *p;
@@ -258,9 +271,18 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 // somewhere else.
                 let row_el = s.with_transcript(&id, |t| r.build(s, &p, t, e.word_fade, latest_copy)).unwrap_or_else(col);
                 let row_el = if s.timeline_highlighted_row(&id) == Some(r.key.as_str()) { row_el.fill(p.accent.alpha(0.12)).radius(8.0) } else { row_el };
-                marks.row(&r.key, row_el).focus_return(format!("scroll-{id}"))
+                marks.row_shaped(&r.key, row_el, Some(shape)).focus_return(format!("scroll-{id}"))
             },
-        ).virtual_rows_version(version);
+        ).virtual_rows_version(version)
+            // Desktop mounts the visible rows plus a small overscan (`packages/app/src/
+            // session/timeline/virtualizer.tsx`, `defaultRangeExtractor` with overscan: 2).
+            // Rune's generic pinned-list default forces at least 32 rows to mount. A chat
+            // row can be many screens of Markdown, making every tab visit shape and lay out
+            // dozens of invisible replies. Use a viewport budget instead, including at end.
+            .virtual_overscan(0.5, 0.25)
+            // Switching back starts from the heights this tab already drew, rather than
+            // mounting a screenful of 80 pt estimates that may each be 2,000 pt replies.
+            .virtual_row_heights(move |_: &S, i| revision.and_then(|_| height_keys.get(i)).and_then(|r| height_marks.height_for(&r.key, shape)));
     }
     if t.is_none() {
         if let Some(head)=s.partial_output(id) {

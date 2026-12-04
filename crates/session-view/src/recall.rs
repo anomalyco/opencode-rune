@@ -23,7 +23,7 @@ const ROWS_KEPT: usize = 256;
 const ROWS_MAX: usize = 2 * ROWS_KEPT;
 
 /// Each row's drawn rect, and when it was last built or shown (`touched`).
-type RowMarks = HashMap<String, (Live<[f32; 4]>, u64)>;
+type RowMarks = HashMap<String, (Live<[f32; 4]>, u64, Option<u64>)>;
 
 /// One timeline's last drawn frame.
 pub struct Marks {
@@ -143,14 +143,32 @@ impl Marks {
     }
 
     pub fn row(&self, key: &str, el: El) -> El {
+        self.row_shaped(key, el, None)
+    }
+
+    /// The last height from the same transcript and layout inputs. Used to seed a tab's
+    /// remounted virtual list; a changed shape falls back to the list's ordinary estimate.
+    pub fn height_for(&self, key: &str, shape: u64) -> Option<f32> {
+        let rows = self.rows.borrow();
+        let (rect, _, stamp) = rows.get(key)?;
+        let h = rect.get()[3];
+        (*stamp == Some(shape) && h > 0.0).then_some(h)
+    }
+
+    /// Records the shape that produced a row's rect, without adding a layout handler or
+    /// replacing the row's own. The existing bounded recall owns these handles across tabs.
+    pub fn row_shaped(&self, key: &str, el: El, shape: Option<u64>) -> El {
         let at = self.touch();
         let mut rows = self.rows.borrow_mut();
-        // A row drawn before keeps its handle; only a new one copies its key.
-        if let Some((live, when)) = rows.get_mut(key) {
+        // An unchanged row keeps its handle. A changed shape gets an empty handle until
+        // it draws: never label the old width's rect with the new width's shape.
+        if let Some((live, when, stamp)) = rows.get_mut(key) {
             *when = at;
+            if *stamp != shape { *live = Live::new([0.0; 4]); }
+            *stamp = shape;
             return el.drawn_rect_into(live);
         }
-        el.drawn_rect_into(&rows.entry(key.to_owned()).or_insert_with(|| (Live::new([0.0; 4]), at)).0)
+        el.drawn_rect_into(&rows.entry(key.to_owned()).or_insert_with(|| (Live::new([0.0; 4]), at, shape)).0)
     }
 
     fn touch(&self) -> u64 {
@@ -175,16 +193,16 @@ impl Marks {
         let at = self.touch();
         let mut rows = self.rows.borrow_mut();
         for key in visible.iter() {
-            if let Some((_, when)) = rows.get_mut(key) { *when = at; }
+            if let Some((_, when, _)) = rows.get_mut(key) { *when = at; }
         }
         // A long session lets go of the rows it drew longest ago, never one showing or one
         // mounted since: the newest `ROWS_KEPT` stay, so scrolling into overscan still reads them.
         if rows.len() > ROWS_MAX {
-            let mut whens: Vec<u64> = rows.values().map(|(_, when)| *when).collect();
+            let mut whens: Vec<u64> = rows.values().map(|(_, when, _)| *when).collect();
             let cut = whens.len() - ROWS_KEPT;
             let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
             let oldest_kept = *oldest_kept;
-            rows.retain(|_, (_, when)| *when >= oldest_kept);
+            rows.retain(|_, (_, when, _)| *when >= oldest_kept);
         }
     }
 }

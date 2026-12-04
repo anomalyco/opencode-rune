@@ -303,7 +303,11 @@ impl Pages {
 
     /// Starts the silence over, as when the event stream comes back.
     pub fn forgive(&self) {
-        self.shared.0.lock().unwrap_or_else(PoisonError::into_inner).step(QueueEvent::Health(LaneHealthEvent::Forgiven));
+        let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.step(QueueEvent::Health(LaneHealthEvent::Forgiven));
+        // A gap in the stream invalidates freshness, including inactive tabs. Their
+        // transcripts stay readable, but the next visit must read their newest page again.
+        if let QueueState::Running(q) = &mut *guard { q.ready.clear(); }
     }
 
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
@@ -488,7 +492,13 @@ impl crate::App {
         if self.queue.starts.has(id) { return; }
         let Some(pages) = &self.pages.pool else { return };
         let ready = pages.peek(id);
-        pages.request(self.page_key(id), true);
+        let key = self.page_key(id);
+        // A tab visit is not a reload: reading an identical cached page also reparses it
+        // and invalidates its projection. Newer server stamps and explicit reloads still
+        // read; stream reconnection discards cached pages in `forgive`.
+        if ready.as_ref().is_none_or(|page| page.key != key) {
+            pages.request(key, true);
+        }
         if let Some(page) = ready {
             if !self.transcripts.contains_key(id) { self.show_page(&page, tx); }
             else { self.schedule_history(&page, tx); }
@@ -632,13 +642,13 @@ impl crate::App {
         let mut changed = self.read_shown_session(tx);
         for result in results {
             if let Ok(page) = &result {
-                // A prefetched page for a highlighted result warms the page cache, not the
-                // current view. Redraw only for a receipt it settled, or a page shown below.
+                // A prefetched page warms the cache. Resident transcripts also receive it
+                // below, so a later tab visit can reuse it without reading again.
                 changed |= self.judge_sends_by_page(&page.key.id, &page.messages);
                 self.check_sends();
             }
             match result {
-                Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || (page.history && self.transcripts.contains_key(&page.key.id)) => { self.show_page(&page, tx); changed = true; }
+                Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || self.transcripts.contains_key(&page.key.id) => { self.show_page(&page, tx); changed = true; }
                 Err((key, bridge::ReadOf::Newest, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) && error.status() == Some(404) => {
                     *self.opening = None;
                     if self.queue.starts.has(&key.id) {
