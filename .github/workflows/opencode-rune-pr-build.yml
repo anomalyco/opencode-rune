@@ -18,6 +18,7 @@ on:
       - "crates/**"
       - "features/**"
       - "scripts/**"
+      - "perf/**"
       - "plugins/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -146,6 +147,12 @@ jobs:
           swift apps/desktop/scripts/badge-icon.swift "#$PR_NUMBER" "$RUNNER_TEMP/pr-icon.icns"
           OPENCODE_RUNE_ICON="$RUNNER_TEMP/pr-icon.icns" apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
           OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$RUNNER_TEMP/app/$OPENCODE_RUNE_APP_NAME.app"
+          bash scripts/bench-streaming.sh \
+            --bin "$RUNNER_TEMP/app/$OPENCODE_RUNE_APP_NAME.app/Contents/MacOS/opencode-desktop" \
+            --warmup 1 --runs 3 \
+            --gate --budgets perf/budgets.json \
+            --summary-md "$GITHUB_STEP_SUMMARY" \
+            --keep-dir "$RUNNER_TEMP/perf-streaming"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent \
             "$RUNNER_TEMP/app/$OPENCODE_RUNE_APP_NAME.app" \
             "$RUNNER_TEMP/macos/OpenCode-Rune-PR.app.zip"
@@ -154,6 +161,14 @@ jobs:
           hdiutil create -quiet -fs APFS -format ULFO -volname "$OPENCODE_RUNE_APP_NAME" \
             -srcfolder "$RUNNER_TEMP/dmg-stage" \
             "$RUNNER_TEMP/macos/$FILE_STEM-unsigned-macos-arm64.dmg"
+      - name: Upload streaming perf traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: perf-streaming-macos-arm64
+          path: ${{ runner.temp }}/perf-streaming/runs/*.jsonl
+          retention-days: "7"
+          if-no-files-found: ignore
       - id: upload
         uses: ./.github/release/upload
         with:

@@ -1,0 +1,51 @@
+# Exact allow-list of invalidation inputs on the three hot UI regions/caches checked by
+# `scripts/guardrails/timeline-invalidation.mjs`:
+#   `surface | expr | count | reason`
+# Banned in all three: `clock`, `now_ms`, `Instant::now`, `SystemTime::now`,
+# `.expanded().iter().any(...)`, `family_transcript_version`, and global `transcripts` version.
+
+projection::Global | detail: inp.detail | 1 | Timeline detail preset changes block grouping/visibility
+projection::Global | extras: model::prompt_extras_generation() | 1 | Prompt attachment/comment extras generation (Phase 2 P2.2 scopes per-session)
+projection::Global | flatten_code_mode: inp.flatten_code_mode | 1 | Flatten Code Mode setting changes execute block projection
+projection::Global | fold_user | 1 | Fold-long-prompts preference (`fold.past` itself is evaluated lazily at row build)
+projection::Global | full_codemode: inp.full_codemode | 1 | Full Code Mode diff setting changes synthetic file steps
+projection::Global | revert: inp.revert.map(str::to_owned) | 1 | Session revert boundary truncates visible transcript length
+projection::Global | scale: crate::scroller::device_scale().to_bits() | 1 | Display BackingScaleFactor changes rounded row rhythm
+projection::Global | sources: s.knobs().get(&crate::knobs::SOURCES_ENABLED) > 0.5 | 1 | Sources experiment knob adds `sources` chip height to TurnFooter
+projection::Global | turn_diffs: inp.turn_diffs | 1 | Turn-diff visibility changes `TurnDiff` row emission
+projection::Global | viewport: crate::fold::viewport(s, &t.session).to_bits() | 1 | Viewport height bucket sets user prompt fold threshold
+
+session::timeline-fade | content_w.to_bits() | 1 | Timeline column width changes prose/code wrapping
+session::timeline-fade | crate::plugin_host::services::timeline::highlighted_row(s, shown).map(str::to_owned) | 1 | Plugin row-highlight target on the shown session
+session::timeline-fade | crate::plugin_host::surfaces_version(s) | 1 | Active plugin surface contributions version
+session::timeline-fade | crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.message.footer:", "slot:session.header:"]) | 1 | Plugin slot version scoped to session header/footer slots
+session::timeline-fade | crate::speech::listening(s) | 1 | Dictation active state on session header/composer seam
+session::timeline-fade | format!("{:?}", super::chrome::chrome()) | 1 | Window chrome geometry (traffic lights / titlebar height)
+session::timeline-fade | has_pills | 1 | Whether any activity/todo/plugin pill floats above the composer (`jump::lane`)
+session::timeline-fade | opencode_i18n::locale().id() | 1 | Active UI locale identifier
+session::timeline-fade | opencode_ui::readability::stamp() | 1 | Readability typography knob stamp
+session::timeline-fade | p.dark | 1 | Dark vs light palette polarity
+session::timeline-fade | p.generation | 1 | Custom theme palette generation
+session::timeline-fade | p.readable | 1 | High-readability mode toggle
+session::timeline-fade | p.theme | 1 | Active theme id
+session::timeline-fade | s.kernel.slots.untracked(&crate::files::FILES).reply_version(shown) | 1 | Per-session file-link resolution stamp for `shown`
+session::timeline-fade | s.kernel.slots.untracked(&crate::subagents::SHELLS).follow.version() | 1 | Open shell console follower output version
+session::timeline-fade | s.opening.as_ref().filter(|o| o.id == shown).and_then(|o| o.error()).map(str::to_owned) | 1 | Session-open error banner for `shown`
+session::timeline-fade | s.shown_transcript_stamp(shown) | 1 | Per-session own transcript version + coarse child summary stamp (decouples child token deltas)
+session::timeline-fade | session_view::TimelineHost::more_above(s, shown) | 1 | Paginated history `more_above` indicator for `shown`
+session::timeline-fade | session_view::scroller::device_scale().to_bits() | 1 | Display BackingScaleFactor
+session::timeline-fade | session_view::style::hover_none() | 1 | Touch vs pointer hover capability
+session::timeline-fade | session_view::style::permanent_cpu_canvas() | 1 | Permanent CPU canvas mode flag
+session::timeline-fade | session_view::timeline::projection_wanted() | 1 | Deferred background fill-in of older projection spans
+session::timeline-fade | with_header | 1 | Sticky session header visibility
+
+sidebar::sidebar-contents | crate::keymap::overrides::version() | 1 | User keybinding overrides version for shortcut hints
+sidebar::sidebar-contents | crate::plugin_host::surfaces_version(s) | 1 | Active plugin surface contributions version
+sidebar::sidebar-contents | crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]) | 1 | Plugin slot version scoped to sidebar/titlebar slots
+sidebar::sidebar-contents | format!("{:?}", chrome()) | 1 | Window chrome geometry
+sidebar::sidebar-contents | opencode_i18n::locale().id() | 1 | Active UI locale identifier
+sidebar::sidebar-contents | p.dark | 1 | Dark vs light palette polarity
+sidebar::sidebar-contents | p.generation | 1 | Custom theme palette generation
+sidebar::sidebar-contents | p.theme | 1 | Active theme id
+sidebar::sidebar-contents | peek_shown | 1 | Collapsed sidebar hover-peek end inset
+sidebar::sidebar-contents | ["tab-groups-scroll", "customize-scroll", "recent-scroll", "consolidated-scroll", crate::tabs::sections::SCROLL_KEY, archived::SCROLL_KEY, "inbox-scroll", "inbox-working-rows"] .map(|key| opencode_ui::scroller::gutter(key) > 0.0) | 1 | Native scroller scrollbar-presence flags across sidebar surfaces

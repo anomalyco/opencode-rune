@@ -23,25 +23,14 @@ mod row_height;
 mod span;
 mod turn_cache;
 pub mod tail;
+pub mod work_counters;
 mod wrap;
 
 pub use dividers::divider_runs;
 pub use parts::*;
 pub use tail::*;
 pub use projection::{Projection, TurnMeta, poll as projection_poll, rows, wanted as projection_wanted};
-
-thread_local! {
-    pub static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static EAGER_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn timeline_reset_row_builds() {
-    ROW_BUILDS.set(0);
-}
-
-pub fn timeline_row_builds() -> usize {
-    ROW_BUILDS.get()
-}
+pub use work_counters::{EAGER_ROWS, ROW_BUILDS, timeline_reset_row_builds, timeline_row_builds};
 
 /// One timeline row's content, before it becomes a growth-stack child.
 #[derive(Clone, PartialEq)]

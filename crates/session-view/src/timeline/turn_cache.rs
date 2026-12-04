@@ -127,6 +127,7 @@ pub(super) fn rows<S: TimelineHost>(
     let Some(version) = s.transcript_version(&t.session) else {
         let fallback;
         let all = if prefix_end > start {
+            super::work_counters::note_projected((prefix_end - start) as u64);
             fallback = super::entries(&t.messages[start..end], detail);
             &fallback[..]
         } else {
@@ -137,6 +138,7 @@ pub(super) fn rows<S: TimelineHost>(
     if total_len < CHUNK || end - start != total_len || detail.placement(Category::Commentary) != Placement::Separate {
         let fallback;
         let all = if prefix_end > start {
+            super::work_counters::note_projected((prefix_end - start) as u64);
             fallback = super::entries(&t.messages[start..end], detail);
             &fallback[..]
         } else {
@@ -160,6 +162,7 @@ pub(super) fn rows<S: TimelineHost>(
     let mut blocks = turn.chunks.iter().map(|c| c.blocks).sum::<usize>();
     let recovered;
     let (slice_base, slice_entries): (usize, &[Entry]) = if cursor < prefix_end {
+        super::work_counters::note_projected((prefix_end - cursor) as u64);
         recovered = super::entries(&t.messages[cursor..prefix_end], detail)
             .into_iter()
             .chain(steps.iter().copied())

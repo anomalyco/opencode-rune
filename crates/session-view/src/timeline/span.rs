@@ -442,6 +442,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                     }
                     continue;
                 }
+                super::work_counters::note_projected(1);
                 if let Some(r) = &mut run {
                     r.1.extend(a.changed.iter().cloned());
                 }
@@ -463,14 +464,18 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                 }
             }
             // A run ends: with Changed files on, the files it changed list after its work.
-            Message::Notice(n) if n.kind == model::NoticeKind::Idle => match run.take().filter(|r| turn_diffs && !r.1.is_empty()) {
-                Some((from, files)) => {
-                    turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
-                    out.push(RowSpec { key: format!("td-{}", n.id), content: RowContent::TurnDiff { idle: mi, from, files: files.into_iter().collect(), pt: 16.0 }, streaming: false, under: 0.0, divider: None });
+            Message::Notice(n) if n.kind == model::NoticeKind::Idle => {
+                super::work_counters::note_projected(1);
+                match run.take().filter(|r| turn_diffs && !r.1.is_empty()) {
+                    Some((from, files)) => {
+                        turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
+                        out.push(RowSpec { key: format!("td-{}", n.id), content: RowContent::TurnDiff { idle: mi, from, files: files.into_iter().collect(), pt: 16.0 }, streaming: false, under: 0.0, divider: None });
+                    }
+                    None => turn_build.push_if_open(Entry::Idle),
                 }
-                None => turn_build.push_if_open(Entry::Idle),
-            },
+            }
             Message::Notice(n) if turn_build.is_open() || crate::detail::notice_folds(n, detail) => {
+                super::work_counters::note_projected(1);
                 match notice_placement(n, detail) {
                     _ if crate::detail::notice_folds(n, detail) => {
                         turn_build.push(mi, Entry::Notice(n));
@@ -483,11 +488,13 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                 }
             }
             Message::Notice(n) => {
+                super::work_counters::note_projected(1);
                 if notice_placement(n, detail) == Placement::Separate {
                     out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: mi, alongside: None, from: None, run: Run::default(), pt: rhythm::NOTICE_PT }, streaming: false, under: 0.0, divider: None });
                 }
             }
             Message::User { id, .. } => {
+                super::work_counters::note_projected(1);
                 run.get_or_insert_with(|| (id.clone(), Default::default()));
                 let end = delivery::end(turn_build.prefix_range(), turn_build.steps(), messages, mi, detail);
                 let extra = if turn_build.is_open() { entries(&messages[mi..end], detail) } else { Vec::new() };
@@ -501,9 +508,12 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                     _ => None,
                 });
                 open = Open { turn: turn.unwrap_or_else(|| id.clone()), first: out.len(), reply: None, last_step: None, aborted: false };
-                while at.next_if(|(i, _)| *i < end).is_some() {}
+                while at.next_if(|(i, _)| *i < end).is_some() {
+                    super::work_counters::note_projected(1);
+                }
             }
             Message::Note { id, step, .. } => {
+                super::work_counters::note_projected(1);
                 turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
                 seal(s, t, &mut out, &open);
                 open = Open { turn: id.clone(), first: out.len(), reply: None, last_step: None, aborted: false };
@@ -512,6 +522,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                 turn_build = TurnBuild::Shell { start: mi, steps: vec![Entry::Step(step)] };
             }
             Message::Compaction(c) => {
+                super::work_counters::note_projected(1);
                 turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
                 for piece in crate::compaction::pieces(c) {
                     out.push(RowSpec { key: piece.key(&c.id), content: RowContent::Compaction { message: mi, piece, run: Run::default() }, streaming: false, under: 0.0, divider: None });

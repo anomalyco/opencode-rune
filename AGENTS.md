@@ -26,6 +26,7 @@ Application code only. This repo has no automated tests of any kind, and none ge
 - No unit tests, `#[test]` or `#[cfg(test)]` code, `tests.rs` / `*_tests.rs` files, mocks, fuzzers, golden or snapshot files, motion audits, test benchmarks or CI test steps.
 - Don't spend time writing, fixing or running tests. Verify a change by building and running the app (`--fixture`, a story, or live).
 - Stories and `--fixture` are app features for looking at the app, not tests: don't turn them into assertions.
+- Static hot-path allowlists in `scripts/guardrails/` and deterministic work/allocation budgets in `perf/budgets.json` (`scripts/bench-streaming.sh`) are capacity budgets, not behavioral tests; ratchet ceilings down as fixes land and never raise them without `raised_because`.
 
 ## Working here
 
@@ -36,6 +37,8 @@ Application code only. This repo has no automated tests of any kind, and none ge
   - `scripts/dialog-size.sh`: every dialog takes an `opencode_ui::dialog::DialogSize` preset (re-exported as `session_view::dialog::DialogSize`; `Normal` 480 × 368, `Large` 680 × 600, `XLarge` 880 × 680; `opencode_ui::widgets::{sized, sized_modal}`, re-exported as `crate::widgets` in `apps/desktop`), never its own width or height.
   - `scripts/tables-check.sh`: checks `apps/desktop/src/stories/order.rs` against `STORY_LIST`, `apps/desktop/src/shell/commands/order.rs` against registered built-in commands, `crates/opencode-i18n/locales/rune/*.json` coverage and unknown keys against `en.json`, and `cargo run -q -p opencode-plugin-spec -- --check` against `contract.json`.
   - `scripts/guardrails/cursor-allow.mjs`: the pointer's cursor follows the official app element by element (the arrow on controls; another cursor only where official's source gives one). Every `.cursor(...)` call, text link (`.link`) and selectable text (`.selectable`) under `apps/`, `crates/` and `features/` is listed in `scripts/cursor-allow.txt` (`path | kind | count | the official line that justifies it`); a call that is not listed, a count that differs and a stale line all fail.
+  - `scripts/guardrails/timeline-invalidation.mjs`: exact allow-list (`scripts/perf-invalidation-allow.txt`) and banned-clock/unkeyed-scan check over `projection::Global`, `"timeline-fade"`, and `"sidebar-contents"`.
+  - `scripts/guardrails/perf-budget-ratchet.mjs`: ensures capacity ceilings in `perf/budgets.json` never rise above `origin/dev` without `raised_because` and workload floors in `perf/streaming-workload.mjs` never shrink.
 - **Slow / compile checks (run separately):**
   - `scripts/clippy.sh`: zero clippy diagnostics (`-D warnings`) across the workspace and each feature set that compiles different code.
   - `cargo check -p session-view --examples`: keep `session-view`'s standalone examples building.

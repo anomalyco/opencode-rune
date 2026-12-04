@@ -18,7 +18,7 @@ use super::group_hash::{
 use super::{
     EAGER_ROWS, Place, Projection, ROW_BUILDS, RowContent, RowSpec, TurnRowKind, attachments,
     entries, footer_text, parts, prompt_dir, prompt_meta, reply_hover, rhythm, settled_tail,
-    turn_of, turn_tail, user_bubble,
+    turn_of, turn_tail, user_bubble, work_counters,
 };
 use crate::TimelineHost;
 use crate::activity::label::step_event;
@@ -150,7 +150,7 @@ impl RowSpec {
                             (copied, wrap, math_gen, pictures, footer, chips, own, (code, videos)),
                         );
                         return rune::memo(self.key.clone(), ver, || {
-                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                            work_counters::note_row_build();
                             if has_math {
                                 return rune_kit::math::collect(&self.key, || {
                                     self.text_row(s, p, t, *message, *part, body, fade, *live, *pt, footer)
@@ -221,7 +221,7 @@ impl RowSpec {
                                     open_aux,
                                 );
                                 return rune::memo(self.key.clone(), ver, || {
-                                    ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                    work_counters::note_row_build();
                                     if let Some(at) = group
                                         && let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs)
                                     {
@@ -231,6 +231,7 @@ impl RowSpec {
                                             turns::group(s, p, &t.session, &self.key, &steps, at, *start..range.end, live, fade, &extra_after).pt(*pt),
                                         );
                                     }
+                                    work_counters::note_full_turn_fold();
                                     let blocks = turns::fold_with_flags(&entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
                                     self.wrap(s, turns::block_row(s, p, &t.session, &blocks, *block, *start..end, live, fade, *pt, flat_exec))
                                 });
@@ -251,7 +252,7 @@ impl RowSpec {
                                     [open, shutting],
                                 );
                                 return rune::memo(self.key.clone(), ver, || {
-                                    ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                    work_counters::note_row_build();
                                     let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else {
                                         return self.wrap(s, col());
                                     };
@@ -278,7 +279,7 @@ impl RowSpec {
                                         pt.to_bits(),
                                     );
                                     return rune::memo(self.key.clone(), ver, || {
-                                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                        work_counters::note_row_build();
                                         let Some(step) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) else {
                                             return self.wrap(s, col());
                                         };
@@ -304,7 +305,7 @@ impl RowSpec {
                                         (s.tool_row_action_version(id), s.session_directory(&t.session), crate::copied::current(s)),
                                     );
                                     return rune::memo(self.key.clone(), ver, || {
-                                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                        work_counters::note_row_build();
                                         let Some(Step::Tool { id, status, input, metadata, .. }) =
                                             at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs)
                                         else {
@@ -344,7 +345,7 @@ impl RowSpec {
                                             copied,
                                         );
                                         return rune::memo(self.key.clone(), ver, || {
-                                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                            work_counters::note_row_build();
                                             let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else {
                                                 return self.wrap(s, col());
                                             };
@@ -376,7 +377,7 @@ impl RowSpec {
                                         aux,
                                     );
                                     return rune::memo(self.key.clone(), ver, || {
-                                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                        work_counters::note_row_build();
                                         let slice = &t.messages[*start..range.end];
                                         let Some(steps) = steps_from_locs(at, slice, script_diffs) else {
                                             return self.wrap(s, col());
@@ -427,7 +428,7 @@ impl RowSpec {
                             (turn, more),
                         );
                         return rune::memo(self.key.clone(), ver, || {
-                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                            work_counters::note_row_build();
                             let run = Place { above: *above, below: *below, top: *top, fold: resolved_fold };
                             self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, run, 0.0, None, None, &meta))
                         });
@@ -448,7 +449,7 @@ impl RowSpec {
                         (favicons, s.message_footer_version()),
                     );
                     return rune::memo(self.key.clone(), ver, || {
-                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                        work_counters::note_row_build();
                         self.wrap(s, settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, keep_copy))
                     });
                 }
@@ -550,7 +551,7 @@ impl RowSpec {
                             (s.turn_tail_extra_version(session), footer_ver, (footer_ver != 0).then_some((t.messages.len(), eff_busy))),
                         );
                         return rune::memo(self.key.clone(), ver, || {
-                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                            work_counters::note_row_build();
                             self.wrap(s, turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade))
                         });
                     }
@@ -558,7 +559,7 @@ impl RowSpec {
                 _ => {}
             }
         }
-        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+        work_counters::note_row_build();
         let el = match &self.content {
             RowContent::User { message, above, below, top, fold } => match &t.messages[*message] {
                 Message::User { id, text, .. } => {

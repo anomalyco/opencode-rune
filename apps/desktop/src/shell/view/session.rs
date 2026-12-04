@@ -78,6 +78,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
             let lane = session_view::jump::lane(has_pills);
             let top = if with_header { session_view::style::HEADER_H } else { 0.0 };
             let scroll_fade = rune::region_with("timeline-fade", (id, shown, inputs), || {
+                session_view::timeline::work_counters::note_timeline_region_miss();
                 let t = rune::Tracked::untracked(&s.transcripts).get(shown).filter(|_| !s.loading_session(id));
                 // The header scrolls with the timeline and sticks over its top (`virtualizer.tsx:1175`).
                 // A session its server hasn't listed yet (a launch offline) is named by what its tab saved.

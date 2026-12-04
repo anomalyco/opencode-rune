@@ -24,6 +24,8 @@ const checks = [
   { name: "engine-revision", script: join(here, "engine-revision.mjs") },
   { name: "office-engine-revision", script: join(here, "office-engine-revision.mjs") },
   { name: "cursor-allow", script: join(here, "cursor-allow.mjs") },
+  { name: "timeline-invalidation", script: join(here, "timeline-invalidation.mjs") },
+  { name: "perf-budget-ratchet", script: join(here, "perf-budget-ratchet.mjs") },
 ];
 
 const started = Date.now();

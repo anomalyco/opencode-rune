@@ -143,6 +143,7 @@ fn scan_script_calls(messages: &[Message], from: usize, out: &mut Vec<CachedScri
 fn script_calls_for(host: &dyn SubagentsHost, id: &str) -> Vec<CachedScriptCall> {
     let Some(t) = host.transcript(id) else { return Vec::new() };
     let Some(version) = host.transcript_version(id) else {
+        session_view::timeline::work_counters::note_capsule_scan();
         let mut out = Vec::new();
         scan_script_calls(&t.messages, 0, &mut out);
         return out;
@@ -178,6 +179,7 @@ fn script_calls_for(host: &dyn SubagentsHost, id: &str) -> Vec<CachedScriptCall>
                 _ => {}
             }
         }
+        session_view::timeline::work_counters::note_capsule_scan();
         let mut calls = Vec::new();
         scan_script_calls(&t.messages, 0, &mut calls);
         map.insert(

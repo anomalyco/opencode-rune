@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "ratcheted_after": "P2.1 (#2400–#2404 + #2431: session edit ledger, lazy user fold + LRU caches, coarse UI clocks, direct TurnRowKind Loc + row memos, subagent/nav caches, immutable Rc<[RowSpec]> turn chunks + per-turn Projection bounds)",
+  "phase_2_targets": {
+    "projected_msgs_p95": 16,
+    "cloned_rows_p95": 32,
+    "alloc_mb_p95": 1.5,
+    "allocs_p95": 5000,
+    "update_p95_ms": 4.0
+  },
+  "full_turn_folds_max": 0,
+  "projected_msgs_p50": 0,
+  "projected_msgs_p95": 16,
+  "cloned_rows_p95": 32,
+  "hashed_msgs_p50": 0,
+  "hashed_msgs_p95": 8,
+  "row_builds_p50": 4,
+  "row_builds_p95": 8,
+  "capsule_scans_total": 4,
+  "timeline_misses_total": 220,
+  "sidebar_misses_total": 80,
+  "alloc_mb_p50": 2.2,
+  "alloc_mb_p95": 13.5,
+  "allocs_p50": 7000,
+  "allocs_p95": 120000,
+  "update_p50_ms": 12.0,
+  "update_p95_ms": 30.0,
+  "ci_update_p50_ms": 20.0,
+  "ci_update_p95_ms": 42.0
+}

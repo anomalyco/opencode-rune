@@ -261,6 +261,7 @@ fn hash_json(v: &Value, h: &mut impl Hasher) {
 }
 
 fn detail_message_hash(m: &Message) -> u64 {
+    super::work_counters::note_hashed(1);
     let mut h = DefaultHasher::new();
     match m {
         Message::User { id, text } => (0u8, id, text).hash(&mut h),
@@ -351,6 +352,7 @@ fn has_trailing_text(m: &Message, trailing_from: Option<usize>) -> bool {
 }
 
 fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
+    super::work_counters::note_hashed(1);
     let mut h = DefaultHasher::new();
     if let Message::Notice(n) = m {
         (3u8, &n.id, format!("{:?}", n.kind)).hash(&mut h);

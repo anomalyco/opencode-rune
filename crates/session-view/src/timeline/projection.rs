@@ -161,6 +161,7 @@ impl Projection {
             let from = seam.saturating_sub(2);
             let to = (seam + 2).min(self.len);
             let mut window: Vec<RowSpec> = (from..to).filter_map(|i| self.base(i).cloned()).collect();
+            super::work_counters::note_cloned_rows(window.len() as u64);
             let at = seam - 1 - from..seam + 1 - from;
             dividers::stack_at(t, &mut window, at.clone());
             rhythm::space_at(t, &mut window, at.clone());
@@ -612,6 +613,7 @@ fn refresh_shapes(t: &Transcript, inp: &Inputs, range: Range<usize>, from: usize
 /// What a row shows of message `m`, hashed: its kind and id, what makes its parts show or not
 /// and how they fold, and nothing of what the row draws from it as it builds.
 fn shape(m: &Message, detail: &crate::detail::Detail, script_diffs: bool, flatten_cm: bool) -> u64 {
+    super::work_counters::note_hashed(1);
     let execute_block = script_diffs && !flatten_cm;
     let mut h = hasher();
     let step = |h: &mut _, a: &model::Assistant| {

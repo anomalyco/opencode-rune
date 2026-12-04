@@ -67,6 +67,7 @@ fn scan_subagent_calls(messages: &[Message], from: usize, out: &mut Vec<CachedSu
 fn subagent_calls_for(host: &dyn SubagentsHost, id: &str, tick: u64) -> Vec<CachedSubagentCall> {
     let Some(t) = host.transcript(id) else { return Vec::new() };
     let Some(version) = host.transcript_version(id) else {
+        session_view::timeline::work_counters::note_capsule_scan();
         let mut out = Vec::new();
         scan_subagent_calls(&t.messages, 0, &mut out);
         return out;
@@ -100,6 +101,7 @@ fn subagent_calls_for(host: &dyn SubagentsHost, id: &str, tick: u64) -> Vec<Cach
                 _ => {}
             }
         }
+        session_view::timeline::work_counters::note_capsule_scan();
         let mut calls = Vec::new();
         scan_subagent_calls(&t.messages, 0, &mut calls);
         map.insert(

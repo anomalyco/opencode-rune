@@ -231,7 +231,10 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
 /// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
 fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
     let inputs = (region_inputs(s, p), peek_shown);
-    rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
+    rune::region_with("sidebar-contents", &inputs, || {
+        session_view::timeline::work_counters::note_sidebar_region_miss();
+        contents(s, p, top, peek_shown, &inputs)
+    })
 }
 
 /// What the sidebar holds, `w` wide from `top` down: the header line where the traffic lights
