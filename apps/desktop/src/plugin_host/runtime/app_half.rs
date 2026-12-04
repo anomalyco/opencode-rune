@@ -28,14 +28,14 @@ enum OriginKey {
 impl OriginKey {
     fn from_origin(origin: &Origin) -> Self {
         match origin {
-            Origin::Embedded(files, _) => Self::Embedded(files),
+            Origin::Embedded { files, .. } => Self::Embedded(files),
             Origin::Dir { files, .. } => Self::Dir(files.clone()),
         }
     }
 
     fn matches(&self, origin: &Origin) -> bool {
         match (self, origin) {
-            (Self::Embedded(a), Origin::Embedded(b, _)) => std::ptr::eq(*a, *b),
+            (Self::Embedded(a), Origin::Embedded { files: b, .. }) => std::ptr::eq(*a, *b),
             (Self::Dir(a), Origin::Dir { files: b, .. }) => Arc::ptr_eq(a, b),
             _ => false,
         }
