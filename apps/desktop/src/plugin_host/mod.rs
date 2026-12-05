@@ -112,6 +112,8 @@ fn plugin_in_scope(c: &plugin::Contribs, scope: SurfaceScope) -> bool {
             !c.titlebar_items.is_empty()
                 || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SidebarHeader | SlotName::SidebarSection))
         }
+        // Keep `SessionHeader` here while `shell/view/session.rs` builds `header(...)` inside
+        // `timeline-fade`'s `region_with`.
         SurfaceScope::Session => {
             !c.code_blocks.is_empty()
                 || !c.code_block_actions.is_empty()
@@ -149,6 +151,8 @@ fn surfaces_version_for(app: &App, scope: SurfaceScope, include_titlebar_hover: 
     if include_titlebar_hover {
         (&plugins.titlebar_hover, &plugins.titlebar_drops, &plugins.titlebar_focus).hash(&mut h);
     }
+    let active_sid = app.active_session_id();
+    let shown_sid = active_sid.and_then(|id| app.displayed_session(id));
     let mut has_titlebar = false;
     for p in plugins.list.iter() {
         let (matched, tb) = {
@@ -162,6 +166,14 @@ fn surfaces_version_for(app: &App, scope: SurfaceScope, include_titlebar_hover: 
         (p.half.id.as_ref(), p.life.listed(), p.half.surface_version(p.script())).hash(&mut h);
         for (key, deps) in p.half.reads.borrow().iter() {
             if !surface_key_in_scope(key, scope) {
+                continue;
+            }
+            if let Some(rest) = key.strip_prefix("slot:session.header:")
+                && let Some(active) = active_sid
+                && let Some((_, sid)) = rest.split_once(':')
+                && sid != active
+                && Some(sid) != shown_sid
+            {
                 continue;
             }
             for dep in deps {
