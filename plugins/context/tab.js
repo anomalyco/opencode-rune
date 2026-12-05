@@ -969,12 +969,12 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                 )
             );
             if (isSel) {
-                const bits = [snap.source === "api" ? "Remote API omits initial setup (AGENTS.md, skill index, MCP baseline) plus schemas & tokenizer variance" : "Difference between model total and text estimates (schemas, tokenizer variance"];
-                if (snap.media.count > 0) bits.push(`${snap.media.count} image tiles`);
-                if (snap.reasoningNativeBytes > 0) bits.push(`${analyze.fmtBytes(snap.reasoningNativeBytes)} encrypted thinking`);
+                const note = snap.source === "api"
+                    ? "Includes initial setup not exposed by this server over HTTP (AGENTS.md, skills, MCP, catalog), tool schemas, ephemeral plugin context hooks, and tokenizer variance."
+                    : "Includes tokenizer variance, unpersisted request-time additions (tool schemas or ephemeral plugin context hooks), and any unmeasured media.";
                 rows.push(
-                    ui.box({ key: "ul-other-x", w: "full", pl: 31, pr: 12, py: 6, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
-                        ui.text(bits.join(", ") + ").", { ...MICRO, color: "text-faint", wrap: true }),
+                    ui.box({ key: "ul-other-x", w: "full", pl: 33, pr: 12, py: 7, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
+                        ui.text(note, { ...MICRO, color: "text-faint", wrap: true }),
                     ])
                 );
             }
