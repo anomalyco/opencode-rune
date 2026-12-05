@@ -1,6 +1,5 @@
 //! Cached multi-server Inbox row snapshots and per-pass project resolution.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -17,7 +16,7 @@ type CellVer = (u32, u64);
 
 /// Exact version stamp of every input read by [`snap`] for one checked-out server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StampKey {
+pub(super) struct SnapStamp {
     sessions: CellVer,
     recent_page: CellVer,
     projects: CellVer,
@@ -35,14 +34,6 @@ struct StampKey {
     asked_hash: u64,
     archived_hash: u64,
     servers_ver: u64,
-}
-
-/// Cached snapshot stamp paired with the `s.sidebar_inbox` cell version at which `asked_hash`
-/// and `archived_hash` were last verified, skipping O(|archived|) re-hashing while unchanged.
-#[derive(Clone, Debug)]
-pub(super) struct SnapStamp {
-    key: StampKey,
-    sidebar_inbox_ver: Cell<CellVer>,
 }
 
 /// Per-pass memoized project lookup by `(session.project, session.directory)` so multi-hundred-row
@@ -126,38 +117,28 @@ fn hash_archived(list: &[SessionInfo]) -> u64 {
     h.finish()
 }
 
-fn snap_stamp(s: &App, key: &ServerKey, prev: Option<&SnapStamp>) -> (StampKey, CellVer) {
-    let inbox_ver = cell(&s.sidebar_inbox);
+fn snap_stamp(s: &App, key: &ServerKey) -> SnapStamp {
     let inbox = Tracked::untracked(&s.sidebar_inbox);
-    let (asked_hash, archived_hash) = match prev {
-        Some(p) if p.sidebar_inbox_ver.get() == inbox_ver => (p.key.asked_hash, p.key.archived_hash),
-        _ => {
-            let archived: &[SessionInfo] = inbox.archives.get(key).map_or(&[], |a| a.list.as_slice());
-            (hash_asked(&inbox.asked), hash_archived(archived))
-        }
-    };
-    (
-        StampKey {
-            sessions: cell(&s.sessions),
-            recent_page: cell(&s.recent_page),
-            projects: cell(&s.projects),
-            running: cell(&s.running),
-            requests: cell(&s.requests),
-            pending: cell(&s.pending),
-            inboxes: cell(&s.inboxes),
-            settings: cell(&s.settings),
-            new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
-            permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
-            menus: slot(s, &crate::session_menu::MENUS),
-            project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
-            unread_gen: crate::session_menu::unread::current_generation(),
-            branches: inbox.branches.version(),
-            asked_hash,
-            archived_hash,
-            servers_ver: crate::servers::runtime::version(),
-        },
-        inbox_ver,
-    )
+    let archived: &[SessionInfo] = inbox.archives.get(key).map_or(&[], |a| a.list.as_slice());
+    SnapStamp {
+        sessions: cell(&s.sessions),
+        recent_page: cell(&s.recent_page),
+        projects: cell(&s.projects),
+        running: cell(&s.running),
+        requests: cell(&s.requests),
+        pending: cell(&s.pending),
+        inboxes: cell(&s.inboxes),
+        settings: cell(&s.settings),
+        new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
+        permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
+        menus: slot(s, &crate::session_menu::MENUS),
+        project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
+        unread_gen: crate::session_menu::unread::current_generation(),
+        branches: inbox.branches.version(),
+        asked_hash: hash_asked(&inbox.asked),
+        archived_hash: hash_archived(archived),
+        servers_ver: crate::servers::runtime::version(),
+    }
 }
 
 /// Snapshots this server's Inbox rows before leaving checkout, for multi-server Inbox rendering.
@@ -167,17 +148,10 @@ pub fn snap(s: &mut App) {
         return;
     }
     let key = crate::servers::runtime::active(s).clone();
-    let stamp = {
-        let prev = Tracked::untracked(&s.sidebar_inbox).snap_stamps.get(&key);
-        let (next, inbox_ver) = snap_stamp(s, &key, prev);
-        if let Some(p) = prev
-            && p.key == next
-        {
-            p.sidebar_inbox_ver.set(inbox_ver);
-            return;
-        }
-        next
-    };
+    let stamp = snap_stamp(s, &key);
+    if Tracked::untracked(&s.sidebar_inbox).snap_stamps.get(&key) == Some(&stamp) {
+        return;
+    }
     let mut rows: Vec<Row> = {
         let app: &App = s;
         let mut resolver = ProjectResolver::new(app);
@@ -220,9 +194,5 @@ pub fn snap(s: &mut App) {
         inbox.snap_stamps.retain(|k, _| order.contains(k));
         inbox.servers_order_ver = Some(stamp.servers_ver);
     }
-    inbox.snap_stamps.insert(key.clone(), SnapStamp { key: stamp, sidebar_inbox_ver: Cell::new((0, 0)) });
-    let final_inbox_ver = cell(&s.sidebar_inbox);
-    if let Some(saved) = Tracked::untracked(&s.sidebar_inbox).snap_stamps.get(&key) {
-        saved.sidebar_inbox_ver.set(final_inbox_ver);
-    }
+    inbox.snap_stamps.insert(key, stamp);
 }

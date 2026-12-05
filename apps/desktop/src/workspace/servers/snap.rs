@@ -25,11 +25,9 @@ pub(super) struct Snap {
 }
 
 fn same_project(a: &Project, b: &Project) -> bool {
-    a.id == b.id
-        && a.name == b.name
-        && a.directory == b.directory
-        && a.active == b.active
-        && a.icon == b.icon
+    let Project { id: a_id, name: a_name, directory: a_dir, active: a_active, icon: a_icon } = a;
+    let Project { id: b_id, name: b_name, directory: b_dir, active: b_active, icon: b_icon } = b;
+    a_id == b_id && a_name == b_name && a_dir == b_dir && a_active == b_active && a_icon == b_icon
 }
 
 impl PartialEq for Snap {
@@ -70,6 +68,7 @@ struct InboxSnapStamp {
     tab: TabSnapStamp,
     recent_page: CellVer,
     servers_ver: u64,
+    branches: (u64, u64),
     asked_len: usize,
 }
 
@@ -118,11 +117,13 @@ pub(super) fn tab_stamp(s: &App) -> TabSnapStamp {
 }
 
 fn inbox_stamp(s: &App, tab: TabSnapStamp) -> InboxSnapStamp {
+    let inbox = Tracked::untracked(&s.sidebar_inbox);
     InboxSnapStamp {
         tab,
         recent_page: cell(&s.recent_page),
         servers_ver: super::runtime::version(),
-        asked_len: Tracked::untracked(&s.sidebar_inbox).asked.len(),
+        branches: inbox.branches.version(),
+        asked_len: inbox.asked.len(),
     }
 }
 
