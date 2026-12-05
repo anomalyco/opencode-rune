@@ -86,7 +86,6 @@ procwatch = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }
 rune-mac = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }
-rune-perf = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }
 rune-perf-monitor = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }
 rune-register = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "fd4e8ec44ad06d9e2a908705c64f7d5b67ed32e2" }

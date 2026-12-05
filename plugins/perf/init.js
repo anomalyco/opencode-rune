@@ -1,7 +1,8 @@
 // Built-in Performance monitor plugin (`plugins/perf/`):
 // - Hidden from every launcher, + menu, New Tab option stack, mobile drawer, and Recently closed.
 // - Exactly ONE command (`perf.toggle`, `Toggle Performance`, `mod+shift+f3`) and ONE panel (`perf:main`).
-// - Remembers the last docked pane (`bottom` vs `side`, defaulting to `bottom`) across toggle cycles.
+// - Remembers the last docked pane (`bottom` vs `side`, defaulting to `bottom`) across toggle cycles
+//   without letting another window that never rendered the panel overwrite the saved preference.
 // - Never starts telemetry from `onFocus` or outside display: host gates strictly on real visibility.
 
 const plugin = require("@opencode/plugin");
@@ -26,9 +27,12 @@ module.exports = plugin.defineWindow((ctx) => {
     const stageMode = Store.Memory("stageMode", "avg");
     const cache = charts.createCache(Images);
 
-    let lastSeenPane = normalizePane(lastPaneStore.Get());
+    // Stay `null` until this window actually renders the panel so another window never clobbers
+    // a saved `"side"` dock preference when closing or toggling.
+    let lastSeenPane = null;
 
     function persistPaneIfChanged() {
+        if (lastSeenPane === null) return;
         const stored = normalizePane(lastPaneStore.Get());
         if (lastSeenPane !== stored) {
             lastPaneStore.Set(lastSeenPane);
@@ -87,6 +91,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     ctx.Disposing.Connect(() => {
+        persistPaneIfChanged();
         cache.releaseAll();
     });
 });

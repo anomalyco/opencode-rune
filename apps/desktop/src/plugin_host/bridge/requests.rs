@@ -67,7 +67,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                     crate::panels::show_side_tab(app, &sid, &key, target_pane);
                 }
                 mode if background => {
-                    append_panel_in_background(app, &sid, &key, mode == opencode_plugin_spec::OpenPanelMode::Preview);
+                    append_panel_in_background(app, &sid, &key, target_pane, mode == opencode_plugin_spec::OpenPanelMode::Preview);
                 }
                 opencode_plugin_spec::OpenPanelMode::Preview => {
                     crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, true, false);
@@ -109,6 +109,10 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         Request::SetPanelCompact { panel, compact } => {
             let Some(sid) = app.panel_session_id().map(str::to_owned) else { return };
             let Some(key) = validated_panel_key(app, plugin, &panel, None) else { return };
+            // Own panels only: a plugin may never force another plugin's panel into compact mode.
+            if !crate::panels::split_panel_key(&key).is_some_and(|(owner, _)| owner == plugin.as_ref()) {
+                return;
+            }
             crate::panels::width::set_panel_compact(app, &sid, &key, compact);
             tx.instant();
         }
@@ -540,9 +544,6 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
     }
 }
 
-/// Resolves `panel` (own id or `"<pluginId>:<panelId>"`) and validates that the target plugin
-/// actually registers a panel provider (waking dormant built-ins when needed) so arbitrary
-/// unregistered strings cannot pollute persisted session tab state.
 fn resolved_session_pane(pane: opencode_plugin_spec::ResolvedPanelPane) -> crate::panels::SessionPane {
     match pane {
         opencode_plugin_spec::ResolvedPanelPane::Side => crate::panels::SessionPane::Side,
@@ -551,6 +552,9 @@ fn resolved_session_pane(pane: opencode_plugin_spec::ResolvedPanelPane) -> crate
     }
 }
 
+/// Resolves `panel` (own id or `"<pluginId>:<panelId>"`) and validates that the target plugin
+/// actually registers a panel provider (waking dormant built-ins when needed) so arbitrary
+/// unregistered strings cannot pollute persisted session tab state.
 fn validated_panel_key(app: &mut App, own_plugin: &str, panel: &str, instance: Option<&str>) -> Option<String> {
     let key = resolve_tab_key(own_plugin, panel, instance);
     let (target_plugin, target_tab) = crate::panels::split_panel_key(&key)?;
@@ -565,13 +569,21 @@ fn validated_panel_key(app: &mut App, own_plugin: &str, panel: &str, instance: O
     Some(key)
 }
 
-/// Adds `key` to `sid`'s strip in its default pane without selecting it or switching the active
-/// tab (used when `OpenPanelOptions.background = true`).
-fn append_panel_in_background(app: &mut App, sid: &str, key: &str, preview: bool) {
+/// Adds `key` to `sid`'s strip in `target_pane` (or its default pane) without selecting it or
+/// switching the active tab (used when `OpenPanelOptions.background = true`).
+fn append_panel_in_background(
+    app: &mut App,
+    sid: &str,
+    key: &str,
+    target_pane: Option<crate::panels::SessionPane>,
+    preview: bool,
+) {
     let root = app.panel_root(sid).to_owned();
-    let default_pane = crate::panels::split_panel_key(key)
-        .and_then(|(pl, _)| crate::panels::all_panels(app).into_iter().find(|p| p.plugin == pl))
-        .map(|p| p.home_pane(app));
+    let default_pane = target_pane.or_else(|| {
+        crate::panels::split_panel_key(key)
+            .and_then(|(pl, _)| crate::panels::all_panels(app).into_iter().find(|p| p.plugin == pl))
+            .map(|p| p.home_pane(app))
+    });
     let st = crate::panels::session_side_mut(app, &root);
     let mut next = st.tab_state.tabs.clone();
     if !next.all.iter().any(|k| k == key) {

@@ -315,7 +315,7 @@ Panels, settings and drafts in this window. Halves: window.
 | `.PanelState` | `(panelId: string, sessionId?: string) => PanelState` | Where a panel is in a session. Defaults to the routed session. Accepts own `panelId` or `<pluginId>:<panelId>`. |
 | `.SideWidth` | `() => number` | The side panel region's current width in logical points. Since 1.15. |
 | `.ResizeSide` | `(width: number) => void` | Resizes the side panel region to `width` in logical points (clamped to valid panel width bounds). Since 1.15. |
-| `.SetPanelCompact` | `(panelId: string, compact: boolean) => void` | Toggles a transient compact (tape) size override for this panel in the routed session without modifying saved panel dimensions or shrinking sibling tabs. Since 1.16. |
+| `.SetPanelCompact` | `(panelId: string, compact: boolean) => void` | Toggles a transient compact (tape) size override for one of the caller plugin's own panels in the routed session without modifying saved panel dimensions or shrinking sibling tabs. Cross-plugin panel keys are ignored. Since 1.16. |
 | `.StoredPanels` | `(sessionId?: string) => string[]` | Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session. Since 1.15. |
 | `.ScrollGet` | `(key: string) => number \| null` | Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or `null \| undefined` if unset. Since 1.15. |
 | `.ScrollSet` | `(key: string, offset: number) => void` | Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts). Since 1.15. |
@@ -562,8 +562,8 @@ Process and developer diagnostics. Perf and PerfControl are available on every b
 | `.Get` | `(name: string) => any` | A developer setting: an experiment (`sources.enabled` `"on"` or `"off"`, `sources.icons` `"site"` or `"letters"`), the animation clock (`speed` a number, `slow` a boolean), the tuning panel (`knobs` a boolean), or memory diagnostics (`memoryLog` `"off"`, `"on"`, or `"env"` when the environment turned them on for this launch), and the layout tools: `direction` (`"ltr"` or `"rtl"`, the window's layout direction) and `forceFocus` (a boolean: every control draws its keyboard focus ring). Read in a render, it redraws as the setting changes. |
 | `.Set` | `(name: string, value: any) => void` | Changes a setting `Get` reads (`memoryLog` takes a boolean and keeps it across launches; `direction` overrides the language's direction for this launch, and setting the language's own direction drops the override), or opens a developer tool: `components` the components lab. |
 | `.HeapSnapshotAsync` | `() => Promise<SaveResult>` | Captures heap snapshots in a new folder in the downloads folder: the app's own server's snapshot, where the memory is per process (`memory.json`), and `manifest.json`, written last. `path` is the folder; `error` says why nothing was captured, or which snapshot failed. Every build offers it. Async (`Promise`). |
-| `.Perf` | `() => PerfSnapshot \| null` | Reads the current window's last published snapshot, with a separate process-memory view. A visible rendered surface reading it declares demand; reading outside a render does not start collection or sample the OS. An app half or missing window returns null. A valid window with no samples returns empty history, not null. Since 1.16. |
-| `.PerfControl` | `(action: PerfAction, arg?: PerfCapture) => PerfControlResult` | For this window only. capture requires live, armed or frozen; clear takes no argument and preserves capture mode. Returns queued for an accepted request (not a completed mutation); invalidAction, invalidArgument or noWindow enqueue nothing. Does not open a panel, start a hidden sampler, reset process history, or change another window. Since 1.16. |
+| `.Perf` | `() => PerfSnapshot \| null` | Reads the current window's last published snapshot, with a separate process-memory view. Collection is gated by the host on whether the built-in performance panel is actually displayed in a visible, non-narrow session window; calling Perf() never starts collection or samples the OS on its own. An app half or missing window returns null. A valid window with no samples returns empty history, not null. Since 1.16. |
+| `.PerfControl` | `(action: PerfAction, arg?: PerfCapture) => PerfControlResult` | For this window only; restricted to built-in plugins (non-built-in plugins receive noWindow). capture requires live, armed or frozen; clear takes no argument and preserves capture mode; extra trailing arguments return invalidArgument. Returns queued for an accepted request (not a completed mutation); invalidAction, invalidArgument or noWindow enqueue nothing. Does not open a panel, start a hidden sampler, reset process history, or change another window. Since 1.16. |
 
 ### Power
 
@@ -5224,6 +5224,7 @@ Process-wide measurements as published for this window. A frozen window retains 
 | `samples` | `PerfMemoryPoint[]` | Oldest first; at most 24. Empty when waiting or unsupported. |
 | `rssBytesPerSecond` | `number \| undefined` | Signed upstream OLS slope. Omitted without sufficient data. |
 | `lastRestRssDropBytes` | `number \| undefined` | Signed before minus after, only for a paired rest measurement. |
+| `lastRestReclaimAtMs` | `number \| undefined` | Monotonic milliseconds (same launch origin as samples[].atMs) of the paired rest reclaim event. Omitted when none. |
 
 ### PerfSnapshot
 

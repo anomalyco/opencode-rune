@@ -110,11 +110,10 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         let Some(action) = ctx.as_str(arg_val(args, 0)) else {
             return Ok(ctx.new_str("invalidAction"));
         };
-        let arg1 = arg_val(args, 1);
-        let extra = arg_val(args, 2);
-        if !extra.is_nullish() {
+        if args.len() > 2 {
             return Ok(ctx.new_str("invalidArgument"));
         }
+        let arg1 = arg_val(args, 1);
         let control = match action.as_str() {
             "capture" => match ctx.as_str(arg1).as_deref() {
                 Some("live") => rune_perf_monitor::Control::Resume,

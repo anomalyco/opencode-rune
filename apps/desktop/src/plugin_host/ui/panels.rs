@@ -262,7 +262,9 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     if !ctx.mobile && let Data::Map(fields) = &mut data {
         fields.insert("pane".to_owned(), Data::String(ctx.pane.name().to_owned()));
         let tab_key = crate::panels::panel_key(ctx.plugin, &ctx.tab.id);
-        let compact = crate::panels::width::is_panel_compact(app, app.panel_root(ctx.session_id), &tab_key);
+        let root = app.panel_root(ctx.session_id);
+        let compact = crate::panels::width::active_compact_in_pane(app, ctx.pane)
+            .is_some_and(|(sid, key)| sid == root && key == tab_key);
         fields.insert("compact".to_owned(), Data::Bool(compact));
     }
     // The nested view it opened in the More drawer (`Layout:OpenDrawerView`).

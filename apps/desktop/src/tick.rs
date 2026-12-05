@@ -191,7 +191,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     crate::panels::state::flight::begin_poll(s);
     let app_changed = scheduler.run_all(s, now, tx);
     crate::shell::memory_reclaim::poll(s, tx, app_changed);
-    let perf_changed = crate::shell::perf::poll(s, tx);
+    let perf_changed = crate::shell::perf::poll(s, app_changed, tx);
     s.finish_tail_change(tx);
     crate::panels::state::flight::end_poll(s, tx);
     app_changed || perf_changed

@@ -118,6 +118,7 @@ pub fn side_region<H: PanelsHost + 'static>(
         bottom_reserve.to_bits(),
         crate::width::active_compact_in_pane(host, SessionPane::Side),
         host.plugin_surfaces_version(),
+        host.plugin_panel_version(),
         host.plugin_tooltip_version(),
         host.composer_focused(),
         main.map(f32::to_bits),
@@ -327,8 +328,10 @@ pub(crate) fn strip_toggle<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Option
 }
 
 /// Whether the open side region's first strip holds the toggle (it reserves the slot then).
-pub(crate) fn toggle_in_strip(host: &dyn PanelsHost) -> bool {
-    side_open(host) && !host.stage_active()
+/// Returns `false` when the open `Side` pane is a chromeless sole-tab compact strip so the
+/// floating toggle button stays visible in the chat header.
+pub fn toggle_in_strip(host: &dyn PanelsHost) -> bool {
+    side_open(host) && !host.stage_active() && !crate::width::side_bar_hidden(host)
 }
 
 fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El> {
@@ -339,8 +342,14 @@ fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El>
     }
     let open = side_open(host);
     let toggle = el().key("side-toggle");
-    // On the session header's centre line, 12pt in from the panel's edge.
-    let toggle = if pinned { toggle.pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0), None) } else { toggle };
+    // On the session header's centre line, 12pt in from the chat panel's end edge. When the side
+    // region is open without a tab bar (sole-tab compact strip), shift inward past its slot.
+    let side_offset = if open { side_width(host, host.side().laid_w.get()) + 8.0 } else { 0.0 };
+    let toggle = if pinned {
+        toggle.pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
+    } else {
+        toggle
+    };
     Some(
         toggle
             .role("button")
@@ -428,11 +437,19 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
     tx.instant();
     let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
     let stored = host.side().sessions.get(&sid).and_then(|st| st.session_width);
+    let hi_w = max.max(SESSION_MIN_W);
     match d.phase {
         Phase::Down => {
             let active_compact = active_compact_in_pane(host, SessionPane::Side);
-            if let CompactDragEffect::Promote(ps, pk) = host.side_mut().compact.chat_drag.step(CompactDragEvent::Down { active_compact, clicks: d.clicks }) {
+            host.side_mut().compact.chat_drag.step(CompactDragEvent::Down { active_compact, clicks: d.clicks });
+        }
+        Phase::Move => {
+            if let CompactDragEffect::Promote(ps, pk) = host.side_mut().compact.chat_drag.step(CompactDragEvent::Move) {
                 set_panel_compact(host, &ps, &pk, false);
+                // Seed anchor and initial size at the promoted full-mode side minimum (`hi_w`) so
+                // dragging immediately widens the side pane with zero dead zone or 1-frame flash.
+                host.side_mut().chat_resize.step(ResizeEvent::Reanchor { size: hi_w });
+                session_side_mut(host, &sid).session_width = Some(hi_w);
             }
         }
         Phase::Up => {
@@ -440,7 +457,6 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
                 set_panel_compact(host, &ps, &pk, true);
             }
         }
-        Phase::Move => {}
     }
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: chat, stored, clicks: d.clicks },
@@ -452,7 +468,7 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
     };
     match host.side_mut().chat_resize.step(event) {
         ResizeEffect::Size(w) => {
-            session_side_mut(host, &sid).session_width = Some(w.clamp(SESSION_MIN_W, max.max(SESSION_MIN_W)));
+            session_side_mut(host, &sid).session_width = Some(w.clamp(SESSION_MIN_W, hi_w));
         }
         ResizeEffect::Restore(stored) => session_side_mut(host, &sid).session_width = stored,
         ResizeEffect::None => {}

@@ -178,9 +178,28 @@ pub struct PerfProcess {
     pub samples: Vec<PerfMemoryPoint>,
     pub rss_bytes_per_second: Option<f64>,
     pub last_rest_rss_drop_bytes: Option<i64>,
+    pub last_rest_reclaim_at_ms: Option<f64>,
 }
 
 impl PerfProcess {
+    pub fn empty() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::unsupported()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                revision: 0,
+                status: ProcessStatus::Waiting,
+                samples: Vec::new(),
+                rss_bytes_per_second: None,
+                last_rest_rss_drop_bytes: None,
+                last_rest_reclaim_at_ms: None,
+            }
+        }
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn unsupported() -> Self {
         Self {
@@ -189,6 +208,7 @@ impl PerfProcess {
             samples: Vec::new(),
             rss_bytes_per_second: None,
             last_rest_rss_drop_bytes: None,
+            last_rest_reclaim_at_ms: None,
         }
     }
 }
@@ -197,6 +217,42 @@ impl PerfProcess {
 pub struct PerfSnapshot {
     pub window: PerfWindow,
     pub process: PerfProcess,
+}
+
+impl PerfSnapshot {
+    /// Honest empty snapshot for a fresh window whose `PERF` slot has never been initialized.
+    pub fn empty(budget: Duration, minimum_samples: u16) -> Self {
+        Self {
+            window: PerfWindow {
+                revision: 0,
+                observed: false,
+                capture: Capture::Live,
+                activity: PerfActivity::Unknown,
+                latency: PerfLatency {
+                    count: 0,
+                    minimum_samples,
+                    budget_ms: dur_ms(budget),
+                    breaches: 0,
+                    verdict: VerdictKind::Warming,
+                    p50: None,
+                    p95: None,
+                    p99: None,
+                    p995: None,
+                    mean_ms: None,
+                    max_ms: None,
+                },
+                frames: Vec::new(),
+                recent_breaches: Vec::new(),
+                worst: None,
+                held_peak: None,
+                mean_stages: None,
+                eligible_stage_frames: 0,
+                dominant_breach_stage: None,
+                caches: PerfCaches::default(),
+            },
+            process: PerfProcess::empty(),
+        }
+    }
 }
 
 #[inline]
@@ -344,25 +400,52 @@ pub fn project_window(
 }
 
 // ---- Direct Psychoscript `Val` marshaling (no intermediate JSON) ------------------------------
+//
+// Optional contract fields (`field?: T` in `contract.json` / `plugins/opencode.d.ts`) are omitted
+// when `None` instead of written as `null` so runtime objects match the generated TS types.
 
-fn opt_num(v: Option<f64>) -> Val {
-    v.filter(|n| n.is_finite()).map_or(Val::NULL, Val::num)
+#[inline]
+fn set_opt_num(ctx: &mut HostCtx<'_>, o: Val, key: &str, v: Option<f64>) {
+    if let Some(n) = v.filter(|n| n.is_finite()) {
+        ctx.obj_set_str(o, key, Val::num(n));
+    }
 }
 
-fn opt_u64(v: Option<u64>) -> Val {
-    v.map_or(Val::NULL, |n| Val::num(n as f64))
+#[inline]
+fn set_opt_u64(ctx: &mut HostCtx<'_>, o: Val, key: &str, v: Option<u64>) {
+    if let Some(n) = v {
+        ctx.obj_set_str(o, key, Val::num(n as f64));
+    }
 }
 
-fn opt_i64(v: Option<i64>) -> Val {
-    v.map_or(Val::NULL, |n| Val::num(n as f64))
+#[inline]
+fn set_opt_i64(ctx: &mut HostCtx<'_>, o: Val, key: &str, v: Option<i64>) {
+    if let Some(n) = v {
+        ctx.obj_set_str(o, key, Val::num(n as f64));
+    }
 }
 
-fn bin_val(ctx: &mut HostCtx<'_>, bin: Option<&PerfBin>) -> Val {
-    let Some(b) = bin else { return Val::NULL };
+#[inline]
+fn set_opt_str(ctx: &mut HostCtx<'_>, o: Val, key: &str, v: Option<&str>) {
+    if let Some(s) = v {
+        let js = ctx.new_str(s);
+        ctx.obj_set_str(o, key, js);
+    }
+}
+
+fn bin_obj(ctx: &mut HostCtx<'_>, b: &PerfBin) -> Val {
     let o = ctx.new_object(2);
     ctx.obj_set_str(o, "lowerMs", Val::num(b.lower_ms));
-    ctx.obj_set_str(o, "upperExclusiveMs", opt_num(b.upper_exclusive_ms));
+    set_opt_num(ctx, o, "upperExclusiveMs", b.upper_exclusive_ms);
     o
+}
+
+#[inline]
+fn set_opt_bin(ctx: &mut HostCtx<'_>, o: Val, key: &str, bin: Option<&PerfBin>) {
+    if let Some(b) = bin {
+        let v = bin_obj(ctx, b);
+        ctx.obj_set_str(o, key, v);
+    }
 }
 
 fn map_val(ctx: &mut HostCtx<'_>, pairs: &[(&'static str, f64)]) -> Val {
@@ -373,15 +456,13 @@ fn map_val(ctx: &mut HostCtx<'_>, pairs: &[(&'static str, f64)]) -> Val {
     o
 }
 
-fn stages_val(ctx: &mut HostCtx<'_>, stages: Option<&PerfStages>) -> Val {
-    let Some(st) = stages else { return Val::NULL };
+fn stages_obj(ctx: &mut HostCtx<'_>, st: &PerfStages) -> Val {
     let o = ctx.new_object(3);
     let exc = map_val(ctx, &st.exclusive_ms);
     let grp = map_val(ctx, &st.group_ms);
-    let largest = st.largest_work_stage.map_or(Val::NULL, |s| ctx.new_str(s));
     ctx.obj_set_str(o, "exclusiveMs", exc);
     ctx.obj_set_str(o, "groupMs", grp);
-    ctx.obj_set_str(o, "largestWorkStage", largest);
+    set_opt_str(ctx, o, "largestWorkStage", st.largest_work_stage);
     o
 }
 
@@ -389,30 +470,32 @@ fn cache_val(ctx: &mut HostCtx<'_>, c: PerfCacheCounts) -> Val {
     let o = ctx.new_object(3);
     ctx.obj_set_str(o, "hits", Val::num(c.hits as f64));
     ctx.obj_set_str(o, "misses", Val::num(c.misses as f64));
-    ctx.obj_set_str(o, "hitRate", opt_num(c.hit_rate));
+    set_opt_num(ctx, o, "hitRate", c.hit_rate);
     o
 }
 
 fn point_fields(ctx: &mut HostCtx<'_>, o: Val, pt: &PerfPoint) {
     let seq = ctx.new_str(&pt.seq);
-    let p995 = bin_val(ctx, pt.rolling_p995.as_ref());
-    let grp = pt.group_ms.as_deref().map_or(Val::NULL, |g| map_val(ctx, g));
     ctx.obj_set_str(o, "seq", seq);
     ctx.obj_set_str(o, "atMs", Val::num(pt.at_ms));
-    ctx.obj_set_str(o, "workMs", opt_num(pt.work_ms));
-    ctx.obj_set_str(o, "inputToFrameMs", opt_num(pt.input_to_frame_ms));
-    ctx.obj_set_str(o, "uiAllocBytes", opt_u64(pt.ui_alloc_bytes));
-    ctx.obj_set_str(o, "uiAllocRequests", opt_u64(pt.ui_alloc_requests));
-    ctx.obj_set_str(o, "rollingP995", p995);
-    ctx.obj_set_str(o, "groupMs", grp);
+    set_opt_num(ctx, o, "workMs", pt.work_ms);
+    set_opt_num(ctx, o, "inputToFrameMs", pt.input_to_frame_ms);
+    set_opt_u64(ctx, o, "uiAllocBytes", pt.ui_alloc_bytes);
+    set_opt_u64(ctx, o, "uiAllocRequests", pt.ui_alloc_requests);
+    set_opt_bin(ctx, o, "rollingP995", pt.rolling_p995.as_ref());
+    if let Some(g) = pt.group_ms.as_deref() {
+        let grp = map_val(ctx, g);
+        ctx.obj_set_str(o, "groupMs", grp);
+    }
 }
 
-fn detail_val(ctx: &mut HostCtx<'_>, detail: Option<&PerfFrameDetail>) -> Val {
-    let Some(d) = detail else { return Val::NULL };
+fn detail_obj(ctx: &mut HostCtx<'_>, d: &PerfFrameDetail) -> Val {
     let o = ctx.new_object(9);
     point_fields(ctx, o, &d.point);
-    let st = stages_val(ctx, d.stages.as_ref());
-    ctx.obj_set_str(o, "stages", st);
+    if let Some(st) = d.stages.as_ref() {
+        let v = stages_obj(ctx, st);
+        ctx.obj_set_str(o, "stages", v);
+    }
     o
 }
 
@@ -429,26 +512,22 @@ pub fn to_js_val(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
     };
     let kind_s = ctx.new_str(kind);
     ctx.obj_set_str(act, "kind", kind_s);
-    ctx.obj_set_str(act, "drawnHz", opt_num(drawn_hz));
-    ctx.obj_set_str(act, "unchangedHz", opt_num(unchanged_hz));
+    set_opt_num(ctx, act, "drawnHz", drawn_hz);
+    set_opt_num(ctx, act, "unchangedHz", unchanged_hz);
 
     let lat = ctx.new_object(11);
     let verdict_s = ctx.new_str(w.latency.verdict.as_str());
-    let p50 = bin_val(ctx, w.latency.p50.as_ref());
-    let p95 = bin_val(ctx, w.latency.p95.as_ref());
-    let p99 = bin_val(ctx, w.latency.p99.as_ref());
-    let p995 = bin_val(ctx, w.latency.p995.as_ref());
     ctx.obj_set_str(lat, "count", Val::num(w.latency.count as f64));
     ctx.obj_set_str(lat, "minimumSamples", Val::num(f64::from(w.latency.minimum_samples)));
     ctx.obj_set_str(lat, "budgetMs", Val::num(w.latency.budget_ms));
     ctx.obj_set_str(lat, "breaches", Val::num(w.latency.breaches as f64));
     ctx.obj_set_str(lat, "verdict", verdict_s);
-    ctx.obj_set_str(lat, "p50", p50);
-    ctx.obj_set_str(lat, "p95", p95);
-    ctx.obj_set_str(lat, "p99", p99);
-    ctx.obj_set_str(lat, "p995", p995);
-    ctx.obj_set_str(lat, "meanMs", opt_num(w.latency.mean_ms));
-    ctx.obj_set_str(lat, "maxMs", opt_num(w.latency.max_ms));
+    set_opt_bin(ctx, lat, "p50", w.latency.p50.as_ref());
+    set_opt_bin(ctx, lat, "p95", w.latency.p95.as_ref());
+    set_opt_bin(ctx, lat, "p99", w.latency.p99.as_ref());
+    set_opt_bin(ctx, lat, "p995", w.latency.p995.as_ref());
+    set_opt_num(ctx, lat, "meanMs", w.latency.mean_ms);
+    set_opt_num(ctx, lat, "maxMs", w.latency.max_ms);
 
     let frame_vals: Vec<Val> = w
         .frames
@@ -461,7 +540,7 @@ pub fn to_js_val(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
         .collect();
     let frames_arr = ctx.new_array_from(&frame_vals);
 
-    let breach_vals: Vec<Val> = w.recent_breaches.iter().map(|d| detail_val(ctx, Some(d))).collect();
+    let breach_vals: Vec<Val> = w.recent_breaches.iter().map(|d| detail_obj(ctx, d)).collect();
     let breaches_arr = ctx.new_array_from(&breach_vals);
 
     let caches = ctx.new_object(3);
@@ -474,10 +553,6 @@ pub fn to_js_val(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
 
     let win = ctx.new_object(13);
     let cap_s = ctx.new_str(capture_str(w.capture));
-    let worst = detail_val(ctx, w.worst.as_ref());
-    let held = detail_val(ctx, w.held_peak.as_ref());
-    let mean_st = stages_val(ctx, w.mean_stages.as_ref());
-    let dom = w.dominant_breach_stage.map_or(Val::NULL, |s| ctx.new_str(s));
     ctx.obj_set_str(win, "revision", Val::num(w.revision as f64));
     ctx.obj_set_str(win, "observed", Val::bool(w.observed));
     ctx.obj_set_str(win, "capture", cap_s);
@@ -485,11 +560,20 @@ pub fn to_js_val(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
     ctx.obj_set_str(win, "latency", lat);
     ctx.obj_set_str(win, "frames", frames_arr);
     ctx.obj_set_str(win, "recentBreaches", breaches_arr);
-    ctx.obj_set_str(win, "worst", worst);
-    ctx.obj_set_str(win, "heldPeak", held);
-    ctx.obj_set_str(win, "meanStages", mean_st);
+    if let Some(d) = w.worst.as_ref() {
+        let v = detail_obj(ctx, d);
+        ctx.obj_set_str(win, "worst", v);
+    }
+    if let Some(d) = w.held_peak.as_ref() {
+        let v = detail_obj(ctx, d);
+        ctx.obj_set_str(win, "heldPeak", v);
+    }
+    if let Some(st) = w.mean_stages.as_ref() {
+        let v = stages_obj(ctx, st);
+        ctx.obj_set_str(win, "meanStages", v);
+    }
     ctx.obj_set_str(win, "eligibleStageFrames", Val::num(w.eligible_stage_frames as f64));
-    ctx.obj_set_str(win, "dominantBreachStage", dom);
+    set_opt_str(ctx, win, "dominantBreachStage", w.dominant_breach_stage);
     ctx.obj_set_str(win, "caches", caches);
 
     let p = &snap.process;
@@ -499,24 +583,25 @@ pub fn to_js_val(ctx: &mut HostCtx<'_>, snap: &PerfSnapshot) -> Val {
         .map(|m| {
             let o = ctx.new_object(8);
             ctx.obj_set_str(o, "atMs", Val::num(m.at_ms));
-            ctx.obj_set_str(o, "residentBytes", opt_u64(m.resident_bytes));
-            ctx.obj_set_str(o, "residentPeakBytes", opt_u64(m.resident_peak_bytes));
-            ctx.obj_set_str(o, "privateCommitBytes", opt_u64(m.private_commit_bytes));
-            ctx.obj_set_str(o, "anonymousResidentBytes", opt_u64(m.anonymous_resident_bytes));
-            ctx.obj_set_str(o, "footprintBytes", opt_u64(m.footprint_bytes));
-            ctx.obj_set_str(o, "footprintPeakBytes", opt_u64(m.footprint_peak_bytes));
-            ctx.obj_set_str(o, "heapLiveBytes", opt_i64(m.heap_live_bytes));
+            set_opt_u64(ctx, o, "residentBytes", m.resident_bytes);
+            set_opt_u64(ctx, o, "residentPeakBytes", m.resident_peak_bytes);
+            set_opt_u64(ctx, o, "privateCommitBytes", m.private_commit_bytes);
+            set_opt_u64(ctx, o, "anonymousResidentBytes", m.anonymous_resident_bytes);
+            set_opt_u64(ctx, o, "footprintBytes", m.footprint_bytes);
+            set_opt_u64(ctx, o, "footprintPeakBytes", m.footprint_peak_bytes);
+            set_opt_i64(ctx, o, "heapLiveBytes", m.heap_live_bytes);
             o
         })
         .collect();
     let mem_arr = ctx.new_array_from(&mem_vals);
-    let proc_obj = ctx.new_object(5);
+    let proc_obj = ctx.new_object(6);
     let status_s = ctx.new_str(p.status.as_str());
     ctx.obj_set_str(proc_obj, "revision", Val::num(p.revision as f64));
     ctx.obj_set_str(proc_obj, "status", status_s);
     ctx.obj_set_str(proc_obj, "samples", mem_arr);
-    ctx.obj_set_str(proc_obj, "rssBytesPerSecond", opt_num(p.rss_bytes_per_second));
-    ctx.obj_set_str(proc_obj, "lastRestRssDropBytes", opt_i64(p.last_rest_rss_drop_bytes));
+    set_opt_num(ctx, proc_obj, "rssBytesPerSecond", p.rss_bytes_per_second);
+    set_opt_i64(ctx, proc_obj, "lastRestRssDropBytes", p.last_rest_rss_drop_bytes);
+    set_opt_num(ctx, proc_obj, "lastRestReclaimAtMs", p.last_rest_reclaim_at_ms);
 
     let root = ctx.new_object(2);
     ctx.obj_set_str(root, "window", win);

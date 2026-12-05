@@ -461,16 +461,22 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     if crate::headless() && !crate::realtime() {
         let pending = app.plugins.shared.images.borrow().pending_decodes();
         if !pending.is_empty() {
-            let deadline = rune::time::now() + std::time::Duration::from_millis(800);
+            let deadline = rune::time::now() + std::time::Duration::from_millis(2500);
             while !pending.iter().all(rune::Image::is_ready) && rune::time::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
     }
     // Images, videos, and audio clips that landed or settled: dependent surfaces read them again.
-    changed |= app.plugins.shared.images.borrow_mut().poll();
-    changed |= app.plugins.shared.videos.borrow_mut().poll();
-    changed |= app.plugins.shared.audio.borrow_mut().poll();
+    let changed_before_images = changed;
+    let (img_changed, only_perf_img) = app.plugins.shared.images.borrow_mut().poll_checking_only("perf");
+    changed |= img_changed;
+    let media_changed = app.plugins.shared.videos.borrow_mut().poll()
+        | app.plugins.shared.audio.borrow_mut().poll();
+    changed |= media_changed;
+    if img_changed && only_perf_img && !changed_before_images && !media_changed {
+        crate::shell::perf::note_self_image_decode(app);
+    }
     let audio_levels = app.plugins.shared.audio.borrow_mut().take_level_updates();
     let video_changes = app.plugins.shared.videos.borrow_mut().take_changed();
     changed |= crate::plugin_host::ui::tooltip::poll(app, tx);

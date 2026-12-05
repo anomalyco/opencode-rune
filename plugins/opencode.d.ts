@@ -9483,6 +9483,8 @@ interface PerfProcess {
     rssBytesPerSecond?: number;
     /** Signed before minus after, only for a paired rest measurement. */
     lastRestRssDropBytes?: number;
+    /** Monotonic milliseconds (same launch origin as samples[].atMs) of the paired rest reclaim event. Omitted when none. */
+    lastRestReclaimAtMs?: number;
 }
 
 /** Separate window and process views. Rendering, chart colors, and UI controls are not measurements. */
@@ -9771,7 +9773,7 @@ interface LayoutService {
      */
     ResizeSide(width: number): void;
     /**
-     * Toggles a transient compact (tape) size override for this panel in the routed session without modifying saved panel dimensions or shrinking sibling tabs.
+     * Toggles a transient compact (tape) size override for one of the caller plugin's own panels in the routed session without modifying saved panel dimensions or shrinking sibling tabs. Cross-plugin panel keys are ignored.
      * @since 1.16
      */
     SetPanelCompact(panelId: string, compact: boolean): void;
@@ -10314,12 +10316,12 @@ interface DiagnosticsService {
     /** Captures heap snapshots in a new folder in the downloads folder: the app's own server's snapshot, where the memory is per process (`memory.json`), and `manifest.json`, written last. `path` is the folder; `error` says why nothing was captured, or which snapshot failed. Every build offers it. Async: returns a Promise (call with `await` from an async handler, task or signal callback). */
     HeapSnapshotAsync(): Promise<SaveResult>;
     /**
-     * Reads the current window's last published snapshot, with a separate process-memory view. A visible rendered surface reading it declares demand; reading outside a render does not start collection or sample the OS. An app half or missing window returns null. A valid window with no samples returns empty history, not null.
+     * Reads the current window's last published snapshot, with a separate process-memory view. Collection is gated by the host on whether the built-in performance panel is actually displayed in a visible, non-narrow session window; calling Perf() never starts collection or samples the OS on its own. An app half or missing window returns null. A valid window with no samples returns empty history, not null.
      * @since 1.16
      */
     Perf(): PerfSnapshot | null;
     /**
-     * For this window only. capture requires live, armed or frozen; clear takes no argument and preserves capture mode. Returns queued for an accepted request (not a completed mutation); invalidAction, invalidArgument or noWindow enqueue nothing. Does not open a panel, start a hidden sampler, reset process history, or change another window.
+     * For this window only; restricted to built-in plugins (non-built-in plugins receive noWindow). capture requires live, armed or frozen; clear takes no argument and preserves capture mode; extra trailing arguments return invalidArgument. Returns queued for an accepted request (not a completed mutation); invalidAction, invalidArgument or noWindow enqueue nothing. Does not open a panel, start a hidden sampler, reset process history, or change another window.
      * @since 1.16
      */
     PerfControl(action: PerfAction, arg?: PerfCapture): PerfControlResult;

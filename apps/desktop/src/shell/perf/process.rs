@@ -5,22 +5,16 @@
 //! - Each completed [`MemorySample`] acquisition timestamp is ingested exactly once.
 //! - Rest reclaim is bracketed asynchronously through an explicit [`RestReclaimState`] machine;
 //!   `procwatch::usage()` is never called synchronously on the UI thread inside `rest_all`.
+//! - Dropping the last active [`ProcessLease`] resets [`ProcessHistory`] so reopening the monitor
+//!   hours later never fits an OLS slope across an idle gap.
 //! - On `wasm32`, no OS worker is started and snapshots report `status = "unsupported"`.
 
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::OnceLock;
 
 use rune::time::Instant;
-use rune_perf_monitor::{MemorySample, ProcessHistory, ProcessSampler, SamplingLease};
+use rune_perf_monitor::ProcessHistory;
 
 use super::snapshot::{PerfMemoryPoint, PerfProcess, ProcessStatus};
-
-/// Minimum interval between process-wide OS memory read requests across all open windows.
-const REQUEST_CADENCE: Duration = Duration::from_secs(1);
-
-/// Maximum age of a pre-rest sample still eligible to pair with a post-rest reading.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_REST_BEFORE_AGE: Duration = Duration::from_secs(10);
 
 /// Common monotonic launch origin shared across frame `atMs` and memory `atMs`.
 pub fn launch_origin() -> Instant {
@@ -28,61 +22,92 @@ pub fn launch_origin() -> Instant {
     *ORIGIN.get_or_init(rune::time::now)
 }
 
-/// Converts a monotonic instant to milliseconds since [`launch_origin`].
-pub fn at_ms(at: Instant) -> f64 {
-    at.saturating_duration_since(launch_origin()).as_secs_f64() * 1000.0
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
 
-/// Explicit state machine for pairing a pre-rest resident reading with an asynchronous post-rest
-/// reading from the `rune-perf-memory` worker thread.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RestReclaimState {
-    #[default]
-    Idle,
-    AwaitingAfter {
-        before_rss: u64,
-        rest_at: Instant,
-    },
-}
+    use rune::time::Instant;
+    use rune_perf_monitor::{MemorySample, ProcessHistory, ProcessSampler, SamplingLease};
 
-#[derive(Default)]
-struct SharedInner {
-    history: ProcessHistory,
-    revision: u64,
-    last_requested_at: Option<Instant>,
-    last_ingested_at: Option<Instant>,
-    rest_reclaim: RestReclaimState,
-}
+    use super::launch_origin;
+    use crate::shell::perf::snapshot::{PerfMemoryPoint, PerfProcess, ProcessStatus};
 
-struct SharedProcess {
-    sampler: ProcessSampler,
-    inner: Mutex<SharedInner>,
-}
+    /// Minimum interval between process-wide OS memory read requests across all open windows.
+    const REQUEST_CADENCE: Duration = Duration::from_secs(1);
 
-fn shared() -> &'static SharedProcess {
-    static INSTANCE: OnceLock<SharedProcess> = OnceLock::new();
-    INSTANCE.get_or_init(|| SharedProcess {
-        sampler: ProcessSampler::default(),
-        inner: Mutex::new(SharedInner::default()),
-    })
-}
+    /// Maximum age of a pre-rest sample still eligible to pair with a post-rest reading.
+    /// Generous `30 s` window avoids racing Rune's `REST_AFTER = 10 s` threshold.
+    const MAX_REST_BEFORE_AGE: Duration = Duration::from_secs(30);
 
-/// Acquires a process memory [`SamplingLease`] for one visible, non-frozen window.
-pub fn subscribe() -> SamplingLease {
-    shared().sampler.subscribe()
-}
-
-/// Requests an off-thread sample if the process-wide 1 Hz cadence allows it, and ingests any newly
-/// completed sample exactly once. Never blocks on OS I/O.
-pub fn poll_sample(lease: &SamplingLease, now: Instant) -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (lease, now);
-        return 0;
+    /// Explicit state machine for pairing a pre-rest resident reading with an asynchronous
+    /// post-rest reading from the `rune-perf-memory` worker thread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum RestReclaimState {
+        #[default]
+        Idle,
+        AwaitingAfter {
+            before_rss: u64,
+            rest_at: Instant,
+        },
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
+    #[derive(Default)]
+    struct SharedInner {
+        history: ProcessHistory,
+        revision: u64,
+        active_leases: usize,
+        last_requested_at: Option<Instant>,
+        last_ingested_at: Option<Instant>,
+        rest_reclaim: RestReclaimState,
+    }
+
+    struct SharedProcess {
+        sampler: ProcessSampler,
+        inner: Mutex<SharedInner>,
+    }
+
+    fn shared() -> &'static SharedProcess {
+        static INSTANCE: OnceLock<SharedProcess> = OnceLock::new();
+        INSTANCE.get_or_init(|| SharedProcess {
+            sampler: ProcessSampler::default(),
+            inner: Mutex::new(SharedInner::default()),
+        })
+    }
+
+    /// Reference-counted sampling lease that resets `ProcessHistory` when the last visible,
+    /// live monitor drops it.
+    pub struct ProcessLease {
+        inner: SamplingLease,
+    }
+
+    impl Drop for ProcessLease {
+        fn drop(&mut self) {
+            let mut st = shared().inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_leases = st.active_leases.saturating_sub(1);
+            if st.active_leases == 0 {
+                st.history.clear();
+                st.rest_reclaim = RestReclaimState::Idle;
+                st.last_requested_at = None;
+                st.last_ingested_at = None;
+                st.revision = st.revision.wrapping_add(1);
+            }
+        }
+    }
+
+    fn at_ms(at: Instant) -> f64 {
+        at.saturating_duration_since(launch_origin()).as_secs_f64() * 1000.0
+    }
+
+    pub fn subscribe() -> ProcessLease {
+        let sp = shared();
+        let inner = sp.sampler.subscribe();
+        let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_leases = st.active_leases.saturating_add(1);
+        ProcessLease { inner }
+    }
+
+    pub fn poll_sample(lease: &ProcessLease, now: Instant) -> u64 {
         let sp = shared();
         let latest = sp.sampler.latest();
         let (should_request, rev) = {
@@ -99,22 +124,12 @@ pub fn poll_sample(lease: &SamplingLease, now: Instant) -> u64 {
             (due, st.revision)
         };
         if should_request {
-            lease.request();
+            lease.inner.request();
         }
         rev
     }
-}
 
-/// Schedules an asynchronous post-rest memory read if `lease` is active and a recent pre-rest
-/// resident byte count is already cached. Never calls `procwatch::usage()` on the UI thread.
-pub fn note_rest(lease: Option<&SamplingLease>, now: Instant) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (lease, now);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
+    pub fn note_rest(lease: Option<&ProcessLease>, now: Instant) {
         let Some(lease) = lease else { return };
         let sp = shared();
         let latest = sp.sampler.latest();
@@ -136,38 +151,28 @@ pub fn note_rest(lease: Option<&SamplingLease>, now: Instant) {
             }
         };
         if armed {
-            lease.request();
+            lease.inner.request();
         }
     }
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-fn ingest_locked(st: &mut SharedInner, sample: MemorySample) {
-    if st.last_ingested_at.is_some_and(|prev| sample.at <= prev) {
-        return;
-    }
-    st.last_ingested_at = Some(sample.at);
-    st.history.push(sample);
-    if let RestReclaimState::AwaitingAfter { before_rss, rest_at } = st.rest_reclaim
-        && sample.at > rest_at
-    {
-        if let Some(after_rss) = sample.usage.resident {
-            st.history.record_rest_reclaim(rest_at, before_rss, after_rss);
+    fn ingest_locked(st: &mut SharedInner, sample: MemorySample) {
+        if st.last_ingested_at.is_some_and(|prev| sample.at <= prev) {
+            return;
         }
-        st.rest_reclaim = RestReclaimState::Idle;
+        st.last_ingested_at = Some(sample.at);
+        st.history.push(sample);
+        if let RestReclaimState::AwaitingAfter { before_rss, rest_at } = st.rest_reclaim
+            && sample.at > rest_at
+        {
+            if let Some(after_rss) = sample.usage.resident {
+                st.history.record_rest_reclaim(rest_at, before_rss, after_rss);
+            }
+            st.rest_reclaim = RestReclaimState::Idle;
+        }
+        st.revision = st.revision.wrapping_add(1);
     }
-    st.revision = st.revision.wrapping_add(1);
-}
 
-/// Returns the current process memory snapshot view (cheap copy of `<= 24` points).
-pub fn snapshot() -> PerfProcess {
-    #[cfg(target_arch = "wasm32")]
-    {
-        PerfProcess::unsupported()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
+    pub fn snapshot() -> PerfProcess {
         let sp = shared();
         let latest = sp.sampler.latest();
         let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,33 +181,59 @@ pub fn snapshot() -> PerfProcess {
         }
         let samples: Vec<PerfMemoryPoint> = st.history.samples().map(project_sample).collect();
         let status = if samples.is_empty() { ProcessStatus::Waiting } else { ProcessStatus::Available };
-        let last_rest_rss_drop_bytes = st
-            .history
-            .last_rest_rss_drop_bytes()
-            .and_then(|d| i64::try_from(d).ok());
+        let last_rest = st.history.last_rest_reclaim();
         PerfProcess {
             revision: st.revision,
             status,
             samples,
             rss_bytes_per_second: st.history.rss_bytes_per_second(),
-            last_rest_rss_drop_bytes,
+            last_rest_rss_drop_bytes: last_rest.and_then(|r| i64::try_from(r.delta_bytes).ok()),
+            last_rest_reclaim_at_ms: last_rest.map(|r| at_ms(r.at)),
+        }
+    }
+
+    fn project_sample(s: &MemorySample) -> PerfMemoryPoint {
+        PerfMemoryPoint {
+            at_ms: at_ms(s.at),
+            resident_bytes: s.usage.resident,
+            resident_peak_bytes: s.usage.resident_peak,
+            private_commit_bytes: s.usage.private_commit,
+            anonymous_resident_bytes: s.usage.anonymous_resident,
+            footprint_bytes: s.usage.footprint,
+            footprint_peak_bytes: s.usage.footprint_peak,
+            heap_live_bytes: s.heap_live_bytes,
         }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn project_sample(s: &MemorySample) -> PerfMemoryPoint {
-    PerfMemoryPoint {
-        at_ms: at_ms(s.at),
-        resident_bytes: s.usage.resident,
-        resident_peak_bytes: s.usage.resident_peak,
-        private_commit_bytes: s.usage.private_commit,
-        anonymous_resident_bytes: s.usage.anonymous_resident,
-        footprint_bytes: s.usage.footprint,
-        footprint_peak_bytes: s.usage.footprint_peak,
-        heap_live_bytes: s.heap_live_bytes,
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use rune::time::Instant;
+
+    use crate::shell::perf::snapshot::PerfProcess;
+
+    /// Zero-sized lease placeholder on `wasm32` (no OS memory sampler worker).
+    pub struct ProcessLease;
+
+    pub fn subscribe() -> ProcessLease {
+        ProcessLease
+    }
+
+    pub fn poll_sample(_lease: &ProcessLease, _now: Instant) -> u64 {
+        0
+    }
+
+    pub fn note_rest(_lease: Option<&ProcessLease>, _now: Instant) {}
+
+    pub fn snapshot() -> PerfProcess {
+        PerfProcess::unsupported()
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{ProcessLease, note_rest, poll_sample, snapshot, subscribe};
+#[cfg(target_arch = "wasm32")]
+pub use web::{ProcessLease, note_rest, poll_sample, snapshot, subscribe};
 
 /// Projects an arbitrary `ProcessHistory` with an explicit origin (used by headless scenes).
 pub fn project_history(history: &ProcessHistory, origin: Instant, revision: u64) -> PerfProcess {
@@ -220,13 +251,14 @@ pub fn project_history(history: &ProcessHistory, origin: Instant, revision: u64)
         })
         .collect();
     let status = if samples.is_empty() { ProcessStatus::Waiting } else { ProcessStatus::Available };
+    let last_rest = history.last_rest_reclaim();
     PerfProcess {
         revision,
         status,
         samples,
         rss_bytes_per_second: history.rss_bytes_per_second(),
-        last_rest_rss_drop_bytes: history
-            .last_rest_rss_drop_bytes()
-            .and_then(|d| i64::try_from(d).ok()),
+        last_rest_rss_drop_bytes: last_rest.and_then(|r| i64::try_from(r.delta_bytes).ok()),
+        last_rest_reclaim_at_ms: last_rest
+            .map(|r| r.at.saturating_duration_since(origin).as_secs_f64() * 1000.0),
     }
 }

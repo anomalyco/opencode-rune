@@ -202,6 +202,25 @@ impl Images {
             .collect()
     }
 
+    /// Clones the decoding handle for `id` when it is still decoding (used strictly by
+    /// non-realtime headless `--snap` runs to avoid missing a final-frame SVG raster).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pending_decode(&self, id: u32) -> Option<Image> {
+        match &self.map.get(&id)?.load {
+            Load::Decoding { image, .. } if !image.is_ready() => Some(image.clone()),
+            _ => None,
+        }
+    }
+
+    /// Transitions a single ready decoding handle `id` to loaded/failed without touching other
+    /// images or `surface_notify`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn settle_decoded(&mut self, id: u32) {
+        if matches!(self.map.get(&id).map(|e| &e.load), Some(Load::Decoding { image, .. }) if image.is_ready()) {
+            let _ = self.step(id, LoadEvent::Decoded);
+        }
+    }
+
     fn valid_surface_bytes(width: u32, height: u32) -> Option<usize> {
         if width == 0 || height == 0 || width > MAX_SURFACE_SIDE || height > MAX_SURFACE_SIDE {
             return None;
@@ -470,10 +489,22 @@ impl Images {
     /// Steps every image whose bytes landed or whose decode settled; true when what a render
     /// reads moved. At rest it does nothing.
     pub fn poll(&mut self) -> bool {
+        self.poll_checking_only("").0
+    }
+
+    /// Polls pending fetches and decodes. Returns `(any_changed, all_changed_owned_by_plugin)`.
+    /// When `plugin` is empty or `surface_notify` fired, the second boolean is `false`.
+    pub fn poll_checking_only(&mut self, plugin: &str) -> (bool, bool) {
         let fetched = std::mem::take(&mut *self.fetched.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut changed = std::mem::take(&mut self.surface_notify) == SurfaceNotify::Changed;
+        let surface_changed = std::mem::take(&mut self.surface_notify) == SurfaceNotify::Changed;
+        let mut changed = surface_changed;
+        let mut only_plugin = !plugin.is_empty() && !surface_changed;
         for (id, read) in fetched {
-            changed |= self.step(id, LoadEvent::Fetched(read));
+            let owned = !plugin.is_empty() && self.map.get(&id).is_some_and(|e| e.plugin == plugin);
+            if self.step(id, LoadEvent::Fetched(read)) {
+                changed = true;
+                only_plugin &= owned;
+            }
         }
         let settled: Vec<u32> = self
             .map
@@ -482,9 +513,13 @@ impl Images {
             .map(|(id, _)| *id)
             .collect();
         for id in settled {
-            changed |= self.step(id, LoadEvent::Decoded);
+            let owned = !plugin.is_empty() && self.map.get(&id).is_some_and(|e| e.plugin == plugin);
+            if self.step(id, LoadEvent::Decoded) {
+                changed = true;
+                only_plugin &= owned;
+            }
         }
-        changed
+        (changed, changed && only_plugin)
     }
 
     fn step(&mut self, id: u32, event: LoadEvent) -> bool {

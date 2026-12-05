@@ -5,45 +5,64 @@
 //!
 //! - Stored per-window in [`PERF`] (`opencode_kernel::StateSlots`), never in a thread-local
 //!   singleton, so multi-window freeze/clear/input stay completely isolated.
+//! - Managed by a single explicit [`PerfState`] state machine (`step(&mut PerfState, Event) -> Vec<Effect>`).
 //! - Collection gates strictly on whether `perf:main` is actually displayed in a visible,
-//!   non-narrow session window (not `onFocus` or stored `tab_state == 3` alone).
+//!   non-narrow session window without a fixture stage, New tab view, or server cover.
 //! - Publication is capped at `<= 4 Hz` (`250 ms`) piggybacked on already-running turns, with at
 //!   most one non-rearming idle-settle wake so `App::on_rest` runs undisturbed at 10 s.
+//! - Pure idle/rest activity transitions do NOT bump `window.revision`, so JS never regenerates
+//!   or re-decodes SVGs when settling to rest/idle.
 
 #![forbid(unsafe_code)]
 
 pub mod process;
 pub mod scenes;
 pub mod snapshot;
+mod state;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use opencode_kernel::Slot;
 use rune::time::Instant;
 use rune::{FrameGate, FrameObservation, Tx};
-use rune_perf_monitor::{
-    CacheCounts, Capture, Control, MonitorConfig, SamplingLease, WindowMonitor,
-};
+use rune_perf_monitor::{CacheCounts, Capture, Control, MonitorConfig, WindowMonitor};
 
 use crate::App;
+use crate::panels::state::shown_new_tab;
 use crate::panels::tabs::{session_pane_tab, session_tab_pane};
 use crate::panels::{SessionPane, bottom_open, side_open};
 
-use self::snapshot::{PerfActivity, PerfProcess, PerfSnapshot, project_window};
-
-/// Maximum publication rate to JS (`4 Hz` ceiling, never a repeating clock).
-const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Single non-rearming settle delay so `Active` transitions to `Idle` once drawing stops.
-const IDLE_SETTLE_SECS: f64 = 2.15;
+use self::process::ProcessLease;
+use self::snapshot::{PerfProcess, PerfSnapshot, project_window};
+use self::state::{CaptureLease, Effect, Event, PerfState, PublishedView, step};
 
 /// Built-in performance panel key in `SessionTabs`.
 pub const PANEL_KEY: &str = "perf:main";
 
 /// Per-window slot holding this window's isolated performance monitor state.
 pub static PERF: Slot<WindowPerf> = Slot::new();
+
+fn build_default_monitor(config: MonitorConfig) -> WindowMonitor {
+    match WindowMonitor::new(config) {
+        Ok(monitor) => monitor,
+        Err(err) => {
+            #[allow(clippy::unreachable)]
+            {
+                unreachable!("MonitorConfig::default() must always be valid: {err:?}");
+            }
+        }
+    }
+}
+
+/// Filter preventing a repaint caused solely by `perf`'s own idle settle or SVG decode completion
+/// from bumping `raw_gen` into an endless self-observation loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelfDraw {
+    #[default]
+    Normal,
+    IgnoreNextEncoded,
+}
 
 /// Shared UI-thread handle connecting a window's `.on_frame_observation_when` closure directly
 /// to that exact window's [`WindowPerf`] slot.
@@ -56,21 +75,19 @@ struct MonitorCore {
     config: MonitorConfig,
     monitor: WindowMonitor,
     raw_gen: u64,
-    was_armed: bool,
-    trigger_fired: bool,
+    self_draw: SelfDraw,
 }
 
 impl WindowHandle {
     pub fn new() -> Self {
         let config = MonitorConfig::default();
-        let monitor = WindowMonitor::new(config).expect("default MonitorConfig is valid");
+        let monitor = build_default_monitor(config);
         Self {
             core: Rc::new(RefCell::new(MonitorCore {
                 config,
                 monitor,
                 raw_gen: 0,
-                was_armed: false,
-                trigger_fired: false,
+                self_draw: SelfDraw::Normal,
             })),
         }
     }
@@ -88,12 +105,13 @@ impl WindowHandle {
         let is_encoded = matches!(event, FrameObservation::Encoded(_));
         core.monitor.observe(event);
         if is_encoded {
-            core.raw_gen = core.raw_gen.wrapping_add(1);
-            if core.was_armed
-                && core.monitor.snapshot(rune::time::now()).capture() == Capture::Frozen
-            {
-                core.was_armed = false;
-                core.trigger_fired = true;
+            match core.self_draw {
+                SelfDraw::Normal => {
+                    core.raw_gen = core.raw_gen.wrapping_add(1);
+                }
+                SelfDraw::IgnoreNextEncoded => {
+                    core.self_draw = SelfDraw::Normal;
+                }
             }
         }
     }
@@ -105,65 +123,47 @@ impl Default for WindowHandle {
     }
 }
 
-/// Explicit per-window visibility & process-sampling demand state machine.
-enum DemandState {
-    Hidden,
-    Visible {
-        lease: Option<SamplingLease>,
-        /// Retained process view captured at the moment this window froze.
-        frozen_process: Option<PerfProcess>,
-    },
-}
-
-impl Default for DemandState {
-    fn default() -> Self {
-        Self::Hidden
-    }
-}
-
-/// Explicit non-rearming publication & idle-settle state machine.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum PublishState {
-    #[default]
-    Quiet,
-    /// Scheduled exactly once after publishing a non-idle live activity so idle transitions land
-    /// cleanly without a repeating timer blocking `App::on_rest`.
-    ArmedSettle { due_clock: f64, scheduled: bool },
-}
-
 /// Per-window performance monitor state kept inside [`PERF`] (`opencode_kernel::StateSlots`).
+#[derive(Default)]
 pub struct WindowPerf {
     handle: WindowHandle,
-    demand: DemandState,
-    publish: PublishState,
-    published: Option<Rc<PerfSnapshot>>,
-    seeded: Option<Rc<PerfSnapshot>>,
-    win_rev: u64,
-    pub_rev: u64,
-    last_raw_gen: u64,
-    last_proc_rev: u64,
-    last_published_at: Option<Instant>,
-    dirty_control: bool,
-    last_plugin_hits: u64,
-    last_plugin_renders: u64,
+    state: PerfState,
+    /// Owned strictly by the effect executor in lockstep with `CaptureLease::Live`.
+    lease: Option<ProcessLease>,
+    /// Consumed by the next [`poll`] when `lifecycle::poll` settled exclusively `perf` SVG images.
+    self_image_only: bool,
 }
 
-impl Default for WindowPerf {
-    fn default() -> Self {
-        Self {
-            handle: WindowHandle::new(),
-            demand: DemandState::Hidden,
-            publish: PublishState::Quiet,
-            published: None,
-            seeded: None,
-            win_rev: 0,
-            pub_rev: 0,
-            last_raw_gen: 0,
-            last_proc_rev: u64::MAX,
-            last_published_at: None,
-            dirty_control: false,
-            last_plugin_hits: 0,
-            last_plugin_renders: 0,
+impl WindowPerf {
+    fn execute_basic_effects(&mut self, effects: Vec<Effect>, now: Instant) {
+        for eff in effects {
+            match eff {
+                Effect::SetGateVisible(v) => {
+                    self.handle.core.borrow_mut().monitor.set_visible(v);
+                }
+                Effect::AcquireLease => {
+                    if self.lease.is_none() {
+                        self.lease = Some(process::subscribe());
+                    }
+                }
+                Effect::DropLease => {
+                    self.lease = None;
+                }
+                Effect::FeedCache { hits, misses } => {
+                    self.handle
+                        .core
+                        .borrow_mut()
+                        .monitor
+                        .record_cache(0, CacheCounts::new(hits, misses));
+                }
+                Effect::NoteRest => {
+                    process::note_rest(self.lease.as_ref(), now);
+                }
+                Effect::SuppressNextSelfDraw => {
+                    self.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextEncoded;
+                }
+                Effect::Publish { .. } | Effect::WakeAt(_) => {}
+            }
         }
     }
 }
@@ -175,31 +175,54 @@ pub fn install(app: &mut App, handle: WindowHandle) {
     slot.handle = handle;
 }
 
-/// Returns whether `perf:main` is **actually displayed** in `app`'s window right now.
+/// Immediately drops `ProcessLease` and sets `FrameGate = false` when the window hides, minimizes,
+/// or closes (macOS `⌘W` hide, minimize, window close).
+pub fn on_hide(app: &mut App) {
+    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
+        return;
+    };
+    let fx = step(&mut slot.state, Event::Hide);
+    slot.self_image_only = false;
+    slot.execute_basic_effects(fx, rune::time::now());
+}
+
+/// Notes that `plugin_host::runtime::lifecycle::poll` changed solely because `perf`'s own SVG
+/// image finished decoding.
+pub fn note_self_image_decode(app: &mut App) {
+    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
+        return;
+    };
+    slot.self_image_only = true;
+}
+
+/// Returns the pane currently displaying `perf:main` when it is **actually displayed** in `app`'s
+/// window right now, or `None` otherwise.
 ///
-/// False on Home, Automations, Draft, Settings, narrow breakpoint, minimized/hidden window,
-/// New Tab cover, inactive sibling tab, collapsed Bottom dock, shut Side region, or unloaded
-/// plugin. Remains true across focus loss so a visible second window keeps updating.
-pub fn is_panel_displayed(app: &App) -> bool {
+/// `None` on Home, Automations, Draft, Settings, fixture stage, server cover, narrow breakpoint,
+/// minimized/hidden window, New Tab cover, inactive sibling tab, collapsed Bottom dock, shut Side
+/// region, or unloaded plugin. Remains `Some` across focus loss so a visible second window keeps
+/// updating.
+fn displayed_pane(app: &App) -> Option<SessionPane> {
     if !crate::plugin_host::services::app_meta::window_visible(app) {
-        return false;
+        return None;
     }
-    if app.narrow() || app.settings_open() || app.active_session_id().is_none() {
-        return false;
+    if app.fixture_run.stage.is_some()
+        || app.narrow()
+        || app.settings_open()
+        || app.active_session_id().is_none()
+        || crate::plugin_host::has_server_cover(app)
+    {
+        return None;
     }
     if !app.plugins.is_builtin_plugin("perf") {
-        return false;
+        return None;
     }
-    let Some(sid) = app.panel_session_id() else {
-        return false;
-    };
+    let sid = app.panel_session_id()?;
     let side = app.kernel.slots.get(&crate::panels::SIDE);
-    let Some(st) = side.sessions.get(sid) else {
-        return false;
-    };
+    let st = side.sessions.get(sid)?;
     let tabs = &st.tab_state.tabs;
     if !tabs.all.iter().any(|k| k == PANEL_KEY) {
-        return false;
+        return None;
     }
     let pane = session_tab_pane(tabs, PANEL_KEY);
     let pane_visible = match pane {
@@ -207,12 +230,20 @@ pub fn is_panel_displayed(app: &App) -> bool {
         SessionPane::Side | SessionPane::Split => side_open(app),
     };
     if !pane_visible {
-        return false;
+        return None;
     }
-    if side.adding.iter().any(|n| n.session_id == sid && n.pane == pane) {
-        return false;
+    if session_pane_tab(tabs, pane) != Some(PANEL_KEY) {
+        return None;
     }
-    session_pane_tab(tabs, pane) == Some(PANEL_KEY)
+    if shown_new_tab(app, sid, pane, Some(PANEL_KEY)).is_some() {
+        return None;
+    }
+    Some(pane)
+}
+
+/// Returns whether `perf:main` is **actually displayed** in `app`'s window right now.
+pub fn is_panel_displayed(app: &App) -> bool {
+    displayed_pane(app).is_some()
 }
 
 /// Applies a validated `Diagnostics.PerfControl` command to `app`'s window monitor only.
@@ -222,72 +253,49 @@ pub fn apply_control(app: &mut App, control: Control) {
     let hits = app.plugins.hits.get();
     let renders = app.plugins.renders.get();
     let slot = app.kernel.slots.get_or_default(&PERF);
-    if slot.seeded.is_some() {
+    if matches!(slot.state, PerfState::Seeded { .. }) {
         return;
     }
     let capture_after = {
         let mut core = slot.handle.core.borrow_mut();
         core.monitor.control(control, now);
-        let cap = core.monitor.snapshot(now).capture();
-        core.was_armed = cap == Capture::ArmedTrigger;
-        core.trigger_fired = false;
-        cap
+        core.monitor.snapshot(now).capture()
     };
-    if matches!(control, Control::Clear | Control::Resume | Control::Arm) {
-        slot.last_plugin_hits = hits;
-        slot.last_plugin_renders = renders;
-    }
-    if let DemandState::Visible { lease, frozen_process } = &mut slot.demand {
-        if capture_after == Capture::Frozen {
-            if frozen_process.is_none() {
-                *frozen_process = Some(
-                    slot.published
-                        .as_ref()
-                        .map(|p| p.process.clone())
-                        .unwrap_or_else(process::snapshot),
-                );
-            }
-            *lease = None;
-        } else {
-            *frozen_process = None;
-            if lease.is_none() {
-                *lease = Some(process::subscribe());
-            }
-        }
-    }
-    slot.dirty_control = true;
+    let fallback_process = (capture_after == Capture::Frozen).then(process::snapshot);
+    let fx = step(
+        &mut slot.state,
+        Event::ControlApplied {
+            capture_after,
+            reset_cache_baseline: matches!(control, Control::Clear | Control::Resume | Control::Arm),
+            hits,
+            renders,
+            fallback_process,
+        },
+    );
+    slot.execute_basic_effects(fx, now);
 }
 
 /// Called from `shell/memory_reclaim::rest_all` (`App::on_rest`).
 /// Marks lifecycle rest on this window's monitor and brackets an async post-rest OS memory read
-/// only if this window currently holds a [`SamplingLease`]. Never calls `procwatch::usage()` on
+/// only if this window currently holds a [`ProcessLease`]. Never calls `procwatch::usage()` on
 /// the UI thread and never requests a frame.
 pub fn on_rest(app: &mut App) {
     let now = rune::time::now();
     let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
         return;
     };
-    if slot.seeded.is_some() {
+    if matches!(slot.state, PerfState::Seeded { .. }) {
         return;
     }
-    let is_visible = matches!(slot.demand, DemandState::Visible { .. });
-    {
-        let mut core = slot.handle.core.borrow_mut();
-        core.monitor.rest(now);
-    }
-    if let DemandState::Visible { lease, .. } = &slot.demand {
-        process::note_rest(lease.as_ref(), now);
-    }
-    if is_visible {
-        slot.dirty_control = true;
-        slot.publish = PublishState::Quiet;
-    }
+    slot.handle.core.borrow_mut().monitor.rest(now);
+    let fx = step(&mut slot.state, Event::Rest);
+    slot.execute_basic_effects(fx, now);
 }
 
 /// Piggybacked per-window poll (`tick::poll`): reconciles true displayed visibility, feeds plugin
 /// surface cache hit/miss deltas into slot 0, polls shared process memory at `<= 1 Hz`, and
 /// publishes immutable snapshots at `<= 4 Hz` with at most one non-rearming idle settle wake.
-pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
+pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     let clock = *app.clock;
     let hits = app.plugins.hits.get();
     let renders = app.plugins.renders.get();
@@ -298,167 +306,142 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
             return false;
         };
-        if matches!(slot.demand, DemandState::Hidden) && slot.seeded.is_none() {
+        if matches!(slot.state, PerfState::Hidden { .. } | PerfState::Seeded { .. }) {
             return false;
         }
     }
 
     let slot = app.kernel.slots.get_or_default(&PERF);
-    if slot.seeded.is_some() {
+    if matches!(slot.state, PerfState::Seeded { .. }) {
         return false;
     }
-
+    let self_image_only = std::mem::take(&mut slot.self_image_only);
     let now = rune::time::now();
-    let capture = {
+    let (capture, raw_gen) = {
         let core = slot.handle.core.borrow();
-        core.monitor.snapshot(now).capture()
+        (core.monitor.snapshot(now).capture(), core.raw_gen)
     };
+    let proc_rev = slot
+        .lease
+        .as_ref()
+        .map_or(u64::MAX, |lease| process::poll_sample(lease, now));
+    let fallback_process = (displayed && capture == Capture::Frozen).then(process::snapshot);
 
-    // 1. Reconcile DemandState (explicit Hidden <-> Visible transition).
-    let mut visibility_just_opened = false;
-    match (&mut slot.demand, displayed) {
-        (DemandState::Hidden, true) => {
-            slot.handle.core.borrow_mut().monitor.set_visible(true);
-            slot.last_plugin_hits = hits;
-            slot.last_plugin_renders = renders;
-            let (lease, frozen_process) = if capture == Capture::Frozen {
-                let retained = slot
-                    .published
-                    .as_ref()
-                    .map(|p| p.process.clone())
-                    .unwrap_or_else(process::snapshot);
-                (None, Some(retained))
-            } else {
-                (Some(process::subscribe()), None)
-            };
-            slot.demand = DemandState::Visible { lease, frozen_process };
-            visibility_just_opened = true;
-        }
-        (DemandState::Visible { .. }, false) => {
-            slot.handle.core.borrow_mut().monitor.set_visible(false);
-            slot.demand = DemandState::Hidden;
-            slot.publish = PublishState::Quiet;
-            return false;
-        }
-        (DemandState::Hidden, false) => {
-            return false;
-        }
-        (DemandState::Visible { lease, frozen_process }, true) => {
-            if capture == Capture::Frozen {
-                if frozen_process.is_none() {
-                    *frozen_process = Some(
-                        slot.published
-                            .as_ref()
-                            .map(|p| p.process.clone())
-                            .unwrap_or_else(process::snapshot),
-                    );
+    let fx = step(
+        &mut slot.state,
+        Event::Poll {
+            displayed,
+            app_changed,
+            self_image_only,
+            clock,
+            now,
+            capture,
+            raw_gen,
+            proc_rev,
+            hits,
+            renders,
+            fallback_process,
+        },
+    );
+
+    let mut publish_req = None;
+    for eff in fx {
+        match eff {
+            Effect::SetGateVisible(v) => {
+                slot.handle.core.borrow_mut().monitor.set_visible(v);
+            }
+            Effect::AcquireLease => {
+                if slot.lease.is_none() {
+                    slot.lease = Some(process::subscribe());
                 }
-                *lease = None;
-            } else {
-                *frozen_process = None;
-                if lease.is_none() {
-                    *lease = Some(process::subscribe());
-                }
+            }
+            Effect::DropLease => {
+                slot.lease = None;
+            }
+            Effect::FeedCache { hits, misses } => {
+                slot.handle
+                    .core
+                    .borrow_mut()
+                    .monitor
+                    .record_cache(0, CacheCounts::new(hits, misses));
+            }
+            Effect::NoteRest => {
+                process::note_rest(slot.lease.as_ref(), now);
+            }
+            Effect::SuppressNextSelfDraw => {
+                slot.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextEncoded;
+            }
+            Effect::WakeAt(due) => {
+                tx.wake_at(due);
+            }
+            Effect::Publish {
+                next_win_rev,
+                has_new_win,
+                settle_due,
+                only_settle,
+                self_only_draw,
+            } => {
+                publish_req = Some((next_win_rev, has_new_win, settle_due, only_settle, self_only_draw));
             }
         }
     }
 
-    // 2. Feed real host plugin-surface memo cache delta into app cache slot 0 while live/armed.
-    if capture != Capture::Frozen {
-        let dh = hits.saturating_sub(slot.last_plugin_hits);
-        let dr = renders.saturating_sub(slot.last_plugin_renders);
-        slot.last_plugin_hits = hits;
-        slot.last_plugin_renders = renders;
-        if dh > 0 || dr > 0 {
-            slot.handle.core.borrow_mut().monitor.record_cache(0, CacheCounts::new(dh, dr));
-        }
-    }
-
-    // 3. Demand-driven shared process memory poll (<= 1 Hz across all windows).
-    let proc_rev = match &slot.demand {
-        DemandState::Visible { lease: Some(lease), .. } => process::poll_sample(lease, now),
-        DemandState::Visible { frozen_process: Some(fp), .. } => fp.revision,
-        _ => slot.last_proc_rev,
-    };
-
-    // 4. Decide whether to publish under the <= 4 Hz ceiling.
-    let (raw_gen, trigger_fired) = {
-        let mut core = slot.handle.core.borrow_mut();
-        let tf = std::mem::take(&mut core.trigger_fired);
-        (core.raw_gen, tf)
-    };
-    let has_new_win = raw_gen != slot.last_raw_gen;
-    let has_new_proc = proc_rev != slot.last_proc_rev;
-    let interval_ok = slot
-        .last_published_at
-        .is_none_or(|prev| now.saturating_duration_since(prev) >= PUBLISH_INTERVAL);
-    let settle_due = matches!(slot.publish, PublishState::ArmedSettle { due_clock, .. } if clock + 1e-6 >= due_clock);
-    let immediate = slot.published.is_none() || visibility_just_opened || slot.dirty_control || trigger_fired;
-
-    let should_publish = immediate
-        || ((has_new_win || has_new_proc) && interval_ok)
-        || settle_due;
-
-    if !should_publish {
-        // Schedule the single non-rearming settle wake once if armed and not yet queued.
-        if let PublishState::ArmedSettle { due_clock, scheduled } = &mut slot.publish
-            && !*scheduled
-        {
-            *scheduled = true;
-            tx.wake_at(*due_clock);
-        }
+    let Some((next_win_rev, has_new_win, settle_due, only_settle, self_only_draw)) = publish_req
+    else {
         return false;
+    };
+
+    // If a fresh lease was just acquired on open, kick off the initial off-thread sample request.
+    if let Some(lease) = slot.lease.as_ref() {
+        let _ = process::poll_sample(lease, now);
     }
 
-    // If only triggered by settle_due, suppress a redundant bump if Activity did not change.
-    let window_changed = immediate || has_new_win || settle_due;
-    let process_view = match &slot.demand {
-        DemandState::Visible { frozen_process: Some(fp), .. } => fp.clone(),
+    let process_view = match &slot.state {
+        PerfState::Visible {
+            capture_lease: CaptureLease::Frozen { retained_process },
+            ..
+        } => retained_process.clone(),
         _ => process::snapshot(),
     };
     let origin = process::launch_origin();
-    let next_win_rev = if window_changed { slot.win_rev.wrapping_add(1) } else { slot.win_rev };
     let win_view = {
         let core = slot.handle.core.borrow();
         let snap = core.monitor.snapshot(now);
-        let observed = capture != Capture::Frozen;
+        let observed = snap.capture() != Capture::Frozen;
         project_window(&snap, next_win_rev, observed, core.config.minimum_samples, origin)
     };
 
-    if settle_due
-        && !immediate
-        && !has_new_win
-        && !has_new_proc
-        && slot.published.as_ref().is_some_and(|prev| prev.window.activity == win_view.activity)
+    if only_settle
+        && let PerfState::Visible { published: PublishedView::Ready { snapshot: prev, .. }, .. } =
+            &slot.state
+        && prev.window.activity == win_view.activity
     {
-        slot.publish = PublishState::Quiet;
+        let _ = step(&mut slot.state, Event::SettleNoChange);
         return false;
     }
 
-    let next_activity = win_view.activity;
-    let next_capture = win_view.capture;
-    slot.win_rev = next_win_rev;
-    slot.last_raw_gen = raw_gen;
-    slot.last_proc_rev = process_view.revision;
-    slot.last_published_at = Some(now);
-    slot.dirty_control = false;
-    slot.published = Some(Rc::new(PerfSnapshot { window: win_view, process: process_view }));
-    slot.pub_rev = slot.pub_rev.wrapping_add(1);
-
-    // Non-rearming settle wake: ONLY when live/armed and classified as moving (`Active`,
-    // `PhantomWake`, or `Unknown` with frames), so idle displays settle cleanly to `Idle` once
-    // drawing stops and then go completely `Quiet` for `App::on_rest`.
-    let needs_settle = next_capture != Capture::Frozen
-        && matches!(
-            next_activity,
-            PerfActivity::Active { .. } | PerfActivity::PhantomWake { .. }
-        );
-    if needs_settle {
-        let due_clock = clock + IDLE_SETTLE_SECS;
-        slot.publish = PublishState::ArmedSettle { due_clock, scheduled: true };
-        tx.wake_at(due_clock);
-    } else {
-        slot.publish = PublishState::Quiet;
+    let snapshot = Rc::new(PerfSnapshot { window: win_view, process: process_view });
+    let post_fx = step(
+        &mut slot.state,
+        Event::Published {
+            snapshot,
+            now,
+            clock,
+            raw_gen,
+            win_rev: next_win_rev,
+            has_new_win,
+            settle_due,
+            self_only_draw,
+        },
+    );
+    for eff in post_fx {
+        match eff {
+            Effect::WakeAt(due) => tx.wake_at(due),
+            Effect::SuppressNextSelfDraw => {
+                slot.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextEncoded;
+            }
+            _ => {}
+        }
     }
     true
 }
@@ -467,66 +450,85 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
 /// A valid window with no samples returns an empty snapshot (never `None`).
 pub fn snapshot_for_window(app: &App) -> Rc<PerfSnapshot> {
     if let Some(slot) = app.kernel.slots.try_untracked(&PERF) {
-        if let Some(seeded) = &slot.seeded {
-            return Rc::clone(seeded);
+        match &slot.state {
+            PerfState::Seeded { snapshot, .. } => return Rc::clone(snapshot),
+            PerfState::Visible { published: PublishedView::Ready { snapshot, .. }, .. } => {
+                return Rc::clone(snapshot);
+            }
+            PerfState::Hidden { retained: Some(snapshot), .. } => {
+                return Rc::clone(snapshot);
+            }
+            PerfState::Visible { capture_lease, counters, .. } => {
+                let now = rune::time::now();
+                let core = slot.handle.core.borrow();
+                let snap = core.monitor.snapshot(now);
+                let observed = snap.capture() != Capture::Frozen;
+                let win = project_window(
+                    &snap,
+                    counters.win_rev,
+                    observed,
+                    core.config.minimum_samples,
+                    process::launch_origin(),
+                );
+                let proc_view = match capture_lease {
+                    CaptureLease::Frozen { retained_process } => retained_process.clone(),
+                    CaptureLease::Live => PerfProcess::empty(),
+                };
+                return Rc::new(PerfSnapshot { window: win, process: proc_view });
+            }
+            PerfState::Hidden { retained: None, counters } => {
+                let now = rune::time::now();
+                let core = slot.handle.core.borrow();
+                let snap = core.monitor.snapshot(now);
+                let win = project_window(
+                    &snap,
+                    counters.win_rev,
+                    false,
+                    core.config.minimum_samples,
+                    process::launch_origin(),
+                );
+                return Rc::new(PerfSnapshot { window: win, process: PerfProcess::empty() });
+            }
         }
-        if let Some(pub_snap) = &slot.published {
-            return Rc::clone(pub_snap);
-        }
-        let now = rune::time::now();
-        let origin = process::launch_origin();
-        let core = slot.handle.core.borrow();
-        let snap = core.monitor.snapshot(now);
-        let observed = matches!(slot.demand, DemandState::Visible { .. })
-            && snap.capture() != Capture::Frozen;
-        let win = project_window(&snap, slot.win_rev, observed, core.config.minimum_samples, origin);
-        let proc_view = match &slot.demand {
-            DemandState::Visible { frozen_process: Some(fp), .. } => fp.clone(),
-            _ => empty_process_view(),
-        };
-        return Rc::new(PerfSnapshot { window: win, process: proc_view });
     }
-    // Fresh window whose PERF slot was never initialized yet: honest empty history.
     let cfg = MonitorConfig::default();
-    let monitor = WindowMonitor::new(cfg).expect("default MonitorConfig is valid");
-    let now = rune::time::now();
-    let snap = monitor.snapshot(now);
-    let win = project_window(&snap, 0, false, cfg.minimum_samples, process::launch_origin());
-    Rc::new(PerfSnapshot { window: win, process: empty_process_view() })
+    Rc::new(PerfSnapshot::empty(cfg.work_budget, cfg.minimum_samples))
 }
 
-fn empty_process_view() -> PerfProcess {
-    #[cfg(target_arch = "wasm32")]
-    {
-        PerfProcess::unsupported()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        PerfProcess {
-            revision: 0,
-            status: snapshot::ProcessStatus::Waiting,
-            samples: Vec::new(),
-            rss_bytes_per_second: None,
-            last_rest_rss_drop_bytes: None,
-        }
-    }
-}
-
-/// Per-window dependency revision read by `Dep::Perf`. Returns `0` when hidden and unseeded so
-/// hidden windows never churn region hashes.
+/// Per-window dependency revision read by `Dep::Perf`.
 pub fn dep_version(app: &App) -> u64 {
     let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
         return 0;
     };
-    if slot.seeded.is_some() {
-        return slot.pub_rev.max(1);
+    match &slot.state {
+        PerfState::Seeded { pub_rev, .. } => (*pub_rev).max(1),
+        PerfState::Hidden { counters, .. } | PerfState::Visible { counters, .. } => counters.pub_rev,
     }
-    slot.pub_rev
+}
+
+/// Scoped dependency revision for `features/panels`'s `side-region` cache boundary.
+/// Returns `0` unless `perf:main` is currently displayed in `Side` or `Split` (or seeded), so
+/// docking `perf:main` in `Bottom` or hiding it never invalidates `side-region`.
+pub fn side_dep_version(app: &App) -> u64 {
+    let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
+        return 0;
+    };
+    match &slot.state {
+        PerfState::Seeded { pub_rev, .. } => (*pub_rev).max(1),
+        PerfState::Visible { counters, .. } => {
+            if matches!(displayed_pane(app), Some(SessionPane::Side | SessionPane::Split)) {
+                counters.pub_rev
+            } else {
+                0
+            }
+        }
+        PerfState::Hidden { .. } => 0,
+    }
 }
 
 /// Installs a deterministic frozen snapshot (used strictly by `--snap` scenes).
 pub(crate) fn install_seeded(app: &mut App, snap: PerfSnapshot) {
     let slot = app.kernel.slots.get_or_default(&PERF);
-    slot.seeded = Some(Rc::new(snap));
-    slot.pub_rev = slot.pub_rev.wrapping_add(1).max(1);
+    let fx = step(&mut slot.state, Event::InstallSeeded(Rc::new(snap)));
+    slot.execute_basic_effects(fx, rune::time::now());
 }

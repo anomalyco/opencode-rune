@@ -223,24 +223,29 @@ fn build_seeded(preset: Preset) -> PerfSnapshot {
         let at = origin + Duration::from_secs(i);
         let (rss_mb, peak_mb, commit_mb, heap_mb) = match preset {
             Preset::Breach => {
-                // Gently climbing resident set (~+3.4 MB/s) during streaming spike
+                // Gently climbing resident set (~+3.3 MB/s) with private commit <= RSS and peak >= RSS.
                 let r = 240.0 + (i as f64) * 3.35 + ((i as f64) * 0.5).sin() * 2.1;
-                (r, 348.0, r + 64.0, r * 0.48)
+                (r, 348.0_f64.max(r + 12.0), r * 0.86, r * 0.48)
             }
             Preset::Rest => {
-                // Calm baseline with a visible -34M rest drop near sample 18
+                // Calm baseline with a visible -34 MB rest drop at sample 18 (commit <= RSS, peak >= RSS).
                 let r = if i < 18 {
                     276.0 + ((i as f64) * 0.35).sin() * 1.4
                 } else {
                     242.0 + ((i as f64) * 0.25).cos() * 0.6
                 };
-                (r, 294.0, r + 48.0, r * 0.43)
+                (r, 294.0_f64.max(r + 8.0), r * 0.84, r * 0.43)
             }
         };
-        let mut usage = Usage::default();
-        usage.resident = Some((rss_mb * mb as f64) as u64);
-        usage.resident_peak = Some((peak_mb * mb as f64) as u64);
-        usage.private_commit = Some((commit_mb * mb as f64) as u64);
+        // `Usage` is `#[non_exhaustive]`, so fields must be assigned after `default()`.
+        #[allow(clippy::field_reassign_with_default)]
+        let usage = {
+            let mut u = Usage::default();
+            u.resident = Some((rss_mb * mb as f64) as u64);
+            u.resident_peak = Some((peak_mb * mb as f64) as u64);
+            u.private_commit = Some((commit_mb * mb as f64) as u64);
+            u
+        };
         ph.push(MemorySample {
             at,
             usage,
@@ -290,5 +295,6 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("perf-pr2-bottom-full-rest", |s| setup_scene(s, SessionPane::Bottom, false, Preset::Rest)),
     ("perf-pr2-right-full-breach", |s| setup_scene(s, SessionPane::Side, false, Preset::Breach)),
     ("perf-pr2-right-tape-breach", |s| setup_scene(s, SessionPane::Side, true, Preset::Breach)),
+    // Alias of right-full-breach captured with `--theme light` for light-mode verification.
     ("perf-pr2-right-full-light", |s| setup_scene(s, SessionPane::Side, false, Preset::Breach)),
 ]);
