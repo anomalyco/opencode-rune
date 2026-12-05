@@ -543,8 +543,6 @@ impl RowSpec {
                                 copy_y.to_bits(),
                                 footer.to_bits(),
                                 crate::knobs::actions_tail(k).duration.to_bits(),
-                                crate::disclosure::fold(k).duration.to_bits(),
-                                k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
                             ],
                             crate::knobs::working_knobs_stamp(k),
                         );
@@ -558,7 +556,7 @@ impl RowSpec {
                             run.as_str(),
                             copy_id,
                             [*busy, draining, settling, has_text, is_active, copied],
-                            (run_st, tail_state, words, fades_mask, working_ver, s.expanded().stamp("r-")),
+                            (run_st, tail_state, words, fades_mask, working_ver),
                             tail_geom,
                             (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
                             (s.turn_tail_extra_version(session), footer_ver, footer_info, (footer_ver != 0).then_some(eff_busy)),

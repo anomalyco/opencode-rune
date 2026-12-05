@@ -337,16 +337,18 @@ pub fn set_in_row<S: TimelineHost>(key: String, default_open: bool, row: String,
 /// on a disclosure already shut does nothing rather than opening it (#460).
 pub fn collapse<S: TimelineHost>(key: String, default_open: bool, hold: String) -> impl Fn(&mut S, &mut Tx) + 'static {
     let measured = row_key(&key).unwrap_or_else(|| hold.clone());
-    collapse_in_row(key, default_open, measured, hold)
+    collapse_in_row(key, default_open, measured, hold, 0.0)
 }
 
-/// Like [`collapse`], naming the timeline row (`row`) that owns the folding height.
-pub fn collapse_in_row<S: TimelineHost>(key: String, default_open: bool, row: String, hold: String) -> impl Fn(&mut S, &mut Tx) + 'static {
+/// Like [`collapse`], naming the timeline row (`row`) that owns the folding height and providing
+/// a fallback body-height `hint` when `row` is not recorded in `recall::Marks` (such as nested
+/// `r-*` thoughts inside an open `c-*` group or an unmeasured row).
+pub fn collapse_in_row<S: TimelineHost>(key: String, default_open: bool, row: String, hold: String, hint: f32) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         if !is_open(s, &key, default_open) || is_shutting(s, &key) {
             return;
         }
-        if springing(s) && !sweeps_end(s, &row, 0.0) {
+        if springing(s) && !sweeps_end(s, &row, hint) {
             fold_to(s, &key, false, default_open);
             anchor(s, tx, false, &hold, &hold);
         } else {

@@ -62,6 +62,7 @@ pub fn reasoning<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[ThoughtPar
 pub(crate) fn thought_height_hint(parts: &[ThoughtPart]) -> f32 {
     const LINE_H: f32 = 20.0;
     const PARA_GAP: f32 = 12.0;
+    // Rough average characters per line at the thought font size inside the timeline column.
     const CHARS_PER_LINE: f32 = 68.0;
     let mut total = NESTED_GAP;
     let mut non_empty = 0usize;
@@ -100,7 +101,7 @@ pub fn reasoning_at<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[Thought
     reasoning_in_row(s, p, key, None, parts, secs, thinking, open, fade, sticky)
 }
 
-/// Like [`reasoning_at`], naming the owning timeline row (`row`) when it is not the default
+/// Like [`reasoning_at`], naming the owning timeline row (`row_key`) when it is not the default
 /// standalone `th-{msg}-{index}` (for example a thought-only `c-*` group or a nested `r-*` step).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_key: Option<&str>, parts: &[ThoughtPart], secs: Option<i64>, thinking: bool, open: bool, fade: f32, sticky: f32) -> El {
@@ -152,7 +153,8 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     // A row whose thoughts are all empty is neither expandable nor clickable (`hideDetails`).
     let hold = format!("{key}/head");
     let fold_row = row_key.map(str::to_owned).or_else(|| crate::disclosure::row_key(key)).unwrap_or_else(|| hold.clone());
-    let hint = if has_details { thought_height_hint(parts) } else { 0.0 };
+    // Collapse-only fallback for `sweeps_end`: skip walking reasoning text while shut or closing.
+    let hint = if has_details && open { thought_height_hint(parts) } else { 0.0 };
     let trigger = if has_details {
         let a = el().key("arrow").w(16.0).h(24.0).center().child(arrow(p, open));
         trigger
@@ -180,7 +182,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     }
     let mut c = col().w_full().child(head);
     if (open || closing) && has_details {
-        c = c.child(reasoning_body::<S>(p, key, default_open, fold_row, hold, parts, closing, fade, 0.0));
+        c = c.child(reasoning_body::<S>(p, key, default_open, fold_row, hold, hint, parts, closing, fade, 0.0));
     }
     c
 }
@@ -199,6 +201,7 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
     default_open: bool,
     fold_row: String,
     hold: String,
+    hint: f32,
     parts: &[ThoughtPart],
     closing: bool,
     fade: f32,
@@ -224,7 +227,7 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
     // rather than trailing it (#1858).
     let fade_in = rune::Transition::asymmetric(rune::Transition::opacity(), rune::Transition::none())
         .springs(rune::SpringPair::new(rune::Spring::new(0.12, 0.0), rune::Spring::NONE));
-    let section = nested_collapsible(p, NESTED_GAP, body, crate::disclosure::collapse_in_row::<S>(key.to_owned(), default_open, fold_row, hold));
+    let section = nested_collapsible(p, NESTED_GAP, body, crate::disclosure::collapse_in_row::<S>(key.to_owned(), default_open, fold_row, hold, hint));
     let section = if top_offset != 0.0 { section.mt(top_offset) } else { section };
     // Opening fades the whole section in as it folds open; shutting skips the fade, so nothing
     // replays it. The section keeps one wrapper open and closing alike: only its height

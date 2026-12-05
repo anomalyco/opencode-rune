@@ -15,10 +15,13 @@ const ASST_ID: &str = "msg_zzthink_a";
 const ROW_KEY: &str = "tail-msg_zzthink_u";
 const THOUGHT_KEY: &str = "r-msg_zzthink_a-0";
 const HOLD_KEY: &str = "tail-msg_zzthink_u/lane";
-const SHORT_REASONING_TEXT: &str = "**Refining Sticky Gutter**
+
+const VARIANTS: &[(&str, usize)] = &[("Tall (pinned end)", 0), ("Short (pinned end)", 1)];
+
+const SHORT_REASONING_TEXT: &str = "\
+**Refining Sticky Gutter**
 
 I've determined the bottom sticky gutter renders only when docked at the bottom and visible. Focusing now on the right rail design, with a width of `44 pt`, full height, and a left border.";
-const VARIANTS: &[(&str, usize)] = &[("Tall (pinned end)", 0), ("Short (pinned end)", 1)];
 
 const REASONING_TEXT: &str = "\
 **Analyzing Line Count**
@@ -31,7 +34,7 @@ I'm now restructuring the `charts` module into `charts/mod.rs`, `charts/expanded
 
 **Refining Sticky Gutter**
 
-I've determined the bottom sticky gutter renders only when docked at the bottom and visible. I've also incorporated shared helpers and noted the absence of close buttons. I'm focusing now on the right rail design, with a width of `44 pt`, full height, a base background, and a left border. The entire rail is clickable, expanding and contracting on command.";
+I've determined the bottom sticky gutter renders only when docked at the bottom and visible. I've also incorporated shared helpers and noted the absence of close buttons. I'm focusing now on the right rail design, with a width of `44 pt`, full height, and a left border. The entire rail is clickable, expanding and contracting on command.";
 
 const KEYS: &[Trigger] = &[
     replay(open),

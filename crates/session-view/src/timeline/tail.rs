@@ -259,7 +259,8 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         .and_then(|lt| lt.heading.as_ref())
         .map(|h| (format!("status-thought-{session}"), h.clone()));
     let thought_hold = format!("{row_key}/lane");
-    let thought_hint = live_thought.as_ref().filter(|lt| lt.has_details).map_or(0.0, |lt| crate::style::thought_height_hint(&lt.parts));
+    // Collapse-only fallback for `sweeps_end`: skip walking reasoning text while shut or closing.
+    let thought_hint = live_thought.as_ref().filter(|_| thought_open).map_or(0.0, |lt| crate::style::thought_height_hint(&lt.parts));
     let thought_toggle = live_thought.as_ref().filter(|lt| lt.has_details).map(|lt| ThoughtToggle {
         key: lt.key.clone(),
         default_open,
@@ -279,19 +280,18 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     } else {
         TailFold::Actions
     };
-    let has_thought_body = tail_fold != TailFold::Actions;
     let has_retry = retry.is_some();
     // The turn the prompt in flight opens (`tail-{turn}` names its prompt): its lane waits for
     // the bubble to land. A steer flying to `Pending` under a running turn leaves that turn be.
     let landing = fades.is_some_and(|f| row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)));
-    let (status_el, working_drawn) = status_row(s, p, session, &tk, words, thought_heading, thought_toggle, has_thought_body, working, delay_working_in, hint_lane, landing, fades, retry);
+    let (status_el, working_drawn) = status_row(s, p, session, &tk, words, thought_heading, thought_toggle, tail_fold, working, delay_working_in, hint_lane, landing, fades, retry);
     // Once the reply has words the turn seals into its settled lane, which lays out taller (the
     // gap under Copy) than this one; riding that row's growing bottom would lift the retiring
     // line 9 pt onto Copy's slot. It keeps its own place instead: never above its layout, still
     // riding down while the row shrinks. (Rune follow-up: leaving nodes shouldn't ride_bottom.)
     // When a live thinking body is open or closing, `status` is the top header above `thought-body`
     // and must never ride `TurnTail`'s bottom edge.
-    let status_el = if has_text && !has_thought_body { status_el.ride_bottom(f32::MAX) } else { status_el };
+    let status_el = if has_text && tail_fold == TailFold::Actions { status_el.ride_bottom(f32::MAX) } else { status_el };
     // Collapse empty tool-only lanes once Working finishes its 90 ms exit.
     let lane_h = if !has_text && !interrupted && !working && !working_drawn && !has_retry {
         0.0
@@ -299,7 +299,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         (tail_extra + crate::working::LANE).max(footer)
     };
     let thought_body = live_thought.as_ref().filter(|lt| lt.has_details && (thought_open || thought_closing)).map(|lt| {
-        crate::style::reasoning_body::<S>(p, &lt.key, default_open, row_key.to_owned(), thought_hold, &lt.parts, thought_closing, fade, -3.0)
+        crate::style::reasoning_body::<S>(p, &lt.key, default_open, row_key.to_owned(), thought_hold, thought_hint, &lt.parts, thought_closing, fade, -3.0)
     });
     let mut lane = el().w_full().h(lane_h)
         .frame_motion(INSTANT)
@@ -533,7 +533,7 @@ fn retry_note<S: TimelineHost>(s: &S, p: &Pal, r: &Retry) -> El {
 /// once the run ends. A retry's countdown (`retry`) stands where the hint would. The lane of
 /// the turn a launched prompt opens (`landing`) waits, unseen, until that prompt's bubble lands.
 #[allow(clippy::too_many_arguments)]
-fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, words: &'static str, thought_heading: Option<(String, String)>, thought_toggle: Option<ThoughtToggle>, has_thought_body: bool, working: bool, delay_in: bool, hint_lane: bool, landing: bool, fades: Option<&crate::working::Fades>, retry: Option<El>) -> (El, bool) {
+fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, words: &'static str, thought_heading: Option<(String, String)>, thought_toggle: Option<ThoughtToggle>, tail_fold: TailFold, working: bool, delay_in: bool, hint_lane: bool, landing: bool, fades: Option<&crate::working::Fades>, retry: Option<El>) -> (El, bool) {
     use crate::working::{H, LANE, ROW_TOP};
     let reduced = s.reduced_motion();
     let drawn = match fades {
@@ -575,7 +575,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         let a = el().key("arrow").w(16.0).h(24.0).ml(6.0).center().child(crate::style::arrow(p, toggle.open));
         status_pair = status_pair.child(if toggle.open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
     }
-    if drawn && !reduced && !has_thought_body {
+    if drawn && !reduced {
         // Floating matched Working status: when a steer delivers and opens a new turn below,
         // the exact same Working label glides smoothly downward into its new space while Copy
         // fades cleanly into the vacated spot above. The line keeps its own size as it flies
@@ -615,7 +615,10 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
     // While `thought-body` is open or closing, `status` is the top header of a folding disclosure:
     // riding `TurnTail`'s bottom edge would snap it up by `tail_extra` on open and drag it down
     // across the collapsing body on close. Keep `frame_motion(INSTANT)` so it stays locked to `lane`.
-    status = if has_thought_body { status.frame_motion(INSTANT) } else { status.ride_bottom(ROW_TOP) };
+    status = match tail_fold {
+        TailFold::Open | TailFold::Closing => status.frame_motion(INSTANT),
+        TailFold::Actions => status.ride_bottom(ROW_TOP),
+    };
     if let Some(toggle) = interactive_toggle {
         status = status
             .role("button")

@@ -81,11 +81,11 @@ impl RowSpec {
     }
 
     pub(super) fn wrap<S: TimelineHost>(&self, s: &S, el: El) -> El {
-        self.wrap_row(s, None, el, super::tail::TailFold::Actions)
+        self.wrap_row(s, None, el, None)
     }
 
     pub(super) fn wrap_tail<S: TimelineHost>(&self, s: &S, el: El, fold: super::tail::TailFold) -> El {
-        self.wrap_row(s, None, el, fold)
+        self.wrap_row(s, None, el, Some(fold))
     }
 
     /// A prompt's row: [`Self::wrap`] with its turn heading first, so a reader reaches the
@@ -104,10 +104,10 @@ impl RowSpec {
             .role("heading")
             .level(2)
             .label(turn_words(turn, more, text));
-        self.wrap_row(s, Some(heading), bubble, super::tail::TailFold::Actions)
+        self.wrap_row(s, Some(heading), bubble, None)
     }
 
-    fn wrap_row<S: TimelineHost>(&self, s: &S, heading: Option<El>, el: El, tail_fold: super::tail::TailFold) -> El {
+    fn wrap_row<S: TimelineHost>(&self, s: &S, heading: Option<El>, el: El, tail_fold: Option<super::tail::TailFold>) -> El {
         // The room between two rows is the upper row's, under what it shows (`rhythm`).
         let row = col().w_full().max_w(crate::style::content_w()).pb(self.room_under(s)).children(heading).child(el);
         let row = if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) && s.smooth_timeline() {
@@ -119,8 +119,8 @@ impl RowSpec {
         } else if matches!(self.content, RowContent::TurnTail { .. }) {
             // The running turn's tail glides on the actions spring for normal status/footer
             // transitions, and on the disclosure fold spring (matching standalone `th-` thoughts)
-            // when its live thinking body opens or shuts.
-            match tail_fold {
+            // for as long as its live thinking body is open or shutting.
+            match tail_fold.unwrap_or(super::tail::TailFold::Actions) {
                 super::tail::TailFold::Closing => {
                     row.clip_soft(0.0).fold_glide(crate::disclosure::fold(k)).fold_feather(k.get(&crate::disclosure::FOLD_FEATHER))
                 }
