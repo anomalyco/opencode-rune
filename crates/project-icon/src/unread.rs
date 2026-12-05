@@ -46,9 +46,12 @@ impl Icons {
         let face = cache.0.entry(key).or_insert_with(|| {
             let pixels = Pixels::new();
             // Every face starts as the letter tile's surface, so a logo's transparent margin
-            // shows the same squircle a letter sits on.
+            // shows the same squircle a letter sits on; under a logo it leaves the ring off,
+            // since the ring is drawn once, over the logo.
             let mut rgba = if finish.lit() {
                 finish::body(pal, variant, finish, size)
+            } else if src.is_some() {
+                styles::desktop_body(pal, variant, PT, size)
             } else { styles::draw(pal, "", variant, &Look::style(Style::Desktop), PT, size) };
             if let Some(src) = src {
                 let side = if mark { (size as f32 * 0.75).round().max(1.0) as u32 } else { size };

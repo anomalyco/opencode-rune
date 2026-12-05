@@ -1,5 +1,5 @@
 //! `Sidebar/Project icons`: the sidebar's tabs in each icon finish (⌘⇧K, Project icons), with
-//! a full-bleed image, a mark on its tile, a chosen colour and gray letter tiles, as Kit's own
+//! a full-bleed image, a mark on its tile, a chosen colour and gray letter tiles, as a real
 //! sidebar mixes them. Every one sits on the same squircle, at rest and with ⌘ held (H).
 
 use rune::{El, Play, col};

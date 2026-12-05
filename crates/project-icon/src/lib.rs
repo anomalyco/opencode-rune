@@ -83,7 +83,8 @@ const RECHECK: Duration = Duration::from_secs(120);
 /// Repo icons' pixels per side: 16 pt at 2× is the 32 px mip; the full level covers 32 pt.
 const PX: u32 = 64;
 
-type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish);
+/// Seed (empty for Desktop), dark, colour, pixels, look, finish, and whether its ring is left off.
+type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish, bool);
 
 #[derive(Default)]
 pub struct Icons {
@@ -426,7 +427,9 @@ impl Icons {
             Shown::Mark(img, _) => {
                 let inner = el().key("image").size(size_pt * 0.75, size_pt * 0.75).pixels_fit(img.pixels(), SurfaceFit::Fit);
                 let surface = el().size(size_pt, size_pt).radius(radius).fill(pal.tile);
-                self.framed(pal, surface, inner, pal.ring, size_pt, label)
+                // The neutral tile can be near white in light mode: the number brings its avatar
+                // colour, so it never sits white on white.
+                self.framed(pal, surface, inner, pal.ring, size_pt, label, Some(pal.avatars[variant].0))
             }
             Shown::Vector(bytes, hash, _) => self.picture(pal, &self.vector(&bytes, hash, size_pt), variant, size_pt, label),
         })
@@ -434,39 +437,45 @@ impl Icons {
 
     /// An image on the letter tile's own surface (`project-avatar.css`): the avatar colour, gray
     /// unless one is chosen, with its sheen, so a transparent logo sits on the same squircle as
-    /// a letter, and the ring drawn over the image so every icon keeps its edge.
+    /// a letter, and the ring drawn once, over the image, so every icon keeps its edge.
     fn picture(&self, pal: &Palette, img: &Image, variant: usize, size_pt: f32, label: Option<&Label>) -> El {
         let radius = size_pt * styles::RADIUS;
         let pic = el().key("image").size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
-        let surface = self.face(pal, "", variant, Look::style(Style::Desktop), size_pt);
-        self.framed(pal, surface, pic, pal.avatars[variant].1, size_pt, label)
+        let surface = self.face(pal, "", variant, Look::style(Style::Desktop), size_pt, true);
+        self.framed(pal, surface, pic, pal.avatars[variant].1, size_pt, label, None)
     }
 
-    /// `content` centred on `surface`, the shortcut label rising in its place when there is one,
-    /// and the finish (ring or light, and its shadow) over both.
-    fn framed(&self, pal: &Palette, surface: El, content: El, border: Color, size_pt: f32, label: Option<&Label>) -> El {
-        let tile = match label {
-            Some(l) => surface.clip_soft(0.0).center().child(l.outgoing(content)).child(l.incoming(pal, size_pt)),
-            None => surface.center().child(content),
-        };
+    /// `content` on `surface`, the shortcut label rising in its place when there is one (on
+    /// `label_bg`), and the finish (ring or light, and its shadow) over both.
+    #[allow(clippy::too_many_arguments)]
+    fn framed(&self, pal: &Palette, surface: El, content: El, border: Color, size_pt: f32, label: Option<&Label>, label_bg: Option<Color>) -> El {
+        let tile = swap(pal, surface, vec![content], label, label_bg, size_pt);
         self.lift(pal, tile.child(self.top(size_pt, true, border)), size_pt)
     }
 
     /// A mark's tile before its letter: one image per look, colour, size and finish, shared by
-    /// every project that draws the same (the flat avatar colour until it's ready).
-    fn face(&self, pal: &Palette, seed: &str, variant: usize, look: Look, size_pt: f32) -> El {
+    /// every project that draws the same (the flat avatar colour until it's ready). `ringless`
+    /// leaves Desktop's ring off, for a tile whose ring is drawn over what it holds.
+    fn face(&self, pal: &Palette, seed: &str, variant: usize, look: Look, size_pt: f32, ringless: bool) -> El {
         let finish = self.finish();
         let desktop = look.style == Style::Desktop;
+        let ringless = ringless && desktop;
         // Desktop's letter tile under a light that draws its own edge gets a ringless body.
         let lit_body = desktop && !finish.ringed();
         let px = (size_pt * self.scale()).ceil().clamp(1.0, 1024.0) as u32;
         // Desktop's tile is its colour, size and finish alone (the letter is text over it): every
         // project of a colour shares one image, so a list of projects draws one tile, not one each.
         let named = if desktop { String::new() } else { seed.to_owned() };
-        let key = (named, pal.dark, variant, px, look.key(), if desktop { finish } else { Finish::Flat });
+        let key = (named, pal.dark, variant, px, look.key(), if desktop { finish } else { Finish::Flat }, ringless && !lit_body);
         let cached = self.marks.borrow().get(&key).cloned();
         let img = cached.unwrap_or_else(|| {
-            let rgba = if lit_body { finish::body(pal, variant, finish, px) } else { styles::draw(pal, seed, variant, &look, size_pt, px) };
+            let rgba = if lit_body {
+                finish::body(pal, variant, finish, px)
+            } else if ringless {
+                styles::desktop_body(pal, variant, size_pt, px)
+            } else {
+                styles::draw(pal, seed, variant, &look, size_pt, px)
+            };
             let img = self.with(|inner| inner.cache.rgba(px, px, rgba));
             if self.sync {
                 img.wait().ok();
@@ -482,7 +491,7 @@ impl Icons {
         let tile = el().size(size_pt, size_pt).radius(radius).fill(bg);
         // A lifted tile keeps the drop shadows it has once its image is ready, in their places,
         // so they don't morph from the placeholder's ring when it arrives.
-        if desktop && finish.lit() { tile } else { tile.box_shadow(ring(border)) }
+        if (desktop && finish.lit()) || ringless { tile } else { tile.box_shadow(ring(border)) }
     }
 
     /// The procedural mark alone, in `look`.
@@ -499,8 +508,10 @@ impl Icons {
             Style::Desktop => chosen.unwrap_or(8),
             _ => chosen.unwrap_or((styles::hash(seed) % 8) as usize),
         };
-        let mut tile = self.face(pal, seed, variant, look, size_pt);
+        let tile = self.face(pal, seed, variant, look, size_pt, false);
         let lifted = look.style == Style::Desktop && self.finish().lit();
+        // What lies over the tile's art, and slides out under a shortcut label.
+        let mut content = Vec::new();
         if look.style.lettered() {
             // Desktop: the first character of the name (an unnamed project's folder), upper-cased;
             // the others skip punctuation.
@@ -512,13 +523,7 @@ impl Icons {
             };
             let letter = first.map_or("?".into(), |c| c.to_uppercase().to_string());
             // Desktop's 11 px semibold letter in a 16 px tile.
-            let initial = text(letter).key("avatar-initial").font(TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt)).color(pal.fg);
-            tile = match label {
-                Some(l) => tile.clip_soft(0.0).center().child(l.outgoing(initial)).child(l.incoming(pal, size_pt)),
-                None => tile.center().child(initial),
-            };
-        } else if let Some(l) = label {
-            tile = tile.clip_soft(0.0).child(l.incoming(pal, size_pt).fill(pal.avatars[variant].0));
+            content.push(text(letter).key("avatar-initial").font(TextStyle::new(size_pt * 11.0 / 16.0, 530.0).lh(size_pt)).color(pal.fg));
         }
         if look.style == Style::Pop {
             let letter = seed.chars().find(|c| c.is_alphanumeric()).map_or("?".into(), |c| c.to_uppercase().to_string());
@@ -528,8 +533,11 @@ impl Icons {
             let layer = |dx: f32, color: Color| {
                 el().absolute(dx, dx).size(size_pt, size_pt).center().child(text(letter.clone()).font(font).color(color))
             };
-            tile = tile.child(layer(off * 0.5, shadow)).child(layer(-off * 0.5, ink));
+            content.extend([layer(off * 0.5, shadow), layer(-off * 0.5, ink)]);
         }
+        // Art drawn into the tile itself stays put, so the number brings the avatar colour over it.
+        let label_bg = (!look.style.lettered()).then(|| pal.avatars[variant].0);
+        let mut tile = swap(pal, tile, content, label, label_bg, size_pt);
         if lifted {
             // The light goes over the letter, as iOS's does.
             tile = tile.child(self.top(size_pt, false, Color::TRANSPARENT));
@@ -539,6 +547,17 @@ impl Icons {
     }
 }
 
+/// `content` centred on `tile`. With a label, the content slides out and the label in, both
+/// clipped to the squircle so no square corner shows mid-slide; the clip sits inside the tile,
+/// so a lit tile's drop shadows stay whole.
+fn swap(pal: &Palette, tile: El, content: Vec<El>, label: Option<&Label>, label_bg: Option<Color>, size_pt: f32) -> El {
+    let Some(l) = label else {
+        return content.into_iter().fold(tile.center(), |t, c| t.child(c));
+    };
+    let clip = el().absolute(0.0, 0.0).size(size_pt, size_pt).clip_rounded(size_pt * styles::RADIUS).center();
+    let clip = content.into_iter().fold(clip, |t, c| t.child(l.outgoing(c)));
+    tile.child(clip.child(l.incoming(pal, size_pt, label_bg)))
+}
 /// A tab's `1..9` shortcut (#63089), rising in over a tile's letter or image while Mod is held.
 struct Label<'a> {
     text: &'a str,
@@ -563,9 +582,10 @@ impl<'a> Label<'a> {
             .offset_motion(self.anim)
     }
 
-    /// The number, rising in from below.
-    fn incoming(&self, pal: &Palette, size_pt: f32) -> El {
-        el().key("avatar-label")
+    /// The number, rising in from below, on `bg` when the tile's own colour can't carry it.
+    fn incoming(&self, pal: &Palette, size_pt: f32, bg: Option<Color>) -> El {
+        let mut layer = el()
+            .key("avatar-label")
             .absolute(0.0, 0.0)
             .size(size_pt, size_pt)
             .center()
@@ -573,8 +593,11 @@ impl<'a> Label<'a> {
             .offset(0.0, if self.shown { 0.0 } else { 6.0 })
             .opacity_motion(self.anim)
             .offset_motion(self.anim)
-            .a11y_hidden()
-            .child(text(self.text).font(self.font).color(pal.fg))
+            .a11y_hidden();
+        if let Some(bg) = bg {
+            layer = layer.fill(bg).radius(size_pt * styles::RADIUS);
+        }
+        layer.child(text(self.text).font(self.font).color(pal.fg))
     }
 }
 /// Records what the lookup found for `dir`; true when what its tile shows changed.

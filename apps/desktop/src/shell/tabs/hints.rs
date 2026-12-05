@@ -158,7 +158,10 @@ fn classify_key(ev: &KeyEvent, tx: &Tx) -> KeyKind {
     if digit_phys || digit_key { KeyKind::Digit } else { KeyKind::Other }
 }
 
-fn apply_effect(effect: Effect, tx: &mut Tx) -> bool {
+/// Runs `effect`, true when it asks for a commit. A `Redraw` moves as `redraw` says: the
+/// numbers slide (160 ms) when Mod is pressed, released or held long enough, and land at once
+/// when the window goes. A key or paste that hides them leaves its own commit's motion alone.
+fn apply_effect(effect: Effect, tx: &mut Tx, redraw: impl FnOnce(&mut Tx)) -> bool {
     match effect {
         Effect::None => false,
         Effect::WakeAfter(after) => {
@@ -166,7 +169,7 @@ fn apply_effect(effect: Effect, tx: &mut Tx) -> bool {
             false
         }
         Effect::Redraw => {
-            tx.instant();
+            redraw(tx);
             true
         }
     }
@@ -203,7 +206,7 @@ pub(crate) fn modifiers(s: &mut App, mods: Mods, tx: &mut Tx) -> bool {
     if was_shown != phase.is_shown() {
         s.kernel.slots.touch(&TAB_HINTS);
     }
-    apply_effect(effect, tx)
+    apply_effect(effect, tx, Tx::animated)
 }
 
 /// Called on key-down in shell, composer, and Home search. Zero cost while `Idle`.
@@ -221,7 +224,7 @@ pub(crate) fn key_down(s: &mut App, ev: &KeyEvent, tx: &mut Tx) {
     if was_shown != phase.is_shown() {
         s.kernel.slots.touch(&TAB_HINTS);
     }
-    let _ = apply_effect(effect, tx);
+    apply_effect(effect, tx, |_| {});
 }
 
 /// Cancels pending or shown hints (e.g. on paste or non-key shortcut activity). Zero cost while `Idle`.
@@ -237,7 +240,7 @@ pub(crate) fn cancel(s: &mut App, tx: &mut Tx) {
     if was_shown != phase.is_shown() {
         s.kernel.slots.touch(&TAB_HINTS);
     }
-    let _ = apply_effect(effect, tx);
+    apply_effect(effect, tx, |_| {});
 }
 
 /// Window blur or hide (`window.left` in `tab-hints-machine.ts`).
@@ -254,7 +257,7 @@ pub(crate) fn window_left(s: &mut App, tx: &mut Tx) {
     if was_shown != phase.is_shown() {
         s.kernel.slots.touch(&TAB_HINTS);
     }
-    let _ = apply_effect(effect, tx);
+    let _ = apply_effect(effect, tx, Tx::instant);
 }
 
 /// Per-frame poll (`stage::REACT_SHELL`). Zero cost unless `Pending`.
@@ -273,5 +276,5 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if phase.is_shown() {
         s.kernel.slots.touch(&TAB_HINTS);
     }
-    apply_effect(effect, tx)
+    apply_effect(effect, tx, Tx::animated)
 }
