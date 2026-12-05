@@ -32,9 +32,15 @@ fn footer_spec(host: &dyn SendFailedHost, id: &str) -> Option<FooterSpec> {
             Phase::Sending { then: Some(AfterCheck::Delete), .. } | Phase::Unconfirmed { then: Some(AfterCheck::Delete), .. } => "Checking delivery before deleting".into(),
             // Past `SLOW_SEND` it says why the wait goes on: the server hasn't answered yet.
             Phase::Sending { then: None, slow: super::SlowSend::Slow, .. } => opencode_i18n::t!("rune.send.slow").into(),
+            // New-session starts already show "Starting session" (then "Working" if
+            // `session.created` promotes `Starts` before `PromptAccepted`), matching
+            // `Phase::Preparing` and official Desktop (`new-session/machine.ts`, no per-message
+            // "Sending…" row), keeping the timeline height stable.
+            Phase::Sending { then: None, .. } if sent.creates() => return None,
             Phase::Sending { then: None, .. } => "Sending…".into(),
             Phase::Waiting { why } if why == "waiting for connection" => "Waiting for connection…".into(),
             Phase::Waiting { why } if !why.is_empty() => format!("Retrying · {why}"),
+            Phase::Waiting { .. } if sent.creates() => return None,
             Phase::Waiting { .. } => "Waiting to send…".to_owned(),
             Phase::Unconfirmed { why, .. } if why.is_empty() => "Checking delivery…".into(),
             Phase::Unconfirmed { why, .. } => format!("Checking delivery · {why}"),
@@ -78,8 +84,9 @@ pub fn footer_version(host: &dyn SendFailedHost, id: &str) -> u64 {
     let unsent = host.unsent();
     if let Some(s) = unsent.durable(id) {
         let mut version = DefaultHasher::new();
-        // Past `SLOW_SEND` the footer says why the wait goes on: a new version.
-        (s.state(), s.then(), s.why(), unsent.slow(id)).hash(&mut version);
+        // Past `SLOW_SEND` the footer says why the wait goes on; `creates()` suppresses
+        // transient start footers until receipt recovery downgrades `Start`/`Worktree` to `Send`.
+        (s.state(), s.then(), s.why(), unsent.slow(id), s.creates()).hash(&mut version);
         return version.finish() | 8;
     }
     match unsent.state(id) {
