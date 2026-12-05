@@ -907,30 +907,32 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
     const budget = l.budgetMs || charts.BUDGET_MS;
     const ceil = charts.computeFrameCeil(w.frames, budget, l.p995);
 
+    const refPlotW = charts.bucketDim(plotW, 8, 88);
     const bw = charts.barGridDim(plotW);
     const refPlotH = charts.bucketDim(plotH, 8, 36);
-    const bh = Math.min(96, refPlotH);
+    const bh = Math.min(charts.MAX_HIST_H, refPlotH * charts.HI_DPI);
     const exactPlotH = Math.max(34, Math.round(plotH));
     const ah = Math.max(12, Math.round(allocH));
+    const ahPx = ah * charts.HI_DPI;
     const themeTag = dark ? "d" : "l";
     const trayHex = env.trayHex || "";
 
-    // Update persistent RGBA surfaces outside `v.Memo` so `Images.State` keeps `Dep::Image` subscribed on hits.
+    // Update persistent @2x RGBA surfaces outside `v.Memo` so `Images.State` keeps `Dep::Image` subscribed on hits.
     const histSlot = `${keyPrefix}-hist`;
     const allocSlot = `${keyPrefix}-alloc`;
     const histId = env.cache.getSurface(
         histSlot,
-        `${w.revision}:${bw}:${bh}:${refPlotH}:${themeTag}:${trayHex}:${budget}:${ceil}`,
+        `${w.revision}:${bw}:${bh}:${refPlotW}:${refPlotH}:${themeTag}:${trayHex}:${budget}:${ceil}`,
         bw,
         bh,
-        (entry, sw, sh) => charts.renderFrameHistogram(entry, sw, sh, w.frames, budget, dark, ceil, trayHex, refPlotH)
+        (entry, sw, sh) => charts.renderFrameHistogram(entry, sw, sh, w.frames, budget, dark, ceil, trayHex, refPlotH, refPlotW)
     );
     const allocId = env.cache.getSurface(
         allocSlot,
-        `${w.revision}:${bw}:${ah}:${themeTag}:${trayHex}`,
+        `${w.revision}:${bw}:${ahPx}:${themeTag}:${trayHex}`,
         bw,
-        ah,
-        (entry, sw, sh) => charts.renderAllocLane(entry, sw, sh, w.frames, dark, trayHex)
+        ahPx,
+        (entry, sw, sh) => charts.renderAllocLane(entry, sw, sh, w.frames, dark, trayHex, charts.HI_DPI)
     );
 
     const stacked = !!opts.stacked;
@@ -1121,12 +1123,13 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
     const sw = rs >= 78 ? 7.5 : 6.5;
     const ringSlot = `${keyPrefix}-ring`;
     const ringKey = stageRingKey(data, mode, rs, themeTag, activeCulpritKey);
+    const ringPx = rs * charts.HI_DPI;
     const ringId = env.cache.getSurface(
         ringSlot,
-        ringKey,
-        rs,
-        rs,
-        (entry, rw, rh) => charts.renderStageRing(entry, rw, rh, data.slices, sw, dark, activeCulpritKey, data.centerMs)
+        `${ringKey}@${charts.HI_DPI}`,
+        ringPx,
+        ringPx,
+        (entry, rw, rh) => charts.renderStageRing(entry, rw, rh, data.slices, sw, dark, activeCulpritKey, data.centerMs, charts.HI_DPI)
     );
 
     const memoCache = showInlineCaches ? fmtCachePct(w.caches?.memo, false) : null;
@@ -1283,13 +1286,14 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
         isFinite(mem.latest.footprintBytes)
     );
     const pm = mem.supported && !mem.waiting ? primaryMemory(mem.latest) : null;
-    const bw = Math.min(240, charts.bucketDim(sparkW, 8, 72));
-    const bh = Math.min(80, charts.bucketDim(sparkH, 8, 36));
+    const dispW = charts.bucketDim(sparkW, 8, 72);
+    const dispH = charts.bucketDim(sparkH, 8, 36);
+    const { w: bw, h: bh, scale: sparkScale } = charts.sparkSurfaceDims(dispW, dispH);
     const restKey = mem.restAtMs != null ? Math.round(mem.restAtMs) : "none";
     const trayHex = env.trayHex || "";
     const sparkSlot = `${keyPrefix}-spark`;
 
-    // Update persistent RGBA surface outside `v.Memo` so `Images.State` keeps `Dep::Image` subscribed on hits.
+    // Update persistent isotropic @2x RGBA surface outside `v.Memo` so `Images.State` keeps `Dep::Image` subscribed on hits.
     const sparkId =
         mem.supported && !mem.waiting
             ? env.cache.getSurface(
@@ -1297,7 +1301,7 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
                   `${p.revision}:${bw}:${bh}:${themeTag}:${trayHex}:${restKey}:${pm.label}`,
                   bw,
                   bh,
-                  (entry, sw, sh) => charts.renderMemorySpark(entry, sw, sh, p.samples, mem.restAtMs, dark, false, trayHex)
+                  (entry, sw, sh) => charts.renderMemorySpark(entry, sw, sh, p.samples, mem.restAtMs, dark, false, trayHex, sparkScale)
               )
             : null;
 
@@ -1561,15 +1565,16 @@ function renderBottomTape(env, v, snap, winW, dark, themeId) {
         44;
     const tapeW = charts.barGridDim(Math.max(88, cardW - reserved));
     const tapeH = 26;
+    const tapeHPx = tapeH * charts.HI_DPI;
     const themeTag = dark ? "d" : "l";
     const trayHex = env.trayHex || "";
 
     const tapeId = env.cache.getSurface(
         "bt-tape",
-        `${w.revision}:${tapeW}:${tapeH}:${themeTag}:${trayHex}:${budget}:${ceil}`,
+        `${w.revision}:${tapeW}:${tapeHPx}:${themeTag}:${trayHex}:${budget}:${ceil}`,
         tapeW,
-        tapeH,
-        (entry, sw, sh) => charts.renderHorizontalTape(entry, sw, sh, w.frames, budget, dark, ceil, trayHex)
+        tapeHPx,
+        (entry, sw, sh) => charts.renderHorizontalTape(entry, sw, sh, w.frames, budget, dark, ceil, trayHex, charts.HI_DPI)
     );
 
     const memoKey =
@@ -1774,25 +1779,27 @@ function renderRightTape(env, v, snap, availH, dark, themeId, rtl) {
     env.cache.prune(showMiniSpark ? ["rt-tape", "rt-mem"] : ["rt-tape"]);
 
     const trackW = Math.max(24, Math.min(36, RIGHT_TAPE_W - 14));
+    const trackWPx = trackW * charts.HI_DPI;
     const reservedH = showMiniSpark ? 182 : 148;
     const trackH = charts.barGridDim(Math.max(80, cardH - reservedH));
+    const miniDims = charts.sparkSurfaceDims(trackW, 20);
     const trayHex = env.trayHex || "";
 
     const tapeId = env.cache.getSurface(
         "rt-tape",
-        `${w.revision}:${trackW}:${trackH}:${themeTag}:${trayHex}:${budget}:${ceil}`,
-        trackW,
+        `${w.revision}:${trackWPx}:${trackH}:${themeTag}:${trayHex}:${budget}:${ceil}`,
+        trackWPx,
         trackH,
-        (entry, sw, sh) => charts.renderVerticalTape(entry, sw, sh, w.frames, budget, dark, ceil, trayHex)
+        (entry, sw, sh) => charts.renderVerticalTape(entry, sw, sh, w.frames, budget, dark, ceil, trayHex, charts.HI_DPI)
     );
 
     const miniSparkId = showMiniSpark
         ? env.cache.getSurface(
               "rt-mem",
-              `${p.revision}:${trackW}:20:${themeTag}:${trayHex}:${pm.label}`,
-              trackW,
-              20,
-              (entry, sw, sh) => charts.renderMemorySpark(entry, sw, sh, p.samples, null, dark, true, trayHex)
+              `${p.revision}:${miniDims.w}:${miniDims.h}:${themeTag}:${trayHex}:${pm.label}`,
+              miniDims.w,
+              miniDims.h,
+              (entry, sw, sh) => charts.renderMemorySpark(entry, sw, sh, p.samples, null, dark, true, trayHex, miniDims.scale)
           )
         : null;
 

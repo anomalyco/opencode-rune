@@ -86,17 +86,35 @@ function blendOpaque(u32, idx, sr, sg, sb, sa) {
     );
 }
 
-function blendHLine(u32, w, y, rgb, alpha) {
+function blendHLine(u32, w, h, y, rgb, alpha, thickness) {
     const r = rgb[0];
     const g = rgb[1];
     const b = rgb[2];
-    const off = y * w;
-    for (let x = 0; x < w; x++) blendOpaque(u32, off + x, r, g, b, alpha);
+    const th = thickness > 1 ? thickness : 1;
+    if (y >= 0 && y < h) {
+        const off = y * w;
+        for (let x = 0; x < w; x++) blendOpaque(u32, off + x, r, g, b, alpha);
+    }
+    const extra = th - 1;
+    if (extra > 0.05 && y + 1 >= 0 && y + 1 < h) {
+        const subA = Math.min(255, Math.round(alpha * Math.min(1, extra)));
+        if (subA > 0) {
+            const off2 = (y + 1) * w;
+            for (let x = 0; x < w; x++) blendOpaque(u32, off2 + x, r, g, b, subA);
+        }
+    }
 }
 
 function fillColSolid(u32, w, x0, y0, y1, barPx, col) {
     let p = y0 * w + x0;
-    if (barPx === 2) {
+    if (barPx === 3) {
+        for (let y = y0; y < y1; y++) {
+            u32[p] = col;
+            u32[p + 1] = col;
+            u32[p + 2] = col;
+            p += w;
+        }
+    } else if (barPx === 2) {
         for (let y = y0; y < y1; y++) {
             u32[p] = col;
             u32[p + 1] = col;
@@ -112,7 +130,15 @@ function fillColSolid(u32, w, x0, y0, y1, barPx, col) {
 
 function fillColLut(u32, w, x0, y0, y1, barPx, lut) {
     let p = y0 * w + x0;
-    if (barPx === 2) {
+    if (barPx === 3) {
+        for (let y = y0; y < y1; y++) {
+            const c = lut[y];
+            u32[p] = c;
+            u32[p + 1] = c;
+            u32[p + 2] = c;
+            p += w;
+        }
+    } else if (barPx === 2) {
         for (let y = y0; y < y1; y++) {
             const c = lut[y];
             u32[p] = c;

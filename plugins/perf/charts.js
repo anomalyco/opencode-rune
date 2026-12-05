@@ -19,6 +19,9 @@ const raster = require("./raster");
 const PLOT_CAP = 180;
 const BUDGET_MS = 5.0;
 const CEIL_MS = 8.0;
+const HI_DPI = 2;
+const MAX_HIST_H = 384;
+const MAX_SPARK_SIDE = 680;
 const CEIL_RUNGS = Object.freeze([8, 16, 24, 32, 48, 64]);
 
 // 0-5 = Encode..Runtime; 6 = Pacing, 7 = Other, 8 = Unattributed (distinct achromatic swatches).
@@ -49,7 +52,7 @@ function buildPalette(dark, trayHex) {
         bgPx: raster.packRgb(bg),
         overPx: raster.packRgb(raster.mixRgb(bg, ink, dark ? 0.028 : 0.025)),
         budgetRgb: ink,
-        budgetAlpha: Math.round((dark ? 0.22 : 0.20) * 0.85 * 255),
+        budgetAlpha: Math.round((dark ? 0.22 : 0.20) * 255),
         allocPx: raster.packRgb(raster.mixRgb(bg, ink, dark ? 0.36 : 0.30)),
         barCalm,
         barCalmTop,
@@ -62,7 +65,8 @@ function buildPalette(dark, trayHex) {
         heapRgb: ink,
         heapAlpha: Math.round((dark ? 0.26 : 0.24) * 255),
         peakPx: raster.packRgb(raster.mixRgb(bg, ink, dark ? 0.24 : 0.22)),
-        restPx: raster.packRgb(raster.mixRgb(bg, ink, dark ? 0.52 : 0.46)),
+        restRgb: ink,
+        restAlpha: Math.round((dark ? 0.52 : 0.46) * 255),
         ramGradTop: dark ? 0.14 : 0.12,
     };
 }
@@ -75,18 +79,28 @@ function bucketDim(value, step, min) {
     return Math.max(m, Math.floor(value / s) * s);
 }
 
-// Quantizes bar-axis length for 180-slot rolling charts to exact multiples of `PLOT_CAP` so every
-// bar has identical integer pixel width/gap (zero beat moiré) and downscale stays <= 2.0x on 1x
-// displays (clean bilinear sampling without mipmaps).
+// Quantizes bar-axis length for 180-slot rolling charts to Retina-ready multiples of `PLOT_CAP`
+// (`180 / 360 / 540 / 720`) so every bar has uniform integer width/gap with zero beat moiré.
 function barGridDim(logicalSpan) {
-    if (typeof logicalSpan !== "number" || !isFinite(logicalSpan) || logicalSpan < 180) return PLOT_CAP;
-    return logicalSpan >= 420 ? PLOT_CAP * 3 : PLOT_CAP * 2;
+    if (typeof logicalSpan !== "number" || !isFinite(logicalSpan) || logicalSpan < 140) return PLOT_CAP;
+    if (logicalSpan >= 360) return PLOT_CAP * 4;
+    return logicalSpan >= 240 ? PLOT_CAP * 3 : PLOT_CAP * 2;
 }
 
 function barGeom(span) {
+    if (span >= PLOT_CAP * 4) return { slotPx: 4, barPx: 3 };
     if (span >= PLOT_CAP * 3) return { slotPx: 3, barPx: 2 };
     if (span >= PLOT_CAP * 2) return { slotPx: 2, barPx: 1 };
     return { slotPx: 1, barPx: 1 };
+}
+
+// Computes uniform isotropic `@2x` surface dimensions for `MemorySpark`. When capping at
+// `MAX_SPARK_SIDE`, both axes share the exact same scale so endpoint dots stay circular.
+function sparkSurfaceDims(logicalW, logicalH) {
+    const dw = Math.max(24, Math.round(typeof logicalW === "number" && isFinite(logicalW) ? logicalW : 24));
+    const dh = Math.max(12, Math.round(typeof logicalH === "number" && isFinite(logicalH) ? logicalH : 12));
+    const scale = Math.min(HI_DPI, MAX_SPARK_SIDE / Math.max(dw, dh));
+    return { w: Math.max(24, Math.round(dw * scale)), h: Math.max(12, Math.round(dh * scale)), scale };
 }
 
 // Persistent GPU surface cache: <= 1 live `Images.CreateSurface` handle and <= 1 reused
@@ -226,13 +240,15 @@ function computeFrameCeil(frames, budgetMs, latestP995Bin) {
     return CEIL_RUNGS[CEIL_RUNGS.length - 1];
 }
 
-// Frame oscilloscope (`Bottom · Full` / `Right · Full`): `w ∈ {180, 360, 540}`, `h ∈ [36, 96]`.
-function renderFrameHistogram(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex, refPlotH) {
+// Frame oscilloscope (`Bottom · Full` / `Right · Full`): `w ∈ {180..720}`, `h = min(384, 2 * refPlotH)`.
+function renderFrameHistogram(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex, refPlotH, refPlotW) {
     const u32 = entry.u32;
     const budget = budgetMs > 0 ? budgetMs : BUDGET_MS;
     const ceil = typeof ceilMs === "number" && isFinite(ceilMs) && ceilMs >= budget ? ceilMs : Math.max(CEIL_MS, budget * 1.6);
     const refH = typeof refPlotH === "number" && isFinite(refPlotH) && refPlotH > 0 ? refPlotH : h;
+    const refW = typeof refPlotW === "number" && isFinite(refPlotW) && refPlotW > 0 ? refPlotW : w;
     const scaleY = h / refH;
+    const scaleX = w / refW;
     const padTop = 3 * scaleY;
     const plotH = Math.max(10 * scaleY, (refH - 4) * scaleY);
     const yZeroF = padTop + plotH;
@@ -240,7 +256,7 @@ function renderFrameHistogram(entry, w, h, frames, budgetMs, dark, ceilMs, trayH
     const yBudgetF = padTop + plotH * (1 - budget / ceil);
     const yBudgetRow = Math.max(0, Math.min(yZero - 1, Math.round(yBudgetF)));
 
-    const auxKey = `${dark ? 1 : 0}:${trayHex || ""}:${budget}:${ceil}:${refH}`;
+    const auxKey = `${dark ? 1 : 0}:${trayHex || ""}:${budget}:${ceil}:${refH}:${h}`;
     let aux = entry.aux;
     if (!aux || aux.key !== auxKey) {
         const pal = buildPalette(dark, trayHex);
@@ -262,7 +278,9 @@ function renderFrameHistogram(entry, w, h, frames, budgetMs, dark, ceilMs, trayH
     const { slotPx, barPx } = barGeom(w);
     const startSlot = PLOT_CAP - n;
     const invCeil = 1 / ceil;
-    const capRows = h >= 2 ? 2 : 1;
+    const minBarPx = Math.max(1, Math.round(scaleY));
+    const capRows = Math.min(h, Math.max(1, Math.round(2 * scaleY)));
+    const tipEps = 0.15 * scaleY;
     const p995X = [];
     const p995Y = [];
 
@@ -273,13 +291,13 @@ function renderFrameHistogram(entry, w, h, frames, budgetMs, dark, ceilMs, trayH
 
         if (ms !== null && ms > 0) {
             const baseMs = ms < budget ? ms : budget;
-            const yBase = Math.max(yBudgetRow, Math.min(yZero - 1, Math.round(padTop + plotH * (1 - baseMs * invCeil))));
+            const yBase = Math.max(yBudgetRow, Math.min(yZero - minBarPx, Math.round(padTop + plotH * (1 - baseMs * invCeil))));
             raster.fillColLut(u32, w, x0, yBase, yZero, barPx, calmLut);
             // Strict geometric boundary: vermilion ONLY for pixels physically ABOVE budgetMs.
             if (ms > budget && yBudgetRow > 0) {
                 const topMs = ms < ceil ? ms : ceil;
                 const yTopF = padTop + plotH * (1 - topMs * invCeil);
-                if (yBudgetF - yTopF > 0.15) {
+                if (yBudgetF - yTopF > tipEps) {
                     raster.fillColLut(u32, w, x0, Math.max(0, Math.min(yBudgetRow - 1, Math.round(yTopF))), yBudgetRow, barPx, tipLut);
                 }
                 if (ms > ceil) raster.fillColSolid(u32, w, x0, 0, capRows, barPx, pal.vermilionPx);
@@ -294,19 +312,20 @@ function renderFrameHistogram(entry, w, h, frames, budgetMs, dark, ceilMs, trayH
         }
     }
 
-    raster.blendHLine(u32, w, yBudgetRow, pal.budgetRgb, pal.budgetAlpha);
+    raster.blendHLine(u32, w, h, yBudgetRow, pal.budgetRgb, pal.budgetAlpha, 0.75 * scaleY);
 
     if (p995X.length >= 2) {
         const [lr, lg, lb] = pal.p995Rgb;
         const maxA = Math.round(0.92 * 255);
+        const p995Stroke = Math.max(1.25, 1.25 * Math.sqrt(scaleY * Math.min(scaleY, Math.max(0.75, scaleX))));
         for (let i = 1; i < p995X.length; i++) {
-            raster.drawAaSegment(u32, w, h, p995X[i - 1], p995Y[i - 1], p995X[i], p995Y[i], lr, lg, lb, maxA, 1.25, 0, 0, 0);
+            raster.drawAaSegment(u32, w, h, p995X[i - 1], p995Y[i - 1], p995X[i], p995Y[i], lr, lg, lb, maxA, p995Stroke, 0, 0, 0);
         }
     }
 }
 
-// Slim monochrome UI allocation lane synced with the 180-frame ring (`w <= 540`, `h = 14..15`).
-function renderAllocLane(entry, w, h, frames, dark, trayHex) {
+// Slim monochrome UI allocation lane synced with the 180-frame ring (`w <= 720`, `@2x` height).
+function renderAllocLane(entry, w, h, frames, dark, trayHex, scale) {
     const u32 = entry.u32;
     const pal = buildPalette(dark, trayHex);
     u32.fill(pal.bgPx);
@@ -320,28 +339,33 @@ function renderAllocLane(entry, w, h, frames, dark, trayHex) {
     }
     if (maxBytes <= 0 || n === 0) return;
 
+    const sc = typeof scale === "number" && isFinite(scale) && scale > 0 ? scale : 1;
+    const pad = Math.max(1, Math.round(sc));
+    const minBar = Math.max(1, Math.round(sc));
     const { slotPx, barPx } = barGeom(w);
     const startSlot = PLOT_CAP - n;
-    const plotH = Math.max(4, h - 2);
-    const yZero = h - 1;
+    const plotH = Math.max(4, h - pad * 2);
+    const yZero = h - pad;
     const invMax = plotH / maxBytes;
     for (let i = 0; i < n; i++) {
         const b = list[list.length - n + i]?.uiAllocBytes;
         if (typeof b !== "number" || !isFinite(b) || b <= 0) continue;
-        const bh = Math.max(1, Math.round(b * invMax));
+        const bh = Math.max(minBar, Math.round(b * invMax));
         raster.fillColSolid(u32, w, (startSlot + i) * slotPx, Math.max(0, yZero - bh), yZero, barPx, pal.allocPx);
     }
 }
 
-// Horizontal seismograph tape (`Bottom · Tape`, default compact card: `w <= 540`, `h = 26`).
-function renderHorizontalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex) {
+// Horizontal seismograph tape (`Bottom · Tape`, default compact card: `w <= 720`, `@2x` height `52`).
+function renderHorizontalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex, scale) {
     const u32 = entry.u32;
     const pal = buildPalette(dark, trayHex);
+    const sc = typeof scale === "number" && isFinite(scale) && scale > 0 ? scale : 1;
     const budget = budgetMs > 0 ? budgetMs : BUDGET_MS;
     const ceil = typeof ceilMs === "number" && isFinite(ceilMs) && ceilMs >= budget ? ceilMs : Math.max(CEIL_MS, budget * 1.6);
 
-    const padTop = 2;
-    const plotH = Math.max(8, h - padTop - 1);
+    const padTop = Math.max(1, Math.round(2 * sc));
+    const padBot = Math.max(1, Math.round(sc));
+    const plotH = Math.max(8, h - padTop - padBot);
     const yZero = padTop + plotH;
     const yBudgetF = padTop + plotH * (1 - budget / ceil);
     const yBudgetRow = Math.max(0, Math.min(yZero - 1, Math.round(yBudgetF)));
@@ -354,44 +378,48 @@ function renderHorizontalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayH
     const { slotPx, barPx } = barGeom(w);
     const startSlot = PLOT_CAP - n;
     const invCeil = 1 / ceil;
-    const capRows = h >= 2 ? 2 : 1;
+    const minBarPx = Math.max(1, Math.round(sc));
+    const capRows = Math.min(h, Math.max(1, Math.round(1.5 * sc)));
+    const tipEps = 0.15 * sc;
 
     for (let i = 0; i < n; i++) {
         const ms = list[list.length - n + i]?.workMs;
         if (typeof ms !== "number" || !isFinite(ms) || ms <= 0) continue;
         const x0 = (startSlot + i) * slotPx;
         const baseMs = ms < budget ? ms : budget;
-        const yBase = Math.max(yBudgetRow, Math.min(yZero - 1, Math.round(padTop + plotH * (1 - baseMs * invCeil))));
+        const yBase = Math.max(yBudgetRow, Math.min(yZero - minBarPx, Math.round(padTop + plotH * (1 - baseMs * invCeil))));
         raster.fillColSolid(u32, w, x0, yBase, yZero, barPx, pal.barCalmTopPx);
         if (ms > budget && yBudgetRow > 0) {
             const topMs = ms < ceil ? ms : ceil;
             const yTopF = padTop + plotH * (1 - topMs * invCeil);
-            if (yBudgetF - yTopF > 0.15) {
+            if (yBudgetF - yTopF > tipEps) {
                 raster.fillColSolid(u32, w, x0, Math.max(0, Math.min(yBudgetRow - 1, Math.round(yTopF))), yBudgetRow, barPx, pal.vermilionPx);
             }
             if (ms > ceil) raster.fillColSolid(u32, w, x0, 0, capRows, barPx, pal.vermilionPx);
         }
     }
 
-    raster.blendHLine(u32, w, yBudgetRow, pal.budgetRgb, pal.budgetAlpha);
+    raster.blendHLine(u32, w, h, yBudgetRow, pal.budgetRgb, pal.budgetAlpha, 0.75 * sc);
 }
 
 // Vertical seismograph wall tape (`Right · Tape`: bars grow left -> right, newest at bottom).
 // Row-major layout fills every bar via native Rust SIMD `u32.fill` (zero inner pixel loop).
-function renderVerticalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex) {
+function renderVerticalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex, scale) {
     const u32 = entry.u32;
     const pal = buildPalette(dark, trayHex);
+    const sc = typeof scale === "number" && isFinite(scale) && scale > 0 ? scale : 1;
     const budget = budgetMs > 0 ? budgetMs : BUDGET_MS;
     const ceil = typeof ceilMs === "number" && isFinite(ceilMs) && ceilMs >= budget ? ceilMs : Math.max(CEIL_MS, budget * 1.6);
 
-    const padLeft = 1;
-    const plotW = Math.max(10, w - padLeft - 2.5);
+    const padLeft = Math.max(1, Math.round(sc));
+    const plotW = Math.max(10, w - padLeft - 2.5 * sc);
     const xBudgetF = padLeft + (plotW * budget) / ceil;
     const xBudgetCol = Math.max(padLeft + 1, Math.min(w - 1, Math.round(xBudgetF)));
+    const xTipStart = xBudgetCol + 1;
 
     // Build row 0 with both zones, then double-copy vertically via native `copyWithin` (<= 10 calls).
-    u32.fill(pal.bgPx, 0, xBudgetCol);
-    u32.fill(pal.overPx, xBudgetCol, w);
+    u32.fill(pal.bgPx, 0, Math.min(w, xTipStart));
+    if (xTipStart < w) u32.fill(pal.overPx, xTipStart, w);
     let filled = 1;
     while (filled < h) {
         const count = filled <= h - filled ? filled : h - filled;
@@ -404,21 +432,24 @@ function renderVerticalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex
     const { slotPx, barPx } = barGeom(h);
     const startSlot = PLOT_CAP - n;
     const invCeil = plotW / ceil;
-    const capStart = Math.max(xBudgetCol, w - 2);
+    const minBarPx = Math.max(1, Math.round(sc));
+    const capStart = Math.max(xTipStart, w - Math.max(2, Math.round(1.75 * sc)));
+    const tipEps = 0.15 * sc;
 
     for (let i = 0; i < n; i++) {
         const ms = list[list.length - n + i]?.workMs;
         if (typeof ms !== "number" || !isFinite(ms) || ms <= 0) continue;
         const y0 = (startSlot + i) * slotPx;
         const baseMs = ms < budget ? ms : budget;
-        const baseEnd = Math.min(xBudgetCol, Math.max(padLeft + 1, Math.round(padLeft + baseMs * invCeil)));
+        const baseEnd = Math.min(xTipStart, Math.max(padLeft + minBarPx, Math.round(padLeft + baseMs * invCeil)));
         for (let r = 0; r < barPx; r++) u32.fill(pal.barCalmTopPx, (y0 + r) * w + padLeft, (y0 + r) * w + baseEnd);
-        if (ms > budget && xBudgetCol < w) {
+        // Start breach vermilion strictly right of `xBudgetCol` so the hairline blends over calm/bg.
+        if (ms > budget && xTipStart < w) {
             const topMs = ms < ceil ? ms : ceil;
             const xEndF = padLeft + topMs * invCeil;
-            if (xEndF - xBudgetF > 0.15) {
-                const tipEnd = Math.min(w, Math.max(xBudgetCol + 1, Math.round(xEndF)));
-                for (let r = 0; r < barPx; r++) u32.fill(pal.vermilionPx, (y0 + r) * w + xBudgetCol, (y0 + r) * w + tipEnd);
+            if (xEndF - xBudgetF > tipEps) {
+                const tipEnd = Math.min(w, Math.max(xTipStart + 1, Math.round(xEndF)));
+                for (let r = 0; r < barPx; r++) u32.fill(pal.vermilionPx, (y0 + r) * w + xTipStart, (y0 + r) * w + tipEnd);
             }
             if (ms > ceil) {
                 for (let r = 0; r < barPx; r++) u32.fill(pal.vermilionPx, (y0 + r) * w + capStart, (y0 + r) * w + w);
@@ -427,15 +458,21 @@ function renderVerticalTape(entry, w, h, frames, budgetMs, dark, ceilMs, trayHex
     }
 
     const [br, bgc, bb] = pal.budgetRgb;
-    for (let y = 0; y < h; y++) raster.blendOpaque(u32, y * w + xBudgetCol, br, bgc, bb, pal.budgetAlpha);
+    const lineTh = 0.75 * sc;
+    const subA = lineTh > 1.05 && xBudgetCol > 0 ? Math.min(255, Math.round(pal.budgetAlpha * Math.min(1, lineTh - 1))) : 0;
+    for (let y = 0; y < h; y++) {
+        const row = y * w;
+        raster.blendOpaque(u32, row + xBudgetCol, br, bgc, bb, pal.budgetAlpha);
+        if (subA > 0) raster.blendOpaque(u32, row + xBudgetCol - 1, br, bgc, bb, subA);
+    }
 }
 
 // Precomputes angle-sorted annulus pixel table once per `(size, strokeWidth, dark)` so 4 Hz stage
 // ring redraws run zero `Math.atan2` / `Math.sqrt` calls (~1,070..2,040 annulus pixels total).
-function buildRingTable(s, sw, dark) {
+function buildRingTable(s, sw, dark, scale) {
     const cx = s * 0.5;
     const cy = s * 0.5;
-    const r = Math.max(8, (s - sw) * 0.5 - 1);
+    const r = Math.max(8 * scale, (s - sw) * 0.5 - scale);
     const halfSw = sw * 0.5;
     const rIn = Math.max(0, r - halfSw - 0.5);
     const rOut = r + halfSw + 0.5;
@@ -479,7 +516,7 @@ function buildRingTable(s, sw, dark) {
         radCovs[i] = tmp[i].cov;
         angles[i] = tmp[i].deg;
     }
-    return { sw, dark, count, offsets, radAlphas, radCovs, angles, trackBuf, halfAa: Math.min(0.65, (0.5 * (180 / Math.PI)) / r), trackRgb, trackAlpha };
+    return { s, sw, dark, count, offsets, radAlphas, radCovs, angles, trackBuf, halfAa: Math.min(0.65, (0.5 * (180 / Math.PI)) / r), trackRgb, trackAlpha };
 }
 
 function compositeRingEdge(rgb, t, trackRgb, trackA, radCov) {
@@ -497,11 +534,12 @@ function compositeRingEdge(rgb, t, trackRgb, trackA, radCov) {
 
 // Hollow precision F3 stage donut ring (`1.5 deg` kerf cuts, transparent straight-alpha canvas,
 // vermilion ONLY on the #1 verified breach culprit group when `verdict === "breach"`).
-function renderStageRing(entry, w, _h, slices, strokeWidth, dark, culpritKey, totalMs) {
-    const sw = strokeWidth || 6.5;
+function renderStageRing(entry, w, _h, slices, strokeWidth, dark, culpritKey, totalMs, scale) {
+    const sc = typeof scale === "number" && isFinite(scale) && scale > 0 ? scale : 1;
+    const sw = (strokeWidth || 6.5) * sc;
     let tab = entry.aux;
-    if (!tab || tab.sw !== sw || tab.dark !== dark) {
-        tab = buildRingTable(w, sw, dark);
+    if (!tab || tab.s !== w || tab.sw !== sw || tab.dark !== dark) {
+        tab = buildRingTable(w, sw, dark, sc);
         entry.aux = tab;
     }
 
@@ -575,15 +613,16 @@ function renderStageRing(entry, w, _h, slices, strokeWidth, dark, culpritKey, to
 
 // `opencode-console` area line sparkline for Process Memory (<= 1 Hz, strictly apples-to-apples):
 // macOS plots `footprintBytes` + `footprintPeakBytes`; Windows/Linux plot `residentBytes` + `residentPeakBytes`.
-function renderMemorySpark(entry, w, h, samples, restReclaimAtMs, dark, mini, trayHex) {
+function renderMemorySpark(entry, w, h, samples, restReclaimAtMs, dark, mini, trayHex, scale) {
     const u32 = entry.u32;
-    const padX = mini ? 2 : 4;
-    const padTop = mini ? 2.5 : 5;
-    const padBot = mini ? 2 : 3;
+    const sc = typeof scale === "number" && isFinite(scale) && scale > 0 ? scale : 1;
+    const padX = (mini ? 2 : 4) * sc;
+    const padTop = (mini ? 2.5 : 5) * sc;
+    const padBot = (mini ? 2 : 3) * sc;
     const plotH = Math.max(4, h - padTop - padBot);
     const yBot = Math.min(h - 1, Math.round(padTop + plotH));
 
-    const auxKey = `${dark ? 1 : 0}:${trayHex || ""}:${mini ? 1 : 0}`;
+    const auxKey = `${dark ? 1 : 0}:${trayHex || ""}:${mini ? 1 : 0}:${h}:${sc.toFixed(3)}`;
     let aux = entry.aux;
     if (!aux || aux.key !== auxKey) {
         const pal = buildPalette(dark, trayHex);
@@ -648,19 +687,18 @@ function renderMemorySpark(entry, w, h, samples, restReclaimAtMs, dark, mini, tr
     const xOf = (pt) => (tSpan > 0 ? padX + ((pt.at - tMin) / tSpan) * plotW : padX + pt.i * invCount * plotW);
     const yOf = (v) => padTop + plotH - (v - minV) * invV;
 
-    // Dashed horizontal peak line (`3,4`).
+    // Dashed horizontal peak line (`3,4` scaled).
     if (!mini && peakVal !== null) {
-        const rowOff = Math.max(0, Math.min(h - 1, Math.round(yOf(peakVal)))) * w;
+        const yp = Math.max(0, Math.min(h - 1, Math.round(yOf(peakVal))));
         const xEnd = Math.min(w, Math.round(w - padX));
-        for (let x = Math.round(padX); x < xEnd; x += 7) u32.fill(pal.peakPx, rowOff + x, rowOff + Math.min(xEnd, x + 3));
-    }
-
-    // Dashed vertical rest-reclaim tick (`2,2`).
-    if (!mini && typeof restReclaimAtMs === "number" && isFinite(restReclaimAtMs) && tSpan > 0 && restReclaimAtMs >= tMin && restReclaimAtMs <= tMax) {
-        const rx = Math.max(0, Math.min(w - 1, Math.round(padX + ((restReclaimAtMs - tMin) / tSpan) * plotW)));
-        for (let y = Math.max(0, Math.round(padTop - 1)); y <= yBot; y += 4) {
-            u32[y * w + rx] = pal.restPx;
-            if (y + 1 <= yBot) u32[(y + 1) * w + rx] = pal.restPx;
+        const dashOn = Math.max(1, Math.round(3 * sc));
+        const dashStep = Math.max(2, Math.round(7 * sc));
+        const peakRows = Math.max(1, Math.round(0.75 * sc));
+        for (let r = 0; r < peakRows && yp + r < h; r++) {
+            const rowOff = (yp + r) * w;
+            for (let x = Math.round(padX); x < xEnd; x += dashStep) {
+                u32.fill(pal.peakPx, rowOff + x, rowOff + Math.min(xEnd, x + dashOn));
+            }
         }
     }
 
@@ -691,7 +729,26 @@ function renderMemorySpark(entry, w, h, samples, restReclaimAtMs, dark, mini, tr
         }
     }
 
-    // Dashed heap live polyline (`2.5,2.5`).
+    // Dashed vertical rest-reclaim tick (`2,2` scaled), blended AFTER area fill so it stays visible under the curve.
+    if (!mini && typeof restReclaimAtMs === "number" && isFinite(restReclaimAtMs) && tSpan > 0 && restReclaimAtMs >= tMin && restReclaimAtMs <= tMax) {
+        const rx = Math.max(0, Math.min(w - 1, Math.round(padX + ((restReclaimAtMs - tMin) / tSpan) * plotW)));
+        const [rr, rg, rb] = pal.restRgb;
+        const ra = pal.restAlpha;
+        const dashOn = Math.max(1, Math.round(2 * sc));
+        const dashStep = Math.max(2, Math.round(4 * sc));
+        const tickW = Math.max(1, Math.round(0.75 * sc));
+        for (let y = Math.max(0, Math.round(padTop - sc)); y <= yBot; y += dashStep) {
+            const yEnd = Math.min(yBot, y + dashOn - 1);
+            for (let yy = y; yy <= yEnd; yy++) {
+                const rowOff = yy * w;
+                for (let dx = 0; dx < tickW && rx + dx < w; dx++) {
+                    raster.blendOpaque(u32, rowOff + rx + dx, rr, rg, rb, ra);
+                }
+            }
+        }
+    }
+
+    // Dashed heap live polyline (`2.5,2.5` scaled).
     if (!mini && heapPts.length >= 2) {
         const [hr, hg, hb] = pal.heapRgb;
         let phase = 0;
@@ -700,28 +757,31 @@ function renderMemorySpark(entry, w, h, samples, restReclaimAtMs, dark, mini, tr
         for (let i = 1; i < heapPts.length; i++) {
             const nx = xOf(heapPts[i]);
             const ny = yOf(heapPts[i].v);
-            phase = raster.drawAaSegment(u32, w, h, px, py, nx, ny, hr, hg, hb, pal.heapAlpha, 0.9, phase, 2.5, 5.0);
+            phase = raster.drawAaSegment(u32, w, h, px, py, nx, ny, hr, hg, hb, pal.heapAlpha, 0.9 * sc, phase, 2.5 * sc, 5.0 * sc);
             px = nx;
             py = ny;
         }
     }
 
-    // Primary area line + latest-sample endpoint dot.
+    // Primary area line + latest-sample endpoint dot (isotropic `sc` preserves a true circle).
     const [lr, lg, lb] = pal.lineRgb;
-    const strokeW = mini ? 1.2 : 1.5;
+    const strokeW = (mini ? 1.2 : 1.5) * sc;
     for (let i = 1; i < xs.length; i++) {
         raster.drawAaSegment(u32, w, h, xs[i - 1], ys[i - 1], xs[i], ys[i], lr, lg, lb, 255, strokeW, 0, 0, 0);
     }
-    raster.drawAaDisc(u32, w, h, xs[xs.length - 1], ys[ys.length - 1], mini ? 1.6 : 2.6, lr, lg, lb);
+    raster.drawAaDisc(u32, w, h, xs[xs.length - 1], ys[ys.length - 1], (mini ? 1.6 : 2.6) * sc, lr, lg, lb);
 }
 
 module.exports = {
     BUDGET_MS,
     CEIL_MS,
     CEIL_RUNGS,
+    HI_DPI,
+    MAX_HIST_H,
     STAGE_RAMPS,
     bucketDim,
     barGridDim,
+    sparkSurfaceDims,
     computeFrameCeil,
     createCache,
     renderFrameHistogram,
