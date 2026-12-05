@@ -271,6 +271,11 @@ pub fn poll(host: &mut dyn SessionMenuHost) -> bool {
     true
 }
 
+/// Monotonic session-preferences generation for in-process caches.
+pub fn current_generation() -> u64 {
+    PREFS.with_borrow(|state| state.generation().unwrap_or(0))
+}
+
 pub fn hidden(server: &ServerKey, id: &str) -> bool {
     PREFS.with_borrow(|state| state.has(Kind::Hidden, server.as_str(), id))
 }
