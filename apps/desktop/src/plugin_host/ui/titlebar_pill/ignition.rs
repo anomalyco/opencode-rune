@@ -121,9 +121,20 @@ impl Ignition {
     }
 
     /// The install started or ended: the comet spins up out of the pool from now, or reels in
-    /// while the arrow springs back, keeping the clock on until it has.
-    pub fn turn(&mut self, busy: bool, tx: &mut Tx) {
+    /// while the arrow springs back, keeping the clock on until it has. Under Reduce Motion it
+    /// lands at once, settled.
+    pub fn turn(&mut self, busy: bool, reduced: bool, tx: &mut Tx) {
         let now = tx.clock();
+        if reduced {
+            self.busy = busy;
+            if busy {
+                self.busy_at = Some(now - 1.0);
+            } else {
+                self.idle_at = Some(now - 1.0);
+            }
+            self.until = 0.0;
+            return;
+        }
         self.wake(now);
         self.busy = busy;
         if busy {
@@ -194,22 +205,23 @@ impl Ignition {
         self.keep(now + FLARE_LIFE, tx);
     }
 
-    /// The pill's first layout: it arrives once. Returns whether that was now.
-    pub fn arrive(&mut self, reduced: bool, tx: &mut Tx) -> bool {
-        if self.seen {
-            return false;
+    /// The pill mounted: it starts afresh, dropping whatever it was doing when it last left the
+    /// tree (an install it vanished in), and arrives. Already installing, its comet shows at
+    /// once, settled; Reduce Motion skips the arrival.
+    pub fn mount(&mut self, busy: bool, reduced: bool, tx: &mut Tx) {
+        let now = tx.clock();
+        *self = Ignition { generation: self.generation, elapsed: self.elapsed.clone(), origin: now, seen: true, busy, ..Ignition::default() };
+        self.elapsed.set(0.0);
+        if busy {
+            self.busy_at = Some(now - 1.0);
         }
-        self.seen = true;
         if !reduced {
-            let now = tx.clock();
-            self.wake(now);
             self.arrive_at = Some(now);
             self.keep(now + ARRIVE_LIFE, tx);
         }
-        true
     }
 
-    /// Whether the pill has arrived.
+    /// Whether the pill has mounted.
     pub fn seen(&self) -> bool {
         self.seen
     }

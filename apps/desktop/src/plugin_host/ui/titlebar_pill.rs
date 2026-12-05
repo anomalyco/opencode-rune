@@ -92,25 +92,23 @@ fn flare(s: &mut App, key: &'static str, tx: &mut Tx) {
     }
 }
 
-fn arrive(s: &mut App, key: &'static str, tx: &mut Tx) {
-    // Every layout lands here: read first, so a pill that has arrived writes nothing.
-    if rune::Tracked::untracked(&s.plugins).titlebar_ignition.get(key).is_some_and(Ignition::seen) {
-        return tx.live_only();
-    }
+/// Pill `key` mounted, installing or not: it starts afresh and arrives.
+fn arrive(s: &mut App, key: &'static str, busy: bool, tx: &mut Tx) {
     let reduced = reduced(s);
-    if !s.plugins.titlebar_ignition.entry(key).or_default().arrive(reduced, tx) {
-        tx.live_only();
-    }
+    s.plugins.titlebar_ignition.entry(key).or_default().mount(busy, reduced, tx);
 }
 
 /// Pill `key` started or stopped installing: a marker keyed by `busy` mounts afresh on each
 /// change and reports here once. Read first, so the first report of a pill writes nothing.
 fn turn(s: &mut App, key: &'static str, busy: bool, tx: &mut Tx) {
-    if reduced(s) || rune::Tracked::untracked(&s.plugins).titlebar_ignition.get(key).map_or(!busy, |ig| ig.busy() == busy) {
+    if rune::Tracked::untracked(&s.plugins).titlebar_ignition.get(key).map_or(!busy, |ig| ig.busy() == busy) {
         return tx.live_only();
     }
-    s.plugins.titlebar_ignition.entry(key).or_default().turn(busy, tx);
-    tx.animated();
+    let reduced = reduced(s);
+    s.plugins.titlebar_ignition.entry(key).or_default().turn(busy, reduced, tx);
+    if !reduced {
+        tx.animated();
+    }
 }
 
 /// Publishes "now" to each moving pill's shaders, and stops a pill's shader clock once its last
@@ -145,8 +143,11 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let busy = pill.busy;
     let reduce = reduced(app);
     let ig = app.plugins.titlebar_ignition.get(key).cloned().unwrap_or_default();
-    let charging = ig.charging() && !busy;
-    let primed = (hovered || charging) && !busy;
+    // The glyph swaps when the pill's light turns (`turn`), not a frame before it, so the arrow
+    // and comet hand over together; until the pill has mounted, the plugin says.
+    let installing = if reduce || !ig.seen() { busy } else { ig.busy() };
+    let charging = ig.charging() && !installing;
+    let primed = (hovered || charging) && !installing;
     let live = !reduce && ig.running(busy);
     let look = ignition::Look {
         glyph_left,
@@ -161,7 +162,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     // Opening overshoots past the label's 16 pt of room with an elastic follow-through; closing
     // never dips under the circle. The fill and label ride the same spring.
     let spring = if open { Spring::new(k.get(&OPEN), k.get(&BOUNCE)) } else { Spring::new(k.get(&CLOSE), 0.0) };
-    let glyph = if busy {
+    let glyph = if installing {
         // While it installs the comet on the fx layer is the loader; Reduce Motion keeps the plain one.
         reduce.then(|| rune_kit::Loader::new().size(12.0).color(p.v2.icon_accent).build(crate::palette::kit(p)))
     } else {
@@ -279,5 +280,5 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .child(squeeze)
         .child(turned)
         .transition(pop)
-        .on_layout_tx(move |s: &mut App, _: [f32; 4], tx: &mut Tx| arrive(s, key, tx))
+        .on_mount(move |s: &mut App, tx: &mut Tx| arrive(s, key, busy, tx))
 }

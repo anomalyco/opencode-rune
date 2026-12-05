@@ -32,10 +32,10 @@ const KEYS: &[Trigger] = &[
     Trigger { key: 'x', label: "Finish installing", run: |s, _| *s.fixture_run.variant = 0 },
 ];
 
+/// Both pills mount afresh, so a replay plays their arrival too.
 fn reset(s: &mut App) {
     s.plugins.titlebar_hover = None;
-    s.plugins.titlebar_ignition.clear();
-    *s.fixture_run.variant = 0;
+    arrive_again(s);
 }
 
 fn arrive_again(s: &mut App) {
