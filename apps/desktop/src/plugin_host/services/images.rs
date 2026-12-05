@@ -84,10 +84,12 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         })
     });
     let plugin = vmx.half.id.clone();
+    let vm = vmx.vm.clone();
     method(ctx, obj, "FromSvg", move |ctx, args| {
         let svg = arg_str(ctx, args, 0)?;
+        let vm_id = Some(vm.get());
         with_app("Images.FromSvg", |app| {
-            let id = handed(app.plugins.shared.images.borrow_mut().add_svg(&plugin, &svg));
+            let id = handed(app.plugins.shared.images.borrow_mut().add_svg_with_vm(&plugin, vm_id, &svg));
             Ok(id.map_or(Val::NULL, Val::from))
         })
     });

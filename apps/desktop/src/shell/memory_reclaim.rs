@@ -94,6 +94,7 @@ pub(crate) fn rest_all(s: &mut App, _: &mut rune::Tx) -> bool {
         *s.kernel.slots.get_or_default(&SWEEP) = next;
     }
     sweep_all(s, true);
+    crate::shell::perf::on_rest(s);
     false
 }
 

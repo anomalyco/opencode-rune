@@ -172,10 +172,34 @@ impl Images {
 
     /// Plugin `plugin`'s SVG image, rasterized at twice its own size.
     pub fn add_svg(&mut self, plugin: &str, svg: &str) -> u32 {
+        self.add_svg_with_vm(plugin, None, svg)
+    }
+
+    /// Inserts an SVG image tagged with `vm` so hot reload and error recovery reap orphaned handles.
+    pub fn add_svg_with_vm(&mut self, plugin: &str, vm: Option<u64>, svg: &str) -> u32 {
         let Some(cache) = self.cache().cloned() else { return 0 };
+        if svg.is_empty() {
+            return 0;
+        }
         let bytes: Arc<[u8]> = svg.as_bytes().into();
+        if vm.is_some() {
+            self.evict_vm_images(plugin, bytes.len());
+        }
         let image = cache.load(bytes.clone());
-        self.insert(plugin, None, Load::Decoding { image, bytes }, None)
+        self.insert(plugin, vm, Load::Decoding { image, bytes }, None)
+    }
+
+    /// Clones handles of currently decoding images so a non-realtime headless snapshot run can
+    /// wait for them to finish without holding the image-store borrow across any yield.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pending_decodes(&self) -> Vec<Image> {
+        self.map
+            .values()
+            .filter_map(|e| match &e.load {
+                Load::Decoding { image, .. } if !image.is_ready() => Some(image.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn valid_surface_bytes(width: u32, height: u32) -> Option<usize> {

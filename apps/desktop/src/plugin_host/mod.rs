@@ -100,13 +100,14 @@ pub fn surfaces_version(app: &App) -> u64 {
     app.plugins.titlebar_drops.hash(&mut h);
     app.plugins.titlebar_focus.hash(&mut h);
     (*app.appearance_state.reduced_motion).hash(&mut h);
-    let (mut reads_timeline_active, mut reads_composer_focus) = (false, false);
+    let (mut reads_timeline_active, mut reads_composer_focus, mut reads_perf) = (false, false, false);
     for p in app.plugins.list.iter() {
         p.half.surface_version(p.script()).hash(&mut h);
-        if !(reads_timeline_active && reads_composer_focus) {
+        if !(reads_timeline_active && reads_composer_focus && reads_perf) {
             for deps in p.half.reads.borrow().values() {
                 reads_timeline_active |= deps.contains(&cx::Dep::TimelineActive);
                 reads_composer_focus |= deps.contains(&cx::Dep::ComposerFocus);
+                reads_perf |= deps.contains(&cx::Dep::Perf);
             }
         }
     }
@@ -116,6 +117,9 @@ pub fn surfaces_version(app: &App) -> u64 {
     if reads_composer_focus {
         let edit = &*app.composer;
         (app.has_composer(), app.settings_open(), edit.focused, edit.is_composing()).hash(&mut h);
+    }
+    if reads_perf {
+        crate::shell::perf::dep_version(app).hash(&mut h);
     }
     h.finish()
 }

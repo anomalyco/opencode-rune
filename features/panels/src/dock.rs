@@ -118,9 +118,24 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
 }
 
 fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag, tx: &mut Tx) {
+    use crate::width::{CompactDragEffect, CompactDragEvent, active_compact_in_pane, set_panel_compact};
     tx.instant();
     let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
     let stored = host.side().sessions.get(&sid).and_then(|st| st.bottom_height);
+    match d.phase {
+        Phase::Down => {
+            let active_compact = active_compact_in_pane(host, SessionPane::Bottom);
+            if let CompactDragEffect::Promote(ps, pk) = host.side_mut().compact.bottom_drag.step(CompactDragEvent::Down { active_compact, clicks: d.clicks }) {
+                set_panel_compact(host, &ps, &pk, false);
+            }
+        }
+        Phase::Up => {
+            if let CompactDragEffect::Restore(ps, pk) = host.side_mut().compact.bottom_drag.step(CompactDragEvent::Up { cancelled: d.cancelled() }) {
+                set_panel_compact(host, &ps, &pk, true);
+            }
+        }
+        Phase::Move => {}
+    }
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: h, stored, clicks: d.clicks },
         Phase::Move => ResizeEvent::Move { by: -d.dy },

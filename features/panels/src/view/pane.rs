@@ -44,6 +44,10 @@ pub(crate) fn pane_box<H: PanelsHost + 'static>(
     entries.extend(held);
 
     let reserve_toggle = reserve_toggle && !host.stage_active();
+    let compact_active = shown_new.is_none()
+        && pane_active.as_deref().is_some_and(|k| crate::width::is_panel_compact(host, &reg.session_id, k));
+    let compact_bar = (pane == SessionPane::Bottom && compact_active)
+        || (pane != SessionPane::Bottom && pane_size.0 <= 88.0);
     let bar_hash = compute_bar_hash(
         host,
         p,
@@ -56,20 +60,26 @@ pub(crate) fn pane_box<H: PanelsHost + 'static>(
         shown_new,
         &live_new,
         reserve_toggle,
+        compact_bar,
     );
     let bar = rune::memo(format!("side-tabbar-{}", pane_slug(pane)), bar_hash, || {
-        tab_bar(
-            host,
-            p,
-            pane,
-            (&reg.session_id, pane_size.0),
-            &entries,
-            pane_active.as_deref(),
-            preview_key,
-            shown_new.map(|n| n.id.as_str()),
-            &live_new,
-            reserve_toggle,
-        )
+        if pane != SessionPane::Bottom && compact_bar {
+            super::strip::compact_side_bar(host, p, pane, &entries, pane_active.as_deref())
+        } else {
+            tab_bar(
+                host,
+                p,
+                pane,
+                (&reg.session_id, pane_size.0),
+                &entries,
+                pane_active.as_deref(),
+                preview_key,
+                shown_new.map(|n| n.id.as_str()),
+                &live_new,
+                reserve_toggle,
+                compact_bar,
+            )
+        }
     });
 
     let content = if shown_new.is_some() {
@@ -109,6 +119,7 @@ fn compute_bar_hash(
     shown_new: Option<&NewTabEntry>,
     live_new: &[&NewTabEntry],
     reserve_toggle: bool,
+    compact_bar: bool,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     let focused = is_pane_focused(host, pane, entries, pane_active);
@@ -125,7 +136,7 @@ fn compute_bar_hash(
         (
             preview_key,
             shown_new.map(|n| n.id.as_str()),
-            (reserve_toggle, super::toggle_in_strip(host)),
+            (reserve_toggle, compact_bar, super::toggle_in_strip(host)),
             focused,
             host.side().pane_drag.dragging(),
             entries.len(),
@@ -179,7 +190,13 @@ fn render_selected_panel(
         SessionPane::Bottom => bottom_open(host),
         _ => side_open(host) || host.stage_active(),
     };
-    let bar_h = 48.5;
+    let bar_h = if pane == SessionPane::Bottom && crate::width::is_panel_compact(host, &reg.session_id, &selected.key) {
+        crate::width::COMPACT_BOTTOM_BAR_H + 0.5
+    } else if pane != SessionPane::Bottom && pane_size.0 <= 88.0 {
+        crate::width::COMPACT_SIDE_BAR_H + 0.5
+    } else {
+        48.5
+    };
     let side = host.side();
     let vctx = PanelViewCtx {
         plugin: selected.plugin,

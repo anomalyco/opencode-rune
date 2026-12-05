@@ -34,6 +34,7 @@ impl SessionSideState {
                 .into_iter()
                 .flatten()
                 .filter_map(ClosedSideTab::from_json)
+                .filter(|c| c.key != "perf:main")
                 .collect(),
             session_width: finite("sessionWidth"),
             split_ratio: finite("splitRatio"),

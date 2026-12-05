@@ -116,6 +116,7 @@ pub fn side_region<H: PanelsHost + 'static>(
         (chrome.top.to_bits(), chrome.foot.to_bits(), chrome.stamp),
         laid_w.to_bits(),
         bottom_reserve.to_bits(),
+        crate::width::active_compact_in_pane(host, SessionPane::Side),
         host.plugin_surfaces_version(),
         host.plugin_tooltip_version(),
         host.composer_focused(),
@@ -423,9 +424,24 @@ fn on_split_resize_drag(host: &mut dyn PanelsHost, col_h: f32, split_h: f32, d: 
 }
 
 fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag, tx: &mut Tx) {
+    use crate::width::{CompactDragEffect, CompactDragEvent, active_compact_in_pane, set_panel_compact};
     tx.instant();
     let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
     let stored = host.side().sessions.get(&sid).and_then(|st| st.session_width);
+    match d.phase {
+        Phase::Down => {
+            let active_compact = active_compact_in_pane(host, SessionPane::Side);
+            if let CompactDragEffect::Promote(ps, pk) = host.side_mut().compact.chat_drag.step(CompactDragEvent::Down { active_compact, clicks: d.clicks }) {
+                set_panel_compact(host, &ps, &pk, false);
+            }
+        }
+        Phase::Up => {
+            if let CompactDragEffect::Restore(ps, pk) = host.side_mut().compact.chat_drag.step(CompactDragEvent::Up { cancelled: d.cancelled() }) {
+                set_panel_compact(host, &ps, &pk, true);
+            }
+        }
+        Phase::Move => {}
+    }
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: chat, stored, clicks: d.clicks },
         // The chat grows toward the side region: right, or left in a right-to-left window.
