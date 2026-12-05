@@ -103,6 +103,16 @@ fn arrive(s: &mut App, key: &'static str, tx: &mut Tx) {
     }
 }
 
+/// Pill `key` started or stopped installing: a marker keyed by `busy` mounts afresh on each
+/// change and reports here once. Read first, so the first report of a pill writes nothing.
+fn turn(s: &mut App, key: &'static str, busy: bool, tx: &mut Tx) {
+    if reduced(s) || rune::Tracked::untracked(&s.plugins).titlebar_ignition.get(key).map_or(!busy, |ig| ig.busy() == busy) {
+        return tx.live_only();
+    }
+    s.plugins.titlebar_ignition.entry(key).or_default().turn(busy, tx);
+    tx.animated();
+}
+
 /// Publishes "now" to each moving pill's shaders, and stops a pill's shader clock once its last
 /// moment has played out. Runs every frame, so it writes the plugins state only then.
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
@@ -143,7 +153,6 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         dark: p.dark,
         side,
         hovered,
-        busy,
         live,
         glow: k.get(&GLOW),
         flicker: k.get(&FLICKER),
@@ -157,11 +166,15 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         reduce.then(|| rune_kit::Loader::new().size(12.0).color(p.v2.icon_accent).build(crate::palette::kit(p)))
     } else {
         // Primed, the arrow dips into the pool and bobs back on a bouncy spring; held, it sinks
-        // and squashes into it under a slow, heavy one. It shrinks into the comet as the update
-        // starts installing, and grows back out of it in place, never leaving an empty circle.
+        // and squashes into it under a slow, heavy one. As the install starts it tucks down into
+        // the flaring pool, which spins up into the comet; when it ends, it springs back out of
+        // the comet as that reels in, never leaving an empty circle.
         let (dip, squash) = if charging { (1.6, 0.86) } else if primed { (1.2, 1.0) } else { (0.0, 1.0) };
-        let swap = Transition::asymmetric(Transition::scale(0.5), Transition::scale(0.4).combined(Transition::opacity()))
-            .springs(SpringPair::new(Spring::new(0.34, 0.45), Spring::new(0.2, 0.0)));
+        let swap = Transition::asymmetric(
+            Transition::scale(0.65).combined(Transition::opacity()),
+            Transition::offset(0.0, 3.0).combined(Transition::scale(0.4)).combined(Transition::opacity()),
+        )
+        .springs(SpringPair::new(Spring::new(0.32, 0.35), Spring::new(0.16, 0.0)));
         let bob = Spring::new(0.38, k.get(&DIP));
         Some(
             rune::icon(pill.icon, 14.0)
@@ -259,10 +272,12 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .children(fx)
         .scale(if charging { 0.93 } else { 1.0 })
         .scale_motion(if charging { Spring::new(0.75, 0.0) } else { Spring::new(0.42, 0.55) });
+    let turned = el().key(format!("plugin-titlebar-busy-{key}-{busy}")).size(0.0, 0.0).pin(Some(0.0), Some(0.0), None, None).on_layout_tx(move |s: &mut App, _: [f32; 4], tx: &mut Tx| turn(s, key, busy, tx));
     row()
         .key(format!("plugin-titlebar-pill-{key}-{}", ig.generation))
         .h(side)
         .child(squeeze)
+        .child(turned)
         .transition(pop)
         .on_layout_tx(move |s: &mut App, _: [f32; 4], tx: &mut Tx| arrive(s, key, tx))
 }

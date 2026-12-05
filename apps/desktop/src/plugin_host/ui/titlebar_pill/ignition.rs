@@ -28,6 +28,8 @@ pub const FX_GLYPH: [f32; 2] = [36.0, 36.0];
 const ARRIVE_LIFE: f64 = 1.3;
 const LEAVE_LIFE: f64 = 0.45;
 const FLARE_LIFE: f64 = 1.0;
+/// The comet reeling in and the arrow springing back once an install ends.
+const EXIT_LIFE: f64 = 0.5;
 
 pub fn pill_shader() -> &'static ShaderSpec {
     &PILL
@@ -47,6 +49,10 @@ pub struct Ignition {
     elapsed: Live<f32>,
     /// The pointer is over the pill.
     inside: bool,
+    /// Installing, as the pill last showed it, and when that started and ended.
+    busy: bool,
+    busy_at: Option<f64>,
+    idle_at: Option<f64>,
     hover_at: Option<f64>,
     leave_at: Option<f64>,
     press_at: Option<f64>,
@@ -66,6 +72,9 @@ impl Default for Ignition {
             origin: 0.0,
             elapsed: Live::new(0.0),
             inside: false,
+            busy: false,
+            busy_at: None,
+            idle_at: None,
             hover_at: None,
             leave_at: None,
             press_at: None,
@@ -81,8 +90,8 @@ impl Default for Ignition {
 
 impl Hash for Ignition {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.origin.to_bits(), self.inside).hash(h);
-        for t in [self.hover_at, self.leave_at, self.press_at, self.flare_at, self.arrive_at] {
+        (self.origin.to_bits(), self.inside, self.busy).hash(h);
+        for t in [self.busy_at, self.idle_at, self.hover_at, self.leave_at, self.press_at, self.flare_at, self.arrive_at] {
             t.map(f64::to_bits).hash(h);
         }
         self.flare_power.to_bits().hash(h);
@@ -103,7 +112,26 @@ impl Ignition {
 
     /// Whether a moment is playing, so the shaders need "now".
     fn moving(&self) -> bool {
-        self.inside || self.charging() || self.until > 0.0
+        self.inside || self.busy || self.charging() || self.until > 0.0
+    }
+
+    /// Whether the pill last showed as installing.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// The install started or ended: the comet spins up out of the pool from now, or reels in
+    /// while the arrow springs back, keeping the clock on until it has.
+    pub fn turn(&mut self, busy: bool, tx: &mut Tx) {
+        let now = tx.clock();
+        self.wake(now);
+        self.busy = busy;
+        if busy {
+            self.busy_at = Some(now);
+        } else {
+            self.idle_at = Some(now);
+            self.keep(now + EXIT_LIFE, tx);
+        }
     }
 
     /// A moment starts at `now`: from rest, the stamps count from here.
@@ -221,7 +249,6 @@ pub struct Look {
     pub dark: bool,
     pub side: f32,
     pub hovered: bool,
-    pub busy: bool,
     pub live: bool,
     pub glow: f32,
     pub flicker: f32,
@@ -244,7 +271,7 @@ pub fn uniforms(ig: &Ignition, look: &Look) -> ShaderUniforms {
         .f32(ig.flare_power)
         .f32(at(ig.flare_at))
         .f32(at(ig.arrive_at))
-        .f32(flag(look.busy))
+        .f32(0.0)
         .f32(flag(look.hovered))
         .f32(look.glow)
         .f32(look.flicker)
@@ -255,4 +282,6 @@ pub fn uniforms(ig: &Ignition, look: &Look) -> ShaderUniforms {
         .vec4(glow)
         .vec4(ice)
         .vec2(FX_GLYPH)
+        .f32(at(ig.busy_at))
+        .f32(at(ig.idle_at))
 }

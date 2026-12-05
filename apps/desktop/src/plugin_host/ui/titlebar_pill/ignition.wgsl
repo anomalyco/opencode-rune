@@ -3,18 +3,18 @@
 // `fs_pill` runs over the pill itself and keeps every glow inside its capsule: a fine ice-cyan
 // specular line along the top edge (static at rest), a highlight that travels once along the
 // border as it opens, the pool of light under the arrow (cobalt edge, ice-cyan core) that swells
-// as it's held, the flare when it's let go, and the comet that loads in the icon's own 12 pt box
-// while the update installs.
+// as it's held, the flare when it's let go, and the comet that the flaring pool spins up into
+// in the icon's own 12 pt box while the update installs, reeling back in when it's done.
 // `fs_fx` runs on a pointer-transparent layer around the icon for the only light that leaves
 // the pill: a soft aura as it arrives and when it's let go. Nothing is a hard outline or white.
 //
 // Params (`rune_param`): 0 icon at the left end, 1 dark, 2 hover at, 3 leave at, 4 press at,
-// 5 charge at release, 6 released at, 7 arrival at, 8 busy, 9 hovered, 10 glow strength,
+// 5 charge at release, 6 released at, 7 arrival at, 8 spare, 9 hovered, 10 glow strength,
 // 11 flicker, 12 pill height, 13 clock on, 14 charge seconds, 15 now, 16-18 cobalt glow,
-// 20-22 ice highlight (sRGB), 24-25 the icon's centre on the fx layer. Times are `Tx::clock`
-// seconds from the pill's origin, "now" included (a `Live` the poll publishes); -1e6 means
-// never. `u_rune.time` pauses while the window idles, so it only paces the flicker and the
-// comet's spin.
+// 20-22 ice highlight (sRGB), 24-25 the icon's centre on the fx layer, 26 installing since,
+// 27 done installing at. Times are `Tx::clock` seconds from the pill's origin, "now" included
+// (a `Live` the poll publishes); -1e6 means never. `u_rune.time` pauses while the window
+// idles, so it only paces the flicker.
 
 const TAU: f32 = 6.28318531;
 const PI: f32 = 3.14159265;
@@ -28,6 +28,7 @@ fn noise(x: f32) -> f32 {
     return mix(hash(i), hash(i + 1.0), u);
 }
 fn ease_in_out(x: f32) -> f32 { let t = sat(x); return t * t * (3.0 - 2.0 * t); }
+fn ease_out(x: f32) -> f32 { let t = 1.0 - sat(x); return 1.0 - t * t * t; }
 
 fn blend_space(rgb: vec3<f32>) -> vec3<f32> {
     if (u_rune.srgb_blend != 0u) { return rgb; }
@@ -58,7 +59,13 @@ struct Ig {
     flare_t: f32,
     flare_power: f32,
     arrive: f32,
-    busy: bool,
+    // Seconds installing (still counting while it reels in), whether it is, and seconds since
+    // it finished (-1 unless reeling in).
+    busy_t: f32,
+    installing: bool,
+    reel: f32,
+    // How much the install owns the light: it takes it from the pool, and gives it back.
+    busy_vis: f32,
     power: f32,
     side: f32,
     flicker: f32,
@@ -80,7 +87,6 @@ fn ig() -> Ig {
     s.dark = rune_param(1u) > 0.5;
     on_dark = s.dark;
     s.hovered = rune_param(9u) > 0.5;
-    s.busy = rune_param(8u) > 0.5;
     s.power = rune_param(10u);
     s.flicker = rune_param(11u);
     s.side = rune_param(12u);
@@ -101,9 +107,22 @@ fn ig() -> Ig {
         ignite = 1.0 - ease_in_out(leave_t / 0.3);
     }
     if (press_t >= 0.0) { ignite = max(ignite, sat(press_t / 0.12)); }
-    // Installing, the pool hands its light to the comet.
-    if (s.busy) { ignite = 0.0; }
-    s.ignite = ignite;
+    // Installing, the pool hands its light to the comet, and takes it back only if the pointer
+    // is still there when it's done.
+    let busy_t = since(rune_param(26u), t);
+    let idle_t = since(rune_param(27u), t);
+    s.busy_t = busy_t;
+    s.installing = busy_t >= 0.0 && (idle_t < 0.0 || idle_t > busy_t);
+    s.reel = -1.0;
+    if (!s.installing && idle_t >= 0.0 && busy_t >= idle_t) { s.reel = idle_t; }
+    var vis = 0.0;
+    if (s.installing) {
+        vis = ease_out(busy_t / 0.18);
+    } else if (s.reel >= 0.0) {
+        vis = 1.0 - ease_in_out(s.reel / 0.32);
+    }
+    s.busy_vis = vis;
+    s.ignite = ignite * (1.0 - vis);
     var charge = 0.0;
     if (press_t >= 0.0) { charge = ease_in_out(press_t / max(rune_param(14u), 0.05)); }
     s.charge = charge;
@@ -164,28 +183,49 @@ fn fs_pill(in: RuneShaderIn) -> @location(0) vec4<f32> {
     // A charged rim warms from cobalt to ice.
     acc = lit(acc, s.glow, band * (0.3 * s.charge + 0.3 * warm) * s.power, cover);
 
-    // While it installs: a comet in the icon's own box, cobalt tail tapering to an ice head.
-    if (s.busy) {
-        var appear = 1.0;
-        if (s.flare_t >= 0.0 && s.flare_t < 1.0) { appear = sat((s.flare_t - 0.04) / 0.2); }
-        let rad = 2.6 + s.side * 0.107;
+    // Installing: the flaring pool spins up into a comet in the icon's own 12 pt box. It starts
+    // at the bottom, where the arrow's tip and the pool were, easing up to speed as its tail
+    // sweeps open and its ring blooms out, over a soft backlight of the same light. When the
+    // install ends the tail reels into the head, still turning, as it fades.
+    if (s.installing || s.reel >= 0.0) {
+        let st = max(s.busy_t, 0.0);
+        let open = ease_out(st / 0.3);
+        var span = 0.58 * open;
+        var fade = sat(st / 0.06);
+        if (s.reel >= 0.0) {
+            span = 0.58 * ease_out((s.busy_t - s.reel) / 0.3) * (1.0 - ease_in_out(s.reel / 0.2));
+            fade = 1.0 - ease_in_out(s.reel / 0.18);
+        }
+        let spun = st - 0.12 * (1.0 - exp(-st / 0.12));
+        let head_a = PI * 0.5 + TAU * spun / 0.95;
+        let hdir = vec2<f32>(cos(head_a), sin(head_a));
+        let sc = s.side / 28.0;
+        let rad = (2.6 + s.side * 0.107) * (0.78 + 0.22 * open);
+        let px = 1.0 / max(u_rune.scale, 0.5);
+
+        // The backlight leans toward the head as it goes round.
+        let bq = length(pt - (g + hdir * rad * 0.35)) / (r * 0.75);
+        acc = lit(acc, s.glow, exp(-bq * bq * 1.6) * 0.3 * s.busy_vis * s.power * select(0.5, 0.9, dk) * inside, cover);
+
+        let stroke_cover = select(1.0, 0.6, dk);
         let v = pt - g;
-        let head_a = s.t * TAU / 1.05 - PI * 0.5;
+        let dr = length(v) - rad;
         let ang = atan2(v.y, select(v.x, 1e-5, abs(v.x) < 1e-5 && abs(v.y) < 1e-5));
         let behind = fract((head_a - ang) / TAU);
-        let t0 = sat(1.0 - behind / 0.6);
-        let tail = t0 * sqrt(t0);
-        let w = 0.3 + 0.45 * tail;
-        let dr = length(v) - rad;
-        let ring = exp(-dr * dr / (w * w)) * tail;
-        let track = exp(-dr * dr / 0.18) * 0.06;
-        let hp = g + rad * vec2<f32>(cos(head_a), sin(head_a));
-        let hd = length(pt - hp);
-        let head = exp(-hd * hd / 0.8);
-        let halo = exp(-dr * dr / 2.5) * tail * 0.16;
-        acc = lit(acc, s.glow, (track + halo) * appear * select(0.8, 1.0, dk), cover);
-        acc = lit(acc, mix(s.glow, s.ice, tail * tail), ring * 0.9 * appear * select(0.9, 1.0, dk), cover);
-        acc = lit(acc, s.ice, head * 0.8 * appear, cover);
+        if (span > 0.001 && behind < span) {
+            // 1 at the head, 0 at the tail's end: it thins and dims, cobalt into ice.
+            let k = 1.0 - behind / span;
+            let hw = (0.3 + 0.42 * k) * sc;
+            let edge = 1.0 - smoothstep(hw - 0.5 * px, hw + 0.5 * px, abs(dr));
+            let inten = k * (2.0 - k);
+            acc = lit(acc, mix(s.glow, s.ice, k * k * k), edge * inten * fade * select(0.95, 1.1, dk), stroke_cover);
+        }
+        let hd = length(pt - (g + hdir * rad));
+        let hr = 0.78 * sc * (0.35 + 0.65 * fade);
+        let head = 1.0 - smoothstep(hr - 0.5 * px, hr + 0.5 * px, hd);
+        let halo = exp(-hd * hd / (1.6 * sc * sc)) * 0.35;
+        acc = lit(acc, s.ice, halo * fade * s.power, cover);
+        acc = lit(acc, s.ice, head * fade * select(1.0, 1.15, dk), stroke_cover);
     }
     return acc + base * (1.0 - acc.a);
 }

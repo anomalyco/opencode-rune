@@ -9,8 +9,8 @@
     {"t":8,"type":"move","key":"plugin-titlebar-wrap-story-update-top"},
     {"t":9.6,"type":"down","key":"plugin-titlebar-wrap-story-update-top"},
     {"t":10.9,"type":"up","key":"plugin-titlebar-wrap-story-update-top"},
+    {"t":12.4,"type":"move","x":8,"y":8},
     {"t":13,"type":"key","name":"x"},
-    {"t":13.3,"type":"move","x":8,"y":8},
     {"t":14.2,"type":"mark","name":"end"}
   ]
 }
