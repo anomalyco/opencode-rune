@@ -266,12 +266,6 @@ fn wall_ms() -> i64 {
 }
 
 impl Pickers {
-    /// Swaps the server-scoped catalog `Tracked` cell between two halves without copying or
-    /// bumping reactive versions.
-    pub fn swap_server_catalog(&mut self, other: &mut Self) {
-        std::mem::swap(&mut self.catalog, &mut other.catalog);
-    }
-
     /// Reads the server-scoped catalog without subscribing the enclosing `rune::region`.
     #[inline]
     pub fn catalog_untracked(&self) -> &PickerCatalog {

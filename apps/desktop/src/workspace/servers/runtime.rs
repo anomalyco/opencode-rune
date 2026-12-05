@@ -30,7 +30,7 @@ use rune::machine::Attempt;
 use rune::{Tracked, Tx};
 
 use super::half::{Listing, Meta};
-pub use super::half::{Boot, Checkout, CheckoutState, Half};
+pub use super::half::{Boot, Checkout, Half};
 use super::snap;
 use crate::windows::peer::{self, ServerPeer};
 use crate::{App, Route, Source};
@@ -481,7 +481,7 @@ fn with_server_inner<R>(s: &mut App, key: &ServerKey, run_snap: bool, f: impl Fn
     swap_to(s, key, false);
     set_current(key);
     peer::enter(s);
-    let mut guard = RestoreCheckout { s, back, run_snap };
+    let guard = RestoreCheckout { s, back, run_snap };
     let r = f(guard.s);
     drop(guard);
     Some(r)
