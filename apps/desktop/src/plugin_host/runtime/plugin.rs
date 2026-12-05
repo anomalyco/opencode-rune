@@ -117,7 +117,9 @@ impl Half {
     }
 
     pub fn watches_transcript(&self) -> bool {
-        (self.signal_mask.get() & (Self::SIG_SESSIONS_CHANGED | Self::SIG_TIMELINE_CHANGED)) != 0
+        (self.signal_mask.get()
+            & (Self::SIG_SESSIONS_CHANGED | Self::SIG_TIMELINE_CHANGED | Self::SIG_TIMELINE_ACTIVE))
+            != 0
     }
 
     pub fn new(id: &str, kind: Kind, tier: crate::plugin_host::Tier) -> Rc<Half> {

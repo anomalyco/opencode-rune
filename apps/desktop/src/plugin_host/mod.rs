@@ -170,7 +170,7 @@ fn surfaces_version_for(app: &App, scope: SurfaceScope, include_titlebar_hover: 
             }
             if let Some(rest) = key.strip_prefix("slot:session.header:")
                 && let Some(active) = active_sid
-                && let Some((_, sid)) = rest.split_once(':')
+                && let Some((_, sid)) = rest.rsplit_once(':')
                 && sid != active
                 && Some(sid) != shown_sid
             {
@@ -404,6 +404,8 @@ pub struct PluginHost {
     clock: Cell<f64>,
     /// The epoch the registries read off the app's state were last mirrored at.
     synced: Cell<u64>,
+    /// Last `services::store::generation()` observed at the end of `lifecycle::poll`.
+    last_store_gen: Cell<u64>,
     /// `--plugin-metrics`: each plugin's (VM calls, renders) and the surfaces' (hits, misses) at the mark.
     baseline: RefCell<Vec<(String, (u64, u64))>>,
     mark_hits: Cell<(u64, u64)>,

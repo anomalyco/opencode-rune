@@ -542,6 +542,7 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     let proc_limit = bounded.then_some(MAX_DRAIN_PER_POLL);
     let pre_loop_dirty = changed_before_images || post_img_changed;
     let loop_entry_epoch = epoch();
+    let loop_entry_store_gen = services::store::generation();
     let cur_closed_seq = services::app_meta::host_window_closed_seq();
     let cur_removed_seq = services::app_meta::workspace_removed_seq();
     let mut delivered = false;
@@ -554,7 +555,7 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
         let broadcast_pending = half.host_window_closed_seq.get() != cur_closed_seq
             || half.workspace_removed_seq.get() != cur_removed_seq;
         let run_watches = !half.signals.borrow().is_empty()
-            && (fresh || (transcript_fresh && half.watches_transcript()) || pre_loop_dirty || epoch() != loop_entry_epoch || broadcast_pending);
+            && (fresh || (transcript_fresh && half.watches_transcript()) || pre_loop_dirty || epoch() != loop_entry_epoch || services::store::generation() != entry_store_gen || broadcast_pending);
         let has_catch_up = app.plugins.dormant.catch_up.contains_key(&*half.id);
         let has_work = run_watches
             || half.procs.has_pending()
@@ -630,6 +631,9 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
         changed |= plugin_changed;
         non_perf_changed |= plugin_changed;
     }
+    if services::store::generation() != loop_entry_store_gen {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
     crate::shell::perf::spans::record_opt(
         perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.requests"),
         || requests::carry_out(app, tx),
@@ -638,7 +642,9 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
         perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_MEDIA_REQ, None,
         || crate::plugin_host::aux_windows::sync_renders(app, tx),
     );
-    let tail_changed = sync_changed || entry_epoch != epoch() || entry_store_gen != services::store::generation() || delivered;
+    let exit_store_gen = services::store::generation();
+    let store_changed = app.plugins.last_store_gen.replace(exit_store_gen) != exit_store_gen;
+    let tail_changed = sync_changed || entry_epoch != epoch() || store_changed || delivered;
     changed |= tail_changed;
     let only_perf_self_img = perf_img_candidate && !non_perf_changed && !tail_changed && !asked;
     if only_perf_self_img {
