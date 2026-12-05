@@ -110,19 +110,21 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         let Some(action) = ctx.as_str(arg_val(args, 0)) else {
             return Ok(ctx.new_str("invalidAction"));
         };
-        if args.len() > 2 {
-            return Ok(ctx.new_str("invalidArgument"));
-        }
         let arg1 = arg_val(args, 1);
         let control = match action.as_str() {
-            "capture" => match ctx.as_str(arg1).as_deref() {
-                Some("live") => rune_perf_monitor::Control::Resume,
-                Some("armed") => rune_perf_monitor::Control::Arm,
-                Some("frozen") => rune_perf_monitor::Control::Freeze,
-                _ => return Ok(ctx.new_str("invalidArgument")),
-            },
+            "capture" => {
+                if args.len() > 2 {
+                    return Ok(ctx.new_str("invalidArgument"));
+                }
+                match ctx.as_str(arg1).as_deref() {
+                    Some("live") => rune_perf_monitor::Control::Resume,
+                    Some("armed") => rune_perf_monitor::Control::Arm,
+                    Some("frozen") => rune_perf_monitor::Control::Freeze,
+                    _ => return Ok(ctx.new_str("invalidArgument")),
+                }
+            }
             "clear" => {
-                if !arg1.is_nullish() {
+                if args.len() > 2 || !arg1.is_nullish() {
                     return Ok(ctx.new_str("invalidArgument"));
                 }
                 rune_perf_monitor::Control::Clear

@@ -199,6 +199,30 @@ pub fn active_compact_in_pane(host: &dyn PanelsHost, pane: SessionPane) -> Optio
         .then(|| (sid.to_owned(), active.to_owned()))
 }
 
+/// Whether `key` in `sid` is currently eligible to enter transient compact mode.
+/// Prevents latching a latent override in `Split` or multi-tab `Side` that would collapse later
+/// when a sibling closes.
+pub fn is_panel_compact_eligible(host: &dyn PanelsHost, sid: &str, key: &str) -> bool {
+    let side = host.side();
+    let Some(st) = side.sessions.get(sid) else {
+        return false;
+    };
+    let tabs = &st.tab_state.tabs;
+    if !tabs.all.iter().any(|k| k == key) {
+        return false;
+    }
+    let pane = session_tab_pane(tabs, key);
+    match pane {
+        SessionPane::Split => false,
+        SessionPane::Bottom => true,
+        SessionPane::Side => {
+            let has_split = tabs.all.iter().any(|k| session_tab_pane(tabs, k) == SessionPane::Split)
+                || side.adding.iter().any(|n| n.session_id == sid && n.pane == SessionPane::Split);
+            !has_split && is_sole_tab_in_pane(host, sid, SessionPane::Side, key)
+        }
+    }
+}
+
 /// Whether the primary `Side` pane currently hides its tab bar (sole-tab compact mode).
 /// When true, [`crate::view::toggle_in_strip`] returns `false` so the native top-right side panel
 /// toggle stays visible inside the chat header.

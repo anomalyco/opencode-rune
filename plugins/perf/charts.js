@@ -201,12 +201,8 @@ function createCache(Images) {
             const e = slots[names[i]];
             releaseHandle(e.displayed);
             releaseHandle(e.pending);
-            delete slots[nameSafe(names[i])];
+            delete slots[names[i]];
         }
-    }
-
-    function nameSafe(k) {
-        return k;
     }
 
     return { get, prune, releaseAll };
@@ -294,7 +290,7 @@ function buildFrameHistogramSvg(frames, budgetMs, width, height, dark) {
         }
     }
 
-    // 100%-opaque linear-gradient fills block the dot-matrix behind every bar without duplicate paths.
+    // Batched bar paths by semantic fill (calm gradient, >5ms vermilion tip, >8ms ceiling tick).
     if (calmParts.length > 0) {
         out.push(`<path d="${calmParts.join("")}" fill="url(#bgc)"/>`);
     }

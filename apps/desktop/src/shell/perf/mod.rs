@@ -183,6 +183,7 @@ pub fn on_hide(app: &mut App) {
     };
     let fx = step(&mut slot.state, Event::Hide);
     slot.self_image_only = false;
+    slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
     slot.execute_basic_effects(fx, rune::time::now());
 }
 
@@ -210,7 +211,6 @@ fn displayed_pane(app: &App) -> Option<SessionPane> {
         || app.narrow()
         || app.settings_open()
         || app.active_session_id().is_none()
-        || crate::plugin_host::has_server_cover(app)
     {
         return None;
     }
@@ -236,6 +236,9 @@ fn displayed_pane(app: &App) -> Option<SessionPane> {
         return None;
     }
     if shown_new_tab(app, sid, pane, Some(PANEL_KEY)).is_some() {
+        return None;
+    }
+    if crate::plugin_host::has_server_cover(app) {
         return None;
     }
     Some(pane)
@@ -318,14 +321,22 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     let self_image_only = std::mem::take(&mut slot.self_image_only);
     let now = rune::time::now();
     let (capture, raw_gen) = {
-        let core = slot.handle.core.borrow();
+        let mut core = slot.handle.core.borrow_mut();
+        if app_changed && !self_image_only {
+            core.self_draw = SelfDraw::Normal;
+        }
         (core.monitor.snapshot(now).capture(), core.raw_gen)
     };
     let proc_rev = slot
         .lease
         .as_ref()
         .map_or(u64::MAX, |lease| process::poll_sample(lease, now));
-    let fallback_process = (displayed && capture == Capture::Frozen).then(process::snapshot);
+    let already_frozen = matches!(
+        slot.state,
+        PerfState::Visible { capture_lease: state::CaptureLease::Frozen { .. }, .. }
+    );
+    let fallback_process =
+        (displayed && capture == Capture::Frozen && !already_frozen).then(process::snapshot);
 
     let fx = step(
         &mut slot.state,

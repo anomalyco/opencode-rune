@@ -71,6 +71,7 @@ module.exports = plugin.defineWindow((ctx) => {
         render: (v, props) => view.renderPane(env, v, props),
         onClose: () => {
             persistPaneIfChanged();
+            lastSeenPane = null;
             cache.releaseAll();
         },
     });

@@ -344,7 +344,11 @@ fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El>
     let toggle = el().key("side-toggle");
     // On the session header's centre line, 12pt in from the chat panel's end edge. When the side
     // region is open without a tab bar (sole-tab compact strip), shift inward past its slot.
-    let side_offset = if open { side_width(host, host.side().laid_w.get()) + 8.0 } else { 0.0 };
+    let side_offset = if crate::width::side_bar_hidden(host) {
+        side_width(host, host.side().laid_w.get()) + 8.0
+    } else {
+        0.0
+    };
     let toggle = if pinned {
         toggle.pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
     } else {

@@ -470,13 +470,14 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     // Images, videos, and audio clips that landed or settled: dependent surfaces read them again.
     let changed_before_images = changed;
     let (img_changed, only_perf_img) = app.plugins.shared.images.borrow_mut().poll_checking_only("perf");
+    let perf_img_candidate = img_changed && only_perf_img && !changed_before_images;
+    let mut non_perf_changed = changed_before_images;
     changed |= img_changed;
     let media_changed = app.plugins.shared.videos.borrow_mut().poll()
         | app.plugins.shared.audio.borrow_mut().poll();
+    non_perf_changed |= media_changed;
     changed |= media_changed;
-    if img_changed && only_perf_img && !changed_before_images && !media_changed {
-        crate::shell::perf::note_self_image_decode(app);
-    }
+    let changed_after_images = changed;
     let audio_levels = app.plugins.shared.audio.borrow_mut().take_level_updates();
     let video_changes = app.plugins.shared.videos.borrow_mut().take_changed();
     changed |= crate::plugin_host::ui::tooltip::poll(app, tx);
@@ -602,8 +603,14 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         changed |= half.epoch.get() != before || (!half.owns_redraw && ran);
     }
     requests::carry_out(app, tx);
-    changed |= crate::plugin_host::aux_windows::sync_renders(app, tx);
-    changed |= entry_epoch != epoch();
+    let tail_changed = crate::plugin_host::aux_windows::sync_renders(app, tx)
+        || entry_epoch != epoch()
+        || delivered
+        || (changed && !changed_after_images);
+    changed |= tail_changed;
+    if perf_img_candidate && !non_perf_changed && !tail_changed && !asked {
+        crate::shell::perf::note_self_image_decode(app);
+    }
     // What a plugin shows lives in its VM, which `Tracked` can't see: a poll that changed what
     // plugins draw marks the host written, so the regions that show plugin surfaces build again.
     if changed {

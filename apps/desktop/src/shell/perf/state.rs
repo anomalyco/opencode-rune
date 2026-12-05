@@ -83,6 +83,7 @@ impl PublishedView {
 pub(super) enum ControlSync {
     #[default]
     Clean,
+    ActivityOnly,
     NeedsPublish,
 }
 
@@ -204,20 +205,32 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
             *state = hidden;
         }
         (
-            PerfState::Visible { capture_lease, published, counters, .. },
+            PerfState::Visible { capture_lease, settle, published, control_sync, counters },
             Event::Rest,
         ) => {
-            if matches!(capture_lease, CaptureLease::Live) {
+            if matches!(capture_lease, CaptureLease::Frozen { .. }) {
+                *state = PerfState::Visible {
+                    capture_lease,
+                    settle,
+                    published,
+                    control_sync,
+                    counters,
+                };
+            } else {
                 fx.push(Effect::NoteRest);
+                let next_sync = match control_sync {
+                    ControlSync::NeedsPublish => ControlSync::NeedsPublish,
+                    ControlSync::Clean | ControlSync::ActivityOnly => ControlSync::ActivityOnly,
+                };
+                // Never schedule a wake inside `on_rest`; wait for a real user wake to publish `Rest`.
+                *state = PerfState::Visible {
+                    capture_lease,
+                    settle: SettlePhase::Quiet,
+                    published,
+                    control_sync: next_sync,
+                    counters,
+                };
             }
-            // Never schedule a wake inside `on_rest`; wait for a real user wake to publish `Rest`.
-            *state = PerfState::Visible {
-                capture_lease,
-                settle: SettlePhase::Quiet,
-                published,
-                control_sync: ControlSync::NeedsPublish,
-                counters,
-            };
         }
         (
             PerfState::Hidden { retained, mut counters },
@@ -377,18 +390,22 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
             let settle_due =
                 matches!(settle, SettlePhase::Armed { due_clock } if clock + 1e-6 >= due_clock);
             let control_dirty = control_sync == ControlSync::NeedsPublish;
+            let activity_dirty = control_sync == ControlSync::ActivityOnly;
             let immediate = matches!(published, PublishedView::None) || control_dirty || trigger_fired;
-            let should_publish =
-                immediate || ((has_new_win || has_new_proc) && interval_ok) || settle_due;
+            let should_publish = immediate
+                || activity_dirty
+                || ((has_new_win || has_new_proc) && interval_ok)
+                || settle_due;
 
             if should_publish {
                 // Only bump `window.revision` when actual frame/control data changed — never on an
-                // idle/rest settle transition alone, so JS keeps its existing SVG handles intact.
+                // idle/rest activity transition alone, so JS keeps its existing SVG handles intact.
                 let bump_win_rev = immediate || has_new_win;
                 let next_win_rev =
                     if bump_win_rev { counters.win_rev.wrapping_add(1) } else { counters.win_rev };
-                let only_settle = settle_due && !immediate && !has_new_win && !has_new_proc;
-                let self_only_draw = !app_changed && !has_new_win;
+                let only_settle =
+                    settle_due && !immediate && !activity_dirty && !has_new_win && !has_new_proc;
+                let self_only_draw = (!app_changed || self_image_only) && !has_new_win;
                 fx.push(Effect::Publish {
                     next_win_rev,
                     has_new_win,
@@ -411,7 +428,7 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
             };
         }
         (
-            PerfState::Visible { capture_lease, mut counters, .. },
+            PerfState::Visible { capture_lease, settle: prev_settle, mut counters, .. },
             Event::Published {
                 snapshot,
                 now,
@@ -446,9 +463,16 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
                     PerfActivity::Idle => false,
                 };
             let settle = if needs_settle {
-                let due_clock = clock + IDLE_SETTLE_SECS;
-                fx.push(Effect::WakeAt(due_clock));
-                SettlePhase::Armed { due_clock }
+                match prev_settle {
+                    SettlePhase::Armed { due_clock } if due_clock > clock + 1e-6 => {
+                        SettlePhase::Armed { due_clock }
+                    }
+                    _ => {
+                        let due_clock = clock + IDLE_SETTLE_SECS;
+                        fx.push(Effect::WakeAt(due_clock));
+                        SettlePhase::Armed { due_clock }
+                    }
+                }
             } else {
                 SettlePhase::Quiet
             };
@@ -481,4 +505,3 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
     }
     fx
 }
-

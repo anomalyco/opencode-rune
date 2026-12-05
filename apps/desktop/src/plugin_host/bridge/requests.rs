@@ -97,7 +97,17 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             let Some(active) = app.active_session_id().map(str::to_owned) else { return };
             let session = session.unwrap_or(active);
             let Some(key) = validated_panel_key(app, plugin, &panel, instance.as_deref()) else { return };
-            if app.tab_state(&session, &key) == 3 {
+            let covered_by_new_tab = app
+                .kernel
+                .slots
+                .get(&crate::panels::SIDE)
+                .sessions
+                .get(&session)
+                .is_some_and(|st| {
+                    let p = crate::panels::tabs::session_tab_pane(&st.tab_state.tabs, &key);
+                    crate::panels::state::shown_new_tab(app, &session, p, Some(&key)).is_some()
+                });
+            if app.tab_state(&session, &key) == 3 && !covered_by_new_tab {
                 app.close_side_tab(&key, tx);
             } else {
                 crate::panels::open_side_tab_for_session(app, &session, &key, pane.map(resolved_session_pane), false, false);
@@ -111,6 +121,9 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             let Some(key) = validated_panel_key(app, plugin, &panel, None) else { return };
             // Own panels only: a plugin may never force another plugin's panel into compact mode.
             if !crate::panels::split_panel_key(&key).is_some_and(|(owner, _)| owner == plugin.as_ref()) {
+                return;
+            }
+            if compact && !crate::panels::width::is_panel_compact_eligible(app, &sid, &key) {
                 return;
             }
             crate::panels::width::set_panel_compact(app, &sid, &key, compact);

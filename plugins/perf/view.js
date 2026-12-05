@@ -1,8 +1,8 @@
 // Adaptive Anomaly (`oc-2`) live performance monitor layouts for `plugins/perf/`:
 //   1. Bottom · Full  — Clean 3-column instrument deck (Frame time | Stages | Memory)
-//   2. Bottom · Tape  — Chromeless 46 pt horizontal 0-8 ms dot-matrix seismograph card
+//   2. Bottom · Tape  — Chromeless 46 pt horizontal 0-8 ms seismograph card
 //   3. Right  · Full  — Stacked vertical column (Frame time -> Stages -> Memory)
-//   4. Right  · Tape  — Chromeless 52 pt full-height vertical 0-8 ms dot-matrix strip
+//   4. Right  · Tape  — Chromeless 52 pt full-height vertical 0-8 ms strip
 //
 // Strict `anomaly-design` discipline:
 //   - Inter sentence-case typography with `tabular: true` (zero ALL-CAPS mono chrome).
@@ -305,26 +305,6 @@ function fmtCachePct(counts, integerOnly) {
     };
 }
 
-function combinedCacheSummary(caches, integerOnly) {
-    if (!caches) return { text: "—", cold: false };
-    const list = [caches.memo, caches.paint, caches.app];
-    let hits = 0;
-    let misses = 0;
-    for (let i = 0; i < list.length; i++) {
-        const c = list[i];
-        if (!c) continue;
-        hits += c.hits || 0;
-        misses += c.misses || 0;
-    }
-    const total = hits + misses;
-    if (total <= 0) return { text: "—", cold: false };
-    const pct = Math.max(0, Math.min(100, (hits / total) * 100));
-    return {
-        text: integerOnly ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`,
-        cold: total >= 50 && pct < 85,
-    };
-}
-
 // Strict culprit attribution: reads `dominantBreachStage` strictly, NEVER invents a composite
 // label like `"Text · Runtime"` and NEVER falls back to highlighting a mean stage on breach when
 // `dominantBreachStage` is absent.
@@ -497,16 +477,22 @@ function buildCopyReport(snap) {
         lines.push("process: waiting");
     } else {
         const s = mem.latest;
-        const rss = fmtMb(s.residentBytes ?? s.footprintBytes, false);
+        const primaryLabel = s.residentBytes != null ? "rss" : "footprint";
+        const primaryVal = fmtMb(s.residentBytes ?? s.footprintBytes, false);
         const peak = fmtMb(s.residentPeakBytes ?? s.footprintPeakBytes, false);
         const heap = fmtMb(s.heapLiveBytes, false);
         const sec = secondaryMemoryCounter(s);
-        const secPart = `${sec.label.toLowerCase()} ${fmtMb(sec.bytes, false)}`;
+        const secPart =
+            s.residentBytes != null || sec.label !== "Footprint"
+                ? `${sec.label.toLowerCase()} ${fmtMb(sec.bytes, false)}`
+                : null;
         const slope =
             mem.slopeMbS !== null
                 ? `${mem.slopeMbS >= 0 ? "+" : ""}${mem.slopeMbS.toFixed(2)} MB/s`
                 : "n/a";
-        const parts = [`rss ${rss}`, `heap ${heap}`, secPart, `peak ${peak}`, `slope ${slope}`];
+        const parts = [`${primaryLabel} ${primaryVal}`, `heap ${heap}`];
+        if (secPart) parts.push(secPart);
+        parts.push(`peak ${peak}`, `slope ${slope}`);
         if (mem.restDropMb !== null) {
             parts.push(`rest ${mem.restDropMb > 0 ? "-" : "+"}${Math.abs(mem.restDropMb)} MB`);
         }
@@ -801,6 +787,10 @@ function renderStageSection(env, snap, dark, ringSize, showInlineCaches, keyPref
     const mode = env.stageMode.Get() === "spike" ? "spike" : "avg";
     const data = resolveStageData(w, mode);
     const attr = breachAttribution(w);
+    const activeCulpritKey =
+        mode === "spike" && attr.isBreach && data.available && data.slices.length > 0 && data.slices[0].ms > 0
+            ? data.slices[0].key
+            : attr.groupKey;
     const ramp = dark ? charts.STAGE_RAMPS.dark : charts.STAGE_RAMPS.light;
     const themeTag = dark ? "d" : "l";
 
@@ -808,8 +798,8 @@ function renderStageSection(env, snap, dark, ringSize, showInlineCaches, keyPref
     const sw = rs >= 78 ? 7.5 : 6.5;
     const ringId = env.cache.get(
         `${keyPrefix}-ring`,
-        `${w.revision}:${mode}:${rs}:${themeTag}:${attr.groupKey || "none"}:${data.available ? 1 : 0}`,
-        () => charts.buildStageRingSvg(data.slices, rs, sw, dark, attr.groupKey)
+        `${w.revision}:${mode}:${rs}:${themeTag}:${activeCulpritKey || "none"}:${data.available ? 1 : 0}`,
+        () => charts.buildStageRingSvg(data.slices, rs, sw, dark, activeCulpritKey)
     );
 
     const headerRow = ui.row(
@@ -871,7 +861,7 @@ function renderStageSection(env, snap, dark, ringSize, showInlineCaches, keyPref
         ? ui.col(
               { key: `${keyPrefix}-rows`, grow: 1, minW: 0, gap: 3, justify: "center" },
               data.slices.map((sl) => {
-                  const isCulprit = !!(attr.groupKey && sl.key === attr.groupKey);
+                  const isCulprit = !!(activeCulpritKey && sl.key === activeCulpritKey);
                   const swatch = isCulprit
                       ? vermilionHex(dark)
                       : ui.hex((ramp[sl.rampIndex] || "#8f8f8f") + "ff");
