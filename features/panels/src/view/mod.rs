@@ -112,7 +112,7 @@ pub fn side_region<H: PanelsHost + 'static>(
     let on_session = host.active_session_id().is_some() && !host.settings_open();
     let col_open = on_session && side_open(host);
     let shown = col_open || cx.layout_size("side-region").is_some_and(|[sw, _]| sw > 0.5);
-    let w = if shown { side_width(host, laid_w) } else { 0.0 };
+    let w = side_width(host, laid_w);
     let scale = cx.env().scale;
     let chrome = host.panel_chrome();
     let inputs = (
