@@ -110,21 +110,29 @@ mcp.add = function (ctx, Browser, Layout) {
     // pages is open (every turn would start it for the many that never open one).
     const used = new Set();
     const busy = new Set();
-    const Sessions = ctx.GetService("Sessions");
-    Sessions.Changed.Connect((session) => {
-        if (!used.has(session.id)) {
+    let watchingSessions = false;
+    function ensureSessionWatch() {
+        if (watchingSessions) {
             return;
         }
-        const started = session.busy && !busy.has(session.id);
-        if (session.busy) {
-            busy.add(session.id);
-        } else {
-            busy.delete(session.id);
-        }
-        if (started && Browser.Tabs(session.id).length === 0) {
-            Browser.Prepare(30);
-        }
-    });
+        watchingSessions = true;
+        // Host signals register lazily on first getter read (`services/mod.rs`), so defer
+        // reading `Sessions.Changed` until an agent actually invokes a browser tool.
+        ctx.GetService("Sessions").Changed.Connect((session) => {
+            if (!used.has(session.id)) {
+                return;
+            }
+            const started = session.busy && !busy.has(session.id);
+            if (session.busy) {
+                busy.add(session.id);
+            } else {
+                busy.delete(session.id);
+            }
+            if (started && Browser.Tabs(session.id).length === 0) {
+                Browser.Prepare(30);
+            }
+        });
+    }
 
     function checkEngine() {
         if (!Browser.Available()) {
@@ -239,6 +247,7 @@ mcp.add = function (ctx, Browser, Layout) {
             call(args, context) {
                 used.add(context.sessionId);
                 busy.add(context.sessionId);
+                ensureSessionWatch();
                 return call(args, context.sessionId);
             },
         };
