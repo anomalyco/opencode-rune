@@ -196,6 +196,7 @@ impl App {
             self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
             if queue {
                 // Sent in place, the reader stays where they are.
+                tx.animated();
                 if session_view::TimelineHost::smooth_timeline(self) && !stay_in_place {
                     tx.follow_edge();
                 }

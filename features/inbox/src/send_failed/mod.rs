@@ -165,6 +165,12 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
         let _ = (id, result);
     }
 
+    /// Whether `session` currently has a live run under way (`App::busy`).
+    fn is_session_busy(&self, session: &str) -> bool {
+        let _ = session;
+        false
+    }
+
     /// Whether `session`'s queue state machine currently has a rewrite/mutation in flight.
     /// While true, [`pump_outbox`] waits before sending another prompt for `session` so new
     /// admissions cannot race with an active `rewrite_queue`.
