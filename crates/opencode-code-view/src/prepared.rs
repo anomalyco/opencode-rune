@@ -389,6 +389,7 @@ impl PreparedDiffDoc {
     ) -> bool {
         current.mode == diff_mode
             && current.expand_mode == expand_mode
+            && self.only == current.only
             && self.files.len() == current.files.len()
             && self.files.len() == current.sole_sides.len()
             && self.files.iter().zip(&current.sole_sides).all(|(a, &sole)| a.sole == sole)

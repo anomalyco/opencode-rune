@@ -195,10 +195,15 @@ fn event_matches_active(host: &dyn ReviewHost, data: &Value) -> bool {
     let Some(cur_dir) = host.session_directory(active_sid).filter(|d| !d.is_empty()) else { return true };
     let event_dir = data["eventLocation"]["directory"]
         .as_str()
-        .or_else(|| data["directory"].as_str())
         .filter(|d| !d.is_empty())
+        .or_else(|| data["directory"].as_str().filter(|d| !d.is_empty()))
         .or_else(|| event_sid.and_then(|sid| host.session_directory(sid)).filter(|d| !d.is_empty()));
-    event_dir.is_none_or(|ed| same_directory(ed, cur_dir))
+    event_dir.is_none_or(|ed| {
+        related_directory(ed, cur_dir)
+            || host
+                .session_project_root(active_sid)
+                .is_some_and(|root| !root.is_empty() && related_directory(ed, &root))
+    })
 }
 
 /// Prefetches `/api/vcs` for `directory` without blocking diff loads, matching Desktop's
@@ -749,6 +754,6 @@ pub fn sync_narrow_wrap(host: &mut dyn ReviewHost) {
     }
 }
 
-fn same_directory(a: &str, b: &str) -> bool {
-    opencode_kit::path::contains(a, b) && opencode_kit::path::contains(b, a)
+fn related_directory(a: &str, b: &str) -> bool {
+    opencode_kit::path::contains(a, b) || opencode_kit::path::contains(b, a)
 }
