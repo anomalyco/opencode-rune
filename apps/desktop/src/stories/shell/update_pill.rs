@@ -22,27 +22,23 @@ const KNOBS: &[rune_knobs::Group] = &[titlebar_pill::GROUP];
 const VARIANTS: &[(&str, usize)] = &[("Ready", 0), ("Installing", 1)];
 
 const KEYS: &[Trigger] = &[
-    replay(|s, _| reset(s)),
+    replay(|s, play| remount(s, play)),
     Trigger { key: 'h', label: "Hover the sidebar's", run: |s, play| enter(s, SIDE, play) },
     Trigger { key: 't', label: "Hover the titlebar's", run: |s, play| enter(s, TOP, play) },
     Trigger { key: 'l', label: "Leave", run: leave },
     Trigger { key: 'c', label: "Hold it down", run: charge },
     Trigger { key: 'b', label: "Let go: install", run: let_go },
-    Trigger { key: 'a', label: "Arrive again", run: |s, _| arrive_again(s) },
+    Trigger { key: 'a', label: "Arrive again", run: |s, play| { *s.fixture_run.variant = 0; remount(s, play); } },
     Trigger { key: 'x', label: "Finish installing", run: |s, _| *s.fixture_run.variant = 0 },
 ];
 
-/// Both pills mount afresh, so a replay plays their arrival too.
-fn reset(s: &mut App) {
+/// Both pills mount afresh, preserving the selected variant so Installing stays Installing.
+fn remount(s: &mut App, tx: &mut Tx) {
     s.plugins.titlebar_hover = None;
-    arrive_again(s);
-}
-
-fn arrive_again(s: &mut App) {
     for key in [SIDE, TOP] {
         s.plugins.titlebar_ignition.entry(key).or_default().rearrive();
     }
-    *s.fixture_run.variant = 0;
+    tx.instant();
 }
 
 fn enter(s: &mut App, key: &'static str, play: &mut Play<App>) {
@@ -77,7 +73,7 @@ fn busy(s: &App) -> bool {
 
 fn pill(s: &App, p: &Pal, key: &'static str, vertical: bool) -> El {
     let pill = Pill { key, label: "Update".into(), title: Some("Restart to update".into()), icon: &DOWNLOAD, busy: busy(s) };
-    titlebar_pill::view(s, p, vertical, pill, Some(install))
+    titlebar_pill::view(s, p, vertical, pill, Some(install)).enter_in_instant()
 }
 
 /// A titlebar strip with the pill 12 before its end, over a sidebar's foot with the pill 8 in.

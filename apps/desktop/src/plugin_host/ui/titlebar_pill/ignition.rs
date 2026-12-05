@@ -126,12 +126,11 @@ impl Ignition {
     pub fn turn(&mut self, busy: bool, reduced: bool, tx: &mut Tx) {
         let now = tx.clock();
         if reduced {
+            self.origin = now;
+            self.elapsed.set(0.0);
             self.busy = busy;
-            if busy {
-                self.busy_at = Some(now - 1.0);
-            } else {
-                self.idle_at = Some(now - 1.0);
-            }
+            self.busy_at = busy.then_some(now - 1.0);
+            self.idle_at = None;
             self.until = 0.0;
             return;
         }
