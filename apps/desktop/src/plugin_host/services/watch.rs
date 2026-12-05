@@ -275,7 +275,17 @@ pub fn fire_watched(app: &App, i: usize, vm: u64) -> bool {
         return false;
     }
     let mut fired = false;
-    for (name, payload) in to_fire {
+    for (idx, (name, mut payload)) in to_fire.into_iter().enumerate() {
+        // Re-observe plain signals after an earlier synchronous handler ran in the same pass,
+        // so a mutation such as `a.Changed` calling `b.Set(2)` delivers the fresh value once.
+        if idx > 0
+            && let Some(ver) = observe_version(app, &half.id, &name)
+        {
+            let stale = update_seen(&mut half.seen.borrow_mut(), &name, ver);
+            if stale {
+                payload = observe_payload(app, &half.id, &name);
+            }
+        }
         fired |= super::super::fire_named(app, i, &name, payload);
     }
     fired

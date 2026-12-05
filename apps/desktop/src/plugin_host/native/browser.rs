@@ -421,11 +421,13 @@ fn not_running(status: &EngineStatus) -> String {
     }
 }
 
-/// The contract's `BrowserEngine` for the engine's status.
+/// The contract's `BrowserEngine` state label derived from one `EngineStatus` snapshot.
 #[cfg(not(target_arch = "wasm32"))]
-fn engine_state(app: &App) -> &'static str {
-    match app.workspace_panes.browser.host.status() {
-        _ if app.use_mock_browser() => "ready",
+fn engine_state_of(mock: bool, status: &EngineStatus) -> &'static str {
+    if mock {
+        return "ready";
+    }
+    match status {
         EngineStatus::Unsupported => "unsupported",
         EngineStatus::NotInstalled => "missing",
         EngineStatus::Downloading { .. } => "downloading",
@@ -438,12 +440,21 @@ fn engine_state(app: &App) -> &'static str {
     }
 }
 
+/// The contract's `BrowserEngine` for the engine's status.
+#[cfg(not(target_arch = "wasm32"))]
+fn engine_state(app: &App) -> &'static str {
+    let status = app.workspace_panes.browser.host.status();
+    engine_state_of(app.use_mock_browser(), &status)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn engine(app: &App) -> (&'static str, Option<String>) {
-    let state = engine_state(app);
-    let detail = if app.use_mock_browser() {
+    let mock = app.use_mock_browser();
+    let status = app.workspace_panes.browser.host.status();
+    let state = engine_state_of(mock, &status);
+    let detail = if mock {
         None
-    } else if let EngineStatus::Failed(f) = app.workspace_panes.browser.host.status() {
+    } else if let EngineStatus::Failed(f) = &status {
         Some(crate::browser::view::fault_text(&f.fault))
     } else {
         None
@@ -603,11 +614,7 @@ pub fn pages(app: &App, include_find: bool) -> Vec<(String, u64)> {
         })
         // The built-in plugin also hears "" when the engine's state (`Browser.Engine().state`)
         // moves, so its MCP tools follow the start-up index read without polling.
-        .chain(include_find.then(|| {
-            let mut h = std::hash::DefaultHasher::new();
-            engine_state(app).hash(&mut h);
-            (String::new(), h.finish())
-        }))
+        .chain(include_find.then(|| engine_state_hash(app).map(|h| (String::new(), h))).flatten())
         .collect()
 }
 

@@ -115,7 +115,6 @@ mcp.add = function (ctx, Browser, Layout) {
         if (watchingSessions) {
             return;
         }
-        watchingSessions = true;
         // Host signals register lazily on first getter read (`services/mod.rs`), so defer
         // reading `Sessions.Changed` until an agent actually invokes a browser tool.
         ctx.GetService("Sessions").Changed.Connect((session) => {
@@ -132,6 +131,7 @@ mcp.add = function (ctx, Browser, Layout) {
                 Browser.Prepare(30);
             }
         });
+        watchingSessions = true;
     }
 
     function checkEngine() {
@@ -246,7 +246,13 @@ mcp.add = function (ctx, Browser, Layout) {
             inputSchema,
             call(args, context) {
                 used.add(context.sessionId);
-                busy.add(context.sessionId);
+                const sessions = ctx.GetService("Sessions");
+                const current = typeof sessions.Get === "function" ? sessions.Get(context.sessionId) : null;
+                if (current == null || current.busy) {
+                    busy.add(context.sessionId);
+                } else {
+                    busy.delete(context.sessionId);
+                }
                 ensureSessionWatch();
                 return call(args, context.sessionId);
             },
