@@ -152,6 +152,8 @@ impl RowSpec {
                             (copied, wrap, math_gen, pictures, footer, chips, own, (code, videos)),
                         );
                         return rune::memo(self.key.clone(), ver, || {
+                            #[cfg(feature = "frame-profile")]
+                            let _profile = crate::profile::scope("markdown_build");
                             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                             if has_math {
                                 return rune_kit::math::collect(&self.key, || {

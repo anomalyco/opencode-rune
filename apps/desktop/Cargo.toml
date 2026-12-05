@@ -31,7 +31,7 @@ browser-faults = ["browser-pane/faults"]
 # JS heap and SQLite's (procwatch `alloc-sites`).
 alloc-sites = ["procwatch/alloc-sites", "rune/alloc-sites"]
 # Per-frame stage timings for a live window, written to RUNE_FRAME_LOG (a diagnostic build).
-frame-profile = ["rune/frame-profile"]
+frame-profile = ["rune/frame-profile", "session-view/frame-profile"]
 # The ⌘⇧K tuning layer.
 knobs = ["rune-knobs/panel"]
 

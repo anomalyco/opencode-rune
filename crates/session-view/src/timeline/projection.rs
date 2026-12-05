@@ -261,6 +261,8 @@ thread_local! {
 
 /// Transcript `t`'s rows: kept while what they read holds, projected only where it doesn't.
 pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
+    #[cfg(feature = "frame-profile")]
+    let _profile = crate::profile::scope("projection");
     let whole = |s: &S| {
         let inp = Inputs::read(s, t);
         let out = span::project(s, t, &inp, 0..inp.shown, true);

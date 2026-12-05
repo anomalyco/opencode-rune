@@ -32,6 +32,8 @@ pub mod knobs;
 pub mod line_reveal;
 pub mod pickers;
 pub mod popover;
+#[cfg(feature = "frame-profile")]
+pub mod profile;
 pub mod question_row;
 pub mod recall;
 pub mod returning;

@@ -519,6 +519,8 @@ impl crate::App {
     }
 
     pub fn open_page(&mut self, id: &str, tx: &mut rune::Tx) {
+        #[cfg(feature = "frame-profile")]
+        let _profile = crate::tab_profile::scope("open_page");
         if self.queue.starts.has(id) { return; }
         let Some(pages) = &self.pages.pool else { return };
         let ready = pages.peek(id);
@@ -661,6 +663,8 @@ impl crate::App {
     }
 
     pub fn poll_pages(&mut self, tx: &mut rune::Tx) -> bool {
+        #[cfg(feature = "frame-profile")]
+        let _profile = crate::tab_profile::scope("poll_pages");
         let (current_epoch, results): (u64, Vec<_>) = self.pages.pool.as_ref().map(|p| (p.epoch(), p.results.try_iter().collect())).unwrap_or_default();
         let mut changed = self.read_shown_session(tx);
         for (epoch, result) in results {
