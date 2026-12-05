@@ -439,8 +439,8 @@ pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource, adopted: bool) ->
         Ticket::Ready { .. } => ("ready", None),
         Ticket::Failed { error, .. } => ("error", Some(error.as_str())),
     };
-    let Some((generation, payload_generation, has_items)) =
-        r.ticket.body().map(|b| (b.generation, b.payload_generation, b.has_items))
+    let Some((generation, payload_generation, has_items, items_dropped)) =
+        r.ticket.body().map(|b| (b.generation, b.payload_generation, b.has_items, b.has_items && b.items.is_none()))
     else {
         let out = record(ctx, 5, |o| {
             o.str("status", status);
@@ -452,33 +452,36 @@ pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource, adopted: bool) ->
         ctx.obj_set(out, k, empty);
         return Ok(out);
     };
+    let vm_id = ctx.vm_id();
+    let hit = matches!(
+        &r.value,
+        Some((pg, text, decoded))
+            if *pg == payload_generation
+                && decoded.vm_id() == vm_id
+                && text.as_ref().is_none_or(|t| t.vm_id() == vm_id)
+    );
+    // Another VM already pinned and dropped `body.items` (e.g. tentative hot-reload VM calling
+    // `Server.Resource` during setup): report loading without allocating `out` or clobbering `r.value`.
+    if !hit && items_dropped {
+        return Ok(record(ctx, 3, |o| {
+            o.str("status", "loading");
+            o.int("generation", 0);
+            o.str("text", "");
+        }));
+    }
     let out = record(ctx, 5, |o| {
         o.str("status", status);
         o.opt_str("error", error);
         o.int("generation", generation);
     });
-    let vm_id = ctx.vm_id();
     let (text_val, decoded_val) = match &r.value {
-        Some((pg, text, decoded))
-            if *pg == payload_generation
-                && decoded.vm_id() == vm_id
-                && text.as_ref().is_none_or(|t| t.vm_id() == vm_id) =>
-        {
+        Some((_, text, decoded)) if hit => {
             (text.as_ref().map_or(Val::UNDEFINED, |t| t.val(ctx)), decoded.val(ctx))
         }
         _ => {
             let Some(body) = r.ticket.body() else {
                 return Ok(out);
             };
-            // Another VM already pinned and dropped `body.items` (e.g. tentative hot-reload VM
-            // calling `Server.Resource` during setup): report loading without clobbering `r.value`.
-            if body.has_items && body.items.is_none() {
-                return Ok(record(ctx, 3, |o| {
-                    o.str("status", "loading");
-                    o.int("generation", 0);
-                    o.str("text", "");
-                }));
-            }
             let (tv, text_pin) = if body.has_items {
                 (Val::UNDEFINED, None)
             } else {

@@ -100,15 +100,19 @@ fn keep_panel_answer(key: &str, plugins: &[crate::plugin_host::Plugin], keep: &d
 pub struct PluginHostFeature;
 
 impl PluginHostFeature {
-    /// Lightweight, non-STW plugin cache pruning safe to run during both the 30-second active
-    /// sweep and full idle rest. Leaves JS GC, VM dormancy, and `session_sweep` clearing to full
-    /// rest. Returns `true` when any memo, resource, or surface entry was evicted.
-    pub(crate) fn prune_caches(s: &mut App, keep: &dyn Fn(&str) -> bool) -> bool {
+    /// Lightweight, non-STW plugin cache pruning shared by the 30-second active sweep
+    /// (`full_rest == false`) and full idle rest (`full_rest == true`). Only `full_rest` trims
+    /// source-keyed plugin images or wipes `> 256` `slot:session.message.*` surface entries;
+    /// JS GC, VM dormancy, and `session_sweep` clearing remain in `plugin_host.rest`. Returns
+    /// `true` when any memo, resource, or surface entry was evicted.
+    pub(crate) fn prune_caches(s: &mut App, keep: &dyn Fn(&str) -> bool, full_rest: bool) -> bool {
         if !s.popup.is_open() {
             crate::popup::context::clear_message_menu_snapshot(s);
         }
         let plugins = rune::Tracked::untracked(&s.plugins);
-        plugins.shared.images.borrow_mut().rest();
+        if full_rest {
+            plugins.shared.images.borrow_mut().rest();
+        }
         let mut pruned = false;
         {
             let mut last_usage = plugins.last_usage.borrow_mut();
@@ -179,7 +183,7 @@ impl PluginHostFeature {
             let mut reads = p.half.reads.borrow_mut();
             let reads_before = reads.len();
             reads.retain(|key, _| keep_surface(key));
-            if reads.len() > 256 {
+            if full_rest && reads.len() > 256 {
                 reads.retain(|key, _| !key.starts_with("slot:session.message."));
             }
             pruned |= reads.len() != reads_before;
@@ -187,7 +191,7 @@ impl PluginHostFeature {
             let mut failed = p.half.failed.borrow_mut();
             let failed_before = failed.len();
             failed.retain(|key| keep_surface(key));
-            if failed.len() > 256 {
+            if full_rest && failed.len() > 256 {
                 failed.retain(|key| !key.starts_with("slot:session.message."));
             }
             pruned |= failed.len() != failed_before;
@@ -195,7 +199,7 @@ impl PluginHostFeature {
             let mut empty = p.half.empty.borrow_mut();
             let before = empty.len();
             empty.retain(|key| keep_surface(key));
-            if empty.len() > 256 {
+            if full_rest && empty.len() > 256 {
                 empty.retain(|key| !key.starts_with("slot:session.message."));
             }
             if empty.len() != before {
@@ -323,7 +327,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 .above("plugin.tooltip"),
         );
         builder.add_rest("plugin_host.rest", |s, keep| {
-            let _ = Self::prune_caches(s, keep);
+            let _ = Self::prune_caches(s, keep, true);
             rune::Tracked::untracked(&s.plugins).session_sweep.borrow_mut().clear();
             if s.tabs.is_empty() && matches!(&*s.route, crate::Route::Home) {
                 dormant::sleep_unused(s);

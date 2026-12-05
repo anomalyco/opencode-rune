@@ -253,7 +253,7 @@ fn sweep_all(s: &mut App, full_rest: bool) {
         }
         false
     } else {
-        crate::plugin_host::PluginHostFeature::prune_caches(s, &|id| all_kept_ids.contains(id))
+        crate::plugin_host::PluginHostFeature::prune_caches(s, &|id| all_kept_ids.contains(id), false)
     };
 
     #[cfg(not(target_arch = "wasm32"))]
