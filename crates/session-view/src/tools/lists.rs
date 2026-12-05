@@ -246,7 +246,7 @@ pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// skills one after another, each name shimmering while it loads; "Skill" until its name is known.
 fn shared_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, session: &str, calls: &[Call]) -> Option<El> {
     let first = calls.first()?;
-    let id = first.metadata["sourceCallID"].as_str()?;
+    let id = first.metadata["sourceCallID"].as_str().filter(|s| !s.is_empty())?;
     calls
         .iter()
         .all(|c| c.metadata["fromExecute"].as_bool() == Some(true) && c.metadata["sourceCallID"].as_str() == Some(id))

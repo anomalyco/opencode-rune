@@ -34,14 +34,14 @@ pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).
 /// the timeline cuts to its end, where the message already stands.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     if s.ends().at_end(session) {
-        // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover) and
-        // opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
-        tx.animated();
-        tx.motion(opencode_ui::roll::SLIDE);
-        tx.follow_edge();
-        if s.smooth_timeline() {
+        if s.smooth_timeline() && !s.reduced_motion() {
+            // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
+            // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
+            tx.animated();
             tx.unclipped_flights();
         }
+        tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
         let gate = s.working_state().fades.launch(local);
         tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     } else {
@@ -57,12 +57,12 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
 /// Like [`land`], but keeps a scrolled-up timeline where it is instead of jumping to the end.
 pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     if s.ends().at_end(session) {
-        tx.animated();
-        tx.motion(opencode_ui::roll::SLIDE);
-        tx.follow_edge();
-        if s.smooth_timeline() {
+        if s.smooth_timeline() && !s.reduced_motion() {
+            tx.animated();
             tx.unclipped_flights();
         }
+        tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
         let gate = s.working_state().fades.launch(local);
         tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     }
