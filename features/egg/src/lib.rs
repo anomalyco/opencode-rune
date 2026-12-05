@@ -329,7 +329,8 @@ pub fn poll(s: &mut dyn EggHost, now: f64, tx: &mut Tx) -> bool {
     if s.egg().off_screen { return false; }
     drive(s, tx);
     if s.egg().live.is_none() { return false; }
-    let Some(live) = s.egg_mut().live.as_deref_mut() else { return false };
+    let egg = s.egg_mut();
+    let Some(live) = egg.live.as_deref_mut() else { return false };
     let page = live.page;
     let state = live.state;
     let geo = live.geo.get();
