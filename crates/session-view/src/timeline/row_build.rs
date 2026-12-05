@@ -53,13 +53,11 @@ impl RowSpec {
     ) -> El {
         let message = t.messages[mi].id();
         let prompt = prompt_dir(t, mi);
-        let body = s
-            .line_hold()
-            .paced(&t.session, message, part)
-            .filter(|&n| body.is_char_boundary(n))
-            .map_or(body, |n| &body[..n]);
+        let paced = s.line_hold().paced(&t.session, message, part);
+        let body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
+        let reveal = if live || paced.is_some() { fade } else { 0.0 };
         let trim_bottom = rhythm::prose_bottom_trim(body);
-        let md_el = super::markdown_view_find(s, p, &self.key, body, fade, live, Some(message), prompt);
+        let md_el = super::markdown_view_find(s, p, &self.key, body, reveal, live, Some(message), prompt);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
         let words = col().w_full().pt(pt).child(md_el);
         let row = self.wrap(s, words);
@@ -141,11 +139,12 @@ impl RowSpec {
                                 s.active_session_id().and_then(|id| s.session_directory(id)),
                             )
                         });
+                        let reveal = if *live || line.1.is_some() { fade } else { 0.0 };
                         let ver = (
                             cx.base,
                             body.as_str(),
                             [*live, ui_on],
-                            [pt.to_bits(), fade.to_bits()],
+                            [pt.to_bits(), reveal.to_bits()],
                             dw,
                             s.diagrams().hidden_in(body),
                             line,
@@ -155,10 +154,10 @@ impl RowSpec {
                             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                             if has_math {
                                 return rune_kit::math::collect(&self.key, || {
-                                    self.text_row(s, p, t, *message, *part, body, fade, *live, *pt, footer)
+                                    self.text_row(s, p, t, *message, *part, body, reveal, *live, *pt, footer)
                                 });
                             }
-                            self.text_row(s, p, t, *message, *part, body, fade, *live, *pt, footer)
+                            self.text_row(s, p, t, *message, *part, body, reveal, *live, *pt, footer)
                         });
                     }
                 }

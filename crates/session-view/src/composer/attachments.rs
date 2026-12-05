@@ -90,23 +90,28 @@ pub fn is_rich_text_paste(content: &ClipboardContent) -> bool {
 }
 
 /// Pastes files or an image from the clipboard into the host's composer attachments.
-pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, _: &mut Tx) -> bool {
+pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, tx: &mut Tx) -> bool {
     // Word, Excel and other Office apps add RTF and a rendered image beside the text; let the
     // text field paste the text instead of attaching the rendered image (`opencode#68197`).
     if is_rich_text_paste(content) {
         return false;
     }
     if !content.files().is_empty() && s.composer_paste_files(content.files()) {
+        tx.follow_edge();
         return true;
     }
     let Some(img) = content.image() else { return false };
     let n = s.composer_attachments().len() + 1;
-    s.composer_paste_attachment(Attachment {
+    let pasted = s.composer_paste_attachment(Attachment {
         mime: "image/png".into(),
         name: format!("pasted-image-{n}.png"),
         bytes: img.png().into(),
         media: None,
-    })
+    });
+    if pasted {
+        tx.follow_edge();
+    }
+    pasted
 }
 
 /// Deduplicating push helper for a host's `Vec<Attachment>`; returns `true` if inserted.
@@ -260,6 +265,7 @@ pub fn remove_button<S: 'static>(
         .group_opacity(if crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
+            tx.follow_edge();
             on(s);
         })
         .child(icon(&ic::XMARK_SMALL, 12.0).color(p.icon_contrast))
