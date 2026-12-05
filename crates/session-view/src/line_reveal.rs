@@ -4,7 +4,7 @@
 //! (`cursor <= arrived`), Markdown-safe (never flashes unclosed `*`, `` ` ``, `[label](url`, or
 //! dangling block markers), strictly monotonic, and draining over 80 ms when a turn ends.
 
-use std::{cell::Cell, collections::{HashMap, HashSet}};
+use std::{cell::Cell, collections::{HashMap, HashSet, VecDeque}};
 
 use rune::Tx;
 
@@ -28,9 +28,10 @@ pub struct Hold {
     last_poll: Cell<f64>,
     /// Last armed `tx.wake_after` deadline on the app clock (deduplicates sub-frame polls).
     wake_due: Cell<Option<f64>>,
-    /// Keys that already completed a drip so switching tabs back to a live session never replays
-    /// an already-settled short preamble from 0.
+    /// Keys that already completed or displayed so switching tabs or starting a follow-up turn
+    /// never replays an already-settled reply from 0.
     seen: HashSet<PartKey>,
+    seen_order: VecDeque<PartKey>,
 }
 
 /// A caught-up turn has no timer work. Revisit it only when its inputs change; keep the
@@ -166,7 +167,20 @@ impl Drip {
     }
 }
 
+const SEEN_CAP: usize = 1024;
+
 impl Hold {
+    fn mark_seen(&mut self, key: PartKey) {
+        if self.seen.insert(key.clone()) {
+            if self.seen_order.len() >= SEEN_CAP
+                && let Some(oldest) = self.seen_order.pop_front()
+            {
+                self.seen.remove(&oldest);
+            }
+            self.seen_order.push_back(key);
+        }
+    }
+
     /// Bytes of part `part` of `message` in `session` revealed so far while Adaptive Drip runs.
     pub fn paced(&self, session: &str, message: &str, part: usize) -> Option<usize> {
         if self.drip.is_empty() {
@@ -210,20 +224,24 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         return false;
     };
     let live = s.is_session_live(sid);
-    if !live && s.line_hold().drip.is_empty() {
-        s.line_hold().wake_due.set(None);
-        return false;
-    }
     let reduced = s.reduced_motion();
     let stopped = s.is_session_stopped(sid);
     let instant = reduced || (!live && stopped);
     let version = s.transcript_version(sid);
+    let prior_len = match &s.line_hold().poll {
+        Poll::Current { session, len, .. } if session == sid => Some(*len),
+        _ => None,
+    };
     let prior = match &s.line_hold().poll {
         Poll::Current { session, version, live: l, instant: i, len } if session == sid && *l == live && *i == instant => Some((*version, *len)),
         _ => None,
     };
     if prior.is_some_and(|(v, _)| Some(v) == version) && s.line_hold().pending.is_empty() {
         s.line_hold().last_poll.set(now);
+        s.line_hold().wake_due.set(None);
+        return false;
+    }
+    if !live && s.line_hold().drip.is_empty() && version.is_none() {
         s.line_hold().wake_due.set(None);
         return false;
     }
@@ -243,11 +261,13 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         { 0 } else { from };
         let mut targets = std::mem::take(&mut hold.pending);
         if from == 0 { targets.clear(); }
-        // Only edited/new messages need discovery. A caught-up old part is revisited if its
-        // message changes; a part still dripping stays in `pending` until it catches up.
-        for (mi, m) in t.messages.iter().enumerate().skip(from).rev()
-            .take_while(|(_, m)| !matches!(**m, opencode_kit::model::Message::User { .. }))
-        {
+        // Only edited/new messages need discovery. Stop at any user prompt or `Idle` notice so a
+        // previous run's reply is never re-dripped while a follow-up prompt sits in `inboxes`.
+        let turn_boundary = |m: &opencode_kit::model::Message| {
+            matches!(m, opencode_kit::model::Message::User { .. })
+                || matches!(m, opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle)
+        };
+        for (mi, m) in t.messages.iter().enumerate().skip(from).rev().take_while(|(_, m)| !turn_boundary(m)) {
             let opencode_kit::model::Message::Assistant(a) = m else { continue };
             targets.extend(a.parts.iter().enumerate().filter_map(|(pi, p)| matches!(p, opencode_kit::model::Part::Text { .. }).then_some((mi, pi))));
         }
@@ -259,8 +279,12 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             if text.trim().is_empty() { continue; }
             let key = PartKey { session: sid.clone(), message: a.id.clone(), part: i };
             let existing = hold.drip.get(&sid).and_then(|s| s.get(&a.id)).is_some_and(|p| p.contains_key(&i));
-            if !live && !existing { continue; }
-            let already_seen = hold.seen.contains(&key);
+            if !live && !existing {
+                hold.mark_seen(key);
+                continue;
+            }
+            let settled_prior = a.completed.is_some() && prior_len.is_some_and(|prev| mi < prev);
+            let already_seen = hold.seen.contains(&key) || settled_prior;
             let d = hold.drip.entry(sid.clone()).or_default().entry(a.id.clone()).or_default().entry(i)
                 .or_insert_with(|| Drip::new(text.len(), live, already_seen, instant, now));
             // Skipped settled parts still experience the same per-frame dt on their next delta.
@@ -273,8 +297,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                 hold.pending.push((mi, i));
             }
             if d.shown >= d.last_len && d.last_len > 0 {
-                if hold.seen.len() > 256 { hold.seen.clear(); }
-                hold.seen.insert(key.clone());
+                hold.mark_seen(key);
             }
             live_keys.insert((mi, i));
         }
