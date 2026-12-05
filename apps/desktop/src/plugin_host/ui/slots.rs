@@ -53,7 +53,8 @@ pub fn window_slot(
 ) -> WindowSlotRender {
     let name = at.as_str();
     let found = find_slots(app, name);
-    if found.is_empty() {
+    // Avoid allocating `active_context` / `Data::Map` when every contributor is dormant (`f == None`).
+    if !found.iter().any(|(_, (_, f))| f.is_some()) {
         return WindowSlotRender { elements: Vec::new(), perf_rendered: false };
     }
     let (server, active_dir) = active_context(app);
@@ -64,6 +65,14 @@ pub fn window_slot(
         ("directory", opt_str(dir.as_deref())),
         ("sessionId", opt_str(sid)),
     ]);
+    // Preserve `1.x` `window.bottom` slot props (`active`, `compact`, `shown`) for existing plugins.
+    if at == SlotName::WindowBottom
+        && let Data::Map(m) = &mut props
+    {
+        m.insert("active".into(), Data::Bool(true));
+        m.insert("compact".into(), Data::Bool(false));
+        m.insert("shown".into(), Data::Bool(true));
+    }
     if let (Some([w, h]), Data::Map(m)) = (dims, &mut props) {
         if w.is_finite() && w > 0.0 {
             m.insert("width".into(), Data::Number(f64::from(w)));

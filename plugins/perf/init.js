@@ -20,6 +20,7 @@ function normalizeEdge(raw) {
 
 module.exports = plugin.defineWindow((ctx) => {
     const Diagnostics = ctx.GetService("Diagnostics");
+    const I18n = ctx.GetService("I18n");
     const Images = ctx.GetService("Images");
     const Store = ctx.GetService("Store");
     const System = ctx.GetService("System");
@@ -52,9 +53,9 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function applySeedIfAny() {
         if (seedApplied) return;
+        seedApplied = true;
         const seed = Diagnostics.Get("perf.seed");
         if (!seed || typeof seed !== "object") return;
-        seedApplied = true;
         edge = normalizeEdge(seed.edge) || "bottom";
         compact = seed.compact === true;
         stageMode = seed.stageMode === "spike" ? "spike" : "avg";
@@ -68,6 +69,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const env = {
         Diagnostics,
+        I18n,
         Images,
         System,
         Theme,

@@ -164,8 +164,9 @@ impl Default for WindowHandle {
 pub struct WindowPerf {
     handle: WindowHandle,
     state: PerfState,
-    /// Which global edge slot currently renders the live bundled `perf` plugin in this window.
-    display: Cell<SlotDisplay>,
+    /// Which global edge slot this window has open (retained across minimize/hide so Home rest
+    /// preserves the user's open monitor state while sampling and `ProcessLease` remain paused).
+    slot_open: Cell<SlotDisplay>,
     /// Owned strictly by the effect executor in lockstep with `CaptureLease::Live`.
     lease: Option<ProcessLease>,
     /// Consumed by the next [`poll`] when `lifecycle::poll` settled exclusively `perf` SVG images.
@@ -215,21 +216,37 @@ pub fn install(app: &mut App, handle: WindowHandle) {
     slot.handle = handle;
 }
 
-/// Immediately clears slot display, drops `ProcessLease`, and sets `FrameGate = false` when the
-/// window hides, minimizes, or closes (macOS `⌘W` hide, minimize, window close), or when the
-/// bundled `perf` plugin stops, reloads, sleeps, or errors.
-pub fn on_hide(app: &mut App) {
+fn pause_capture(slot: &mut WindowPerf) {
+    let fx = step(&mut slot.state, Event::Hide);
+    slot.self_image_only = false;
+    slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
+    slot.execute_basic_effects(fx, rune::time::now());
+}
+
+/// Immediately drops `ProcessLease` and sets `FrameGate = false` when the window hides or
+/// minimizes (macOS `⌘W` hide, minimize), **without** clearing `slot_open` so an open monitor
+/// survives a 10 s Home `App::on_rest` while minimized and resumes automatically on restore.
+pub fn on_visibility_hidden(app: &mut App) {
     let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
         return;
     };
     if matches!(slot.state, PerfState::Seeded { .. }) {
         return;
     }
-    slot.display.set(SlotDisplay::Hidden);
-    let fx = step(&mut slot.state, Event::Hide);
-    slot.self_image_only = false;
-    slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
-    slot.execute_basic_effects(fx, rune::time::now());
+    pause_capture(slot);
+}
+
+/// Immediately clears `slot_open`, drops `ProcessLease`, and sets `FrameGate = false` when the
+/// window closes or when the bundled `perf` plugin stops, reloads, sleeps, disables, or errors.
+pub fn on_close(app: &mut App) {
+    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
+        return;
+    };
+    if matches!(slot.state, PerfState::Seeded { .. }) {
+        return;
+    }
+    slot.slot_open.set(SlotDisplay::Hidden);
+    pause_capture(slot);
 }
 
 /// Commits this window's resolved [`SlotDisplay`] after rendering both `window.bottom` and
@@ -241,7 +258,7 @@ pub fn note_slot_display(app: &App, next: SlotDisplay) {
     let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
         return;
     };
-    let prev = slot.display.replace(next);
+    let prev = slot.slot_open.replace(next);
     if prev.is_visible() != next.is_visible()
         && let Some(wake) = &*app.waker
     {
@@ -258,23 +275,27 @@ pub fn note_self_image_decode(app: &mut App) {
     slot.self_image_only = true;
 }
 
-/// Returns whether the live bundled `perf` monitor is currently displayed in a visible global
-/// window slot (`window.bottom` or `window.right`) of `app`'s window.
-///
-/// Remains `true` across window blur so a visible second window keeps updating, and across Home,
-/// Draft, Automations, inline Settings, popped-out Settings, Sessions, and narrow windows once
-/// toggled on. Stops strictly on hide/minimize/close, fixture stage, hide action, or plugin stop.
-pub fn is_slot_displayed(app: &App) -> bool {
-    if !crate::plugin_host::services::app_meta::window_visible(app) {
-        return false;
-    }
+/// Returns whether the bundled `perf` monitor is currently toggled open in `app`'s window,
+/// even while the window is minimized/hidden (used by `dormant::busy` so 10 s Home rest does not
+/// put an open monitor's VM to sleep while minimized).
+pub fn is_slot_open(app: &App) -> bool {
     if app.fixture_run.stage.is_some() || !app.plugins.is_builtin_plugin("perf") {
         return false;
     }
     app.kernel
         .slots
         .try_untracked(&PERF)
-        .is_some_and(|slot| slot.display.get().is_visible())
+        .is_some_and(|slot| slot.slot_open.get().is_visible())
+}
+
+/// Returns whether the live bundled `perf` monitor is actively displayed in a visible global
+/// window slot (`window.bottom` or `window.right`) of `app`'s window.
+///
+/// Remains `true` across window blur so a visible second window keeps updating, and across Home,
+/// Draft, Automations, inline Settings, popped-out Settings, Sessions, and narrow windows once
+/// toggled on. Stops immediately on hide/minimize/close, fixture stage, hide action, or plugin stop.
+pub fn is_slot_displayed(app: &App) -> bool {
+    crate::plugin_host::services::app_meta::window_visible(app) && is_slot_open(app)
 }
 
 /// Applies a validated `Diagnostics.PerfControl` command to `app`'s window monitor only.
@@ -569,7 +590,7 @@ pub fn seed_view_data(app: &App) -> Data {
 pub(crate) fn install_seeded(app: &mut App, snap: PerfSnapshot, seed_view: SeedView) {
     let slot = app.kernel.slots.get_or_default(&PERF);
     slot.seed_view = Some(seed_view);
-    slot.display.set(match seed_view.edge {
+    slot.slot_open.set(match seed_view.edge {
         SeedEdge::Bottom => SlotDisplay::Bottom,
         SeedEdge::Right => SlotDisplay::Right,
     });

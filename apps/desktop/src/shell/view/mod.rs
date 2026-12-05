@@ -259,7 +259,17 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         Route::Session { id, .. } => Some(id.as_str()),
         _ => None,
     };
-    let right_top = chrome().top();
+    let rtl = ui_direction() == rune::Direction::Rtl;
+    let mac_rtl_lights =
+        cfg!(target_os = "macos") && rtl && chrome().sidebar_header() && chrome().lights_end > 0.0;
+    let win_bottom_caption = chrome().bottom && chrome().caption_w > 0.0 && !rtl;
+    let right_top = if mac_rtl_lights {
+        TITLEBAR_H
+    } else if win_bottom_caption {
+        chrome().row_h + 1.0
+    } else {
+        chrome().top()
+    };
     let right_foot = chrome().foot();
     let (bottom, right) = resolve_window_slots(s, p, cx, sid, right_top, right_foot, 0.0);
     // On a phone the shell's surfaces run under the side and bottom insets to the screen's edge
@@ -325,7 +335,12 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .accepts_files(|path| !session_view::images::drag::is_own(path))
         .on_drop_hover(crate::dropzone::hover)
         .child(if s.settings_open() { crate::settings::page(s, p, settings_sz) } else { match &*s.route {
-            Route::Home => home(s, p, [panel_sz.0, panel_sz.1], cx.layout_size("zoom").unwrap_or([0.0, 0.0])),
+            Route::Home => home(
+                s,
+                p,
+                [panel_sz.0, panel_sz.1],
+                cx.layout_size("window-main").or_else(|| cx.layout_size("zoom")).unwrap_or([0.0, 0.0]),
+            ),
             Route::Automations => crate::automations::view::page(s, p, [panel_sz.0, panel_sz.1]),
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_page(s, p, panel_sz.0),
@@ -471,7 +486,7 @@ pub(super) fn resolve_window_slots(
     let bottom_dims = want_bottom
         .then_some(zoom_sz)
         .flatten()
-        .map(|[w, h]| [w.round(), h.round()]);
+        .map(|[w, h]| [w.round(), (h - titlebar_h - right_top - right_foot).max(0.0).round()]);
     let right_dims = if want_right {
         let body_sz = cx
             .layout_size("window-body")

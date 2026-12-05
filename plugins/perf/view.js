@@ -362,7 +362,8 @@ function extractSlices(stagesObj, refWorkMs) {
     return { slices, total };
 }
 
-// Pick the true worst captured frame across `max(heldPeak, worst)` (Fix #3).
+// Pick the true worst captured frame strictly by highest `workMs` across `heldPeak` and `worst`.
+// Never prefer a smaller attributed frame over a larger unattributed peak.
 function pickWorstSpike(win) {
     const a = win.heldPeak || null;
     const b = win.worst || null;
@@ -370,9 +371,8 @@ function pickWorstSpike(win) {
     if (!b) return a;
     const aw = typeof a.workMs === "number" && isFinite(a.workMs) ? a.workMs : -1;
     const bw = typeof b.workMs === "number" && isFinite(b.workMs) ? b.workMs : -1;
-    if (bw > aw && b.stages) return b;
-    if (aw > bw && a.stages) return a;
     if (bw > aw) return b;
+    if (aw > bw) return a;
     return a.stages ? a : b;
 }
 
@@ -386,7 +386,8 @@ function resolveStageData(win, mode) {
                 slices: [],
                 total: 0,
                 centerMs: null,
-                largestGroup: null,
+                culpritGroup: null,
+                culpritPretty: null,
                 emptyReason: spikeFrame ? "Spike attribution unavailable" : "No spike captured",
             };
         }
@@ -395,25 +396,23 @@ function resolveStageData(win, mode) {
                 ? spikeFrame.workMs
                 : null;
         const { slices, total } = extractSlices(spikeFrame.stages, refWork);
-        const largestStage = spikeFrame.stages.largestWorkStage;
-        const mappedLargest = typeof largestStage === "string" ? STAGE_TO_GROUP[largestStage] || null : null;
-        let topSlice = null;
-        for (let i = 0; i < slices.length; i++) {
-            if (!topSlice || slices[i].ms > topSlice.ms) topSlice = slices[i];
-        }
-        const largestGroup =
-            mappedLargest && slices.some((s) => s.key === mappedLargest && s.ms > 0)
-                ? mappedLargest
-                : topSlice && topSlice.ms > 0
-                  ? topSlice.key
-                  : null;
+        // Drive BOTH heading and vermilion arc/swatch from verified `largestWorkStage` only;
+        // never accuse an inferred `Other` residual.
+        const rawStage =
+            typeof spikeFrame.stages.largestWorkStage === "string"
+                ? spikeFrame.stages.largestWorkStage
+                : null;
+        const mapped = rawStage ? STAGE_TO_GROUP[rawStage] || null : null;
+        const hasVerifiedGroup =
+            !!(mapped && mapped !== "other" && slices.some((s) => s.key === mapped && s.ms > 0));
         return {
             mode: "spike",
             available: total > 0,
             slices,
             total,
             centerMs: total,
-            largestGroup,
+            culpritGroup: hasVerifiedGroup ? mapped : null,
+            culpritPretty: hasVerifiedGroup ? STAGE_PRETTY[rawStage] || rawStage : null,
             emptyReason: "No stage timing",
         };
     }
@@ -424,7 +423,8 @@ function resolveStageData(win, mode) {
             slices: [],
             total: 0,
             centerMs: null,
-            largestGroup: null,
+            culpritGroup: null,
+            culpritPretty: null,
             emptyReason: "Waiting for stage samples",
         };
     }
@@ -435,13 +435,22 @@ function resolveStageData(win, mode) {
             : typeof win.latency?.meanMs === "number" && isFinite(win.latency.meanMs)
               ? win.latency.meanMs
               : 0;
+    const attr = breachAttribution(win);
+    const avgGroup =
+        attr.isBreach &&
+        attr.groupKey &&
+        attr.groupKey !== "other" &&
+        slices.some((s) => s.key === attr.groupKey && s.ms > 0)
+            ? attr.groupKey
+            : null;
     return {
         mode: "avg",
         available: total > 0,
         slices,
         total,
         centerMs,
-        largestGroup: null,
+        culpritGroup: avgGroup,
+        culpritPretty: attr.isBreach ? attr.pretty : null,
         emptyReason: "Waiting for stage samples",
     };
 }
@@ -587,10 +596,13 @@ function buildCopyReport(snap) {
         if (pm.peakBytes != null) {
             parts.push(`peak ${fmtMb(pm.peakBytes, false)}`);
         }
+        const isFootprint = pm.label === "Footprint";
         parts.push(`${pm.secondary.label.toLowerCase()} ${fmtMb(pm.secondary.bytes, false)}`);
-        parts.push(`heap ${heap}`, `slope ${slope}`);
+        parts.push(`heap ${heap}`, `${isFootprint ? "rssSlope" : "slope"} ${slope}`);
         if (mem.restDropMb !== null) {
-            parts.push(`rest ${mem.restDropMb > 0 ? "-" : "+"}${Math.abs(mem.restDropMb)} MB`);
+            parts.push(
+                `${isFootprint ? "rssRest" : "rest"} ${mem.restDropMb > 0 ? "-" : "+"}${Math.abs(mem.restDropMb)} MB`
+            );
         }
         lines.push(`process: ${parts.join(" | ")}`);
     }
@@ -743,14 +755,7 @@ function closeButton(key, env) {
 }
 
 function slotActions(keyPrefix, env, targetEdge, compactLabel) {
-    const label =
-        targetEdge === "right"
-            ? compactLabel
-                ? "Right"
-                : "Dock right"
-            : compactLabel
-              ? "Bottom"
-              : "Bottom";
+    const label = targetEdge === "right" ? (compactLabel ? "Right" : "Dock right") : "Bottom";
     const help =
         targetEdge === "right"
             ? "Move Performance monitor to trailing right edge"
@@ -825,7 +830,7 @@ function renderFrameSection(env, snap, dark, plotW, plotH, allocH, opts, keyPref
     const allocStr = fmtAllocMean(w.frames);
 
     const bw = charts.bucketDim(plotW, 8, 88);
-    const bh = Math.max(40, Math.round(plotH));
+    const bh = Math.max(34, Math.round(plotH));
     const ah = Math.max(12, Math.round(allocH));
     const themeTag = dark ? "d" : "l";
 
@@ -904,29 +909,34 @@ function renderFrameSection(env, snap, dark, plotW, plotH, allocH, opts, keyPref
         kpiItems.push(sepDot(`${keyPrefix}-ks4`), ui.text("Input", MICRO), ui.text(`${fmt1(inputMs)} ms`, META));
     }
 
-    // Dynamic Y-axis ticks matching auto-expanded `ceil` (`8 | 16 | 24 | 32 | 48 | 64`) with `5`
-    // positioned accurately at `yOf(budget)` (hidden only if `5` would collide with `0`).
-    const axisW = ceil >= 10 ? 17 : 14;
-    const aboveWeight = Math.max(0.1, ceil - budget);
-    const belowWeight = Math.max(0.1, budget);
-    const showBudgetTick = (budget / ceil) * bh >= 11 && ((ceil - budget) / ceil) * bh >= 11;
+    // Exact pinned Y-axis ticks matching `charts.js` `yOf` coordinates:
+    // trayPad(3) + padTop(3) + max(10, bh - 4) * (1 - budget / ceil) - labelH(11) / 2.
     const topLabel = String(Math.round(ceil));
-    const budgetLabel = String(Math.round(budget));
-    const axisChildren = showBudgetTick
-        ? [
-              rightCell(axisW, ui.text(topLabel, AXIS_TEXT)),
-              ui.box({ grow: aboveWeight, minH: 0 }),
-              rightCell(axisW, ui.text(budgetLabel, { ...AXIS_TEXT, color: "text-muted" })),
-              ui.box({ grow: belowWeight, minH: 0 }),
-              rightCell(axisW, ui.text("0", AXIS_TEXT)),
-          ]
-        : [
-              rightCell(axisW, ui.text(topLabel, AXIS_TEXT)),
-              ui.box({ grow: 1, minH: 0 }),
-              rightCell(axisW, ui.text("0", AXIS_TEXT)),
-          ];
-    const axisCol = ui.col(
-        { key: `${keyPrefix}-axis`, w: axisW, h: "full", shrink: false, py: 3 },
+    const budgetLabel = Number.isInteger(budget) ? String(budget) : budget.toFixed(1);
+    const axisW = budgetLabel.length >= 3 ? 21 : ceil >= 10 ? 17 : 14;
+    const trayH = bh + 6;
+    const innerPlotH = Math.max(10, bh - 4);
+    const budgetTop = 3 + 3 + innerPlotH * (1 - budget / ceil) - 5.5;
+    const showBudgetTick = budgetTop >= 14 && budgetTop <= trayH - 23;
+    const axisChildren = [
+        ui.box({ key: `${keyPrefix}-ax-top`, pin: { top: 3, right: 0 } }, [
+            rightCell(axisW, ui.text(topLabel, AXIS_TEXT)),
+        ]),
+    ];
+    if (showBudgetTick) {
+        axisChildren.push(
+            ui.box({ key: `${keyPrefix}-ax-bgt`, pin: { top: budgetTop, right: 0 } }, [
+                rightCell(axisW, ui.text(budgetLabel, { ...AXIS_TEXT, color: "text-muted" })),
+            ])
+        );
+    }
+    axisChildren.push(
+        ui.box({ key: `${keyPrefix}-ax-bot`, pin: { top: Math.max(14, trayH - 11), right: 0 } }, [
+            rightCell(axisW, ui.text("0", AXIS_TEXT)),
+        ])
+    );
+    const axisCol = ui.box(
+        { key: `${keyPrefix}-axis`, w: axisW, h: "full", shrink: false },
         axisChildren
     );
 
@@ -961,7 +971,7 @@ function renderFrameSection(env, snap, dark, plotW, plotH, allocH, opts, keyPref
         );
     }
     rows.push(
-        ui.row({ key: `${keyPrefix}-plot-row`, w: "full", grow: 1, minH: bh + 6, gap: 6, align: "stretch" }, [
+        ui.row({ key: `${keyPrefix}-plot-row`, w: "full", grow: 1, minH: 40, gap: 6, align: "stretch" }, [
             axisCol,
             chartTray(
                 `${keyPrefix}-tray`,
@@ -986,11 +996,9 @@ function renderStageSection(env, snap, dark, ringSize, showInlineCaches, keyPref
     const w = snap.window;
     const mode = env.getStageMode() === "spike" ? "spike" : "avg";
     const data = resolveStageData(w, mode);
-    const attr = breachAttribution(w);
-    const activeCulpritKey =
-        mode === "spike" && attr.isBreach && data.available
-            ? data.largestGroup || attr.groupKey
-            : attr.groupKey;
+    const isBreach = !!(w.latency && w.latency.verdict === "breach");
+    const activeCulpritKey = isBreach && data.available ? data.culpritGroup : null;
+    const headingCulprit = isBreach ? data.culpritPretty : null;
     const ramp = dark ? charts.STAGE_RAMPS.dark : charts.STAGE_RAMPS.light;
     const themeTag = dark ? "d" : "l";
 
@@ -1007,10 +1015,10 @@ function renderStageSection(env, snap, dark, ringSize, showInlineCaches, keyPref
         [
             ui.row({ gap: 6, align: "center", shrink: true, minW: 0 }, [
                 ui.text("Stages", SECTION_TITLE),
-                attr.isBreach && attr.pretty
+                headingCulprit
                     ? ui.row({ gap: 4, align: "center", shrink: true, minW: 0 }, [
                           sepDot(`${keyPrefix}-cs`),
-                          ui.text(attr.pretty, {
+                          ui.text(headingCulprit, {
                               ...MICRO,
                               color: "text-muted",
                               weight: "medium",
@@ -1138,25 +1146,32 @@ function renderMemorySection(env, snap, dark, sparkW, sparkH, keyPrefix, trailin
     const mem = summarizeMemory(p);
     const themeTag = dark ? "d" : "l";
 
+    const isFootprint = !!(
+        mem.latest &&
+        typeof mem.latest.footprintBytes === "number" &&
+        isFinite(mem.latest.footprintBytes)
+    );
     const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
+    const slopePrefix = isFootprint ? "RSS " : "";
     const slopeText =
         mem.slopeMbS === null
             ? "—"
-            : `${mem.slopeMbS >= 0 ? "+" : ""}${mem.slopeMbS.toFixed(1)} MB/s`;
+            : `${slopePrefix}${mem.slopeMbS >= 0 ? "+" : ""}${mem.slopeMbS.toFixed(1)} MB/s`;
     const hasActions = !!trailingActions;
     const showRestInline = mem.restDropMb !== null && (!hasActions || sparkW >= 340);
 
     const headerRight = [];
     if (showRestInline) {
+        const restPrefix = isFootprint ? "RSS rest " : "Rest ";
         headerRight.push(
-            ui.text(`Rest ${mem.restDropMb > 0 ? "-" : "+"}${Math.abs(mem.restDropMb)} MB`, {
+            ui.text(`${restPrefix}${mem.restDropMb > 0 ? "-" : "+"}${Math.abs(mem.restDropMb)} MB`, {
                 ...MICRO,
                 color: "text-muted",
             }),
             sepDot(`${keyPrefix}-rs`)
         );
     }
-    if (!hasActions || sparkW >= 255) {
+    if (!hasActions || sparkW >= (isFootprint ? 275 : 255)) {
         headerRight.push(
             ui.text(slopeText, {
                 ...META,
@@ -1256,12 +1271,21 @@ function renderMemorySection(env, snap, dark, sparkW, sparkH, keyPrefix, trailin
 
 // ---- Layout 1: Bottom · Full (`h: 224` card in `window.bottom`) --------------------------------
 
-function renderBottomFull(env, snap, winW, dark) {
+function renderBottomFull(env, snap, winW, availH, dark) {
+    if (typeof availH === "number" && availH > 0 && availH < 340) {
+        return renderBottomTape(env, snap, winW, dark);
+    }
     const cardW = Math.max(240, winW - 16);
-    const innerH = BOTTOM_FULL_H - 20;
-    const plotH = Math.max(52, innerH - 86);
+    const cardH =
+        typeof availH === "number" && availH > 0
+            ? Math.min(BOTTOM_FULL_H, Math.max(156, Math.floor(availH * 0.48)))
+            : BOTTOM_FULL_H;
+    const innerH = cardH - 20;
     const allocH = 14;
-    const sparkH = Math.max(56, innerH - 88);
+    // Exact fixed siblings + gaps + tray pads: 79 + allocH = 93 (unstacked), + 23 = 116 (stacked).
+    const unstackedPlotH = Math.max(34, innerH - 93);
+    const stackedPlotH = Math.max(34, innerH - 116);
+    const sparkH = Math.max(40, innerH - 89);
 
     // Exact horizontal chrome: px(14)*2 = 28; each divider adds 2*gap(14) + rule(0.5) = 28.5.
     const showMem = cardW >= 720;
@@ -1278,15 +1302,15 @@ function renderBottomFull(env, snap, winW, dark) {
         const stageW = Math.min(340, Math.max(210, Math.floor(avail * 0.27)));
         const memW = Math.min(340, Math.max(200, Math.floor(avail * 0.24)));
         const frameW = Math.max(180, avail - stageW - memW);
-        const ringSize = Math.min(86, Math.max(60, Math.floor(Math.min(innerH - 56, stageW * 0.31))));
-        const actions = slotActions("bf", env, "right", memW < 305);
+        const ringSize = Math.min(86, Math.max(54, Math.floor(Math.min(innerH - 56, stageW * 0.31))));
+        const actions = slotActions("bf", env, "right", memW < 318);
         cols.push(
             ui.col({ key: "bf-c1", grow: 1, minW: 0, h: "full" }, [
-                renderFrameSection(env, snap, dark, frameW - 32, plotH, allocH, {}, "bf"),
+                renderFrameSection(env, snap, dark, frameW - 32, unstackedPlotH, allocH, {}, "bf"),
             ]),
             vRule("bf-div-1"),
             ui.col({ key: "bf-c2", w: stageW, shrink: false, h: "full" }, [
-                renderStageSection(env, snap, dark, ringSize, stageW >= 245, "bf"),
+                renderStageSection(env, snap, dark, ringSize, stageW >= 245 && innerH >= 170, "bf"),
             ]),
             vRule("bf-div-2"),
             ui.col({ key: "bf-c3", w: memW, shrink: false, h: "full" }, [
@@ -1299,9 +1323,19 @@ function renderBottomFull(env, snap, winW, dark) {
         const frameW = Math.max(160, avail - stageW);
         const ringSize = Math.min(74, Math.max(54, Math.floor(Math.min(innerH - 56, stageW * 0.30))));
         const actions = slotActions("bf", env, "right", true);
+        const stacked = frameW < 340;
         cols.push(
             ui.col({ key: "bf-c1", grow: 1, minW: 0, h: "full" }, [
-                renderFrameSection(env, snap, dark, frameW - 32, plotH, allocH, { trailingActions: actions }, "bf"),
+                renderFrameSection(
+                    env,
+                    snap,
+                    dark,
+                    frameW - 32,
+                    stacked ? stackedPlotH : unstackedPlotH,
+                    allocH,
+                    { stacked, trailingActions: actions },
+                    "bf"
+                ),
             ]),
             vRule("bf-div-1"),
             ui.col({ key: "bf-c2", w: stageW, shrink: false, h: "full" }, [
@@ -1311,6 +1345,7 @@ function renderBottomFull(env, snap, winW, dark) {
     } else {
         const frameW = Math.max(160, cardW - 28);
         const actions = slotActions("bf", env, "right", true);
+        const stacked = frameW < 420;
         cols.push(
             ui.col({ key: "bf-c1", grow: 1, minW: 0, h: "full" }, [
                 renderFrameSection(
@@ -1318,9 +1353,9 @@ function renderBottomFull(env, snap, winW, dark) {
                     snap,
                     dark,
                     frameW - 32,
-                    plotH,
+                    stacked ? stackedPlotH : unstackedPlotH,
                     allocH,
-                    { stacked: cardW < 420, trailingActions: actions },
+                    { stacked, trailingActions: actions },
                     "bf"
                 ),
             ])
@@ -1332,7 +1367,7 @@ function renderBottomFull(env, snap, winW, dark) {
             {
                 key: "perf-bottom-full",
                 w: "full",
-                h: BOTTOM_FULL_H,
+                h: cardH,
                 radius: 10,
                 fill: "bg-base",
                 border: "border-base",
@@ -1466,33 +1501,41 @@ function rightFullCardWidth(availWinW) {
 
 function renderRightFull(env, snap, availWinW, availH, dark, rtl) {
     const cardW = rightFullCardWidth(availWinW);
-    const cardH = Math.max(240, availH - 8);
-    const innerW = Math.max(104, cardW - 28);
-    const innerH = Math.max(216, cardH - 24);
+    if (cardW < 220) {
+        return renderRightTape(env, snap, availH, dark, rtl);
+    }
+    const cardH = Math.max(200, availH - 8);
+    const innerW = Math.max(160, cardW - 28);
+    const innerH = Math.max(176, cardH - 24);
 
-    const showMem = innerH >= 420 && cardW >= 200;
-    const showStages = innerH >= 280 && cardW >= 220;
+    const showStages = innerH >= 280;
+    const showMem = showStages && innerH >= 420;
     const keepSlots = ["rf-hist", "rf-alloc"];
     if (showStages) keepSlots.push("rf-ring");
     if (showMem) keepSlots.push("rf-spark");
     env.cache.prune(keepSlots);
 
+    const hasLower = showStages || showMem;
     const frameH = showMem
         ? Math.max(185, Math.min(285, Math.floor(innerH * 0.37)))
         : showStages
           ? Math.max(150, Math.floor(innerH * 0.50))
           : innerH;
-    const plotH = Math.max(60, frameH - 108);
     const allocH = 15;
+    // Exact fixed siblings + gaps + tray pads (stacked, allocH = 15): 79 + 15 + 18 + 5 = 117.
+    const plotH = Math.max(34, frameH - 117);
     const ringSize = innerW >= 300 ? 84 : 68;
     const stageRows = 6;
     const stagesH = Math.max(ringSize + 68, stageRows * 17 + 72);
-    const memAvailH = Math.max(130, innerH - frameH - stagesH - 36);
-    const sparkH = Math.max(62, memAvailH - 88);
+    const memAvailH = Math.max(120, innerH - frameH - stagesH - 49);
+    const sparkH = Math.max(40, memAvailH - 89);
 
     const actions = slotActions("rf", env, "bottom", true);
+    const s1Props = hasLower
+        ? { key: "rf-s1", w: "full", h: frameH, shrink: false }
+        : { key: "rf-s1", w: "full", grow: 1, minH: 0, shrink: false };
     const sections = [
-        ui.col({ key: "rf-s1", w: "full", h: showStages ? frameH : "full", grow: showStages ? 0 : 1, shrink: false }, [
+        ui.col(s1Props, [
             renderFrameSection(
                 env,
                 snap,
@@ -1525,8 +1568,8 @@ function renderRightFull(env, snap, availWinW, availH, dark, rtl) {
         );
     }
 
-    const padProps = rtl ? { pl: 8, pb: 8 } : { pr: 8, pb: 8 };
-    return ui.row({ key: "perf-right-slot", h: "full", shrink: false, ...padProps }, [
+    // Rune's `pr` is logical and auto-mirrors under `Flow::Rtl` — do not swap to `pl`.
+    return ui.row({ key: "perf-right-slot", h: "full", pr: 8, pb: 8, shrink: false }, [
         ui.col(
             {
                 key: "perf-right-full",
@@ -1631,8 +1674,8 @@ function renderRightTape(env, snap, availH, dark, rtl) {
 
     footItems.push(expandButton("rt-expand", rtl ? "chevron-right" : "chevron-left", env));
 
-    const padProps = rtl ? { pl: 8, pb: 8 } : { pr: 8, pb: 8 };
-    return ui.row({ key: "perf-right-slot", h: "full", shrink: false, ...padProps }, [
+    // Rune's `pr` is logical and auto-mirrors under `Flow::Rtl` — do not swap to `pl`.
+    return ui.row({ key: "perf-right-slot", h: "full", pr: 8, pb: 8, shrink: false }, [
         ui.col(
             {
                 key: "perf-right-tape",
@@ -1693,12 +1736,15 @@ function renderSlot(env, _v, props, edge, compact) {
 
     const availW = props && typeof props.width === "number" && props.width > 0 ? props.width : 1280;
     const availH = props && typeof props.height === "number" && props.height > 0 ? props.height : 760;
-    const rtl = env.Diagnostics.Get("direction") === "rtl";
+    const dir =
+        env.Diagnostics.Get("direction") ||
+        (env.I18n && typeof env.I18n.Direction === "function" ? env.I18n.Direction() : "ltr");
+    const rtl = dir === "rtl";
 
     if (edge === "bottom") {
         return compact
             ? renderBottomTape(env, snap, availW, dark)
-            : renderBottomFull(env, snap, availW, dark);
+            : renderBottomFull(env, snap, availW, availH, dark);
     }
     return compact
         ? renderRightTape(env, snap, availH, dark, rtl)
