@@ -469,11 +469,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
 
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
-    let pre_rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
-    let pre_browser_ver = rune::Tracked::version(&app.workspace_panes.browser);
+    let pre = stamp::step4_pre(app);
     if fetched_commands.is_empty() {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
-        if let Some(earliest) = stamp::step4_quiet(app, st, now, stamp::tabs_sync_stamp(app, pre_rpc_ver)) {
+        if let Some(earliest) = stamp::step4_quiet(app, st, now, stamp::tabs_sync_stamp(app, pre.rpc_ver)) {
             let mut wake = st.wake.get();
             if let Some(delay) = wake.step(now, earliest) { tx.wake_after(delay); }
             st.wake.set(wake);
@@ -569,19 +568,8 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
     let had_tick_effects = !tick_effects.is_empty();
     apply_batch_effects(app, tick_effects, Some(tx));
-    let post_rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
-    let post_browser_ver = rune::Tracked::version(&app.workspace_panes.browser);
+    stamp::finish_step4(app, pre, step4_mutated_state, had_tick_effects);
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
-    // Pure tab-inventory sync does not alter `reconcile_sessions` inputs; carry forward `rpc_ver`
-    // so step 2 and step 4 settle immediately instead of re-triggering each other every frame.
-    if !step4_mutated_state && !had_tick_effects && pre_browser_ver == post_browser_ver
-        && let Some(mut rs) = st.reconcile_stamp.get()
-        && rs.rpc_ver == pre_rpc_ver
-    {
-        rs.rpc_ver = post_rpc_ver;
-        st.reconcile_stamp.set(Some(rs));
-    }
-    st.tabs_sync_stamp.set(Some(stamp::tabs_sync_stamp(app, post_rpc_ver)));
     let mut wake = st.wake.get();
     if let Some(delay) = wake.step(now, earliest_wake) { tx.wake_after(delay); }
     st.wake.set(wake);

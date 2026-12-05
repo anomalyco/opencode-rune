@@ -331,6 +331,9 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
     let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
     if empty_unwritten {
         let kept = host.kept_places_mut();
+        if !kept.candidate.is_idle() {
+            kept.candidate.step(SettleEvent::Matched);
+        }
         kept.written = Some(value);
         kept.record_snapshot(clean_stamp, places_raw, expanded_ver, touched_raw, opened);
         kept.wake_armed.set(None);

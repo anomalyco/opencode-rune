@@ -28,6 +28,7 @@ pub(super) struct ReconcileStamp {
     route: (u32, u64),
     sessions: (u32, u64),
     running: (u32, u64),
+    launch: (u32, u64),
     rune_mcp_ver: u64,
     default_dir_ver: u64,
     browser_remote_ver: u64,
@@ -41,8 +42,49 @@ pub(super) struct TabsSyncStamp {
     rpc_ver: u64,
     browser: (u32, u64),
     side_ver: u64,
+    checkout: (u32, u64),
+    tabs: (u32, u64),
+    route: (u32, u64),
     sessions: (u32, u64),
+    launch: (u32, u64),
     agent_tools: bool,
+}
+
+/// Pre-step-4 tracked versions used to verify neither `browser` nor `panels::SIDE` moved while
+/// iterating session attachments.
+#[derive(Clone, Copy)]
+pub(super) struct Step4Pre {
+    pub(super) rpc_ver: u64,
+    browser_ver: u64,
+    side_ver: u64,
+}
+
+pub(super) fn step4_pre(app: &App) -> Step4Pre {
+    Step4Pre {
+        rpc_ver: app.kernel.slots.version(&BROWSER_RPC),
+        browser_ver: Tracked::version(&app.workspace_panes.browser),
+        side_ver: app.kernel.slots.version(&crate::panels::SIDE),
+    }
+}
+
+/// Records `tabs_sync_stamp` only when neither `browser` nor `panels::SIDE` moved during step 4
+/// (otherwise clears it to `None` so one more settle pass runs next frame), and carries forward
+/// `reconcile_stamp.rpc_ver` on pure tab-inventory syncs to avoid step 2 <-> step 4 ping-pong.
+pub(super) fn finish_step4(app: &App, pre: Step4Pre, mutated_state: bool, had_tick_effects: bool) {
+    let post_rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
+    let settled = pre.browser_ver == Tracked::version(&app.workspace_panes.browser)
+        && pre.side_ver == app.kernel.slots.version(&crate::panels::SIDE);
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    if !mutated_state
+        && !had_tick_effects
+        && settled
+        && let Some(mut rs) = st.reconcile_stamp.get()
+        && rs.rpc_ver == pre.rpc_ver
+    {
+        rs.rpc_ver = post_rpc_ver;
+        st.reconcile_stamp.set(Some(rs));
+    }
+    st.tabs_sync_stamp.set(settled.then(|| tabs_sync_stamp(app, post_rpc_ver)));
 }
 
 pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState, server_base: &str) -> ReconcileStamp {
@@ -62,6 +104,7 @@ pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState, server_base: &str
         route: cell(&app.route),
         sessions: cell(&app.sessions),
         running: cell(&app.running),
+        launch: cell(&app.launch),
         rune_mcp_ver: app.kernel.slots.version(&crate::rune_mcp::RUNE_MCP),
         default_dir_ver: Tracked::version(&app.default_dir),
         browser_remote_ver: if any_remote { Tracked::version(&app.workspace_panes.browser) } else { 0 },
@@ -74,7 +117,11 @@ pub(super) fn tabs_sync_stamp(app: &App, rpc_ver: u64) -> TabsSyncStamp {
         rpc_ver,
         browser: cell(&app.workspace_panes.browser),
         side_ver: app.kernel.slots.version(&crate::panels::SIDE),
+        checkout: cell(&app.checkout),
+        tabs: cell(&app.tabs),
+        route: cell(&app.route),
         sessions: cell(&app.sessions),
+        launch: cell(&app.launch),
         agent_tools: Tracked::untracked(&app.workspace_panes.browser).host.engine_agent_tools(),
     }
 }
