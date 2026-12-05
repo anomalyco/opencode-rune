@@ -4,6 +4,7 @@
 //! never writes (see [`App::can_write`]) and skips delayed jobs (polls of a sign-in). The
 //! harness's realtime probes (`--harness-writes`) ask as a window does.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -28,13 +29,13 @@ pub struct Jobs {
     tx: Sender<Apply>,
     rx: Receiver<Apply>,
     /// FIFO overflow for server jobs snapshotted before execution so slice budgets preserve order.
-    server_pending: VecDeque<Apply>,
+    server_pending: RefCell<VecDeque<Apply>>,
     /// Window-scoped deferred work (`later`, `deliverer`: plugin stores, server probes, dialogs),
     /// kept on the window rather than swapped or dropped with a server `Half`.
     window_tx: Sender<Apply>,
     window_rx: Receiver<Apply>,
     /// FIFO overflow for window jobs snapshotted before execution so `later()` still lands next poll.
-    window_pending: VecDeque<Apply>,
+    window_pending: RefCell<VecDeque<Apply>>,
 }
 
 impl Default for Jobs {
@@ -44,10 +45,10 @@ impl Default for Jobs {
         Jobs {
             tx,
             rx,
-            server_pending: VecDeque::new(),
+            server_pending: RefCell::new(VecDeque::new()),
             window_tx,
             window_rx,
-            window_pending: VecDeque::new(),
+            window_pending: RefCell::new(VecDeque::new()),
             picker_reads: Default::default(),
         }
     }
@@ -117,17 +118,29 @@ impl App {
     }
 
     fn drain_server_jobs(&mut self, tx: &mut Tx, bounded: bool, started: Instant) -> bool {
-        // Snapshot channel before executing so newly enqueued work preserves strict next-poll FIFO.
-        self.jobs.server_pending.extend(self.jobs.rx.try_iter());
+        // Snapshot channel before executing so newly enqueued work preserves strict next-poll FIFO
+        // without dirtying `Tracked<Jobs>` on poll.
+        {
+            let jobs = rune::Tracked::untracked(&self.jobs);
+            if let Ok(first) = jobs.rx.try_recv() {
+                let mut q = jobs.server_pending.borrow_mut();
+                q.push_back(first);
+                q.extend(jobs.rx.try_iter());
+            } else if jobs.server_pending.borrow().is_empty() {
+                return false;
+            }
+        }
         let mut ran = 0usize;
-        while let Some(apply) = self.jobs.server_pending.pop_front() {
+        loop {
+            let next = rune::Tracked::untracked(&self.jobs).server_pending.borrow_mut().pop_front();
+            let Some(apply) = next else { break };
             apply(self, tx);
             ran += 1;
             if bounded && (ran >= MAX_JOBS_PER_FRAME || started.elapsed() >= JOB_SLICE_BUDGET) {
                 break;
             }
         }
-        if !self.jobs.server_pending.is_empty() {
+        if !rune::Tracked::untracked(&self.jobs).server_pending.borrow().is_empty() {
             tx.wake_after(Duration::ZERO);
         }
         ran > 0
@@ -146,18 +159,33 @@ impl App {
     pub(crate) fn poll_jobs(&mut self, tx: &mut Tx) -> bool {
         let bounded = !crate::headless() || crate::harness_writes();
         let started = Instant::now();
-        // Snapshot before executing so callbacks invoking `self.later(...)` always land next poll.
-        self.jobs.window_pending.extend(self.jobs.window_rx.try_iter());
+        // Snapshot before executing so callbacks invoking `self.later(...)` always land next poll,
+        // without dirtying `Tracked<Jobs>` on poll.
         let mut win_ran = 0usize;
-        while let Some(apply) = self.jobs.window_pending.pop_front() {
-            apply(self, tx);
-            win_ran += 1;
-            if bounded && (win_ran >= MAX_JOBS_PER_FRAME || started.elapsed() >= JOB_SLICE_BUDGET) {
-                break;
+        let has_win = {
+            let jobs = rune::Tracked::untracked(&self.jobs);
+            if let Ok(first) = jobs.window_rx.try_recv() {
+                let mut q = jobs.window_pending.borrow_mut();
+                q.push_back(first);
+                q.extend(jobs.window_rx.try_iter());
+                true
+            } else {
+                !jobs.window_pending.borrow().is_empty()
             }
-        }
-        if !self.jobs.window_pending.is_empty() {
-            tx.wake_after(Duration::ZERO);
+        };
+        if has_win {
+            loop {
+                let next = rune::Tracked::untracked(&self.jobs).window_pending.borrow_mut().pop_front();
+                let Some(apply) = next else { break };
+                apply(self, tx);
+                win_ran += 1;
+                if bounded && (win_ran >= MAX_JOBS_PER_FRAME || started.elapsed() >= JOB_SLICE_BUDGET) {
+                    break;
+                }
+            }
+            if !rune::Tracked::untracked(&self.jobs).window_pending.borrow().is_empty() {
+                tx.wake_after(Duration::ZERO);
+            }
         }
         let mut any = win_ran > 0;
         any |= self.drain_server_jobs(tx, bounded, started);
