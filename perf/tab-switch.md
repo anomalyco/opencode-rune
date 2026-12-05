@@ -1,5 +1,7 @@
 # Numbered-tab CPU profile
 
+For held navigation across many sessions, see [Held session navigation](tab-hold.md).
+
 For the later 80 ms / 174 MB project-inventory spike and its paired measurements, see
 [Worktree-heavy session switching](tab-switch-worktrees.md).
 
