@@ -224,6 +224,7 @@ pub struct RestoreVersions {
     pub settings_screen: u64,
     pub settings_pages: u64,
     pub sessions: u64,
+    pub checkout: u64,
     pub launch: u64,
     pub hydrated: bool,
 }

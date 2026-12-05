@@ -71,6 +71,7 @@ impl RestoreHost for App {
             settings_screen: slots.version(&crate::settings::SETTINGS_SCREEN),
             settings_pages: slots.version(&crate::settings::SETTINGS_PAGES),
             sessions: rune::Tracked::version(&self.sessions),
+            checkout: self.checkout.version(),
             launch: rune::Tracked::version(&self.launch),
             hydrated: slots.untracked(&RESTORE).hydrated(),
         })

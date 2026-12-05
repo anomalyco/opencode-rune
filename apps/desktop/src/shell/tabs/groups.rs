@@ -25,7 +25,7 @@ pub struct GroupLayout {
     pub rects: RefCell<HashMap<String, [f32; 4]>>,
     pub tearing: Cell<bool>,
     seen_tabs_ver: Cell<Option<u64>>,
-    seen_current_ver: Cell<Option<(u64, u64, u64)>>,
+    seen_current_ver: Cell<Option<(u64, u64, u64, u64)>>,
 }
 
 pub static LAYOUT: Slot<GroupLayout> = Slot::new();
@@ -92,7 +92,7 @@ pub fn restore(s: &mut App) {
     let keys: Vec<String> = s.tabs.iter().map(tab_key).collect();
     let cur = s.current_tab();
     let tabs_ver = rune::Tracked::version(&s.tabs);
-    let cur_ver = (rune::Tracked::version(&s.route), tabs_ver, rune::Tracked::version(&s.sessions));
+    let cur_ver = (rune::Tracked::version(&s.route), tabs_ver, rune::Tracked::version(&s.sessions), s.checkout.version());
     let st = state_mut(s);
     st.doc = doc;
     st.seen_tabs = keys;
@@ -320,6 +320,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         rune::Tracked::version(&s.route),
         rune::Tracked::version(&s.tabs),
         rune::Tracked::version(&s.sessions),
+        s.checkout.version(),
     );
     if s.kernel.slots.untracked(&LAYOUT).seen_current_ver.get() != Some(cur_ver) {
         let current = s.current_tab();

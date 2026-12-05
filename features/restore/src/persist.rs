@@ -321,6 +321,7 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
             || p.settings_screen != v.settings_screen
             || p.settings_pages != v.settings_pages
             || p.sessions != v.sessions
+            || p.checkout != v.checkout
             || p.launch != v.launch
     });
     if route_recent_dirty {
@@ -381,7 +382,7 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
         save_global_if_changed(host, "sidebar.view", view);
         save_global_if_changed(host, "sidebar.recent", recent);
     }
-    let full_drafts = prev.is_none_or(|p| p.restore != v.restore || p.tabs != v.tabs || p.route != v.route);
+    let full_drafts = prev.is_none_or(|p| p.restore != v.restore || p.tabs != v.tabs || p.route != v.route || p.checkout != v.checkout);
     let active_draft = prev.is_some_and(|p| {
         p.composer != v.composer || p.attach != v.attach || p.quote != v.quote || p.add_menu != v.add_menu
     });
