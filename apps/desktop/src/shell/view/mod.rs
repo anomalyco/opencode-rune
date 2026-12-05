@@ -568,11 +568,13 @@ fn home_region(s: &App, p: &Pal, panel_sz: [f32; 2], win_sz: [f32; 2]) -> El {
         (
             crate::icons::finish(s),
             crate::servers::version(),
+            crate::servers::runtime::version(),
             crate::servers::health::version(),
             crate::servers::runtime::sidecar_stamp(),
             crate::plugin_host::server_sources::version(),
             crate::projects::home::store_version(),
             opencode_kit::model::project_sandboxes_version(),
+            s.session_search.version(),
         ),
         crate::plugin_host::ui::slots::slot_surfaces_version(s, opencode_plugin_spec::SlotName::HomeMain),
         ["home", "home-projects-scroll", "home-projects-menu-scroll", "home-search-list", "browse-projects-scroll"]
@@ -616,6 +618,7 @@ fn draft_region(s: &App, p: &Pal, panel_w: f32) -> El {
         (
             s.kernel.slots.version(&crate::egg::EGG),
             s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
+            draft_location::used_state(),
         ),
         rune::Tracked::untracked(&s.composer),
     );
@@ -655,6 +658,7 @@ fn settings_region(s: &App, p: &Pal, settings_sz: (f32, f32)) -> El {
         crate::speech::listening(s),
         (
             crate::updater::revision_untracked(s),
+            crate::settings::about_others(),
             crate::servers::version(),
             crate::servers::runtime::version(),
             crate::servers::health::version(),

@@ -25,7 +25,7 @@ pub(crate) fn settings_surfaces_version(app: &App) -> u64 {
         crate::plugin_host::epoch(),
         *app.appearance_state.reduced_motion,
         rune::Tracked::version(&app.plugins),
-        super::tooltip::slot_version_any(app, &["page:", "settings:", "server:"]),
+        super::tooltip::slot_version_any(app, &["page:", "page-actions:", "setting:", "server:"]),
         crate::plugin_host::server_sources::version(),
         on_extensions.then(crate::plugin_host::console::version),
     )
@@ -41,7 +41,11 @@ pub(crate) fn settings_surfaces_version(app: &App) -> u64 {
         if has_settings || on_extensions || on_servers {
             pl.half.surface_version(pl.script()).hash(&mut h);
             for (key, deps) in pl.half.reads.borrow().iter() {
-                if key.starts_with("page:") || key.starts_with("settings:") || key.starts_with("server:") {
+                if key.starts_with("page:")
+                    || key.starts_with("page-actions:")
+                    || key.starts_with("setting:")
+                    || key.starts_with("server:")
+                {
                     key.hash(&mut h);
                     for dep in deps {
                         super::surfaces::hash_dep_scoped(app, plugins, dep, &mut h);

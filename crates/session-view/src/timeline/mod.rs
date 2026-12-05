@@ -262,11 +262,22 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 // viewport takes focus then, without scrolling, so the scroll keys keep working
                 // (official `session/timeline/virtualizer.tsx`, opencode#65921), not a control
                 // somewhere else.
-                let (row_el, shape) = s.with_transcript(&id, |t| (
-                    r.build(s, &p, t, &specs, e.word_fade, latest_copy), row_height::shape(s, t, r, layout),
-                )).unwrap_or_else(|| (col(), None));
-                let row_el = if s.timeline_highlighted_row(&id) == Some(r.key.as_str()) { row_el.fill(p.accent.alpha(0.12)).radius(8.0) } else { row_el };
-                marks.row_shaped(&r.key, row_el, shape).focus_return(focus_key.clone())
+                let highlighted = s.timeline_highlighted_row(&id) == Some(r.key.as_str());
+                s.with_transcript(&id, |t| {
+                    let shape = row_height::shape(s, t, r, layout);
+                    let mark_id = marks.prepare_row(&r.key, shape);
+                    let shell = row_build::RowShell {
+                        highlighted,
+                        marks: &marks,
+                        shaped: shape.is_some(),
+                        mark_id,
+                        focus_key: &focus_key,
+                    };
+                    r.build_with(s, &p, t, &specs, e.word_fade, latest_copy, Some(shell))
+                }).unwrap_or_else(|| {
+                    let row_el = if highlighted { col().fill(p.accent.alpha(0.12)).radius(8.0) } else { col() };
+                    marks.row_shaped(&r.key, row_el, None).focus_return(focus_key.clone())
+                })
             },
         ).virtual_rows_version(version)
             // Desktop mounts the visible rows plus a small overscan (`packages/app/src/
