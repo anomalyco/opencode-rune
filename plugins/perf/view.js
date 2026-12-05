@@ -1103,23 +1103,20 @@ function renderBottomTape(env, snap, width, height, dark) {
     const p995 = fmtBinShort(l.p995, budget);
     const act = fmtActivity(w.activity, false);
     const stage = tapeStageSummary(w);
-    const cached = combinedCacheSummary(w.caches, true);
     const mem = summarizeMemory(snap.process);
     const rssStr = mem.latest ? fmtMb(mem.latest.residentBytes ?? mem.latest.footprintBytes, false) : "—";
     const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
 
-    const showStage = width >= 540;
-    const showCache = width >= 660;
-    const showMem = width >= 460;
-    const showSlope = climbing && width >= 780;
+    const showStage = width >= 500;
+    const showMem = width >= 420;
+    const showSlope = climbing && width >= 640;
 
     const reserved =
         160 +
         (showStage ? 86 : 0) +
-        (showCache ? 88 : 0) +
         (showMem ? 70 : 0) +
-        (showSlope ? 52 : 0) +
-        48;
+        (showSlope ? 68 : 0) +
+        44;
     const tapeW = charts.bucketDim(Math.max(96, width - reserved), 8, 96);
     const tapeH = Math.max(20, Math.min(28, Math.round(height - 16)));
     const themeTag = dark ? "d" : "l";
@@ -1145,25 +1142,13 @@ function renderBottomTape(env, snap, width, height, dark) {
             ])
         );
     }
-    if (showCache) {
-        if (rightItems.length > 0) rightItems.push(sepDot("bt-s1"));
-        rightItems.push(
-            ui.row({ key: "bt-cac", gap: 4, align: "center", shrink: false }, [
-                ui.text("Cached", MICRO),
-                ui.text(cached.text, {
-                    ...META_MED,
-                    color: cached.cold ? mutedAmberHex(dark) : "text-chrome",
-                }),
-            ])
-        );
-    }
     if (showMem && mem.supported) {
         if (rightItems.length > 0) rightItems.push(sepDot("bt-s2"));
         rightItems.push(
             ui.row({ key: "bt-mem", gap: 4, align: "center", shrink: false }, [
                 ui.text(rssStr, META_MED),
                 showSlope
-                    ? ui.text(`+${mem.slopeMbS.toFixed(1)}/s`, {
+                    ? ui.text(`+${mem.slopeMbS.toFixed(1)} MB/s`, {
                           ...MICRO,
                           color: mutedAmberHex(dark),
                           weight: "medium",
@@ -1254,7 +1239,6 @@ function renderRightTape(env, snap, width, height, dark) {
     const p995 = fmtBinShort(l.p995, budget);
     const act = fmtActivity(w.activity, true);
     const stage = tapeStageSummary(w);
-    const cached = combinedCacheSummary(w.caches, true);
     const mem = summarizeMemory(snap.process);
     const rssShort = mem.latest ? fmtMb(mem.latest.residentBytes ?? mem.latest.footprintBytes, true) : "—";
     const themeTag = dark ? "d" : "l";
@@ -1263,7 +1247,7 @@ function renderRightTape(env, snap, width, height, dark) {
     env.cache.prune(showMiniSpark ? ["rt-tape", "rt-mem"] : ["rt-tape"]);
 
     const trackW = Math.max(24, Math.min(38, Math.round(width - 14)));
-    const reservedH = showMiniSpark ? 196 : 164;
+    const reservedH = showMiniSpark ? 178 : 146;
     const trackH = charts.bucketDim(Math.max(80, height - reservedH), 8, 80);
 
     const tapeId = env.cache.get(
@@ -1300,15 +1284,6 @@ function renderRightTape(env, snap, width, height, dark) {
                 : ui.row({ w: 0, h: 0 }),
         ]),
         hRule("rt-fr-1"),
-        ui.text(cached.text, {
-            size: 10,
-            weight: "medium",
-            lineHeight: 12,
-            tabular: true,
-            color: cached.cold ? mutedAmberHex(dark) : "text-muted",
-            noWrap: true,
-            dir: "ltr",
-        }),
     ];
 
     if (mem.supported) {
