@@ -495,7 +495,7 @@ fn step_item<S: TimelineHost>(
         // No vertical padding on grouped notices (`timeline-next/row.tsx:1066`, `opencode#67760`).
         Step::Notice(n) => col().key(format!("notice-{}", n.id)).w_full().child(crate::turn_errors::notice(s, p, n, crate::compaction::Run::default())),
         // Commentary is keyed by its place among the group's steps, as it has no id.
-        Step::Text { body } => col().w_full().child(crate::timeline::markdown_view::<S>(p, body, fade, false)),
+        Step::Text { body } => col().w_full().child(crate::timeline::markdown_view::<S>(p, body, if live { fade } else { 0.0 }, false)),
         st if grouped_read(st) => {
             let calls: Vec<crate::tools::Call> = steps.iter().filter_map(call).collect();
             crate::tools::cached(s, p, cx, &calls, || crate::tools::read_group(s, p, cx, &calls)).key(format!("reads-{}", calls[0].id))

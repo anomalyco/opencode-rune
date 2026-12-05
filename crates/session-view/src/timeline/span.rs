@@ -528,7 +528,8 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
         return out.finish(t);
     }
     let had_open_turn = turn_build.is_open();
-    turn_build.flush(s, t, &mut out, shown, inp.busy && inp.revert.is_none(), detail, script_diffs, flatten_cm, turn_diffs);
+    let trailing_live = inp.busy && inp.revert.is_none() && !matches!(turn_build.steps().last(), Some(Entry::Idle));
+    turn_build.flush(s, t, &mut out, shown, trailing_live, detail, script_diffs, flatten_cm, turn_diffs);
     // Background shells and subagents that came back wait, each a notice of its own, in the
     // order the server admitted them (`visibleTimelineMessages`): above the run's tail, where
     // each lands as it is delivered, under the same key.
