@@ -456,9 +456,11 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
     false
 }
 
-/// Memo dependency version for one rich tooltip `anchor_key`: `generation` while open, `0` while closed.
+/// Memo dependency version for one rich tooltip `anchor_key`: `generation` while open, `0` while
+/// closed. Reads `TOOLTIP` untracked (matching [`slot_version_any`]) so hovering across tooltips
+/// does not subscribe unrelated enclosing `region_with` scopes to the global `TOOLTIP` slot.
 pub(crate) fn dep_version(app: &App, key: &str) -> u64 {
-    let rt = app.kernel.slots.get(&TOOLTIP);
+    let rt = app.kernel.slots.untracked(&TOOLTIP);
     if rt.state.key() == Some(key) { rt.state.generation() } else { 0 }
 }
 

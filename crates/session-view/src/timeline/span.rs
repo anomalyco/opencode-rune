@@ -395,8 +395,8 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
     // Rows stand above a span that doesn't start the transcript.
     let base = range.start > 0;
     let older = inp.older || base;
-    let viewport = crate::fold::viewport(s, &t.session);
-    let fold = |_: &str| crate::fold::Fold { viewport, past: false };
+    // Evaluated lazily in `row_build` only for mounted prompts whose line wrap can fold.
+    let fold = |_: &str| crate::fold::Fold { viewport: crate::fold::default_viewport(), past: false };
     let mut turn_build = TurnBuild::Idle;
     // The run under way (`execution`): its first prompt and the files its steps changed.
     let mut run = if base { run_at(messages, range.start) } else { None };
