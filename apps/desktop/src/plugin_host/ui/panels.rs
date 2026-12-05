@@ -426,9 +426,10 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     #[cfg(target_arch = "wasm32")]
     let review_bar: Option<El> = None;
     // Keep layout/clip modifiers off `body`'s `memo_with_hash` placeholder so Rune's
-    // `same_root_el` flattened-node reuse succeeds on hits; `col()` preserves vertical `grow(1.0)`
-    // for panels without `.h_full()`, and the static key keeps `same_path` stable across
-    // `review_bar` toggles.
+    // `same_root_el` flattened-node reuse succeeds on hits. The `"panel-body"` `col()` wrapper
+    // grows and clips (a panel root without `h: "full"` or `grow: 1` sizes to content, matching
+    // `surfaces::file_viewer`), and its static key keeps `same_path` stable across `review_bar`
+    // toggles.
     col()
         .key(key)
         .w_full()
