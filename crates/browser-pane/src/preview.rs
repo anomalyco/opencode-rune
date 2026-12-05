@@ -548,6 +548,11 @@ impl BrowserHost {
 
     /// Drains `(tab_id, document)` pairs for local preview tabs that waited for an older engine
     /// lacking `Ready.preview` so the app can switch them to the Files source viewer instead of
+    /// True when at least one unsupported local preview fallback is queued.
+    pub fn has_unsupported_local_previews(&self) -> bool {
+        !self.unsupported_local_previews.is_empty()
+    }
+
     /// ever falling back to `file://`.
     pub fn drain_unsupported_local_previews(&mut self) -> Vec<(u64, String)> {
         std::mem::take(&mut self.unsupported_local_previews)

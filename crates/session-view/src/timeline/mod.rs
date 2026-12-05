@@ -342,10 +342,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel"))
         .no_focus_ring()
         .on_key(S::on_timeline_key)
-        // `sticky top-0 z-30` (`session-identity-header.tsx:54`). It needs no fill of its own:
-        // rows under it clip at its bottom edge, where their fade starts (`below_sticky`), so
-        // the panel's corners and ring show as they do without it.
-        .children(header.map(|h| h.sticky_top(0.0)))
+        // `sticky top-0 z-30` (`session-identity-header.tsx:54`). Callers apply `.sticky_top(0.0)`
+        // inside the header's own `region_with` so its placeholder stays unmodified for Rune's
+        // `same_root_el` flattened-node reuse. Rows under it clip at its bottom edge (`below_sticky`).
+        .children(header)
         // With older messages still to land above, the rows stand at the viewport's end even while
         // they are shorter than it (a restored session's saved last turns in a tall window, a
         // newest page of short messages): where they stay once the rest is above them. Without

@@ -41,32 +41,30 @@ impl RowSpec {
     /// A reply's text part (part `part` of message `mi`), its words held back for Grow, then
     /// show (`line_reveal`). The text a turn's footer copies shares its tail's hover
     /// (`reply_hover`), the tail being a row of its own under it.
+    /// Memoized inner row body (`{key}-m`) inside an unkeyed `col().w_full()`, keeping `wrap`
+    /// as the direct virtual-list child (growth/fold/joined-face + highlight/marks/focus_return)
+    /// while leaving the `rune::memo` placeholder untouched for `same_root_el` reuse.
+    fn memo_body(&self, ver: impl Hash, build: impl FnOnce() -> El) -> El {
+        rune::memo(format!("{}-m", self.key), ver, || {
+            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+            col().w_full().child(build())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn text_row<S: TimelineHost>(
-        &self,
-        s: &S,
-        p: &Pal,
-        t: &Transcript,
-        mi: usize,
-        part: usize,
-        body: &str,
-        fade: f32,
-        live: bool,
-        pt: f32,
-        footer: bool,
-    ) -> El {
+    fn text_words<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, mi: usize, part: usize, body: &str, fade: f32, live: bool, pt: f32) -> El {
         let message = t.messages[mi].id();
         let prompt = prompt_dir(t, mi);
-        let body = s
-            .line_hold()
-            .paced(&t.session, message, part)
-            .filter(|&n| body.is_char_boundary(n))
-            .map_or(body, |n| &body[..n]);
+        let body = s.line_hold().paced(&t.session, message, part).filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
         let trim_bottom = rhythm::prose_bottom_trim(body);
         let md_el = super::markdown_view_find(s, p, &self.key, body, fade, live, Some(message), prompt);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
-        let words = col().w_full().pt(pt).child(md_el);
-        let row = self.wrap(s, words);
+        col().w_full().pt(pt).child(md_el)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_row<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, mi: usize, part: usize, body: &str, fade: f32, live: bool, pt: f32, footer: bool) -> El {
+        let row = self.wrap(s, self.text_words(s, p, t, mi, part, body, fade, live, pt));
         match reply_hover(t, mi, part, live, footer) {
             Some(group) => row.hover_group_shared(group).hover_motion(crate::style::INSTANT, crate::style::INSTANT),
             None => row,
@@ -160,15 +158,18 @@ impl RowSpec {
                             line,
                             (copied, wrap, math_gen, pictures, footer, chips, own, (code, videos)),
                         );
-                        return rune::memo(self.key.clone(), ver, || {
-                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                        let row_body = self.memo_body(ver, || {
                             if has_math {
-                                return rune_kit::math::collect(&self.key, || {
-                                    self.text_row(s, p, t, *message, *part, body, fade, *live, *pt, footer)
-                                });
+                                rune_kit::math::collect(&self.key, || self.text_words(s, p, t, *message, *part, body, fade, *live, *pt))
+                            } else {
+                                self.text_words(s, p, t, *message, *part, body, fade, *live, *pt)
                             }
-                            self.text_row(s, p, t, *message, *part, body, fade, *live, *pt, footer)
                         });
+                        let row = self.wrap(s, row_body);
+                        return match reply_hover(t, *message, *part, *live, footer) {
+                            Some(group) => row.hover_group_shared(group).hover_motion(crate::style::INSTANT, crate::style::INSTANT),
+                            None => row,
+                        };
                     }
                 }
                 RowContent::Turn { start, end, block, kind, live, shimmers, pt, loc, group, .. } => {
@@ -231,20 +232,16 @@ impl RowSpec {
                                     s.expanded().stamp("r-"),
                                     open_aux,
                                 );
-                                return rune::memo(self.key.clone(), ver, || {
-                                    ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                return self.wrap(s, self.memo_body(ver, || {
                                     if let Some(at) = group
                                         && let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs)
                                     {
                                         let extra_after = extra_after_for(&steps, after);
-                                        return self.wrap(
-                                            s,
-                                            turns::group(s, p, &t.session, &self.key, &steps, at, *start..range.end, live, fade, &extra_after).pt(*pt),
-                                        );
+                                        return turns::group(s, p, &t.session, &self.key, &steps, at, *start..range.end, live, fade, &extra_after).pt(*pt);
                                     }
                                     let blocks = turns::fold_with_flags(&entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
-                                    self.wrap(s, turns::block_row(s, p, &t.session, &blocks, *block, *start..end, live, fade, *pt, flat_exec))
-                                });
+                                    turns::block_row(s, p, &t.session, &blocks, *block, *start..end, live, fade, *pt, flat_exec)
+                                }));
                             }
                         }
                         TurnRowKind::Events => {
@@ -261,13 +258,10 @@ impl RowSpec {
                                     pt.to_bits(),
                                     [open, shutting],
                                 );
-                                return rune::memo(self.key.clone(), ver, || {
-                                    ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                                    let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else {
-                                        return self.wrap(s, col());
-                                    };
-                                    self.wrap(s, turns::events_row(s, p, &t.session, &self.key, &steps).pt(*pt))
-                                });
+                                return self.wrap(s, self.memo_body(ver, || {
+                                    let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else { return col() };
+                                    turns::events_row(s, p, &t.session, &self.key, &steps).pt(*pt)
+                                }));
                             }
                         }
                         TurnRowKind::Subagent => {
@@ -288,13 +282,10 @@ impl RowSpec {
                                         s.can_open_subagent(),
                                         pt.to_bits(),
                                     );
-                                    return rune::memo(self.key.clone(), ver, || {
-                                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                                        let Some(step) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) else {
-                                            return self.wrap(s, col());
-                                        };
-                                        self.wrap(s, turns::subagent_row(s, p, &t.session, &step).pt(*pt))
-                                    });
+                                    return self.wrap(s, self.memo_body(ver, || {
+                                        let Some(step) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) else { return col() };
+                                        turns::subagent_row(s, p, &t.session, &step).pt(*pt)
+                                    }));
                                 }
                             }
                         }
@@ -314,15 +305,12 @@ impl RowSpec {
                                         pt.to_bits(),
                                         (s.tool_row_action_version(id), s.session_directory(&t.session), crate::copied::current(s)),
                                     );
-                                    return rune::memo(self.key.clone(), ver, || {
-                                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                    return self.wrap(s, self.memo_body(ver, || {
                                         let Some(Step::Tool { id, status, input, metadata, .. }) =
                                             at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs)
-                                        else {
-                                            return self.wrap(s, col());
-                                        };
-                                        self.wrap(s, crate::question_row::view(s, p, &t.session, id, status, input, metadata).pt(*pt))
-                                    });
+                                        else { return col() };
+                                        crate::question_row::view(s, p, &t.session, id, status, input, metadata).pt(*pt)
+                                    }));
                                 }
                             }
                         }
@@ -354,13 +342,10 @@ impl RowSpec {
                                             [pt.to_bits(), fade.to_bits()],
                                             copied,
                                         );
-                                        return rune::memo(self.key.clone(), ver, || {
-                                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                                            let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else {
-                                                return self.wrap(s, col());
-                                            };
-                                            self.wrap(s, turns::thought_row(s, p, &steps, live, *thinking, fade, *pt))
-                                        });
+                                        return self.wrap(s, self.memo_body(ver, || {
+                                            let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else { return col() };
+                                            turns::thought_row(s, p, &steps, live, *thinking, fade, *pt)
+                                        }));
                                     }
                                 }
                             }
@@ -386,19 +371,16 @@ impl RowSpec {
                                         pt.to_bits(),
                                         aux,
                                     );
-                                    return rune::memo(self.key.clone(), ver, || {
-                                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                                    return self.wrap(s, self.memo_body(ver, || {
                                         let slice = &t.messages[*start..range.end];
-                                        let Some(steps) = steps_from_locs(at, slice, script_diffs) else {
-                                            return self.wrap(s, col());
-                                        };
+                                        let Some(steps) = steps_from_locs(at, slice, script_diffs) else { return col() };
                                         let script_step = eff_script.and_then(|sl| sl.step(slice, script_diffs));
                                         let out_after = match &script_step {
                                             Some(st) => turns::output_after_from_script(st, &steps),
                                             None => HashMap::new(),
                                         };
-                                        self.wrap(s, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, &out_after, *pt))
-                                    });
+                                        turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, &out_after, *pt)
+                                    }));
                                 }
                             }
                         }
@@ -442,11 +424,11 @@ impl RowSpec {
                             &meta,
                             (turn, more),
                         );
-                        return rune::memo(self.key.clone(), ver, || {
-                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                        let body = self.memo_body(ver, || {
                             let run = Place { above: *above, below: *below, top: *top, fold: resolved_fold };
-                            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, run, 0.0, None, None, &meta))
+                            user_bubble(s, p, &t.session, id, text, run, 0.0, None, None, &meta)
                         });
+                        return self.wrap_turn(s, turn, more, text, body);
                     }
                 }
                 RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
@@ -468,10 +450,9 @@ impl RowSpec {
                         (meta, chip),
                         (favicons, footer_ver, footer_info),
                     );
-                    return rune::memo(self.key.clone(), ver, || {
-                        ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                        self.wrap(s, settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, keep_copy))
-                    });
+                    return self.wrap(s, self.memo_body(ver, || {
+                        settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, keep_copy)
+                    }));
                 }
                 RowContent::TurnTail { run, reply, anchor, busy, tail } => {
                     let session = t.session.as_str();
@@ -565,6 +546,11 @@ impl RowSpec {
                             s.working_state().label(),
                             is_active.then(|| s.working_state().transition_gen()),
                         );
+                        let tail_fold = match live_thought_ver.as_ref() {
+                            Some((_, _, _, true, _, _)) => super::tail::TailFold::Open,
+                            Some((_, _, _, false, true, _)) => super::tail::TailFold::Closing,
+                            _ => super::tail::TailFold::Actions,
+                        };
                         let ver = (
                             cx.turn(s, detail, s.full_codemode(session), s.flatten_code_mode()),
                             run.as_str(),
@@ -575,11 +561,8 @@ impl RowSpec {
                             (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
                             (s.turn_tail_extra_version(session), footer_ver, footer_info, (footer_ver != 0).then_some(eff_busy)),
                         );
-                        return rune::memo(self.key.clone(), ver, || {
-                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                            let (el, fold) = turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade);
-                            self.wrap_tail(s, el, fold)
-                        });
+                        let body = self.memo_body(ver, || turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade).0);
+                        return self.wrap_tail(s, body, tail_fold);
                     }
                 }
                 _ => {}
