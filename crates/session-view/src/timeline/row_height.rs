@@ -82,7 +82,7 @@ pub(super) fn text_scan(part_gen: Option<NonZeroU64>, body: &str, live: bool) ->
 /// while the chat pane stays at least `content_w + sides` wide produces zero region rebuilds.
 /// Narrower panes round to 4 pt buckets to keep resting-height seeds close while cutting drag churn.
 fn col_bucket(r: [f32; 4]) -> u32 {
-    let max_w = crate::style::content_w();
+    let max_w = crate::style::content_w().max(0.0);
     let w = (r[2] - crate::style::sides()).clamp(0.0, max_w);
     if w >= max_w { u32::MAX } else { (w / 4.0).round() as u32 }
 }
