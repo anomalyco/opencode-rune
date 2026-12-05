@@ -357,6 +357,7 @@ impl App {
                                 all.iter().any(|k| {
                                     split_panel_key(k).is_some_and(|(p, tid)| {
                                         p == PLUGIN
+                                            && tid.bytes().all(|b| b.is_ascii_digit())
                                             && (tid == "0" || !tid.starts_with('0'))
                                             && tid.parse::<u64>() == Ok(id)
                                     })
