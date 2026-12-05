@@ -388,9 +388,11 @@ function resolveStageData(win, mode) {
     }
     const { slices, total } = extractSlices(win.meanStages);
     const centerMs =
-        typeof win.latency?.meanMs === "number" && isFinite(win.latency.meanMs)
-            ? win.latency.meanMs
-            : total;
+        total > 0
+            ? total
+            : typeof win.latency?.meanMs === "number" && isFinite(win.latency.meanMs)
+              ? win.latency.meanMs
+              : 0;
     return { mode: "avg", available: total > 0, slices, total, centerMs, emptyReason: "Waiting for stage samples" };
 }
 

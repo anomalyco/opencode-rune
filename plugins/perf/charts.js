@@ -4,8 +4,8 @@
 // - Pure achromatic charcoal palette (zero blue-slate tint, zero solid black `#000` voids).
 // - Logical SVG width/height match `viewBox="0 0 W H"` (Rune rasterizes SVGs at @2x automatically).
 // - Zero `<text>` inside `<svg>`; every label and tick is rendered with crisp native `ui.text`.
-// - `2x2` `6x6` dot-matrix headroom mask behind frame oscilloscopes & tapes, with `trayKnockout`
-//   rects behind every bar so dots never bleed through bars.
+// - Clean solid `surface-1` chart beds with a whisper-subtle above-budget zone and crisp solid
+//   `5.0 ms` threshold hairline (no dot-matrix / dashed-line moiré).
 // - Subtle top-sheen gradient on bars (`0.10 -> 0` dark / `0.24 -> 0` light).
 // - Strict vermilion restraint: ONLY (1) bar segment physically above `5.0 ms` (`workMs > 5.0`,
 //   never `>= 5.0`, plus a 2px ceiling cap tick for `workMs > 8.0`), and (2) the single #1 verified
@@ -32,12 +32,10 @@ function palette(dark) {
               vermilionTop: "#f78e8b",
               line: "#fafafa",
               p995Line: "#e8e8e8",
-              dotMatrix: "#454545",
-              dotOpacity: "0.66",
-              trayKnockout: "#242424",
-              budget: "rgba(255,255,255,0.32)",
+              trayBg: "#242424",
+              overZone: "rgba(255,255,255,0.028)",
+              budget: "rgba(255,255,255,0.20)",
               allocBar: "rgba(255,255,255,0.36)",
-              sheenTop: "0.12",
               ramGradTop: "0.14",
               heapLine: "rgba(255,255,255,0.26)",
               peakLine: "rgba(255,255,255,0.24)",
@@ -52,12 +50,10 @@ function palette(dark) {
               vermilionTop: "#cc424a",
               line: "#161616",
               p995Line: "#161616",
-              dotMatrix: "#c6c6c6",
-              dotOpacity: "0.66",
-              trayKnockout: "#fafafa",
-              budget: "rgba(0,0,0,0.28)",
+              trayBg: "#fafafa",
+              overZone: "rgba(0,0,0,0.025)",
+              budget: "rgba(0,0,0,0.18)",
               allocBar: "rgba(0,0,0,0.30)",
-              sheenTop: "0.24",
               ramGradTop: "0.12",
               heapLine: "rgba(0,0,0,0.24)",
               peakLine: "rgba(0,0,0,0.22)",
@@ -221,16 +217,8 @@ function quantValue(bin) {
     return bin.lowerMs;
 }
 
-function dotMatrixDef(id, pal) {
-    return (
-        `<pattern id="${id}" width="6" height="6" patternUnits="userSpaceOnUse">` +
-        `<rect x="2" y="2" width="2" height="2" rx="0.4" fill="${pal.dotMatrix}" opacity="${pal.dotOpacity}"/>` +
-        `</pattern>`
-    );
-}
-
-// Full 0-8 ms frame oscilloscope SVG (zero gridlines, dot-matrix headroom mask, tray knockout,
-// subtle top-sheen gradient on bars, strict vermilion strictly > 5.0 ms + 2px ceiling cap tick).
+// Full 0-8 ms frame oscilloscope SVG (clean solid tray bed, subtle above-budget zone, crisp solid
+// 5.0 ms hairline, subtle top-sheen gradient on bars, strict vermilion strictly > 5.0 ms + 2px cap).
 function buildFrameHistogramSvg(frames, budgetMs, width, height, dark) {
     const w = Math.max(80, Math.round(width));
     const h = Math.max(36, Math.round(height));
@@ -248,7 +236,6 @@ function buildFrameHistogramSvg(frames, budgetMs, width, height, dark) {
     const out = [
         `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
         `<defs>`,
-        dotMatrixDef("dmf", pal),
         `<linearGradient id="bgc" x1="0" y1="${f1(yBudget)}" x2="0" y2="${f1(yZero)}" gradientUnits="userSpaceOnUse">`,
         `<stop offset="0%" stop-color="${pal.barCalmTop}"/>`,
         `<stop offset="100%" stop-color="${pal.barCalm}"/>`,
@@ -258,8 +245,8 @@ function buildFrameHistogramSvg(frames, budgetMs, width, height, dark) {
         `<stop offset="100%" stop-color="${pal.vermilion}"/>`,
         `</linearGradient>`,
         `</defs>`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayKnockout}"/>`,
-        `<rect x="0" y="${f1(padTop)}" width="${w}" height="${f1(plotH)}" fill="url(#dmf)"/>`,
+        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayBg}"/>`,
+        `<rect x="0" y="0" width="${w}" height="${f1(yBudget)}" fill="${pal.overZone}"/>`,
     ];
 
     const list = Array.isArray(frames) ? frames : [];
@@ -318,9 +305,9 @@ function buildFrameHistogramSvg(frames, budgetMs, width, height, dark) {
         out.push(`<path d="${overParts.join("")}" fill="${pal.vermilion}"/>`);
     }
 
-    // 5.0 ms budget threshold hairline.
+    // Crisp solid 5.0 ms budget threshold hairline (drawn beneath P99.5 line).
     out.push(
-        `<line x1="0" y1="${f1(yBudget)}" x2="${w}" y2="${f1(yBudget)}" stroke="${pal.budget}" stroke-width="0.75" stroke-dasharray="3,3"/>`
+        `<line x1="0" y1="${f1(yBudget)}" x2="${w}" y2="${f1(yBudget)}" stroke="${pal.budget}" stroke-width="0.75"/>`
     );
 
     // Calm monochrome rolling P99.5 polyline.
@@ -352,7 +339,7 @@ function buildAllocLaneSvg(frames, width, height, dark) {
 
     const out = [
         `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayKnockout}"/>`,
+        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayBg}"/>`,
     ];
 
     if (maxBytes > 0 && n > 0) {
@@ -395,15 +382,8 @@ function buildHorizontalTapeSvg(frames, budgetMs, width, height, dark) {
 
     const out = [
         `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
-        `<defs>`,
-        dotMatrixDef("dmht", pal),
-        `<linearGradient id="shht" x1="0" y1="0" x2="0" y2="1">`,
-        `<stop offset="0%" stop-color="#ffffff" stop-opacity="${pal.sheenTop}"/>`,
-        `<stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>`,
-        `</linearGradient>`,
-        `</defs>`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayKnockout}"/>`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="url(#dmht)"/>`,
+        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayBg}"/>`,
+        `<rect x="0" y="0" width="${w}" height="${f1(yBudget)}" fill="${pal.overZone}"/>`,
     ];
 
     const list = Array.isArray(frames) ? frames : [];
@@ -449,7 +429,7 @@ function buildHorizontalTapeSvg(frames, budgetMs, width, height, dark) {
     }
 
     out.push(
-        `<line x1="0" y1="${f1(yBudget)}" x2="${w}" y2="${f1(yBudget)}" stroke="${pal.budget}" stroke-width="0.75" stroke-dasharray="2.5,2.5"/>`
+        `<line x1="0" y1="${f1(yBudget)}" x2="${w}" y2="${f1(yBudget)}" stroke="${pal.budget}" stroke-width="0.75"/>`
     );
     out.push("</svg>");
     return out.join("");
@@ -471,11 +451,8 @@ function buildVerticalTapeSvg(frames, budgetMs, width, height, dark) {
 
     const out = [
         `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
-        `<defs>`,
-        dotMatrixDef("dmvt", pal),
-        `</defs>`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayKnockout}"/>`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="url(#dmvt)"/>`,
+        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayBg}"/>`,
+        `<rect x="${f1(xBudget)}" y="0" width="${f1(w - xBudget)}" height="${h}" fill="${pal.overZone}"/>`,
     ];
 
     const list = Array.isArray(frames) ? frames : [];
@@ -520,7 +497,7 @@ function buildVerticalTapeSvg(frames, budgetMs, width, height, dark) {
     }
 
     out.push(
-        `<line x1="${f1(xBudget)}" y1="0" x2="${f1(xBudget)}" y2="${h}" stroke="${pal.budget}" stroke-width="0.75" stroke-dasharray="2.5,2.5"/>`
+        `<line x1="${f1(xBudget)}" y1="0" x2="${f1(xBudget)}" y2="${h}" stroke="${pal.budget}" stroke-width="0.75"/>`
     );
     out.push("</svg>");
     return out.join("");
@@ -650,7 +627,7 @@ function buildMemorySparkSvg(samples, restReclaimAtMs, width, height, dark, mini
         `<stop offset="100%" stop-color="${pal.line}" stop-opacity="0"/>`,
         `</linearGradient>`,
         `</defs>`,
-        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayKnockout}"/>`,
+        `<rect x="0" y="0" width="${w}" height="${h}" fill="${pal.trayBg}"/>`,
     ];
 
     if (rssPts.length >= 2 && isFinite(lo) && isFinite(hi)) {
