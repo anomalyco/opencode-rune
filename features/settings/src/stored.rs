@@ -56,12 +56,14 @@ pub fn load() -> Settings {
     let v3 = storage::read_json(GLOBAL, V3).filter(Value::is_object);
     let language = storage::read_json(GLOBAL, LANGUAGE);
     let before_split = rune.as_ref().is_some_and(|r| r.get("showAgentPicker").is_some());
+    let migrated_sounds = rune.as_ref().is_some_and(|r| r.get("soundsDefaultV2") == Some(&json!(true)));
     let flat = match (before_split, rune, v3) {
         (true, Some(rune), _) => rune,
         (_, rune, v3) => flat(rune.unwrap_or_else(|| json!({})), v3.as_ref(), language.as_ref()),
     };
-    let settings = Settings::from_json(&flat);
-    if before_split {
+    let mut settings = Settings::from_json(&flat);
+    let sounds_changed = !migrated_sounds && settings.sounds.migrate_legacy_defaults();
+    if before_split || sounds_changed {
         save(&settings);
     }
     settings
@@ -90,6 +92,7 @@ pub fn save(settings: &Settings) {
         Some(Value::String(locale)) => storage::write_json(GLOBAL, LANGUAGE, &json!({ "locale": locale })),
         _ => storage::delete(GLOBAL, LANGUAGE),
     }
+    rune.insert("soundsDefaultV2".to_owned(), json!(true));
     storage::write_json(GLOBAL, RUNE, &Value::Object(rune));
 }
 
