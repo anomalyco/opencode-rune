@@ -43,18 +43,18 @@ const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 /// 64 MP at 4 bytes/pixel plus room for header, palette, and ICC profile.
 const MAX_DIB_BYTES: usize = 256 * 1024 * 1024 + 4 * 1024 * 1024;
 
-/// Completed background DIB clipboard read awaiting UI-thread delivery.
-struct ReadyPaste {
+/// In-flight background DIB clipboard read awaiting UI-thread delivery.
+struct PendingPaste {
+    rx: Receiver<Option<Vec<u8>>>,
     draft: Option<String>,
     require_focused: bool,
-    png: Option<Vec<u8>>,
     fallback: Option<FallbackText>,
 }
 
 /// Kernel slot holding in-flight Windows DIB clipboard fallback channels (`0` new `App` fields).
 #[derive(Default)]
 pub(crate) struct PendingClipboard {
-    in_flight: Vec<Receiver<ReadyPaste>>,
+    in_flight: Vec<PendingPaste>,
 }
 
 pub(crate) static PENDING: Slot<PendingClipboard> = Slot::new();
@@ -79,13 +79,18 @@ pub(crate) fn spawn(
     let (send, recv) = mpsc::channel();
     let spawned = rune::task::spawn("clipboard-dib-paste", move || {
         let png = read_clipboard_dib_png();
-        send.send(ReadyPaste { draft, require_focused, png, fallback }).ok();
+        send.send(png).ok();
         if let Some(wake) = waker {
             wake();
         }
     });
-    if spawned {
-        s.kernel.slots.get_mut(&PENDING).in_flight.push(recv);
+    if spawned.is_ok() {
+        s.kernel.slots.get_mut(&PENDING).in_flight.push(PendingPaste {
+            rx: recv,
+            draft,
+            require_focused,
+            fallback,
+        });
     } else if let Some(fb) = fallback {
         fb.apply(s, tx);
     }
@@ -96,26 +101,30 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if s.kernel.slots.untracked(&PENDING).in_flight.is_empty() {
         return false;
     }
+    let pending = std::mem::take(&mut s.kernel.slots.get_mut(&PENDING).in_flight);
+    let mut still_pending = Vec::new();
     let mut ready = Vec::new();
-    s.kernel.slots.get_mut(&PENDING).in_flight.retain(|rx| match rx.try_recv() {
-        Ok(item) => {
-            ready.push(item);
-            false
+    for item in pending {
+        match item.rx.try_recv() {
+            Ok(png) => ready.push((item.draft, item.require_focused, png, item.fallback)),
+            Err(mpsc::TryRecvError::Empty) => still_pending.push(item),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                ready.push((item.draft, item.require_focused, None, item.fallback));
+            }
         }
-        Err(mpsc::TryRecvError::Empty) => true,
-        Err(mpsc::TryRecvError::Disconnected) => false,
-    });
+    }
+    s.kernel.slots.get_mut(&PENDING).in_flight = still_pending;
     let mut changed = false;
-    for item in ready {
-        if !crate::type_to_compose::can_paste_in(s, &item.draft, item.require_focused) {
+    for (draft, require_focused, png, fallback) in ready {
+        if !crate::type_to_compose::can_paste_in(s, &draft, require_focused) {
             continue;
         }
-        if let Some(png) = item.png {
+        if let Some(png) = png {
             if attachments::attach_pasted_image(s, "image/png", "png", png) {
                 tx.instant();
                 changed = true;
             }
-        } else if let Some(fb) = item.fallback {
+        } else if let Some(fb) = fallback {
             fb.apply(s, tx);
             changed = true;
         }
