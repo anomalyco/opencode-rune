@@ -31,13 +31,25 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     let dark = a.dark();
 
     cx::read(Dep::Perf);
+    let label = kind_label(kind);
     let Some(snap) = cx::with_app(crate::shell::perf::snapshot_for_window) else {
-        return Ok(el().role("img").w_full().h_full());
+        return Ok(el().role("img").label(label).w_full().h_full());
     };
 
     Ok(el()
         .role("img")
+        .label(label)
         .w_full()
         .h_full()
         .shape_with(move |sz, scale| build_shape(kind, &snap, dark, sz, scale, &opts)))
+}
+
+fn kind_label(kind: PerfChartKind) -> &'static str {
+    match kind {
+        PerfChartKind::Histogram => "Frame time histogram",
+        PerfChartKind::Alloc => "UI allocations lane",
+        PerfChartKind::TapeH | PerfChartKind::TapeV => "Frame time tape",
+        PerfChartKind::StageRing => "Stage attribution ring",
+        PerfChartKind::MemorySpark | PerfChartKind::MemorySparkMini => "Process memory sparkline",
+    }
 }

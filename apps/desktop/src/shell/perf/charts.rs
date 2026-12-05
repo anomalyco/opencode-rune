@@ -559,47 +559,69 @@ fn push_dashed_polyline(
     dash: [f32; 2],
     color: Color,
 ) -> Shape {
-    let [dash_on, dash_off] = dash;
+    const EPS: f64 = 1e-6;
+    let (dash_on, dash_off) = (f64::from(dash[0]), f64::from(dash[1]));
     let period = dash_on + dash_off;
-    if pts.len() < 2 || period <= 0.0 || dash_on <= 0.0 {
+    if pts.len() < 2 || !(period.is_finite() && dash_on > EPS && dash_off > EPS) {
         return shape;
     }
-    let mut phase = 0.0f32;
+    let flush = |s: Shape, run: &mut Vec<[f32; 2]>| -> Shape {
+        if run.len() >= 2 {
+            s.stroke_with(std::mem::take(run), false, width, LineCap::Butt, color)
+        } else {
+            run.clear();
+            s
+        }
+    };
+    let mut phase = 0.0f64;
     let mut run: Vec<[f32; 2]> = Vec::new();
     for seg in pts.windows(2) {
-        let ([x0, y0], [x1, y1]) = (seg[0], seg[1]);
+        let (x0, y0) = (f64::from(seg[0][0]), f64::from(seg[0][1]));
+        let (x1, y1) = (f64::from(seg[1][0]), f64::from(seg[1][1]));
         let (dx, dy) = (x1 - x0, y1 - y0);
         let len = dx.hypot(dy);
-        if !(len.is_finite() && len > 1e-5) {
+        if !(len.is_finite() && len > EPS) {
             continue;
         }
         let inv = 1.0 / len;
-        let mut cursor = 0.0f32;
-        while cursor < len - 1e-5 {
+        let mut cursor = 0.0f64;
+        while cursor < len - EPS {
             let on = phase < dash_on;
             let rem = if on { dash_on - phase } else { period - phase };
-            let next = (cursor + rem.min(len - cursor).max(1e-5)).min(len);
+            if rem <= EPS {
+                if on {
+                    phase = dash_on;
+                    shape = flush(shape, &mut run);
+                } else {
+                    phase = 0.0;
+                }
+                continue;
+            }
+            let next = (cursor + rem.min(len - cursor)).min(len);
+            if next <= cursor {
+                break;
+            }
             if on {
                 if run.is_empty() {
-                    run.push([x0 + dx * (cursor * inv), y0 + dy * (cursor * inv)]);
+                    let t0 = cursor * inv;
+                    run.push([(x0 + dx * t0) as f32, (y0 + dy * t0) as f32]);
                 }
-                run.push([x0 + dx * (next * inv), y0 + dy * (next * inv)]);
-            } else if run.len() >= 2 {
-                shape = shape.stroke_with(std::mem::take(&mut run), false, width, LineCap::Butt, color);
+                let t1 = next * inv;
+                run.push([(x0 + dx * t1) as f32, (y0 + dy * t1) as f32]);
             } else {
-                run.clear();
+                shape = flush(shape, &mut run);
             }
-            phase = (phase + (next - cursor)) % period;
-            if phase >= dash_on && run.len() >= 2 {
-                shape = shape.stroke_with(std::mem::take(&mut run), false, width, LineCap::Butt, color);
+            phase += next - cursor;
+            if on && phase >= dash_on - EPS {
+                phase = dash_on;
+                shape = flush(shape, &mut run);
+            } else if !on && phase >= period - EPS {
+                phase = 0.0;
             }
             cursor = next;
         }
     }
-    if run.len() >= 2 {
-        shape = shape.stroke_with(run, false, width, LineCap::Butt, color);
-    }
-    shape
+    flush(shape, &mut run)
 }
 
 /// Process memory area sparkline (`memorySpark` / `memorySparkMini`).
