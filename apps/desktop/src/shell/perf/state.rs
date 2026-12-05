@@ -169,7 +169,9 @@ impl Default for PerfState {
 
 /// Inputs to the pure [`step`] transition function.
 pub(super) enum Event {
-    Hide,
+    Hide {
+        fallback_history: Option<ProcessHistory>,
+    },
     Close,
     Rest,
     ControlApplied {
@@ -248,15 +250,18 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
         (seeded @ PerfState::Seeded { .. }, _) => {
             *state = seeded;
         }
-        (PerfState::Hidden { retained, retained_history, counters }, Event::Hide) => {
+        (PerfState::Hidden { retained, retained_history, counters }, Event::Hide { .. }) => {
             *state = PerfState::Hidden { retained, retained_history, counters };
         }
-        (PerfState::Visible { capture_lease, published, counters, .. }, Event::Hide) => {
+        (
+            PerfState::Visible { capture_lease, published, counters, .. },
+            Event::Hide { fallback_history },
+        ) => {
             fx.push(Effect::SetGateVisible(false));
             fx.push(Effect::DropLease);
             let retained_history = match capture_lease {
                 CaptureLease::Frozen { retained_history, .. } => retained_history,
-                CaptureLease::Live => None,
+                CaptureLease::Live => fallback_history,
             };
             *state = PerfState::Hidden {
                 retained: published.snapshot().cloned(),
@@ -372,13 +377,13 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
         }
         (
             PerfState::Visible { capture_lease, published, counters, .. },
-            Event::Poll { displayed: false, .. },
+            Event::Poll { displayed: false, fallback_history, .. },
         ) => {
             fx.push(Effect::SetGateVisible(false));
             fx.push(Effect::DropLease);
             let retained_history = match capture_lease {
                 CaptureLease::Frozen { retained_history, .. } => retained_history,
-                CaptureLease::Live => None,
+                CaptureLease::Live => fallback_history,
             };
             *state = PerfState::Hidden {
                 retained: published.snapshot().cloned(),

@@ -235,10 +235,18 @@ pub fn install(app: &mut App, handle: WindowHandle) {
 }
 
 fn pause_capture(slot: &mut WindowPerf) {
-    let fx = step(&mut slot.state, Event::Hide);
+    let now = rune::time::now();
+    // If an armed trigger auto-froze on `Encoded` before the next displayed poll, snapshot
+    // shared `ProcessHistory` before `Effect::DropLease` clears it on last-lease drop.
+    let auto_froze = matches!(
+        slot.state,
+        PerfState::Visible { capture_lease: CaptureLease::Live, .. }
+    ) && slot.handle.core.borrow().monitor.snapshot(now).capture() == Capture::Frozen;
+    let fallback_history = if auto_froze { process::clone_history() } else { None };
+    let fx = step(&mut slot.state, Event::Hide { fallback_history });
     slot.self_image_only.set(false);
     slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
-    slot.execute_basic_effects(fx, rune::time::now());
+    slot.execute_basic_effects(fx, now);
 }
 
 /// Returns a cloned [`HostSpanHandle`] strictly when this window's `FrameGate` is enabled.
@@ -262,7 +270,6 @@ pub fn on_visibility_hidden(app: &mut App) {
         return;
     }
     pause_capture(slot);
-    slot.handle.core.borrow_mut().monitor.set_export_recording(false);
 }
 
 /// Immediately clears `slot_open`, drops `ProcessLease`, releases the export ring and span
@@ -457,7 +464,13 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         PerfState::Visible { capture_lease: state::CaptureLease::Frozen { .. }, .. }
             | PerfState::Hidden { retained_history: Some(_), .. }
     );
-    let capture_freeze_proc = displayed && capture == Capture::Frozen && !already_frozen;
+    let capture_freeze_proc = capture == Capture::Frozen
+        && !already_frozen
+        && (displayed
+            || matches!(
+                slot.state,
+                PerfState::Visible { capture_lease: CaptureLease::Live, .. }
+            ));
     let fallback_process = capture_freeze_proc.then(process::snapshot);
     let fallback_history = if capture_freeze_proc { process::clone_history() } else { None };
 

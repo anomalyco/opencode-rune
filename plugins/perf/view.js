@@ -765,6 +765,7 @@ function exportButton(key, env, hasFrames, compact) {
         radius: compact ? 4 : 3,
         center: true,
         shrink: false,
+        disabled,
         onPress: disabled ? null : () => { env.exportTrace(); },
     };
     if (disabled) {
@@ -979,11 +980,13 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
     const showP50P95 = !stacked || plotW >= 250;
     const showP99 = plotW >= 285;
     const showInput = !stacked && plotW >= 390;
-    const wideStackedCtl = plotW >= 230 + (hasExport ? 26 : 0);
+    const showStackedStatus = plotW >= 230;
+    const tightStackedCtl = plotW < 230 + (hasExport ? 26 : 0);
 
     const layoutFlags =
         `${stacked ? 1 : 0}${tightCtl ? 1 : 0}${narrowTitle ? 1 : 0}${showAct ? 1 : 0}` +
-        `${showStatus ? 1 : 0}${showP50P95 ? 1 : 0}${showP99 ? 1 : 0}${showInput ? 1 : 0}${wideStackedCtl ? 1 : 0}:${actionsKey}:${exportKey}`;
+        `${showStatus ? 1 : 0}${showP50P95 ? 1 : 0}${showP99 ? 1 : 0}${showInput ? 1 : 0}` +
+        `${showStackedStatus ? 1 : 0}${tightStackedCtl ? 1 : 0}:${actionsKey}:${exportKey}`;
     const memoKey =
         `${w.revision}:${activityKey(w.activity)}:${w.capture}:${l.verdict}:${l.count}:${l.breaches}:${budget}:${ceil}:` +
         `${themeId}:${themeTag}:${bw}:${bh}:${exactPlotH}:${ah}:${layoutFlags}:` +
@@ -1109,8 +1112,8 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
                 ui.row(
                     { key: `${keyPrefix}-ctl-row`, w: "full", h: 18, align: "center", justify: "between", gap: 4, shrink: false },
                     [
-                        captureControls(env, snap, dark, !wideStackedCtl),
-                        wideStackedCtl
+                        captureControls(env, snap, dark, tightStackedCtl),
+                        showStackedStatus
                             ? ui.text(statusText, {
                                   ...MICRO,
                                   color: l.breaches > 0 || w.capture !== "live" ? "text-muted" : "text-faint",

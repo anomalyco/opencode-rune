@@ -41,6 +41,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let seedApplied = false;
     /** @type {"idle" | "saving"} */
     let exportState = "idle";
+    let disposed = false;
     let bottomHandle = null;
     let rightHandle = null;
 
@@ -115,28 +116,34 @@ module.exports = plugin.defineWindow((ctx) => {
             return exportState;
         },
         async exportTrace() {
-            if (exportState === "saving") return;
+            if (disposed || exportState === "saving") return;
             if (typeof Diagnostics.PerfExportAsync !== "function") return;
             exportState = "saving";
-            refresh();
+            if (visible) refresh();
             let saved = null;
             let err = null;
             try {
                 saved = await Diagnostics.PerfExportAsync();
             } catch (e) {
                 err = e && e.message ? String(e.message) : "Could not export trace";
+            } finally {
+                exportState = "idle";
+                if (!disposed && visible) refresh();
             }
-            exportState = "idle";
-            refresh();
+            if (disposed) return;
             const reason = err || (saved && saved.error ? String(saved.error) : null);
-            if (reason) {
+            const trimmed =
+                !reason && saved && typeof saved.path === "string" ? saved.path.trim() : "";
+            const file = trimmed.length > 0 ? trimmed.split(/[\\/]/).pop() || "" : "";
+            if (!file) {
+                const msg = reason || "Could not export trace";
                 if (Toast && typeof Toast.Error === "function") {
-                    Toast.Error("Export failed", reason);
+                    Toast.Error("Export failed", msg);
+                } else if (Toast && typeof Toast.Show === "function") {
+                    Toast.Show({ title: "Export failed", description: msg, variant: "error" });
                 }
                 return;
             }
-            const rawPath = saved && typeof saved.path === "string" ? saved.path : "";
-            const file = rawPath.split(/[\\/]/).pop() || "opencode-perf.json";
             if (Toast && typeof Toast.Info === "function") {
                 Toast.Info(`Saved ${file}`);
             } else if (Toast && typeof Toast.Show === "function") {
@@ -189,6 +196,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     ctx.Disposing.Connect(() => {
+        disposed = true;
         cache.releaseAll();
     });
 });

@@ -491,6 +491,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
                 let embed_m = crate::plugin_host::native::embeds::take_messages(app);
                 post_c |= crate::plugin_host::services::timeline::poll(app, tx);
                 post_c |= crate::plugin_host::services::composer_state::poll_route(app);
+                // A flyout row's aim came due: the row under the resting pointer takes over.
                 if let Overlay::Popover { flyout, .. } = &app.plugins.overlay
                     && let Some((attempt, due)) = flyout.due()
                     && now + 1e-9 >= due
@@ -529,9 +530,11 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         let Some(vm) = p.script().and_then(Script::vm_id) else { continue };
         let half = p.half.clone();
         let before = half.epoch.get();
-        let label = crate::shell::perf::spans::bundled_plugin_label(p.tier, &p.manifest.id);
+        let label = perf_spans
+            .as_ref()
+            .map(|_| crate::shell::perf::spans::bundled_plugin_label(p.tier, &p.manifest.id));
         let mut ran = crate::shell::perf::spans::record_opt(
-            perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_EVENTS, Some("plugin_host.events"),
+            perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_EVENTS, label,
             || {
                 let mut ran = false;
                 for (signal, args) in services::process::drain(&half, vm) {
@@ -548,6 +551,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
                 if (watch_more || ws_more) && let Some(w) = &app.plugins.waker {
                     w();
                 }
+                // Taken only when there is some: a write to the host rebuilds every region showing it.
                 let caught = if app.plugins.dormant.catch_up.contains_key(&*half.id) {
                     app.plugins.dormant.catch_up.remove(&*half.id).unwrap_or_default()
                 } else {
@@ -605,6 +609,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
                 if fresh || changed || delivered || ran || broadcast_pending {
                     ran |= services::fire_watched(app, i, vm);
                 }
+                // Always advance watermarks even for unsubscribed plugins so broadcast_pending never spins.
                 half.host_window_closed_seq.set(cur_closed_seq);
                 half.workspace_removed_seq.set(cur_removed_seq);
                 ran
@@ -613,7 +618,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         let p = &app.plugins.list[i];
         let Some(script) = p.script() else { continue };
         ran |= crate::shell::perf::spans::record_opt(
-            perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_VM, Some(label),
+            perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_VM, label,
             || cx::enter(app, || script.poll(now, tx)),
         );
         delivered |= ran;
@@ -621,12 +626,13 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         changed |= plugin_changed;
         non_perf_changed |= plugin_changed;
     }
-    let sync_changed = crate::shell::perf::spans::record_opt(
+    crate::shell::perf::spans::record_opt(
         perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.requests"),
-        || {
-            requests::carry_out(app, tx);
-            crate::plugin_host::aux_windows::sync_renders(app, tx)
-        },
+        || requests::carry_out(app, tx),
+    );
+    let sync_changed = crate::shell::perf::spans::record_opt(
+        perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_MEDIA_REQ, None,
+        || crate::plugin_host::aux_windows::sync_renders(app, tx),
     );
     let tail_changed = sync_changed || entry_epoch != epoch() || delivered;
     changed |= tail_changed;
@@ -634,6 +640,10 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     if only_perf_self_img {
         crate::shell::perf::note_self_image_decode(app);
     }
+    // What a plugin shows lives in its VM, which `Tracked` can't see: a poll that changed what
+    // plugins draw marks the host written, so the regions that show plugin surfaces build again.
+    // Skip the global touch when only `perf` SVG images settled: `note_self_image_decode` bumps
+    // `perf`'s scoped revision (`Dep::Perf`) so unrelated shell regions stay cached.
     if changed && !only_perf_self_img {
         rune::Tracked::touch(&app.plugins);
     }

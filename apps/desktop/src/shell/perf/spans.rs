@@ -175,8 +175,8 @@ pub fn record_opt<R>(
 }
 
 /// Times a single scheduled system under its allowlisted span bucket and records `name` as a
-/// `topSystem` candidate (omitting `plugin_host.poll` so inner per-plugin and sub-block samples
-/// report the specific culprit instead of the outer umbrella).
+/// `topSystem` candidate (omitting `plugin_host.poll` and `servers.runtime` so inner per-plugin
+/// and per-server samples report the specific culprit instead of the outer umbrella).
 #[inline]
 pub fn run_scheduled<R>(
     handle: &HostSpanHandle,
@@ -185,6 +185,6 @@ pub fn run_scheduled<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let id = span_for_system(stage, name);
-    let sample = (name != "plugin_host.poll").then_some(name);
+    let sample = (!matches!(name, "plugin_host.poll" | "servers.runtime")).then_some(name);
     record_with_sample(handle, id, sample, f)
 }
