@@ -182,27 +182,54 @@ fn slash(p: &Pal, before: f32, after: f32) -> El {
 /// header keeps its machine's state from one layout to the next; a copy on a stage starts full.
 fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, scope: &str) -> HeaderFit {
     let Some(info) = info else { return HeaderFit::Full };
-    let width = |key: &str| rune::memo::layout_with(&scoped(scope, key), |r| r[2]);
-    // The location and the actions are as wide as what they show, and a root's limit is none, so
-    // a resize moves none of these; only the title's box grows and shrinks with the window.
-    let Some(location) = width("header-location") else { return HeaderFit::Full };
-    let actions = rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0);
-    let limit = if info.parent.is_some() { (rune::memo::layout_with(&header_key(scope), |r| r[2]).unwrap_or(0.0) - 22.0) * 0.6 } else { f32::INFINITY };
+    let prev = if scope.is_empty() { FIT.get() } else { HeaderFit::Full };
+    let settling = matches!(prev, HeaderFit::Compact { expanded: Some(_), .. });
+    // Keep `"header-actions"` warm in `layout_seen.rects` without invalidating on raw badge-width
+    // changes so switching tabs while fit stays unchanged never triggers a second view pass.
+    let keep_actions = || {
+        if !settling {
+            let _ = rune::memo::layout_with("header-actions", |_| ());
+        }
+    };
+    let actions = if settling { rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0) } else { 0.0 };
+    let state = prev.settled(actions);
     let label = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
     let base = Measured {
-        location,
+        location: 0.0,
         title_box: 0.0,
         title: title_width(s, info),
         project: text_w(proj, label) + 8.0,
         worktree: worktree.map(|w| text_w(w, label) + 8.0),
-        limit,
+        limit: f32::INFINITY,
         actions,
     };
-    let state = if scope.is_empty() { FIT.get() } else { HeaderFit::Full }.settled(actions);
-    // Read as the fit it gives, so a resize re-runs the view only when the fit flips.
-    let Some(next) = rune::memo::layout_with(&scoped(scope, "header-title"), move |r| state.measured(Measured { title_box: r[2], ..base })) else {
+    // For root sessions (`limit == INFINITY`), `location` cancels out of every `HeaderFit::measured`
+    // inequality; for subagents, `expanded.min(limit) <= expanded` guarantees `Full` whenever the
+    // unbounded check is `Full`. Only read `header-location` / header width when a subagent tightens.
+    let title_key = scoped(scope, "header-title");
+    let Some(mut next) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..base })) else {
+        keep_actions();
         return HeaderFit::Full;
     };
+    if info.parent.is_some() && next != HeaderFit::Full {
+        let Some(location) = rune::memo::layout_with(&scoped(scope, "header-location"), |r| r[2]) else {
+            keep_actions();
+            return HeaderFit::Full;
+        };
+        let limit = (rune::memo::layout_with(&header_key(scope), |r| r[2]).unwrap_or(0.0) - 22.0) * 0.6;
+        let bounded = Measured { location, limit, ..base };
+        let Some(exact) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..bounded })) else {
+            keep_actions();
+            return HeaderFit::Full;
+        };
+        next = exact;
+    }
+    if !settling && matches!(next, HeaderFit::Compact { expanded: Some(_), .. }) {
+        let expanded = rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0);
+        next = HeaderFit::Compact { expanded: Some(expanded), saved: 0.0 };
+    } else {
+        keep_actions();
+    }
     if scope.is_empty() {
         FIT.set(next);
     }
