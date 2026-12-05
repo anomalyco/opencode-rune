@@ -24,6 +24,9 @@ pub fn drive(app: &mut App, i: usize, event: LifeEvent) {
             LifeEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, LogLevel::Error, &e),
         }
     }
+    if app.plugins.list[i].manifest.id == "perf" && !matches!(app.plugins.list[i].life, Life::Running(_)) {
+        crate::shell::perf::on_hide(app);
+    }
     bump();
 }
 
