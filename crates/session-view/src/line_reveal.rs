@@ -261,6 +261,25 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         { 0 } else { from };
         let mut targets = std::mem::take(&mut hold.pending);
         if from == 0 { targets.clear(); }
+        // Keep already-active drips in the current turn alive across an appended `Idle` notice or
+        // `live` flip so buffered text drains smoothly over 80 ms instead of snapping at turn end.
+        let mut last_idle = None;
+        for (mi, m) in t.messages.iter().enumerate().rev() {
+            match m {
+                opencode_kit::model::Message::User { .. } => break,
+                opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => {
+                    if last_idle.is_none() {
+                        last_idle = Some(mi);
+                    }
+                }
+                opencode_kit::model::Message::Assistant(a) => {
+                    if let Some(parts) = hold.drip.get(&sid).and_then(|s| s.get(&a.id)) {
+                        targets.extend(parts.keys().copied().map(|pi| (mi, pi)));
+                    }
+                }
+                _ => {}
+            }
+        }
         // Only edited/new messages need discovery. Stop at any user prompt or `Idle` notice so a
         // previous run's reply is never re-dripped while a follow-up prompt sits in `inboxes`.
         let turn_boundary = |m: &opencode_kit::model::Message| {
@@ -279,18 +298,19 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             if text.trim().is_empty() { continue; }
             let key = PartKey { session: sid.clone(), message: a.id.clone(), part: i };
             let existing = hold.drip.get(&sid).and_then(|s| s.get(&a.id)).is_some_and(|p| p.contains_key(&i));
-            if !live && !existing {
+            let part_live = live && last_idle.is_none_or(|idle_mi| mi > idle_mi);
+            if !part_live && !existing {
                 hold.mark_seen(key);
                 continue;
             }
             let settled_prior = a.completed.is_some() && prior_len.is_some_and(|prev| mi < prev);
             let already_seen = hold.seen.contains(&key) || settled_prior;
             let d = hold.drip.entry(sid.clone()).or_default().entry(a.id.clone()).or_default().entry(i)
-                .or_insert_with(|| Drip::new(text.len(), live, already_seen, instant, now));
+                .or_insert_with(|| Drip::new(text.len(), part_live, already_seen, instant, now));
             // Skipped settled parts still experience the same per-frame dt on their next delta.
             if existing { d.last_tick = hold.last_poll.get(); }
             d.message = mi;
-            let (c, wake) = d.step(text, live, instant, now, step_dt);
+            let (c, wake) = d.step(text, part_live, instant, now, step_dt);
             changed |= c;
             if let Some(w) = wake {
                 next = next.min(w);

@@ -557,7 +557,7 @@ fn place_tool<'a>(
                 Calls::One
             };
             match out.last_mut() {
-                Some(Block::Calls { kind: k, steps, at: locs, .. }) if *k == kind && kind != Calls::One => { steps.push(step); locs.push(loc); }
+                Some(Block::Calls { kind: k, steps, at: locs, .. }) if *k == kind && (kind == Calls::Files || (kind == Calls::Reads && steps.first().map(source_call_id) == Some(source_call_id(&step)))) => { steps.push(step); locs.push(loc); }
                 _ => out.push(Block::Calls { key: format!("p-{id}"), kind, steps: vec![step], at: vec![loc] }),
             }
         }
@@ -783,6 +783,12 @@ fn file_like(st: &Step) -> bool {
 fn named_skill(st: &Step) -> bool {
     st.tool_ref().is_some_and(|t| t.name == "skill" && *t.status != ToolStatus::Error && codemode::repeat_count_of(t.metadata).is_none())
         && call(st).is_some_and(|c| crate::tools::skill_name(&c).is_some())
+}
+
+fn source_call_id<'a>(st: &'a Step<'a>) -> Option<&'a str> {
+    st.tool_ref()
+        .filter(|t| t.metadata["fromExecute"].as_bool() == Some(true))
+        .and_then(|t| t.metadata["sourceCallID"].as_str().filter(|s| !s.is_empty()))
 }
 
 
