@@ -5,7 +5,7 @@
 use rune::{El, col, el, row};
 
 use super::labels::{activity_words, used_words};
-use super::{Calls, Loc, Step, call, file_like, file_tool, grouped_read, label, named_skill, script_change};
+use super::{Calls, Loc, Step, call, file_like, file_tool, grouped_read, label, named_skill, script_change, source_call_id};
 use crate::TimelineHost;
 use crate::activity::{event_row, events, label as activity};
 use crate::detail::Category;
@@ -259,12 +259,16 @@ fn plan(steps: &[Step]) -> Vec<(usize, usize)> {
     let mut i = 0;
     while i < steps.len() {
         let run = |f: fn(&Step) -> bool| steps[i..].iter().take_while(|st| f(st)).count();
+        let src = source_call_id(&steps[i]);
+        let same_src_run = |f: fn(&Step) -> bool| {
+            steps[i..].iter().take_while(|st| f(st) && source_call_id(st) == src).count()
+        };
         let n = match &steps[i] {
             st if is_work(st) => run(is_work),
             Step::Thought { .. } => run(|st| matches!(st, Step::Thought { .. })),
-            st if grouped_read(st) => run(grouped_read),
+            st if grouped_read(st) => same_src_run(grouped_read),
             st if file_like(st) => run(file_like),
-            st if named_skill(st) => run(named_skill),
+            st if named_skill(st) => same_src_run(named_skill),
             _ => 1,
         };
         out.push((i, n));

@@ -267,6 +267,26 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         { 0 } else { from };
         let mut pending = hold.pending.borrow_mut();
         if from == 0 { pending.clear(); }
+        let mut drip = hold.drip.borrow_mut();
+        // Keep already-active drips in the current turn alive across an appended `Idle` notice or
+        // `live` flip so buffered text drains smoothly over 80 ms instead of snapping at turn end.
+        let mut last_idle = None;
+        for (mi, m) in t.messages.iter().enumerate().rev() {
+            match m {
+                opencode_kit::model::Message::User { .. } => break,
+                opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => {
+                    if last_idle.is_none() {
+                        last_idle = Some(mi);
+                    }
+                }
+                opencode_kit::model::Message::Assistant(a) => {
+                    if let Some(parts) = drip.get(sid).and_then(|s| s.get(&a.id)) {
+                        pending.extend(parts.keys().copied().map(|pi| (mi, pi)));
+                    }
+                }
+                _ => {}
+            }
+        }
         // Only edited/new messages need discovery. Stop at any user prompt or `Idle` notice so a
         // previous run's reply is never re-dripped while a follow-up prompt sits in `inboxes`.
         let turn_boundary = |m: &opencode_kit::model::Message| {
@@ -279,7 +299,6 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         }
         pending.sort_unstable();
         pending.dedup();
-        let mut drip = hold.drip.borrow_mut();
         let mut seen = hold.seen.borrow_mut();
         let mut seen_order = hold.seen_order.borrow_mut();
         let mut keep_len = 0usize;
@@ -290,7 +309,8 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             let Some(opencode_kit::model::Part::Text { text }) = a.parts.get(i) else { continue };
             if text.trim().is_empty() { continue; }
             let existing = drip.get(sid).and_then(|s| s.get(&a.id)).is_some_and(|p| p.contains_key(&i));
-            if !live && !existing {
+            let part_live = live && last_idle.is_none_or(|idle_mi| mi > idle_mi);
+            if !part_live && !existing {
                 Hold::mark_seen(&mut seen, &mut seen_order, PartKey { session: sid.to_owned(), message: a.id.clone(), part: i });
                 continue;
             }
@@ -311,11 +331,11 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                     Some(m) => m,
                     None => sess_map.entry(a.id.clone()).or_default(),
                 };
-                msg_map.entry(i).or_insert_with(|| Drip::new(text.len(), live, already_seen, instant, now))
+                msg_map.entry(i).or_insert_with(|| Drip::new(text.len(), part_live, already_seen, instant, now))
             };
             let was_draining = d.shown < d.last_len;
             d.message = mi;
-            let (c, wake) = d.step(text, live, instant, now, step_dt);
+            let (c, wake) = d.step(text, part_live, instant, now, step_dt);
             changed |= c;
             visible_changed |= c || (d.shown < d.last_len) != was_draining;
             if let Some(w) = wake {
