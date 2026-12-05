@@ -385,6 +385,10 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
         })
         .on_rest(crate::App::rest);
     let mut spec = WindowSpec::from_app(format!("window-{id}"), app);
+    // The shell clips its floating window to rounded corners on Linux; let those corners show the desktop.
+    if cfg!(target_os = "linux") {
+        spec.options.transparent = true;
+    }
     // A harness's launch on the visible desktop: a process the user didn't start can't come to
     // the front, so its window would open behind theirs, covered, and stop drawing. Above every
     // window instead, without taking the focus.
