@@ -543,6 +543,8 @@ impl RowSpec {
                                 copy_y.to_bits(),
                                 footer.to_bits(),
                                 crate::knobs::actions_tail(k).duration.to_bits(),
+                                crate::disclosure::fold(k).duration.to_bits(),
+                                k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
                             ],
                             crate::knobs::working_knobs_stamp(k),
                         );
@@ -563,7 +565,8 @@ impl RowSpec {
                         );
                         return rune::memo(self.key.clone(), ver, || {
                             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                            self.wrap(s, turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade))
+                            let (el, fold) = turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade);
+                            self.wrap_tail(s, el, fold)
                         });
                     }
                 }
@@ -652,7 +655,10 @@ impl RowSpec {
             RowContent::TurnDiff { idle, from, files, pt } => {
                 crate::turn_diff::view(s, p, &t.session, t.messages[*idle].id(), from, files, *pt)
             }
-            RowContent::TurnTail { run, reply, anchor, busy, tail } => turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade),
+            RowContent::TurnTail { run, reply, anchor, busy, tail } => {
+                let (el, fold) = turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade);
+                return self.wrap_tail(s, el, fold);
+            }
             RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
                 settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, reply.is_some() && latest_copy == *reply)
             }
