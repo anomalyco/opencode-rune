@@ -69,6 +69,18 @@ impl<'a> ProjectResolver<'a> {
     }
 }
 
+fn same_face(a: &Row, b: &Row) -> bool {
+    a.session.id == b.session.id
+        && a.session.title == b.session.title
+        && a.session.updated == b.session.updated
+        && a.session.archived == b.session.archived
+        && a.status == b.status
+        && a.since == b.since
+        && a.branch == b.branch
+        && a.project.as_ref().map(|p| p.id.as_str()) == b.project.as_ref().map(|p| p.id.as_str())
+        && a.worktree == b.worktree
+}
+
 fn cell<T>(t: &Tracked<T>) -> CellVer {
     (Tracked::id(t), Tracked::version(t))
 }
@@ -161,23 +173,10 @@ pub fn snap(s: &mut App) {
     for r in &mut rows {
         r.branch = inbox.branches.get(&key, &r.session.directory).map(str::to_owned);
     }
-    let face = |r: &Row| {
-        (
-            r.session.id.as_str(),
-            r.session.title.as_str(),
-            r.session.updated,
-            r.session.archived,
-            r.status,
-            r.since,
-            r.branch.as_deref(),
-            r.project.as_ref().map(|p| p.id.as_str()),
-            r.worktree,
-        )
-    };
     let mut pushed = false;
     match inbox.servers.iter_mut().find(|(k, _)| *k == key) {
         Some((_, list)) => {
-            if list.iter().map(face).ne(rows.iter().map(face)) {
+            if list.len() != rows.len() || list.iter().zip(&rows).any(|(a, b)| !same_face(a, b)) {
                 inbox.redraw = true;
             }
             *list = rows;
