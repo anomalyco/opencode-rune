@@ -429,40 +429,61 @@ pub struct Resource {
 }
 
 /// Converts a [`Resource`]'s current state into a JS `ServerResource` object, caching the decoded
-/// text and JSON/items in the VM once per generation.
-pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource) -> JsResult<Val> {
+/// text and JSON/items in the VM once per payload generation. When `adopted` is `true` and the
+/// materialized `items` array pins cleanly in the VM, drops the duplicate Rust `Body::items`
+/// payload immediately; un-adopted VMs (such as tentative hot-reload setup) never clobber the
+/// adopted VM's pin or consume `Body::items`.
+pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource, adopted: bool) -> JsResult<Val> {
     let (status, error) = match &r.ticket {
         Ticket::Empty | Ticket::Loading { .. } => ("loading", None),
         Ticket::Ready { .. } => ("ready", None),
         Ticket::Failed { error, .. } => ("error", Some(error.as_str())),
     };
-    let generation = r.ticket.body().map_or(0, |b| b.generation);
-    let out = record(ctx, 5, |o| {
-        o.str("status", status);
-        o.opt_str("error", error);
-        o.int("generation", generation);
-    });
-    let Some(body) = r.ticket.body() else {
+    let Some((generation, payload_generation, has_items)) =
+        r.ticket.body().map(|b| (b.generation, b.payload_generation, b.has_items))
+    else {
+        let out = record(ctx, 5, |o| {
+            o.str("status", status);
+            o.opt_str("error", error);
+            o.int("generation", 0);
+        });
         let k = ctx.key("text");
         let empty = ctx.new_str("");
         ctx.obj_set(out, k, empty);
         return Ok(out);
     };
+    let out = record(ctx, 5, |o| {
+        o.str("status", status);
+        o.opt_str("error", error);
+        o.int("generation", generation);
+    });
     let vm_id = ctx.vm_id();
     let (text_val, decoded_val) = match &r.value {
-        Some((g, text, decoded))
-            if *g == body.generation
+        Some((pg, text, decoded))
+            if *pg == payload_generation
                 && decoded.vm_id() == vm_id
                 && text.as_ref().is_none_or(|t| t.vm_id() == vm_id) =>
         {
             (text.as_ref().map_or(Val::UNDEFINED, |t| t.val(ctx)), decoded.val(ctx))
         }
         _ => {
-            let (tv, text_pin) = if body.items.is_some() {
+            let Some(body) = r.ticket.body() else {
+                return Ok(out);
+            };
+            // Another VM already pinned and dropped `body.items` (e.g. tentative hot-reload VM
+            // calling `Server.Resource` during setup): report loading without clobbering `r.value`.
+            if body.has_items && body.items.is_none() {
+                return Ok(record(ctx, 3, |o| {
+                    o.str("status", "loading");
+                    o.int("generation", 0);
+                    o.str("text", "");
+                }));
+            }
+            let (tv, text_pin) = if body.has_items {
                 (Val::UNDEFINED, None)
             } else {
                 let s = ctx.new_str(&body.text);
-                (s, JsVal::pin(ctx, s))
+                (s, adopted.then(|| JsVal::pin(ctx, s)).flatten())
             };
             let dv = match &body.items {
                 Some(items) => {
@@ -475,8 +496,11 @@ pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource) -> JsResult<Val> 
                     Err(_) => Val::NULL,
                 },
             };
-            if let Some(pin) = JsVal::pin(ctx, dv) {
-                r.value = Some((body.generation, text_pin, pin));
+            if adopted && let Some(pin) = JsVal::pin(ctx, dv) {
+                r.value = Some((payload_generation, text_pin, pin));
+                if has_items && let Some(body_mut) = r.ticket.body_mut() {
+                    body_mut.items = None;
+                }
             }
             (tv, dv)
         }
@@ -485,7 +509,7 @@ pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource) -> JsResult<Val> 
         let k = ctx.key("text");
         ctx.obj_set(out, k, text_val);
     }
-    if body.items.is_some() && ctx.array_len(decoded_val) == Some(2) {
+    if has_items && ctx.array_len(decoded_val) == Some(2) {
         let items = ctx.array_get(decoded_val, 0).unwrap_or(Val::NULL);
         let json = ctx.array_get(decoded_val, 1).unwrap_or(Val::NULL);
         let (k_items, k_json) = (ctx.key("items"), ctx.key("json"));

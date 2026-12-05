@@ -131,16 +131,26 @@ impl App {
             }
         }
         let mut ran = 0usize;
+        let mut switched_with_more = false;
         loop {
-            let next = rune::Tracked::untracked(&self.jobs).server_pending.borrow_mut().pop_front();
+            let (next, had_more) = {
+                let mut q = rune::Tracked::untracked(&self.jobs).server_pending.borrow_mut();
+                (q.pop_front(), !q.is_empty())
+            };
             let Some(apply) = next else { break };
+            let before_server = (!switched_with_more && had_more).then(crate::servers::runtime::current);
             apply(self, tx);
             ran += 1;
+            if let Some(before) = before_server
+                && crate::servers::runtime::current() != before
+            {
+                switched_with_more = true;
+            }
             if bounded && (ran >= MAX_JOBS_PER_FRAME || started.elapsed() >= JOB_SLICE_BUDGET) {
                 break;
             }
         }
-        if !rune::Tracked::untracked(&self.jobs).server_pending.borrow().is_empty() {
+        if switched_with_more || !rune::Tracked::untracked(&self.jobs).server_pending.borrow().is_empty() {
             tx.wake_after(Duration::ZERO);
         }
         ran > 0
@@ -173,6 +183,7 @@ impl App {
                 !jobs.window_pending.borrow().is_empty()
             }
         };
+        let mut win_more = false;
         if has_win {
             loop {
                 let next = rune::Tracked::untracked(&self.jobs).window_pending.borrow_mut().pop_front();
@@ -183,12 +194,15 @@ impl App {
                     break;
                 }
             }
-            if !rune::Tracked::untracked(&self.jobs).window_pending.borrow().is_empty() {
+            win_more = !rune::Tracked::untracked(&self.jobs).window_pending.borrow().is_empty();
+            if win_more {
                 tx.wake_after(Duration::ZERO);
             }
         }
         let mut any = win_ran > 0;
-        any |= self.drain_server_jobs(tx, bounded, started);
+        if !win_more {
+            any |= self.drain_server_jobs(tx, bounded, started);
+        }
         let now = *self.clock;
         crate::connect::picker_reads::poll(self, now, tx);
         any |= crate::connect::picker_reads::sync_active(self, tx);
