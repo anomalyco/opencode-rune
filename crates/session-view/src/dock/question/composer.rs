@@ -193,9 +193,11 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             };
             answers = answers.child(row_el);
         }
-        // Highlight reaches 6 pt from card edges while answers stay on the 16 pt line (`question-answer-composer.css:46`).
+        // Highlight reaches 6 pt from card edges while answers stay on the 16 pt line (`question-answer-composer.css:98-99`).
+        // No `w_full`: a 100% width keeps the parent's width and the negative margins only shift it left, leaving the
+        // highlight 26 pt short of the right edge; stretching lets both margins widen it, as `margin-inline` does in CSS.
         crate::scroller::scroller(format!("q-scroll-{tab}"))
-            .hidden(col().w_full().shrink().min_h(0.0).ml(-10.0).mr(-6.0).transition(fade()), answers)
+            .hidden(col().shrink().min_h(0.0).ml(-10.0).mr(-6.0).transition(fade()), answers)
     });
 
     let body = col()
@@ -203,8 +205,10 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .w_full()
         .pt(10.0)
         .pb(6.0)
+        // `question-body`: 16 pt start (`question-answer-composer.css:21`), 12 pt end from the base dock
+        // (`packages/session-ui/src/components/question-prompt.css:23`).
         .pl(16.0)
-        .pr(16.0)
+        .pr(12.0)
         .gap(if first_has_desc { 4.0 } else { 2.0 })
         .radius(10.0)
         .fill(p.bg_base)
