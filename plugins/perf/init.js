@@ -39,6 +39,17 @@ module.exports = plugin.defineWindow((ctx) => {
     let edge = "bottom";
     let compact = true;
     let seedApplied = false;
+    /** @type {"idle" | "saving"} */
+    let exportState = "idle";
+    let bottomHandle = null;
+    let rightHandle = null;
+
+    function refresh() {
+        const active = edge === "right" ? rightHandle : bottomHandle;
+        if (active && typeof active.Refresh === "function") {
+            active.Refresh();
+        }
+    }
 
     function resolveInitialEdge() {
         const saved = normalizeEdge(edgeStore.Get());
@@ -96,6 +107,42 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         },
         hide,
+        refresh,
+        canExport() {
+            return typeof Diagnostics.PerfExportAsync === "function";
+        },
+        getExportState() {
+            return exportState;
+        },
+        async exportTrace() {
+            if (exportState === "saving") return;
+            if (typeof Diagnostics.PerfExportAsync !== "function") return;
+            exportState = "saving";
+            refresh();
+            let saved = null;
+            let err = null;
+            try {
+                saved = await Diagnostics.PerfExportAsync();
+            } catch (e) {
+                err = e && e.message ? String(e.message) : "Could not export trace";
+            }
+            exportState = "idle";
+            refresh();
+            const reason = err || (saved && saved.error ? String(saved.error) : null);
+            if (reason) {
+                if (Toast && typeof Toast.Error === "function") {
+                    Toast.Error("Export failed", reason);
+                }
+                return;
+            }
+            const rawPath = saved && typeof saved.path === "string" ? saved.path : "";
+            const file = rawPath.split(/[\\/]/).pop() || "opencode-perf.json";
+            if (Toast && typeof Toast.Info === "function") {
+                Toast.Info(`Saved ${file}`);
+            } else if (Toast && typeof Toast.Show === "function") {
+                Toast.Show({ title: `Saved ${file}` });
+            }
+        },
     };
 
     function renderEdge(slotEdge, v, props) {
@@ -108,14 +155,14 @@ module.exports = plugin.defineWindow((ctx) => {
         return view.renderSlot(env, v, props, slotEdge, compact);
     }
 
-    ctx.AddSlot({
+    bottomHandle = ctx.AddSlot({
         id: "bottom",
         at: "window.bottom",
         order: 90,
         render: (v, props) => renderEdge("bottom", v, props),
     });
 
-    ctx.AddSlot({
+    rightHandle = ctx.AddSlot({
         id: "right",
         at: "window.right",
         order: 90,
