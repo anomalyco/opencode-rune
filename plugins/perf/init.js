@@ -24,6 +24,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Toast = ctx.GetService("Toast");
 
     const lastPaneStore = Store.Value("lastPane", "bottom");
+    const compactStore = Store.Value("compact", true);
     const stageMode = Store.Memory("stageMode", "avg");
     const cache = charts.createCache(Images);
 
@@ -54,8 +55,10 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         },
         setCompact(compact) {
+            const next = !!compact;
+            compactStore.Set(next);
             if (typeof Layout.SetPanelCompact === "function") {
-                Layout.SetPanelCompact("main", !!compact);
+                Layout.SetPanelCompact("main", next);
             }
         },
     };
@@ -86,8 +89,12 @@ module.exports = plugin.defineWindow((ctx) => {
         requiresSession: true,
         run: () => {
             persistPaneIfChanged();
+            const wasVisible = Layout.PanelState("main") === "visible";
             const target = normalizePane(lastPaneStore.Get());
             Layout.TogglePanel("main", { pane: target });
+            if (!wasVisible && compactStore.Get() !== false && typeof Layout.SetPanelCompact === "function") {
+                Layout.SetPanelCompact("main", true);
+            }
         },
     });
 
