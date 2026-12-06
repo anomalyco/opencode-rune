@@ -178,17 +178,28 @@ fn slash(p: &Pal, before: f32, after: f32) -> El {
     text("/").font(SLASH).color(p.icon_faint).ml(before).mr(after)
 }
 
+/// Retains `key` in `layout_seen.rects` with a shared zero-sized `Same::Static` closure so raw
+/// width changes never trigger `layout_moved`, while keeping the rect warm for tightening passes.
+fn keep_rect(key: &str) {
+    let _ = rune::memo::layout_with(key, |_| ());
+}
+
 /// The header's fit for the width its pieces had at the last layout (`fit.ts`): the routed
 /// header keeps its machine's state from one layout to the next; a copy on a stage starts full.
 fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, scope: &str) -> HeaderFit {
     let Some(info) = info else { return HeaderFit::Full };
     let prev = if scope.is_empty() { FIT.get() } else { HeaderFit::Full };
     let settling = matches!(prev, HeaderFit::Compact { expanded: Some(_), .. });
-    // Keep `"header-actions"` warm in `layout_seen.rects` without invalidating on raw badge-width
-    // changes so switching tabs while fit stays unchanged never triggers a second view pass.
+    let is_subagent = info.parent.is_some();
     let keep_actions = || {
         if !settling {
-            let _ = rune::memo::layout_with("header-actions", |_| ());
+            keep_rect("header-actions");
+        }
+    };
+    let keep_subagent = || {
+        if is_subagent {
+            keep_rect(&scoped(scope, "header-location"));
+            keep_rect(&header_key(scope));
         }
     };
     let actions = if settling { rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0) } else { 0.0 };
@@ -205,24 +216,32 @@ fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, 
     };
     // For root sessions (`limit == INFINITY`), `location` cancels out of every `HeaderFit::measured`
     // inequality; for subagents, `expanded.min(limit) <= expanded` guarantees `Full` whenever the
-    // unbounded check is `Full`. Only read `header-location` / header width when a subagent tightens.
+    // unbounded check is `Full`, while keeping `header-location` and header width warm so tightening
+    // settles within `PASSES = 2`.
     let title_key = scoped(scope, "header-title");
     let Some(mut next) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..base })) else {
         keep_actions();
+        keep_subagent();
         return HeaderFit::Full;
     };
-    if info.parent.is_some() && next != HeaderFit::Full {
-        let Some(location) = rune::memo::layout_with(&scoped(scope, "header-location"), |r| r[2]) else {
-            keep_actions();
-            return HeaderFit::Full;
-        };
-        let limit = (rune::memo::layout_with(&header_key(scope), |r| r[2]).unwrap_or(0.0) - 22.0) * 0.6;
-        let bounded = Measured { location, limit, ..base };
-        let Some(exact) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..bounded })) else {
-            keep_actions();
-            return HeaderFit::Full;
-        };
-        next = exact;
+    if is_subagent {
+        if next != HeaderFit::Full {
+            let loc = rune::memo::layout_with(&scoped(scope, "header-location"), |r| r[2]);
+            let hdr = rune::memo::layout_with(&header_key(scope), |r| r[2]);
+            let (Some(location), Some(header_w)) = (loc, hdr) else {
+                keep_actions();
+                return HeaderFit::Full;
+            };
+            let limit = (header_w - 22.0) * 0.6;
+            let bounded = Measured { location, limit, ..base };
+            let Some(exact) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..bounded })) else {
+                keep_actions();
+                return HeaderFit::Full;
+            };
+            next = exact;
+        } else {
+            keep_subagent();
+        }
     }
     if !settling && matches!(next, HeaderFit::Compact { expanded: Some(_), .. }) {
         let expanded = rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0);

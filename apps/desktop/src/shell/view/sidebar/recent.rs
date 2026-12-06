@@ -28,7 +28,7 @@ const WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const VISIBLE: usize = 30;
 
 type CellVer = (u32, u64);
-type StampKey = (CellVer, CellVer, u64, u64, i64);
+type StampKey = (CellVer, CellVer, CellVer, u64, i64);
 struct PartitionCached { server: String, key: StampKey, pinned: Vec<usize>, visible: Vec<usize>, more: bool }
 struct ConsolidatedCached { server: String, key: StampKey, pins: Option<CellVer>, all: Vec<usize>, limit: usize, more: bool }
 
@@ -41,7 +41,7 @@ thread_local! {
 fn stamp_key(s: &App) -> StampKey {
     let _ = (&*s.sessions, &*s.recent_page, &s.project_state.recent);
     ((rune::Tracked::id(&s.sessions), rune::Tracked::version(&s.sessions)), (rune::Tracked::id(&s.recent_page), rune::Tracked::version(&s.recent_page)),
-        s.project_state.state_version(), preferences::current_generation(), s.now_minute_ms())
+        (s.project_state.state_id(), s.project_state.state_version()), preferences::current_generation(), s.now_minute_ms())
 }
 
 fn sort_and_window(s: &App, sessions: &[SessionInfo], indices: &mut [usize], now_min: i64) -> (usize, bool) {
