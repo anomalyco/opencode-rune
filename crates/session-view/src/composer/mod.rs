@@ -109,8 +109,8 @@ pub fn ghost(p: &Pal, key: &str, label: &str, chevron: bool, color: Color) -> El
 }
 
 /// [`ghost`] around any label: `button-v2` ghost-muted at size normal (`button.css:41-44,
-/// 247-283`), 28 tall with 6 pt corners and 11 in from its start. The chevron
-/// (`editor.tsx:1108`, `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in
+/// 247-283`), 28 tall with 6 pt corners and 8 in from its start so a leading toolbar label
+/// shares the 16 pt composer left spine (`8 + 8`). The chevron sits 4 after the label and 6 in
 /// from the end, in `icon-icon-muted`, or `icon-icon-base` while its menu is `open`. Its
 /// keyboard ring sits 2 inside it, where the toolbar's clip can't cut it (`editor.css:70-73`).
 pub fn ghost_with(p: &Pal, key: &str, label: El, chevron: bool, open: bool) -> El {
@@ -118,8 +118,8 @@ pub fn ghost_with(p: &Pal, key: &str, label: El, chevron: bool, open: bool) -> E
         .key(key)
         .role("button")
         .h(28.0)
-        .pl(11.0)
-        .pr(if chevron { 7.0 } else { 11.0 })
+        .pl(8.0)
+        .pr(if chevron { 6.0 } else { 8.0 })
         .gap(4.0)
         .center_y()
         .radius(6.0)
@@ -606,23 +606,26 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     };
     match face {
         Some(face) => box_el.children(face),
-        None => box_el
-            // Clicking empty space on the composer card (padding, gutter, toolbar spacer) puts
-            // pointer focus in the prompt without a keyboard ring (`field-focus.tsx` `pointer()`),
-            // instead of blurring it so typing enters via `type_to_compose` as a stray keyboard focus.
-            .preserve_focus_on_press(true)
-            .press_on_down()
-            .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                if !s.composer_edit().focused {
-                    let end = s.composer_edit().text.len();
-                    let e = s.composer_edit_mut();
-                    e.set_selection(end, end);
-                    e.focused = true;
-                }
-                tx.focus("prompt", false);
-            })
+        None => {
             // Shell mode sends no attachments, so it shows none (`editor.tsx:272`).
-            .children(if s.composer_shell_mode() { None } else { attachments::chips(s, p) })
+            let chips = if s.composer_shell_mode() { None } else { attachments::chips(s, p) };
+            let has_chips = chips.is_some();
+            box_el
+                // Clicking empty space on the composer card (padding, gutter, toolbar spacer) puts
+                // pointer focus in the prompt without a keyboard ring (`field-focus.tsx` `pointer()`),
+                // instead of blurring it so typing enters via `type_to_compose` as a stray keyboard focus.
+                .preserve_focus_on_press(true)
+                .press_on_down()
+                .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                    if !s.composer_edit().focused {
+                        let end = s.composer_edit().text.len();
+                        let e = s.composer_edit_mut();
+                        e.set_selection(end, end);
+                        e.focused = true;
+                    }
+                    tx.focus("prompt", false);
+                })
+                .children(chips)
             .child(
                 col()
                     .key("editor")
@@ -688,11 +691,11 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         // so they follow its own direction and cover the full 44 pt hit box.
                                         .pl(16.0)
                                         .pr(12.0 - SCROLLBAR)
-                                        .pt(16.0)
+                                        .pt(if has_chips { 10.0 } else { 16.0 })
                                         .pb(8.0)
                                         .color(p.text)
                                         .w_full()
-                                        .min_h(20.0 + 16.0 + 8.0)
+                                        .min_h(20.0 + if has_chips { 10.0 } else { 16.0 } + 8.0)
                                         .animate_edit_layout()
                                         .placeholder(placeholder_text, placeholder_color)
                                         .caret(p.text, p.selection).selection_style(p.field_selection)
@@ -732,6 +735,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                     // Desktop's follows the chat's width; the button's own swaps land at once.
                     .children(submit.map(|b| el().key("submit-slot").size(28.0, 28.0).child(b)))
             ))
-            .children(s.composer_below_toolbar(p)),
+            .children(s.composer_below_toolbar(p))
+        }
     }
 }
