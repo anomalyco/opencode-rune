@@ -135,6 +135,13 @@ pub(super) fn fenced(saved: &[u8], language: &str) -> bool {
 /// the boot packet and `stores::load` hydrating `plugin.debug` (which wakes `debug` in
 /// `boot::start_later` if `visible: true` was saved).
 pub(super) fn debug_bar_shown() -> bool {
+    if crate::plugin_host::services::diag::memory_log_active() {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("OPENCODE_DESKTOP_MEMORY_LOG").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
     let ns = opencode_storage::plugin_namespace("debug");
     let value = match crate::storage::plugin_value(&ns, "bar") {
         Lookup::Pending => crate::storage::boot_packet().map_or(Lookup::Pending, |boot| boot.plugin_value(&ns, "bar")),

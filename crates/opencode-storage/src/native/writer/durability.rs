@@ -320,6 +320,9 @@ impl Writer {
     pub(super) fn flush(&mut self, reason: FlushReason, started: Instant) -> FlushReport {
         let quit = matches!(reason, FlushReason::Quit | FlushReason::SessionEnd | FlushReason::UpdateRestart);
         if !self.has_pending() && (!quit || self.wal.is_clean()) {
+            if reason == FlushReason::Hide {
+                self.conn.execute_batch("PRAGMA shrink_memory").ok();
+            }
             return FlushReport { clean: true, micros: super::super::micros(started), ..FlushReport::default() };
         }
         self.written = 0;

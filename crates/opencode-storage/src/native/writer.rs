@@ -631,8 +631,8 @@ impl Writer {
             };
         }
         if !self.deferred.pending() {
-            self.conn.execute_batch("PRAGMA shrink_memory").ok();
             ran(done);
+            self.conn.execute_batch("PRAGMA shrink_memory").ok();
             return;
         }
         let seeded = import::after_first_frame(&mut self.conn, &mut self.deferred, now);
@@ -656,8 +656,8 @@ impl Writer {
             }
         }
         self.wal_unsynced(boot);
-        self.conn.execute_batch("PRAGMA shrink_memory").ok();
         ran(done);
+        self.conn.execute_batch("PRAGMA shrink_memory").ok();
     }
 }
 

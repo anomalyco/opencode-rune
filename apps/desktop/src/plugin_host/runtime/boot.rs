@@ -161,18 +161,20 @@ pub(super) fn save_record(
 /// Starts the plugins waiting for their values: one read for all of them on the storage thread,
 /// then one per turn ([`start_one_later`]).
 fn start_later(app: &mut App) {
-    // Only hydrate namespaces for plugins that declare `[[stores]]` and are not lazy
-    // (skips store-less plugins including `plugin.terminal`, which `terminal-surface` loads on demand).
-    let needs_store = |id: &str, m: &Manifest| {
-        !m.stores.is_empty() && !opencode_storage::is_lazy_plugin_namespace(&opencode_storage::plugin_namespace(id))
+    // Hydrate non-bundled plugins unconditionally (`plugin.schema.json:116`); for bundled plugins,
+    // skip store-less/lazy namespaces unless a restored session holds an open `terminal:*` tab.
+    let has_terminal_tab = app.kernel.slots.get(&crate::panels::SIDE).sessions.values().any(|st| {
+        st.tab_state.tabs.all.iter().any(|k| k.starts_with("terminal:"))
+    });
+    let needs_store = |tier: Tier, id: &str, m: &Manifest| {
+        tier != Tier::Bundled
+            || (id == "terminal" && has_terminal_tab)
+            || (!m.stores.is_empty() && !opencode_storage::is_lazy_plugin_namespace(&opencode_storage::plugin_namespace(id)))
     };
-    let ids: Vec<String> = app
-        .plugins
-        .list
-        .iter()
-        .filter(|p| needs_store(&p.manifest.id, &p.manifest))
+    let ids: Vec<String> = app.plugins.list.iter()
+        .filter(|p| needs_store(p.tier, &p.manifest.id, &p.manifest))
         .map(|p| p.manifest.id.clone())
-        .chain(app.plugins.boot.later().iter().filter(|f| needs_store(&f.manifest.id, &f.manifest)).map(|f| f.manifest.id.clone()))
+        .chain(app.plugins.boot.later().iter().filter(|f| needs_store(f.tier, &f.manifest.id, &f.manifest)).map(|f| f.manifest.id.clone()))
         .collect();
     stores::load(app, ids, true, |app, tx| {
         // Stage B is in: what the record couldn't say about overrides and trust, it does now.

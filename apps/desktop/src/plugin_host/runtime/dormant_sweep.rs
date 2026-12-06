@@ -24,6 +24,9 @@ const COLD_AFTER_SECS: f64 = 120.0;
 const PING_PONG_SECS: f64 = 15.0;
 /// Upper bound (seconds) on active-sleep backoff cooldown.
 const MAX_COOLDOWN_SECS: f64 = 960.0;
+/// Maximum transcript bytes scanned per cache miss when checking for fenced plugin code blocks;
+/// exceeding this budget returns conservative `true` so huge transcripts never stall the UI thread.
+const CODE_BLOCK_SCAN_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 
 /// Explicit cadence state machine for periodic active-window dormancy checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -128,6 +131,8 @@ fn step_warmth(state: Option<Warmth>, event: WarmthEvent) -> (Warmth, WarmthEffe
 pub(super) struct ActiveSleep {
     sweep: Cell<SweepPhase>,
     warmth: RefCell<BTreeMap<String, Warmth>>,
+    /// Per-plugin cached `(session_id, own_transcript_version, has_matching_code_block)`.
+    code_block_cache: RefCell<BTreeMap<String, (String, u64, bool)>>,
 }
 
 impl ActiveSleep {
@@ -151,6 +156,7 @@ impl ActiveSleep {
 
     pub(super) fn forget(&self, id: &str) {
         self.warmth.borrow_mut().remove(id);
+        self.code_block_cache.borrow_mut().remove(id);
     }
 
     fn reset_sweep(&self) {
@@ -185,6 +191,10 @@ pub(super) fn sleep_recorded(app: &mut App, id: &str) -> bool {
         || app.any_other_live_window()
         || app.settings_open()
         || super::boot::background(id)
+        || !rune::Tracked::untracked(&app.plugins).events.borrow().is_empty()
+        || app.kernel.slots.try_untracked(&crate::switcher::SWITCHER).is_some_and(|s| s.is_open())
+        || app.kernel.slots.try_untracked(&crate::suggestions::SUGGEST).is_some_and(|s| s.state.is_open())
+        || app.composer_ext.pickers.open().is_some()
     {
         return false;
     }
@@ -253,6 +263,7 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
     {
         return false;
     }
+    plugins.dormant.active.code_block_cache.borrow_mut().retain(|id, _| plugins.list.iter().any(|p| p.manifest.id == *id));
     let mut warmth = plugins.dormant.active.warmth.borrow_mut();
     warmth.retain(|id, _| plugins.list.iter().any(|p| p.manifest.id == *id));
     let mut coldest: Option<(usize, String, f64)> = None;
@@ -304,47 +315,61 @@ fn has_mobile_panel(record: &Record) -> bool {
 
 /// Whether `session`'s loaded transcript (or still-displayed cold boot preview) contains a fenced
 /// code block matching any language recorded by `record`'s `code_blocks` contribution.
-/// Avoids pinning `rune-ui` on sessions with zero ```ui blocks; `surfaces::code_block_of` wakes it
-/// immediately via `want_now` whenever one streams in or scrolls into view.
-fn session_has_code_block(app: &App, session: &str, record: &Record) -> bool {
+/// Scans newest-first with a per-plugin `(session_id, own_transcript_version)` cache and a hard
+/// [`CODE_BLOCK_SCAN_BUDGET_BYTES`] cap (returning conservative `true` past budget).
+fn session_has_code_block(app: &App, id: &str, session: &str, record: &Record) -> bool {
     let Some(langs) = code_block_languages(record) else {
         return true;
     };
     if langs.is_empty() {
         return false;
     }
-    let matches_text = |text: &str| langs.iter().any(|lang| super::first_screen::fenced(text.as_bytes(), lang));
-    if let Some(transcript) = rune::Tracked::untracked(&app.transcripts).get(session) {
-        use opencode_kit::model::{Message, Part};
-        return transcript.messages.iter().any(|msg| match msg {
-            Message::User { text, .. } => matches_text(text),
-            Message::Assistant(a) => a.parts.iter().any(|part| match part {
-                Part::Text { text } | Part::Reasoning { text, .. } => matches_text(text),
+    let Some(transcript) = rune::Tracked::untracked(&app.transcripts).get(session) else {
+        return rune::Tracked::untracked(&app.launch)
+            .cold_transcript
+            .as_ref()
+            .is_some_and(|c| c.id == session);
+    };
+    let ver = app.own_transcript_version(session);
+    let cache = &rune::Tracked::untracked(&app.plugins).dormant.active.code_block_cache;
+    if let Some((sid, cached_ver, hit)) = cache.borrow().get(id)
+        && sid == session
+        && *cached_ver == ver
+    {
+        return *hit;
+    }
+    let mut scanned: usize = 0;
+    let mut check = |text: &str| -> bool {
+        if text.len() > CODE_BLOCK_SCAN_BUDGET_BYTES.saturating_sub(scanned) {
+            return true;
+        }
+        scanned += text.len();
+        langs.iter().any(|lang| super::first_screen::fenced(text.as_bytes(), lang))
+    };
+    use opencode_kit::model::{Message, Part};
+    let found = transcript.messages.iter().rev().any(|msg| match msg {
+        Message::User { text, .. } => check(text),
+        Message::Assistant(a) => a.parts.iter().rev().any(|part| match part {
+            Part::Text { text } | Part::Reasoning { text, .. } => check(text),
+            Part::Tool { .. } => false,
+        }),
+        Message::Note { text, step, .. } => {
+            step.parts.iter().rev().any(|part| match part {
+                Part::Text { text } | Part::Reasoning { text, .. } => check(text),
                 Part::Tool { .. } => false,
-            }),
-            Message::Note { text, step, .. } => {
-                matches_text(text)
-                    || step.parts.iter().any(|part| match part {
-                        Part::Text { text } | Part::Reasoning { text, .. } => matches_text(text),
-                        Part::Tool { .. } => false,
-                    })
-            }
-            Message::Compaction(_) | Message::Notice(_) => false,
-        });
-    }
-    if rune::Tracked::untracked(&app.launch).cold_transcript.as_ref().is_some_and(|c| c.id == session) {
-        return match crate::storage::boot_preview(opencode_kit::servers::ServerKey::sidecar().as_str(), session) {
-            Some((_, bytes)) => langs.iter().any(|lang| super::first_screen::fenced(&bytes, lang)),
-            None => true,
-        };
-    }
-    false
+            }) || check(text)
+        }
+        Message::Compaction(_) | Message::Notice(_) => false,
+    });
+    cache.borrow_mut().insert(id.to_owned(), (session.to_owned(), ver, found));
+    found
 }
 
-/// Whether plugin `id` currently contributes a visible model-picker badge or composer-trigger
-/// budget warning (`session_view::pickers::view::model_trigger_badge`, `opencode#66845`).
-/// `go_usage` only renders inside the open model picker header (`pickers/workspace.rs`), and
-/// `Composer.PickerChanged` wakes and refreshes `usage` when the picker reopens.
+/// Whether plugin `id` must stay awake for Console model-budget badges or OpenCode Go usage.
+/// Keeps `usage` awake whenever `model_badges` carries any Console budget with a remaining amount
+/// so live `session.execution.succeeded` updates preserve low-credit warnings (`opencode#66845`),
+/// while Go-only `go_usage` sleeps once the model picker closes (`pickers/workspace.rs`, woken via
+/// `Composer.PickerChanged` on reopen).
 fn usage_badge_visible(app: &App, id: &str) -> bool {
     let plugins = rune::Tracked::untracked(&app.plugins);
     let badges = plugins.model_badges.get(id).map(|(_, m)| m).filter(|m| !m.is_empty());
@@ -355,32 +380,7 @@ fn usage_badge_visible(app: &App, id: &str) -> bool {
     if app.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model) {
         return true;
     }
-    let Some(badges) = badges else {
-        return false;
-    };
-    use crate::pickers::PickerHost as _;
-    let sel = app.selection().model;
-    if sel.id.is_empty() {
-        return false;
-    }
-    let key = sel.key();
-    let Some((_, _, Some(left))) = badges.get(&key) else {
-        return false;
-    };
-    if *left <= 0.0 {
-        return false;
-    }
-    let cat = &*app.composer_ext.pickers.catalog;
-    let Some(model) = cat.models.iter().find(|m| m.key == key) else {
-        return false;
-    };
-    if model.free {
-        return false;
-    }
-    let context = cat.limits.get(&key).copied().unwrap_or(0) as f64;
-    let input_cost = cat.input_costs.get(&key).copied().unwrap_or(0.0);
-    let request = (context / 1_000_000.0) * input_cost;
-    *left < request * 3.0
+    badges.is_some_and(|m| m.values().any(|(_, _, left)| left.is_some()))
 }
 
 fn has_native_browser_tabs(app: &App, id: &str) -> bool {
@@ -406,13 +406,13 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
     {
         return true;
     }
-    let more_owner = app
+    let more_tab = app
         .layout
         .narrow
         .more
         .drawn_view()
-        .and_then(crate::panels::tabs::split_panel_key)
-        .map(|(owner, _)| owner);
+        .and_then(crate::panels::tabs::split_panel_key);
+    let more_owner = more_tab.map(|(owner, _)| owner);
     if more_owner == Some(id) {
         return true;
     }
@@ -437,13 +437,16 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
             // need a live VM while idle.
             if (own_slot && slots.iter().any(|e| !is_new_tab_slot(e)))
                 || has_non_empty(record, "composer_pills")
-                || session_has_code_block(app, session, record)
+                || session_has_code_block(app, id, session, record)
                 || (shows_launchers(app, session) && launcher_needs(record))
             {
                 return true;
             }
             let mut has_file = more_owner == Some("file");
             let mut file_instances: Vec<&str> = Vec::new();
+            if let Some(("file", inst)) = more_tab {
+                file_instances.push(inst);
+            }
             if app.narrow() {
                 if has_mobile_panel(record) {
                     return true;
