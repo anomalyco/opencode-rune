@@ -9,6 +9,47 @@
 use std::io::{BufRead, BufReader, Read};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+/// Explicit state machine throttling idle thread-heap collection on the `opencode-events` stream
+/// reader: active delta streams skip collection, while quiet intervals (such as the server's 15 s
+/// `server.heartbeat`), oversized line shrinks, and stream teardown drain retained pages.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamHeap {
+    Clean,
+    Dirty { last_event: Instant },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum StreamHeapEvent {
+    Event(Instant),
+    Quiet(Instant),
+    LargeShrink,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_stream_heap(state: &mut StreamHeap, event: StreamHeapEvent) -> bool {
+    const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
+    match (*state, event) {
+        (_, StreamHeapEvent::Event(now)) => {
+            *state = StreamHeap::Dirty { last_event: now };
+            false
+        }
+        (_, StreamHeapEvent::LargeShrink) => {
+            *state = StreamHeap::Clean;
+            true
+        }
+        (StreamHeap::Dirty { last_event }, StreamHeapEvent::Quiet(now))
+            if now.duration_since(last_event) >= IDLE_COLLECT_DELAY =>
+        {
+            *state = StreamHeap::Clean;
+            true
+        }
+        (StreamHeap::Clean | StreamHeap::Dirty { .. }, StreamHeapEvent::Quiet(_)) => false,
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
@@ -264,6 +305,7 @@ impl Server {
         let mut reader = BufReader::new(resp.into_body().into_reader());
         let mut line = String::new();
         let mut accumulator = FrameAccumulator::new();
+        let mut heap = StreamHeap::Clean;
         let limit = FRAME_LIMIT as u64;
         loop {
             if !stream.live(epoch) {
@@ -277,6 +319,9 @@ impl Server {
             line.clear();
             if shrink {
                 line.shrink_to(64 * 1024);
+                if step_stream_heap(&mut heap, StreamHeapEvent::LargeShrink) {
+                    rune::task::idle();
+                }
             }
             let read = match (&mut reader).take(limit + 1).read_line(&mut line) {
                 Ok(n) => n,
@@ -284,6 +329,9 @@ impl Server {
                     if !stream.live(epoch) {
                         stream_step(state, StreamEvent::Closed);
                         return Ok(());
+                    }
+                    if matches!(heap, StreamHeap::Dirty { .. }) {
+                        rune::task::idle();
                     }
                     return Err(down(read_failure(e)));
                 }
@@ -303,13 +351,27 @@ impl Server {
             stream.heard();
             let event = match accumulator.step(line.trim_end_matches(['\r', '\n'])) {
                 FrameOutcome::None => {
-                    if !matches!(state, StreamState::Open { .. }) && Instant::now() >= handshake_deadline {
+                    let now = Instant::now();
+                    if !matches!(state, StreamState::Open { .. }) && now >= handshake_deadline {
                         return Err(down(WireKind::TimedOut));
+                    }
+                    if matches!(accumulator, FrameAccumulator::Idle)
+                        && step_stream_heap(&mut heap, StreamHeapEvent::Quiet(now))
+                    {
+                        rune::task::idle();
                     }
                     continue;
                 }
-                FrameOutcome::Event(event) => event,
-                FrameOutcome::Error(err) => return Err(err),
+                FrameOutcome::Event(event) => {
+                    let _ = step_stream_heap(&mut heap, StreamHeapEvent::Event(Instant::now()));
+                    event
+                }
+                FrameOutcome::Error(err) => {
+                    if matches!(heap, StreamHeap::Dirty { .. }) {
+                        rune::task::idle();
+                    }
+                    return Err(err);
+                }
             };
             let connected = matches!(&event, Incoming::Event { ty, .. } if ty == "server.connected");
             let mut pending_frame = Some(event);
@@ -344,6 +406,9 @@ impl Server {
             if delivered {
                 (stream.wake)();
             }
+        }
+        if matches!(heap, StreamHeap::Dirty { .. }) {
+            rune::task::idle();
         }
         Err(down(WireKind::Dropped("the stream ended".into())))
     }

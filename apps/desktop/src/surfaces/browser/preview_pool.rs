@@ -11,14 +11,65 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use opencode_kit::client::PreviewAbort;
+use rune::time::Instant;
 
 const FETCH_WORKERS: usize = 8;
 const FETCH_QUEUE_CAP: usize = 64;
 const MAX_ACTIVE_PER_TAB: usize = 3;
 const MAX_ACTIVE_PER_SERVER: usize = 4;
 const MAX_QUEUED_PER_TAB: usize = 16;
+
+/// Idle grace period before a `preview-fetch` worker drains its thread-local mimalloc heap.
+const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
+
+/// Explicit per-worker idle-heap collection state machine matching `opencode_plugin_runtime::tasks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerIdle {
+    Clean,
+    Dirty,
+    Cooling { deadline: Instant },
+}
+
+enum WorkerIdleEvent {
+    Worked,
+    Empty { now: Instant, timed_out: bool },
+}
+
+enum WorkerIdleStep {
+    WaitGrace(Duration),
+    CollectIdle,
+    Park,
+}
+
+fn step_worker_idle(state: &mut WorkerIdle, event: WorkerIdleEvent) -> WorkerIdleStep {
+    match (*state, event) {
+        (_, WorkerIdleEvent::Worked) => {
+            *state = WorkerIdle::Dirty;
+            WorkerIdleStep::Park
+        }
+        (WorkerIdle::Dirty, WorkerIdleEvent::Empty { now, .. }) => {
+            *state = WorkerIdle::Cooling { deadline: now + IDLE_COLLECT_DELAY };
+            WorkerIdleStep::WaitGrace(IDLE_COLLECT_DELAY)
+        }
+        (WorkerIdle::Cooling { .. }, WorkerIdleEvent::Empty { timed_out: true, .. }) => {
+            *state = WorkerIdle::Clean;
+            WorkerIdleStep::CollectIdle
+        }
+        (WorkerIdle::Cooling { deadline }, WorkerIdleEvent::Empty { now, timed_out: false }) => {
+            match deadline.checked_duration_since(now) {
+                Some(rem) if !rem.is_zero() => WorkerIdleStep::WaitGrace(rem),
+                _ => {
+                    *state = WorkerIdle::Clean;
+                    WorkerIdleStep::CollectIdle
+                }
+            }
+        }
+        (WorkerIdle::Clean, WorkerIdleEvent::Empty { .. }) => WorkerIdleStep::Park,
+    }
+}
 
 struct FetchTask {
     tab_id: u64,
@@ -119,38 +170,70 @@ impl PreviewFetchPool {
                 let s = Arc::clone(&shared);
                 let _ = std::thread::Builder::new()
                     .name(format!("preview-fetch-{idx}"))
-                    .spawn(move || loop {
-                        let (task, canceled) = {
-                            let mut st = s.0.lock().unwrap_or_else(PoisonError::into_inner);
-                            loop {
-                                let dead = st.drain_dead();
-                                if let Some(task) = st.pop_runnable() {
-                                    break (task, dead);
-                                }
-                                if !dead.is_empty() {
-                                    drop(st);
-                                    for cb in dead {
-                                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+                    .spawn(move || {
+                        let mut idle = WorkerIdle::Clean;
+                        loop {
+                            let (task, canceled) = {
+                                let mut st = s.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                let mut timed_out = false;
+                                loop {
+                                    let dead = st.drain_dead();
+                                    if let Some(task) = st.pop_runnable() {
+                                        let _ = step_worker_idle(&mut idle, WorkerIdleEvent::Worked);
+                                        break (task, dead);
                                     }
-                                    st = s.0.lock().unwrap_or_else(PoisonError::into_inner);
-                                    continue;
+                                    if !dead.is_empty() {
+                                        drop(st);
+                                        for cb in dead {
+                                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+                                        }
+                                        let _ = step_worker_idle(&mut idle, WorkerIdleEvent::Worked);
+                                        st = s.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                        timed_out = false;
+                                        continue;
+                                    }
+                                    let step = step_worker_idle(
+                                        &mut idle,
+                                        WorkerIdleEvent::Empty {
+                                            now: rune::time::now(),
+                                            timed_out,
+                                        },
+                                    );
+                                    timed_out = false;
+                                    match step {
+                                        WorkerIdleStep::CollectIdle => {
+                                            // Release the queue lock before purging so sibling workers keep draining.
+                                            drop(st);
+                                            rune::task::idle();
+                                            st = s.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                        }
+                                        WorkerIdleStep::WaitGrace(rem) => {
+                                            let (guard, res) = s.1
+                                                .wait_timeout(st, rem)
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            st = guard;
+                                            timed_out = res.timed_out();
+                                        }
+                                        WorkerIdleStep::Park => {
+                                            st = s.1.wait(st).unwrap_or_else(PoisonError::into_inner);
+                                        }
+                                    }
                                 }
-                                st = s.1.wait(st).unwrap_or_else(PoisonError::into_inner);
+                            };
+                            for cb in canceled {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
                             }
-                        };
-                        for cb in canceled {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+                            let guard = ActiveGuard {
+                                shared: Arc::clone(&s),
+                                tab_id: task.tab_id,
+                                server_id: task.server_id,
+                            };
+                            let FetchTask { job, on_panic, .. } = task;
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_panic));
+                            }
+                            drop(guard);
                         }
-                        let guard = ActiveGuard {
-                            shared: Arc::clone(&s),
-                            tab_id: task.tab_id,
-                            server_id: task.server_id,
-                        };
-                        let FetchTask { job, on_panic, .. } = task;
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_panic));
-                        }
-                        drop(guard);
                     });
             }
             Self { shared }

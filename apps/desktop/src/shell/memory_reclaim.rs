@@ -16,10 +16,19 @@ const SWEEP_INTERVAL_SECS: f64 = 30.0;
 #[cfg(not(target_arch = "wasm32"))]
 const PURGE_DROP_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Sharp live-heap drop from the tracked peak that shortens the pending 30-second sweep to
+/// [`FAST_DROP_DELAY_SECS`] so freed multi-MiB bursts return to the OS promptly while active.
+#[cfg(not(target_arch = "wasm32"))]
+const FAST_PURGE_DROP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Debounce delay (seconds) before running an accelerated post-drop sweep.
+#[cfg(not(target_arch = "wasm32"))]
+const FAST_DROP_DELAY_SECS: f64 = 5.0;
+
 /// Growth of OS private retained bytes above the post-purge baseline that accelerates periodic
 /// forced `mi_collect(true)` purges from 120 s (4 sweeps) to 60 s (2 sweeps).
 #[cfg(not(target_arch = "wasm32"))]
-const PURGE_OVERHEAD_BYTES: u64 = 128 * 1024 * 1024;
+const PURGE_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Quantization hysteresis for updating the intra-sweep peak on `poll` so tiny per-frame
 /// allocations do not repeatedly write `PURGE_TRACKER` while multi-MiB bursts are captured.
@@ -91,21 +100,39 @@ enum PurgeAction {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PurgeTracker {
-    /// Returns `true` only when `step_purge` needs an OS private-memory sample to decide between
-    /// `Soft` and `Force`, avoiding `procwatch::usage()` syscalls on sweeps 1, 4, or drops.
+    /// Returns `true` when `step_purge` needs an OS private-memory sample — either to anchor an
+    /// unprimed post-rest baseline on sweep 1 or to test overhead on sweeps 2..4 (skipping drops
+    /// and sweep 4 where `Force` runs unconditionally).
     fn needs_os_retained(self, live: Option<u64>) -> bool {
         let Some(live) = live else { return false };
         match self {
-            Self::Unprimed => false,
-            Self::Tracking { peak_live, soft_sweeps, .. } => {
+            Self::Unprimed => true,
+            Self::Tracking {
+                peak_live,
+                baseline_retained,
+                soft_sweeps,
+            } => {
                 let elapsed = soft_sweeps.saturating_add(1);
                 let dropped = peak_live.saturating_sub(live) >= PURGE_DROP_BYTES;
-                !dropped && elapsed >= HIGH_OVERHEAD_SWEEPS && elapsed < PERIODIC_PURGE_SWEEPS
+                !dropped
+                    && elapsed < PERIODIC_PURGE_SWEEPS
+                    && (baseline_retained.is_none() || elapsed >= HIGH_OVERHEAD_SWEEPS)
             }
             Self::Uncounted { soft_sweeps } => {
                 let elapsed = soft_sweeps.saturating_add(1);
-                elapsed >= HIGH_OVERHEAD_SWEEPS && elapsed < PERIODIC_PURGE_SWEEPS
+                elapsed < PERIODIC_PURGE_SWEEPS && elapsed >= HIGH_OVERHEAD_SWEEPS
             }
+        }
+    }
+
+    /// Returns `true` when live bytes have fallen at least `FAST_PURGE_DROP_BYTES` below the
+    /// tracked peak since the last forced purge.
+    fn has_sharp_drop(self, live: u64) -> bool {
+        match self {
+            Self::Tracking { peak_live, .. } => {
+                peak_live.saturating_sub(live) >= FAST_PURGE_DROP_BYTES
+            }
+            Self::Unprimed | Self::Uncounted { .. } => false,
         }
     }
 }
@@ -251,17 +278,17 @@ fn sample_os_retained() -> Option<u64> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn observe_live_heap() {
-    if let Some(live) = sample_live_bytes() {
-        PURGE_TRACKER.with(|cell| {
-            let prev = cell.get();
-            let mut next = prev;
-            let _ = step_purge(&mut next, PurgeEvent::ObserveLive(live));
-            if next != prev {
-                cell.set(next);
-            }
-        });
-    }
+fn observe_live_heap() -> bool {
+    let Some(live) = sample_live_bytes() else { return false };
+    PURGE_TRACKER.with(|cell| {
+        let prev = cell.get();
+        let mut next = prev;
+        let _ = step_purge(&mut next, PurgeEvent::ObserveLive(live));
+        if next != prev {
+            cell.set(next);
+        }
+        next.has_sharp_drop(live)
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -323,11 +350,17 @@ pub(crate) enum MemorySweep {
     /// Window is idle/rested; no periodic timer is armed until activity resumes.
     #[default]
     Rested,
+    /// Normal 30-second periodic sweep armed.
     Scheduled { due: f64 },
+    /// Accelerated post-drop sweep armed after a sharp live-heap drop (>= 16 MiB).
+    #[cfg(not(target_arch = "wasm32"))]
+    DropScheduled { due: f64 },
 }
 
 enum SweepEvent {
     Poll { now: f64, active: bool },
+    #[cfg(not(target_arch = "wasm32"))]
+    SharpDrop { now: f64 },
     Rested,
 }
 
@@ -345,7 +378,22 @@ fn step_sweep(state: &mut MemorySweep, event: SweepEvent) -> SweepEffect {
             SweepEffect::Schedule(due)
         }
         (MemorySweep::Rested, SweepEvent::Poll { active: false, .. }) => SweepEffect::None,
-        (MemorySweep::Scheduled { due }, SweepEvent::Poll { now, active }) if now + 1e-6 >= due => {
+        (MemorySweep::Scheduled { due }, SweepEvent::Poll { now, active })
+            if now + 1e-6 >= due =>
+        {
+            if active {
+                let next = now + SWEEP_INTERVAL_SECS;
+                *state = MemorySweep::Scheduled { due: next };
+                SweepEffect::Run { reschedule: Some(next) }
+            } else {
+                *state = MemorySweep::Rested;
+                SweepEffect::Run { reschedule: None }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        (MemorySweep::DropScheduled { due }, SweepEvent::Poll { now, active })
+            if now + 1e-6 >= due =>
+        {
             if active {
                 let next = now + SWEEP_INTERVAL_SECS;
                 *state = MemorySweep::Scheduled { due: next };
@@ -357,6 +405,22 @@ fn step_sweep(state: &mut MemorySweep, event: SweepEvent) -> SweepEffect {
         }
         // Already armed on Rune's clock; do not re-push a new wake deadline on every poll.
         (MemorySweep::Scheduled { .. }, SweepEvent::Poll { .. }) => SweepEffect::None,
+        #[cfg(not(target_arch = "wasm32"))]
+        (MemorySweep::DropScheduled { .. }, SweepEvent::Poll { .. }) => SweepEffect::None,
+        #[cfg(not(target_arch = "wasm32"))]
+        (MemorySweep::Scheduled { due }, SweepEvent::SharpDrop { now }) => {
+            let fast_due = now + FAST_DROP_DELAY_SECS;
+            if fast_due + 1e-6 < due {
+                *state = MemorySweep::DropScheduled { due: fast_due };
+                SweepEffect::Schedule(fast_due)
+            } else {
+                SweepEffect::None
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        (MemorySweep::Rested | MemorySweep::DropScheduled { .. }, SweepEvent::SharpDrop { .. }) => {
+            SweepEffect::None
+        }
         (_, SweepEvent::Rested) => {
             *state = MemorySweep::Rested;
             SweepEffect::None
@@ -376,12 +440,17 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
     let prev = s.kernel.slots.try_untracked(&SWEEP).copied().unwrap_or_default();
     let mut next = prev;
     let effect = step_sweep(&mut next, SweepEvent::Poll { now, active });
+    #[cfg(not(target_arch = "wasm32"))]
+    let effect = if (active || !matches!(prev, MemorySweep::Rested))
+        && observe_live_heap()
+        && matches!(effect, SweepEffect::None)
+    {
+        step_sweep(&mut next, SweepEvent::SharpDrop { now })
+    } else {
+        effect
+    };
     if next != prev {
         *s.kernel.slots.get_or_default(&SWEEP) = next;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if active || !matches!(prev, MemorySweep::Rested) {
-        observe_live_heap();
     }
     match effect {
         SweepEffect::None => {}

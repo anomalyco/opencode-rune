@@ -170,12 +170,82 @@ fn try_coalesce_delta(prev: &mut Incoming, next: &Incoming) -> bool {
     false
 }
 
+/// Idle grace period before `opencode-events-fan` drains its thread-local allocator heap.
+#[cfg(not(target_arch = "wasm32"))]
+const FAN_IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FanIdle {
+    Clean,
+    Dirty,
+    Cooling { deadline: Instant },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum FanIdleStep {
+    Wait(Duration),
+    Collect,
+    Park,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_fan_idle(state: &mut FanIdle, now: Instant, timed_out: bool) -> FanIdleStep {
+    match *state {
+        FanIdle::Dirty => {
+            *state = FanIdle::Cooling { deadline: now + FAN_IDLE_COLLECT_DELAY };
+            FanIdleStep::Wait(FAN_IDLE_COLLECT_DELAY)
+        }
+        FanIdle::Cooling { .. } if timed_out => {
+            *state = FanIdle::Clean;
+            FanIdleStep::Collect
+        }
+        FanIdle::Cooling { deadline } => match deadline.checked_duration_since(now) {
+            Some(rem) if !rem.is_zero() => FanIdleStep::Wait(rem),
+            _ => {
+                *state = FanIdle::Clean;
+                FanIdleStep::Collect
+            }
+        },
+        FanIdle::Clean => FanIdleStep::Park,
+    }
+}
+
 /// Every stream message to every subscriber still listening, each woken once per batch, until
 /// the hub closes; then the stream thread's next send fails and it ends too.
 #[cfg(not(target_arch = "wasm32"))]
 fn fan_out(inbox: &Receiver<Incoming>, fan: &Mutex<Fan>) {
+    use std::sync::mpsc::RecvTimeoutError;
     let epoch = *EPOCH.get_or_init(Instant::now);
-    while let Ok(first) = inbox.recv() {
+    let mut idle = FanIdle::Clean;
+    let mut timed_out = false;
+    loop {
+        let first = match step_fan_idle(&mut idle, rune::time::now(), timed_out) {
+            FanIdleStep::Collect => {
+                timed_out = false;
+                rune::task::idle();
+                continue;
+            }
+            FanIdleStep::Wait(rem) => match inbox.recv_timeout(rem) {
+                Ok(m) => {
+                    timed_out = false;
+                    m
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    timed_out = true;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            FanIdleStep::Park => match inbox.recv() {
+                Ok(m) => {
+                    timed_out = false;
+                    m
+                }
+                Err(_) => return,
+            },
+        };
+        idle = FanIdle::Dirty;
         let heard = epoch.elapsed().as_micros() as u64;
         let mut batch: Vec<Incoming> = Vec::new();
         for mut m in std::iter::once(first).chain(inbox.try_iter()) {

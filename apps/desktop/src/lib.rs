@@ -17,6 +17,11 @@ fn commit_pages_on_demand() {
     //   15 = mi_option_purge_delay (line 455; default 1000 ms -> 250 ms for faster OS decommit)
     //   35 = mi_option_page_reclaim_on_free (line 475; 1 = cross-thread reclaim of abandoned pages)
     //   40 = mi_option_page_commit_on_demand (line 480; 1 = commit pages in 16 KiB steps on demand)
+    //   45 = mi_option_arena_max_object_size (line 485; KiB per v3/src/options.c:188; default 2 GiB
+    //        -> 4096 KiB = 4 MiB = MI_LARGE_PAGE_SIZE so all small/medium/large pooled pages and
+    //        <= 4 MiB singletons stay inside the arena while huge > 4 MiB buffers use direct OS
+    //        VirtualAlloc/mmap and are released immediately on free instead of spawning a second
+    //        1 GiB arena reservation or lingering committed until purge)
     // `mi_option_arena_purge_mult` (line 464) already defaults to 1 in v3/src/options.c:149.
     // Guarded on mimalloc 3.3 so a later version with renumbered options is never misconfigured.
     // SAFETY: plain calls into the linked mimalloc before worker threads spin up.
@@ -25,10 +30,16 @@ fn commit_pages_on_demand() {
             mi_option_set(15, 250);
             mi_option_set(35, 1);
             mi_option_set(40, 1);
+            mi_option_set(45, 4096);
         }
     }
-    // Drain long-lived plugin worker thread heaps before they park idle so temporary JSON/HTTP
-    // buffers return to mimalloc arenas and the OS without adding unsafe FFI to the runtime crate.
+    // Drain long-lived worker thread heaps before they park idle so temporary JSON/HTTP/SQLite/
+    // SSE/diff buffers return to mimalloc arenas and the OS without adding unsafe FFI to library
+    // crates. `rune::task::on_idle` covers every shared task-pool worker (including retiring burst
+    // workers), `rune::task::serve` / `queue` thread (`opencode-fetch`, `opencode-write`,
+    // `bg-drop`, `project-icons`, `desktop-rune-mcp-router`, `files-trace`), and app-owned
+    // worker loops that invoke `rune::task::idle()`.
+    rune::task::on_idle(collect_thread_heap);
     opencode_plugin_runtime::tasks::configure_on_idle(collect_thread_heap);
 }
 
