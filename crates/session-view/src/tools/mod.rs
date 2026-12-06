@@ -319,8 +319,13 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
         } else {
             fingerprint(c.metadata, &mut h);
         }
-        // The output the host read from the call's shell (`console::follow`).
-        console::follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).map(str::len).hash(&mut h);
+        // The output the host read from the call's shell (`console::follow`). Include
+        // `shell_output_version` so rolling tails capped at 64 KiB still invalidate inner memos.
+        if let Some((id, _)) = console::follow(c, |_| false) {
+            (true, s.shell_output_version(), s.shell_output(id).map(str::len)).hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
         // Each part of it the reader touched, and how it stands: open, shut or folding shut
         // read apart from one another, and from one never touched (a shut that opens by default
         // must rebuild as shut the moment its fold lands, or its console never unmounts).

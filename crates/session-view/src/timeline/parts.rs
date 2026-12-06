@@ -316,14 +316,14 @@ pub fn turn_footer_text(t: &Transcript, message: usize, part: usize) -> bool {
     !t.messages[message + 1..message + 1 + next].iter().any(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(text)))
 }
 
-/// The hover group part `part` of message `mi` shares with its turn's tail, a row of its own,
-/// as Desktop shows a footer while its text part is hovered: a finished turn's own
-/// ([`settled_hover`]), or the running turn's ([`REPLY_HOVER`], `footer`: [`footer_text`]).
 /// Allocation-free predicate matching [`reply_hover`] for `RowContent::TurnText` memo keys.
 pub(super) fn has_reply_hover(t: &Transcript, mi: usize, part: usize, live: bool, footer: bool) -> bool {
     footer || (!live && turn_footer_text(t, mi, part))
 }
 
+/// The hover group part `part` of message `mi` shares with its turn's tail, a row of its own,
+/// as Desktop shows a footer while its text part is hovered: a finished turn's own
+/// ([`settled_hover`]), or the running turn's ([`REPLY_HOVER`], `footer`: [`footer_text`]).
 pub fn reply_hover(t: &Transcript, mi: usize, part: usize, live: bool, footer: bool) -> Option<String> {
     has_reply_hover(t, mi, part, live, footer).then(|| settled_hover(t.messages[mi].id()))
 }

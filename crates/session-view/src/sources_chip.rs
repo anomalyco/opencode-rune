@@ -93,15 +93,21 @@ pub(crate) fn hash_assistant_sources(a: &opencode_kit::model::Assistant, h: &mut
                 std::mem::discriminant(status).hash(h);
                 if matches!(status, ToolStatus::Completed) {
                     for url in results(tool_output(status, metadata).unwrap_or_default()) {
-                        hash_page(url, h).hash(h);
+                        match page_parts(url) {
+                            Some(parts) => {
+                                true.hash(h);
+                                hash_page_parts(parts, h);
+                            }
+                            None => false.hash(h),
+                        }
                     }
                 }
             }
             "webfetch" => {
-                if let Some(url) = input["url"].as_str() && page_parts(url).is_some() {
+                if let Some(parts) = input["url"].as_str().and_then(page_parts) {
                     2u8.hash(h);
                     matches!(status, ToolStatus::Error).hash(h);
-                    hash_page(url, h);
+                    hash_page_parts(parts, h);
                 }
             }
             _ => {}
@@ -121,11 +127,8 @@ fn page_parts(url: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((host, path.trim_end_matches('/'), query))
 }
 
-fn hash_page(url: &str, h: &mut impl std::hash::Hasher) -> bool {
+fn hash_page_parts((host, path, query): (&str, &str, Option<&str>), h: &mut impl std::hash::Hasher) {
     use std::hash::Hash as _;
-    let Some((host, path, query)) = page_parts(url) else {
-        return false;
-    };
     host.len().hash(h);
     for c in host.chars() {
         for lc in c.to_lowercase() {
@@ -133,7 +136,6 @@ fn hash_page(url: &str, h: &mut impl std::hash::Hasher) -> bool {
         }
     }
     (path, query).hash(h);
-    true
 }
 
 /// The URLs of a search's `## [title](url)` result headings.

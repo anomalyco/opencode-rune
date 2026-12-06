@@ -311,7 +311,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             messages.retain(|_, parts| {
                 let before = parts.len();
                 parts.retain(|&part, d| {
-                    session == sid && (d.message < from || live_keys.contains(&(d.message, part)))
+                    session == sid && (d.message < from || live_keys.binary_search(&(d.message, part)).is_ok())
                         && !matches!(d.phase, DripPhase::Done)
                 });
                 let removed = parts.len() != before;

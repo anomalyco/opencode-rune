@@ -569,7 +569,7 @@ impl RowSpec {
                     let ver = (
                         cx.base,
                         (id, from.as_str(), files.as_slice(), pt.to_bits()),
-                        (fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, ""), s.session_directory(&t.session), crate::copied::stamp(s)),
+                        (fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), s.session_directory(&t.session)),
                         crate::turn_diff::state_stamp(&state, open || shutting),
                     );
                     return self.memo_row(p, shell, ver, || {
@@ -585,9 +585,9 @@ impl RowSpec {
                 RowContent::Compaction { message, piece, run } => {
                     if let Message::Compaction(c) = &t.messages[*message]
                         && c.status != model::CompactionStatus::Running
+                        && let Some(stamp) = crate::compaction::memo_stamp(s, c, *piece, *run)
                     {
-                        let ver = (cx.base, crate::compaction::memo_stamp(s, c, *piece, *run));
-                        return self.memo_row(p, shell, ver, || self.wrap(s, crate::compaction::view(s, p, c, *piece, *run)));
+                        return self.memo_row(p, shell, (cx.base, stamp), || self.wrap(s, crate::compaction::view(s, p, c, *piece, *run)));
                     }
                 }
                 _ => {}

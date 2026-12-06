@@ -81,8 +81,11 @@ pub(in crate::turns) fn flatten(
     std::mem::discriminant(status).hash(&mut h);
     hash_json(metadata, &mut h);
     for file in files {
-        let b: &[u8] = &file.bytes;
-        (&file.mime, &file.name, &file.media, b.len(), &b[..b.len().min(32)], &b[b.len().saturating_sub(32)..]).hash(&mut h);
+        // When `media` is `Some`, it is already a content hash; for inline bytes, cached
+        // `SyntheticTool` entries retain cloned `Arc<[u8]>` handles so allocation addresses
+        // cannot be reused (no ABA) while the cache entry stays alive.
+        let inline = file.media.is_none().then(|| (file.bytes.as_ptr() as usize, file.bytes.len()));
+        (&file.mime, &file.name, &file.media, inline).hash(&mut h);
     }
     let version = h.finish();
     let lookup = (id, script_diffs, execute_block);

@@ -44,14 +44,15 @@ pub(crate) fn state_stamp(state: &State<'_>, all_or_shutting: bool) -> u64 {
                 (a + f["additions"].as_u64().unwrap_or(0), r + f["deletions"].as_u64().unwrap_or(0))
             });
             (adds, dels).hash(&mut h);
+            let present = |f: &Value, k: &str| f.get(k).filter(|v| v.is_number()).map(crate::activity::rules::count);
             let shown = if all_or_shutting { *d } else { &d[..d.len().min(LIMIT)] };
             shown.len().hash(&mut h);
             for f in shown {
                 (
                     f["file"].as_str(),
                     f["status"].as_str(),
-                    f["additions"].as_u64(),
-                    f["deletions"].as_u64(),
+                    present(f, "additions"),
+                    present(f, "deletions"),
                     f["patch"].as_str(),
                 )
                     .hash(&mut h);

@@ -299,7 +299,8 @@ fn detail_part_hash(p: &Part) -> u64 {
         Part::Tool { id, name, title, status, input, files, metadata } => {
             (0u8, id, name, title, std::mem::discriminant(status), files.len()).hash(&mut h);
             for f in files {
-                (&f.mime, &f.name, &f.media, f.bytes.len()).hash(&mut h);
+                let inline = f.media.is_none().then(|| f.bytes.as_ptr() as usize);
+                (&f.mime, &f.name, &f.media, f.bytes.len(), inline).hash(&mut h);
             }
             hash_json(input, &mut h);
             hash_json(metadata, &mut h);
@@ -311,23 +312,26 @@ fn detail_part_hash(p: &Part) -> u64 {
 }
 
 pub(super) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut impl Hasher) {
-    use opencode_kit::model::NoticeKind;
+    use opencode_kit::model::{Finished, ModelRef, NoticeKind};
+    let hash_model = |m: &ModelRef, h: &mut _| {
+        let ModelRef { id, provider, variant } = m;
+        (id, provider, variant).hash(h);
+    };
     std::mem::discriminant(kind).hash(h);
     match kind {
         NoticeKind::Agent { agent, previous } => (agent, previous).hash(h),
         NoticeKind::Model { model, previous } => {
-            (&model.provider, &model.id, &model.variant).hash(h);
+            hash_model(model, h);
+            previous.is_some().hash(h);
             if let Some(prev) = previous {
-                (true, &prev.provider, &prev.id, &prev.variant).hash(h);
-            } else {
-                false.hash(h);
+                hash_model(prev, h);
             }
         }
         NoticeKind::Moved { directory, previous } => (directory, previous).hash(h),
         NoticeKind::Instructions { sources } => sources.hash(h),
         NoticeKind::Restart | NoticeKind::Idle => {}
-        NoticeKind::Finished(f) => {
-            (&f.agent, f.subagent, std::mem::discriminant(&f.outcome), &f.data, f.required, &f.shell, &f.child).hash(h);
+        NoticeKind::Finished(Finished { agent, subagent, outcome, data, required, shell, child }) => {
+            (agent, subagent, std::mem::discriminant(outcome), data, required, shell, child).hash(h);
         }
         NoticeKind::Job { id, description, script, required } => {
             (id, description, script.map(|o| std::mem::discriminant(&o)), required).hash(h);
@@ -524,7 +528,7 @@ pub(super) fn steps_from_locs<'a>(
     locs.iter().map(|loc| loc.step(messages, script_diffs)).collect()
 }
 
-pub(super) fn has_async_markdown(body: &str) -> bool {
+pub(crate) fn has_async_markdown(body: &str) -> bool {
     body.contains("mermaid") || rune_kit::math::may_have_math(body)
 }
 
@@ -564,10 +568,11 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
                     input: t.input,
                     metadata: t.metadata,
                 };
-                crate::tools::shell_follow(&call, |_| false)
-                    .and_then(|(id, _)| s.shell_output(id))
-                    .map(str::len)
-                    .hash(&mut h);
+                if let Some((id, _)) = crate::tools::shell_follow(&call, |_| false) {
+                    (true, s.shell_output_version(), s.shell_output(id).map(str::len)).hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
             }
         } else if let Step::Change { msg, script, index, .. } = st {
             s.tool_row_action_version(&crate::tools::script::change_id(msg, script, *index)).hash(&mut h);

@@ -83,7 +83,9 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, piece: Piece, run: 
 }
 
 /// Allocation-free memo stamp for a settled (`status != Running`) compaction row.
-pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, run: Run) -> u64 {
+/// Returns `None` when an expanded/shutting summary contains async Markdown (math or Mermaid)
+/// so pending rasterization and lightbox transitions rebuild cleanly, matching `Group`/`Thought`.
+pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, run: Run) -> Option<u64> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let k = s.knobs();
     let state = (piece == Piece::Quiet)
@@ -91,6 +93,20 @@ pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, r
         .flatten();
     let open = state == Some(crate::disclosure::Disclosure::Open);
     let shutting = matches!(state, Some(crate::disclosure::Disclosure::Shutting { .. }));
+    let hidden_diagrams = if open || shutting {
+        let body = summary(c);
+        if rune_kit::math::may_have_math(body)
+            && let Some(m) = s.math_client()
+        {
+            m.hold();
+        }
+        if crate::timeline::group_hash::has_async_markdown(body) {
+            return None;
+        }
+        Some(s.diagrams().hidden_in(body))
+    } else {
+        None
+    };
     let tokens = c.tokens.as_ref().map(|t| (t.input, t.output, t.reasoning, t.cache_read, t.cache_write));
     let mut h = DefaultHasher::new();
     (
@@ -104,7 +120,7 @@ pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, r
         tokens,
         piece,
         run,
-        [open, shutting, s.reduced_motion()],
+        ([open, shutting, s.reduced_motion()], hidden_diagrams),
         [
             crate::style::sticky_top().to_bits(),
             crate::disclosure::fold(k).duration.to_bits(),
@@ -114,7 +130,7 @@ pub(crate) fn memo_stamp<S: TimelineHost>(s: &S, c: &Compaction, piece: Piece, r
         ],
     )
         .hash(&mut h);
-    h.finish()
+    Some(h.finish())
 }
 
 /// A compaction the server admitted but hasn't started.

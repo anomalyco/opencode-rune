@@ -176,12 +176,6 @@ pub fn mark_copied<S: TimelineHost>(s: &mut S, key: impl Into<String>, tx: &mut 
     }
 }
 
-/// Whether any copy button currently shows a tick.
-#[inline]
-pub fn is_empty<S: TimelineHost>(s: &S) -> bool {
-    s.copied_state().ticks.is_empty()
-}
-
 /// Whether copy button `key` shows its tick (`poll` evicts expired entries before view, so view
 /// memos never read the 60 Hz frame clock).
 pub fn is_copied<S: TimelineHost>(s: &S, key: &str) -> bool {
