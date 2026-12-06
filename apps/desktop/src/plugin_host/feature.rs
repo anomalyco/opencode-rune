@@ -143,8 +143,8 @@ fn keep_panel_answer(key: &crate::plugin_host::panels::AnswerKey, plugins: &[cra
 pub struct PluginHostFeature;
 
 impl PluginHostFeature {
-    /// Runs staggered single-VM PsychoScript GC for the active 30-second sweep so 24/7 streaming
-    /// reclaims JS heap garbage across window and app halves without a full stop-the-world pause.
+    /// Runs one bounded incremental `Session::gc_step()` on a single running PsychoScript VM for
+    /// the active 30-second sweep, keeping full stop-the-world collection strictly on `App::on_rest`.
     pub(crate) fn step_active_gc(s: &mut App) -> bool {
         memory::collect_garbage_one(s)
     }
