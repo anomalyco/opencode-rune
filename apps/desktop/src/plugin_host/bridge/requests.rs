@@ -1,4 +1,4 @@
-//! Carrying out what plugins asked for ([`cx::ask`]) with `&mut App` and the transaction, right
+//! Carrying out what plugins asked for ([`super::cx::ask`]) with `&mut App` and the transaction, right
 //! after the entry that asked.
 
 use std::cell::RefCell;
@@ -7,16 +7,29 @@ use opencode_kernel::AppFeedback;
 use rune::Tx;
 use opencode_plugin_runtime::js::{Data, map};
 
-use super::cx::{self, Request};
+use super::cx::Request;
 use crate::App;
 use crate::plugin_host::services::ui::resolve_tab_key;
 use crate::plugin_host::{FlyoutEvent, OpenDialog, Overlay, bump, services};
 
 pub fn carry_out(app: &mut App, tx: &mut Tx) {
-    let asked = cx::take_asked(app);
-    if asked.is_empty() {
-        return;
-    }
+    carry_out_bounded(app, tx, None);
+}
+
+/// Drains queued plugin requests in FIFO order, optionally capped at `limit` per poll pass.
+/// When excess or re-entrantly queued requests remain, schedules an immediate follow-up poll
+/// (`tx.wake_after(Duration::ZERO)`) and retains optimistic `in_flight` sets until empty.
+pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
+    let asked = {
+        let mut q = app.plugins.pending_requests.borrow_mut();
+        if q.is_empty() {
+            return;
+        }
+        match limit {
+            Some(max) if max > 0 && q.len() > max => q.drain(..max).collect(),
+            _ => std::mem::take(&mut *q),
+        }
+    };
     let dismiss_msg_popup = asked.iter().any(|(_, request)| {
         matches!(
             request,
@@ -48,8 +61,12 @@ pub fn carry_out(app: &mut App, tx: &mut Tx) {
     for (plugin, request) in asked {
         apply(app, &plugin, request, tx);
     }
-    services::composer_state::clear_in_flight(app);
-    services::comments::clear_in_flight(app);
+    if app.plugins.pending_requests.borrow().is_empty() {
+        services::composer_state::clear_in_flight(app);
+        services::comments::clear_in_flight(app);
+    } else if limit.is_some() {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
     bump();
 }
 

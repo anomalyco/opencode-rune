@@ -59,6 +59,8 @@ pub struct Dormant {
     watchdog_retries: BTreeMap<String, u8>,
     /// Periodic active-window dormancy cadence and per-plugin warmth table.
     pub(super) active: ActiveSleep,
+    /// Off-thread precompile state for speculative wakes (cleared on wake/doze/forget).
+    pub(super) precompile: super::precompile::Precompiler,
 }
 
 impl Dormant {
@@ -229,6 +231,7 @@ pub fn doze(app: &mut App, i: usize, record: Record, background: bool) {
     *p.half.contribs.borrow_mut() = contribs_of(&record.window);
     p.half.epoch.set(p.half.epoch.get() + 1);
     crate::plugin_host::contrib::bump();
+    super::precompile::clear(app, &id);
     let wait = if background { Wait::Idle } else { Wait::FirstUse };
     app.plugins.dormant.asleep.insert(id, Asleep { record, wait, ..Asleep::default() });
     drive(app, i, LifeEvent::Doze);
@@ -248,6 +251,7 @@ fn release_app_half(id: &str) {
 
 /// The window is closing: its dormant plugins' app halves are no longer listed for it.
 pub fn close(host: &PluginHost) {
+    host.dormant.precompile.clear_all();
     for id in host.dormant.asleep.keys() {
         release_app_half(id);
     }
@@ -316,6 +320,10 @@ pub fn wake(app: &mut App, id: &str, why: Why) -> bool {
     let Some(i) = app.plugins.find(id).filter(|&i| matches!(app.plugins.list[i].life, Life::Dormant)) else { return false };
     let started = rune::time::Instant::now();
     let asleep = app.plugins.dormant.asleep.remove(id).unwrap_or_default();
+    let pre = super::precompile::take(app, id, &app.plugins.list[i].origin);
+    if app.plugins.list[i].precompiled.is_none() {
+        app.plugins.list[i].precompiled = pre;
+    }
     release_app_half(id);
     *app.plugins.list[i].half.contribs.borrow_mut() = Contribs::default();
     drive(app, i, LifeEvent::Load);
@@ -336,6 +344,7 @@ pub fn wake(app: &mut App, id: &str, why: Why) -> bool {
 
 /// Plugin `id` was turned off or replaced while dormant: its recorded contributions go with it.
 pub fn forget(app: &mut App, id: &str) {
+    super::precompile::clear(app, id);
     app.plugins.dormant.catch_up.remove(id);
     app.plugins.dormant.active.forget(id);
     if app.plugins.dormant.asleep.remove(id).is_some() {
@@ -604,56 +613,123 @@ pub fn listens(app: &App, ty: &str) -> bool {
     app.plugins.dormant.asleep.values().any(|a| a.record.events.iter().any(|p| ty.starts_with(p.as_str())))
 }
 
-/// Each turn: one dormant plugin starts, none while input waits; a near one at once, others only
-/// once the window has had no input for [`crate::idle::AFTER`]. Asks to be woken when idle time comes.
-pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    // Borrowed through `&App`, so taking an empty queue does not mark the plugin host changed.
-    let asked = std::mem::take(&mut *app.plugins.dormant.asked.borrow_mut());
-    for (id, to) in asked {
-        if let Some(a) = app.plugins.dormant.asleep.get_mut(&id) {
-            a.wait = a.wait.max(to);
+pub(super) fn peek_precompiled(app: &App, id: &str, origin: &crate::plugin_host::Origin) -> Option<rune_psychoscript::Compiled> {
+    super::precompile::peek(app, id, origin)
+}
+
+/// Fast untracked check for whether [`poll`] has queued wake requests or scheduled sleeping plugins.
+pub fn has_work(app: &App) -> bool {
+    let d = &rune::Tracked::untracked(&app.plugins).dormant;
+    !d.asked.borrow().is_empty() || d.asleep.values().any(|a| a.wait > Wait::FirstUse)
+}
+
+fn step_wait(app: &mut App, tx: &mut Tx, wait: Wait, why: Why) -> (bool, bool) {
+    let (mut any, mut ready_id, mut compile_id) = (false, None, None);
+    for (id, a) in &rune::Tracked::untracked(&app.plugins).dormant.asleep {
+        if a.wait != wait || debug_held(id) {
+            continue;
         }
+        any = true;
+        if super::precompile::is_in_flight(app, id) {
+            continue;
+        }
+        if super::precompile::needs(app, id) {
+            if compile_id.is_none() {
+                compile_id = Some(id.clone());
+            }
+        } else if ready_id.is_none() {
+            ready_id = Some(id.clone());
+        }
+    }
+    if let Some(cid) = compile_id {
+        super::precompile::start(app, &cid);
+    }
+    let Some(rid) = ready_id else {
+        return (any, false);
+    };
+    // In pieces, one a turn: its app half first, then the rest (`wake`), so input arriving
+    // meanwhile waits for one piece, not the whole start.
+    if (wait == Wait::Idle || !crate::headless()) && super::lifecycle::start_app_half(app, &rid) {
+        tx.wake_after(Duration::ZERO);
+        return (true, false);
+    }
+    wake(app, &rid, why);
+    let more_actionable = rune::Tracked::untracked(&app.plugins)
+        .dormant
+        .asleep
+        .iter()
+        .any(|(id, a)| a.wait > Wait::FirstUse && !debug_held(id) && !super::precompile::is_in_flight(app, id));
+    if more_actionable {
+        tx.wake_after(Duration::ZERO);
+    }
+    (true, true)
+}
+
+/// Each turn: precompiles sleeping plugins off-thread and starts at most one ready plugin per
+/// turn, none while input waits; a near one once ready, others once quiet for [`crate::idle::AFTER`].
+pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
+    // Borrowed untracked so taking an empty queue or re-hovering never marks `app.plugins` dirty.
+    let asked = {
+        let mut q = rune::Tracked::untracked(&app.plugins).dormant.asked.borrow_mut();
+        if q.is_empty() { Vec::new() } else { std::mem::take(&mut *q) }
+    };
+    for (id, to) in asked {
+        let should_bump = rune::Tracked::untracked(&app.plugins)
+            .dormant
+            .asleep
+            .get(&id)
+            .is_some_and(|a| a.wait < to);
+        if should_bump && let Some(a) = app.plugins.dormant.asleep.get_mut(&id) {
+            a.wait = to;
+        }
+    }
+    if rune::Tracked::untracked(&app.plugins).dormant.asleep.is_empty() {
+        return false;
     }
     // A launch trace's hold (`--launch-trace-hold`): nothing sleeping starts until it's over.
     if let Some(left) = crate::launch::trace::held() {
-        if app.plugins.dormant.asleep.values().any(|a| a.wait > Wait::FirstUse) {
+        if rune::Tracked::untracked(&app.plugins).dormant.asleep.values().any(|a| a.wait > Wait::FirstUse) {
             tx.wake_after(left);
         }
         return false;
     }
     if tx.input_waiting() {
-        if app.plugins.dormant.asleep.iter().any(|(id, a)| a.wait == Wait::Next && !debug_held(id)) {
+        let (mut has_next, mut has_idle) = (false, false);
+        for (id, a) in &rune::Tracked::untracked(&app.plugins).dormant.asleep {
+            if a.wait == Wait::FirstUse || debug_held(id) || super::precompile::is_in_flight(app, id) {
+                continue;
+            }
+            if a.wait == Wait::Next {
+                has_next = true;
+                break;
+            }
+            has_idle = true;
+        }
+        if has_next {
             tx.wake_after(Duration::ZERO);
-        } else if app.plugins.dormant.asleep.iter().any(|(id, a)| a.wait == Wait::Idle && !debug_held(id)) {
+        } else if has_idle {
             tx.wake_after(crate::idle::AFTER);
         }
         return false;
     }
-    let due = |wait: Wait| app.plugins.dormant.asleep.iter().find(|(id, a)| a.wait == wait && !debug_held(id)).map(|(id, _)| id.clone());
-    if let Some(id) = due(Wait::Next) {
-        wake(app, &id, Why::Near);
-        if app.plugins.dormant.asleep.iter().any(|(id, a)| a.wait > Wait::FirstUse && !debug_held(id)) {
-            tx.wake_after(Duration::ZERO);
-        }
-        return true;
+    let (any_next, woke_next) = step_wait(app, tx, Wait::Next, Why::Near);
+    if any_next {
+        return woke_next;
     }
-    let Some(id) = due(Wait::Idle) else { return false };
+    let any_idle = rune::Tracked::untracked(&app.plugins)
+        .dormant
+        .asleep
+        .iter()
+        .any(|(id, a)| a.wait == Wait::Idle && !debug_held(id));
+    if !any_idle {
+        return false;
+    }
     let quiet = crate::idle::quiet_for();
     if quiet < crate::idle::AFTER {
         tx.wake_after(crate::idle::AFTER - quiet);
         return false;
     }
-    // In pieces, one a turn: its app half first, then the rest (`wake`), so a key that comes
-    // meanwhile waits for one piece, not the whole start.
-    if super::lifecycle::start_app_half(app, &id) {
-        tx.wake_after(Duration::ZERO);
-        return false;
-    }
-    wake(app, &id, Why::Idle);
-    if app.plugins.dormant.asleep.iter().any(|(id, a)| a.wait > Wait::FirstUse && !debug_held(id)) {
-        tx.wake_after(Duration::ZERO);
-    }
-    true
+    step_wait(app, tx, Wait::Idle, Why::Idle).1
 }
 
 /// The language changed: records in the old one name things in it, so every dormant plugin starts
