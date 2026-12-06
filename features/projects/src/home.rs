@@ -27,7 +27,7 @@ use rune::{TextEdit, Tx};
 use serde_json::{Map, Value, json};
 
 use crate::host::{ListedServer, ProjectsHost, on_server, storage_update_host};
-use crate::{open_project_dir, organized_projects, project_for_session, remote_picker, unique_projects, used_projects};
+use crate::{open_project_dir, project_for_session, remote_picker, unique_projects, used_projects};
 
 /// One server as Home's projects column shows it.
 #[derive(Clone, Debug)]
@@ -39,8 +39,6 @@ pub struct ServerView {
     pub health: Option<Health>,
     /// Its used projects, most recently active first.
     pub projects: Vec<Project>,
-    /// Visible remote project rows, read on their own checkout.
-    pub sessions: BTreeMap<String, Vec<(String, String)>>,
     /// Its first reads landed.
     pub loaded: bool,
 }
@@ -109,7 +107,7 @@ enum Armed {
 enum Adding {
     #[default]
     Idle,
-    Waiting { attempt: Attempt, server: ServerKey, directory: String },
+    Waiting { attempt: Attempt, server: ServerKey, directory: String, landed: bool },
 }
 
 /// `home/projects/landing.tsx` restores once per visit. A slow or failed session open
@@ -473,36 +471,20 @@ fn sync(host: &mut dyn ProjectsHost) {
         let key = e.key();
         let read = |h: &mut dyn ProjectsHost| {
             let hr: &dyn ProjectsHost = h;
-            let mut sessions = BTreeMap::new();
-            let projects: Vec<Project> = organized_projects(hr).into_iter().cloned().collect();
-            for p in &projects {
-                if !hr.project_state().organize_expanded.contains(&format!("{key}:{}", p.id)) {
-                    continue;
-                }
-                let mut rows: Vec<(i64, String, String)> = hr
-                    .sessions()
-                    .iter()
-                    .filter(|i| i.parent.is_none() && i.archived.is_none() && project_for_session(hr, i).is_some_and(|proj| proj.id == p.id))
-                    .map(|i| (hr.session_active_ms(i), i.id.clone(), i.title.clone()))
-                    .collect();
-                rows.sort_by_key(|(ms, ..)| std::cmp::Reverse(*ms));
-                sessions.insert(p.id.clone(), rows.into_iter().map(|(_, id, title)| (id, title)).collect());
-            }
             let used = used_projects(hr).into_iter().cloned().collect::<Vec<_>>();
             let all = unique_projects(hr)
                 .into_iter()
                 .map(|p| machine::Project { id: p.id.clone(), worktree: p.directory.clone() })
                 .collect::<Vec<_>>();
-            (used, all, sessions, loaded(hr, &key))
+            (used, all, loaded(hr, &key))
         };
-        let (projects, all_projects, sessions, is_loaded) = on_server(host, &key, read).unwrap_or_default();
+        let (projects, all_projects, is_loaded) = on_server(host, &key, read).unwrap_or_default();
         servers.push(ServerView {
             label: host.server_label(&e.conn),
             health: host.server_health(&key),
             key,
             conn: e.conn,
             projects,
-            sessions,
             loaded: is_loaded,
         });
         all_by_server.push(all_projects);
@@ -528,6 +510,7 @@ fn sync(host: &mut dyn ProjectsHost) {
         let st = host.home_state_mut();
         st.servers = servers;
         st.seen = version;
+        if let Adding::Waiting { landed, .. } = &mut st.adding { *landed = false; }
     }
     let fx = step(host, machine::Event::EnvSynced(env));
     run(host, fx, &mut Tx::default());
@@ -550,7 +533,7 @@ fn run(host: &mut dyn ProjectsHost, fx: Effects<machine::Effect>, tx: &mut Tx) {
             }
             machine::Effect::ProjectAdd { attempt, server, directories } => {
                 let Some(first) = directories.first().cloned() else { continue };
-                host.home_state_mut().adding = Adding::Waiting { attempt, server: server.clone(), directory: first };
+                host.home_state_mut().adding = Adding::Waiting { attempt, server: server.clone(), directory: first, landed: false };
                 let _ = on_server(host, &server, |h| {
                     for dir in &directories {
                         open_project_dir(h, dir, false, tx);
@@ -567,9 +550,25 @@ fn run(host: &mut dyn ProjectsHost, fx: Effects<machine::Effect>, tx: &mut Tx) {
     }
 }
 
+/// Marks an in-flight [`add`] ready to settle on the next [`poll`] tick even while off-Home.
+pub(crate) fn note_project_opened(host: &mut dyn ProjectsHost) {
+    let hr: &dyn ProjectsHost = host;
+    let matched = matches!(
+        &hr.home_state().adding,
+        Adding::Waiting { server, directory, landed: false, .. }
+            if *server == hr.active_server() && {
+                let dir = machine::same_directory_key(directory);
+                used_projects(hr).into_iter().any(|p| machine::same_directory_key(&p.directory) == dir)
+            }
+    );
+    if matched && let Adding::Waiting { landed, .. } = &mut host.home_state_mut().adding {
+        *landed = true;
+    }
+}
+
 /// A project add Home waits for landed: its project is selected.
 fn added(host: &mut dyn ProjectsHost) {
-    let Adding::Waiting { attempt, server, directory } = host.home_state().adding.clone() else { return };
+    let Adding::Waiting { attempt, server, directory, .. } = host.home_state().adding.clone() else { return };
     let dir = machine::same_directory_key(&directory);
     let Some(project) = host
         .home_state()
@@ -610,13 +609,21 @@ fn needs_retarget(state: &home_load::State, target: Option<&Target>) -> bool {
     }
 }
 
-/// Each poll: the servers' latest state reaches the selection whenever any Home input moved, and
-/// while Home shows, its list's phase follows the focused server. True when what Home shows changed.
+/// Each poll: while Home or its browser modal shows (plus initial hydration, a closed remote
+/// picker, or a landed [`add`]), syncs the servers' latest state whenever any Home input moved,
+/// and while Home shows, keeps its list's phase aligned with the focused server.
 pub fn poll(host: &mut dyn ProjectsHost, tx: &mut Tx) -> bool {
     let landed = landing(host, tx);
     let closed = remote_picker::poll(host, tx);
-    let needs_sync = host.home_state().sync_stamp != Some(sync_stamp(host)) || closed;
     let shown = host.is_home_route() && !host.settings_open();
+    let st = host.home_state();
+    let browser_open = !matches!(st.browser, Browser::Closed);
+    let adding_landed = matches!(st.adding, Adding::Waiting { landed: true, .. });
+    let last_stamp = st.sync_stamp;
+    let needs_sync = closed
+        || adding_landed
+        || last_stamp.is_none()
+        || ((shown || browser_open) && last_stamp != Some(sync_stamp(host)));
     let next_target = (!needs_sync && shown).then(|| target(host));
     let retarget = needs_sync || needs_retarget(&host.home_state().load, next_target.as_ref());
     let now = host.clock();
@@ -628,11 +635,13 @@ pub fn poll(host: &mut dyn ProjectsHost, tx: &mut Tx) -> bool {
         return landed;
     }
     let snapshot = |h: &dyn ProjectsHost| {
-        (
-            selection(h),
-            h.home_state().servers.iter().map(|v| (v.key.clone(), v.health.clone(), v.projects.len(), v.loaded)).collect::<Vec<_>>(),
-            list_view(h),
-        )
+        let servers = h.home_state().servers.iter().map(|v| {
+            let mut ph = DefaultHasher::new();
+            (v.label.as_str(), v.conn.label(), v.sign_in_required(), v.connecting()).hash(&mut ph);
+            for p in &v.projects { (&p.id, &p.name, &p.directory).hash(&mut ph); }
+            (v.key.clone(), v.health.clone(), v.projects.len(), v.loaded, ph.finish())
+        }).collect::<Vec<_>>();
+        (selection(h), servers, list_view(h))
     };
     let before = snapshot(host);
     if needs_sync { sync(host); }
