@@ -136,10 +136,10 @@ pub fn dialog_card(p: &Pal, kind: DialogKind) -> El {
         .motion(rune::Spring::NONE)
 }
 
-/// A destructive button keeps semantic warning ink on a tinted surface in every theme.
-/// Deliberately stronger than button.css's neutral danger fill, which loses its warning at rest.
+/// Keep danger buttons quiet at rest, as in packages/ui/src/actions/button/button.css.
+/// The semantic red label and neutral elevation stay; only hover adds a danger tint.
 pub fn danger_surface(p: &Pal, button: El) -> El {
-    button.fill(crate::palette::flat(p.danger_bg, p.layer1))
+    button.fill(p.layer2).hover(crate::palette::flat(p.danger_bg, p.layer1))
 }
 
 /// A dialog's scrim and centring layer; the card's modal callback handles outside presses.
