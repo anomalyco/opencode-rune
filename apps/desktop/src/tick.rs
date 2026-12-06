@@ -170,6 +170,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     #[cfg(feature = "frame-profile")]
     let _profile = crate::tab_profile::scope("poll");
     session_view::scroller::set_device_scale(windows::view_scale(s));
+    // Raw snapshots: a timer/worker wake alone must not invalidate every clock reader.
     *s.clock = now;
     s.sync_history();
     let now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
