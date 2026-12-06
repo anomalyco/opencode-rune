@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use opencode_plugin_runtime::dormant::{Entry, Record};
 use rune::Tx;
 
-use super::dormant::{doze, is_new_tab_slot, launcher_needs, shows_launchers};
+use super::dormant::{code_block_languages, doze, is_new_tab_slot, launcher_needs, needs_file_viewer, shows_launchers};
 use super::plugin::Contribs;
 use crate::App;
 use crate::plugin_host::{Life, LifeEvent, Overlay, Tier, drive};
@@ -175,6 +175,38 @@ fn sleep_one(app: &mut App, i: usize, id: &str, record: Record, now: f64, reason
     eprintln!("plugins: {id} sleeps again ({reason})");
 }
 
+/// Sleeps bundled plugin `id` right after `boot::start_one_later` finished booting it solely to
+/// capture a missing or stale dormant contribution record (e.g. first launch after an update or
+/// locale change), provided nothing in the window shows or uses it right now. Leaves warmth
+/// cleared so a genuine first use right after launch does not trigger ping-pong backoff.
+pub(super) fn sleep_recorded(app: &mut App, id: &str) -> bool {
+    if crate::flag("--plugins-eager")
+        || crate::headless()
+        || app.any_other_live_window()
+        || app.settings_open()
+        || super::boot::background(id)
+    {
+        return false;
+    }
+    let Some(i) = app.plugins.find(id) else { return false };
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let p = &plugins.list[i];
+    if p.tier != Tier::Bundled || !matches!(p.life, Life::Running(_)) {
+        return false;
+    }
+    let Some(hash) = super::sources::files_hash(id, &p.origin, p.tier) else { return false };
+    let Some(record) = plugins.dormant.kept(id, &hash).cloned() else { return false };
+    if busy(app, i, id) || shown_in_window(app, i, id, &record) {
+        return false;
+    }
+    drive(app, i, LifeEvent::Sleep);
+    super::app_half::stop(id);
+    doze(app, i, record, false);
+    rune::Tracked::untracked(&app.plugins).dormant.active.forget(id);
+    eprintln!("plugins: {id} sleeps again (recorded at boot)");
+    true
+}
+
 /// A window at rest showing no session (`App::rest`): sleeps every non-busy, non-background
 /// bundled plugin using its recorded contributions so commands, keys, and menus stay listed.
 /// Skips whenever any other live window exists (main, popped-out Settings, or torn) because all
@@ -270,6 +302,87 @@ fn has_mobile_panel(record: &Record) -> bool {
         .is_some_and(|es| es.iter().any(|e| e.spec.get("mobile").is_some_and(|v| !v.is_null())))
 }
 
+/// Whether `session`'s loaded transcript (or still-displayed cold boot preview) contains a fenced
+/// code block matching any language recorded by `record`'s `code_blocks` contribution.
+/// Avoids pinning `rune-ui` on sessions with zero ```ui blocks; `surfaces::code_block_of` wakes it
+/// immediately via `want_now` whenever one streams in or scrolls into view.
+fn session_has_code_block(app: &App, session: &str, record: &Record) -> bool {
+    let Some(langs) = code_block_languages(record) else {
+        return true;
+    };
+    if langs.is_empty() {
+        return false;
+    }
+    let matches_text = |text: &str| langs.iter().any(|lang| super::first_screen::fenced(text.as_bytes(), lang));
+    if let Some(transcript) = rune::Tracked::untracked(&app.transcripts).get(session) {
+        use opencode_kit::model::{Message, Part};
+        return transcript.messages.iter().any(|msg| match msg {
+            Message::User { text, .. } => matches_text(text),
+            Message::Assistant(a) => a.parts.iter().any(|part| match part {
+                Part::Text { text } | Part::Reasoning { text, .. } => matches_text(text),
+                Part::Tool { .. } => false,
+            }),
+            Message::Note { text, step, .. } => {
+                matches_text(text)
+                    || step.parts.iter().any(|part| match part {
+                        Part::Text { text } | Part::Reasoning { text, .. } => matches_text(text),
+                        Part::Tool { .. } => false,
+                    })
+            }
+            Message::Compaction(_) | Message::Notice(_) => false,
+        });
+    }
+    if rune::Tracked::untracked(&app.launch).cold_transcript.as_ref().is_some_and(|c| c.id == session) {
+        return match crate::storage::boot_preview(opencode_kit::servers::ServerKey::sidecar().as_str(), session) {
+            Some((_, bytes)) => langs.iter().any(|lang| super::first_screen::fenced(&bytes, lang)),
+            None => true,
+        };
+    }
+    false
+}
+
+/// Whether plugin `id` currently contributes a visible model-picker badge or composer-trigger
+/// budget warning (`session_view::pickers::view::model_trigger_badge`, `opencode#66845`).
+/// `go_usage` only renders inside the open model picker header (`pickers/workspace.rs`), and
+/// `Composer.PickerChanged` wakes and refreshes `usage` when the picker reopens.
+fn usage_badge_visible(app: &App, id: &str) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let badges = plugins.model_badges.get(id).map(|(_, m)| m).filter(|m| !m.is_empty());
+    let has_go = plugins.go_usage.contains_key(id);
+    if badges.is_none() && !has_go {
+        return false;
+    }
+    if app.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model) {
+        return true;
+    }
+    let Some(badges) = badges else {
+        return false;
+    };
+    use crate::pickers::PickerHost as _;
+    let sel = app.selection().model;
+    if sel.id.is_empty() {
+        return false;
+    }
+    let key = sel.key();
+    let Some((_, _, Some(left))) = badges.get(&key) else {
+        return false;
+    };
+    if *left <= 0.0 {
+        return false;
+    }
+    let cat = &*app.composer_ext.pickers.catalog;
+    let Some(model) = cat.models.iter().find(|m| m.key == key) else {
+        return false;
+    };
+    if model.free {
+        return false;
+    }
+    let context = cat.limits.get(&key).copied().unwrap_or(0) as f64;
+    let input_cost = cat.input_costs.get(&key).copied().unwrap_or(0.0);
+    let request = (context / 1_000_000.0) * input_cost;
+    *left < request * 3.0
+}
+
 fn has_native_browser_tabs(app: &App, id: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -319,24 +432,30 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
         crate::Route::Home | crate::Route::Automations => slots.iter().any(|e| slot_at(e) == Some("home.main")),
         crate::Route::Draft(_) => slots.iter().any(|e| slot_at(e) == Some("new-session.composer.after")),
         crate::Route::Session { id: session, .. } => {
+            // `code_block_actions` buttons render statically from recorded contributions
+            // (`bridge/contrib.rs`) and wake their owner on click, so only matching `code_blocks`
+            // need a live VM while idle.
             if (own_slot && slots.iter().any(|e| !is_new_tab_slot(e)))
                 || has_non_empty(record, "composer_pills")
-                || has_non_empty(record, "code_blocks")
-                || has_non_empty(record, "code_block_actions")
+                || session_has_code_block(app, session, record)
                 || (shows_launchers(app, session) && launcher_needs(record))
             {
                 return true;
             }
             let mut has_file = more_owner == Some("file");
+            let mut file_instances: Vec<&str> = Vec::new();
             if app.narrow() {
                 if has_mobile_panel(record) {
                     return true;
                 }
-                if let Some((owner, _)) = crate::panels::tabs::split_panel_key(app.narrow_view()) {
+                if let Some((owner, inst)) = crate::panels::tabs::split_panel_key(app.narrow_view()) {
                     if owner == id {
                         return true;
                     }
-                    has_file |= owner == "file";
+                    if owner == "file" {
+                        has_file = true;
+                        file_instances.push(inst);
+                    }
                 }
             }
             // Match `dormant::for_session`: protect every plugin in `tabs.all` even when collapsed
@@ -344,17 +463,22 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
             let side_state = app.kernel.slots.untracked(&crate::panels::SIDE);
             if let Some(side) = side_state.sessions.get(app.panel_root(session)) {
                 for key in &side.tab_state.tabs.all {
-                    if let Some((owner, _)) = crate::panels::tabs::split_panel_key(key) {
+                    if let Some((owner, inst)) = crate::panels::tabs::split_panel_key(key) {
                         if owner == id {
                             return true;
                         }
-                        has_file |= owner == "file";
+                        if owner == "file" {
+                            has_file = true;
+                            file_instances.push(inst);
+                        }
                     }
                 }
             }
             // `plugins/file` consumes `Contracts.Use("review.changes")` provided by `plugins/review`
-            // for git status badges (`M`/`A`/`D`), alongside `file_viewers` (e.g. `microsoft-office`).
-            has_file && (id == "review" || has_non_empty(record, "file_viewers"))
+            // for git status badges (`M`/`A`/`D`); keep `review` awake whenever `file` is open.
+            // `file_viewers` (e.g. `microsoft-office`) only need a live VM when an open `file://`
+            // tab matches their recorded extensions; opening one later wakes via `surfaces::file_viewer`.
+            (has_file && id == "review") || needs_file_viewer(record, &file_instances)
         }
     }
 }
@@ -429,7 +553,6 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
         || crate::plugin_host::native::embeds::has_any(app, id)
         || crate::plugin_host::ui::prompt_dialog::is_open(app)
         || plugins.pending_requests.borrow().iter().any(|(p, _)| &**p == id)
-        || plugins.model_badges.get(id).is_some_and(|(_, m)| !m.is_empty())
-        || plugins.go_usage.contains_key(id)
+        || usage_badge_visible(app, id)
         || app.settings.theme.strip_prefix(id).is_some_and(|r| r.starts_with(':'))
 }
