@@ -321,7 +321,6 @@ fn run(host: &mut dyn McpHost, effects: Vec<Effect>, tx: &mut Tx) {
 pub fn close(host: &mut dyn McpHost, tx: &mut Tx) {
     let effects = {
         let Some(x) = host.mcp_mut().sign_in.as_mut() else { return };
-        tx.instant();
         tx.animated();
         step(x, Event::Disposed)
     };
@@ -476,7 +475,7 @@ pub fn dialog<H: McpHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El> {
     });
 
     let card = build_card(x, p, Controls { close_btn, open_btn, retry_btn, paste_controls })
-        .modal(true, |s: &mut H| close(s, &mut Tx::default()));
+        .modal_tx(true, |s: &mut H, tx| close(s, tx));
     // `<Dialog size="normal">` (`providers/connect/mcp-sign-in.tsx`).
     ui::fixed_modal("mcp-sign-in", p, DialogSize::Normal, win, card)
 }
@@ -570,7 +569,6 @@ fn build_card(x: &SignIn, p: &Pal, controls: Controls) -> El {
         .role("dialog")
         .label(title)
         .clip_soft(0.0)
-        .transition(opencode_ui::dialog::transition())
         .motion(Spring::NONE)
         // `dialog-content`: past the dialog's height its content scrolls, the bar hidden.
         .child(opencode_ui::scroller::scroller("mcp-sign-in-content").hidden(col().w_full().shrink().min_h(0.0), col().w_full().child(header).child(body)))

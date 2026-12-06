@@ -195,7 +195,6 @@ fn build_dialog_card(p: &Pal, win: [f32; 2], body: El) -> (El, f32) {
         .w(size.width(win[0]))
         .max_h(size.height(win[1]))
         .clip_soft(0.0)
-        .transition(opencode_ui::dialog::transition())
         .motion(Spring::NONE)
         .child(body);
     (card, size.top(win[1]))

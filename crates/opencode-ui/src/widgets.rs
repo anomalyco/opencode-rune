@@ -2,7 +2,7 @@
 //! the overlay dialog over its scrim, `Badge`, the loader's status row, provider marks and the
 //! MCP status dot.
 
-use rune::{Color, El, Icon, TextStyle, col, el, icon, row, text};
+use rune::{Color, El, Icon, TextStyle, Transition, col, el, icon, row, text};
 use rune_kit::{Badge, Button, ButtonVariant};
 use rune_theme_opencode::provider_icons;
 use crate::palette::{Elevate as _, Pal, kit};
@@ -133,24 +133,26 @@ pub enum DialogKind { Form, List }
 pub fn dialog_card(p: &Pal, kind: DialogKind) -> El {
     let fill = match kind { DialogKind::Form => p.layer1, DialogKind::List => p.bg_base };
     col().role("dialog").radius(12.0).fill(fill).elevate(p.overlay)
-        .transition(crate::dialog::transition()).enter_in_instant().motion(rune::Spring::NONE)
+        .motion(rune::Spring::NONE)
 }
 
 /// A destructive button keeps semantic warning ink on a tinted surface in every theme.
 /// Deliberately stronger than button.css's neutral danger fill, which loses its warning at rest.
 pub fn danger_surface(p: &Pal, button: El) -> El {
-    button.fill(crate::palette::flat(p.danger.alpha(0.16), p.layer1))
+    button.fill(crate::palette::flat(p.danger_bg, p.layer1))
 }
 
 /// A dialog's scrim and centring layer; the card's modal callback handles outside presses.
 pub fn modal(key: &str, p: &Pal, dialog: El, top: Option<f32>) -> Vec<El> {
     let scrim = el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(crate::dialog::scrim_transition()).enter_in_instant();
-    let mut layer = col().key(format!("{key}-modal")).absolute(0.0, 0.0).w_full().h_full().items_center().transition(crate::dialog::scrim_transition()).enter_in_instant();
-    layer = match top {
-        Some(t) => layer.pt(t),
-        None => layer.center(),
+    let layer = col().key(format!("{key}-modal")).w_full().items_center().transition(crate::dialog::transition()).enter_in_instant();
+    // Presence belongs to the parent: Rune's rides_parent suppresses child presence tracks.
+    // Anchored layers hug the card so the scale origin stays at the dialog's centre.
+    let layer = match top {
+        Some(t) => layer.absolute(0.0, t),
+        None => layer.absolute(0.0, 0.0).h_full().center(),
     };
-    vec![scrim, layer.child(dialog.transition(crate::dialog::transition())).raise()]
+    vec![scrim, layer.child(dialog.transition(Transition::none())).raise()]
 }
 
 /// MCP and session service status colours, using the active theme's semantic tokens.

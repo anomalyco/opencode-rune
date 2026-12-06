@@ -92,7 +92,6 @@ fn build_card(p: &Pal, confirm: El) -> El {
         .px(32.0)
         .pt(36.0)
         .pb(32.0)
-        .transition(opencode_ui::dialog::transition())
         .motion(Spring::NONE)
         .children(provider_icons::named("openai").map(|m| icon(m, 48.0).color(p.icon)))
         .child(text(t!("provider.connect.chatgptWelcome.title")).font(TITLE).color(p.text).wrap().align(Align::Center).max_w(270.0).mt(24.0))

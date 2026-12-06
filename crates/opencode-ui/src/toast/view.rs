@@ -187,7 +187,7 @@ fn card<S: ToastHost>(s: &S, p: &Pal, entry: &Entry<S::CustomAction>, content_sh
     // difference: official stacks every action under the content).
     let one_line = entry.description.is_none() && entry.quote.is_none() && entry.next.is_none() && entry.buttons.is_empty();
     if one_line && action_btn.is_some() {
-        let title = text(entry.title.clone()).key("toast-title").font(TITLE).color(p.text).help(entry.title.clone()).truncate().grow(1.0).shrink().min_w(0.0);
+        let title = text(entry.title.clone()).key("toast-title").font(TITLE).color(p.text).help_when_truncated(entry.title.clone()).truncate().grow(1.0).shrink().min_w(0.0);
         let body = row()
             .key("toast-head")
             .w_full()
