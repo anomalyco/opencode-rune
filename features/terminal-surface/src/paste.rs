@@ -36,6 +36,15 @@ fn modal_springs() -> SpringPair {
     SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.12, 0.0))
 }
 
+fn modal_transition(reduced: bool) -> Transition {
+    let springs = modal_springs();
+    if reduced {
+        Transition::opacity().springs(springs)
+    } else {
+        Transition::scale(0.96).combined(Transition::opacity()).springs(springs)
+    }
+}
+
 /// What a paste does: goes to the program as this text, or waits for the user.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Paste {
@@ -112,8 +121,9 @@ pub fn paste_into_terminal(host: &mut dyn TerminalSurfaceHost, ws: &str, tab: &s
 }
 
 /// The answer to the paste question: send it (without its last line break) or drop it.
-pub fn answer_paste(host: &mut dyn TerminalSurfaceHost, send: bool, _tx: &mut Tx) {
+pub fn answer_paste(host: &mut dyn TerminalSurfaceHost, send: bool, tx: &mut Tx) {
     let Some(p) = host.terminal_mut().pending_paste.take() else { return };
+    tx.animated();
     host.on_overlay_closed(PASTE_OVERLAY_ID);
     if send && let Some(t) = ops::terminal_tab_mut(host, &p.ws, &p.tab) {
         t.session.paste(without_last_break(&p.text).to_owned());
@@ -126,12 +136,12 @@ pub fn answer_paste(host: &mut dyn TerminalSurfaceHost, send: bool, _tx: &mut Tx
 pub fn dialog<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     let Some(pending) = &s.terminal().pending_paste else { return Vec::new() };
     let win = dialog_window(cx, s.zoom());
-    dialog_for::<H>(pending, p, win)
+    let reduced = s.reduced_motion() || cx.system_reduced_motion();
+    dialog_for::<H>(pending, p, win, reduced)
 }
 
-fn dialog_for<H: TerminalSurfaceHost + 'static>(pending: &Pending, p: &Pal, win: [f32; 2]) -> Vec<El> {
+fn dialog_for<H: TerminalSurfaceHost + 'static>(pending: &Pending, p: &Pal, win: [f32; 2], reduced: bool) -> Vec<El> {
     let k = kit(p);
-    let springs = modal_springs();
     let cancel = button(t!("common.cancel"), ButtonVariant::Ghost)
         .on_press_tx(|s: &mut H, tx: &mut Tx| answer_paste(s, false, tx))
         .build(k)
@@ -144,7 +154,7 @@ fn dialog_for<H: TerminalSurfaceHost + 'static>(pending: &Pending, p: &Pal, win:
         .key("terminal-paste-confirm")
         .focus_default(p);
     let card = build_card_shell(pending, p, cancel, paste)
-        .transition(Transition::scale(0.96).combined(Transition::opacity()).springs(springs))
+        .transition(Transition::none())
         .modal_tx(true, |s: &mut H, tx: &mut Tx| answer_paste(s, false, tx));
     let card = sized(card, DialogSize::Normal, Fit::Content, win);
     vec![
@@ -153,13 +163,13 @@ fn dialog_for<H: TerminalSurfaceHost + 'static>(pending: &Pending, p: &Pal, win:
             .w_full()
             .h_full()
             .fill(p.scrim)
-            .transition(Transition::opacity().springs(springs)),
+            .transition(Transition::opacity().springs(modal_springs())),
         el().key("terminal-paste-modal")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .center()
-            .transition(Transition::none())
+            .transition(modal_transition(reduced))
             .child(card)
             .raise(),
     ]

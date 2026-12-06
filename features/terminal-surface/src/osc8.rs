@@ -25,6 +25,15 @@ fn modal_springs() -> SpringPair {
     SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.12, 0.0))
 }
 
+fn modal_transition(reduced: bool) -> Transition {
+    let springs = modal_springs();
+    if reduced {
+        Transition::opacity().springs(springs)
+    } else {
+        Transition::scale(0.96).combined(Transition::opacity()).springs(springs)
+    }
+}
+
 /// An OSC 8 link click waiting on user confirmation.
 #[derive(Clone, Debug)]
 pub struct Pending {
@@ -43,6 +52,7 @@ pub fn ask(host: &mut dyn TerminalSurfaceHost, pending: Pending, _tx: &mut Tx) {
 /// Handles Cancel (`false`) or Open (`true`) on the OSC 8 confirmation modal.
 pub fn answer(host: &mut dyn TerminalSurfaceHost, open: bool, tx: &mut Tx) {
     let Some(p) = host.terminal_mut().pending_osc8.take() else { return };
+    tx.animated();
     host.on_overlay_closed(OSC8_OVERLAY_ID);
     if open {
         if browser_policy::is_http_with_credentials(&p.url) {
@@ -112,7 +122,7 @@ pub fn dialog<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> V
             .wrap(),
     );
 
-    let springs = modal_springs();
+    let reduced = s.reduced_motion() || cx.system_reduced_motion();
     let card = col()
         .key("terminal-osc8-dialog")
         .role("dialog")
@@ -123,7 +133,7 @@ pub fn dialog<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> V
         .radius(12.0)
         .fill(p.layer1)
         .elevate(p.overlay)
-        .transition(Transition::scale(0.96).combined(Transition::opacity()).springs(springs))
+        .transition(Transition::none())
         .child(text(t!("rune.terminal.link.confirm")).font(TITLE).color(p.text))
         .child(text(t!("rune.terminal.link.description")).font(BODY).color(p.muted).wrap())
         .child(target_box)
@@ -136,13 +146,13 @@ pub fn dialog<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> V
             .w_full()
             .h_full()
             .fill(p.scrim)
-            .transition(Transition::opacity().springs(springs)),
+            .transition(Transition::opacity().springs(modal_springs())),
         el().key("terminal-osc8-modal")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .center()
-            .transition(Transition::none())
+            .transition(modal_transition(reduced))
             .child(card)
             .raise(),
     ]
