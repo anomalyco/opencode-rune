@@ -246,8 +246,10 @@ pub fn reconcile(echoes: &mut Vec<(String, String, String)>, t: &mut Transcript,
     });
 }
 
+/// Shared chip height across image thumbnails, file cards, context cards, and uploads.
+const CHIP_H: f32 = 52.0;
 /// Image and loading footprint (OpenCode 26f2522e60, `packages/app/src/composer/editor/editor.tsx`).
-const THUMB: (f32, f32) = (78.0, 52.0);
+const THUMB: (f32, f32) = (78.0, CHIP_H);
 
 /// Renders the composer's attachment chips: quote cards, image thumbnails, `160px` file
 /// cards, and in-progress uploads, each with a round hover remove button.
@@ -262,7 +264,7 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     let active_att = s.composer_active_attachment();
     let alt_held = s.composer_alt_held();
     let focus_ring = rune::Shadow { spread: 2.0, color: p.v2.border_focus, ..rune::Shadow::default() };
-    let mut r = row().key("attachments-strip").px(8.0).pt(8.0).pb(4.0).gap(8.0).children(quotes);
+    let mut r = row().key("attachments-strip").px(16.0).pt(14.0).pb(2.0).gap(8.0).children(quotes);
     for f in files {
         let id = identity(f);
         let att_key = opencode_kit::prompt::inline_attachment_key(f);
@@ -364,13 +366,14 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     }
     // One row that scrolls sideways with no bar (`editor.tsx:758-910`), and a 24 pt bg-base
     // fade on each side that shows while chips hide under it (`attachments.css`).
+    let bg = super::composer_fill(p);
     let fade = |key: &str, side: &'static std::thread::LocalKey<Live<f32>>, angle: f32| {
         let (left, right) = if angle > 0.0 { (Some(0.0), None) } else { (None, Some(0.0)) };
         side.with(|o| {
             el().key(key.to_owned())
                 .pin(left, Some(0.0), right, Some(0.0))
                 .w(24.0)
-                .linear_gradient(angle, [(0.0, p.bg_base), (1.0, p.bg_base.alpha(0.0))])
+                .linear_gradient(angle, [(0.0, bg), (1.0, bg.alpha(0.0))])
                 .live_opacity(o)
                 .inert()
         })
@@ -418,7 +421,7 @@ pub fn remove_button<S: 'static>(
         .center()
         .focus_default(p)
         .fill(p.icon_muted)
-        .outline(1.0, 0.0, p.icon_contrast)
+        .box_shadow(Pal::ring_out(super::composer_fill(p)))
         .group_opacity(if crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
@@ -434,6 +437,7 @@ pub fn card(p: &Pal, title: &str, subtitle: String) -> El {
     col()
         .key("card")
         .w(160.0)
+        .h(CHIP_H)
         .padding(8.0)
         .gap(6.0)
         .radius(6.0)
@@ -457,6 +461,7 @@ pub fn upload_card(p: &Pal, title: &str, percent: u32) -> El {
     col()
         .key("card")
         .w(160.0)
+        .h(CHIP_H)
         .padding(8.0)
         .gap(6.0)
         .radius(6.0)
@@ -505,10 +510,11 @@ pub fn context_card(p: &Pal, title: &str, icon: El, label: String) -> El {
     col()
         .key("card")
         .w(160.0)
+        .h(CHIP_H)
         .padding(8.0)
         .gap(6.0)
         .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
+        .fill(p.hover)
         .box_shadow(Pal::ring_in(p.border))
         .child(text(title.to_owned()).font(CARD_TITLE).color(p.text).truncate_fade().w_full())
         .child(row().h(16.0).gap(4.0).center_y().child(icon).child(text(label).font(CARD_SUBTITLE).color(p.muted).truncate_fade().shrink().min_w(0.0)))

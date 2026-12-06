@@ -211,11 +211,11 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .padding(8.0)
         .gap(6.0)
         .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
+        .fill(if wide && !p.dark { p.bg_base } else { p.hover })
         .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
         .child(title)
         .child(subtitle);
-    let c = if wide { c.w_full() } else { c.w(160.0) };
+    let c = if wide { c.w_full() } else { c.w(160.0).h(52.0) };
     let tip = if !detail.is_empty() && detail != heading_raw {
         format!("{heading_raw}\n{detail}")
     } else {
@@ -257,11 +257,11 @@ fn file_card(p: &Pal, f: &FileComment, active: bool, wide: bool) -> El {
         .padding(8.0)
         .gap(6.0)
         .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
+        .fill(if wide && !p.dark { p.bg_base } else { p.hover })
         .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
         .child(title)
         .child(subtitle);
-    let c = if wide { c.w_full() } else { c.w(160.0) };
+    let c = if wide { c.w_full() } else { c.w(160.0).h(52.0) };
     c.help(f.comment.clone()).help_above()
 }
 
@@ -315,11 +315,11 @@ pub fn quote_card(p: &Pal, q: &Quote, hint: bool, active: bool, wide: bool) -> E
         .padding(8.0)
         .gap(6.0)
         .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
+        .fill(if wide && !p.dark { p.bg_base } else { p.hover })
         .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
         .child(title)
         .child(subtitle);
-    c = if wide { c.w_full() } else { c.w(160.0) };
+    c = if wide { c.w_full() } else { c.w(160.0).h(52.0) };
     if comment.is_some() && !active { c.help(tip) } else { c }
 }
 
