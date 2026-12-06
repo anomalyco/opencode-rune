@@ -470,11 +470,11 @@ pub fn finish_capture(
         done.complete(Data::Nil);
         return;
     }
-    let Ok(val) = reply else {
+    let Ok(mut val) = reply else {
         done.complete(Data::Nil);
         return;
     };
-    let Some(b64) = val.get("data").and_then(serde_json::Value::as_str) else {
+    let Some(serde_json::Value::String(b64)) = val.as_object_mut().and_then(|m| m.remove("data")) else {
         done.complete(Data::Nil);
         return;
     };
@@ -482,7 +482,6 @@ pub fn finish_capture(
         done.complete(Data::Nil);
         return;
     }
-    let b64 = b64.to_owned();
     let plugin_id = plugin_id.to_string();
     let deliver = app.deliverer();
     let mut done = CaptureCompleter(Some(done));

@@ -623,28 +623,89 @@ pub fn has_work(app: &App) -> bool {
     !d.asked.borrow().is_empty() || d.asleep.values().any(|a| a.wait > Wait::FirstUse)
 }
 
-fn step_wait(app: &mut App, tx: &mut Tx, wait: Wait, why: Why) -> (bool, bool) {
-    let (mut any, mut ready_id, mut compile_id) = (false, None, None);
+fn kick_precompiles(app: &App, wait: Wait, now: rune::time::Instant) {
+    let slots = super::precompile::available_slots(app);
+    if slots == 0 {
+        return;
+    }
+    let to_start: Vec<String> = rune::Tracked::untracked(&app.plugins)
+        .dormant
+        .asleep
+        .iter()
+        .filter(|(id, a)| a.wait == wait && !debug_held(id) && super::precompile::needs(app, id))
+        .take(slots)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for cid in to_start {
+        super::precompile::start(app, &cid, now);
+    }
+}
+
+fn arm_next_wake(app: &App, tx: &mut Tx, now: rune::time::Instant, idle_delay: Duration) {
+    let has_slot = super::precompile::available_slots(app) > 0;
+    let pool_wait = if has_slot { None } else { super::precompile::pool_wait(app, now) };
+    let (mut next_ready, mut idle_ready, mut min_wait): (bool, bool, Option<Duration>) = (false, false, None);
+    for (id, a) in &rune::Tracked::untracked(&app.plugins).dormant.asleep {
+        if a.wait == Wait::FirstUse || debug_held(id) {
+            continue;
+        }
+        if a.wait == Wait::Next {
+            let wait_rem = super::precompile::remaining_wait(app, id, now)
+                .or_else(|| (!has_slot && super::precompile::needs(app, id)).then_some(pool_wait).flatten());
+            if let Some(rem) = wait_rem {
+                min_wait = Some(min_wait.map_or(rem, |cur| cur.min(rem)));
+            } else {
+                next_ready = true;
+                break;
+            }
+        } else if !super::precompile::is_in_flight(app, id) && (has_slot || !super::precompile::needs(app, id)) {
+            idle_ready = true;
+        }
+    }
+    if next_ready {
+        tx.wake_after(Duration::ZERO);
+    } else if let Some(rem) = min_wait {
+        tx.wake_after(rem);
+    } else if idle_ready {
+        tx.wake_after(idle_delay);
+    }
+}
+
+fn step_wait(app: &mut App, tx: &mut Tx, wait: Wait, why: Why, now: rune::time::Instant) -> (bool, bool) {
+    if wait != Wait::Next {
+        kick_precompiles(app, wait, now);
+    }
+    let pool_wait = (wait == Wait::Next && super::precompile::available_slots(app) == 0)
+        .then(|| super::precompile::pool_wait(app, now))
+        .flatten();
+    let (mut any, mut ready_id, mut min_wait): (bool, Option<String>, Option<Duration>) = (false, None, None);
     for (id, a) in &rune::Tracked::untracked(&app.plugins).dormant.asleep {
         if a.wait != wait || debug_held(id) {
             continue;
         }
         any = true;
-        if super::precompile::is_in_flight(app, id) {
+        if wait == Wait::Next {
+            if let Some(rem) = super::precompile::remaining_wait(app, id, now) {
+                min_wait = Some(min_wait.map_or(rem, |cur| cur.min(rem)));
+                continue;
+            }
+            if super::precompile::needs(app, id)
+                && let Some(rem) = pool_wait
+            {
+                min_wait = Some(min_wait.map_or(rem, |cur| cur.min(rem)));
+                continue;
+            }
+        } else if super::precompile::is_in_flight(app, id) || super::precompile::needs(app, id) {
             continue;
         }
-        if super::precompile::needs(app, id) {
-            if compile_id.is_none() {
-                compile_id = Some(id.clone());
-            }
-        } else if ready_id.is_none() {
+        if ready_id.is_none() {
             ready_id = Some(id.clone());
         }
     }
-    if let Some(cid) = compile_id {
-        super::precompile::start(app, &cid);
-    }
     let Some(rid) = ready_id else {
+        if let Some(rem) = min_wait {
+            tx.wake_after(rem);
+        }
         return (any, false);
     };
     // In pieces, one a turn: its app half first, then the rest (`wake`), so input arriving
@@ -654,19 +715,13 @@ fn step_wait(app: &mut App, tx: &mut Tx, wait: Wait, why: Why) -> (bool, bool) {
         return (true, false);
     }
     wake(app, &rid, why);
-    let more_actionable = rune::Tracked::untracked(&app.plugins)
-        .dormant
-        .asleep
-        .iter()
-        .any(|(id, a)| a.wait > Wait::FirstUse && !debug_held(id) && !super::precompile::is_in_flight(app, id));
-    if more_actionable {
-        tx.wake_after(Duration::ZERO);
-    }
+    arm_next_wake(app, tx, now, Duration::ZERO);
     (true, true)
 }
 
 /// Each turn: precompiles sleeping plugins off-thread and starts at most one ready plugin per
-/// turn, none while input waits; a near one once ready, others once quiet for [`crate::idle::AFTER`].
+/// turn, none while input waits; a near one once ready (or after its fallback deadline), others
+/// once quiet for [`crate::idle::AFTER`].
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     // Borrowed untracked so taking an empty queue or re-hovering never marks `app.plugins` dirty.
     let asked = {
@@ -693,26 +748,15 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    let now = rune::time::now();
+    // Kick off speculative off-thread precompiles even while pointer input is active so hovered
+    // sessions' bundles are already decoded before the user stops moving the cursor.
+    kick_precompiles(app, Wait::Next, now);
     if tx.input_waiting() {
-        let (mut has_next, mut has_idle) = (false, false);
-        for (id, a) in &rune::Tracked::untracked(&app.plugins).dormant.asleep {
-            if a.wait == Wait::FirstUse || debug_held(id) || super::precompile::is_in_flight(app, id) {
-                continue;
-            }
-            if a.wait == Wait::Next {
-                has_next = true;
-                break;
-            }
-            has_idle = true;
-        }
-        if has_next {
-            tx.wake_after(Duration::ZERO);
-        } else if has_idle {
-            tx.wake_after(crate::idle::AFTER);
-        }
+        arm_next_wake(app, tx, now, crate::idle::AFTER);
         return false;
     }
-    let (any_next, woke_next) = step_wait(app, tx, Wait::Next, Why::Near);
+    let (any_next, woke_next) = step_wait(app, tx, Wait::Next, Why::Near, now);
     if any_next {
         return woke_next;
     }
@@ -729,7 +773,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         tx.wake_after(crate::idle::AFTER - quiet);
         return false;
     }
-    step_wait(app, tx, Wait::Idle, Why::Idle).1
+    step_wait(app, tx, Wait::Idle, Why::Idle, now).1
 }
 
 /// The language changed: records in the old one name things in it, so every dormant plugin starts
