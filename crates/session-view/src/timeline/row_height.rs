@@ -142,14 +142,17 @@ fn math_version() -> u64 {
 
 /// Version stamp for `El::virtual_row_heights_version`.
 ///
-/// Covers every session-wide input read inside the timeline's `.virtual_row_heights(...)` closure,
+/// Pauses `Tracked` recording so reading version inputs never subscribes the enclosing
+/// `timeline-fade` region to extra cells (`media_store`, `speech`, etc.). Covers every
+/// non-`Tracked` / session-wide input read inside `.virtual_row_heights(...)`,
 /// `Marks::height_for`, `layout`, and `shape` so steady-state commits (composer keystrokes,
 /// `plugin:perf` ticks, warm tab returns) skip scanning `0..specs.len()`.
 ///
-/// Streaming-hot (`line_hold`), hover-noisy (`diagrams` — open id is hashed via `diagram::shown_id`),
-/// and per-row (`user_status_version` / `model_name` / `user_glow_at`) `Tracked` dependencies are
-/// intentionally captured per-scan by Rune's `tracked_reads` inside `sync_known_heights_checked`
-/// instead of subscribing the outer `timeline-fade` region to them.
+/// `Tracked` cells read by `shape` (`expanded`, `code_wrap_overrides`, `working_state`,
+/// `line_hold`, `diagrams`, `media_store`, `user_status_version`, `model_name`, `user_glow_at`,
+/// and `MATH_GEN`) are captured per-scan by Rune's `tracked_reads` inside
+/// `sync_known_heights_checked` (including across warm `RecentVirtuals` restores), avoiding both
+/// `timeline-fade` over-invalidation and `O(disclosures)` scans on streaming deltas.
 pub(super) fn heights_version<S: TimelineHost>(
     s: &S,
     session: &str,
@@ -158,25 +161,13 @@ pub(super) fn heights_version<S: TimelineHost>(
     marks: &crate::recall::Marks,
     layout: u64,
 ) -> u64 {
+    let _paused = rune::tracked::Paused::new();
     let media = s.media_store();
-    let wrap_overrides = s.code_wrap_overrides().map_or(0u64, |overrides| {
-        overrides.iter().fold(0u64, |sum, pair| {
-            let mut one = DefaultHasher::new();
-            pair.hash(&mut one);
-            sum.wrapping_add(one.finish())
-        })
-    });
     let mut h = DefaultHasher::new();
     (
         (session, transcript_ver, specs.generation, specs.content_generation, specs.len()),
         (layout, marks.resting_stamp(), [crate::style::narrow(), s.fold_user_messages(), s.assistive()]),
-        (
-            opencode_kit::model::prompt_extras_generation(),
-            s.expanded().stamp(""),
-            wrap_overrides,
-            crate::diagram::shown_id(),
-            s.working_state().transition_gen(),
-        ),
+        (opencode_kit::model::prompt_extras_generation(), crate::diagram::shown_id()),
         (media.markdown.version(), media.videos.version(), math_version()),
     )
         .hash(&mut h);
@@ -188,8 +179,8 @@ pub(super) fn heights_version<S: TimelineHost>(
 fn with_fold_key<R>(id: &str, f: impl FnOnce(&str) -> R) -> R {
     const PREFIX: &str = "user-expanded:";
     let mut buf = [0u8; 96];
-    let len = PREFIX.len() + id.len();
-    if len <= buf.len() {
+    if id.len() <= buf.len() - PREFIX.len() {
+        let len = PREFIX.len() + id.len();
         buf[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
         buf[PREFIX.len()..len].copy_from_slice(id.as_bytes());
         if let Ok(key) = std::str::from_utf8(&buf[..len]) {
