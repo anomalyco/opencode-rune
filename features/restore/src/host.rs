@@ -161,8 +161,11 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn resume_queue_edit(&mut self, _session: &str) {}
     /// Closes all open queued-prompt edits, restoring each session's unsent draft (`save_on_close` / `save_on_quit`).
     fn leave_queue_edits(&mut self) {}
-    /// Stashed unsent `(SavedDraft, Mode)` when `session` is editing a queued prompt in the active composer.
-    fn active_queue_edit_stash(&self, _session: &str) -> Option<(opencode_runtime::SavedDraft, Mode)> {
+    /// Stashed unsent `(SavedDraft, Vec<ContextFile>, Mode)` when `session` is editing a queued prompt in the active composer.
+    fn active_queue_edit_stash(
+        &self,
+        _session: &str,
+    ) -> Option<(opencode_runtime::SavedDraft, Vec<ContextFile>, Mode)> {
         None
     }
     /// Resets composer suggestion popovers and prompt recall when switching drafts (`suggest_drop`).

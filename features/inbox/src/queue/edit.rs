@@ -8,7 +8,8 @@
 
 use opencode_kit::client::rewrite::{edited_admission, is_composer_file, queued_text};
 use opencode_kit::client::{PathAttachment, Prompt, message_id};
-use opencode_kit::model::{self, Attachment, Delivery};
+use opencode_kit::model::{self, Attachment, Delivery, PromptComment};
+use opencode_runtime::ContextFile;
 use rune::{Key, KeyEvent, Tx};
 use opencode_ui::prompt_history::Entry;
 
@@ -17,13 +18,15 @@ use super::machine::{Effect, Event, Queue, Row};
 use super::view::row_label;
 
 /// What the composer holds, or held before an edit opened (`EditStash`): its words and pills,
-/// caret, files, paths and mode.
+/// caret, files, paths, context, quotes and mode.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Draft {
     pub entry: Entry,
     pub caret: usize,
     pub files: Vec<Attachment>,
     pub paths: Vec<PathAttachment>,
+    pub context: Vec<ContextFile>,
+    pub quotes: Vec<PromptComment>,
     pub shell: bool,
 }
 
@@ -140,13 +143,13 @@ pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
                 }
             }
             pills.sort_by_key(|(r, _)| r.start);
-            Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, shell: false }
+            Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, ..Default::default() }
         }
         None => {
             let files = model::user_files(id);
             let files = if files.is_empty() { item.files.clone() } else { files.to_vec() };
             let paths = opencode_kit::mention::user_path_attachments(id).to_vec();
-            Draft { caret: item.text.len(), entry: Entry { text: item.text.clone(), pills: Vec::new() }, files, paths, shell: false }
+            Draft { caret: item.text.len(), entry: Entry { text: item.text.clone(), pills: Vec::new() }, files, paths, ..Default::default() }
         }
     };
     let event = Event::EditStart { id: id.to_owned(), reverted: host.has_staged_revert(session), draft: composer_draft(host), loaded };
@@ -281,6 +284,8 @@ pub fn composer_draft(host: &dyn QueueHost) -> Draft {
         caret: host.composer().range().1,
         files: host.composer_files().to_vec(),
         paths: host.composer_paths().to_vec(),
+        context: host.composer_context().to_vec(),
+        quotes: host.composer_quotes(),
         shell: host.composer_shell(),
     }
 }
@@ -293,6 +298,8 @@ fn put_draft(host: &mut dyn QueueHost, draft: Draft, focus: bool) {
     let caret = draft.caret.min(draft.entry.text.len());
     draft.entry.put(host.composer_mut(), caret);
     host.set_composer_attachments(draft.files, draft.paths);
+    host.set_composer_context(draft.context);
+    host.set_composer_quotes(draft.quotes);
     if focus && !opencode_ui::style::touch_controls() {
         host.composer_mut().focused = true;
     }
@@ -311,6 +318,8 @@ fn restored_draft(stash: Draft, current: Draft, keep: Option<Draft>) -> Draft {
             entry: Entry { text, pills: Vec::new() },
             files: [stash.files, current.files].concat(),
             paths: [stash.paths, current.paths].concat(),
+            context: stash.context,
+            quotes: stash.quotes,
             shell: stash.shell,
         }
     } else {

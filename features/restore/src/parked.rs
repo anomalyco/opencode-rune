@@ -158,7 +158,11 @@ pub(crate) fn stash_parts<'a>(
 
 /// Draft `key`'s pieces besides its words (the composer's when it holds them), or `None`.
 pub fn draft_parked(host: &dyn RestoreHost, key: &str) -> Option<Parked> {
-    let p = if composer_holds(host, key) {
+    let p = if let Some((stash, context, _)) = host.active_queue_edit_stash(key) {
+        let mut p = Parked::of(&stash);
+        p.context = context;
+        p
+    } else if composer_holds(host, key) {
         composer_parked(host)
     } else {
         host.restore().parked.get(key)?.clone()

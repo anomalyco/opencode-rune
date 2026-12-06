@@ -130,6 +130,26 @@ impl QueueHost for App {
         self.composer_ext.attach.paths = paths;
     }
 
+    fn composer_context(&self) -> &[opencode_runtime::ContextFile] {
+        &self.composer_ext.attach.context
+    }
+
+    fn set_composer_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
+        self.composer_ext.attach.context = context;
+    }
+
+    fn composer_quotes(&self) -> Vec<PromptComment> {
+        self.kernel.slots.get(&crate::quote::QUOTE).quotes()
+    }
+
+    fn set_composer_quotes(&mut self, quotes: Vec<PromptComment>) {
+        let q = self.kernel.slots.get_mut(&crate::quote::QUOTE);
+        let _ = q.take();
+        for c in quotes {
+            q.push(c);
+        }
+    }
+
     fn composer_shell(&self) -> bool {
         self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
     }
@@ -155,13 +175,6 @@ impl QueueHost for App {
 
     fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
         if let Some(key) = crate::restore::draft_key(&Route::here(session.into())) {
-            let (context, quotes) = self
-                .kernel
-                .slots
-                .get_mut(&crate::restore::RESTORE)
-                .parked
-                .remove(&key)
-                .map_or_else(Default::default, |p| (p.context, p.quotes));
             let mode = if draft.shell {
                 session_view::composer::mode::Mode::Shell
             } else {
@@ -173,8 +186,8 @@ impl QueueHost for App {
                 Some(draft.caret.min(draft.entry.text.len())),
                 draft.files,
                 draft.paths,
-                context,
-                quotes,
+                draft.context,
+                draft.quotes,
             );
             self.park_draft(key, draft.entry.text, parked);
         }
@@ -387,10 +400,16 @@ impl App {
     pub(crate) fn active_queue_edit_stash(
         &self,
         session: &str,
-    ) -> Option<(opencode_runtime::SavedDraft, session_view::composer::mode::Mode)> {
+    ) -> Option<(
+        opencode_runtime::SavedDraft,
+        Vec<opencode_runtime::ContextFile>,
+        session_view::composer::mode::Mode,
+    )> {
+        if !crate::restore::composer_holds(self, session) {
+            return None;
+        }
         let edit = self.queue_ops().get(session)?.edit()?;
         let stash = &edit.stash;
-        let quotes = self.kernel.slots.get(&crate::quote::QUOTE).items.iter().map(|q| q.comment.clone()).collect();
         let mode = if stash.shell {
             session_view::composer::mode::Mode::Shell
         } else {
@@ -405,8 +424,9 @@ impl App {
                 caret: stash.caret,
                 files: stash.files.clone(),
                 paths: stash.paths.clone(),
-                quotes,
+                quotes: stash.quotes.clone(),
             },
+            stash.context.clone(),
             mode,
         ))
     }

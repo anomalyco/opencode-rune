@@ -131,6 +131,22 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn extend_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
     /// Replaces staged composer file and path attachments (e.g. edit load/restore).
     fn set_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
+    /// Selection context items currently staged on the composer.
+    fn composer_context(&self) -> &[opencode_runtime::ContextFile] {
+        &[]
+    }
+    /// Replaces staged selection context items on the composer (edit load/restore).
+    fn set_composer_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
+        let _ = context;
+    }
+    /// Quote comments currently staged on the composer.
+    fn composer_quotes(&self) -> Vec<PromptComment> {
+        Vec::new()
+    }
+    /// Replaces staged quote comments on the composer (edit load/restore).
+    fn set_composer_quotes(&mut self, quotes: Vec<PromptComment>) {
+        let _ = quotes;
+    }
     /// Whether the composer is currently in shell mode.
     fn composer_shell(&self) -> bool {
         false

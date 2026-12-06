@@ -111,6 +111,7 @@ impl App {
                     return;
                 }
                 let Some((frame, _)) = self.torn_frame(point, [0.0, 0.0]) else { return };
+                self.leave_session_queue_edit(&tab.id);
                 let seed = Seed::from(self, vec![tab.clone()], tab.route());
                 if open(self, seeded(seed), Some(frame), false).is_some() {
                     self.tab_moved_out(&tab.uid(), tx);
@@ -170,6 +171,7 @@ impl App {
         let lone = self.tabs.len() == 1;
         let Some(tab) = self.tab(&m.id).cloned() else { return };
         let Some((frame, offset)) = self.torn_frame(point, m.grab) else { return };
+        self.leave_session_queue_edit(&tab.id);
         let seed = Seed::from(self, vec![tab.clone()], tab.route());
         let mut w = seeded(seed);
         w.life = super::life::Life::Torn;

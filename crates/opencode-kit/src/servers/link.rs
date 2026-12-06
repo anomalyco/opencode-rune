@@ -151,7 +151,7 @@ impl Link {
             // otherwise, knows better.
             (Link::Online | Link::Connecting, Event::FirstReadsSlow { now }) => {
                 *self = Link::Slow { since: now };
-                Effects::one(WakeAt(now + SUSPECT_FOR))
+                Effects::none()
             }
             // Said at once, without the quiet grace a drop gets: the check already waited its bound.
             (Link::SignedOut | Link::Incompatible, Event::Unanswered { .. }) => Effects::none(),
@@ -171,14 +171,6 @@ impl Link {
             (Link::Suspect { .. } | Link::Slow { .. }, Event::Heard) => {
                 *self = Link::Online;
                 Effects::none()
-            }
-            (Link::Slow { since }, Event::Tick { now }) => {
-                let since = *since;
-                if now + 1e-3 >= since + SUSPECT_FOR {
-                    *self = Link::Online;
-                    return Effects::one(Repaint);
-                }
-                Effects::one(WakeAt(since + SUSPECT_FOR))
             }
             (Link::Suspect { since, shown }, Event::Tick { now }) => {
                 let (since, shown) = (*since, *shown);
@@ -223,7 +215,7 @@ impl Link {
 
     /// Whether it waits on the clock (a grace to run out).
     pub fn ticks(&self) -> bool {
-        matches!(self, Link::Reopening { shown: false, .. } | Link::Suspect { .. } | Link::Slow { .. })
+        matches!(self, Link::Reopening { shown: false, .. } | Link::Suspect { .. })
     }
 
     /// The event stream dropped, or something else answers in the server's place.

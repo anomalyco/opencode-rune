@@ -119,7 +119,6 @@ pub fn sync(s: &mut App, tx: &mut Tx) {
         (NavSwitchState::List { .. }, Navigation::List) | (NavSwitchState::Tabs, Navigation::Tabs) => {}
         (NavSwitchState::Unreconciled { snapshot }, Navigation::Tabs) => {
             if !snapshot.keys.is_empty() && !s.window.fresh {
-                restore_tabs(s, &snapshot, tx);
                 save(s, &ListSnapshot::default());
             }
         }

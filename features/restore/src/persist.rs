@@ -126,18 +126,17 @@ fn drafts_now(host: &dyn RestoreHost) -> HashMap<String, String> {
     let shown_stash = r.shown.as_deref().and_then(|k| host.active_queue_edit_stash(k));
     if let Some(k) = &r.shown {
         let entry = match &shown_stash {
-            Some((stash, mode)) => (stash.entry.text.clone(), *mode),
+            Some((stash, _, mode)) => (stash.entry.text.clone(), *mode),
             None => (host.composer().text.clone(), host.composer_mode()),
         };
         drafts.insert(k.clone(), entry);
     }
-    let context = host.attach_context();
     drafts
         .into_iter()
         .filter_map(|(k, (text, mode))| {
             let parts = if r.shown.as_deref() == Some(k.as_str()) {
                 match &shown_stash {
-                    Some((stash, _)) => parked::stash_parts(stash, context),
+                    Some((stash, context, _)) => parked::stash_parts(stash, context),
                     None => parked::composer_parts(host),
                 }
             } else {
@@ -195,7 +194,7 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
     let composer = host.composer();
     let shown_stash = r.shown.as_deref().and_then(|k| host.active_queue_edit_stash(k));
     let (shown_text, shown_mode) = match &shown_stash {
-        Some((stash, mode)) => (stash.entry.text.as_str(), *mode),
+        Some((stash, _, mode)) => (stash.entry.text.as_str(), *mode),
         None => (composer.text.as_str(), host.composer_mode()),
     };
     host.last_project().hash(&mut h);
@@ -308,9 +307,8 @@ fn sync_active_draft(host: &mut dyn RestoreHost) {
     let encoded_key = tab.encode();
     let next = {
         let r = host.restore();
-        if let Some((stash, mode)) = host.active_queue_edit_stash(&k) {
-            let context = host.attach_context();
-            let parts = parked::stash_parts(&stash, context);
+        if let Some((stash, context, mode)) = host.active_queue_edit_stash(&k) {
+            let parts = parked::stash_parts(&stash, &context);
             draft_doc::encode(&stash.entry.text, mode == Mode::Shell, parts, &r.blobs, r.blobs.pending_for(&k))
         } else {
             let parts = parked::composer_parts(host);

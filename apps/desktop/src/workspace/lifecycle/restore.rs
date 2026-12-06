@@ -264,7 +264,7 @@ impl RestoreHost for App {
     fn park_queue_edit(&mut self, session: &str) { App::park_queue_edit(self, session); }
     fn resume_queue_edit(&mut self, session: &str) { App::resume_queue_edit(self, session); }
     fn leave_queue_edits(&mut self) { App::leave_queue_edits(self); }
-    fn active_queue_edit_stash(&self, session: &str) -> Option<(opencode_runtime::SavedDraft, Mode)> {
+    fn active_queue_edit_stash(&self, session: &str) -> Option<(opencode_runtime::SavedDraft, Vec<ContextFile>, Mode)> {
         App::active_queue_edit_stash(self, session)
     }
     fn suggest_drop(&mut self) { App::suggest_drop(self); }

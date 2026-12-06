@@ -244,11 +244,10 @@ pub(crate) fn drafts_stamp(host: &dyn RestoreHost) -> Option<(u64, u64)> {
         }
     }
     if let Some(k) = shown {
-        if let Some((stash, mode)) = host.active_queue_edit_stash(k) {
+        if let Some((stash, context, mode)) = host.active_queue_edit_stash(k) {
             let text = stash.entry.text.as_str();
             let shell = mode == Mode::Shell;
             let caret = stash.caret.min(text.len());
-            let context = host.attach_context();
             let has_rich = !stash.files.is_empty()
                 || !stash.paths.is_empty()
                 || !context.is_empty()
@@ -265,7 +264,7 @@ pub(crate) fn drafts_stamp(host: &dyn RestoreHost) -> Option<(u64, u64)> {
                     pills: stash.entry.pills.iter().map(|(r, id)| (r.clone(), id.as_str())),
                     files: &stash.files,
                     paths: &stash.paths,
-                    context,
+                    context: &context,
                     quotes: stash.quotes.iter(),
                     blobs: &r.blobs,
                     pending: r.blobs.pending_for(k),
