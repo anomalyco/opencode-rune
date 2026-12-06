@@ -2,8 +2,9 @@
 //! sound Settings › Notifications › Sound effects picks for each event, played when the agent
 //! finishes or fails in a session with an open tab (or an Inbox session in Inbox layout), or asks
 //! a permission or a question, and as
-//! a preview when picked. The clips ship as 22 kHz mono WAV (`assets/sounds`, converted from
-//! Desktop's MP3s). Only a window with a person at it plays (`App::persists`). In a browser the
+//! a preview when picked. Rune's tactile sound families (Felt Bellows, Ceramic, Stone) ship as
+//! 48 kHz 16-bit stereo WAV alongside Desktop's legacy 22 kHz mono WAV clips (`assets/sounds`).
+//! Only a window with a person at it plays (`App::persists`). In a browser the
 //! clips aren't in the module: the page plays them from `sounds/` beside it (`scripts/web.ps1`).
 //! A packaged macOS app plays them from its bundle (`bundle`).
 
@@ -25,6 +26,9 @@ macro_rules! clips {
 }
 
 static CLIPS: &[(&str, &[u8])] = clips![
+    "felt-bellows-rest", "felt-bellows-margin-tap", "felt-bellows-open-pleat", "felt-bellows-muffled-drop",
+    "ceramic-tea-cup", "ceramic-cup-touch", "ceramic-cup-tilt", "ceramic-cup-press",
+    "stone-pebble-rest", "stone-polite-tap", "stone-pebble-turn", "stone-slip",
     "alert-01", "alert-02", "alert-03", "alert-04", "alert-05", "alert-06", "alert-07", "alert-08", "alert-09", "alert-10",
     "bip-bop-01", "bip-bop-02", "bip-bop-03", "bip-bop-04", "bip-bop-05", "bip-bop-06", "bip-bop-07", "bip-bop-08", "bip-bop-09", "bip-bop-10",
     "staplebops-01", "staplebops-02", "staplebops-03", "staplebops-04", "staplebops-05", "staplebops-06", "staplebops-07",

@@ -245,8 +245,21 @@ impl crate::Settings {
     }
 }
 
-/// Desktop's sound effects (`shell/notifications/sound.ts`), by id and label key.
+/// Sound effects (`shell/notifications/sound.ts` plus Rune's tactile families at the top of the
+/// dropdown), by id and label key. Existing Desktop clips are preserved below.
 pub const SOUNDS: &[(&str, opencode_i18n::Key)] = &[
+    ("felt-bellows-rest", opencode_i18n::key!("rune.sound.option.feltBellowsRest")),
+    ("felt-bellows-margin-tap", opencode_i18n::key!("rune.sound.option.feltBellowsMarginTap")),
+    ("felt-bellows-open-pleat", opencode_i18n::key!("rune.sound.option.feltBellowsOpenPleat")),
+    ("felt-bellows-muffled-drop", opencode_i18n::key!("rune.sound.option.feltBellowsMuffledDrop")),
+    ("ceramic-tea-cup", opencode_i18n::key!("rune.sound.option.ceramicTeaCup")),
+    ("ceramic-cup-touch", opencode_i18n::key!("rune.sound.option.ceramicCupTouch")),
+    ("ceramic-cup-tilt", opencode_i18n::key!("rune.sound.option.ceramicCupTilt")),
+    ("ceramic-cup-press", opencode_i18n::key!("rune.sound.option.ceramicCupPress")),
+    ("stone-pebble-rest", opencode_i18n::key!("rune.sound.option.stonePebbleRest")),
+    ("stone-polite-tap", opencode_i18n::key!("rune.sound.option.stonePoliteTap")),
+    ("stone-pebble-turn", opencode_i18n::key!("rune.sound.option.stonePebbleTurn")),
+    ("stone-slip", opencode_i18n::key!("rune.sound.option.stoneSlip")),
     ("alert-01", opencode_i18n::key!("sound.option.alert01")), ("alert-02", opencode_i18n::key!("sound.option.alert02")), ("alert-03", opencode_i18n::key!("sound.option.alert03")), ("alert-04", opencode_i18n::key!("sound.option.alert04")), ("alert-05", opencode_i18n::key!("sound.option.alert05")),
     ("alert-06", opencode_i18n::key!("sound.option.alert06")), ("alert-07", opencode_i18n::key!("sound.option.alert07")), ("alert-08", opencode_i18n::key!("sound.option.alert08")), ("alert-09", opencode_i18n::key!("sound.option.alert09")), ("alert-10", opencode_i18n::key!("sound.option.alert10")),
     ("bip-bop-01", opencode_i18n::key!("sound.option.bipbop01")), ("bip-bop-02", opencode_i18n::key!("sound.option.bipbop02")), ("bip-bop-03", opencode_i18n::key!("sound.option.bipbop03")), ("bip-bop-04", opencode_i18n::key!("sound.option.bipbop04")), ("bip-bop-05", opencode_i18n::key!("sound.option.bipbop05")),
@@ -271,12 +284,15 @@ pub struct Sounds {
 
 impl Default for Sounds {
     fn default() -> Self {
+        // Intentional Rune default divergence from Electron Desktop's `shell/notifications/sound.ts`
+        // (`staplebops-01` / `staplebops-02` / `staplebops-05` / `nope-03`): default to the
+        // softer Felt Bellows family while preserving all legacy clips in `SOUNDS`.
         let on = |id: &str| Some(id.to_owned());
         Sounds {
-            agent: on("staplebops-01"),
-            permissions: on("staplebops-02"),
-            questions: on("staplebops-05"),
-            errors: on("nope-03"),
+            agent: on("felt-bellows-rest"),
+            permissions: on("felt-bellows-margin-tap"),
+            questions: on("felt-bellows-open-pleat"),
+            errors: on("felt-bellows-muffled-drop"),
             interface: true,
         }
     }
@@ -310,6 +326,26 @@ impl Sounds {
             errors: read("errors", &d.errors),
             interface: v["interfaceEnabled"].as_bool().unwrap_or(true),
         }
+    }
+
+    /// One-time migration for profiles written before Felt Bellows became Rune's default: replaces
+    /// each untouched legacy default id with its Felt Bellows counterpart while preserving muted
+    /// (`None`) and user-customized choices. Returns `true` if any slot changed.
+    pub fn migrate_legacy_defaults(&mut self) -> bool {
+        let mut changed = false;
+        let d = Sounds::default();
+        for (slot, legacy, next) in [
+            (&mut self.agent, "staplebops-01", d.agent),
+            (&mut self.permissions, "staplebops-02", d.permissions),
+            (&mut self.questions, "staplebops-05", d.questions),
+            (&mut self.errors, "nope-03", d.errors),
+        ] {
+            if slot.as_deref() == Some(legacy) {
+                *slot = next;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
