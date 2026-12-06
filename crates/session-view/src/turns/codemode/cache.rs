@@ -94,7 +94,9 @@ fn parts_weight(parts: &Parts) -> usize {
             + t.name.capacity()
             + json_bytes(&t.input)
             + json_bytes(&t.metadata)
-            + t.files.iter().map(|f| f.mime.capacity() + f.name.capacity() + f.bytes.len()).sum::<usize>()
+            // `Attachment::bytes` is an `Arc<[u8]>` owned by the transcript's `Part::Tool`;
+            // count only the handle overhead so `> 1 MiB` screenshots stay cached.
+            + t.files.iter().map(|f| f.mime.capacity() + f.name.capacity() + std::mem::size_of::<std::sync::Arc<[u8]>>()).sum::<usize>()
     }).sum()
 }
 
@@ -148,6 +150,11 @@ pub(in crate::turns) fn flatten(
             old.weight = weight;
             old.parts = parts.clone();
             cache.total_bytes = cache.total_bytes.saturating_add(weight);
+            if let Some(pos) = cache.order.iter().position(|k| k.parts() == lookup)
+                && let Some(key) = cache.order.remove(pos)
+            {
+                cache.order.push_back(key);
+            }
             if cache.total_bytes > MAX_BYTES {
                 cache.evict_for(0, KEPT.saturating_add(1));
             }

@@ -70,6 +70,7 @@ impl State {
         self.sync.clear();
         *self.wake.borrow_mut() = pages.wake.clone();
         self.histories.clear();
+        for (id, h) in &self.bridges { pages.set_bridge_users(id.clone(), h.user_ids()); }
         self.pool = Some(pages);
     }
 
@@ -78,7 +79,7 @@ impl State {
         self.sync.retain(keep);
         let server = self.server().to_owned();
         if let Some(pool) = &self.pool && let QueueState::Running(q) = &mut *pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner) {
-            q.ready.retain(|e| keep(&e.page().key.id));
+            q.ready.retain(|e| keep(&e.page().key.id)); q.bridge_users.retain(|id, _| keep(id));
         }
         self.histories.retain(&server, keep);
         self.gaps.retain(|id, _| keep(id));
@@ -90,7 +91,7 @@ impl State {
         self.sync.forget(id);
         let server = self.server().to_owned();
         if let Some(pool) = &self.pool && let QueueState::Running(q) = &mut *pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner) {
-            q.ready.retain(|e| e.page().key.id != id);
+            q.ready.retain(|e| e.page().key.id != id); q.bridge_users.remove(id);
         }
         self.histories.forget(&server, id);
         self.gaps.remove(id);
@@ -99,10 +100,11 @@ impl State {
 
     /// The user messages of the pages in the reader's cache, which a tab shows when it opens.
     pub fn user_message_ids(&self) -> Vec<String> {
-        let Some(pool) = &self.pool else { return Vec::new() };
-        let guard = pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let QueueState::Running(q) = &*guard else { return Vec::new() };
-        ready::user_message_ids(&q.ready)
+        let mut ids = self.pool.as_ref().map(|pool| match &*pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            QueueState::Running(q) => ready::user_message_ids(&q.ready), QueueState::Stopped => Vec::new(),
+        }).unwrap_or_default();
+        for held in self.bridges.values() { ids.extend(held.user_ids()); }
+        ids
     }
 
     pub fn has_pool(&self) -> bool {
@@ -210,6 +212,7 @@ struct Queue {
     jobs: VecDeque<Job>,
     active: HashSet<(u64, Key, Option<String>, bool)>,
     ready: VecDeque<ready::ReadyEntry>,
+    bridge_users: HashMap<String, Vec<String>>,
     failed: HashMap<Key, Instant>,
     /// When the open lane's reads began failing to get an answer; cleared by one that does.
     health: LaneHealth,
@@ -340,6 +343,8 @@ impl Pages {
         match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::peek(&mut q.ready, id), QueueState::Stopped => None }
     }
     pub(super) fn adopt(&self, page: &Arc<Page>) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { ready::adopt_arc(&mut q.ready, page); } }
+    pub(super) fn set_bridge_users(&self, id: String, uids: Vec<String>) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { if uids.is_empty() { q.bridge_users.remove(&id); } else { q.bridge_users.insert(id, uids); } } }
+    pub(super) fn remove_bridge_users(&self, id: &str) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { q.bridge_users.remove(id); } }
     fn take_for_open(&self, id: &str) -> ready::OpenCache { match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::take_for_open(&mut q.ready, id), QueueState::Stopped => ready::OpenCache::Miss } }
 
     pub fn request(&self, key: Key, foreground: bool) {
@@ -518,7 +523,7 @@ impl crate::App {
 
     pub fn open_page(&mut self, id: &str, tx: &mut rune::Tx) {
         if self.queue.starts.has(id) { return; }
-        if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.bridges.remove(id); }
+        if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); }
         let Some(pages) = &self.pages.pool else { return };
         let has_t = self.transcripts.contains_key(id);
         let synced = has_t && self.pages.sync.live(id) && !self.launch.cold_transcript.as_ref().is_some_and(|c| c.id == id);
@@ -585,10 +590,11 @@ impl crate::App {
                         t.messages = older;
                         if closed { gaps.remove(id.as_str()); }
                     }
-                    None => {
+                    None if !messages.is_empty() => {
                         let mut combined = Vec::with_capacity(messages.len() + t.messages.len());
                         combined.extend(messages); combined.append(&mut t.messages); t.messages = combined;
                     }
+                    None => {}
                 }
                 0
             } else {
@@ -600,7 +606,7 @@ impl crate::App {
             let dirty = if echo_dropped { 0 } else { dirty };
             ((dirty != usize::MAX).then_some(dirty), (first, delivered))
         });
-        if first && !page.history { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.bridges.remove(id); }
+        if first && !page.history { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); }
         self.settle_inbox(id, &delivered);
         if cold { self.launch.cold_transcript = None; }
         // A timeline read up from its end (a place kept from the last run) isn't carried to it.
@@ -700,7 +706,7 @@ impl crate::App {
                     if !self.queue.starts.has(&key.id) { changed |= crate::session_state::missing(self, &key.id, tx); }
                 }
                 Err((key, bridge::ReadOf::Newest, _, error)) if self.route == crate::Route::here(key.id.clone()) => {
-                    self.pages.bridges.remove(&key.id);
+                    self.pages.remove_bridge(&key.id);
                     // A busy server is waited out; only silence that lasts is told (below).
                     if error.transient() { eprintln!("opencode-rune: session read failed: {error}"); continue; }
                     crate::status_toast::failed_wire(self, "Couldn't load this session", &error);
@@ -710,7 +716,7 @@ impl crate::App {
                     // Always settle an in-flight bridge or history read even after switching tabs,
                     // so `History::Filling` / `Loading` never hang until timeout.
                     if self.pages.bridges.get(&key.id).is_some_and(|h| h.awaits(&cursor)) {
-                        self.pages.bridges.remove(&key.id);
+                        self.pages.remove_bridge(&key.id);
                     }
                     changed |= self.step_history(&key.id, HistoryEvent::Failed { sent: &cursor, now: Instant::now() }, tx);
                     if self.route == crate::Route::here(key.id.clone()) {

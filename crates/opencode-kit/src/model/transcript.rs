@@ -119,7 +119,7 @@ impl Transcript {
     /// the prefix, including when a newest-page refresh replaces only recent messages.
     /// `usize::MAX` means every fetched copy was already superseded or the page was empty.
     pub fn merge_from(&mut self, mut fresh: Vec<Message>) -> usize {
-        if self.messages.is_empty() {
+        if self.messages.is_empty() && all_unique_non_empty(&fresh) {
             if fresh.is_empty() { return usize::MAX; }
             for m in &mut fresh {
                 if matches!(m, Message::Assistant(_)) { clear_streaming_message(m.id()); }
@@ -664,6 +664,14 @@ fn slot(parts: &[Part], text: bool, ordinal: Option<usize>) -> Option<usize> {
         Some(o) => parts.iter().enumerate().filter(|(_, p)| kind(p)).nth(o).map(|(i, _)| i),
         None => parts.last().filter(|p| kind(p)).map(|_| parts.len() - 1),
     }
+}
+
+fn all_unique_non_empty(messages: &[Message]) -> bool {
+    if messages.len() <= 32 {
+        return messages.iter().enumerate().all(|(i, m)| !m.id().is_empty() && messages[..i].iter().all(|o| o.id() != m.id()));
+    }
+    let mut seen = HashSet::with_capacity(messages.len());
+    messages.iter().all(|m| !m.id().is_empty() && seen.insert(m.id()))
 }
 
 fn find_message_index(messages: &[Message], index_map: &mut Option<HashMap<String, usize>>, id: &str, after: Option<usize>) -> Option<usize> {

@@ -210,14 +210,14 @@ impl SessionReview {
         branches: (Option<String>, Option<String>),
         view: (DiffMode, ExpandMode, bool),
     ) -> AppliedPrepared {
-        let (mode, revision, no_git, cacheable, already_cached) = target;
+        let (mode, revision, no_git, cacheable, skip_unchanged_cache) = target;
         let (branch_current, branch_default) = branches;
         let (diff_mode, expand_mode, wrap) = view;
         let within_budget = cacheable && meta_lines(&prepared.meta) <= REVIEW_CACHE_MAX_LINES;
         if self.matches_prepared(&prepared, mode, no_git, (&branch_current, &branch_default), view) {
             let load_focus = self.load.landed(mode, revision, no_git);
             let focus = self.pending_focus.take().or(load_focus);
-            let cache = (within_budget && !already_cached).then(|| CachedReview {
+            let cache = (within_budget && !skip_unchanged_cache).then(|| CachedReview {
                 files: std::mem::take(&mut prepared.cache_files),
                 meta: std::mem::take(&mut prepared.meta),
                 listed: std::mem::take(&mut prepared.listed),
@@ -225,7 +225,7 @@ impl SessionReview {
                 count: prepared.count, no_git, branch_current, branch_default, seq: 0,
             });
             drop_off_ui(prepared);
-            return AppliedPrepared { changed: false, reopen: Vec::new(), cache, focus };
+            return AppliedPrepared { changed: false, within_budget, reopen: Vec::new(), cache, focus };
         }
         self.branch_current = branch_current.clone();
         self.branch_default = branch_default.clone();
@@ -282,7 +282,7 @@ impl SessionReview {
         }
         let load_focus = self.load.landed(mode, revision, no_git);
         let focus = self.pending_focus.take().or(load_focus);
-        AppliedPrepared { changed: true, reopen, cache, focus }
+        AppliedPrepared { changed: true, within_budget, reopen, cache, focus }
     }
 
     /// Whether a freshly fetched `PreparedReview` is identical to this session's landed state
@@ -482,6 +482,7 @@ impl ReviewCacheKey {
 
 pub(crate) struct AppliedPrepared {
     pub(crate) changed: bool,
+    pub(crate) within_budget: bool,
     pub(crate) reopen: Vec<String>,
     pub(crate) cache: Option<CachedReview>,
     pub(crate) focus: Option<(String, Option<Anchor>)>,
@@ -597,10 +598,14 @@ impl ReviewPane {
         if let Some(entry) = self.cache.get_mut(key) { self.cache_seq += 1; entry.seq = self.cache_seq; }
     }
 
-    pub(crate) fn evict_inactive_sessions(&mut self, keep: &str) {
+    pub(crate) fn evict_inactive_sessions(&mut self, keep: &str, active: Option<&str>) {
         while self.sessions.len() > REVIEW_SESSIONS_CAP {
+            let asked_id = self.asked.as_ref().map(|(sid, ..)| sid.as_str());
             let oldest = self.sessions.iter()
-                .filter(|(k, _)| k.as_str() != keep && !self.waiting.contains(k.as_str()))
+                .filter(|(k, _)| {
+                    let id = k.as_str();
+                    id != keep && active != Some(id) && asked_id != Some(id) && !self.waiting.contains(id)
+                })
                 .min_by_key(|(_, sr)| sr.last_used)
                 .map(|(k, _)| k.clone());
             let Some(id) = oldest else { break };

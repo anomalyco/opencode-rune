@@ -64,7 +64,7 @@ pub fn parse_inbox_item(v: &Value) -> Option<InboxItem> {
     {
         let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         store.insert(id.clone(), payload.clone());
-        INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Relaxed);
+        INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
     }
     Some(InboxItem { id, text, delivery, files: parse_attachments(&payload["files"]) })
 }
@@ -80,7 +80,7 @@ fn inbox_payload_store() -> &'static Mutex<HashMap<String, Value>> {
 
 /// The payload of inbox item `id`, once listed or admitted.
 pub fn inbox_payload(id: &str) -> Option<Value> {
-    if INBOX_PAYLOAD_COUNT.load(Ordering::Relaxed) == 0 {
+    if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
     inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned()
@@ -90,12 +90,12 @@ pub fn inbox_payload(id: &str) -> Option<Value> {
 /// delivered `Message::User` reuses the inbox item's id, so `retain_user_messages` would otherwise
 /// pin its raw JSON (including inline base64 attachments) for the transcript's entire lifetime.
 pub(crate) fn forget_inbox_payload(id: &str) {
-    if INBOX_PAYLOAD_COUNT.load(Ordering::Relaxed) == 0 {
+    if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if store.remove(id).is_some() {
-        INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Relaxed);
+        INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
         if store.capacity() > store.len().saturating_mul(2).saturating_add(64) {
             store.shrink_to_fit();
         }
@@ -103,13 +103,13 @@ pub(crate) fn forget_inbox_payload(id: &str) {
 }
 
 pub(crate) fn retain_inbox_payloads(keep: &dyn Fn(&str) -> bool) -> bool {
-    if INBOX_PAYLOAD_COUNT.load(Ordering::Relaxed) == 0 {
+    if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
     let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = store.len();
     store.retain(|id, _| keep(id));
-    INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Relaxed);
+    INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
     if store.capacity() > store.len().saturating_mul(2).saturating_add(64) {
         store.shrink_to_fit();
     }

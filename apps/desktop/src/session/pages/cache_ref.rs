@@ -12,7 +12,9 @@ impl CacheRef {
         let Some(shared) = self.0.upgrade() else { return Vec::new() };
         let guard = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         let QueueState::Running(q) = &*guard else { return Vec::new() };
-        ready::user_message_ids(&q.ready)
+        let mut ids = ready::user_message_ids(&q.ready);
+        ids.extend(q.bridge_users.values().flat_map(|v| v.iter().cloned()));
+        ids
     }
 }
 

@@ -84,6 +84,10 @@ pub(super) fn insert_loaded(
     body_cap: usize,
     byte_cap: usize,
 ) {
+    if page.bytes > byte_cap {
+        ready.retain(|e| e.page().key.id != page.key.id);
+        return;
+    }
     ready.retain(|e| e.page().key.id != page.key.id);
     ready.push_back(ReadyEntry::Loaded(page));
     loop {
@@ -124,10 +128,18 @@ pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
         *entry = ReadyEntry::Adopted(meta_stub(page));
         return;
     }
-    if !ready.iter().any(|e| e.page().key.id == page.key.id) {
-        ready.push_back(ReadyEntry::Adopted(meta_stub(page)));
-        trim_meta(ready);
+    if !should_store(ready, page) {
+        return;
     }
+    if let Some(existing) = ready.iter_mut().find(|e| e.page().key.id == page.key.id) {
+        let same_stub = matches!(existing, ReadyEntry::Adopted(s) if s.key == page.key && s.explicit_open == page.explicit_open && s.cursor == page.cursor);
+        if !same_stub {
+            *existing = ReadyEntry::Adopted(meta_stub(page));
+        }
+        return;
+    }
+    ready.push_back(ReadyEntry::Adopted(meta_stub(page)));
+    trim_meta(ready);
 }
 
 /// Takes a `Loaded` page out for `open_page`, demoting its cache slot to `Adopted` in place.
@@ -158,8 +170,10 @@ pub(super) fn peek(ready: &mut VecDeque<ReadyEntry>, id: &str) -> Option<Arc<Pag
     Some(page)
 }
 
+/// Only matches `Loaded` entries so after `tab_hibernate` clears a transcript, hover/WARM
+/// prefetch can re-warm it rather than skipping on a metadata-only `Adopted` stub.
 pub(super) fn has_key(ready: &VecDeque<ReadyEntry>, key: &Key) -> bool {
-    ready.iter().any(|e| e.page().key == *key)
+    ready.iter().any(|e| matches!(e, ReadyEntry::Loaded(p) if p.key == *key))
 }
 
 pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {

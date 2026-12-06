@@ -1,8 +1,8 @@
-//! Changed files' diffs (Desktop's `turn-diffs.ts`): each finished run's diff, read once from
-//! `GET /api/session/:id/diff?from=<the run's first prompt>` when its row first asks, kept for
-//! the window's life and read again only on Retry.
+//! Changed files' diffs (Desktop's `turn-diffs.ts`): each finished run's diff, read from
+//! `GET /api/session/:id/diff?from=<the run's first prompt>` when its row first asks, kept in
+//! a bounded LRU cache (`READY_CAP`) and re-read on Retry or after eviction.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -14,7 +14,7 @@ const READY_CAP: usize = 16;
 
 enum State {
     Loading,
-    Ready { diffs: Vec<Value>, seq: u64 },
+    Ready { diffs: Vec<Value>, seq: Cell<u64> },
     Failed,
 }
 
@@ -22,22 +22,28 @@ enum State {
 #[derive(Default)]
 pub struct TurnDiffs {
     states: HashMap<(String, String), State>,
-    seq: u64,
+    seq: Cell<u64>,
     /// Asked for while drawing, read on the next poll.
     wanted: RefCell<Vec<(String, String)>>,
     waker: Option<rune::Waker>,
 }
 
 impl TurnDiffs {
+    fn next_seq(&self) -> u64 {
+        let next = self.seq.get().wrapping_add(1);
+        self.seq.set(next);
+        next
+    }
+
     fn insert_ready(&mut self, key: (String, String), mut diffs: Vec<Value>) {
         diffs.shrink_to_fit();
-        self.seq = self.seq.wrapping_add(1);
-        self.states.insert(key, State::Ready { diffs, seq: self.seq });
+        let seq = Cell::new(self.next_seq());
+        self.states.insert(key, State::Ready { diffs, seq });
         while self.states.values().filter(|s| matches!(s, State::Ready { .. })).count() > READY_CAP {
             let oldest = self
                 .states
                 .iter()
-                .filter_map(|(k, s)| match s { State::Ready { seq, .. } => Some((k, *seq)), _ => None })
+                .filter_map(|(k, s)| match s { State::Ready { seq, .. } => Some((k, seq.get())), _ => None })
                 .min_by_key(|&(_, seq)| seq)
                 .map(|(k, _)| k.clone());
             match oldest {
@@ -49,7 +55,10 @@ impl TurnDiffs {
 
     pub fn view(&self, session: &str, from: &str) -> View<'_> {
         match self.states.get(&(session.to_owned(), from.to_owned())) {
-            Some(State::Ready { diffs, .. }) => View::Ready(diffs),
+            Some(State::Ready { diffs, seq }) => {
+                seq.set(self.next_seq());
+                View::Ready(diffs)
+            }
             Some(State::Failed) => View::Failed,
             Some(State::Loading) => View::Loading,
             None => {
