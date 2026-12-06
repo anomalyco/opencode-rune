@@ -11,7 +11,6 @@ pub mod rules;
 use rune::{Color, El, TextStyle, row, text};
 
 use crate::palette::Pal;
-use crate::style::{UI, align_baseline};
 
 pub const BADGE_H: f32 = 18.0;
 pub const BADGE_PX: f32 = 5.0;
@@ -24,20 +23,21 @@ pub fn whisper_tint(p: &Pal) -> Color {
 }
 
 /// Shared borderless whisper-tint timeline micro-badge (`18 pt` height, `5 pt` inline pad,
-/// `4 pt` radius, baseline-aligned onto `UI`), adding a high-contrast edge only when `p.forced`.
-pub fn micro_badge(p: &Pal, key: impl Into<String>, font: TextStyle, fill: Color, forced_ring: Color, child: El) -> El {
+/// `4 pt` radius), centered inside its `center_y()` row like `opencode_ui::keycap` and adding a
+/// high-contrast edge only when `p.forced`.
+pub fn micro_badge(p: &Pal, key: impl Into<String>, fill: Color, forced_ring: Color, child: El) -> El {
     let mut b = row()
         .key(key.into())
         .h(BADGE_H)
         .px(BADGE_PX)
-        .center_y()
+        .center()
         .radius(BADGE_RADIUS)
         .fill(fill)
         .child(child);
     if p.forced {
         b = b.box_shadow(Pal::ring_in(forced_ring));
     }
-    align_baseline(b, UI, font)
+    b
 }
 
 /// Desktop's `Badge` after a row's words: "Failed", "Exit 1", "Stopped". `danger` in the
@@ -48,5 +48,5 @@ pub fn tag(p: &Pal, label: &str, danger: bool) -> El {
     } else {
         (whisper_tint(p), p.border, p.muted)
     };
-    micro_badge(p, format!("tag-{label}"), TAG, fill, ring, text(label.to_owned()).font(TAG).color(ink))
+    micro_badge(p, format!("tag-{label}"), fill, ring, text(label.to_owned()).font(TAG).color(ink))
 }

@@ -27,21 +27,49 @@ use crate::turns::codemode::{
 };
 
 const CHIP_FONT: TextStyle = TextStyle::new(12.0, 440.0).mono().lh(16.0);
-const BADGE_FONT: TextStyle = TextStyle::new(11.0, 530.0).mono().lh(16.0).tracking(0.04).features("\"tnum\"");
+const BADGE_FONT: TextStyle = TextStyle::new(11.0, 530.0).mono().lh(11.0).features("\"tnum\", \"lnum\"");
+
+/// Optical `(dx, dy)` shift in points centering `label`'s rendered glyph ink inside its laid-out
+/// text box at the active display scale (matching `opencode_ui::keycap::optical_offset`), so
+/// `×N` mono glyphs (`×` flush-left, digit right side-bearing) sit dead-center inside the pill.
+fn badge_optical_offset(label: &str, style: TextStyle) -> (f32, f32) {
+    let (w, h) = rune::text::measure(label, &[], style, None);
+    let scale = crate::scroller::device_scale().max(1.0);
+    let f = scale / 8.0;
+    let optical_size = match style.optical_size {
+        rune::OpticalSize::Auto => rune::OpticalSize::Fixed(style.size),
+        other => other,
+    };
+    let at_scale = TextStyle {
+        size: style.size * f,
+        line_height: style.line_height * f,
+        tracking: style.tracking * f,
+        optical_size,
+        ..style
+    };
+    let Some([cx, cy]) = rune::text::ink(label, at_scale)
+        .map(|coarse| coarse.centre().map(|v| v / f))
+        .or_else(|| rune::text::ink(label, style).map(|fine| fine.centre()))
+    else {
+        return (0.0, 0.0);
+    };
+    let snap = |v: f32| (v * scale).round() / scale;
+    (snap(snap(w) / 2.0 - cx), snap(snap(h) / 2.0 - cy))
+}
 
 /// Compact borderless whisper-tint `×N` count badge for consecutive identical calls collapsed
 /// from a Code Mode loop (`RepeatBadge`, `codemode-tools.tsx:12-22`).
 pub fn repeat_badge(p: &Pal, count: Option<u64>) -> Option<El> {
     let n = count.filter(|&n| n > 1)?;
     let label = opencode_i18n::t!("ui.timeline.codemode.repeatCount", count = n.to_string());
+    let (dx, dy) = badge_optical_offset(&label, BADGE_FONT);
     Some(
         micro_badge(
             p,
             "codemode-repeat-badge",
-            BADGE_FONT,
             whisper_tint(p),
             p.border,
-            text(label.clone()).font(BADGE_FONT).color(p.muted).a11y_hidden(),
+            text(label.clone()).font(BADGE_FONT).color(p.muted).offset(dx, dy).a11y_hidden(),
         )
         .role("status")
         .label(label),
@@ -54,7 +82,6 @@ pub fn namespace_chip(p: &Pal, name: &str) -> El {
     micro_badge(
         p,
         format!("ns-{name}"),
-        UI,
         whisper_tint(p),
         p.border,
         text(name.to_owned()).font(UI).color(p.text),
@@ -74,7 +101,7 @@ fn called_chip(p: &Pal, name: &str) -> El {
             rune::Span::new(dot, dot + 1).color(p.faint),
         ]);
     }
-    micro_badge(p, format!("ns-{name}"), CHIP_FONT, whisper_tint(p), p.border, lbl)
+    micro_badge(p, format!("ns-{name}"), whisper_tint(p), p.border, lbl)
 }
 
 /// Unflattened `Script` row (`ScriptTool`, `timeline-next/tools/script.tsx`), used for 0-call
