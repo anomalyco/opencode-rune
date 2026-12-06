@@ -160,7 +160,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // document root does (`language.tsx:397`); the caption buttons Rune draws stay put.
     let root = root.dir(ui_direction());
     root.on_key_preview(|s: &mut App, ev, tx| {
-            let changed = crate::tabs::navigation::before_key(s, ev, tx) | crate::panels::sync_main_focus(s, tx);
+            let changed = crate::tabs::navigation::before_key(s, ev, tx) | crate::panels::sync_main_focus(s);
             s.inbox_focus.note_key(ev);
             crate::shell::navigation::note_key_preview(s, ev, tx);
             if !changed { tx.live_only(); }
@@ -168,7 +168,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
         })
         .on_any_press(|s: &mut App, _, _, tx| {
             crate::tabs::navigation::cancel(s);
-            let changed = crate::panels::sync_main_focus(s, tx);
+            let changed = crate::panels::sync_main_focus(s);
             s.inbox_focus.note_pointer();
             *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
             if !changed { tx.live_only(); }

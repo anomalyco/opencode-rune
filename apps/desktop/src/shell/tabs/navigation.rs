@@ -5,7 +5,7 @@ use rune::{KeyEvent, Tracked, Tx};
 
 use super::actions::NavSurface;
 use crate::tabs::{self, Tab};
-use crate::{App, TabStatus, shortcuts};
+use crate::{App, Route, TabStatus, shortcuts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Context {
@@ -74,7 +74,7 @@ impl App {
     fn request_navigation(&mut self, id: String, reveal: bool, tx: &mut Tx) {
         let event = Event::Select { target: Target { id, reveal }, context: Context::of(self), repeat: tx.key_repeat() };
         if let Some(target) = self.kernel.slots.get_mut(&NAVIGATION).step(event) {
-            self.commit_navigation(target, tx);
+            self.commit_navigation(target, false, tx);
         } else {
             // Rune drains queued keys, then runs this poll before presenting the same frame.
             // No debounce timer: a fresh press still opens synchronously in its handler.
@@ -82,8 +82,8 @@ impl App {
         }
     }
 
-    fn commit_navigation(&mut self, target: Target, tx: &mut Tx) {
-        self.nav_select_now(&target.id, tx);
+    fn commit_navigation(&mut self, target: Target, repeat: bool, tx: &mut Tx) {
+        self.nav_select_now(&target.id, repeat, tx);
         if target.reveal {
             // Numbered picks reveal; stepping does not (official tab-strip.tsx
             // createSessionRowNavigation / inbox.tsx navigate(key, reveal)).
@@ -117,7 +117,20 @@ impl App {
     }
 
     /// Shows `id` from the tab keys: its tab, pinned session, Recent/Customize row, or inbox row.
-    fn nav_select_now(&mut self, id: &str, tx: &mut Tx) {
+    fn nav_select_now(&mut self, id: &str, repeat: bool, tx: &mut Tx) {
+        // Only a held-key repeat may skip an already server-synced destination. A restored
+        // route or disk preview is not loaded. Fresh selections still run open's focus,
+        // notifications::seen and jump::settle (official session/composer/focus.tsx).
+        if repeat && !self.settings_open() && self.opening.is_none()
+            && let Route::Session { server, id: active } = &*self.route
+            && server == crate::servers::runtime::active(self)
+            && tabs::session_uid_eq(server, active, id)
+            && self.transcripts.contains_key(active)
+            && self.pages.sync.live(active)
+            && !self.launch.cold_transcript.as_ref().is_some_and(|cold| cold.id == *active)
+        {
+            return;
+        }
         if self.nav_surface() == NavSurface::Inbox {
             if self.tab(id).is_some_and(Tab::is_draft) {
                 self.select_tab(id, tx);
@@ -198,7 +211,7 @@ pub(crate) fn flush(s: &mut App, tx: &mut Tx) -> bool {
     let context = Context::of(s);
     let Some(target) = s.kernel.slots.get_mut(&NAVIGATION).step(Event::Flush(context)) else { return false };
     if !s.nav_order().contains(&target.id) { return false; }
-    s.commit_navigation(target, tx);
+    s.commit_navigation(target, true, tx);
     true
 }
 

@@ -210,7 +210,9 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
         return false;
     }
 
-    if region_visible && host.side().close_guard.is_armed() {
+    // Emptied arms this after the region closes: visibility must not bypass the guard
+    // (`packages/app/src/session/commands/machine.ts` transitionCloseTabGuard).
+    if host.side().close_guard.is_armed() {
         let event = CloseTabGuardEvent::KeyDown { is_close: is_close_key };
         let (next, effect) = host.side().close_guard.next(event);
         if next != host.side().close_guard {
@@ -327,6 +329,8 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
         return reopen_closed_side_tab(host, None, tx);
     }
 
+    // `closed-tabs.ts` sideTabShortcuts consumes numbered and previous/next tab chords
+    // (tab_at, TabPrev/TabNext) even when there is no target in the focused pane.
     if let Some(idx) = Bind::tab_at(ev, tx) {
         let Some(reg) = resolve_side_region(host) else { return true };
         let keys: Vec<String> = reg
@@ -339,7 +343,6 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
             let k = k.clone();
             select_side_tab(host, &k, tx);
         }
-        // `closed-tabs.ts` sideTabShortcuts consumes even an absent numbered tab.
         return true;
     }
 

@@ -79,6 +79,7 @@ pub struct Tips {
 thread_local! {
     // All windows share storage. A write invalidates their cached history, without reading
     // or deserializing tips.queue on every frame of every window.
+    // This version is in-process; external writes to tips.queue are picked up on_focus.
     static HISTORY_VERSION: Cell<u64> = const { Cell::new(0) };
 }
 

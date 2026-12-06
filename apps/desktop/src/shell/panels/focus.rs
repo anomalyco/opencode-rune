@@ -1,7 +1,6 @@
 //! Main-session focus owns its shortcuts immediately, including between queued input events.
 
 use opencode_kernel::KernelBuilder;
-use rune::Tx;
 
 use crate::App;
 use super::{SIDE, SideFocusEvent};
@@ -21,8 +20,11 @@ pub(crate) fn blur_side_focus(s: &mut App) -> bool {
     changed
 }
 
-pub(crate) fn sync_main_focus(s: &mut App, tx: &Tx) -> bool {
-    if s.composer.focused || s.find_focused() || matches!(tx.focused(), Some("prompt" | "find-input" | "timeline")) {
+pub(crate) fn sync_main_focus(s: &mut App) -> bool {
+    // Region opens relinquish composer focus before focus_when_shown lands. Tx::focused
+    // can still name the old prompt then; trust the model, not that stale event snapshot.
+    // Timeline focus is handled by its on_focus_change callback in view/session.rs.
+    if s.composer.focused || s.find_focused() {
         return blur_side_focus(s);
     }
     false
@@ -34,8 +36,8 @@ pub(super) fn register(builder: &mut KernelBuilder<App>) {
     // Known: `egg.poll` (in `INGEST_LOCAL`) and `notifications.poll` can focus the composer;
     // precaution: `speech.poll` adjusts focus before composer focus sync.
     builder
-        .schedule(crate::tick::stage::INGEST_DISPATCH, "panels.sync_composer", |s, _, tx| {
-            let mut changed = sync_main_focus(s, tx);
+        .schedule(crate::tick::stage::INGEST_DISPATCH, "panels.sync_composer", |s, _, _| {
+            let mut changed = sync_main_focus(s);
             let composing = s.composer.focused;
             let side = s.kernel.slots.get(&SIDE);
             let in_terminal = !composing
