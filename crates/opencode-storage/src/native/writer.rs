@@ -95,14 +95,16 @@ const SEARCH_INDEX_DELAY: Duration = Duration::from_secs(5);
 /// Idle grace period before `opencode-storage` drains its thread-local allocator heap via
 /// `rune::task::idle()` so write/FTS bursts do not each trigger a process-wide purge.
 const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
+/// Minimum interval between consecutive `rune::task::idle()` runs on `opencode-storage`.
+const IDLE_COLLECT_MIN_GAP: Duration = Duration::from_secs(30);
 
 /// Explicit state machine tracking whether `opencode-storage` has done work since its last idle
-/// thread-heap collection.
+/// thread-heap collection (with a `30 s` minimum gap matching `rune::task::Tidy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleHeap {
-    Clean,
-    Dirty,
-    Cooling { deadline: Instant },
+    Clean { last: Option<Instant> },
+    Dirty { last: Option<Instant> },
+    Cooling { last: Option<Instant>, deadline: Instant },
 }
 
 enum IdleHeapEvent {
@@ -118,24 +120,28 @@ enum IdleHeapStep {
 
 fn step_idle_heap(state: &mut IdleHeap, event: IdleHeapEvent) -> IdleHeapStep {
     match (*state, event) {
-        (_, IdleHeapEvent::Work) => {
-            *state = IdleHeap::Dirty;
+        (
+            IdleHeap::Clean { last } | IdleHeap::Dirty { last } | IdleHeap::Cooling { last, .. },
+            IdleHeapEvent::Work,
+        ) => {
+            *state = IdleHeap::Dirty { last };
             IdleHeapStep::None
         }
-        (IdleHeap::Dirty, IdleHeapEvent::Idle { now }) => {
-            let deadline = now + IDLE_COLLECT_DELAY;
-            *state = IdleHeap::Cooling { deadline };
+        (IdleHeap::Dirty { last }, IdleHeapEvent::Idle { now }) => {
+            let quiet = now + IDLE_COLLECT_DELAY;
+            let deadline = last.map_or(quiet, |prev| (prev + IDLE_COLLECT_MIN_GAP).max(quiet));
+            *state = IdleHeap::Cooling { last, deadline };
             IdleHeapStep::WaitUntil(deadline)
         }
-        (IdleHeap::Cooling { deadline }, IdleHeapEvent::Idle { now }) => {
+        (IdleHeap::Cooling { deadline, .. }, IdleHeapEvent::Idle { now }) => {
             if now >= deadline {
-                *state = IdleHeap::Clean;
+                *state = IdleHeap::Clean { last: Some(now) };
                 IdleHeapStep::Collect
             } else {
                 IdleHeapStep::WaitUntil(deadline)
             }
         }
-        (IdleHeap::Clean, IdleHeapEvent::Idle { .. }) => IdleHeapStep::None,
+        (IdleHeap::Clean { .. }, IdleHeapEvent::Idle { .. }) => IdleHeapStep::None,
     }
 }
 
@@ -252,7 +258,7 @@ impl Writer {
         let (gc, effects) = draft_gc::initial(&mut self.seq, (self.clock)(), STARTUP_COLLECT_DELAY_MS);
         self.gc = gc;
         self.gc_effects(effects);
-        let mut idle_heap = IdleHeap::Clean;
+        let mut idle_heap = IdleHeap::Clean { last: None };
         loop {
             // Take what's queued, then say whether a buffer's timer will wake this thread: until
             // it does, coalesced writes are queued without a wake.

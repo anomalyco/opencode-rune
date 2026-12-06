@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Explicit state machine throttling idle thread-heap collection on the `opencode-events` stream
-/// reader: active delta streams skip collection, while quiet intervals (such as the server's 15 s
-/// `server.heartbeat`), oversized line shrinks, and stream teardown drain retained pages.
+/// reader: active delta streams (including oversized line shrinks) only mark the heap dirty, while
+/// quiet intervals (such as the server's 15 s `server.heartbeat`) and post-drop stream teardown
+/// drain retained pages.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamHeap {
@@ -24,22 +25,17 @@ enum StreamHeap {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum StreamHeapEvent {
-    Event(Instant),
+    Activity(Instant),
     Quiet(Instant),
-    LargeShrink,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn step_stream_heap(state: &mut StreamHeap, event: StreamHeapEvent) -> bool {
     const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
     match (*state, event) {
-        (_, StreamHeapEvent::Event(now)) => {
+        (_, StreamHeapEvent::Activity(now)) => {
             *state = StreamHeap::Dirty { last_event: now };
             false
-        }
-        (_, StreamHeapEvent::LargeShrink) => {
-            *state = StreamHeap::Clean;
-            true
         }
         (StreamHeap::Dirty { last_event }, StreamHeapEvent::Quiet(now))
             if now.duration_since(last_event) >= IDLE_COLLECT_DELAY =>
@@ -48,6 +44,20 @@ fn step_stream_heap(state: &mut StreamHeap, event: StreamHeapEvent) -> bool {
             true
         }
         (StreamHeap::Clean | StreamHeap::Dirty { .. }, StreamHeapEvent::Quiet(_)) => false,
+    }
+}
+
+/// Drains `opencode-events`'s thread heap when the stream exits, declared before `resp`, `reader`,
+/// `line`, and `accumulator` so those buffers drop before `rune::task::idle()` runs.
+#[cfg(not(target_arch = "wasm32"))]
+struct StreamHeapGuard(std::cell::Cell<bool>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StreamHeapGuard {
+    fn drop(&mut self) {
+        if self.0.get() {
+            rune::task::idle();
+        }
     }
 }
 
@@ -291,6 +301,7 @@ impl Server {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a);
         }
+        let heap_guard = StreamHeapGuard(std::cell::Cell::new(false));
         let mut resp = req.call().map_err(|e| down(transport(e)))?;
         let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
         if resp.status().as_u16() != 200 {
@@ -319,9 +330,8 @@ impl Server {
             line.clear();
             if shrink {
                 line.shrink_to(64 * 1024);
-                if step_stream_heap(&mut heap, StreamHeapEvent::LargeShrink) {
-                    rune::task::idle();
-                }
+                let _ = step_stream_heap(&mut heap, StreamHeapEvent::Activity(Instant::now()));
+                heap_guard.0.set(true);
             }
             let read = match (&mut reader).take(limit + 1).read_line(&mut line) {
                 Ok(n) => n,
@@ -329,9 +339,6 @@ impl Server {
                     if !stream.live(epoch) {
                         stream_step(state, StreamEvent::Closed);
                         return Ok(());
-                    }
-                    if matches!(heap, StreamHeap::Dirty { .. }) {
-                        rune::task::idle();
                     }
                     return Err(down(read_failure(e)));
                 }
@@ -346,6 +353,7 @@ impl Server {
                 break;
             }
             if read as u64 > limit {
+                heap_guard.0.set(true);
                 return Err(down(WireKind::TooLarge { limit, length: None }));
             }
             stream.heard();
@@ -358,18 +366,18 @@ impl Server {
                     if matches!(accumulator, FrameAccumulator::Idle)
                         && step_stream_heap(&mut heap, StreamHeapEvent::Quiet(now))
                     {
+                        heap_guard.0.set(false);
                         rune::task::idle();
                     }
                     continue;
                 }
                 FrameOutcome::Event(event) => {
-                    let _ = step_stream_heap(&mut heap, StreamHeapEvent::Event(Instant::now()));
+                    let _ = step_stream_heap(&mut heap, StreamHeapEvent::Activity(Instant::now()));
+                    heap_guard.0.set(true);
                     event
                 }
                 FrameOutcome::Error(err) => {
-                    if matches!(heap, StreamHeap::Dirty { .. }) {
-                        rune::task::idle();
-                    }
+                    heap_guard.0.set(true);
                     return Err(err);
                 }
             };
@@ -406,9 +414,6 @@ impl Server {
             if delivered {
                 (stream.wake)();
             }
-        }
-        if matches!(heap, StreamHeap::Dirty { .. }) {
-            rune::task::idle();
         }
         Err(down(WireKind::Dropped("the stream ended".into())))
     }

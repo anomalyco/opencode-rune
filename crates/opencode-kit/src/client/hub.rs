@@ -173,13 +173,22 @@ fn try_coalesce_delta(prev: &mut Incoming, next: &Incoming) -> bool {
 /// Idle grace period before `opencode-events-fan` drains its thread-local allocator heap.
 #[cfg(not(target_arch = "wasm32"))]
 const FAN_IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
+/// Minimum interval between consecutive `rune::task::idle()` runs on `opencode-events-fan`.
+#[cfg(not(target_arch = "wasm32"))]
+const FAN_IDLE_COLLECT_MIN_GAP: Duration = Duration::from_secs(30);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FanIdle {
-    Clean,
-    Dirty,
-    Cooling { deadline: Instant },
+    Clean { last: Option<Instant> },
+    Dirty { last: Option<Instant> },
+    Cooling { last: Option<Instant>, deadline: Instant },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum FanIdleEvent {
+    Work,
+    Empty { now: Instant, timed_out: bool },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -190,24 +199,35 @@ enum FanIdleStep {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn step_fan_idle(state: &mut FanIdle, now: Instant, timed_out: bool) -> FanIdleStep {
-    match *state {
-        FanIdle::Dirty => {
-            *state = FanIdle::Cooling { deadline: now + FAN_IDLE_COLLECT_DELAY };
-            FanIdleStep::Wait(FAN_IDLE_COLLECT_DELAY)
+fn step_fan_idle(state: &mut FanIdle, event: FanIdleEvent) -> FanIdleStep {
+    match (*state, event) {
+        (
+            FanIdle::Clean { last } | FanIdle::Dirty { last } | FanIdle::Cooling { last, .. },
+            FanIdleEvent::Work,
+        ) => {
+            *state = FanIdle::Dirty { last };
+            FanIdleStep::Park
         }
-        FanIdle::Cooling { .. } if timed_out => {
-            *state = FanIdle::Clean;
+        (FanIdle::Dirty { last }, FanIdleEvent::Empty { now, .. }) => {
+            let quiet = now + FAN_IDLE_COLLECT_DELAY;
+            let deadline = last.map_or(quiet, |prev| (prev + FAN_IDLE_COLLECT_MIN_GAP).max(quiet));
+            *state = FanIdle::Cooling { last, deadline };
+            FanIdleStep::Wait(deadline.saturating_duration_since(now))
+        }
+        (FanIdle::Cooling { .. }, FanIdleEvent::Empty { now, timed_out: true }) => {
+            *state = FanIdle::Clean { last: Some(now) };
             FanIdleStep::Collect
         }
-        FanIdle::Cooling { deadline } => match deadline.checked_duration_since(now) {
-            Some(rem) if !rem.is_zero() => FanIdleStep::Wait(rem),
-            _ => {
-                *state = FanIdle::Clean;
-                FanIdleStep::Collect
+        (FanIdle::Cooling { deadline, .. }, FanIdleEvent::Empty { now, timed_out: false }) => {
+            match deadline.checked_duration_since(now) {
+                Some(rem) if !rem.is_zero() => FanIdleStep::Wait(rem),
+                _ => {
+                    *state = FanIdle::Clean { last: Some(now) };
+                    FanIdleStep::Collect
+                }
             }
-        },
-        FanIdle::Clean => FanIdleStep::Park,
+        }
+        (FanIdle::Clean { .. }, FanIdleEvent::Empty { .. }) => FanIdleStep::Park,
     }
 }
 
@@ -217,10 +237,10 @@ fn step_fan_idle(state: &mut FanIdle, now: Instant, timed_out: bool) -> FanIdleS
 fn fan_out(inbox: &Receiver<Incoming>, fan: &Mutex<Fan>) {
     use std::sync::mpsc::RecvTimeoutError;
     let epoch = *EPOCH.get_or_init(Instant::now);
-    let mut idle = FanIdle::Clean;
+    let mut idle = FanIdle::Clean { last: None };
     let mut timed_out = false;
     loop {
-        let first = match step_fan_idle(&mut idle, rune::time::now(), timed_out) {
+        let first = match step_fan_idle(&mut idle, FanIdleEvent::Empty { now: rune::time::now(), timed_out }) {
             FanIdleStep::Collect => {
                 timed_out = false;
                 rune::task::idle();
@@ -245,7 +265,7 @@ fn fan_out(inbox: &Receiver<Incoming>, fan: &Mutex<Fan>) {
                 Err(_) => return,
             },
         };
-        idle = FanIdle::Dirty;
+        let _ = step_fan_idle(&mut idle, FanIdleEvent::Work);
         let heard = epoch.elapsed().as_micros() as u64;
         let mut batch: Vec<Incoming> = Vec::new();
         for mut m in std::iter::once(first).chain(inbox.try_iter()) {

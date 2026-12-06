@@ -24,13 +24,15 @@ const MAX_QUEUED_PER_TAB: usize = 16;
 
 /// Idle grace period before a `preview-fetch` worker drains its thread-local mimalloc heap.
 const IDLE_COLLECT_DELAY: Duration = Duration::from_secs(2);
+/// Minimum interval between consecutive `rune::task::idle()` runs per `preview-fetch` worker.
+const IDLE_COLLECT_MIN_GAP: Duration = Duration::from_secs(30);
 
-/// Explicit per-worker idle-heap collection state machine matching `opencode_plugin_runtime::tasks`.
+/// Explicit per-worker idle-heap collection state machine with a `30 s` minimum cooldown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerIdle {
-    Clean,
-    Dirty,
-    Cooling { deadline: Instant },
+    Clean { last: Option<Instant> },
+    Dirty { last: Option<Instant> },
+    Cooling { last: Option<Instant>, deadline: Instant },
 }
 
 enum WorkerIdleEvent {
@@ -46,28 +48,33 @@ enum WorkerIdleStep {
 
 fn step_worker_idle(state: &mut WorkerIdle, event: WorkerIdleEvent) -> WorkerIdleStep {
     match (*state, event) {
-        (_, WorkerIdleEvent::Worked) => {
-            *state = WorkerIdle::Dirty;
+        (
+            WorkerIdle::Clean { last } | WorkerIdle::Dirty { last } | WorkerIdle::Cooling { last, .. },
+            WorkerIdleEvent::Worked,
+        ) => {
+            *state = WorkerIdle::Dirty { last };
             WorkerIdleStep::Park
         }
-        (WorkerIdle::Dirty, WorkerIdleEvent::Empty { now, .. }) => {
-            *state = WorkerIdle::Cooling { deadline: now + IDLE_COLLECT_DELAY };
-            WorkerIdleStep::WaitGrace(IDLE_COLLECT_DELAY)
+        (WorkerIdle::Dirty { last }, WorkerIdleEvent::Empty { now, .. }) => {
+            let quiet = now + IDLE_COLLECT_DELAY;
+            let deadline = last.map_or(quiet, |prev| (prev + IDLE_COLLECT_MIN_GAP).max(quiet));
+            *state = WorkerIdle::Cooling { last, deadline };
+            WorkerIdleStep::WaitGrace(deadline.saturating_duration_since(now))
         }
-        (WorkerIdle::Cooling { .. }, WorkerIdleEvent::Empty { timed_out: true, .. }) => {
-            *state = WorkerIdle::Clean;
+        (WorkerIdle::Cooling { .. }, WorkerIdleEvent::Empty { now, timed_out: true }) => {
+            *state = WorkerIdle::Clean { last: Some(now) };
             WorkerIdleStep::CollectIdle
         }
-        (WorkerIdle::Cooling { deadline }, WorkerIdleEvent::Empty { now, timed_out: false }) => {
+        (WorkerIdle::Cooling { deadline, .. }, WorkerIdleEvent::Empty { now, timed_out: false }) => {
             match deadline.checked_duration_since(now) {
                 Some(rem) if !rem.is_zero() => WorkerIdleStep::WaitGrace(rem),
                 _ => {
-                    *state = WorkerIdle::Clean;
+                    *state = WorkerIdle::Clean { last: Some(now) };
                     WorkerIdleStep::CollectIdle
                 }
             }
         }
-        (WorkerIdle::Clean, WorkerIdleEvent::Empty { .. }) => WorkerIdleStep::Park,
+        (WorkerIdle::Clean { .. }, WorkerIdleEvent::Empty { .. }) => WorkerIdleStep::Park,
     }
 }
 
@@ -171,7 +178,7 @@ impl PreviewFetchPool {
                 let _ = std::thread::Builder::new()
                     .name(format!("preview-fetch-{idx}"))
                     .spawn(move || {
-                        let mut idle = WorkerIdle::Clean;
+                        let mut idle = WorkerIdle::Clean { last: None };
                         loop {
                             let (task, canceled) = {
                                 let mut st = s.0.lock().unwrap_or_else(PoisonError::into_inner);

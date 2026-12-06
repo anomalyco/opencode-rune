@@ -18,10 +18,13 @@ fn commit_pages_on_demand() {
     //   35 = mi_option_page_reclaim_on_free (line 475; 1 = cross-thread reclaim of abandoned pages)
     //   40 = mi_option_page_commit_on_demand (line 480; 1 = commit pages in 16 KiB steps on demand)
     //   45 = mi_option_arena_max_object_size (line 485; KiB per v3/src/options.c:188; default 2 GiB
-    //        -> 4096 KiB = 4 MiB = MI_LARGE_PAGE_SIZE so all small/medium/large pooled pages and
-    //        <= 4 MiB singletons stay inside the arena while huge > 4 MiB buffers use direct OS
-    //        VirtualAlloc/mmap and are released immediately on free instead of spawning a second
-    //        1 GiB arena reservation or lingering committed until purge)
+    //        -> 4096 KiB = 4 MiB = MI_LARGE_PAGE_SIZE, Windows-only): 4 MiB pooled MI_LARGE_PAGE_SIZE
+    //        pages remain in the arena, while singletons whose payload + mi_page_info_size() exceeds
+    //        4 MiB (including exact 4 MiB payloads) go directly to VirtualAlloc and free immediately
+    //        instead of spawning a second 1 GiB arena. Left at default on Linux/macOS where OS
+    //        granularity (4/16 KiB) < 64 KiB alignment climbs `_mi_os_get_aligned_hint` monotonically
+    //        up to 30 TiB and allocates permanent 64 KiB `page-map` submaps (v3/src/page-map.c:321-355);
+    //        Windows has 64 KiB granularity (NULL hint), so freed OS mappings reuse VA cleanly.
     // `mi_option_arena_purge_mult` (line 464) already defaults to 1 in v3/src/options.c:149.
     // Guarded on mimalloc 3.3 so a later version with renumbered options is never misconfigured.
     // SAFETY: plain calls into the linked mimalloc before worker threads spin up.
@@ -30,7 +33,9 @@ fn commit_pages_on_demand() {
             mi_option_set(15, 250);
             mi_option_set(35, 1);
             mi_option_set(40, 1);
-            mi_option_set(45, 4096);
+            if cfg!(windows) {
+                mi_option_set(45, 4096);
+            }
         }
     }
     // Drain long-lived worker thread heaps before they park idle so temporary JSON/HTTP/SQLite/
