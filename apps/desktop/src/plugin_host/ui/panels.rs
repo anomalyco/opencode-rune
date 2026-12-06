@@ -310,17 +310,64 @@ fn props(app: &App, panel: &Panel, session: &str, tab: &str, active: bool, place
     ])
 }
 
-/// Floor-bucket step for JS panel `props.width` / `props.height` while a divider drag is active.
-/// 8 px step: rounding down guarantees zero clipping or
-/// overflow mid-drag, and `512` (Context wide breakpoint) is an exact multiple of 8.
-const RESIZE_BUCKET_PX: i64 = 8;
+/// Upper bound on cached per-surface drag-held panel sizes.
+const MAX_DRAG_SIZES: usize = 128;
 
-fn quantize_resize_px(v: f32) -> i64 {
-    if !v.is_finite() || v <= 0.0 {
-        return 0;
+fn is_sidebar_dragging(app: &App) -> bool {
+    let dragging = matches!(
+        rune::Tracked::untracked(&app.gestures.sidebar_drag),
+        crate::view::sidebar::Resize::Dragging(_)
+    );
+    if dragging {
+        let _ = &*app.gestures.sidebar_drag;
     }
-    let floored = v.floor() as i64;
-    (floored / RESIZE_BUCKET_PX * RESIZE_BUCKET_PX).max(1)
+    dragging
+}
+
+fn resolve_drag_size(
+    cache: &std::cell::RefCell<std::collections::HashMap<String, (i64, i64)>>,
+    surface: &str,
+    exact: (i64, i64),
+    resize_w: bool,
+    resize_h: bool,
+) -> (i64, i64) {
+    let prev = cache.borrow().get(surface).copied();
+    let resolved = match prev {
+        Some((pw, ph)) => (if resize_w { pw } else { exact.0 }, if resize_h { ph } else { exact.1 }),
+        None => exact,
+    };
+    if prev != Some(resolved) {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_DRAG_SIZES && !map.contains_key(surface) {
+            map.clear();
+        }
+        map.insert(surface.to_owned(), resolved);
+    }
+    resolved
+}
+
+/// Holds a panel's last rendered `width` (bit-exact `f32`) across active horizontal divider drags
+/// so flex subtrees reflow via Taffy at 165 Hz without re-entering JS; commits exact width on `Phase::Up`.
+pub(crate) fn held_pane_width(app: &App, key: &str, width: f32, is_bottom: bool) -> f32 {
+    let side = app.kernel.slots.get(&crate::panels::SIDE);
+    let resize_w = is_sidebar_dragging(app) || (!is_bottom && side.chat_resize.dragging());
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let (bits, _) = resolve_drag_size(&plugins.panel_drag_sizes, key, (i64::from(width.to_bits()), 0), resize_w, false);
+    f32::from_bits(bits as u32)
+}
+
+/// `app.side_width(laid_w)` held at its last idle value while a horizontal divider drag is active
+/// so `Dep::SideWidth` / `Layout.SideWidth()` never re-render plugin surfaces mid-drag, snapping exact on `Phase::Up`.
+pub(crate) fn side_width_for_plugin(app: &App) -> f32 {
+    let side = app.kernel.slots.get(&crate::panels::SIDE);
+    let resizing = side.chat_resize.dragging() || is_sidebar_dragging(app);
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if resizing && let Some(held) = plugins.drag_side_width.get() {
+        return held;
+    }
+    let exact = app.side_width(side.laid_w.get());
+    plugins.drag_side_width.set(Some(exact));
+    exact
 }
 
 /// Returns `(resizing_width, resizing_height)` for `pane`.
@@ -333,17 +380,12 @@ fn active_resize_axes(app: &App, pane: SessionPane, mobile: bool) -> (bool, bool
         return (false, false);
     }
     let side = app.kernel.slots.get(&crate::panels::SIDE);
-    let sidebar_dragging = matches!(
-        rune::Tracked::untracked(&app.gestures.sidebar_drag),
-        crate::view::sidebar::Resize::Dragging(_)
-    );
-    if sidebar_dragging {
-        let _ = &*app.gestures.sidebar_drag;
-    }
+    let sidebar_dragging = is_sidebar_dragging(app);
     match pane {
-        SessionPane::Side | SessionPane::Split => {
-            (side.chat_resize.dragging() || sidebar_dragging, side.split_resize.dragging())
-        }
+        SessionPane::Side | SessionPane::Split => (
+            side.chat_resize.dragging() || sidebar_dragging,
+            side.split_resize.dragging() || side.bottom_resize.dragging(),
+        ),
         SessionPane::Bottom => (sidebar_dragging, side.bottom_resize.dragging()),
     }
 }
@@ -367,12 +409,17 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
             self.0.set(self.1);
         }
     }
-    let _restore_scale = RestoreScale(&plugins.panel_scale, plugins.panel_scale.replace(ctx.env_scale));
-    let _restore_width = RestoreWidth(&plugins.panel_width, plugins.panel_width.replace(ctx.pane_size.0));
-    let directory = app.session(ctx.session_id).map_or("", |s| s.directory.as_str());
+    let instance_opt = is_instance.then_some(ctx.tab.id.as_str());
+    let instance = instance_opt.unwrap_or("");
+    let suffix = if ctx.mobile { ":mobile" } else { "" };
+    let surface = format!("panel:{spec_id}:{}:{instance}{suffix}", ctx.session_id);
     let (resize_w, resize_h) = active_resize_axes(app, ctx.pane, ctx.mobile);
-    let w_px = if resize_w { quantize_resize_px(ctx.pane_size.0) } else { ctx.pane_size.0.round() as i64 };
-    let h_px = if resize_h { quantize_resize_px(ctx.pane_size.1) } else { ctx.pane_size.1.round() as i64 };
+    let exact = (ctx.pane_size.0.round() as i64, ctx.pane_size.1.round() as i64);
+    let (w_px, h_px) = resolve_drag_size(&plugins.panel_drag_sizes, &surface, exact, resize_w, resize_h);
+    let active_panel_w = if resize_w { w_px as f32 } else { ctx.pane_size.0 };
+    let _restore_scale = RestoreScale(&plugins.panel_scale, plugins.panel_scale.replace(ctx.env_scale));
+    let _restore_width = RestoreWidth(&plugins.panel_width, plugins.panel_width.replace(active_panel_w));
+    let directory = app.session(ctx.session_id).map_or("", |s| s.directory.as_str());
     let compact = if !ctx.mobile {
         let tab_key = crate::panels::panel_key(ctx.plugin, &ctx.tab.id);
         let root = app.panel_root(ctx.session_id);
@@ -389,7 +436,6 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
         .flatten()
         .filter(|_| more.drawn_view() == Some(crate::panels::panel_key(ctx.plugin, &spec_id).as_str()))
         .map(|n| &n.data);
-    let instance_opt = is_instance.then_some(ctx.tab.id.as_str());
     let mut ph = std::hash::DefaultHasher::new();
     (ctx.session_id, directory, instance_opt, ctx.visible, placement, w_px, h_px).hash(&mut ph);
     if !ctx.mobile {
@@ -399,8 +445,6 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     if let Some(nd) = nested_data {
         hash_json(nd, &mut ph);
     }
-    let instance = instance_opt.unwrap_or("");
-    let suffix = if ctx.mobile { ":mobile" } else { "" };
     #[cfg(not(target_arch = "wasm32"))]
     let track_surface = (ctx.visible && !ctx.mobile).then(|| {
         (
@@ -408,7 +452,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
             crate::surfaces::browser::poll::begin_panel_surface_render(),
         )
     });
-    let body = render_lazy(app, p, i, &format!("panel:{spec_id}:{}:{instance}{suffix}", ctx.session_id), &f, ph.finish(), || {
+    let body = render_lazy(app, p, i, &surface, &f, ph.finish(), || {
         let inst_val = if is_instance { Data::String(ctx.tab.id.clone()) } else { Data::Nil };
         let mut data = map([
             ("sessionId", Data::String(ctx.session_id.to_owned())),

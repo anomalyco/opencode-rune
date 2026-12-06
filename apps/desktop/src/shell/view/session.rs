@@ -42,6 +42,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
     // when the region is reused or held.
     let content_w = session_view::TimelineHost::content_width(s);
     session_view::style::set_content_w(content_w);
+    // Evaluate `toggle_in_strip` outside `timeline-fade` so dragging side/split/bottom panel
+    // resize handles (which mutate `panels::SIDE`) never invalidates the session timeline or header.
+    let toggle_in_strip = with_header && crate::panels::view::toggle_in_strip(s);
     let displayed = s.displayed_session(id);
     let timeline = match displayed {
         Some(shown) => {
@@ -57,7 +60,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
                 opencode_i18n::locale().id(),
                 super::chrome::chrome(),
                 content_w.to_bits(),
-                with_header,
+                (with_header, toggle_in_strip),
                 session_view::style::hover_none(),
                 session_view::style::permanent_cpu_canvas(),
                 crate::plugin_host::session_surfaces_version(s),
@@ -84,7 +87,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
                 let saved = s.session(shown).is_none().then(|| s.tabs.iter().find(|t| t.id == shown && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                     opencode_kit::model::SessionInfo { id: t.id.clone(), title: t.title.clone(), directory: t.directory.clone(), ..Default::default() }
                 });
-                let head = with_header.then(|| header(s, p, s.session(shown).or(saved.as_ref()), t));
+                let head = with_header.then(|| header(s, p, s.session(shown).or(saved.as_ref()), t, toggle_in_strip));
                 let scroll = session_view::timeline::timeline(s, p, shown, t, lane, head);
                 session_view::jump::timeline_scroll(s, p, shown, scroll, has_pills)
             });
@@ -115,7 +118,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
                 let saved = s.session(id).is_none().then(|| s.tabs.iter().find(|t| t.id == id && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                     opencode_kit::model::SessionInfo { id: t.id.clone(), title: t.title.clone(), directory: t.directory.clone(), ..Default::default() }
                 });
-                header(s, p, s.session(id).or(saved.as_ref()), t)
+                header(s, p, s.session(id).or(saved.as_ref()), t, toggle_in_strip)
             });
             col().key("timeline-area").grow(1.0).w_full().children(head)
         }
@@ -180,7 +183,7 @@ pub(crate) fn story_session(s: &App, p: &Pal) -> El {
 
 pub(crate) fn story_header(s: &App, p: &Pal) -> El {
     let Route::Session { id, .. } = &*s.route else { return el() };
-    header(s, p, s.session(id), s.transcripts.get(id))
+    header(s, p, s.session(id), s.transcripts.get(id), crate::panels::view::toggle_in_strip(s))
 }
 
 pub(crate) fn story_composer(s: &App, p: &Pal) -> El {

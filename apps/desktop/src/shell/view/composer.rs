@@ -583,9 +583,10 @@ fn folds(
     mic: bool,
     dictating: bool,
 ) -> narrow::Toolbar {
-    let room = rune::memo::layout_with(&super::header::scoped(scope, "composer"), |r| r[2] - 16.0);
     // A ghost button: 11 in, then the chevron 4 after the label and 7 from the end, or 11.
     let label = |text: &str, chevron: bool| 11.0 + narrow::text_w(text, UI) + if chevron { 27.0 } else { 11.0 };
+    let shell_mode = s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell();
+    let sm = s.layout.narrow.sm();
     let need = |k: usize| {
         let t = narrow::Toolbar::after(k);
         // The add button and its 2 pt margin, the room, and Send.
@@ -594,9 +595,9 @@ fn folds(
             sum += w;
             count += 1;
         };
-        if s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
+        if shell_mode {
             // Exit and its keys (from 640 wide), 6 in and 6 apart, and 10 before Send.
-            let keys = if s.layout.narrow.sm() { 6.0 + narrow::text_w(t!("common.key.esc"), UI_SMALL) + 8.0 } else { 0.0 };
+            let keys = if sm { 6.0 + narrow::text_w(t!("common.key.esc"), UI_SMALL) + 8.0 } else { 0.0 };
             push(narrow::text_w(t!("ui.promptInput.exitShell"), UI_MED) + keys + 12.0 + 10.0);
         }
         if mic && (t.mic || dictating) {
@@ -616,7 +617,15 @@ fn folds(
         }
         sum + 2.0 * (count - 1) as f32
     };
-    narrow::Toolbar::after(narrow::steps(room, narrow::Toolbar::FOLDS, need))
+    // Compare against the 7 fold thresholds inside `layout_with` so continuous pane-resize drags
+    // return an unchanged step `0..=6` instead of a raw width, avoiding per-pixel `composer-dock`
+    // invalidations and extra Rune layout-convergence view passes (`PASSES = 2`).
+    let needs: [f32; narrow::Toolbar::FOLDS + 1] = std::array::from_fn(need);
+    let step = rune::memo::layout_with(&super::header::scoped(scope, "composer"), move |r| {
+        narrow::steps(Some(r[2] - 16.0), narrow::Toolbar::FOLDS, |k| needs[k])
+    })
+    .unwrap_or(0);
+    narrow::Toolbar::after(step)
 }
 
 fn agent_icon(s: &App, p: &Pal, name: &str) -> El {
