@@ -281,6 +281,7 @@ fn render_vertical_bars(
     let tip_span = (y_budget - pad_top).max(1e-3);
     let base_max = (y_zero - 1.0).max(y_budget);
     let tip_max = (y_budget - px).max(0.0);
+    let mut p995_runs: Vec<Vec<[f32; 2]>> = Vec::new();
     let mut p995_pts = if full { Vec::with_capacity(32) } else { Vec::new() };
 
     for (i, bar) in bars.enumerate() {
@@ -298,19 +299,21 @@ fn render_vertical_bars(
                 };
             }
             // Strict geometric boundary: vermilion ONLY for frames strictly `ms > budget`.
-            if ms > budget && y_budget > 0.0 {
-                let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
-                if y_budget_f - y_top_f > 0.15 {
-                    let y_top = y_top_f.clamp(0.0, tip_max);
-                    let th = y_budget - y_top;
-                    if th > 0.0 {
-                        shape = if full {
-                            let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
-                            let top = pal.vermilion_top.mix(pal.vermilion, t);
-                            shape.rect_gradient([x0, y_top, bar_w, th], ShapeGradient::vertical(top, pal.vermilion))
-                        } else {
-                            shape.rect([x0, y_top, bar_w, th], pal.vermilion)
-                        };
+            if ms > budget {
+                if y_budget > 0.0 {
+                    let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
+                    if y_budget_f - y_top_f > 0.15 {
+                        let y_top = y_top_f.clamp(0.0, tip_max);
+                        let th = y_budget - y_top;
+                        if th > 0.0 {
+                            shape = if full {
+                                let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
+                                let top = pal.vermilion_top.mix(pal.vermilion, t);
+                                shape.rect_gradient([x0, y_top, bar_w, th], ShapeGradient::vertical(top, pal.vermilion))
+                            } else {
+                                shape.rect([x0, y_top, bar_w, th], pal.vermilion)
+                            };
+                        }
                     }
                 }
                 if ms > ceil {
@@ -318,17 +321,21 @@ fn render_vertical_bars(
                 }
             }
         }
-        if full && let Some(q) = bar.p995_ms_opt() {
-            let y = pad_top + plot_h * (1.0 - q.clamp(0.0, ceil) * inv_ceil);
-            push_collinear_pt(&mut p995_pts, x0 + bar_w * 0.5, y);
+        if full {
+            if let Some(q) = bar.p995_ms_opt() {
+                push_collinear_pt(&mut p995_pts, x0 + bar_w * 0.5, pad_top + plot_h * (1.0 - q.clamp(0.0, ceil) * inv_ceil));
+            } else if p995_pts.len() >= 2 {
+                p995_runs.push(std::mem::take(&mut p995_pts));
+            } else {
+                p995_pts.clear();
+            }
         }
     }
 
     let line_h = hairline(px, h);
     shape = shape.rect([0.0, y_budget.min(h - line_h), w, line_h], pal.budget);
-    if full && p995_pts.len() >= 2 {
-        shape = shape.stroke(p995_pts, 1.25, pal.p995);
-    }
+    for run in p995_runs { shape = shape.stroke(run, 1.25, pal.p995); }
+    if p995_pts.len() >= 2 { shape = shape.stroke(p995_pts, 1.25, pal.p995); }
     shape
 }
 
@@ -400,16 +407,19 @@ fn render_tape_v_bars(
         if base_end > pad_left {
             shape = shape.rect([pad_left, y0, base_end - pad_left, bar_h], pal.bar_calm_top);
         }
-        if ms > budget && x_tip_start < w {
-            let x_end_f = pad_left + ms.min(ceil) * inv_ceil;
-            if x_end_f - x_budget_f > 0.15 {
-                let tip_end = x_end_f.clamp(tip_min, w);
-                if tip_end > x_tip_start {
-                    shape = shape.rect([x_tip_start, y0, tip_end - x_tip_start, bar_h], pal.vermilion);
+        if ms > budget {
+            if x_tip_start < w {
+                let x_end_f = pad_left + ms.min(ceil) * inv_ceil;
+                if x_end_f - x_budget_f > 0.15 {
+                    let tip_end = x_end_f.clamp(tip_min, w);
+                    if tip_end > x_tip_start {
+                        shape = shape.rect([x_tip_start, y0, tip_end - x_tip_start, bar_h], pal.vermilion);
+                    }
                 }
             }
-            if ms > ceil && cap_w > 0.0 {
-                shape = shape.rect([w - cap_w, y0, cap_w, bar_h], pal.vermilion);
+            if ms > ceil {
+                let cw = if cap_w > 0.0 { cap_w } else { 1.75f32.min(w) };
+                shape = shape.rect([w - cw, y0, cw, bar_h], pal.vermilion);
             }
         }
     }

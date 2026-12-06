@@ -878,16 +878,18 @@ function slotActions(keyPrefix, env, targetEdge, compactLabel, reserveW) {
 
 function chartTray(key, opts, child) {
     const pad = opts.pad != null ? opts.pad : 3;
+    const px = opts.px != null ? opts.px : pad;
+    const py = opts.py != null ? opts.py : pad;
     const outerR = opts.radius != null ? opts.radius : 6;
-    const innerR = Math.max(1, outerR - pad);
+    const innerR = Math.max(1, outerR - Math.min(px, py));
     const props = {
         key,
         fill: "surface-1",
         border: "border-weak",
         borderWidth: 0.5,
         radius: outerR,
-        px: pad,
-        py: pad,
+        px,
+        py,
         clip: true,
     };
     if (opts.w != null) props.w = opts.w;
@@ -1123,7 +1125,7 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
             ]),
             ui.row({ key: `${keyPrefix}-alloc-row`, w: "full", h: ah + 4, gap: 6, align: "center", shrink: false }, [
                 ui.box({ w: axisW, shrink: false }),
-                chartTray(`${keyPrefix}-alloc-tray`, { grow: 1, minW: 48, h: ah + 4, radius: 4, pad: 2 }, allocImg),
+                chartTray(`${keyPrefix}-alloc-tray`, { grow: 1, minW: 48, h: ah + 4, radius: 4, px: 3, py: 2 }, allocImg),
             ]),
             ui.row({ key: `${keyPrefix}-alloc-meta`, w: "full", h: 13, pl: axisW + 6, align: "center", justify: "between", shrink: false }, [
                 ui.text("UI allocations", MICRO),
@@ -1135,7 +1137,7 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
     });
 }
 
-function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCaches, keyPrefix, preMode, preData, trailingReserve) {
+function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCaches, keyPrefix, preMode, preData, trailingReserve, sectionW) {
     const w = snap.window;
     // Read stage mode outside `v.Memo` so any host state subscriptions stay active on memo hits.
     const mode = preMode || (env.getStageMode() === "spike" ? "spike" : "avg");
@@ -1145,6 +1147,9 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
     const headingCulprit = isBreach ? data.culpritPretty : null;
     const themeTag = dark ? "d" : "l";
     const reserveW = trailingReserve > 0 ? trailingReserve : 0;
+    const availW = typeof sectionW === "number" && sectionW > 0 ? sectionW : 320;
+    const showCulprit = !!(headingCulprit && (reserveW > 0 ? availW >= 250 : availW >= 205));
+    const narrowRows = availW < 235;
 
     const rs = Math.max(54, Math.round(ringSize));
     const sw = rs >= 78 ? 7.5 : 6.5;
@@ -1157,8 +1162,8 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
         ? `${memoCache.text}:${memoCache.cold ? 1 : 0}|${paintCache.text}:${paintCache.cold ? 1 : 0}|${appCache.text}:${appCache.cold ? 1 : 0}`
         : "";
     const memoKey =
-        `${themeId}:${ringKey}:${data.slices.length}:${data.emptyReason}:${headingCulprit || ""}:` +
-        `${showInlineCaches ? 1 : 0}:${reserveW}:${cacheKey}`;
+        `${themeId}:${ringKey}:${data.slices.length}:${data.emptyReason}:${showCulprit ? headingCulprit : ""}:` +
+        `${showInlineCaches ? 1 : 0}:${reserveW}:${narrowRows ? 1 : 0}:${cacheKey}`;
 
     return memo(v, `${keyPrefix}-stages`, memoKey, () => {
         const ramp = dark ? STAGE_RAMPS.dark : STAGE_RAMPS.light;
@@ -1168,15 +1173,18 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
         const headerRow = ui.row(
             { key: `${keyPrefix}-hdr`, w: "full", h: 18, align: "center", justify: "between", gap: 6, shrink: false },
             [
-                ui.row({ gap: 6, align: "center", shrink: true, minW: 0 }, [
-                    ui.text("Stages", SECTION_TITLE),
-                    headingCulprit
-                        ? ui.row({ gap: 4, align: "center", shrink: true, minW: 0 }, [
+                ui.row({ gap: 6, align: "center", grow: 1, shrink: true, minW: 0, clip: true }, [
+                    ui.text("Stages", { ...SECTION_TITLE, shrink: false }),
+                    showCulprit
+                        ? ui.row({ gap: 4, align: "center", grow: 1, shrink: true, minW: 0 }, [
                               sepDot(`${keyPrefix}-cs`),
                               ui.text(headingCulprit, {
                                   ...MICRO,
                                   color: "text-muted",
                                   weight: "medium",
+                                  truncate: true,
+                                  shrink: true,
+                                  minW: 0,
                               }),
                           ])
                         : ui.row({ w: 0, h: 0 }),
@@ -1239,21 +1247,29 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
                           : ui.hex((ramp[sl.rampIndex] || "#8f8f8f") + "ff");
                       const pct = denom > 0 ? Math.round((sl.ms / denom) * 100) : 0;
                       // Positional key prevents live 4 Hz rank swaps from mid-spring overlapping text.
+                      const rowGapX = narrowRows ? 4 : 6;
+                      const valW = narrowRows ? 42 : 48;
+                      const pctW = narrowRows ? 22 : 27;
+                      const lblSize = narrowRows ? 10.5 : 11;
+                      const valSize = narrowRows ? 10 : 11;
                       return ui.row(
-                          { key: `${keyPrefix}-r-${idx}`, w: "full", h: rowH, align: "center", gap: 6 },
+                          { key: `${keyPrefix}-r-${idx}`, w: "full", h: rowH, align: "center", gap: rowGapX },
                           [
                               ui.box({ w: 5, h: 5, radius: 1.5, fill: swatch, shrink: false }),
-                              ui.row({ grow: 1, minW: 0, align: "center" }, [
+                              ui.row({ grow: 1, shrink: true, minW: 0, align: "center" }, [
                                   ui.text(sl.label, {
                                       ...ROW_LABEL,
-                                      size: 11,
+                                      size: lblSize,
                                       lineHeight: rowH,
                                       color: isCulprit ? "text-chrome" : "text-muted",
                                       weight: isCulprit ? "medium" : "regular",
+                                      truncate: true,
+                                      shrink: true,
+                                      minW: 0,
                                   }),
                               ]),
-                              rightCell(48, ui.text(`${fmt2(sl.ms)} ms`, { ...ROW_VALUE, size: 11, lineHeight: rowH })),
-                              rightCell(27, ui.text(`${pct}%`, MICRO)),
+                              rightCell(valW, ui.text(`${fmt2(sl.ms)} ms`, { ...ROW_VALUE, size: valSize, lineHeight: rowH })),
+                              rightCell(pctW, ui.text(`${pct}%`, narrowRows ? { ...MICRO, size: 9.5 } : MICRO)),
                           ]
                       );
                   })
@@ -1264,7 +1280,7 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
 
         const children = [
             headerRow,
-            ui.row({ key: `${keyPrefix}-body`, w: "full", grow: 1, minH: 0, gap: 12, align: "center" }, [
+            ui.row({ key: `${keyPrefix}-body`, w: "full", grow: 1, minH: 0, gap: narrowRows ? 8 : 12, align: "center" }, [
                 ringEl,
                 rowsEl,
             ]),
@@ -1479,7 +1495,7 @@ function renderBottomFullBody(env, v, snap, winW, cardH, dark, themeId) {
             ]),
             vRule("bf-div-1"),
             ui.col({ key: "bf-c2", w: stageW, shrink: false, h: "full" }, [
-                renderStageSection(env, v, snap, dark, themeId, ringSize, stageW >= 245 && innerH >= 170, "bf"),
+                renderStageSection(env, v, snap, dark, themeId, ringSize, stageW >= 245 && innerH >= 170, "bf", null, null, 0, stageW),
             ]),
             vRule("bf-div-2"),
             ui.col({ key: "bf-c3", w: memW, shrink: false, h: "full" }, [
@@ -1510,7 +1526,7 @@ function renderBottomFullBody(env, v, snap, winW, cardH, dark, themeId) {
             ]),
             vRule("bf-div-1"),
             ui.col({ key: "bf-c2", w: stageW, shrink: false, h: "full" }, [
-                renderStageSection(env, v, snap, dark, themeId, ringSize, false, "bf", null, null, fullReserve + 2),
+                renderStageSection(env, v, snap, dark, themeId, ringSize, false, "bf", null, null, fullReserve + 2, stageW),
             ])
         );
     } else {
@@ -1561,19 +1577,27 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
     const mem = summarizeMemory(p);
     const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
 
+    const innerW = Math.max(0, cardW - BOTTOM_CTL_RIGHT * 2);
+    const ctlReserve = forcedCompact ? BOTTOM_CTL_SIZE : BOTTOM_CTL_PAIR_W;
     const showStage = cardW >= 520;
     const showMem = cardW >= 440;
     const showSlope = climbing && cardW >= 660;
-    const showExport = env.canExport();
+    const showAct = cardW >= 290;
+    const canExport = env.canExport();
+    // Conservative left KPI width (`led + p99.5 + label [+ activity]`) so ultra-narrow tape rows
+    // never push `bt-export` underneath the pinned `[chevron] [×]` controls.
+    const leftEstW = showAct ? 156 : 108;
+    const showExport = canExport && innerW - ctlReserve - BOTTOM_CTL_SIZE - 12 >= 100;
+    const exportReserve = showExport ? BOTTOM_CTL_SIZE + 2 : 0;
+    const showTray = showMem || innerW - leftEstW - exportReserve - ctlReserve - 20 >= 48;
     const hasFrames = snapHasFrames(snap);
     const exportKey = showExport ? `${env.getExportState()}:${hasFrames ? 1 : 0}` : "0";
-    const ctlReserve = forcedCompact ? BOTTOM_CTL_SIZE : BOTTOM_CTL_PAIR_W;
     const tapeH = 26;
     const themeTag = dark ? "d" : "l";
 
     const memoKey =
         `${w.revision}:${p ? p.revision : "n"}:${p ? p.status : "n"}:${activityKey(w.activity)}:${l.verdict}:${budget}:${ceil}:` +
-        `${themeId}:${themeTag}:${tapeH}:${showStage ? 1 : 0}${showMem ? 1 : 0}${showSlope ? 1 : 0}:${ctlReserve}:${exportKey}`;
+        `${themeId}:${themeTag}:${tapeH}:${showStage ? 1 : 0}${showMem ? 1 : 0}${showSlope ? 1 : 0}${showAct ? 1 : 0}${showTray ? 1 : 0}:${ctlReserve}:${exportKey}`;
 
     return memo(v, "bt-body", memoKey, () => {
         const p995 = fmtBinShort(l.p995, budget);
@@ -1619,6 +1643,29 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
             : [reserveSpacer];
         rightItems.push(ui.row({ key: "bt-act", gap: 2, align: "center", shrink: false }, tailBtns));
 
+        const leftItems = [
+            ledDot("bt-led", dark, l.verdict, w.activity?.kind),
+            ui.text(`${p995} ms`, { ...KPI_VALUE, size: 13 }),
+            ui.text("p99.5", MICRO),
+        ];
+        if (showAct) {
+            leftItems.push(sepDot("bt-s0"), ui.text(act, META));
+        }
+
+        const rowChildren = [
+            ui.row({ key: "bt-left", gap: 6, align: "center", shrink: !showTray, minW: 0, clip: !showTray }, leftItems),
+        ];
+        if (showTray) {
+            rowChildren.push(
+                chartTray(
+                    "bt-tray",
+                    { grow: 1, minW: 48, h: tapeH + 4, radius: 5, pad: 2 },
+                    ui.perfChart({ key: "bt-tape-chart", kind: "tapeH", ceilMs: ceil, w: "full", h: tapeH })
+                )
+            );
+        }
+        rowChildren.push(ui.row({ key: "bt-right", gap: 7, align: "center", shrink: false }, rightItems));
+
         return ui.row(
             {
                 key: "perf-bottom-tape",
@@ -1627,35 +1674,23 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
                 px: BOTTOM_CTL_RIGHT,
                 gap: 10,
                 align: "center",
+                justify: showTray ? "start" : "between",
+                clip: true,
             },
-            [
-                ui.row({ key: "bt-left", gap: 6, align: "center", shrink: false }, [
-                    ledDot("bt-led", dark, l.verdict, w.activity?.kind),
-                    ui.text(`${p995} ms`, { ...KPI_VALUE, size: 13 }),
-                    ui.text("p99.5", MICRO),
-                    sepDot("bt-s0"),
-                    ui.text(act, META),
-                ]),
-                chartTray(
-                    "bt-tray",
-                    { grow: 1, minW: 48, h: tapeH + 4, radius: 5, pad: 2 },
-                    ui.perfChart({ key: "bt-tape-chart", kind: "tapeH", ceilMs: ceil, w: "full", h: tapeH })
-                ),
-                ui.row({ key: "bt-right", gap: 7, align: "center", shrink: false }, rightItems),
-            ]
+            rowChildren
         );
     });
 }
 
 function renderBottomSlot(env, v, snap, winW, availH, dark, themeId, compact) {
-    const forcedCompact = !compact && typeof availH === "number" && availH > 0 && availH < 340;
+    const forcedCompact = typeof availH === "number" && availH > 0 && availH < 340;
     const effectiveCompact = compact || forcedCompact;
     const cardH = effectiveCompact
         ? BOTTOM_TAPE_H
         : typeof availH === "number" && availH > 0
           ? Math.min(BOTTOM_FULL_H, Math.max(156, Math.floor(availH * 0.48)))
           : BOTTOM_FULL_H;
-    const pinTop = effectiveCompact ? 12.5 : 9;
+    const pinTop = effectiveCompact ? (BOTTOM_TAPE_H - BOTTOM_CTL_SIZE) / 2 : 9;
     const body = effectiveCompact
         ? renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact)
         : renderBottomFullBody(env, v, snap, winW, cardH, dark, themeId);
@@ -1725,7 +1760,7 @@ function renderRightFullBody(env, v, snap, cardW, availH, dark, themeId) {
     const allocH = 15;
     // Exact fixed siblings + gaps + tray pads (stacked, allocH = 15): 79 + 15 + 18 + 5 = 117.
     const plotH = Math.max(34, frameH - 117);
-    const ringSize = innerW >= 300 ? 84 : 68;
+    const ringSize = innerW >= 300 ? 84 : innerW >= 230 ? 68 : 54;
     const stageMode = showStages ? (env.getStageMode() === "spike" ? "spike" : "avg") : null;
     const stageData = showStages ? resolveStageData(snap.window, stageMode) : null;
     const stageRows = stageData ? Math.max(6, stageData.slices.length) : 6;
@@ -1760,7 +1795,7 @@ function renderRightFullBody(env, v, snap, cardW, availH, dark, themeId) {
         sections.push(
             hRule("rf-div-1"),
             ui.col(s2Props, [
-                renderStageSection(env, v, snap, dark, themeId, ringSize, innerW >= 230, "rf", stageMode, stageData),
+                renderStageSection(env, v, snap, dark, themeId, ringSize, innerW >= 230, "rf", stageMode, stageData, 0, innerW),
             ])
         );
     }
@@ -1923,7 +1958,7 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId) {
 
 function renderRightSlot(env, v, snap, availWinW, availH, dark, themeId, rtl, compact) {
     const fullW = rightFullCardWidth(availWinW);
-    const forcedCompact = !compact && fullW < 220;
+    const forcedCompact = fullW < 220;
     const effectiveCompact = compact || forcedCompact;
     const cardW = effectiveCompact ? RIGHT_TAPE_W : fullW;
     const body = effectiveCompact

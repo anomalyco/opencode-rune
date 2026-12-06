@@ -571,7 +571,8 @@ pub(super) fn step(state: &mut PerfState, event: Event) -> Vec<Effect> {
                     && !has_new_proc;
                 // Any publish fired without an app-side mutation (`TrailingFlush`, `IdleSettle`,
                 // 1 Hz memory tick, or self-image decode) is tagged `IgnoreNextUnprompted` so it
-                // never logs itself as a phantom bar; real post-poll input bypasses suppression.
+                // never bumps `raw_gen` into a self-observation loop (`LiveBarRing` stays 1:1 with
+                // `WindowMonitor` via passive `drawn_gen`); post-poll input or trigger freeze bypasses.
                 let self_only_draw = !app_changed || is_self_img;
                 fx.push(Effect::Publish {
                     next_win_rev,

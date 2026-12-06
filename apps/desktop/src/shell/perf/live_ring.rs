@@ -47,7 +47,7 @@ pub(crate) fn ceil_rung_for_max(max_seen: f64, budget_ms: f32) -> f32 {
             return rung;
         }
     }
-    CEIL_RUNGS[CEIL_RUNGS.len() - 1]
+    CEIL_RUNGS[CEIL_RUNGS.len() - 1].max(base_ceil as f32)
 }
 
 /// Compact per-frame GPU bar sample stored in [`LiveBarRing`].
@@ -192,12 +192,7 @@ impl LiveBarRing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum CeilState {
     Settled { rung_ms: f32 },
-    HoldingDown {
-        rung_ms: f32,
-        #[allow(dead_code)]
-        target_ms: f32,
-        hold_until: Instant,
-    },
+    HoldingDown { rung_ms: f32, hold_until: Instant },
 }
 
 /// Inputs to [`step_ceil`].
@@ -222,47 +217,32 @@ impl CeilState {
     }
 }
 
-/// Advances [`CeilState`]. Returns `true` strictly when `rung_ms` stepped **up** so callers can
-/// immediately publish matching Y-axis labels and `opts.ceil_ms` in the same frame.
-///
-/// Downward drops hold for [`CEIL_HOLD_DOWN`] and never arm an idle wake on their own.
-pub(crate) fn step_ceil(state: &mut CeilState, event: CeilEvent) -> bool {
+/// Advances [`CeilState`]. Upward steps commit immediately (`state.rs::ceil_rose` detects rises
+/// against the last published ceiling for atomic label sync); downward drops hold for
+/// [`CEIL_HOLD_DOWN`] and never arm an idle wake on their own.
+pub(crate) fn step_ceil(state: &mut CeilState, event: CeilEvent) {
     match event {
-        CeilEvent::Frozen => false,
+        CeilEvent::Frozen => {}
         CeilEvent::Clear { base_ceil } => {
             *state = CeilState::Settled { rung_ms: base_ceil };
-            false
         }
         CeilEvent::Sample { raw_rung, now } => {
             let cur = state.rung_ms();
-            if raw_rung > cur {
+            if raw_rung >= cur {
                 *state = CeilState::Settled { rung_ms: raw_rung };
-                true
-            } else if raw_rung == cur {
-                *state = CeilState::Settled { rung_ms: cur };
-                false
             } else {
                 match *state {
                     CeilState::Settled { .. } => {
                         *state = CeilState::HoldingDown {
                             rung_ms: cur,
-                            target_ms: raw_rung,
                             hold_until: now + CEIL_HOLD_DOWN,
                         };
                     }
-                    CeilState::HoldingDown { hold_until, .. } => {
-                        if now >= hold_until {
-                            *state = CeilState::Settled { rung_ms: raw_rung };
-                        } else {
-                            *state = CeilState::HoldingDown {
-                                rung_ms: cur,
-                                target_ms: raw_rung,
-                                hold_until,
-                            };
-                        }
+                    CeilState::HoldingDown { hold_until, .. } if now >= hold_until => {
+                        *state = CeilState::Settled { rung_ms: raw_rung };
                     }
+                    CeilState::HoldingDown { .. } => {}
                 }
-                false
             }
         }
     }
@@ -294,10 +274,11 @@ impl PixelGrid {
         Self { span_px, step_px, visible, bar_pt: bar_px * px, px }
     }
 
-    /// Trailing-edge anchored leading coordinate in points (`count - 1` is flush to trailing edge).
+    /// Trailing-edge anchored leading coordinate in points. The newest slot (`count - 1`) ends
+    /// flush to `span_px`, leaving a `step_px - bar_px` trailing gap after the bar.
     #[inline]
     pub(crate) fn slot_pos(self, i: usize, count: usize) -> f32 {
-        (self.span_px - ((count - i) as f32 * self.step_px)) * self.px
+        (self.span_px - (count.saturating_sub(i) as f32 * self.step_px)) * self.px
     }
 }
 

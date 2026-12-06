@@ -102,8 +102,8 @@ fn build_default_monitor(config: MonitorConfig) -> WindowMonitor {
 }
 
 /// Filter preventing an unprompted repaint caused solely by `perf`'s own trailing flush, idle
-/// settle, 1 Hz memory refresh, or SVG decode completion from pushing a phantom bar or looping.
-/// Any `Encoded` frame carrying real `input_to_frame` bypasses suppression.
+/// settle, 1 Hz memory refresh, or SVG decode completion from bumping `raw_gen` into a loop.
+/// Consumed strictly on `FrameOutcome::Drawn`; bypassed when `input_to_frame` or `just_froze`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SelfDraw {
     #[default]
@@ -184,37 +184,38 @@ impl WindowHandle {
         // Always feed `WindowMonitor` so `AttemptReducer` and `HostSpanHandle` drain cleanly.
         core.monitor.observe(event);
 
+        // Keep `LiveBarRing` 1:1 with `WindowMonitor` on every accepted `Drawn` frame (including
+        // self-draws and the triggering breach on `ArmedTrigger -> Frozen`). `drawn_gen` is passive.
+        if is_drawn && !was_frozen {
+            if let Some(sample) = core.monitor.latest_frame().copied() {
+                core.live_ring.push(LiveBar::from_sample(&sample));
+                let budget_ms = dur_ms(core.config.work_budget) as f32;
+                let latest_p995 = core.monitor.snapshot(at).latency().quantile(Quantile::P995).map(|b| dur_ms(b.lower) as f32);
+                let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
+                step_ceil(&mut core.ceil_state, CeilEvent::Sample { raw_rung, now: at });
+                self.bump_drawn_gen();
+            }
+        } else if was_frozen {
+            step_ceil(&mut core.ceil_state, CeilEvent::Frozen);
+        }
+
+        let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
         if core.self_draw == SelfDraw::IgnoreNextUnprompted {
-            core.self_draw = SelfDraw::Normal;
-            if !has_input {
+            if is_drawn {
+                core.self_draw = SelfDraw::Normal;
+                if !has_input && !just_froze {
+                    return;
+                }
+            } else if !has_input {
                 return;
             }
         }
 
         core.raw_gen = core.raw_gen.wrapping_add(1);
-
-        if is_drawn && !was_frozen {
-            // Includes the exact triggering breach frame on `ArmedTrigger -> Frozen`.
-            if let Some(sample) = core.monitor.latest_frame().copied() {
-                core.live_ring.push(LiveBar::from_sample(&sample));
-                let budget_ms = dur_ms(core.config.work_budget) as f32;
-                let latest_p995 = core
-                    .monitor
-                    .snapshot(at)
-                    .latency()
-                    .quantile(Quantile::P995)
-                    .map(|b| dur_ms(b.lower) as f32);
-                let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
-                let _ = step_ceil(&mut core.ceil_state, CeilEvent::Sample { raw_rung, now: at });
-                self.bump_drawn_gen();
-            }
-        } else if was_frozen {
-            let _ = step_ceil(&mut core.ceil_state, CeilEvent::Frozen);
-        }
     }
 
-    /// Paints a live frame chart into Rune's recycled [`Shape`] buffer without panicking on
-    /// re-entrant borrow.
+    /// Paints a live frame chart into Rune's recycled [`Shape`] buffer. On an unexpected
+    /// re-entrant borrow (`try_borrow` fails), returns the empty cleared buffer without panicking.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_live_chart(
         &self,
@@ -486,7 +487,7 @@ pub fn apply_control(app: &mut App, control: Control) {
         if matches!(control, Control::Clear) {
             core.live_ring.clear();
             let base_ceil = base_ceil_for_budget(dur_ms(core.config.work_budget) as f32);
-            let _ = step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil });
+            step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil });
             slot.handle.bump_drawn_gen();
         }
         core.monitor.snapshot(now).capture()
