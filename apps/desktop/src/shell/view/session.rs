@@ -42,8 +42,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
     // when the region is reused or held.
     let content_w = session_view::TimelineHost::content_width(s);
     session_view::style::set_content_w(content_w);
-    // Evaluate `toggle_in_strip` outside `timeline-fade` so dragging side/split/bottom panel
-    // resize handles (which mutate `panels::SIDE`) never invalidates the session timeline or header.
+    // Evaluate `toggle_in_strip` outside `timeline-fade` so panel-resize mutations to
+    // `panels::SIDE` do not invalidate the timeline or header while `toggle_in_strip` and
+    // `content_w` are unchanged.
     let toggle_in_strip = with_header && crate::panels::view::toggle_in_strip(s);
     let displayed = s.displayed_session(id);
     let timeline = match displayed {

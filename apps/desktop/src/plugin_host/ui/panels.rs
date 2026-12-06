@@ -310,64 +310,98 @@ fn props(app: &App, panel: &Panel, session: &str, tab: &str, active: bool, place
     ])
 }
 
-/// Upper bound on cached per-surface drag-held panel sizes.
+/// Coarse 32 px floor-bucket step for active divider drags (`512` is an exact multiple of 32).
+/// Terminal cols/rows and container breakpoints update live per 32 px span, snapping exact on `Phase::Up`.
+const RESIZE_BUCKET_PX: i64 = 32;
 const MAX_DRAG_SIZES: usize = 128;
 
+fn quantize_resize_px(v: i64) -> i64 {
+    if v <= 0 { 0 } else { (v / RESIZE_BUCKET_PX * RESIZE_BUCKET_PX).max(1) }
+}
+
+fn quantize_resize_f32(v: f32) -> i64 {
+    if !v.is_finite() || v <= 0.0 { 0 } else { quantize_resize_px(v.floor() as i64) }
+}
+
 fn is_sidebar_dragging(app: &App) -> bool {
-    let dragging = matches!(
-        rune::Tracked::untracked(&app.gestures.sidebar_drag),
-        crate::view::sidebar::Resize::Dragging(_)
-    );
-    if dragging {
-        let _ = &*app.gestures.sidebar_drag;
-    }
+    let dragging = matches!(rune::Tracked::untracked(&app.gestures.sidebar_drag), crate::view::sidebar::Resize::Dragging(_));
+    if dragging { let _ = &*app.gestures.sidebar_drag; }
     dragging
 }
 
-fn resolve_drag_size(
-    cache: &std::cell::RefCell<std::collections::HashMap<String, (i64, i64)>>,
-    surface: &str,
-    exact: (i64, i64),
-    resize_w: bool,
-    resize_h: bool,
-) -> (i64, i64) {
+fn store_drag_size(cache: &std::cell::RefCell<std::collections::HashMap<String, (i64, i64)>>, key: &str, value: (i64, i64)) {
+    let mut map = cache.borrow_mut();
+    if map.len() >= MAX_DRAG_SIZES && !map.contains_key(key) { map.clear(); }
+    map.insert(key.to_owned(), value);
+}
+
+fn resolve_drag_axis(prev: Option<i64>, exact: i64, resizing: bool) -> i64 {
+    if !resizing { return exact; }
+    let q_exact = quantize_resize_px(exact);
+    prev.filter(|&p| quantize_resize_px(p) == q_exact).unwrap_or(q_exact)
+}
+
+fn resolve_drag_size(cache: &std::cell::RefCell<std::collections::HashMap<String, (i64, i64)>>, surface: &str, exact: (i64, i64), resize_w: bool, resize_h: bool, compact: bool) -> (i64, i64) {
     let prev = cache.borrow().get(surface).copied();
-    let resolved = match prev {
-        Some((pw, ph)) => (if resize_w { pw } else { exact.0 }, if resize_h { ph } else { exact.1 }),
-        None => exact,
-    };
-    if prev != Some(resolved) {
-        let mut map = cache.borrow_mut();
-        if map.len() >= MAX_DRAG_SIZES && !map.contains_key(surface) {
-            map.clear();
-        }
-        map.insert(surface.to_owned(), resolved);
+    if compact {
+        if prev.is_some() { cache.borrow_mut().remove(surface); }
+        return exact;
     }
+    let resolved = (resolve_drag_axis(prev.map(|(w, _)| w), exact.0, resize_w), resolve_drag_axis(prev.map(|(_, h)| h), exact.1, resize_h));
+    if prev != Some(resolved) { store_drag_size(cache, surface, resolved); }
     resolved
 }
 
-/// Holds a panel's last rendered `width` (bit-exact `f32`) across active horizontal divider drags
-/// so flex subtrees reflow via Taffy at 165 Hz without re-entering JS; commits exact width on `Phase::Up`.
+/// Buckets a panel's `width` to `RESIZE_BUCKET_PX` across active horizontal divider drags (holding
+/// the pre-drag width within its starting 32 px bucket to avoid `Down`/cancel churn), committing
+/// bit-exact `f32` width when idle / on `Phase::Up`.
 pub(crate) fn held_pane_width(app: &App, key: &str, width: f32, is_bottom: bool) -> f32 {
     let side = app.kernel.slots.get(&crate::panels::SIDE);
     let resize_w = is_sidebar_dragging(app) || (!is_bottom && side.chat_resize.dragging());
     let plugins = rune::Tracked::untracked(&app.plugins);
-    let (bits, _) = resolve_drag_size(&plugins.panel_drag_sizes, key, (i64::from(width.to_bits()), 0), resize_w, false);
-    f32::from_bits(bits as u32)
+    let prev = plugins.panel_drag_sizes.borrow().get(key).map(|&(b, _)| b);
+    let resolved = if !resize_w {
+        width
+    } else {
+        let q_exact = quantize_resize_f32(width);
+        match prev.map(|b| f32::from_bits(b as u32)) {
+            Some(h) if quantize_resize_f32(h) == q_exact => h,
+            _ => q_exact as f32,
+        }
+    };
+    let bits = i64::from(resolved.to_bits());
+    if prev != Some(bits) {
+        store_drag_size(&plugins.panel_drag_sizes, key, (bits, 0));
+    }
+    resolved
 }
 
-/// `app.side_width(laid_w)` held at its last idle value while a horizontal divider drag is active
-/// so `Dep::SideWidth` / `Layout.SideWidth()` never re-render plugin surfaces mid-drag, snapping exact on `Phase::Up`.
+/// `app.side_width(laid_w)` quantized to `RESIZE_BUCKET_PX` while a horizontal divider drag is
+/// active (holding the starting idle width within its initial 32 px bucket and bypassing/clearing
+/// while compact so compact-to-full promotion emits the promoted width), snapping exact on `Phase::Up`.
 pub(crate) fn side_width_for_plugin(app: &App) -> f32 {
     let side = app.kernel.slots.get(&crate::panels::SIDE);
-    let resizing = side.chat_resize.dragging() || is_sidebar_dragging(app);
+    let exact = app.side_width(side.laid_w.get());
     let plugins = rune::Tracked::untracked(&app.plugins);
-    if resizing && let Some(held) = plugins.drag_side_width.get() {
+    let is_compact = crate::panels::width::side_bar_hidden(app);
+    if is_compact {
+        plugins.drag_side_width.set(None);
+        return exact;
+    }
+    let resizing = side.chat_resize.dragging() || is_sidebar_dragging(app);
+    if !resizing {
+        plugins.drag_side_width.set(Some(exact));
+        return exact;
+    }
+    let q_exact = quantize_resize_f32(exact);
+    if let Some(held) = plugins.drag_side_width.get()
+        && quantize_resize_f32(held) == q_exact
+    {
         return held;
     }
-    let exact = app.side_width(side.laid_w.get());
-    plugins.drag_side_width.set(Some(exact));
-    exact
+    let q = q_exact as f32;
+    plugins.drag_side_width.set(Some(q));
+    q
 }
 
 /// Returns `(resizing_width, resizing_height)` for `pane`.
@@ -413,13 +447,6 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     let instance = instance_opt.unwrap_or("");
     let suffix = if ctx.mobile { ":mobile" } else { "" };
     let surface = format!("panel:{spec_id}:{}:{instance}{suffix}", ctx.session_id);
-    let (resize_w, resize_h) = active_resize_axes(app, ctx.pane, ctx.mobile);
-    let exact = (ctx.pane_size.0.round() as i64, ctx.pane_size.1.round() as i64);
-    let (w_px, h_px) = resolve_drag_size(&plugins.panel_drag_sizes, &surface, exact, resize_w, resize_h);
-    let active_panel_w = if resize_w { w_px as f32 } else { ctx.pane_size.0 };
-    let _restore_scale = RestoreScale(&plugins.panel_scale, plugins.panel_scale.replace(ctx.env_scale));
-    let _restore_width = RestoreWidth(&plugins.panel_width, plugins.panel_width.replace(active_panel_w));
-    let directory = app.session(ctx.session_id).map_or("", |s| s.directory.as_str());
     let compact = if !ctx.mobile {
         let tab_key = crate::panels::panel_key(ctx.plugin, &ctx.tab.id);
         let root = app.panel_root(ctx.session_id);
@@ -428,6 +455,13 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     } else {
         false
     };
+    let (resize_w, resize_h) = active_resize_axes(app, ctx.pane, ctx.mobile);
+    let exact = (ctx.pane_size.0.round() as i64, ctx.pane_size.1.round() as i64);
+    let (w_px, h_px) = resolve_drag_size(&plugins.panel_drag_sizes, &surface, exact, resize_w, resize_h, compact);
+    let active_panel_w = if !compact && resize_w { w_px as f32 } else { ctx.pane_size.0 };
+    let _restore_scale = RestoreScale(&plugins.panel_scale, plugins.panel_scale.replace(ctx.env_scale));
+    let _restore_width = RestoreWidth(&plugins.panel_width, plugins.panel_width.replace(active_panel_w));
+    let directory = app.session(ctx.session_id).map_or("", |s| s.directory.as_str());
     // The nested view it opened in the More drawer (`Layout:OpenDrawerView`).
     let more = &app.layout.narrow.more;
     let nested_data = ctx
