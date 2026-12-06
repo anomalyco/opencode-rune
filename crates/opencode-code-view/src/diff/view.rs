@@ -264,9 +264,9 @@ fn diff_is_ascii(st: &DiffDocState) -> bool {
     true
 }
 
-pub(super) fn view_w(st: &DiffDocState, sticky_x: bool) -> Option<f32> {
+pub(super) fn view_w(st: &DiffDocState) -> Option<f32> {
     let w = st.view_width();
-    (sticky_x && w > 0.0 && !st.wraps()).then_some(w)
+    (w > 0.0 && !st.wraps()).then_some(w)
 }
 
 /// Pierre's gutter: one number column, in unified mode as in each half of a split row.
@@ -421,7 +421,7 @@ impl<S: 'static> Inner<S> {
                         file.additions(),
                         file.deletions(),
                         st.collapsed(fu),
-                        view_w(st, self.sticky_x).map(f32::to_bits),
+                        (view_w(st).map(f32::to_bits), self.sticky_x),
                     ),
                     || self.file_header(s, st, fu, false),
                 )
@@ -440,7 +440,7 @@ impl<S: 'static> Inner<S> {
                         file.status,
                         &file.old_mode,
                         &file.new_mode,
-                        view_w(st, self.sticky_x).map(f32::to_bits),
+                        (view_w(st).map(f32::to_bits), self.sticky_x),
                     ),
                     || super::chrome::note_row(&self.look, st, fu, self.sticky_x),
                 )
@@ -457,7 +457,7 @@ impl<S: 'static> Inner<S> {
                         gu == 0,
                         gu == st.files()[fu].hunks.len(),
                         st.has_full_text(fu) || self.d.on_fetch_text.is_some(),
-                        view_w(st, self.sticky_x).map(f32::to_bits),
+                        (view_w(st).map(f32::to_bits), self.sticky_x),
                     ),
                     || self.gap_row(st, fu, gu),
                 )
@@ -585,9 +585,13 @@ impl<S: 'static> Inner<S> {
             .self_stretch()
             .items_stretch()
             .child(self.number_cell(st, i, f, n, side, c.kind, selected, digits).key("nn"));
-        // Unwrapped and overflowing horizontally, the numbers hold to the left edge over scrolling code.
-        if self.sticky_x {
-            gutter = gutter.fill(fill(&self.look, c.kind, selected)).sticky_left(0.0);
+        // Keep the opaque fill on all unwrapped gutters so row hover never flips across resize;
+        // only attach `sticky_left(0.0)` when horizontal scrolling can actually occur.
+        if !st.wraps() {
+            gutter = gutter.fill(fill(&self.look, c.kind, selected));
+            if self.sticky_x {
+                gutter = gutter.sticky_left(0.0);
+            }
         }
         let line = row()
             .w_full()

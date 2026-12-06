@@ -176,7 +176,7 @@ impl InlineSwap {
             next.used = tick;
 
             let mut suffix_mode = false;
-            if !next.seen || self.reduced {
+            if !next.seen {
                 next.seen = true;
                 next.base = self.text.clone();
                 next.added.clear();
@@ -233,18 +233,12 @@ impl InlineSwap {
             out
         });
 
-        let in_rest = if self.reduced {
-            Anim::INSTANT
-        } else if is_suffix_anim {
+        let in_rest = if is_suffix_anim {
             Anim::from(Curve::tween(SUFFIX_IN, Easing::EASE_OUT))
         } else {
             Anim::from(Curve::tween(SWAP_IN, Easing::EASE_OUT))
         };
-        let out_rest = if self.reduced {
-            Anim::INSTANT
-        } else {
-            Anim::from(Curve::tween(SWAP_OUT, Easing::EXIT))
-        };
+        let out_rest = Anim::from(Curve::tween(SWAP_OUT, Easing::EXIT));
 
         let base_w = measure(&base);
         let added_w = measure(&added);

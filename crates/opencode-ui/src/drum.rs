@@ -212,7 +212,7 @@ impl<'a> Drum<'a> {
             let mut next = (*previous).clone();
             next.used = tick;
 
-            if !next.seen || self.reduced {
+            if !next.seen {
                 next.seen = true;
                 next.target = 0;
                 next.base = 0;
@@ -245,9 +245,7 @@ impl<'a> Drum<'a> {
             out
         });
 
-        let reel_anim = if self.reduced {
-            Anim::INSTANT
-        } else if self.delay > 0.0 {
+        let reel_anim = if self.delay > 0.0 {
             Anim::from(ROLL).delay(self.delay)
         } else {
             Anim::from(ROLL)

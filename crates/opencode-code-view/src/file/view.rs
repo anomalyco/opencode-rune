@@ -225,9 +225,13 @@ fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: 
         .justify_end()
         .items_start()
         .child(text(n.to_string()).font(l.mono).color(num_color));
-    // Unwrapped and overflowing horizontally, the numbers hold to the left edge over scrolling code.
-    if sticky_x {
-        gutter = gutter.fill(fill).sticky_left(0.0);
+    // Keep the opaque fill on all unwrapped gutters so row hover never flips across resize;
+    // only attach `sticky_left(0.0)` when horizontal scrolling can actually occur.
+    if !st.wrap() {
+        gutter = gutter.fill(fill);
+        if sticky_x {
+            gutter = gutter.sticky_left(0.0);
+        }
     }
     gutter
 }

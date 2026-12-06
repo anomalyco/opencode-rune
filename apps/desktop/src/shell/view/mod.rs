@@ -492,7 +492,6 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 .h_full()
                 .pt(right_top)
                 .pb(right_foot)
-                .paint_contained_self()
                 .children(right.elements)
         }));
     // One unconditional shape whether `window.right` / `window.bottom` hold anything or not: a
@@ -503,7 +502,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(p.bg_deep)
         .child(body)
-        .children((!bottom.elements.is_empty()).then(|| col().key("plugin-window-bottom").w_full().paint_contained_self().children(bottom.elements)))
+        .children((!bottom.elements.is_empty()).then(|| col().key("plugin-window-bottom").w_full().children(bottom.elements)))
         .children(touch_bar)
         .pb(foot_clear);
     // The web app's `#root` is `p-px` (`packages/app/index.html`; Desktop's renderer isn't): the

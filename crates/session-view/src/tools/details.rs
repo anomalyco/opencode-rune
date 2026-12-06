@@ -575,7 +575,8 @@ fn build_lines<S: TimelineHost>(
     let (vrows, max_cols) = expand_visual_rows(raw, layout.lead_glyph);
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * max_cols as f32 + CODE_PR);
-    let layout = LineLayout { sticky_gutter: min_w - layout.dialog_w > 0.5, ..layout };
+    let ascii = raw.len() <= 65_536 && raw.is_ascii();
+    let layout = LineLayout { sticky_gutter: !ascii || min_w - layout.dialog_w > 0.5, ..layout };
     let list = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
 
     if vrows.len() <= VIRTUAL_LINES {
@@ -625,7 +626,8 @@ fn build_oversized_preview(p: &Pal, first: &str, last: &str, layout: LineLayout)
     }
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * c1.max(c2).max(1) as f32 + CODE_PR);
-    let layout = LineLayout { sticky_gutter: min_w - layout.dialog_w > 0.5, ..layout };
+    let ascii = first.len() + last.len() <= 65_536 && first.is_ascii() && last.is_ascii();
+    let layout = LineLayout { sticky_gutter: !ascii || min_w - layout.dialog_w > 0.5, ..layout };
     let mut rows = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
     let mut idx = 0usize;
     for r in first_rows {

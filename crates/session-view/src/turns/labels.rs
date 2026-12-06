@@ -135,10 +135,11 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
             // Settled (!live) or reduced-motion groups render plain text instead of `RollingText`
             // so their digits carry no `advance_in` or per-digit `clip_fade_linear` layers and
             // stay `PaintKeep`-reusable across idle frames.
+            let num_key = format!("odo-{group_key}-{}", c.id);
             let num = if !animate {
-                text(num_str.to_owned()).key("n").font(UI.features("'tnum' 1")).color(p.text)
+                text(num_str.to_owned()).key(num_key).font(UI.features("'tnum' 1")).color(p.text).transition(Transition::none())
             } else {
-                crate::odometer::odometer(format!("odo-{group_key}-{}", c.id), num_str.to_owned(), count as f64, UI, p.text)
+                crate::odometer::odometer(num_key, num_str.to_owned(), count as f64, UI, p.text)
             };
             (Some(num), &c.text[num_end..])
         } else {
@@ -160,10 +161,11 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
         r = r.child(num);
     }
     if !noun_text.is_empty() {
+        let noun_key = format!("noun-{group_key}-{}", c.id);
         let noun = if !animate {
-            text(noun_text.to_owned()).key("noun").font(UI).color(p.text)
+            text(noun_text.to_owned()).key(noun_key).font(UI).color(p.text).transition(Transition::none())
         } else {
-            InlineSwap::new(format!("noun-{group_key}-{}", c.id), noun_text, UI, p.text)
+            InlineSwap::new(noun_key, noun_text, UI, p.text)
                 .extend(true)
                 .build()
         };
@@ -358,10 +360,11 @@ pub(super) fn used_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, l: &Label, 
     let animate = live && s.smooth_timeline();
     let words = |key: &'static str, words: &str| (!words.is_empty()).then(|| text(words.to_owned()).key(key).font(UI).color(p.muted));
     let count = |n: usize| {
+        let count_key = format!("odo-{key}-count");
         if !animate {
-            text(n.to_string()).key("count").font(UI.features("'tnum' 1")).color(p.text)
+            text(n.to_string()).key(count_key).font(UI.features("'tnum' 1")).color(p.text).transition(Transition::none())
         } else {
-            crate::odometer::odometer(format!("odo-{key}-count"), n.to_string(), n as f64, UI, p.text)
+            crate::odometer::odometer(count_key, n.to_string(), n as f64, UI, p.text)
         }
     };
     row().key("words").gap(4.0).center_y().shrink().min_w(0.0)
