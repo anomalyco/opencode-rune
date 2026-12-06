@@ -490,14 +490,15 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
     let mut end = row().key("end").gap(6.0).center_y();
     match e.status {
         InboxStatus::Ready => {}
-        InboxStatus::Working => end = end.child(activity_ring(p)),
+        InboxStatus::Working => end = end.child(session_view::style::session_busy(p)),
         status => {
-            let fill = match status {
-                InboxStatus::Approval | InboxStatus::Input => p.warning,
-                InboxStatus::Failed => p.danger,
-                _ => p.bg_accent,
+            use session_view::style::{DOT, Dot, status_dot};
+            let dot = match status {
+                InboxStatus::Approval | InboxStatus::Input => Dot::Attention,
+                InboxStatus::Failed => Dot::Failed,
+                _ => Dot::Unread,
             };
-            end = end.child(el().key("dot").size(7.0, 7.0).radius(3.5).fill(fill));
+            end = end.child(el().key("dot").child(status_dot(p, dot, DOT)));
         }
     }
     let key = e.key();

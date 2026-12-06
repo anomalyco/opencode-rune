@@ -6,8 +6,8 @@
 //! - The first flyout waits 100 ms of the pointer on a row; while one is open, and for 300 ms
 //!   after the pointer leaves it, the next opens at once.
 //! - A safe triangle, from the pointer's last point on the flyout's row to the flyout's near
-//!   corners, keeps the flyout while the pointer crosses other rows on its way in. Resting on a
-//!   row inside it for 300 ms hands over to that row, as on macOS.
+//!   corners, keeps the flyout while the pointer crosses other rows on its way in. Stopping on a
+//!   row inside it (no more progress toward the flyout) for 180 ms hands over to that row.
 //! - A wheel scroll lights the row it brings under the pointer and moves the flyout beside it.
 //! - The keys drive it too: the flyout opens beside the row the dialog opens on, and follows the
 //!   highlight as the arrow keys and typing move it; rows they scroll under a still pointer leave
@@ -311,12 +311,13 @@ pub fn row<S: PickerHost + 'static>(e: El, key: &str) -> El {
 }
 
 /// The model list's scroll: where it draws, and a wheel scroll lighting the rows it brings under
-/// the pointer. The list moving (Desktop's window `resize`) closes the flyout, which was placed
-/// beside its row.
+/// the pointer. The list moving or changing width (Desktop's window `resize`) closes the
+/// flyout, which was placed beside its row; the list only growing or shrinking at its foot (results
+/// landing, a sub-point settle) leaves it, since the flyout hangs from its row and follows it.
 pub fn scroll<S: PickerHost + 'static>(e: El) -> El {
     e.on_drawn_layout_tx(|s: &mut S, r, tx: &mut Tx| {
         let was = s.pickers_mut().hover.list.replace(r);
-        if was.is_some_and(|w| w != r) {
+        if was.is_some_and(|w| moved(w, r)) {
             s.model_flyout_dismissed(tx);
         }
     })
@@ -324,6 +325,11 @@ pub fn scroll<S: PickerHost + 'static>(e: El) -> El {
         s.model_list_wheeled(tx);
         false
     })
+}
+
+/// Whether the list moved or changed width by a point or more (its height alone doesn't count).
+fn moved(was: Rect, now: Rect) -> bool {
+    (was[0] - now[0]).abs() >= 1.0 || (was[1] - now[1]).abs() >= 1.0 || (was[2] - now[2]).abs() >= 1.0
 }
 
 /// The flyout: where it draws, and the pointer reaching it.

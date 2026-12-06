@@ -9,6 +9,7 @@ use crate::popup::{self, Item, Menu, MenuButton as _};
 use crate::session_menu::{Spot, Target, preferences};
 use crate::tabs::pins::{self, HiddenMark, PinColor, PinGroup, PinItem, PinRef};
 use opencode_i18n::t;
+use session_view::style::{DOT, DOT_BADGE, Dot, dot_color, session_busy, status_dot};
 
 /// `sessions-stack` (`packages/ui/src/icons/catalog.ts:393`): Home's glyph in every layout
 /// (`packages/app/src/shell/titlebar/titlebar.tsx:427,438`, `opencode#66594`).
@@ -57,17 +58,13 @@ fn group_square(c: PinColor, dark: bool) -> El {
 }
 
 fn hidden_dot(p: &Pal, mark: HiddenMark, vertical: bool) -> El {
-    let color = match mark {
-        HiddenMark::Attention => p.warning,
-        HiddenMark::Unread => p.accent,
+    let dot = match mark {
+        HiddenMark::Attention => Dot::Attention,
+        HiddenMark::Failed => Dot::Failed,
+        HiddenMark::Unread => Dot::Unread,
     };
     let end = if vertical { 0.0 } else { -3.0 };
-    el().key("group-mark")
-        .pin(None, Some(-3.0), Some(end), None)
-        .size(6.0, 6.0)
-        .radius(3.0)
-        .fill(color)
-        .a11y_hidden()
+    el().key("group-mark").pin(None, Some(-3.0), Some(end), None).child(status_dot(p, dot, DOT_BADGE))
 }
 
 /// Consolidated side tabs: pinned area above, divider, then unpinned open tabs, in their groups
@@ -210,10 +207,11 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let avatar = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints);
     let mark = match d.status {
-        Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0)),
+        Some(TabItemStatus::Busy) => Some(session_busy(p)),
         _ if d.muted => Some(super::pins::muted_mark(p)),
-        Some(TabItemStatus::Attention) => Some(el().key("attention").size(7.0, 7.0).radius(3.5).fill(p.warning).a11y_hidden()),
-        Some(TabItemStatus::Unread | TabItemStatus::Failed) if !d.active => Some(el().key("unread").size(7.0, 7.0).radius(3.5).fill(p.accent).a11y_hidden()),
+        Some(TabItemStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
+        Some(TabItemStatus::Unread) if !d.active => Some(status_dot(p, Dot::Unread, DOT)),
+        Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
         _ => None,
     };
     let ink = if d.active || d.status.is_some() { p.text } else { p.muted };
@@ -261,18 +259,19 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let avatar = if d.status == Some(TabItemStatus::Busy) && !show_hints {
-        session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0)
+        session_busy(p)
     } else {
         crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints)
     };
     let dot = match d.status {
-        Some(TabItemStatus::Attention) => Some(p.warning),
-        Some(TabItemStatus::Unread | TabItemStatus::Failed) if !d.active && !d.muted => Some(p.accent),
+        Some(TabItemStatus::Attention) => Some(Dot::Attention),
+        Some(TabItemStatus::Unread) if !d.active && !d.muted => Some(Dot::Unread),
+        Some(TabItemStatus::Failed) if !d.active && !d.muted => Some(Dot::Failed),
         _ => None,
     };
     let mut lead = el().size(16.0, 16.0).center().child(avatar);
-    if let Some(color) = dot {
-        lead = lead.child(el().key("dot").pin(None, Some(-2.0), Some(-2.0), None).size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden());
+    if let Some(dot) = dot {
+        lead = lead.child(el().key("dot").pin(None, Some(-2.0), Some(-2.0), None).size(DOT_BADGE, DOT_BADGE).radius(DOT_BADGE / 2.0).fill(dot_color(p, dot)).a11y_hidden());
     }
     let pin_click = r.clone();
     let pin_ctx = r.clone();
@@ -305,23 +304,25 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
 /// default ease).
 const CHEVRON: Curve = Curve::tween(0.15, Easing::cubic(0.4, 0.0, 0.2, 1.0));
 
-/// A header's chevron that shows with the pointer over the header's row or with the keyboard's
-/// focus on its toggle (the ancestor keyed `toggle`), fading over 150 ms, and always where the
-/// pointer cannot hover (`pinned-area.tsx:376`, `recent-sessions.tsx:1222-1225`: `opacity-0
-/// transition-[transform,opacity] group-hover/row:opacity-100
-/// group-focus-visible/toggle:opacity-100 [@media(hover:none)]:opacity-100`, opencode#66265).
-/// It turns over the same 150 ms.
+/// A header's chevron. Open, it shows with the pointer over the header's row or with the
+/// keyboard's focus on its toggle (the ancestor keyed `toggle`), fading over 150 ms
+/// (`pinned-area.tsx:376`, opencode#66265). Folded, it stays at rest, turned to point at the
+/// hidden rows, so a folded group reads as one that opens (as a folded tab group's does,
+/// `tab_groups.rs`). It always shows where the pointer cannot hover, and turns over 150 ms.
 pub(super) fn group_chevron(p: &Pal, open: bool, toggle: &str) -> El {
     let chevron = icon(&ic::FILL_TRIANGLE_DOWN, 14.0)
         .color(p.icon_muted)
         .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
         .mirror_in_rtl()
         .rotate_motion(CHEVRON);
-    if session_view::style::hover_none() {
+    if session_view::style::hover_none() || !open {
         return chevron;
     }
     chevron.group_opacity(0.0, 1.0).group_focus_within(toggle.to_owned()).group_motion(CHEVRON, CHEVRON)
 }
+
+/// A folded group's session count, faint after its name (as a folded tab group's, `tab_groups.rs`).
+const COUNT: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0).features("\"tnum\"");
 
 fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
     let open = !pins::state(s).doc.collapsed.get(&g.id).copied().unwrap_or(false);
@@ -335,6 +336,7 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
         .children(mark.map(|m| hidden_dot(p, m, true)));
 
     let label_el = text(g.name.clone()).font(UI_MED).color(p.text).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto);
+    let count = (!open && !g.sessions.is_empty()).then(|| text(g.sessions.len().to_string()).key("count").font(COUNT).color(p.faint));
 
     let toggle_id = g.id.clone();
     let ctx_id = g.id.clone();
@@ -348,7 +350,7 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
     let trigger = row()
         .key(toggle_key.clone())
         .role("button")
-        .label(g.name.clone())
+        .label(if open || g.sessions.is_empty() { g.name.clone() } else { format!("{} ({})", g.name, g.sessions.len()) })
         .expanded(open)
         .grow(1.0)
         .shrink()
@@ -375,6 +377,7 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
         .child(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(6.0).fill(p.hover).group_opacity(0.0, 1.0).a11y_hidden())
         .child(marker)
         .child(label_el)
+        .children(count)
         .child(group_chevron(p, open, &toggle_key));
 
     // The menu button shows with the pointer over the row or with focus on itself
