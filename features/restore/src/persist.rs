@@ -7,18 +7,16 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Range;
 
-use opencode_kit::client::PathAttachment;
-use opencode_kit::model::{Attachment, PromptComment};
+use opencode_kit::servers::TabKey;
 use opencode_kit::servers::key::Route as Page;
-use opencode_kit::servers::{ServerKey, TabKey};
 use opencode_runtime::composer_mode::Mode;
 use opencode_servers::tabs::ClosedTab;
 use serde_json::{Value, json};
 
+use crate::draft_stamp::drafts_stamp;
 use crate::state::{PersistDebounceEffect, PersistDebounceEvent, organize_expanded_sorted};
-use crate::{ContextFile, GLOBAL, Parked, RestoreHost, RestoreRoute, RestoreTab, RestoreVersions, doc, draft_doc, hydrated, parked, undo};
+use crate::{GLOBAL, RestoreHost, RestoreRoute, RestoreTab, RestoreVersions, doc, draft_doc, hydrated, parked, undo};
 
 /// The page as Desktop's last active URL keeps it (`route-storage.ts`): Settings, while open, is
 /// the page (`/settings?tab=`), whatever it was opened over.
@@ -155,274 +153,9 @@ pub(crate) fn note_written(host: &mut dyn RestoreHost) {
     r.written.keys = keys;
     r.written.drafts.extend(drafts);
     r.side_rest_stamp.set(None);
+    r.side_rest_ver.set(None);
+    r.side_deferred.set(false);
     r.drafts_stamp.set(None);
-}
-
-struct HashWriter<'a, H>(&'a mut H);
-
-impl<H: Hasher> std::io::Write for HashWriter<'_, H> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn hash_json<T: serde::Serialize + ?Sized>(v: &T, h: &mut impl Hasher) -> Option<()> {
-    0u8.hash(h);
-    serde_json::to_writer(HashWriter(h), v).ok()
-}
-
-fn hash_draft_tab_key(
-    host: &dyn RestoreHost,
-    key: &str,
-    route: &mut Option<RestoreRoute>,
-    server: &mut Option<ServerKey>,
-    h: &mut impl Hasher,
-) {
-    if let Some(tab_key) = host.tab_key_by_id(key) {
-        match &tab_key {
-            TabKey::Draft(id) => (0u8, id).hash(h),
-            TabKey::Session { server: s, session_id } => (1u8, s, session_id).hash(h),
-        }
-        return;
-    }
-    if key.starts_with("draft_") {
-        (0u8, key).hash(h);
-        return;
-    }
-    let r = route.get_or_insert_with(|| host.route());
-    let srv = match r {
-        RestoreRoute::Session { server: s, id } if id == key => s,
-        _ => server.get_or_insert_with(|| host.current_server()),
-    };
-    (1u8, srv, key).hash(h);
-}
-
-struct DraftEntry<'a, P, Q> {
-    key: &'a str,
-    text: &'a str,
-    shell: bool,
-    has_rich: bool,
-    caret: Option<usize>,
-    pills: P,
-    files: &'a [Attachment],
-    paths: &'a [PathAttachment],
-    context: &'a [ContextFile],
-    quotes: Q,
-    blobs: &'a draft_doc::Blobs,
-    pending: Option<&'a Vec<Value>>,
-}
-
-struct DraftStampAcc {
-    count: usize,
-    sum_a: u64,
-    sum_b: u64,
-    xor_a: u64,
-    xor_b: u64,
-    route: Option<RestoreRoute>,
-    server: Option<ServerKey>,
-}
-
-impl DraftStampAcc {
-    fn new() -> Self {
-        Self { count: 0, sum_a: 0, sum_b: 0, xor_a: 0, xor_b: 0, route: None, server: None }
-    }
-
-    /// Feeds one canonical draft entry matching `draft_doc::encode` identically whether live in
-    /// the composer (`shown`) or parked. Returns `None` on a `serde_json` write error to force a
-    /// full `sync_all_drafts` fallback.
-    fn push<'a, 'p, 'q, P, Q>(&mut self, host: &dyn RestoreHost, entry: DraftEntry<'a, P, Q>) -> Option<()>
-    where
-        P: Iterator<Item = (Range<usize>, &'p str)>,
-        Q: Iterator<Item = &'q PromptComment>,
-    {
-        let pending_slice = entry.pending.map_or(&[][..], Vec::as_slice);
-        let has_pending = !pending_slice.is_empty();
-        if !entry.has_rich && !has_pending && !entry.shell && entry.text.trim().is_empty() {
-            return Some(());
-        }
-        let mut eh = DefaultHasher::new();
-        hash_draft_tab_key(host, entry.key, &mut self.route, &mut self.server, &mut eh);
-        entry.text.hash(&mut eh);
-        entry.shell.hash(&mut eh);
-        let rich_or_pending = entry.has_rich || has_pending;
-        rich_or_pending.hash(&mut eh);
-        if rich_or_pending {
-            if entry.has_rich {
-                entry.caret.filter(|&c| c != entry.text.len()).hash(&mut eh);
-                let mut pill_count = 0usize;
-                for (r, id) in entry.pills {
-                    pill_count += 1;
-                    (r.start, r.end, id).hash(&mut eh);
-                }
-                pill_count.hash(&mut eh);
-                entry.paths.len().hash(&mut eh);
-                for p in entry.paths {
-                    hash_json(p, &mut eh)?;
-                }
-                entry.context.len().hash(&mut eh);
-                for c in entry.context {
-                    let ContextFile { path, start, end } = c;
-                    (path, start, end).hash(&mut eh);
-                }
-                let mut quote_count = 0usize;
-                for q in entry.quotes {
-                    quote_count += 1;
-                    hash_json(q, &mut eh)?;
-                }
-                quote_count.hash(&mut eh);
-                let mut file_count = 0usize;
-                for f in entry.files {
-                    let Attachment { mime, name, bytes, media } = f;
-                    match (media, entry.blobs.id(bytes)) {
-                        (Some(media), _) => {
-                            file_count += 1;
-                            (1u8, name, mime, media).hash(&mut eh);
-                        }
-                        (None, Some(id)) => {
-                            file_count += 1;
-                            (2u8, name, mime, bytes.len(), id).hash(&mut eh);
-                        }
-                        (None, None) => {}
-                    }
-                }
-                file_count.hash(&mut eh);
-            } else {
-                // Matches `draft_doc::encode`'s `rich.unwrap_or_default()` when only pending blobs exist.
-                (Option::<usize>::None, 0usize, 0usize, 0usize, 0usize, 0usize).hash(&mut eh);
-            }
-            pending_slice.len().hash(&mut eh);
-            for v in pending_slice {
-                hash_json(v, &mut eh)?;
-            }
-        }
-        let a = eh.finish();
-        1u8.hash(&mut eh);
-        let b = eh.finish();
-        self.count += 1;
-        self.sum_a = self.sum_a.wrapping_add(a);
-        self.sum_b = self.sum_b.wrapping_add(b);
-        self.xor_a ^= a;
-        self.xor_b ^= b;
-        Some(())
-    }
-
-    fn finish(self) -> (u64, u64) {
-        let mut out = DefaultHasher::new();
-        (self.count, self.sum_a, self.sum_b, self.xor_a, self.xor_b).hash(&mut out);
-        let lo = out.finish();
-        1u8.hash(&mut out);
-        let hi = out.finish();
-        (lo, hi)
-    }
-}
-
-/// Deterministic 128-bit stamp over every input to [`drafts_now`] (`r.drafts`, `r.parked`,
-/// `r.blobs` pending + resolved ids, `parked_composer_modes`, active composer/`shown`, and each
-/// non-empty draft's resolved [`draft_tab_key`]). Canonical across park/unpark swaps so route
-/// switches and unrelated `RESTORE` bumps skip `sync_all_drafts` without missing any change.
-fn drafts_stamp(host: &dyn RestoreHost) -> Option<(u64, u64)> {
-    let r = host.restore();
-    let shown = r.shown.as_deref();
-    let parked_modes = host.parked_composer_modes();
-    let is_parked_shell = |k: &str| {
-        parked_modes.iter().rev().find(|(mk, _)| mk.as_str() == k).is_some_and(|(_, m)| *m == Mode::Shell)
-    };
-    let mut acc = DraftStampAcc::new();
-    let mut push_parked = |k: &str, text: &str| -> Option<()> {
-        let (has_rich, caret, pills, files, paths, context, quotes) = match r.parked.get(k) {
-            Some(Parked { pills, caret, files, paths, context, quotes }) => {
-                let rich = !files.is_empty()
-                    || !paths.is_empty()
-                    || !context.is_empty()
-                    || !quotes.is_empty()
-                    || (!text.trim().is_empty()
-                        && (!pills.is_empty() || caret.is_some_and(|c| c != text.len())));
-                (rich, *caret, pills.as_slice(), files.as_slice(), paths.as_slice(), context.as_slice(), quotes.as_slice())
-            }
-            None => (false, None, &[][..], &[][..], &[][..], &[][..], &[][..]),
-        };
-        acc.push(
-            host,
-            DraftEntry {
-                key: k,
-                text,
-                shell: is_parked_shell(k),
-                has_rich,
-                caret,
-                pills: pills.iter().map(|(range, id)| (range.clone(), id.as_str())),
-                files,
-                paths,
-                context,
-                quotes: quotes.iter(),
-                blobs: &r.blobs,
-                pending: r.blobs.pending_for(k),
-            },
-        )
-    };
-    for (k, text) in &r.drafts {
-        if shown != Some(k.as_str()) {
-            push_parked(k, text)?;
-        }
-    }
-    for k in r.parked.keys() {
-        if shown != Some(k.as_str()) && !r.drafts.contains_key(k) {
-            push_parked(k, "")?;
-        }
-    }
-    for k in r.blobs_pending() {
-        if shown != Some(k.as_str()) && !r.drafts.contains_key(k) && !r.parked.contains_key(k) {
-            push_parked(k, "")?;
-        }
-    }
-    for (i, (k, _)) in parked_modes.iter().enumerate() {
-        if shown != Some(k.as_str())
-            && !r.drafts.contains_key(k)
-            && !r.parked.contains_key(k)
-            && r.blobs.pending_for(k).is_none()
-            && !parked_modes[..i].iter().any(|(pk, _)| pk == k)
-        {
-            push_parked(k, "")?;
-        }
-    }
-    if let Some(k) = shown {
-        let composer = host.composer();
-        let text = composer.text.as_str();
-        let shell = host.composer_mode() == Mode::Shell;
-        let caret = composer.range().1.min(text.len());
-        let files = host.attach_files();
-        let paths = host.attach_paths();
-        let context = host.attach_context();
-        let has_quotes = host.quote_any();
-        let has_rich = !files.is_empty()
-            || !paths.is_empty()
-            || !context.is_empty()
-            || has_quotes
-            || (!text.trim().is_empty() && (composer.pills().next().is_some() || caret != text.len()));
-        let quotes = if has_quotes { host.quote_comments() } else { Vec::new() };
-        acc.push(
-            host,
-            DraftEntry {
-                key: k,
-                text,
-                shell,
-                has_rich,
-                caret: Some(caret),
-                pills: composer.pills(),
-                files,
-                paths,
-                context,
-                quotes: quotes.into_iter(),
-                blobs: &r.blobs,
-                pending: r.blobs.pending_for(k),
-            },
-        )?;
-    }
-    Some(acc.finish())
 }
 
 /// The document draft `key`'s words are kept in (none in a window without an id, which keeps
@@ -584,9 +317,10 @@ fn sync_active_draft(host: &mut dyn RestoreHost) {
     }
 }
 
-fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
+fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: bool) {
     let prev = host.restore().versions.get();
-    if prev == Some(v) {
+    let deferred = host.restore().side_deferred.get();
+    if prev == Some(v) && (!deferred || (!now && host.side_resizing())) {
         return;
     }
     if host.restore().exit_route_ver.get() != Some(v.route) {
@@ -617,35 +351,60 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
     }
     let side_or_hydration = prev.is_none_or(|p| p.side != v.side || p.hydrated != v.hydrated);
     let hot_inputs_changed = prev.is_none_or(|p| p.tabs != v.tabs || p.route != v.route);
-    if side_or_hydration || hot_inputs_changed {
-        let tabs = host.tabs();
-        let route = host.route();
-        let ids = hot_side_ids(&tabs, &route);
-        let hash = hash_hot_ids(&ids);
-        let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
-        if side_or_hydration || hot_changed {
-            let is_hot = |k: &str| ids.binary_search(&k).is_ok();
-            let side = host.side_json_where(&is_hot);
-            save_window_if_changed(host, "side", side);
-            if v.hydrated {
-                // `side_stamp_where(&is_rest)` filters `sessions` by `!is_hot(k)`, so any session
-                // with persisted panel state moving into or out of `hot` alters the kept count and
-                // digest; sessions absent from `sessions` do not affect `to_json_where(&is_rest)`.
-                let is_rest = |k: &str| !is_hot(k);
-                let rest_stamp = host.side_stamp_where(&is_rest);
-                let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
-                let rest_matches = !newly_hydrated
-                    && rest_stamp.is_some()
-                    && host.restore().side_rest_stamp.get() == rest_stamp;
-                if !rest_matches {
-                    let side_rest = host.side_json_where(&is_rest);
-                    save_window_if_changed(host, "side.rest", side_rest);
-                    host.restore().side_rest_stamp.set(rest_stamp);
-                }
-            } else {
-                host.restore().side_rest_stamp.set(None);
+    if deferred || side_or_hydration || hot_inputs_changed {
+        if !now && host.side_resizing() {
+            let r = host.restore();
+            r.side_deferred.set(true);
+            if !v.hydrated || prev.is_none_or(|p| !p.hydrated) {
+                r.side_rest_stamp.set(None);
+                r.side_rest_ver.set(None);
             }
-            host.restore().hot_side_hash.set(Some(hash));
+        } else {
+            let tabs = host.tabs();
+            let route = host.route();
+            let ids = hot_side_ids(&tabs, &route);
+            let hash = hash_hot_ids(&ids);
+            let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
+            if deferred || side_or_hydration || hot_changed {
+                let is_hot = |k: &str| ids.binary_search(&k).is_ok();
+                let side = host.side_json_where(&is_hot);
+                save_window_if_changed(host, "side", side);
+                if v.hydrated {
+                    let is_rest = |k: &str| !is_hot(k);
+                    let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
+                    let snap = host.take_side_resize_only(&is_hot);
+                    let resize_only_ok = !newly_hydrated
+                        && !hot_changed
+                        && host.restore().side_rest_stamp.get().is_some()
+                        && snap.zip(host.restore().side_rest_ver.get()).is_some_and(|((cv, cb, all_hot), (pv, pb))| {
+                            all_hot && cv.checked_sub(pv).is_some_and(|dv| cb.checked_sub(pb) == Some(dv))
+                        });
+                    if resize_only_ok {
+                        if let Some((cv, cb, _)) = snap {
+                            host.restore().side_rest_ver.set(Some((cv, cb)));
+                        }
+                    } else {
+                        // `side_stamp_where(&is_rest)` filters `sessions` by `!is_hot(k)`, so any session
+                        // with persisted panel state moving into or out of `hot` alters the kept count and
+                        // digest; sessions absent from `sessions` do not affect `to_json_where(&is_rest)`.
+                        let rest_stamp = host.side_stamp_where(&is_rest);
+                        let rest_matches = !newly_hydrated
+                            && rest_stamp.is_some()
+                            && host.restore().side_rest_stamp.get() == rest_stamp;
+                        if !rest_matches {
+                            let side_rest = host.side_json_where(&is_rest);
+                            save_window_if_changed(host, "side.rest", side_rest);
+                            host.restore().side_rest_stamp.set(rest_stamp);
+                        }
+                        host.restore().side_rest_ver.set(rest_stamp.and(snap.map(|(cv, cb, _)| (cv, cb))));
+                    }
+                } else {
+                    host.restore().side_rest_stamp.set(None);
+                    host.restore().side_rest_ver.set(None);
+                }
+                host.restore().hot_side_hash.set(Some(hash));
+            }
+            host.restore().side_deferred.set(false);
         }
     }
     // `unread_closed` only changes during `restore_ui` / `hydrate_restore`, both of which
@@ -699,48 +458,122 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
     }
     // Re-read after our own `written` writes so recording the stamp via `Cell` settles next poll.
     let after = host.restore_versions();
-    host.restore().versions.set(after);
+    let r = host.restore();
+    r.versions.set(after);
+    r.full_drafts_ver.set(after.map(|a| (a.restore, a.tabs, a.route, a.checkout, a.hydrated)));
 }
 
-/// Called every poll: on any change, hands only the dirty rows to storage (memory now, the
-/// database behind). Callers outside the scheduled tick (`save_on_close`, `save_on_quit`,
-/// visibility hide) run `show_draft` and `hydrate_restore` first; the per-frame schedule already
-/// runs them before `poll_restore`.
-/// Scheduled per-frame persistence tick: debounces rapid version churn (side/sidebar resize drags,
-/// continuous typing, active session streaming) via `PersistDebounce` (1 s settle, 2 s max wait)
-/// while keeping crash-recovery route tracking and draft blob uploads immediate. Hide/close/quit
-/// paths call [`poll_restore`] directly to flush synchronously with zero data loss.
+/// Journals typed composer draft edits and deletions immediately while layout/tab/side rows wait
+/// for [`PersistDebounce`], so a process kill never loses typed words or resurrects deleted text.
+fn flush_drafts_immediate(
+    host: &mut dyn RestoreHost,
+    v: &mut RestoreVersions,
+    persisted: &mut Option<RestoreVersions>,
+) {
+    let Some(mut prev) = *persisted else { return };
+    if prev.hydrated != v.hydrated {
+        return;
+    }
+    let full_key = (v.restore, v.tabs, v.route, v.checkout, v.hydrated);
+    let full_dirty = (prev.restore != v.restore
+        || prev.tabs != v.tabs
+        || prev.route != v.route
+        || prev.checkout != v.checkout)
+        && host.restore().full_drafts_ver.get() != Some(full_key);
+    let active_dirty = prev.composer != v.composer
+        || prev.attach != v.attach
+        || prev.quote != v.quote
+        || prev.add_menu != v.add_menu;
+    if !full_dirty && !active_dirty {
+        return;
+    }
+    let restore_was_clean = prev.restore == v.restore;
+    if full_dirty {
+        let stamp = drafts_stamp(host);
+        if stamp.is_none() || host.restore().drafts_stamp.get() != stamp {
+            sync_all_drafts(host);
+            host.restore().drafts_stamp.set(stamp);
+        }
+    } else {
+        sync_active_draft(host);
+    }
+    if let Some(after) = host.restore_versions() {
+        *v = after;
+    }
+    prev.composer = v.composer;
+    prev.attach = v.attach;
+    prev.quote = v.quote;
+    prev.add_menu = v.add_menu;
+    if restore_was_clean {
+        prev.restore = v.restore;
+    }
+    let r = host.restore();
+    r.full_drafts_ver.set(Some((v.restore, v.tabs, v.route, v.checkout, v.hydrated)));
+    r.versions.set(Some(prev));
+    *persisted = Some(prev);
+}
+
+/// Scheduled per-frame persistence tick: debounces expensive layout/tab/`side`/`side.rest`
+/// serialization via `PersistDebounce` (1 s settle, 2 s max wait) while journaling typed composer
+/// draft edits and deletions, crash-recovery route tracking, and draft blob uploads immediately.
+/// Window hide, close (`save_on_close`), and quit (`save_on_quit`) call [`poll_restore_now`].
 pub fn poll_restore_debounced(host: &mut dyn RestoreHost, now: f64, tx: &mut rune::Tx) {
-    if host.persists() && host.restore().blobs.has_arrived() {
+    let persists = host.persists();
+    let mut polled_blobs = false;
+    if persists && host.restore().blobs.has_arrived() {
         draft_doc::poll_draft_files(host);
+        polled_blobs = true;
     }
     let Some(mut v) = host.restore_versions() else {
         poll_restore(host);
         return;
     };
-    let persisted = host.restore().versions.get();
-    if host.persists() && persisted.is_none_or(|p| p.attach != v.attach || p.restore != v.restore) {
-        draft_doc::poll_draft_files(host);
-        if let Some(next_v) = host.restore_versions() {
-            v = next_v;
-        }
-    }
     if host.restore().exit_route_ver.get() != Some(v.route) {
         let active = host.active_session_id().map(str::to_owned);
         host.set_active_exit_session(active.as_deref());
         host.restore().exit_route_ver.set(Some(v.route));
     }
+    if !persists {
+        let r = host.restore();
+        r.versions.set(Some(v));
+        let mut debounce = r.debounce.get();
+        let _ = debounce.step(PersistDebounceEvent::Flushed);
+        r.debounce.set(debounce);
+        return;
+    }
+    let mut persisted = host.restore().versions.get();
+    if !polled_blobs && persisted.is_none_or(|p| p.attach != v.attach || p.restore != v.restore) {
+        draft_doc::poll_draft_files(host);
+        if let Some(next_v) = host.restore_versions() {
+            v = next_v;
+        }
+    }
+    flush_drafts_immediate(host, &mut v, &mut persisted);
+    let deferred_ready = host.restore().side_deferred.get() && !host.side_resizing();
     let mut debounce = host.restore().debounce.get();
-    let effect = debounce.step(PersistDebounceEvent::Poll { current: v, persisted, now });
+    let effect = debounce.step(PersistDebounceEvent::Poll { current: v, persisted, deferred_ready, now });
     host.restore().debounce.set(debounce);
     match effect {
         PersistDebounceEffect::Skip => {}
         PersistDebounceEffect::WakeAt(at) => tx.wake_at(at),
-        PersistDebounceEffect::FlushNow => poll_restore_versioned(host, v),
+        PersistDebounceEffect::FlushNow => poll_restore_versioned(host, v, false),
     }
 }
 
+/// Immediate persistence check respecting active panel resize drags. Callers outside the
+/// scheduled tick (`save_on_close`, `save_on_quit`, visibility hide) use [`poll_restore_now`]
+/// after running `show_draft` and `hydrate_restore`.
 pub fn poll_restore(host: &mut dyn RestoreHost) {
+    poll_restore_mode(host, false);
+}
+
+/// Like [`poll_restore`], but flushes `side` / `side.rest` unconditionally even while a panel
+/// resize drag is active (used on visibility hide, window close, and app quit).
+pub fn poll_restore_now(host: &mut dyn RestoreHost) {
+    poll_restore_mode(host, true);
+}
+
+fn poll_restore_mode(host: &mut dyn RestoreHost, now: bool) {
     let mut debounce = host.restore().debounce.get();
     let _ = debounce.step(PersistDebounceEvent::Flushed);
     host.restore().debounce.set(debounce);
@@ -748,7 +581,7 @@ pub fn poll_restore(host: &mut dyn RestoreHost) {
         draft_doc::poll_draft_files(host);
     }
     if let Some(v) = host.restore_versions() {
-        poll_restore_versioned(host, v);
+        poll_restore_versioned(host, v, now);
         return;
     }
     let route = host.route();

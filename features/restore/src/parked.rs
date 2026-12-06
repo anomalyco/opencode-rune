@@ -156,8 +156,9 @@ pub fn park_draft(host: &mut dyn RestoreHost, key: String, text: String, parked:
     }
 }
 
-/// Soft cap on in-memory undo-only editors (`Restore::edits`); active unsent drafts are kept,
-/// and closed/empty drafts already persist their undo history to storage (`undo.rs`).
+/// Soft cap on in-memory parked editors (`Restore::edits`); entries for the just-parked key,
+/// active unsent drafts, and currently open tabs (session or draft) are always retained, while
+/// undo-only editors for closed empty tabs are pruned past this threshold.
 const MAX_KEPT_EDITS: usize = 32;
 
 /// Clones `composer` only when it holds text or undo history worth preserving across switches.
@@ -165,17 +166,24 @@ pub(crate) fn snapshot_edit(composer: &TextEdit) -> Option<TextEdit> {
     (!composer.text.is_empty() || composer.history_len() != (0, 0)).then(|| composer.clone())
 }
 
-/// Stores or removes a parked editor and prunes stale undo-only entries past [`MAX_KEPT_EDITS`].
-pub(crate) fn keep_edit(r: &mut crate::Restore, key: String, edit: Option<TextEdit>) {
+/// Stores or removes a parked editor and prunes closed empty-draft undo entries past [`MAX_KEPT_EDITS`].
+pub(crate) fn keep_edit(host: &mut dyn RestoreHost, key: String, edit: Option<TextEdit>) {
     match edit {
         Some(e) => {
-            r.edits.insert(key.clone(), e);
-            if r.edits.len() > MAX_KEPT_EDITS {
-                r.edits.retain(|k, _| k == &key || r.drafts.contains_key(k));
+            let over = {
+                let r = host.restore_mut();
+                r.edits.insert(key.clone(), e);
+                r.edits.len() > MAX_KEPT_EDITS
+            };
+            if over {
+                let open: std::collections::HashSet<String> =
+                    host.tabs().into_iter().map(|t| t.id).collect();
+                let r = host.restore_mut();
+                r.edits.retain(|k, _| k == &key || r.drafts.contains_key(k) || open.contains(k));
             }
         }
         None => {
-            r.edits.remove(&key);
+            host.restore_mut().edits.remove(&key);
         }
     }
 }
@@ -246,7 +254,7 @@ pub fn park_shown_draft(host: &mut dyn RestoreHost) {
     let edit = snapshot_edit(host.composer());
     let (text, parked) = take_composer_draft(host);
     park_draft(host, key.clone(), text, parked);
-    keep_edit(host.restore_mut(), key, edit);
+    keep_edit(host, key, edit);
     let composer = host.composer_mut();
     let focused = composer.focused;
     *composer = TextEdit::new("");

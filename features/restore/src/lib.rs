@@ -14,6 +14,7 @@
 pub mod copies;
 pub mod doc;
 pub mod draft_doc;
+mod draft_stamp;
 pub mod host;
 pub mod parked;
 pub mod persist;
@@ -43,7 +44,7 @@ pub use parked::{
     ContextFile, Parked, composer_holds, composer_parked, draft_has_content, draft_parked, drop_shown_draft,
     land_upload, park_draft, park_shown_draft,
 };
-pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced};
+pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced, poll_restore_now};
 pub use places::{Kept as KeptPlaces, land_place, poll_places, restore_places};
 pub use preview::{Previews, encode as encode_preview, poll_preview, preview_place, stamp as preview_stamp};
 pub use state::{
@@ -369,7 +370,7 @@ pub fn save_on_close(host: &mut dyn RestoreHost) {
     if host.persists() {
         let _ = show_draft(host);
         hydrate_restore(host);
-        poll_restore(host);
+        poll_restore_now(host);
         preview::poll_preview(host, true);
         host.flush_persisted_terminals();
     }
@@ -386,7 +387,7 @@ pub fn save_on_quit(host: &mut dyn RestoreHost) {
     if host.persists() {
         let _ = show_draft(host);
         hydrate_restore(host);
-        poll_restore(host);
+        poll_restore_now(host);
         preview::poll_preview(host, true);
         host.flush_persisted_terminals();
     }
@@ -420,7 +421,7 @@ pub fn show_draft(host: &mut dyn RestoreHost) -> bool {
     let old = host.restore_mut().shown.take();
     if let Some(old) = old {
         parked::park_draft(host, old.clone(), text, parked);
-        parked::keep_edit(host.restore_mut(), old, edit);
+        parked::keep_edit(host, old, edit);
     }
     // Another draft replaces this one: no list or recalled prompt applies to it (`history.reset`).
     host.suggest_drop();

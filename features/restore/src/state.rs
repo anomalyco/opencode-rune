@@ -218,7 +218,7 @@ pub(crate) enum PersistDebounce {
 }
 
 pub(crate) enum PersistDebounceEvent {
-    Poll { current: RestoreVersions, persisted: Option<RestoreVersions>, now: f64 },
+    Poll { current: RestoreVersions, persisted: Option<RestoreVersions>, deferred_ready: bool, now: f64 },
     Flushed,
 }
 
@@ -235,13 +235,15 @@ impl PersistDebounce {
                 *self = Self::Clean;
                 PersistDebounceEffect::Skip
             }
-            (_, PersistDebounceEvent::Poll { current, persisted: Some(prev), .. }) if current == prev => {
+            (_, PersistDebounceEvent::Poll { current, persisted: Some(prev), deferred_ready: false, .. })
+                if current == prev =>
+            {
                 *self = Self::Clean;
                 PersistDebounceEffect::Skip
             }
-            // Initial poll and hydration transitions flush immediately so boot split settles at once.
-            (_, PersistDebounceEvent::Poll { current, persisted, .. })
-                if persisted.is_none_or(|p| p.hydrated != current.hydrated) =>
+            // Initial poll, hydration transitions, and post-drag deferred side flush run immediately.
+            (_, PersistDebounceEvent::Poll { current, persisted, deferred_ready, .. })
+                if deferred_ready || persisted.is_none_or(|p| p.hydrated != current.hydrated) =>
             {
                 *self = Self::Clean;
                 PersistDebounceEffect::FlushNow
@@ -346,11 +348,18 @@ pub struct Restore {
     pub(crate) debounce: Cell<PersistDebounce>,
     /// Last `route` version forwarded to `set_active_exit_session` immediately on route switch.
     pub(crate) exit_route_ver: Cell<Option<u64>>,
+    /// Last `(restore, tabs, route, checkout, hydrated)` tuple checked by immediate draft journaling.
+    pub(crate) full_drafts_ver: Cell<Option<(u64, u64, u64, u64, bool)>>,
     /// Order-independent hash of the last open-tab + routed-session ID set used for `side`/`side.rest`.
     pub(crate) hot_side_hash: Cell<Option<u64>>,
     /// Last verified 128-bit stamp of `side.rest`'s persisted non-hot sessions + `shared_open`
     /// while hydrated (`None` before first hydrated diff or after invalidation).
     pub(crate) side_rest_stamp: Cell<Option<(u64, u64)>>,
+    /// `(side_version, resize_only_bumps)` baseline as of the last verified `side.rest` stamp.
+    pub(crate) side_rest_ver: Cell<Option<(u64, u64)>>,
+    /// `true` when a scheduled poll deferred `side` / `side.rest` persistence during an active
+    /// resize drag, cleared on the first flush after drag end/cancel or on `poll_restore_now`.
+    pub(crate) side_deferred: Cell<bool>,
     /// Last verified 128-bit canonical stamp of all non-empty drafts and their resolved tab keys
     /// (`None` before first full sync, after an active-draft write, or after invalidation).
     pub(crate) drafts_stamp: Cell<Option<(u64, u64)>>,
@@ -388,8 +397,11 @@ impl Restore {
         self.versions.set(None);
         self.debounce.set(PersistDebounce::Clean);
         self.exit_route_ver.set(None);
+        self.full_drafts_ver.set(None);
         self.hot_side_hash.set(None);
         self.side_rest_stamp.set(None);
+        self.side_rest_ver.set(None);
+        self.side_deferred.set(false);
         self.drafts_stamp.set(None);
     }
 
