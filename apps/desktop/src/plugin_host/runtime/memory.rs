@@ -36,6 +36,158 @@ pub fn report() -> String {
 #[cfg(feature = "alloc-sites")]
 static VMS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
+/// Explicit round-robin state machine for staggered incremental PsychoScript JS GC during active
+/// 30-second sweeps: visits one running VM (window half or app half) per tick so 24/7 streaming
+/// sessions reclaim plugin garbage without a stop-the-world pause across every VM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GcCursor {
+    /// Fresh cycle or just completed a full rest GC; starts at the first running window half.
+    #[default]
+    Idle,
+    /// Next active sweep collects running window-half `index` (or spills into app halves).
+    WindowHalf { index: usize },
+    /// Next active sweep collects running app-half `index` (or wraps back to window halves).
+    AppHalf { index: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GcEvent {
+    Sweep { window_vms: usize, app_vms: usize },
+    FullRest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GcTarget {
+    None,
+    WindowHalf(usize),
+    AppHalf(usize),
+}
+
+fn next_after_window(index: usize, window_vms: usize, app_vms: usize) -> GcCursor {
+    if index + 1 < window_vms {
+        GcCursor::WindowHalf { index: index + 1 }
+    } else if app_vms > 0 {
+        GcCursor::AppHalf { index: 0 }
+    } else {
+        GcCursor::WindowHalf { index: 0 }
+    }
+}
+
+fn next_after_app(index: usize, window_vms: usize, app_vms: usize) -> GcCursor {
+    if index + 1 < app_vms {
+        GcCursor::AppHalf { index: index + 1 }
+    } else if window_vms > 0 {
+        GcCursor::WindowHalf { index: 0 }
+    } else {
+        GcCursor::AppHalf { index: 0 }
+    }
+}
+
+fn step_gc_cursor(state: &mut GcCursor, event: GcEvent) -> GcTarget {
+    match (*state, event) {
+        (_, GcEvent::FullRest) | (_, GcEvent::Sweep { window_vms: 0, app_vms: 0 }) => {
+            *state = GcCursor::Idle;
+            GcTarget::None
+        }
+        (GcCursor::Idle, GcEvent::Sweep { window_vms, app_vms }) => {
+            if window_vms > 0 {
+                *state = next_after_window(0, window_vms, app_vms);
+                GcTarget::WindowHalf(0)
+            } else {
+                *state = next_after_app(0, window_vms, app_vms);
+                GcTarget::AppHalf(0)
+            }
+        }
+        (GcCursor::WindowHalf { index }, GcEvent::Sweep { window_vms, app_vms }) => {
+            if index < window_vms {
+                *state = next_after_window(index, window_vms, app_vms);
+                GcTarget::WindowHalf(index)
+            } else if app_vms > 0 {
+                *state = next_after_app(0, window_vms, app_vms);
+                GcTarget::AppHalf(0)
+            } else {
+                *state = next_after_window(0, window_vms, app_vms);
+                GcTarget::WindowHalf(0)
+            }
+        }
+        (GcCursor::AppHalf { index }, GcEvent::Sweep { window_vms, app_vms }) => {
+            if index < app_vms {
+                *state = next_after_app(index, window_vms, app_vms);
+                GcTarget::AppHalf(index)
+            } else if window_vms > 0 {
+                *state = next_after_window(0, window_vms, app_vms);
+                GcTarget::WindowHalf(0)
+            } else {
+                *state = next_after_app(0, window_vms, app_vms);
+                GcTarget::AppHalf(0)
+            }
+        }
+    }
+}
+
+pub(crate) static GC_CURSOR: opencode_kernel::Slot<GcCursor> = opencode_kernel::Slot::new();
+
+/// Active 30-second sweep: collects garbage in at most one running plugin VM (rotating across
+/// window halves and app halves via [`GC_CURSOR`]) without marking `Tracked<Plugins>`. Returns
+/// `true` when a VM was collected.
+pub fn collect_garbage_one(app: &mut crate::App) -> bool {
+    let window_vms = rune::Tracked::untracked(&app.plugins)
+        .list
+        .iter()
+        .filter(|p| p.script().is_some())
+        .count();
+    let mut app_vms = 0usize;
+    let _ = super::app_half::each(|_| {
+        app_vms += 1;
+        None::<()>
+    });
+    let prev = app.kernel.slots.try_untracked(&GC_CURSOR).copied().unwrap_or_default();
+    let mut next = prev;
+    let target = step_gc_cursor(&mut next, GcEvent::Sweep { window_vms, app_vms });
+    if next != prev {
+        *app.kernel.slots.get_or_default(&GC_CURSOR) = next;
+    }
+    match target {
+        GcTarget::None => false,
+        GcTarget::WindowHalf(idx) => {
+            if let Some(script) = rune::Tracked::untracked(&app.plugins)
+                .list
+                .iter()
+                .filter_map(|p| p.script())
+                .nth(idx)
+            {
+                script.collect_garbage();
+                true
+            } else {
+                false
+            }
+        }
+        GcTarget::AppHalf(idx) => {
+            let mut seen = 0usize;
+            let mut ran = false;
+            let _ = super::app_half::each(|a| {
+                if seen == idx {
+                    a.script.collect_garbage();
+                    ran = true;
+                }
+                seen += 1;
+                None::<()>
+            });
+            ran
+        }
+    }
+}
+
+/// Resets the active incremental GC cursor after a full `App::on_rest` collection.
+pub fn reset_gc_cursor(app: &mut crate::App) {
+    let prev = app.kernel.slots.try_untracked(&GC_CURSOR).copied().unwrap_or_default();
+    let mut next = prev;
+    let _ = step_gc_cursor(&mut next, GcEvent::FullRest);
+    if next != prev {
+        *app.kernel.slots.get_or_default(&GC_CURSOR) = next;
+    }
+}
+
 /// `App::rest`: every running VM (window halves and app halves) collects its garbage in full.
 pub fn collect_garbage(app: &crate::App) {
     for p in app.plugins.list.iter() { if let Some(s) = p.script() { s.collect_garbage(); } }

@@ -8,44 +8,130 @@
 //! threads: there the work runs on `rune::task`'s fibers.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 /// Four: a long job (the SSH plugin's sign-in listener) leaves the others free.
 #[cfg(not(target_arch = "wasm32"))]
 const WORKERS: usize = 4;
 
+/// Shrink the job queue buffer once empty if a transient burst grew it past this many slots.
+#[cfg(not(target_arch = "wasm32"))]
+const QUEUE_SHRINK_THRESHOLD: usize = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+const QUEUE_SHRINK_TARGET: usize = 16;
+
 #[cfg(not(target_arch = "wasm32"))]
 type Job = Box<dyn FnOnce() + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn queue() -> &'static Mutex<Sender<Job>> {
-    static QUEUE: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+type SharedQueue = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
+
+/// Optional host callback invoked on a worker thread after it drains queued work and right before
+/// parking idle (for example `mi_collect(true)` so temporary HTTP/JSON buffers do not stay pinned
+/// in parked worker thread heaps).
+#[cfg(not(target_arch = "wasm32"))]
+static ON_IDLE: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the once-per-process worker-idle callback (idempotent; first caller wins).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn configure_on_idle(on_idle: fn()) {
+    let _ = ON_IDLE.set(on_idle);
+}
+
+/// Explicit state machine tracking whether a worker thread completed work since its last idle
+/// heap collection.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerState {
+    /// Fresh or already collected since completing the last job; safe to park on the condvar.
+    Clean,
+    /// Ran at least one job since the last idle collection; collect once the queue drains.
+    Dirty,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum WorkerPoll {
+    Job(Job),
+    Empty,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum WorkerEffect {
+    Run(Job),
+    CollectIdle,
+    Park,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_worker(state: &mut WorkerState, poll: WorkerPoll) -> WorkerEffect {
+    match (*state, poll) {
+        (_, WorkerPoll::Job(job)) => {
+            *state = WorkerState::Dirty;
+            WorkerEffect::Run(job)
+        }
+        (WorkerState::Dirty, WorkerPoll::Empty) => {
+            *state = WorkerState::Clean;
+            WorkerEffect::CollectIdle
+        }
+        (WorkerState::Clean, WorkerPoll::Empty) => WorkerEffect::Park,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn queue() -> &'static SharedQueue {
+    static QUEUE: OnceLock<SharedQueue> = OnceLock::new();
     QUEUE.get_or_init(|| {
-        let (tx, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let shared: SharedQueue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         for i in 0..WORKERS {
-            let rx = rx.clone();
-            let spawned = std::thread::Builder::new().name(format!("plugin-worker-{i}")).spawn(move || work(&rx));
+            let shared = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("plugin-worker-{i}"))
+                .spawn(move || work(&shared));
             if let Err(e) = spawned {
                 eprintln!("plugin worker {i} didn't start: {e}");
             }
         }
-        Mutex::new(tx)
+        shared
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn work(rx: &Mutex<Receiver<Job>>) {
+fn work(shared: &SharedQueue) {
+    let (lock, cvar) = &**shared;
+    let mut state = WorkerState::Clean;
     loop {
-        let job = match rx.lock() {
-            Ok(rx) => rx.recv(),
-            Err(_) => return,
+        let effect = {
+            let mut jobs = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                let poll = match jobs.pop_front() {
+                    Some(job) => WorkerPoll::Job(job),
+                    None => {
+                        if jobs.capacity() > QUEUE_SHRINK_THRESHOLD {
+                            jobs.shrink_to(QUEUE_SHRINK_TARGET);
+                        }
+                        WorkerPoll::Empty
+                    }
+                };
+                match step_worker(&mut state, poll) {
+                    WorkerEffect::Park => {
+                        jobs = cvar.wait(jobs).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    other => break other,
+                }
+            }
         };
-        match job {
-            Err(_) => return,
-            Ok(job) => job(),
+        match effect {
+            WorkerEffect::Run(job) => job(),
+            WorkerEffect::CollectIdle => {
+                // Mutex is released above so sibling workers keep draining while we purge.
+                if let Some(on_idle) = ON_IDLE.get() {
+                    on_idle();
+                }
+            }
+            WorkerEffect::Park => unreachable!("park handled while holding queue mutex"),
         }
     }
 }
@@ -60,10 +146,15 @@ pub fn log(line: String) {
 /// fibers, where its requests wait without holding the page.
 pub fn run(job: impl FnOnce() + Send + 'static) {
     #[cfg(target_arch = "wasm32")]
-    let sent = rune::task::spawn("plugin-job", job).is_ok();
-    #[cfg(not(target_arch = "wasm32"))]
-    let sent = matches!(queue().lock().map(|tx| tx.send(Box::new(job))), Ok(Ok(())));
-    if !sent {
+    if rune::task::spawn("plugin-job", job).is_err() {
         eprintln!("plugin job dropped: no worker");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (lock, cvar) = &**queue();
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Box::new(job));
+        cvar.notify_one();
     }
 }
