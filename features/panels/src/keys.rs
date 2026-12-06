@@ -196,47 +196,14 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
         }
     }
 
-    if ev.key == Key::Escape && host.side().menu.is_open() {
-        tx.instant();
-        host.side_mut().menu = SideMenu::Closed;
+    if crate::menus::add_menu_key(host, ev, tx) {
         return true;
     }
 
-    if let SideMenu::Add { pane, active } = host.side().menu
-        && matches!(ev.key, Key::Down | Key::Up | Key::Enter)
-        && !ev.mods.cmd
-        && !ev.mods.ctrl
-        && !ev.mods.alt
-    {
-        if let Some(reg) = resolve_side_region(host) {
-            let entries = crate::menus::add_menu_entries(&reg);
-            if !entries.is_empty() {
-                let len = entries.len();
-                match ev.key {
-                    Key::Down => {
-                        tx.instant();
-                        let next = active.map_or(0, |i| (i + 1) % len);
-                        host.side_mut().menu = SideMenu::Add { pane, active: Some(next) };
-                        return true;
-                    }
-                    Key::Up => {
-                        tx.instant();
-                        let next = active.map_or(len - 1, |i| (i + len - 1) % len);
-                        host.side_mut().menu = SideMenu::Add { pane, active: Some(next) };
-                        return true;
-                    }
-                    Key::Enter => {
-                        if let Some((_, desc, launch)) = entries.get(active.unwrap_or(0)) {
-                            tx.instant();
-                            host.side_mut().menu = SideMenu::Closed;
-                            launch.run(host, desc.id, pane, tx);
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+    if (ev.key == Key::Escape || is_close_key) && host.side().menu.is_open() {
+        tx.instant();
+        host.side_mut().menu = SideMenu::Closed;
+        return true;
     }
 
     let on_session = host.active_session_id().is_some() && !host.settings_open();
@@ -320,10 +287,20 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
     }
 
     if Bind::PaneTabNew.matches_tx(ev, tx) {
-        tx.instant();
         let pane = host.side().active_pane_focus;
+        let visible = if pane == SessionPane::Bottom { bottom_open(host) } else { side_open(host) };
+        let anchor_drawn = rune::memo::layout(crate::menus::pane_add_key(pane))
+            .is_some_and(|r| r[2] > 0.0 && r[3] > 0.0);
+        if !visible || !anchor_drawn {
+            return false;
+        }
+        tx.instant();
         host.wake_panel_launchers();
+        if resolve_side_region(host).is_none_or(|reg| crate::menus::add_menu_entries(&reg).is_empty()) {
+            return false;
+        }
         host.side_mut().menu = SideMenu::Add { pane, active: Some(0) };
+        tx.focus_when_shown("side-add-menu", false);
         return true;
     }
 

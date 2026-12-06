@@ -1,7 +1,7 @@
 //! Side region empty-state launcher cards and tab/`+` contextual menus.
 
-use opencode_ui::keymap;
-use rune::{Align, Anim, El, Icon, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, text};
+use opencode_ui::keymap::{self, Bind};
+use rune::{Align, Anim, El, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use opencode_ui::palette::Pal;
 use opencode_ui::popover::{self, MENU, Opt};
 use opencode_ui::style::UI;
@@ -13,6 +13,14 @@ use crate::{Launch, PanelLauncherDesc, SessionPane};
 
 const INSTANT: Anim = Anim::INSTANT;
 
+pub(crate) fn pane_add_key(pane: SessionPane) -> &'static str {
+    match pane {
+        SessionPane::Side => "side-add-side",
+        SessionPane::Split => "side-add-split",
+        SessionPane::Bottom => "side-add-bottom",
+    }
+}
+
 /// Launchers shown in the `+` dropdown: hides items already opened (e.g. Review), falling back to
 /// every registered launcher if all are opened.
 pub(crate) fn add_menu_entries(reg: &ResolvedRegion) -> Vec<(&'static str, PanelLauncherDesc, Launch)> {
@@ -21,6 +29,57 @@ pub(crate) fn add_menu_entries(reg: &ResolvedRegion) -> Vec<(&'static str, Panel
         reg.launchers.clone()
     } else {
         available
+    }
+}
+
+/// Keyboard navigation for `SideMenu::Add` (runs directly on the focused `side-add-menu` surface
+/// ahead of background buttons/trees/inputs, and as a fallback in `panels_key`).
+pub(crate) fn add_menu_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let SideMenu::Add { pane, active } = host.side().menu else {
+        return false;
+    };
+    if ev.key == Key::Escape || ev.key == Key::Tab || Bind::PaneTabNew.matches_tx(ev, tx) {
+        tx.instant();
+        host.side_mut().menu = SideMenu::Closed;
+        tx.focus(pane_add_key(pane), ev.key != Key::Tab && tx.focus_visible());
+        return true;
+    }
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    let Some(reg) = resolve_side_region(host) else {
+        return false;
+    };
+    let entries = add_menu_entries(&reg);
+    if entries.is_empty() {
+        return false;
+    }
+    let len = entries.len();
+    let cur = active.filter(|&i| i < len);
+    match &ev.key {
+        Key::Down => {
+            tx.instant();
+            let next = cur.map_or(0, |i| (i + 1) % len);
+            host.side_mut().menu = SideMenu::Add { pane, active: Some(next) };
+            true
+        }
+        Key::Up => {
+            tx.instant();
+            let next = cur.map_or(len - 1, |i| (i + len - 1) % len);
+            host.side_mut().menu = SideMenu::Add { pane, active: Some(next) };
+            true
+        }
+        k if *k == Key::Enter || matches!(k, Key::Text(t) if t == " ") => {
+            let idx = cur.unwrap_or(0);
+            if let Some((_, desc, launch)) = entries.get(idx) {
+                tx.instant();
+                host.side_mut().menu = SideMenu::Closed;
+                launch.run(host, desc.id, pane, tx);
+                return true;
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -169,9 +228,13 @@ pub fn context_menus<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Vec<El> {
             layer(host, (x, y), menu, clear_menu)
         }
         SideMenu::Add { pane, active } => {
-            let (pane, active) = (*pane, *active);
+            let pane = *pane;
             let Some(reg) = resolve_side_region(host) else { return Vec::new() };
             let entries = add_menu_entries(&reg);
+            if entries.is_empty() {
+                return Vec::new();
+            }
+            let active = active.filter(|&i| i < entries.len());
             let mut rows = col().key("side-add-menu-rows").w_full().padding(MENU.inset);
             for (idx, (pl, desc, launch)) in entries.into_iter().enumerate() {
                 let key = format!("side-add-menu-{pl}-{}", desc.id);
@@ -196,15 +259,14 @@ pub fn context_menus<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Vec<El> {
                 );
                 rows = rows.child(row);
             }
-            let slug = match pane {
-                SessionPane::Side => "side",
-                SessionPane::Split => "split",
-                SessionPane::Bottom => "bottom",
-            };
             let menu = popover::surface::<H>(p, MENU, "side-add-menu", opencode_i18n::t!("session.tab.add"))
                 .min_w(220.0)
+                .focusable(true)
+                .tab_index(-1)
+                .no_focus_ring()
+                .on_key(|s: &mut H, ev, tx: &mut Tx| add_menu_key(s, ev, tx))
                 .child(rows);
-            anchored_layer(host, &format!("side-add-{slug}"), menu, clear_menu)
+            anchored_layer(host, pane_add_key(pane), menu, clear_menu)
         }
     }
 }
@@ -280,6 +342,7 @@ fn menu_scrim<H: PanelsHost + 'static>(close: fn(&mut dyn PanelsHost)) -> El {
         .w_full()
         .h_full()
         .focusable(false)
+        .press_focuses_below()
         .on_press_tx(move |s: &mut H, tx: &mut Tx| close_menu_layer(s, close, tx))
         .on_secondary_press(move |s: &mut H, _: PointerPress, tx: &mut Tx| close_menu_layer(s, close, tx));
     if opencode_ui::popup::PRESS_ON_DOWN {

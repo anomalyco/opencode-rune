@@ -199,16 +199,18 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
                 .key(format!("side-add-{slug}"))
                 .role("button")
                 .label_static(opencode_i18n::t!("session.tab.add"))
+                .expanded(menu_open)
                 .size(28.0, 28.0)
                 .radius(6.0)
                 .center()
-                .fill(if menu_open { p.hover } else { Color::TRANSPARENT })
+                .focus_inset(p)
+                .fill(if menu_open { p.pressed } else { Color::TRANSPARENT })
                 .hover(p.hover)
                 .press(p.pressed)
                 .hover_motion(INSTANT, INSTANT)
                 .on_press_tx(move |s: &mut H, tx: &mut Tx| on_toggle_add_menu(s, pane, tx))
                 .on_secondary_press(move |s: &mut H, _: PointerPress, tx: &mut Tx| on_open_add_menu(s, pane, tx))
-                .child(icon(&ic::PLUS, 16.0).color(p.icon_muted));
+                .child(icon(&ic::PLUS, 16.0).color(if menu_open { p.icon } else { p.icon_muted }));
             // Suppress the tooltip while the menu is open so it doesn't cover the first item.
             if !menu_open {
                 add = add.help(opencode_i18n::t!("session.tab.add"));
@@ -675,6 +677,7 @@ fn on_toggle_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx)
     side.active_pane_focus = pane;
     side.menu = SideMenu::Add { pane, active };
     host.set_composer_focused(false);
+    tx.focus_when_shown("side-add-menu", false);
 }
 
 fn on_open_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx) {
@@ -686,6 +689,7 @@ fn on_open_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx) {
     side.active_pane_focus = pane;
     side.menu = SideMenu::Add { pane, active: None };
     host.set_composer_focused(false);
+    tx.focus_when_shown("side-add-menu", false);
 }
 
 fn on_tab_press(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {
