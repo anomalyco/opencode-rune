@@ -423,11 +423,10 @@ fn focus_side_body(host: &mut dyn PanelsHost) {
 
 fn on_split_resize_drag(host: &mut dyn PanelsHost, col_h: f32, split_h: f32, d: &Drag, tx: &mut Tx) {
     tx.instant();
-    let Some(stored) = host
-        .panel_session_id()
-        .map(|sid| host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.split_ratio))
-    else {
-        return;
+    let stored = match host.panel_session_id() {
+        Some(sid) => host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.split_ratio),
+        None if matches!(d.phase, Phase::Up) => None,
+        None => return,
     };
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: split_h, stored, clicks: d.clicks },
@@ -448,11 +447,10 @@ fn on_split_resize_drag(host: &mut dyn PanelsHost, col_h: f32, split_h: f32, d: 
 fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag, tx: &mut Tx) {
     use crate::width::{CompactDrag, CompactDragEffect, CompactDragEvent, active_compact_in_pane, set_panel_compact};
     tx.instant();
-    let Some(mut stored) = host
-        .panel_session_id()
-        .map(|sid| host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.session_width))
-    else {
-        return;
+    let mut stored = match host.panel_session_id() {
+        Some(sid) => host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.session_width),
+        None if matches!(d.phase, Phase::Up) => None,
+        None => return,
     };
     let hi_w = max.max(SESSION_MIN_W);
     match d.phase {

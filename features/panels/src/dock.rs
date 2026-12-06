@@ -166,11 +166,10 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
 fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag, tx: &mut Tx) {
     use crate::width::{CompactDrag, CompactDragEffect, CompactDragEvent, active_compact_in_pane, set_panel_compact};
     tx.instant();
-    let Some(mut stored) = host
-        .panel_session_id()
-        .map(|sid| host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.bottom_height))
-    else {
-        return;
+    let mut stored = match host.panel_session_id() {
+        Some(sid) => host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.bottom_height),
+        None if matches!(d.phase, Phase::Up) => None,
+        None => return,
     };
     let min_h = BOTTOM_MIN_H;
     let hi_h = max_h.max(min_h);
