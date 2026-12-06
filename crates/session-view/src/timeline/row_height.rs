@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use opencode_kit::model::{Message, Part, Transcript};
 use crate::{TimelineHost, palette::Pal};
 use super::lru::SessionLru;
-use super::{RowContent, RowSpec, TurnRowKind};
+use super::{RowContent, RowSpec};
 
 pub(super) const FLAG_UI: u16 = 1 << 0;
 pub(super) const FLAG_MERMAID: u16 = 1 << 1;
@@ -87,54 +87,35 @@ fn col_bucket(r: [f32; 4]) -> u32 {
     if w >= max_w { u32::MAX } else { (w / 4.0).round() as u32 }
 }
 
-/// Plain snapshot of layout inputs used by [`estimate`] so cold-row height estimation never
-/// adds per-row host trait calls or extra `Tracked` reads inside `virtual_row_heights`.
-#[derive(Clone, Copy)]
-pub(super) struct EstimateCtx {
-    pub(super) layout: u64,
-    col_w: f32,
-    sides: f32,
-    wrap_code: bool,
-    fold_user: bool,
-    detail: crate::detail::Detail,
-}
-
-pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> EstimateCtx {
+pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> u64 {
     let max_w = crate::style::content_w();
     let sides = crate::style::sides();
     // Read the persistent host frame when provided (e.g. `"session"`, which matches
     // `scroll-{id}`'s width via full-width ancestors and overlay scrollbars) so switching tabs
     // never registers an uncached per-session `scroll-{id}` key that forces a second view pass.
     // Fall back to `scroll_key` only for embedders with no `timeline_frame`.
-    let bucket = match s.timeline_frame() {
+    let col_w = match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, col_bucket),
         None => rune::memo::layout_with(scroll_key, col_bucket),
     };
-    let col_w = match bucket {
-        None | Some(u32::MAX) => max_w,
-        Some(b) => ((b as f32) * 4.0).clamp(160.0, max_w.max(160.0)),
-    };
-    let detail = s.timeline_detail();
-    let wrap_code = s.wrap_code_blocks();
-    let fold_user = s.fold_user_messages();
     let mut h = DefaultHasher::new();
     (
         s.transcript_source_id(),
         s.content_width().to_bits(),
         max_w.to_bits(),
         sides.to_bits(),
-        bucket,
+        col_w,
         crate::scroller::device_scale().to_bits(),
         p.generation,
         p.readable,
         opencode_ui::readability::stamp(),
         opencode_i18n::locale().id(),
-        detail,
-        wrap_code,
+        s.timeline_detail(),
+        s.wrap_code_blocks(),
     )
         .hash(&mut h);
     for (key, value) in &s.knobs().values { (key, value.to_bits()).hash(&mut h); }
-    EstimateCtx { layout: h.finish(), col_w, sides, wrap_code, fold_user, detail }
+    h.finish()
 }
 
 thread_local! {
@@ -278,176 +259,4 @@ pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout:
     };
     (s.media_store().markdown.version(), s.media_store().videos.version(), math_ver).hash(&mut h);
     Some(h.finish())
-}
-
-/// Uniform fallback estimate passed to `El::virtual_rows` in `timeline::timeline`.
-pub(super) const DEFAULT_ESTIMATE: f32 = 80.0;
-/// Cap cold estimates well above a single viewport so multi-megabyte replies terminate scanning
-/// after a few kilobytes while still preventing off-screen sibling rows from mounting eagerly.
-const MAX_ESTIMATE: f32 = 4096.0;
-
-fn is_fence_delim(trimmed: &str) -> bool {
-    let b = trimmed.as_bytes();
-    b.len() >= 3
-        && ((b[0] == b'`' && b[1] == b'`' && b[2] == b'`')
-            || (b[0] == b'~' && b[1] == b'~' && b[2] == b'~'))
-}
-
-fn is_table_sep(trimmed: &str) -> bool {
-    trimmed.contains('-')
-        && trimmed.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
-}
-
-/// Early-exit conservative lower bound on rendered visual lines for Markdown `body`.
-/// Uses 60% of raw line bytes to discount Markdown syntax markers, ignores wrapping on lines
-/// containing URLs (`[short](https://...)`), keeps unwrapped fenced code lines at 1 line each,
-/// and stops immediately once `max_lines` is reached.
-fn estimate_markdown_lines(body: &str, chars_per_line: usize, wrap_code: bool, max_lines: usize) -> usize {
-    let cpl = chars_per_line.max(16);
-    let mut lines = 0usize;
-    let mut in_fence = false;
-    for raw in body.split('\n') {
-        let trimmed = raw.trim();
-        if is_fence_delim(trimmed) {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            lines += 1;
-            if wrap_code && raw.len() > cpl {
-                lines += (raw.len() - 1) / cpl;
-            }
-        } else {
-            if trimmed.is_empty() || is_table_sep(trimmed) {
-                continue;
-            }
-            lines += 1;
-            if !trimmed.contains("://") {
-                let effective = (trimmed.len() * 60) / 100;
-                lines += effective / cpl;
-            }
-        }
-        if lines >= max_lines {
-            return max_lines;
-        }
-    }
-    lines
-}
-
-fn estimate_plain_lines(body: &str, chars_per_line: usize, max_lines: usize) -> usize {
-    let cpl = chars_per_line.max(16);
-    let mut lines = 0usize;
-    for raw in body.trim_end().split('\n') {
-        let trimmed = raw.trim();
-        lines += 1;
-        if trimmed.len() > cpl && !trimmed.contains("://") {
-            let effective = (trimmed.len() * 70) / 100;
-            lines += effective / cpl;
-        }
-        if lines >= max_lines {
-            return max_lines;
-        }
-    }
-    lines
-}
-
-fn above_default(h: f32) -> Option<f32> {
-    let h = h.min(MAX_ESTIMATE).round();
-    (h > DEFAULT_ESTIMATE).then_some(h)
-}
-
-/// Fast conservative lower-bound height for an unmeasured row (when `Recall::height_for` has no
-/// resting geometry yet: cold tab switch, hibernated return, or LRU eviction). Keeps short rows
-/// at `None` (uniform 80 pt estimate) and never estimates live/streaming rows or reads
-/// `s.expanded()`, so fold springs and live token streams are completely unaffected.
-pub(super) fn estimate(t: &Transcript, r: &RowSpec, cx: EstimateCtx) -> Option<f32> {
-    if r.streaming {
-        return None;
-    }
-    match &r.content {
-        RowContent::TurnText { message, part, live: false, pt } => {
-            let Message::Assistant(a) = t.messages.get(*message)? else { return None };
-            let Part::Text { text: body } = a.parts.get(*part)? else { return None };
-            // Short replies cannot exceed DEFAULT_ESTIMATE (80 pt) once discounted conservatively.
-            if body.len() < 120 && body.bytes().filter(|&b| b == b'\n').take(4).count() < 3 {
-                return None;
-            }
-            let cpl = (cx.col_w / 6.5).max(24.0) as usize;
-            let max_lines = (MAX_ESTIMATE / 17.5).ceil() as usize;
-            let lines = estimate_markdown_lines(body, cpl, cx.wrap_code, max_lines);
-            above_default(*pt + lines as f32 * 17.5 + r.under)
-        }
-        RowContent::User { message, top, .. } => {
-            let Message::User { text, .. } = t.messages.get(*message)? else { return None };
-            if text.len() < 120 && text.bytes().filter(|&b| b == b'\n').take(4).count() < 3 {
-                return None;
-            }
-            let bw = crate::fold::text_width(cx.col_w + cx.sides, false).max(120.0);
-            let cpl = (bw / 6.8).max(16.0) as usize;
-            let max_lines = if cx.fold_user {
-                crate::fold::OVER + 1
-            } else {
-                (MAX_ESTIMATE / 18.0).ceil() as usize
-            };
-            let lines = estimate_plain_lines(text, cpl, max_lines);
-            let body_h = if cx.fold_user && lines > crate::fold::OVER {
-                // Folded long prompt: SHOW (8) * 20 pt + 24 pt Read more toggle (below 194 pt real).
-                crate::fold::SHOW as f32 * 20.0 + 24.0
-            } else {
-                lines as f32 * 18.0
-            };
-            above_default(*top + 16.0 + body_h + r.under)
-        }
-        RowContent::Turn { start, kind, pt, group: Some(at), live: false, .. } => match kind {
-            TurnRowKind::Thought { .. } if cx.detail.expanded(crate::detail::Category::Thinking) => {
-                let cpl = ((cx.col_w - 24.0).max(120.0) / 6.5) as usize;
-                let max_lines = (MAX_ESTIMATE / 16.0).ceil() as usize;
-                let mut lines = 0usize;
-                for loc in at.iter() {
-                    let Some(m) = t.messages.get(*start + loc.entry as usize) else { continue };
-                    let a = match m { Message::Assistant(a) => a, Message::Note { step, .. } => step, _ => continue };
-                    if let Some(Part::Reasoning { text, .. }) = a.parts.get(loc.part as usize) {
-                        lines += estimate_markdown_lines(text, cpl, cx.wrap_code, max_lines - lines);
-                        if lines >= max_lines { break; }
-                    }
-                }
-                above_default(*pt + 28.0 + lines as f32 * 16.0 + r.under)
-            }
-            TurnRowKind::Calls { kind: crate::turns::Calls::Files, .. } if cx.detail.expanded(crate::detail::Category::Edit) => {
-                let mut h = *pt + r.under;
-                for loc in at.iter() {
-                    let Some(m) = t.messages.get(*start + loc.entry as usize) else { continue };
-                    let a = match m { Message::Assistant(a) => a, Message::Note { step, .. } => step, _ => continue };
-                    let Some(Part::Tool { metadata, .. }) = a.parts.get(loc.part as usize) else { continue };
-                    if let Some(files) = metadata["files"].as_array() {
-                        for f in files {
-                            let lines = crate::activity::rules::count(&f["additions"])
-                                .saturating_add(crate::activity::rules::count(&f["deletions"]))
-                                .min(200);
-                            h += 32.0 + lines as f32 * 18.0;
-                            if h >= MAX_ESTIMATE { return Some(MAX_ESTIMATE); }
-                        }
-                    }
-                }
-                above_default(h)
-            }
-            TurnRowKind::Calls { kind: crate::turns::Calls::One, .. } if cx.detail.expanded(crate::detail::Category::Shell) => {
-                let loc = at.first()?;
-                let m = t.messages.get(*start + loc.entry as usize)?;
-                let a = match m { Message::Assistant(a) => a, Message::Note { step, .. } => step, _ => return None };
-                let Some(Part::Tool { name, metadata, .. }) = a.parts.get(loc.part as usize) else { return None };
-                if !matches!(name.as_str(), "shell" | "bash") {
-                    return None;
-                }
-                let out = metadata["output"].as_str().unwrap_or("");
-                if out.is_empty() { return None; }
-                let lines = out.bytes().filter(|&b| b == b'\n').take(14).count() + 1;
-                above_default(*pt + 28.0 + (lines as f32 * 18.0).min(240.0) + r.under)
-            }
-            _ => None,
-        },
-        RowContent::UserImages { pt, .. } => above_default(*pt + 160.0 + r.under),
-        RowContent::ToolImages { .. } => above_default(160.0 + r.under),
-        _ => None,
-    }
 }

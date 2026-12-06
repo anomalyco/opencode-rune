@@ -106,7 +106,9 @@ pub fn text_width(viewport: f32, quotes: bool) -> f32 {
     if quotes {
         return 342.0 - 24.0;
     }
-    let row = (viewport - crate::style::sides()).clamp(0.0, crate::style::content_w());
+    let vp = if viewport.is_finite() { viewport } else { default_viewport() };
+    let max_w = crate::style::content_w().max(0.0);
+    let row = (vp - crate::style::sides()).clamp(0.0, max_w);
     (row * 0.82).min(crate::style::bubble_max()) - 24.0
 }
 
@@ -124,16 +126,28 @@ pub fn lines(text: &str, width: f32) -> usize {
     if hard > OVER || text.len() <= 30 * OVER {
         return hard;
     }
-    // At 14 pt proportional sans every printable ASCII glyph (including narrow `i`/`l`/`.`/space)
+    // At 14 pt proportional sans every visible non-space ASCII glyph (including narrow `i`/`l`/`.`)
     // is wider than 2.5 pt, so a huge single-line paste (e.g. minified JSON) cannot fit in `OVER`
-    // lines; short-circuit before shaping the entire blob in Parley during view().
-    let w = width.max(1.0);
-    let max_ascii = ((w / 2.5).ceil() as usize).saturating_mul(OVER);
-    if text.len() > max_ascii
-        && text.is_ascii()
-        && text.bytes().filter(|&b| b >= 0x20 && b != 0x7f).count() > max_ascii
-    {
-        return OVER + 1;
+    // lines. Count visible non-space ASCII bytes in one early-exit pass over `trim_end()` so
+    // hanging spaces never cause false folds and multi-MB pastes stop as soon as they pass the
+    // bound; bail out to normal shaping on any non-ASCII byte.
+    let trimmed = text.trim_end();
+    if width.is_finite() {
+        let max_ascii = ((width.max(1.0) / 2.5).ceil() as usize).saturating_mul(OVER);
+        if trimmed.len() > max_ascii {
+            let mut visible = 0usize;
+            for &b in trimmed.as_bytes() {
+                if b >= 0x80 {
+                    break;
+                }
+                if b > 0x20 && b != 0x7f {
+                    visible += 1;
+                    if visible > max_ascii {
+                        return OVER + 1;
+                    }
+                }
+            }
+        }
     }
     let (_, h) = measure(text, width);
     hard.max((h / crate::style::bubble_font(true).line_px()).round() as usize)

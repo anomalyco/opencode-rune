@@ -590,13 +590,6 @@ pub fn markdown_view_find<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &
     let links = s.code_links(src, streaming);
     // A reply with a ```ui outline in it draws it as parts (`genui`); any other takes this path.
     let media = crate::images::markdown::MdMedia { message: message.map(std::rc::Rc::from), scope: Some(std::rc::Rc::from(row_key)), ..crate::images::md_media(s) };
-    let diagram_w = |body: &str| {
-        if body.contains("mermaid") {
-            crate::genui::width(s)
-        } else {
-            crate::style::content_w()
-        }
-    };
     let render = |body: &str, section_hits, highlights| {
         crate::genui::reply(s, p, row_key, body, fade, streaming, section_hits, &tips, links.clone()).unwrap_or_else(|| {
             crate::style::markdown_styled_wrap::<S, _>(
@@ -604,7 +597,7 @@ pub fn markdown_view_find<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &
                 body,
                 fade,
                 streaming,
-                markdown_style(p, p.text, diagram_w(body)),
+                markdown_style(p, p.text, crate::genui::width(s)),
                 highlights,
                 crate::copied::current(s),
                 Some(media.clone()),
@@ -637,7 +630,7 @@ pub fn markdown_view_find<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &
             segment,
             fade,
             streaming,
-            markdown_style(p, p.text, diagram_w(segment)),
+            markdown_style(p, p.text, crate::genui::width(s)),
             highlights,
             crate::copied::current(s),
             Some(media.clone()),

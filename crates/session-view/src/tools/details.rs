@@ -688,7 +688,8 @@ pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> 
     thread_local! {
         static VIEWABLE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let Some(ver) = s.transcript_version(session) else {
+    let source = s.transcript_source_id();
+    let Some(ver) = s.transcript_version(session).filter(|_| source != 0) else {
         return s.with_transcript(session, |t| {
             t.messages.iter().rev().any(|m| {
                 let a = match m {
@@ -700,44 +701,48 @@ pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> 
             })
         }).unwrap_or(false);
     };
-    let source = s.transcript_source_id();
-    VIEWABLE.with_borrow_mut(|cache| {
-        if let Some(pos) = cache.iter().position(|((src, sid), _, _)| *src == source && sid == session) {
-            if cache[pos].1 == ver {
-                let hit = cache[pos].2.contains(id);
-                if pos + 1 < cache.len() {
-                    let entry = cache.remove(pos);
-                    cache.push(entry);
-                }
-                return hit;
+    if let Some(hit) = VIEWABLE.with_borrow_mut(|cache| {
+        let pos = cache.iter().position(|((src, sid), _, _)| *src == source && sid == session)?;
+        if cache[pos].1 == ver {
+            let hit = cache[pos].2.contains(id);
+            if pos + 1 < cache.len() {
+                let entry = cache.remove(pos);
+                cache.push(entry);
             }
-            cache.remove(pos);
+            return Some(hit);
         }
-        let Some(ids) = s.with_transcript(session, |t| {
-            let mut set = std::collections::HashSet::new();
-            for m in &t.messages {
-                let a = match m {
-                    Message::Assistant(a) => a,
-                    Message::Note { step, .. } => step,
-                    _ => continue,
-                };
-                for part in &a.parts {
-                    if let Some(exec_id) = is_viewable_execute(part) {
-                        set.insert(exec_id.to_owned());
-                    }
+        cache.remove(pos);
+        None
+    }) {
+        return hit;
+    }
+    let Some(ids) = s.with_transcript(session, |t| {
+        let mut set = std::collections::HashSet::new();
+        for m in &t.messages {
+            let a = match m {
+                Message::Assistant(a) => a,
+                Message::Note { step, .. } => step,
+                _ => continue,
+            };
+            for part in &a.parts {
+                if let Some(exec_id) = is_viewable_execute(part) {
+                    set.insert(exec_id.to_owned());
                 }
             }
-            set
-        }) else {
-            return false;
-        };
-        let hit = ids.contains(id);
+        }
+        set
+    }) else {
+        return false;
+    };
+    let hit = ids.contains(id);
+    VIEWABLE.with_borrow_mut(|cache| {
+        cache.retain(|((src, sid), _, _)| !(*src == source && sid == session));
         if cache.len() >= KEPT {
             cache.remove(0);
         }
         cache.push(((source, session.to_owned()), ver, ids));
-        hit
-    })
+    });
+    hit
 }
 
 /// Call `id` of the transcript, as the dialog shows it.

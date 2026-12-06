@@ -38,10 +38,11 @@ const OVERFLOW_FADE: f32 = 19.5;
 const TRIGGER_CHEVRON_W: f32 = 22.0;
 
 fn str_width_upper(s: &str) -> f32 {
+    // Headroom above Inter 13 pt widest ASCII ('W' ≈ 12.77 pt) and wide symbols ('⟷' ≈ 22.71 pt).
     if s.is_ascii() {
-        return s.len() as f32 * 12.5;
+        return s.len() as f32 * 14.5;
     }
-    s.chars().map(|c| if c.is_ascii() { 12.5 } else { 20.0 }).sum()
+    s.chars().map(|c| if c.is_ascii() { 14.5 } else { 26.0 }).sum()
 }
 
 fn track_width_upper(a: &activity::Activity) -> f32 {
@@ -232,7 +233,7 @@ fn render_car<S: TimelineHost>(s: &S, p: &Pal, group_key: &str, car: &Car, trail
 
 /// An activity label's words (`context-tool-group-title[data-activity]`): priority-ordered
 /// self-verbed train cars gliding on one unified 0.30 s zero-bounce spring.
-pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, a: &activity::Activity) -> El {
+pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key: &str, a: &activity::Activity) -> El {
     let seen_before = SEEN_GROUPS.with(|g| {
         let mut set = g.borrow_mut();
         if set.contains(key) {
@@ -264,7 +265,7 @@ pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, a: &act
     // `text::measure` only when near/over the edge) instead of per-row `layout_size_in` reads,
     // which started at `None` on every newly mounted row and forced `settle_layout_reads` to
     // discard Pass 1 and run a full second view/commit/text pass on every tab switch and scroll.
-    let avail_w = (crate::genui::width(s) - TRIGGER_CHEVRON_W).max(0.0);
+    let avail_w = (crate::tools::column(s, session) - TRIGGER_CHEVRON_W).max(0.0);
     let overflows = track_overflows(a, avail_w);
 
     let words = row()

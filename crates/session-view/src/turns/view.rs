@@ -134,7 +134,7 @@ pub fn group<S: TimelineHost>(
         };
     }
     trigger = match named {
-        Some(a) => trigger.child(activity_words(s, p, key, &a)),
+        Some(a) => trigger.child(activity_words(s, p, session, key, &a)),
         None => trigger.child(used_words(s, p, key, &label(steps))),
     };
     // The arrow shows while the pointer is over the label, and always while open.

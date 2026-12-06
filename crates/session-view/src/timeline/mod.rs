@@ -240,8 +240,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         stack = stack.virtualize(80.0)
             .children((0..specs.len()).filter_map(|i| specs.get(i)).map(|r| marks.row(&r.key, r.build(s, p, t, &specs, e.word_fade, latest_copy).key(r.key.clone()))));
     } else if t.is_some() {
-        let est_cx = row_height::layout(s, p, &scroll_key);
-        let layout = est_cx.layout;
+        let layout = row_height::layout(s, p, &scroll_key);
         let focus_key = scroll_key.clone();
         let height_id = id.to_owned();
         let (height_marks, height_keys) = (marks.clone(), specs.clone());
@@ -262,7 +261,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             .map(|tv| row_height::heights_version(s, &id, tv, &specs, &marks, layout));
         stack = stack.virtual_rows(
             n,
-            row_height::DEFAULT_ESTIMATE,
+            80.0,
             move |_: &S, i| keys.get(i).map_or_else(|| "".into(), |r| r.key.clone().into()),
             move |s: &S, i| {
                 // Rows build after this returns, maybe beside another timeline's.
@@ -296,14 +295,11 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             // row can be many screens of Markdown, making every tab visit shape and lay out
             // dozens of invisible replies. Use a viewport budget instead, including at end.
             .virtual_overscan(0.5, 0.25)
-            // Switching back starts from resting drawn heights; cold/evicted tall rows fall back
-            // to a conservative lower-bound estimate instead of 80 pt, so a cold tab switch never
-            // mounts ~20 off-screen multi-screen replies on frame 1.
+            // Switching back starts from the heights this tab already drew, rather than
+            // mounting a screenful of 80 pt estimates that may each be 2,000 pt replies.
             .virtual_row_heights(move |s: &S, i| s.with_transcript(&height_id, |t| {
                 let r = height_keys.get(i)?;
-                height_marks
-                    .height_for(&r.key, || row_height::shape(s, t, r, layout))
-                    .or_else(|| row_height::estimate(t, r, est_cx))
+                height_marks.height_for(&r.key, || row_height::shape(s, t, r, layout))
             }).flatten());
         if let Some(hv) = heights_ver {
             stack = stack.virtual_row_heights_version(hv);

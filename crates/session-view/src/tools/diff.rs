@@ -179,6 +179,9 @@ impl Side {
     /// Built-in `rune_kit::syntax::highlight` emits strictly forward, non-overlapping ranges
     /// ordered by `start`/`end`, so binary search locates the slice in `O(log H + k)`.
     pub(super) fn within(&self, range: Range<usize>) -> Vec<Highlight> {
+        if range.is_empty() {
+            return Vec::new();
+        }
         let start = self.0.partition_point(|(r, _)| r.end <= range.start);
         self.0[start..]
             .iter()

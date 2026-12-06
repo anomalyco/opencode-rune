@@ -133,7 +133,9 @@ impl Item<'_> {
 }
 
 /// The changes call `c` made: its `metadata.files`, else the edit or write its input describes.
-fn entries<'a>(c: &Call<'a>) -> Vec<Entry<'a>> {
+/// Only retains the fallback `FileDiff` when `keep_diff(path)` is true (the file card is open),
+/// so closed file groups never hold all computed diffs live simultaneously.
+fn entries<'a>(c: &Call<'a>, keep_diff: &impl Fn(&str) -> bool) -> Vec<Entry<'a>> {
     if let Some(files) = c.metadata["files"].as_array().filter(|f| !f.is_empty()) {
         // Entries that aren't changes show nothing, and still replace what the input says.
         return files.iter().filter_map(|f| changed(c, f)).collect();
@@ -145,7 +147,8 @@ fn entries<'a>(c: &Call<'a>) -> Vec<Entry<'a>> {
             let (Some(old), Some(new)) = (c.input["oldString"].as_str(), c.input["newString"].as_str()) else { return Vec::new() };
             let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
             let (a, d) = (fd.additions() as u64, fd.deletions() as u64);
-            if a + d == 0 { Vec::new() } else { vec![entry(Source::Texts(old, new, std::cell::Cell::new(Some(fd))), a, d)] }
+            let cached = keep_diff(path).then_some(fd);
+            if a + d == 0 { Vec::new() } else { vec![entry(Source::Texts(old, new, std::cell::Cell::new(cached)), a, d)] }
         }
         "write" => match field(c.input, "content") {
             Some(content) => vec![entry(Source::Texts("", content, std::cell::Cell::new(None)), (content.split('\n').count() - usize::from(content.ends_with('\n'))) as u64, 0)],
@@ -201,7 +204,15 @@ pub fn shut_files<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, call_id: &str, files
 
 fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bool, split: (usize, bool)) -> El {
     let Some(first) = calls.first() else { return col() };
-    group_entries(s, p, cx, first, calls, calls.iter().flat_map(entries), open, split)
+    let keep_diff = |file_path: &str| {
+        if !open && s.expanded().none_touched() {
+            return false;
+        }
+        let shown = super::session_relative(s, cx.session, file_path);
+        let k = sub_key(first.id, format!("file:{shown}"));
+        crate::disclosure::is_open(s, &k, open)
+    };
+    group_entries(s, p, cx, first, calls, calls.iter().flat_map(|c| entries(c, &keep_diff)), open, split)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,8 +297,11 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         words = words.child(text(dir.to_owned()).key("dir").font(PATH).color(p.muted).truncate_head().shrink().min_w(0.0));
     }
     words = words.child(text(name.to_owned()).key("file").font(PATH).color(p.text).truncate_fade().shrink().min_w(0.0));
-    let chained = if open || item.kind() == Kind::Update { item.chained() } else { None };
+    let mut chained = if open || item.kind() == Kind::Update { item.chained() } else { None };
     let change = change(p, item, chained.as_ref());
+    if !open {
+        chained = None;
+    }
     // File diffs open and close without animating their parent group's fold glide
     // (`packages/session-ui/src/timeline-next/tools/patch.tsx` `FileAccordionItem`,
     // `packages/ui/src/data-display/accordion/accordion.css`).
