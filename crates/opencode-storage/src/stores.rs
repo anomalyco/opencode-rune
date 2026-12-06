@@ -291,21 +291,17 @@ pub struct CacheStore<'a> {
 
 impl CacheStore<'_> {
     pub fn put(&self, key: &str, version: i64, data: Arc<[u8]>) {
-        let sum = (version, twox_hash::XxHash3_64::oneshot(&data));
-        {
-            let mut cache = self.storage.cache();
-            if cache.cache_sums.get(key) == Some(&sum) {
-                return;
-            }
-            cache.cache_sums.insert(key.to_owned(), sum);
-        }
-        self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data)) });
+        self.put_inner(key, version, data);
     }
 
     /// Like [`Self::put`], accepting an owned `Vec<u8>` so an unchanged row skips the `Arc<[u8]>`
     /// copy altogether.
     pub fn put_vec(&self, key: &str, version: i64, data: Vec<u8>) {
-        let sum = (version, twox_hash::XxHash3_64::oneshot(&data));
+        self.put_inner(key, version, data);
+    }
+
+    fn put_inner(&self, key: &str, version: i64, data: impl AsRef<[u8]> + Into<Arc<[u8]>>) {
+        let sum = (version, twox_hash::XxHash3_64::oneshot(data.as_ref()));
         {
             let mut cache = self.storage.cache();
             if cache.cache_sums.get(key) == Some(&sum) {

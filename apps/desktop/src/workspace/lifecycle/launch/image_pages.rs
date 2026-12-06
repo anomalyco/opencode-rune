@@ -12,9 +12,10 @@
 //!
 //! - the pages the prior launch of this very exe used up to its first frame, from
 //!   `<cache>/launch-pages.bin` (capped at [`MAX_LIST_BYTES`]);
-//! - with no list for this exe yet (its first start), the head of `.text` up to
-//!   [`MAX_COLD_BYTES`] (skipping `.rdata` so cold non-English locales, syntax grammars, and
-//!   embedded plugin bundles aren't blindly pulled from disk).
+//! - with no list for this exe yet (its first start), all readable non-writable `.text` and
+//!   `.rdata` sections (Windows has no link-order symbol packing, so startup pages sit scattered
+//!   across the full image, and `PrefetchVirtualMemory` populates only the OS standby list with
+//!   zero process RSS cost).
 //!
 //! It asks only when the pages are away: it reads one byte of [`SAMPLES`] of them first (of
 //! [`SAMPLES_NO_LIST`] with no list yet), and a page in memory answers in a few microseconds
@@ -22,13 +23,14 @@
 //! asked for: the call would take the locks the launch's own page faults need.
 //!
 //! Then, with a list, the thread reads one byte of each listed page (exact contiguous runs only,
-//! no unreferenced gap pages bridged into the stored list). A page in memory is still not in the
-//! process: the first thread to touch it takes a soft fault that maps it in, and a warm launch's
-//! main thread spent 8.2 of its 35.7 ms to the first frame inside those faults (strobe stacks of
-//! six launches, `KiPageFault`; 3.5 ms of it image pages). Taken on this thread, the launch's own
-//! threads find the page mapped (when the process may run on four processors or more: with fewer,
-//! the reads would run in the launch's own time). `OPENCODE_RUNE_IMAGE_PAGES_TOUCH=off` leaves the
-//! pages untouched, `=2` reads them on two threads (a bench's arms).
+//! capped at [`MAX_LIST_BYTES`], no unreferenced gap pages bridged into the stored list). A page
+//! in memory is still not in the process: the first thread to touch it takes a soft fault that
+//! maps it in, and a warm launch's main thread spent 8.2 of its 35.7 ms to the first frame inside
+//! those faults (strobe stacks of six launches, `KiPageFault`; 3.5 ms of it image pages). Taken on
+//! this thread, the launch's own threads find the page mapped (when the process may run on four
+//! processors or more: with fewer, the reads would run in the launch's own time).
+//! `OPENCODE_RUNE_IMAGE_PAGES_TOUCH=off` leaves the pages untouched, `=2` reads them on two
+//! threads (a bench's arms).
 //!
 //! As soon as the first frame is presented (`first_frame`, called from `launch::ready` before
 //! `plugin_host::first_frame` boots deferred plugins via `start_one_later`), the same thread reads
@@ -36,10 +38,9 @@
 //! snapshot (`<= MAX_LIST_BYTES`, prioritizing the longest contiguous runs so dense hot clusters
 //! stay and isolated one-off hits drop first) when it differs from the stored list by at least
 //! [`WORTH_WRITING`] pages. Unbounded monotonic union is intentionally avoided so warm RSS does
-//! not ratchet upward across sessions. Note: when `touch()` ran on Windows, its pages are already
-//! mapped in the working set; they are trimmed whenever the snapshot exceeds [`MAX_LIST_BYTES`]
-//! (or on a run with `OPENCODE_RUNE_IMAGE_PAGES_TOUCH=off` / a new build). On a first launch with
-//! no list, isolated single-page runs touched only by `away()`'s probe are stripped before saving.
+//! not ratchet upward across sessions. If `QueryWorkingSetEx` fails on any section or returns an
+//! empty snapshot, the previous list is kept unchanged. On a first launch with no list, isolated
+//! single-page runs touched only by `away()`'s probe are stripped before saving.
 //!
 //! The list names the exe by its link time stamp and image size, so a new build never uses an
 //! old one's.
@@ -50,7 +51,7 @@
 // Reading this process's own image headers and working set is Win32; each block says what it relies on.
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Read;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,10 @@ use windows_sys::Win32::System::ProcessStatus::{PSAPI_WORKING_SET_EX_INFORMATION
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 const PAGE: usize = 4096;
+/// PE/COFF section characteristic flags (`IMAGE_SECTION_HEADER::Characteristics`).
+const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 unsafe extern "C" {
     /// The linker's name for the first byte of the image this code is linked into.
@@ -80,10 +85,8 @@ const MAGIC: u32 = u32::from_le_bytes(*b"RLP2");
 /// on debug under the old unbounded union + `+750 ms` post-plugin snapshot + `JOIN = 2` gaps).
 const MAX_LIST_BYTES: usize = 24 * 1024 * 1024;
 const MAX_LIST_PAGES: u32 = (MAX_LIST_BYTES / PAGE) as u32;
-/// Hard cap on unprofiled first-launch cold prefetch (32 MiB = 8,192 pages of `.text` head only,
-/// skipping `.rdata`'s ~41 MiB of locales/grammars/plugin bundles; down from ~162 MiB total).
-const MAX_COLD_BYTES: usize = 32 * 1024 * 1024;
-const MAX_COLD_PAGES: u32 = (MAX_COLD_BYTES / PAGE) as u32;
+/// Maximum valid `launch-pages.bin` size (16-byte header + at most `MAX_LIST_PAGES` 8-byte runs).
+const MAX_LIST_FILE_BYTES: usize = 16 + MAX_LIST_PAGES as usize * 8;
 /// Runs at most this far apart are asked for as one read in `PrefetchVirtualMemory` (standby list
 /// only; does not add gap pages to the process working set). One call reads its runs one after the
 /// other (`MiPrefetchVirtualMemory` takes a hard fault per run and waits for it), so several
@@ -117,27 +120,25 @@ enum GateState {
     Presented,
 }
 
-static FIRST_FRAME_NOTIFIED: AtomicBool = AtomicBool::new(false);
 static FIRST_FRAME: (Mutex<GateState>, Condvar) = (Mutex::new(GateState::Waiting), Condvar::new());
 
 /// Signals that the first window's first frame has been presented (`launch::ready`), before
 /// deferred plugins (`start_one_later`) and background post-launch tasks start. Idempotent.
 pub(crate) fn first_frame() {
-    if FIRST_FRAME_NOTIFIED.swap(true, Ordering::AcqRel) {
+    let mut state = FIRST_FRAME.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *state == GateState::Presented {
         return;
     }
-    let mut state = FIRST_FRAME.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     *state = GateState::Presented;
     FIRST_FRAME.1.notify_all();
 }
 
-/// The exe as loaded: where, which build, its `.text` code sections, and all sections a launch
-/// reads (`.text`, `.rdata`) as `(first page, pages)` from its base.
+/// The exe as loaded: where, which build, and the readable non-writable non-discardable sections
+/// a launch reads (`.text`, `.rdata`) as `(first page, pages)` from its base.
 struct Image {
     base: usize,
     stamp: u32,
     size: u32,
-    text: Runs,
     sections: Runs,
 }
 
@@ -146,7 +147,7 @@ type Runs = Vec<(u32, u32)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// A list's pages (<= `MAX_LIST_BYTES`), else `.text` head (<= `MAX_COLD_BYTES`), when away.
+    /// A list's pages (`<= MAX_LIST_BYTES`), else full `.text` + `.rdata` into standby, when away.
     Auto,
     /// Full `.text` + `.rdata` unconditionally (benchmark arm).
     All,
@@ -171,7 +172,7 @@ enum Event {
     Prefetched,
     Touched,
     FirstFrame { presented: bool },
-    Captured { used: Runs },
+    Captured { used: Option<Runs> },
 }
 
 enum Effect {
@@ -207,8 +208,7 @@ fn step(state: &mut State, event: Event, image: &Image, can_touch: bool, can_sav
             let wanted = match (&listed, mode) {
                 (Some(runs), Mode::Auto | Mode::Listed) => Some(runs.clone()),
                 (None, Mode::Listed) => None,
-                (_, Mode::All) => Some(image.sections.clone()),
-                (None, Mode::Auto) => Some(cold_runs(image)),
+                _ => Some(image.sections.clone()),
             };
             match wanted.filter(|r| !r.is_empty()) {
                 Some(runs) if mode == Mode::Auto => {
@@ -253,13 +253,17 @@ fn step(state: &mut State, event: Event, image: &Image, can_touch: bool, can_sav
             vec![Effect::Capture]
         }
         (State::WaitingFirstFrame { .. }, Event::FirstFrame { presented: false }) => Vec::new(),
-        (State::Capturing { listed, mut sampled }, Event::Captured { mut used }) => {
+        (State::Capturing { listed, mut sampled }, Event::Captured { used: Some(raw) }) => {
+            let mut used = join(raw, 0);
             if listed.is_none() && !sampled.is_empty() {
                 strip_isolated_samples(&mut used, &mut sampled);
             }
-            let fresh = cap_runs(join(used, 0), MAX_LIST_PAGES);
+            let fresh = cap_runs(used, MAX_LIST_PAGES);
+            if fresh.is_empty() {
+                return Vec::new();
+            }
             let write = match &listed {
-                None => !fresh.is_empty(),
+                None => true,
                 Some(known) => diff_pages(known, &fresh) >= WORTH_WRITING,
             };
             if write {
@@ -292,21 +296,19 @@ pub fn ask() {
     std::thread::Builder::new().name("image-pages".into()).spawn(move || run(mode, threads, ask)).ok();
 }
 
-/// The update helper: asks for the new version's `.text` head (capped at [`MAX_COLD_BYTES`], or
-/// full `.text` + `.rdata` when `OPENCODE_RUNE_IMAGE_PAGES=all`) while waiting for the old version.
+/// The update helper: asks for the whole code and constants of its own image (into the OS standby
+/// list; zero RSS cost) on a thread beside its wait for the old version. Windows has no link-order
+/// symbol packing, so a new version's first launch faults across the whole image without this.
 pub fn warm() {
-    let env = std::env::var_os("OPENCODE_RUNE_IMAGE_PAGES");
     // `helper-off`: only this is off (the launch's own asking stays), for timing one against the other.
-    if env.as_deref().is_some_and(|v| v == "off" || v == "helper-off") {
+    if std::env::var_os("OPENCODE_RUNE_IMAGE_PAGES").is_some_and(|v| v == "off" || v == "helper-off") {
         return;
     }
-    let all = env.as_deref().is_some_and(|v| v == "all");
     std::thread::Builder::new()
         .name("image-pages".into())
-        .spawn(move || {
+        .spawn(|| {
             if let Some(image) = image() {
-                let runs = if all { image.sections.clone() } else { cold_runs(&image) };
-                prefetch(&image, &runs, 1);
+                prefetch(&image, &image.sections, 1);
             }
             crate::collect_thread_heap();
         })
@@ -329,7 +331,7 @@ fn processors() -> usize {
 fn run(mode: Mode, threads: usize, ask: usize) {
     let Some(image) = image() else { return };
     let path = crate::dirs::cache().map(|dir| dir.join("launch-pages.bin"));
-    let listed = path.as_deref().and_then(|p| std::fs::read(p).ok()).and_then(|bytes| decode(&bytes, &image));
+    let listed = path.as_deref().and_then(|p| read_list(p, &image));
     // With fewer than four processors the reads would take the launch's own time.
     let can_touch = threads > 0 && processors() >= 4;
     let can_save = path.is_some();
@@ -370,14 +372,9 @@ fn run(mode: Mode, threads: usize, ask: usize) {
             }
         }
     }
-    // Reclaim the working-set query buffer (~660 KiB) from this thread's mimalloc heap before exit.
-    crate::collect_thread_heap();
 }
 
 fn wait_first_frame() -> bool {
-    if FIRST_FRAME_NOTIFIED.load(Ordering::Acquire) {
-        return true;
-    }
     let deadline = Instant::now() + WAIT_MAX;
     let mut state = FIRST_FRAME.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     while *state == GateState::Waiting {
@@ -393,34 +390,35 @@ fn wait_first_frame() -> bool {
     true
 }
 
+/// Reads and decodes `launch-pages.bin`, rejecting oversized files before allocating.
+fn read_list(path: &std::path::Path, image: &Image) -> Option<Runs> {
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 16 || len > MAX_LIST_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_LIST_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_LIST_FILE_BYTES {
+        return None;
+    }
+    decode(&bytes, image)
+}
+
 fn write_list(path: &std::path::Path, runs: &[(u32, u32)], image: &Image) {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
-    // Written beside and renamed: a launch that reads it meanwhile gets the old list or the new.
-    let partial = path.with_extension("bin.new");
+    // Written beside under a PID-tagged name and renamed so concurrent launches never collide on
+    // the temp file and readers see either the old list or the new.
+    let partial = path.with_file_name(format!("launch-pages.bin.{}.new", std::process::id()));
     if std::fs::write(&partial, encode(runs, image)).is_ok() {
-        std::fs::rename(&partial, path).ok();
-    }
-}
-
-/// First-launch cold prefetch range: the head of `.text` capped at [`MAX_COLD_PAGES`], skipping
-/// `.rdata` (cold non-English locales, grammars, bundled plugin assets).
-fn cold_runs(image: &Image) -> Runs {
-    let source = if image.text.is_empty() { &image.sections } else { &image.text };
-    let mut out = Runs::new();
-    let mut rem = MAX_COLD_PAGES;
-    for &(first, len) in source {
-        if rem == 0 {
-            break;
+        if std::fs::rename(&partial, path).is_err() {
+            std::fs::remove_file(&partial).ok();
         }
-        let take = len.min(rem);
-        if take > 0 {
-            out.push((first, take));
-            rem -= take;
-        }
+    } else {
+        std::fs::remove_file(&partial).ok();
     }
-    out
 }
 
 /// The app's image ([`base`]), from its headers in memory.
@@ -441,22 +439,34 @@ fn image() -> Option<Image> {
         if table + count * 40 > PAGE {
             return None;
         }
-        let mut text = Runs::new();
+        let size = u32_at(pe + 24 + 56);
+        let img_pages = size / PAGE as u32;
         let mut sections = Runs::new();
         for i in 0..count {
             let at = table + i * 40;
             let name = std::slice::from_raw_parts((base + at) as *const u8, 8);
-            let is_text = name.starts_with(b".text\0");
-            if is_text || name.starts_with(b".rdata\0") {
-                let run = (u32_at(at + 12) / PAGE as u32, u32_at(at + 8).div_ceil(PAGE as u32));
-                if is_text {
-                    text.push(run);
-                }
-                sections.push(run);
+            if !name.starts_with(b".text\0") && !name.starts_with(b".rdata\0") {
+                continue;
+            }
+            let flags = u32_at(at + 36);
+            if flags & IMAGE_SCN_MEM_READ == 0 || flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE) != 0 {
+                continue;
+            }
+            let rva = u32_at(at + 12);
+            let vsize = u32_at(at + 8);
+            let first = rva / PAGE as u32;
+            let pages = (rva % PAGE as u32).saturating_add(vsize).div_ceil(PAGE as u32);
+            if pages > 0 && first.checked_add(pages).is_some_and(|end| end <= img_pages) {
+                sections.push((first, pages));
             }
         }
-        Some(Image { base, stamp: u32_at(pe + 8), size: u32_at(pe + 24 + 56), text, sections })
+        Some(Image { base, stamp: u32_at(pe + 8), size, sections })
     }
+}
+
+/// Whether `page` lies in a readable, non-writable, non-discardable section of `image`.
+fn readable(image: &Image, page: u32) -> bool {
+    image.sections.iter().any(|&(first, pages)| page >= first && page - first < pages)
 }
 
 /// Whether `runs`' pages wait on the disk: up to `samples` of them, evenly spread, read one byte
@@ -481,13 +491,17 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
         }) else {
             continue;
         };
-        if (page + 1) * PAGE as u64 > u64::from(image.size) {
+        let Ok(page) = u32::try_from(page) else {
+            continue;
+        };
+        if (u64::from(page) + 1) * PAGE as u64 > u64::from(image.size) || !readable(image, page) {
             continue;
         }
-        sampled.push(page as u32);
+        sampled.push(page);
         let started = Instant::now();
-        // SAFETY: a page inside this process's own image (checked against its size above), in
-        // its code or constants, which stay mapped and readable for the life of the process.
+        // SAFETY: `page` is verified against `image.size` and `readable(image, page)` (a readable,
+        // non-writable, non-discardable `.text` / `.rdata` section), which stays mapped and
+        // readable for the life of the process.
         std::hint::black_box(unsafe { std::ptr::read_volatile((image.base + page as usize * PAGE) as *const u8) });
         if started.elapsed() >= AWAY {
             slow += 1;
@@ -502,7 +516,8 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
 }
 
 /// Drops isolated 1-page runs that match a page probed by [`away`], keeping any sampled page whose
-/// immediate neighbor was also faulted by real launch activity.
+/// immediate neighbor was also faulted by real launch activity. Expects `runs` to be coalesced
+/// (`join(runs, 0)`).
 fn strip_isolated_samples(runs: &mut Runs, sampled: &mut Vec<u32>) {
     sampled.sort_unstable();
     sampled.dedup();
@@ -548,17 +563,12 @@ fn prefetch(image: &Image, runs: &[(u32, u32)], threads: usize) {
 /// fault, which maps it into the process for every thread: taken here, the launch's own threads
 /// find the page mapped.
 fn touch(image: &Image, runs: &[(u32, u32)], threads: usize) {
-    let pages: Vec<u32> = runs
-        .iter()
-        .flat_map(|&(first, pages)| first..first + pages)
-        .filter(|&page| image.sections.iter().any(|&(first, pages)| page >= first && page - first < pages))
-        .collect();
+    let pages: Vec<u32> = runs.iter().flat_map(|&(first, pages)| first..first + pages).filter(|&page| readable(image, page)).collect();
     let base = image.base;
     let read = move |pages: &[u32]| {
         for &page in pages {
-            // SAFETY: a page of this process's own code or constants (inside one of the image's
-            // `.text` / `.rdata` sections, checked above), which stay mapped and readable for
-            // the life of the process.
+            // SAFETY: a page of this process's own readable, non-writable, non-discardable
+            // `.text` / `.rdata` section (`readable`), which stays mapped for the life of the process.
             std::hint::black_box(unsafe { std::ptr::read_volatile((base + page as usize * PAGE) as *const u8) });
         }
     };
@@ -574,8 +584,12 @@ fn touch(image: &Image, runs: &[(u32, u32)], threads: usize) {
     });
 }
 
-/// The pages of the image's code and constants this process holds now (exact contiguous runs).
-fn held(image: &Image) -> Runs {
+/// The pages of the image's code and constants this process holds now (exact contiguous runs), or
+/// `None` if `QueryWorkingSetEx` fails on any section (so an existing list is never clobbered).
+fn held(image: &Image) -> Option<Runs> {
+    if image.sections.is_empty() {
+        return None;
+    }
     let mut runs = Runs::new();
     for &(first, pages) in &image.sections {
         let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..pages as usize)
@@ -588,7 +602,7 @@ fn held(image: &Image) -> Runs {
         // SAFETY: an array this frame owns, with its size in bytes; the call fills each entry's attributes.
         let ok = unsafe { QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), (info.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
         if ok == 0 {
-            continue;
+            return None;
         }
         for (i, entry) in info.iter().enumerate() {
             // SAFETY: the union's integer view; bit 0 says the page is in the working set.
@@ -602,7 +616,7 @@ fn held(image: &Image) -> Runs {
             }
         }
     }
-    runs
+    Some(runs)
 }
 
 /// Caps `runs` (sorted, disjoint) to at most `max_pages`, keeping the longest contiguous runs
@@ -666,13 +680,17 @@ fn encode(runs: &[(u32, u32)], image: &Image) -> Vec<u8> {
     out
 }
 
-/// The list in `bytes`, when it is this exe's and whole, normalized and capped to [`MAX_LIST_PAGES`].
+/// The list in `bytes`, when it is this exe's, non-empty, bounded, and whole, normalized and
+/// capped to [`MAX_LIST_PAGES`].
 fn decode(bytes: &[u8], image: &Image) -> Option<Runs> {
     let word = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     if word(0)? != MAGIC || word(1)? != image.stamp || word(2)? != image.size {
         return None;
     }
     let count = word(3)? as usize;
+    if count == 0 || count > MAX_LIST_PAGES as usize {
+        return None;
+    }
     let expected = count.checked_mul(8)?.checked_add(16)?;
     if bytes.len() != expected {
         return None;

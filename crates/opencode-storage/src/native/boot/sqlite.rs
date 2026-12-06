@@ -252,7 +252,7 @@ fn offer_early(conn: &Connection, early: &mut Vec<EarlyCache>, report: &mut Boot
     for e in early.drain(..) {
         let hit = conn
             .query_row("SELECT data FROM cache WHERE key = ?1 AND version = ?2", rusqlite::params![e.key, e.version], |r| {
-                let bytes = r.get_ref(0)?.as_bytes()?;
+                let bytes = r.get_ref(0)?.as_blob()?;
                 let len = bytes.len();
                 let hash = twox_hash::XxHash3_64::oneshot(bytes);
                 (e.offer)(bytes);
