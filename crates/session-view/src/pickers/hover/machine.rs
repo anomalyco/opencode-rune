@@ -8,9 +8,13 @@ use rune::machine::{Attempt, Effects};
 /// `FLYOUT_OPEN_DELAY_MS`: how long the pointer rests on a row before its flyout opens, unless
 /// a flyout was just open.
 pub const OPEN_DELAY: f64 = 0.1;
-/// `FLYOUT_AIM_TIMEOUT_MS`: how long the pointer may rest on a row inside the safe triangle
-/// before the flyout moves to that row.
-pub const AIM_TIMEOUT: f64 = 0.3;
+/// How long the pointer may rest on a row inside the safe triangle before the flyout moves to
+/// that row. Desktop waits 300 ms (`FLYOUT_AIM_TIMEOUT_MS`) and restarts it on every move; here
+/// only progress toward the flyout ([`AIM_PROGRESS`]) restarts it, so a pointer that stops or
+/// jitters on a row hands over in at most this long.
+pub const AIM_TIMEOUT: f64 = 0.18;
+/// How far (pt) the pointer must move toward the flyout to count as still aiming at it.
+pub const AIM_PROGRESS: f32 = 1.0;
 /// `FLYOUT_WARM_MS`: how long after a flyout closes that the next row's flyout still opens at once.
 pub const WARM: f64 = 0.3;
 
@@ -36,8 +40,8 @@ pub enum State {
     Open { attempt: Attempt, id: String, apex: Point },
     Keyed { attempt: Attempt, id: String, option: Option<usize> },
     /// The pointer crossed onto row `target` on its way to the flyout; the flyout stays on `id`
-    /// while it keeps moving.
-    Aiming { attempt: Attempt, id: String, apex: Point, target: String },
+    /// while it keeps moving toward it. `at`: where it last made progress.
+    Aiming { attempt: Attempt, id: String, apex: Point, target: String, at: Point },
 }
 
 impl Default for State {
@@ -207,15 +211,20 @@ fn moved(state: &mut State, id: &str, active: Option<&str>, point: Point, flyout
     let open = matches!(state, State::Open { .. } | State::Aiming { .. });
     // On its way to the flyout, the pointer crosses other rows without taking the flyout with it.
     if open && flyout_id(state) != Some(id) && inside(point, apex(state), flyout) {
-        // Each move restarts the wait: the flyout moves only once the pointer rests on the row.
-        if let State::Aiming { attempt, target, .. } = state
+        // Only a move toward the flyout restarts the wait; a rest or a jitter lets it run out, so
+        // the flyout follows the pointer onto the row it stopped on without lag.
+        if let State::Aiming { attempt, target, at, .. } = state
             && target.as_str() == id
         {
+            if !toward(*at, point, flyout) {
+                return Effects::none();
+            }
+            *at = point;
             return Effects::one(Effect::Schedule { kind: Timer::Aim, attempt: *attempt, delay: AIM_TIMEOUT });
         }
         let attempt = following(attempt(state));
         let (from, apex) = (flyout_id(state).unwrap_or_default().to_owned(), apex(state));
-        *state = State::Aiming { attempt, id: from, apex, target: id.to_owned() };
+        *state = State::Aiming { attempt, id: from, apex, target: id.to_owned(), at: point };
         return Effects::one(Effect::Schedule { kind: Timer::Aim, attempt, delay: AIM_TIMEOUT });
     }
     // Back on the flyout's own row: the pointer becomes the triangle's apex again.
@@ -312,6 +321,15 @@ pub fn flyout_id(state: &State) -> Option<&str> {
 /// under the pointer; a keyboard scroll keeps both.
 pub fn follows_pointer(state: &State) -> bool {
     !matches!(state, State::Closed { input: Input::Keyboard, .. } | State::Keyed { .. })
+}
+
+/// Whether the pointer moving from `from` to `to` closed at least [`AIM_PROGRESS`] on the flyout's
+/// near edge.
+fn toward(from: Point, to: Point, flyout: Option<Rect>) -> bool {
+    let Some(f) = flyout else { return false };
+    let dx = to[0] - from[0];
+    let gain = if f[0] >= from[0] { dx } else { -dx };
+    gain >= AIM_PROGRESS
 }
 
 /// `inside`: whether `p` is in the triangle from `apex` to the flyout's near corners, as on macOS.

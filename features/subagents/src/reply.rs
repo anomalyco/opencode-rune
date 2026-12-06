@@ -47,6 +47,20 @@ const SUMMARY_FADE: f32 = 18.0;
 /// an orphaned variant label beside `·`.
 const MODEL_MIN_W: f32 = 40.0;
 
+/// How long the latest run took, or has taken so far: from when it started (`time.busy`), not
+/// from when the session was made, so a follow-up that wakes an old worker counts its own
+/// seconds. Without `time.busy` a running session counts from when its last run ended
+/// (`run_started`), and a finished one from its creation.
+fn run_ms(host: &dyn SubagentsHost, info: &SessionInfo, running: bool) -> i64 {
+    let end = if running { run_clock(host) } else { info.idle.unwrap_or(info.updated) };
+    let start = match info.busy {
+        Some(busy) if busy >= info.created && busy <= end => busy,
+        _ if running => host.run_started(&info.id, None),
+        _ => info.created,
+    };
+    end - start.min(end)
+}
+
 fn bar_w(s: &str) -> f32 {
     if s.is_empty() { 0.0 } else { rune::text::measure(s, &[], BAR, None).0 }
 }
@@ -111,15 +125,18 @@ fn model_view(p: &Pal, m: SubagentModel) -> (El, f32) {
 fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> Option<El> {
     let info = host.session_info(id).filter(|i| i.parent.is_some())?;
     let running = subtree_running(host, id);
-    let (glyph, status) = if running {
-        (None, Some(opencode_i18n::t!("session.child.status.running")))
+    // A clean run stays as quiet as the rest of the bar; a failed one is red and an interrupted
+    // one amber, its mark and word both, as the timeline marks them.
+    let quiet = (p.faint, p.icon_faint);
+    let (glyph, status, (tone, icon_tone)) = if running {
+        (None, Some(opencode_i18n::t!("session.child.status.running")), quiet)
     } else {
         match info.outcome.as_deref() {
-            Some("succeeded") => (Some(&ic::CHECK), Some(opencode_i18n::t!("session.child.status.succeeded"))),
+            Some("succeeded") => (Some(&ic::CHECK), Some(opencode_i18n::t!("session.child.status.succeeded")), quiet),
             // Official `subagent-bar.tsx:53-55` uses `close` for both failed and interrupted runs.
-            Some("failed") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.failed"))),
-            Some("interrupted") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.interrupted"))),
-            _ => (None, None),
+            Some("failed") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.failed")), (p.danger, p.danger)),
+            Some("interrupted") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.interrupted")), (p.warning, p.warning)),
+            _ => (None, None, quiet),
         }
     };
     let words = |t: String| text(t).font(BAR).color(p.faint).single_line();
@@ -138,9 +155,8 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
         out
     };
     if let Some(st) = status {
-        let end = if running { run_clock(host) } else { info.idle.unwrap_or(info.updated) };
-        let ms = end - info.created.min(end);
-        summary = sep(summary, &mut count, &mut min_w).child(words(st.to_owned()).key("status"));
+        let ms = run_ms(host, info, running);
+        summary = sep(summary, &mut count, &mut min_w).child(text(st.to_owned()).font(BAR).color(tone).single_line().key("status"));
         min_w += bar_w(st);
         summary = sep(summary, &mut count, &mut min_w).child(run_time(format!("bar-time-{id}"), ms, BAR, p.faint));
         min_w += bar_w(&crate::elapsed(ms));
@@ -180,7 +196,7 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
     if status.is_some() {
         let mark = el().key("status-icon").size(16.0, 16.0).center();
         line = line.child(match glyph {
-            Some(g) => mark.child(icon(g, 14.0).color(p.icon_faint)),
+            Some(g) => mark.child(icon(g, 14.0).color(icon_tone)),
             None => mark.child(activity_ring_sized(p, 16.0)),
         });
     }

@@ -539,6 +539,58 @@ pub fn busy_ink(k: &rune_kit::Kit) -> Color {
     k.c.icon_muted
 }
 
+// Two busy marks, one role each:
+// - a session's turn running, in any navigation row (pinned, sidebar, inbox, new navigation):
+//   [`session_busy`], the same 14 pt glyph the tab strip draws beside it;
+// - a short system or IO action (stopping a shell, a check, an upload): [`io_loader`].
+
+/// A running session's mark in a navigation row: [`tab_busy_glyph`] at 14 pt, as Rune's tab
+/// strip draws it, so a pinned row and the unpinned row under it read alike.
+pub fn session_busy(p: &Pal) -> El {
+    tab_busy_glyph(crate::palette::kit(p), 14.0)
+}
+
+/// A short system or IO action in progress: rune-kit's `Loader` at `size` (14 inline, 16 in a
+/// status row) in [`busy_ink`]. Not for a session's turn ([`session_busy`]).
+pub fn io_loader(p: &Pal, size: f32) -> El {
+    let k = crate::palette::kit(p);
+    rune_kit::Loader::new().size(size).color(busy_ink(k)).build(k)
+}
+
+/// A session state a navigation row marks with a dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    Unread,
+    /// A permission or question waits.
+    Attention,
+    Failed,
+}
+
+/// A status dot in a row's 20 pt status slot, as Rune's tab strip draws it (`tab.rs` `DOT`).
+pub const DOT: f32 = 7.0;
+/// A status dot laid over an avatar's corner (`tab.rs` `BADGE`).
+pub const DOT_BADGE: f32 = 6.0;
+
+/// A dot's ink, the tab strip's (`tab.rs` `dot_color`): accent for unread, warning for
+/// attention, danger for a failed turn.
+pub fn dot_color(p: &Pal, dot: Dot) -> Color {
+    match dot {
+        Dot::Unread => p.bg_accent,
+        Dot::Attention => p.warning,
+        Dot::Failed => p.danger,
+    }
+}
+
+/// A `size` pt status dot ([`DOT`] in a slot, [`DOT_BADGE`] over an avatar), keyed by its state.
+pub fn status_dot(p: &Pal, dot: Dot, size: f32) -> El {
+    let key = match dot {
+        Dot::Unread => "unread",
+        Dot::Attention => "attention",
+        Dot::Failed => "failed",
+    };
+    el().key(key).size(size, size).radius(size / 2.0).fill(dot_color(p, dot)).a11y_hidden()
+}
+
 /// Desktop's eased fade into clear (`index.css:224-243`, `select-dialog.css:131-148`): `bg` at
 /// full strength through its sixteen stops, as CSS writes an eased curve as a stop list.
 pub fn eased_fade(bg: Color) -> [(f32, Color); 16] {
