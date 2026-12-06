@@ -12,15 +12,16 @@ use rune::Waker;
 use serde_json::Value;
 
 const STILL_TRYING: &str = "OpenCode isn't answering. Still trying.";
-const ENTRIES: usize = 12;
-const MEMORY_BYTES: usize = 64 << 20;
-pub const WARM: usize = 6;
+const ENTRIES: usize = 6;
+const MEMORY_BYTES: usize = 16 << 20;
+pub const WARM: usize = 2;
 const NEAR_TOP: f32 = 200.0;
 
 mod bridge;
 mod cache_ref;
 mod early;
 mod machines;
+mod ready;
 mod shown;
 mod sync;
 mod worker;
@@ -77,7 +78,7 @@ impl State {
         self.sync.retain(keep);
         let server = self.server().to_owned();
         if let Some(pool) = &self.pool && let QueueState::Running(q) = &mut *pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner) {
-            q.ready.retain(|p| keep(&p.key.id));
+            q.ready.retain(|e| keep(&e.page().key.id));
         }
         self.histories.retain(&server, keep);
         self.gaps.retain(|id, _| keep(id));
@@ -89,7 +90,7 @@ impl State {
         self.sync.forget(id);
         let server = self.server().to_owned();
         if let Some(pool) = &self.pool && let QueueState::Running(q) = &mut *pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner) {
-            q.ready.retain(|p| p.key.id != id);
+            q.ready.retain(|e| e.page().key.id != id);
         }
         self.histories.forget(&server, id);
         self.gaps.remove(id);
@@ -101,7 +102,7 @@ impl State {
         let Some(pool) = &self.pool else { return Vec::new() };
         let guard = pool.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         let QueueState::Running(q) = &*guard else { return Vec::new() };
-        q.ready.iter().flat_map(|p| p.messages.iter()).filter_map(|m| match m { Message::User { id, .. } => Some(id.clone()), _ => None }).collect()
+        ready::user_message_ids(&q.ready)
     }
 
     pub fn has_pool(&self) -> bool {
@@ -208,7 +209,7 @@ struct Queue {
     epoch: u64,
     jobs: VecDeque<Job>,
     active: HashSet<(u64, Key, Option<String>, bool)>,
-    ready: VecDeque<Arc<Page>>,
+    ready: VecDeque<ready::ReadyEntry>,
     failed: HashMap<Key, Instant>,
     /// When the open lane's reads began failing to get an answer; cleared by one that does.
     health: LaneHealth,
@@ -282,7 +283,7 @@ impl Pages {
     pub(crate) fn fixture(ready: impl IntoIterator<Item = Arc<Page>>) -> (Self, Sender<PageResult>) {
         let (send, results) = channel();
         let mut q = Queue::default();
-        q.ready.extend(ready);
+        q.ready.extend(ready.into_iter().map(ready::ReadyEntry::Loaded));
         (Self { shared: Arc::new((Mutex::new(QueueState::Running(Box::new(q))), Condvar::new())), results, wake: None, server: String::new(), #[cfg(target_arch = "wasm32")] lanes: None }, send)
     }
     pub fn live(server: Server, wake: Waker, early: Option<Early>, images: Arc<rune::ImageCache>) -> Self {
@@ -336,13 +337,10 @@ impl Pages {
 
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
     pub fn peek(&self, id: &str) -> Option<Arc<Page>> {
-        let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let QueueState::Running(q) = &mut *guard else { return None };
-        let at = q.ready.iter().position(|p| p.key.id == id)?;
-        let page = q.ready.remove(at)?;
-        q.ready.push_back(page.clone());
-        Some(page)
+        match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::peek(&mut q.ready, id), QueueState::Stopped => None }
     }
+    pub(super) fn adopt(&self, page: &Arc<Page>) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { ready::adopt_arc(&mut q.ready, page); } }
+    fn take_for_open(&self, id: &str) -> ready::OpenCache { match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::take_for_open(&mut q.ready, id), QueueState::Stopped => ready::OpenCache::Miss } }
 
     pub fn request(&self, key: Key, foreground: bool) {
         self.enqueue(Job { epoch: 0, key, foreground, cursor: None, limit: LATEST, one: false });
@@ -360,7 +358,7 @@ impl Pages {
         let speculative = !job.foreground && job.cursor.is_none();
         q.failed.retain(|_, until| *until > Instant::now());
         if speculative && q.failed.contains_key(&job.key) { return; }
-        if speculative && job.key.updated != 0 && q.ready.iter().any(|p| p.key == job.key) { return; }
+        if speculative && job.key.updated != 0 && ready::has_key(&q.ready, &job.key) { return; }
         // A speculative in-flight read lacks explicit-open capabilities. It must not
         // swallow the foreground read when the reader selects its session.
         if q.active.contains(&(q.epoch, job.key.clone(), job.cursor.clone(), true))
@@ -522,19 +520,17 @@ impl crate::App {
         if self.queue.starts.has(id) { return; }
         if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.bridges.remove(id); }
         let Some(pages) = &self.pages.pool else { return };
-        let ready = pages.peek(id);
+        let has_t = self.transcripts.contains_key(id);
+        let synced = has_t && self.pages.sync.live(id) && !self.launch.cold_transcript.as_ref().is_some_and(|c| c.id == id);
         let key = self.page_key(id);
-        let synced = self.transcripts.contains_key(id) && self.pages.sync.live(id)
-            && !self.launch.cold_transcript.as_ref().is_some_and(|c| c.id == id);
-        // A tab visit is not a reload: reading an identical cached page also reparses it
-        // and invalidates its projection. Newer server stamps and explicit reloads still
-        // read; stream reconnection discards cached pages in `forgive`.
-        if !synced || key.updated == 0 || crate::reconnect::down(self) || ready.as_ref().is_none_or(|page| page.key != key || !page.explicit_open) {
-            pages.request(key, true);
-        }
-        if let Some(page) = ready {
-            if !synced { self.show_page(&page, tx); }
-            else { self.schedule_history(&page, tx); }
+        let cached = if synced { pages.peek(id).map_or(ready::OpenCache::Miss, ready::OpenCache::Adopted) } else { pages.take_for_open(id) };
+        let fresh = matches!(&cached, ready::OpenCache::Loaded(p) if p.key == key && p.explicit_open)
+            || (has_t && matches!(&cached, ready::OpenCache::Adopted(p) if p.key == key && p.explicit_open));
+        if !synced || key.updated == 0 || crate::reconnect::down(self) || !fresh { pages.request(key, true); }
+        match cached {
+            ready::OpenCache::Loaded(page) => self.show_page_arc(page, tx),
+            ready::OpenCache::Adopted(page) if synced => self.schedule_history(&page, tx),
+            ready::OpenCache::Adopted(_) | ready::OpenCache::Miss => {}
         }
     }
 
@@ -590,9 +586,8 @@ impl crate::App {
                         if closed { gaps.remove(id.as_str()); }
                     }
                     None => {
-                        // Cursor order, not ID order: a steered prompt can have an older ID than history.
-                        messages.append(&mut t.messages);
-                        t.messages = messages;
+                        let mut combined = Vec::with_capacity(messages.len() + t.messages.len());
+                        combined.extend(messages); combined.append(&mut t.messages); t.messages = combined;
                     }
                 }
                 0

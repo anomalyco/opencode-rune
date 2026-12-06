@@ -59,6 +59,9 @@ impl App {
     /// Shows an owned `Arc<Page>`, moving `page.messages` without cloning when uniquely held
     /// (all history/single-message reads and any evicted/superseded newest page).
     pub(super) fn show_page_arc(&mut self, page: std::sync::Arc<Page>, tx: &mut rune::Tx) {
+        if let Some(pool) = &self.pages.pool {
+            pool.adopt(&page);
+        }
         match std::sync::Arc::try_unwrap(page) {
             Ok(mut p) => {
                 let msgs = std::mem::take(&mut p.messages);

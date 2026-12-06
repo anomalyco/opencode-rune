@@ -118,7 +118,17 @@ impl Transcript {
     /// Merge a page and return the first message it may have changed. Readers can retain
     /// the prefix, including when a newest-page refresh replaces only recent messages.
     /// `usize::MAX` means every fetched copy was already superseded or the page was empty.
-    pub fn merge_from(&mut self, fresh: Vec<Message>) -> usize {
+    pub fn merge_from(&mut self, mut fresh: Vec<Message>) -> usize {
+        if self.messages.is_empty() {
+            if fresh.is_empty() { return usize::MAX; }
+            for m in &mut fresh {
+                if matches!(m, Message::Assistant(_)) { clear_streaming_message(m.id()); }
+                restamp_message(m);
+            }
+            fresh.shrink_to_fit();
+            self.messages = fresh;
+            return 0;
+        }
         let mut changed = usize::MAX;
         let mut prev_idx: Option<usize> = None;
         let mut index_map: Option<HashMap<String, usize>> = None;
@@ -196,6 +206,9 @@ impl Transcript {
                 changed = changed.min(at);
             }
         }
+        if self.messages.capacity() > self.messages.len().saturating_add(32) {
+            self.messages.shrink_to_fit();
+        }
         changed
     }
 
@@ -255,6 +268,7 @@ impl Transcript {
                 if id.is_empty() || self.messages.iter().any(|m| m.id() == id) {
                     return None;
                 }
+                super::inbox::forget_inbox_payload(&id);
                 let at = self.messages.len();
                 set_user_created(&id, d["time"]["created"].as_i64().unwrap_or(now));
                 let text = s(&d["text"]);
@@ -731,17 +745,15 @@ fn mark_streaming(mid: &str, is_text: bool, ordinal: usize) {
 }
 
 fn is_streaming(mid: &str, is_text: bool, ordinal: usize) -> bool {
-    streaming_parts()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&(mid.to_owned(), is_text, ordinal))
+    let set = streaming_parts().lock().unwrap_or_else(PoisonError::into_inner);
+    !set.is_empty() && set.iter().any(|(m, t, o)| *t == is_text && *o == ordinal && m == mid)
 }
 
 fn unmark_streaming(mid: &str, is_text: bool, ordinal: usize) {
-    streaming_parts()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&(mid.to_owned(), is_text, ordinal));
+    let mut set = streaming_parts().lock().unwrap_or_else(PoisonError::into_inner);
+    if !set.is_empty() {
+        set.retain(|(m, t, o)| !(*t == is_text && *o == ordinal && m == mid));
+    }
 }
 
 fn clear_streaming_message(id: &str) {
