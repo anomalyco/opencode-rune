@@ -10,6 +10,12 @@ impl App {
     /// leaves Settings, as any page the sidebar opens does.
     pub fn open(&mut self, id: &str, tx: &mut Tx) {
         self.close_settings();
+        if self.opening.is_none()
+            && matches!(&*self.route, Route::Session { server, id: open }
+                if server == crate::servers::runtime::active(self) && open == id)
+        {
+            return;
+        }
         if self.can_reveal_outside()
             && let Some(dir) = self.session(id).map(|s| s.directory.clone())
         {
