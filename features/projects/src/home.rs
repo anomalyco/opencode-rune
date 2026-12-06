@@ -138,8 +138,8 @@ pub struct Home {
     pub servers: Vec<ServerView>,
     /// The store's version the machine last read.
     seen: u64,
-    /// Stamp of every host and store input as of the last [`sync`]; `None` before the first sync.
-    sync_stamp: Option<u64>,
+    /// `(full, topology)` stamps as of the last [`sync`]; `None` before the first sync.
+    sync_stamp: Option<(u64, u64)>,
 }
 
 /// What every window shares, saved in Desktop's global keys.
@@ -449,15 +449,21 @@ fn follow(host: &mut dyn ProjectsHost) {
     }
 }
 
-/// Stamp of every host and Home-store input that [`sync`] reads.
-fn sync_stamp(host: &dyn ProjectsHost) -> u64 {
+/// Server-topology, health, connection, and Home-store stamp (constant across session switches).
+fn topology_stamp(host: &dyn ProjectsHost) -> u64 {
     let mut h = DefaultHasher::new();
-    host.home_sync_stamp().hash(&mut h);
-    STORE.with_borrow(|st| (st.hydrated, st.version).hash(&mut h));
-    match &host.home_state().adding {
-        Adding::Idle => 0u64.hash(&mut h),
-        Adding::Waiting { attempt, .. } => (1u64, attempt.0).hash(&mut h),
-    }
+    (host.home_topology_stamp(), STORE.with_borrow(|st| (st.hydrated, st.version))).hash(&mut h);
+    h.finish()
+}
+
+/// Full stamp of every host and Home-store input that [`sync`] reads.
+fn sync_stamp(host: &dyn ProjectsHost, topo: u64) -> u64 {
+    let mut h = DefaultHasher::new();
+    let adding = match &host.home_state().adding {
+        Adding::Idle => None,
+        Adding::Waiting { attempt, .. } => Some(attempt.0),
+    };
+    (host.home_sync_stamp(), topo, adding).hash(&mut h);
     h.finish()
 }
 
@@ -515,8 +521,8 @@ fn sync(host: &mut dyn ProjectsHost) {
     let fx = step(host, machine::Event::EnvSynced(env));
     run(host, fx, &mut Tx::default());
     added(host);
-    let stamp = sync_stamp(host);
-    host.home_state_mut().sync_stamp = Some(stamp);
+    let topo = topology_stamp(host);
+    host.home_state_mut().sync_stamp = Some((sync_stamp(host, topo), topo));
 }
 
 /// The server's first reads landed (or there's no server to read: a fixture).
@@ -551,7 +557,7 @@ fn run(host: &mut dyn ProjectsHost, fx: Effects<machine::Effect>, tx: &mut Tx) {
 }
 
 /// Marks an in-flight [`add`] ready to settle on the next [`poll`] tick even while off-Home.
-pub(crate) fn note_project_opened(host: &mut dyn ProjectsHost) {
+pub(crate) fn note_project_opened(host: &mut dyn ProjectsHost, tx: &mut Tx) {
     let hr: &dyn ProjectsHost = host;
     let matched = matches!(
         &hr.home_state().adding,
@@ -563,6 +569,7 @@ pub(crate) fn note_project_opened(host: &mut dyn ProjectsHost) {
     );
     if matched && let Adding::Waiting { landed, .. } = &mut host.home_state_mut().adding {
         *landed = true;
+        tx.wake_after(std::time::Duration::ZERO);
     }
 }
 
@@ -609,21 +616,22 @@ fn needs_retarget(state: &home_load::State, target: Option<&Target>) -> bool {
     }
 }
 
-/// Each poll: while Home or its browser modal shows (plus initial hydration, a closed remote
-/// picker, or a landed [`add`]), syncs the servers' latest state whenever any Home input moved,
-/// and while Home shows, keeps its list's phase aligned with the focused server.
+/// Each poll: syncs on initial hydration, topology/store changes, picker close, or landed [`add`]
+/// (and full input changes while Home or its browser modal shows); keeps `home_load` in step.
 pub fn poll(host: &mut dyn ProjectsHost, tx: &mut Tx) -> bool {
     let landed = landing(host, tx);
     let closed = remote_picker::poll(host, tx);
     let shown = host.is_home_route() && !host.settings_open();
     let st = host.home_state();
-    let browser_open = !matches!(st.browser, Browser::Closed);
+    let active = shown || !matches!(st.browser, Browser::Closed);
     let adding_landed = matches!(st.adding, Adding::Waiting { landed: true, .. });
-    let last_stamp = st.sync_stamp;
-    let needs_sync = closed
-        || adding_landed
-        || last_stamp.is_none()
-        || ((shown || browser_open) && last_stamp != Some(sync_stamp(host)));
+    let needs_sync = closed || adding_landed || match st.sync_stamp {
+        None => true,
+        Some((full, prev_topo)) => {
+            let topo = topology_stamp(host);
+            prev_topo != topo || (active && full != sync_stamp(host, topo))
+        }
+    };
     let next_target = (!needs_sync && shown).then(|| target(host));
     let retarget = needs_sync || needs_retarget(&host.home_state().load, next_target.as_ref());
     let now = host.clock();
@@ -638,7 +646,7 @@ pub fn poll(host: &mut dyn ProjectsHost, tx: &mut Tx) -> bool {
         let servers = h.home_state().servers.iter().map(|v| {
             let mut ph = DefaultHasher::new();
             (v.label.as_str(), v.conn.label(), v.sign_in_required(), v.connecting()).hash(&mut ph);
-            for p in &v.projects { (&p.id, &p.name, &p.directory).hash(&mut ph); }
+            for p in &v.projects { (&p.id, &p.name, &p.directory, &p.icon.url, &p.icon.override_url, &p.icon.color).hash(&mut ph); }
             (v.key.clone(), v.health.clone(), v.projects.len(), v.loaded, ph.finish())
         }).collect::<Vec<_>>();
         (selection(h), servers, list_view(h))

@@ -304,17 +304,6 @@ pub fn last_used_project(host: &dyn ProjectsHost) -> Option<&Project> {
     host.project_state().used.iter().find_map(|id| projects.iter().find(|p| &p.id == id))
 }
 
-/// The used projects: those in the retired Projects sidebar's saved order first, then the
-/// others, most recently active first.
-pub fn organized_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
-    let used = used_projects(host);
-    let active = host.active_server();
-    let order = host.project_state().organize_order.get(active.as_str()).map_or(&[][..], Vec::as_slice);
-    let mut list: Vec<&Project> = order.iter().filter_map(|id| used.iter().find(|p| &p.id == id).copied()).collect();
-    list.extend(used.iter().filter(|p| !order.contains(&p.id)).copied());
-    list
-}
-
 /// Server projects this client hasn't added or has hidden from its used list.
 pub fn other_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
     let used_dirs: HashSet<String> = used_projects(host).into_iter().map(|p| opencode_servers::home::same_directory_key(&p.directory)).collect();
@@ -464,7 +453,7 @@ pub fn open_project_dir(host: &mut dyn ProjectsHost, raw_dir: &str, start_sessio
     tx.instant();
     let id = ensure_local_project(host, &dir, None);
     touch_project(host, &id);
-    home::note_project_opened(host);
+    home::note_project_opened(host, tx);
     host.sort_projects();
     if start_session {
         let ses = make_fixture_session(host, &id, &dir);
@@ -502,7 +491,7 @@ pub fn apply_project_opened(
         host.set_draft_dir(dir.clone());
     }
     touch_project(host, &project_id);
-    home::note_project_opened(host);
+    home::note_project_opened(host, tx);
     let server_label = host
         .live_server()
         .map(|s| s.base.trim_start_matches("http://").to_owned())
