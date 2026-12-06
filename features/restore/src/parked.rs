@@ -156,6 +156,30 @@ pub fn park_draft(host: &mut dyn RestoreHost, key: String, text: String, parked:
     }
 }
 
+/// Soft cap on in-memory undo-only editors (`Restore::edits`); active unsent drafts are kept,
+/// and closed/empty drafts already persist their undo history to storage (`undo.rs`).
+const MAX_KEPT_EDITS: usize = 32;
+
+/// Clones `composer` only when it holds text or undo history worth preserving across switches.
+pub(crate) fn snapshot_edit(composer: &TextEdit) -> Option<TextEdit> {
+    (!composer.text.is_empty() || composer.history_len() != (0, 0)).then(|| composer.clone())
+}
+
+/// Stores or removes a parked editor and prunes stale undo-only entries past [`MAX_KEPT_EDITS`].
+pub(crate) fn keep_edit(r: &mut crate::Restore, key: String, edit: Option<TextEdit>) {
+    match edit {
+        Some(e) => {
+            r.edits.insert(key.clone(), e);
+            if r.edits.len() > MAX_KEPT_EDITS {
+                r.edits.retain(|k, _| k == &key || r.drafts.contains_key(k));
+            }
+        }
+        None => {
+            r.edits.remove(&key);
+        }
+    }
+}
+
 /// Takes the shown draft out of the composer: its words and the rest.
 pub(crate) fn take_composer_draft(host: &mut dyn RestoreHost) -> (String, Parked) {
     let (pills, caret) = {
@@ -219,10 +243,10 @@ pub fn park_shown_draft(host: &mut dyn RestoreHost) {
     }
     let Some(key) = host.restore_mut().shown.take() else { return };
     host.swap_composer_mode_draft(Some(key.as_str()), None);
-    let edit = host.composer().clone();
+    let edit = snapshot_edit(host.composer());
     let (text, parked) = take_composer_draft(host);
-    host.restore_mut().edits.insert(key.clone(), edit);
-    park_draft(host, key, text, parked);
+    park_draft(host, key.clone(), text, parked);
+    keep_edit(host.restore_mut(), key, edit);
     let composer = host.composer_mut();
     let focused = composer.focused;
     *composer = TextEdit::new("");

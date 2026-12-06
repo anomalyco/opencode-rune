@@ -17,7 +17,7 @@ use opencode_runtime::composer_mode::Mode;
 use opencode_servers::tabs::ClosedTab;
 use serde_json::{Value, json};
 
-use crate::state::organize_expanded_sorted;
+use crate::state::{PersistDebounceEffect, PersistDebounceEvent, organize_expanded_sorted};
 use crate::{ContextFile, GLOBAL, Parked, RestoreHost, RestoreRoute, RestoreTab, RestoreVersions, doc, draft_doc, hydrated, parked, undo};
 
 /// The page as Desktop's last active URL keeps it (`route-storage.ts`): Settings, while open, is
@@ -589,9 +589,10 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
     if prev == Some(v) {
         return;
     }
-    if prev.is_none_or(|p| p.route != v.route) {
+    if host.restore().exit_route_ver.get() != Some(v.route) {
         let active = host.active_session_id().map(str::to_owned);
         host.set_active_exit_session(active.as_deref());
+        host.restore().exit_route_ver.set(Some(v.route));
     }
     if !host.persists() {
         host.restore().versions.set(Some(v));
@@ -705,7 +706,44 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions) {
 /// database behind). Callers outside the scheduled tick (`save_on_close`, `save_on_quit`,
 /// visibility hide) run `show_draft` and `hydrate_restore` first; the per-frame schedule already
 /// runs them before `poll_restore`.
+/// Scheduled per-frame persistence tick: debounces rapid version churn (side/sidebar resize drags,
+/// continuous typing, active session streaming) via `PersistDebounce` (1 s settle, 2 s max wait)
+/// while keeping crash-recovery route tracking and draft blob uploads immediate. Hide/close/quit
+/// paths call [`poll_restore`] directly to flush synchronously with zero data loss.
+pub fn poll_restore_debounced(host: &mut dyn RestoreHost, now: f64, tx: &mut rune::Tx) {
+    if host.persists() && host.restore().blobs.has_arrived() {
+        draft_doc::poll_draft_files(host);
+    }
+    let Some(mut v) = host.restore_versions() else {
+        poll_restore(host);
+        return;
+    };
+    let persisted = host.restore().versions.get();
+    if host.persists() && persisted.is_none_or(|p| p.attach != v.attach || p.restore != v.restore) {
+        draft_doc::poll_draft_files(host);
+        if let Some(next_v) = host.restore_versions() {
+            v = next_v;
+        }
+    }
+    if host.restore().exit_route_ver.get() != Some(v.route) {
+        let active = host.active_session_id().map(str::to_owned);
+        host.set_active_exit_session(active.as_deref());
+        host.restore().exit_route_ver.set(Some(v.route));
+    }
+    let mut debounce = host.restore().debounce.get();
+    let effect = debounce.step(PersistDebounceEvent::Poll { current: v, persisted, now });
+    host.restore().debounce.set(debounce);
+    match effect {
+        PersistDebounceEffect::Skip => {}
+        PersistDebounceEffect::WakeAt(at) => tx.wake_at(at),
+        PersistDebounceEffect::FlushNow => poll_restore_versioned(host, v),
+    }
+}
+
 pub fn poll_restore(host: &mut dyn RestoreHost) {
+    let mut debounce = host.restore().debounce.get();
+    let _ = debounce.step(PersistDebounceEvent::Flushed);
+    host.restore().debounce.set(debounce);
     if host.persists() {
         draft_doc::poll_draft_files(host);
     }
