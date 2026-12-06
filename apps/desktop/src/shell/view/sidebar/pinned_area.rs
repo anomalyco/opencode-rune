@@ -60,6 +60,7 @@ fn group_square(c: PinColor, dark: bool) -> El {
 fn hidden_dot(p: &Pal, mark: HiddenMark, vertical: bool) -> El {
     let dot = match mark {
         HiddenMark::Attention => Dot::Attention,
+        HiddenMark::Failed => Dot::Failed,
         HiddenMark::Unread => Dot::Unread,
     };
     let end = if vertical { 0.0 } else { -3.0 };

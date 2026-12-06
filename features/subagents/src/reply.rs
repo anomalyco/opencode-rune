@@ -49,16 +49,28 @@ const MODEL_MIN_W: f32 = 40.0;
 
 /// How long the latest run took, or has taken so far: from when it started (`time.busy`), not
 /// from when the session was made, so a follow-up that wakes an old worker counts its own
-/// seconds. Without `time.busy` a running session counts from when its last run ended
-/// (`run_started`), and a finished one from its creation.
+/// seconds. A running session's `busy` counts only when it's this run's: after its last idle and
+/// not ahead of the unrounded clock (in a run's first partial second it is ahead of the
+/// whole-second `run_clock`, and is still valid). Without one, a running session counts from when
+/// its last run ended (`run_started`) and a finished one from its creation. Never below zero.
 fn run_ms(host: &dyn SubagentsHost, info: &SessionInfo, running: bool) -> i64 {
-    let end = if running { run_clock(host) } else { info.idle.unwrap_or(info.updated) };
-    let start = match info.busy {
-        Some(busy) if busy >= info.created && busy <= end => busy,
-        _ if running => host.run_started(&info.id, None),
-        _ => info.created,
+    let (end, start) = if running {
+        let now = host.now_ms();
+        let since_idle = info.idle.unwrap_or(info.created);
+        let start = match info.busy {
+            Some(busy) if busy >= info.created && busy >= since_idle && busy <= now => busy,
+            _ => host.run_started(&info.id, None),
+        };
+        (run_clock(host), start)
+    } else {
+        let end = info.idle.unwrap_or(info.updated);
+        let start = match info.busy {
+            Some(busy) if busy >= info.created && busy <= end => busy,
+            _ => info.created,
+        };
+        (end, start)
     };
-    end - start.min(end)
+    (end - start).max(0)
 }
 
 fn bar_w(s: &str) -> f32 {
