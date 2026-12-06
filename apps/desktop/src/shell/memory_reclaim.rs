@@ -543,11 +543,8 @@ impl<'a> ServerKeep<'a> {
         map.get(id).copied().flatten()
     }
 
-    fn has_shown_ancestor(&self, id: &str, max_steps: usize) -> bool {
-        if max_steps == 0 { return false; }
-        if self.shown.contains(id) { return true; }
-        let Some(mut cur) = self.parent_of(id) else { return false };
-        for _ in 1..max_steps {
+    fn has_shown_ancestor<'s>(&self, mut cur: &'s str, max_steps: usize) -> bool where 'a: 's {
+        for _ in 0..max_steps {
             if self.shown.contains(cur) { return true; }
             let Some(parent) = self.parent_of(cur) else { return false };
             cur = parent;
