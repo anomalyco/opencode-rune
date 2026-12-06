@@ -542,7 +542,6 @@ pub fn version(app: &App) -> u64 {
         }
         (
             t.id,
-            browser.openers.is_unnamed(t.id),
             &t.url,
             &t.title,
             t.loading,
@@ -556,7 +555,7 @@ pub fn version(app: &App) -> u64 {
             t.rejected,
         )
             .hash(&mut h);
-        (t.cursor as u8).hash(&mut h);
+        (browser.openers.is_unnamed(t.id), t.cursor as u8).hash(&mut h);
         t.preview.map(|p| p as u8).hash(&mut h);
         t.prompts.hash_state(&mut h);
         t.find.hash_state(&mut h);
