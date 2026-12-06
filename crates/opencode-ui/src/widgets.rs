@@ -2,8 +2,8 @@
 //! the overlay dialog over its scrim, `Badge`, the loader's status row, provider marks and the
 //! MCP status dot.
 
-use rune::{Color, El, Icon, TextStyle, Transition, col, el, icon, row, text};
-use rune_kit::{Badge, Button, ButtonVariant, Loader};
+use rune::{Color, El, Icon, TextStyle, col, el, icon, row, text};
+use rune_kit::{Badge, Button, ButtonVariant};
 use rune_theme_opencode::provider_icons;
 use crate::palette::{Elevate as _, Pal, kit};
 
@@ -50,7 +50,7 @@ pub fn status_row(p: &Pal, key: &str, label: &str) -> El {
         .label(label.to_owned())
         .gap(8.0)
         .center_y()
-        .child(Loader::new().size(16.0).build(kit(p)))
+        .child(crate::style::busy_glyph(kit(p), 16.0))
         .child(text(label.to_owned()).font(BODY).color(p.muted))
 }
 
@@ -125,27 +125,40 @@ pub fn sized_modal(key: &str, p: &Pal, size: DialogSize, fit: Fit, win: [f32; 2]
     modal(key, p, sized(card, size, fit, win), kept.then(|| size.top(win[1])))
 }
 
-/// A dialog's scrim and its centring layer (the dialog element's `.modal` / `.modal_tx` handles
-/// outside presses).
+/// Dialog content uses one corner geometry; searchable lists keep their base surface
+/// (packages/ui/src/overlays/dialog/dialog.css).
+#[derive(Clone, Copy)]
+pub enum DialogKind { Form, List }
+
+pub fn dialog_card(p: &Pal, kind: DialogKind) -> El {
+    let fill = match kind { DialogKind::Form => p.layer1, DialogKind::List => p.bg_base };
+    col().role("dialog").radius(12.0).fill(fill).elevate(p.overlay)
+        .transition(crate::dialog::transition()).enter_in_instant().motion(rune::Spring::NONE)
+}
+
+/// A destructive button keeps semantic warning ink on a tinted surface in every theme.
+/// Deliberately stronger than button.css's neutral danger fill, which loses its warning at rest.
+pub fn danger_surface(p: &Pal, button: El) -> El {
+    button.fill(crate::palette::flat(p.danger.alpha(0.16), p.layer1))
+}
+
+/// A dialog's scrim and centring layer; the card's modal callback handles outside presses.
 pub fn modal(key: &str, p: &Pal, dialog: El, top: Option<f32>) -> Vec<El> {
-    let scrim = el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(Transition::none());
-    let mut layer = col().key(format!("{key}-modal")).absolute(0.0, 0.0).w_full().h_full().items_center().transition(Transition::none());
+    let scrim = el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(crate::dialog::scrim_transition()).enter_in_instant();
+    let mut layer = col().key(format!("{key}-modal")).absolute(0.0, 0.0).w_full().h_full().items_center().transition(crate::dialog::scrim_transition()).enter_in_instant();
     layer = match top {
         Some(t) => layer.pt(t),
         None => layer.center(),
     };
-    vec![scrim, layer.child(dialog).raise()]
+    vec![scrim, layer.child(dialog.transition(crate::dialog::transition())).raise()]
 }
 
-/// A status dot's colour (`.mcp-status-dot`, `.session-service-dot`): Desktop's v1
-/// `icon-success-base`, `icon-critical-base` and `icon-warning-base`, or a chosen theme's v2
-/// state colours; faint otherwise.
+/// MCP and session service status colours, using the active theme's semantic tokens.
 pub fn status_ink(p: &Pal, status: &str) -> Color {
-    let v1 = |light: &str, dark: &str, or: Color| if p.theme == 0 { rune::color::hex(if p.dark { dark } else { light }).unwrap_or(or) } else { or };
     match status {
-        "connected" | "active" => v1("#0abe00", "#089b00", p.success),
-        "failed" => v1("#fa3012", "#cb321c", p.danger),
-        "needs_auth" => p.v1_icon_warning,
+        "connected" | "active" => p.success,
+        "failed" => p.danger,
+        "needs_auth" => p.warning,
         _ => p.icon_faint,
     }
 }
