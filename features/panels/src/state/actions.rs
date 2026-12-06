@@ -16,7 +16,7 @@ use crate::{ClosedTabInfo, SessionPane};
 use super::{
     BackgroundOpenEvent, CloseTabGuardEvent, NewTabEntry, NewTabFocus, SavedKeyboardFocus, SideMenu, Visibility,
     WidthHoldEvent, all_panels, find_panel, panes_shown, release_strip_width_holds, resolve_side_region,
-    session_side_mut, shown_new_tab, side_open, side_stored_open,
+    session_side_mut, side_open, side_stored_open,
 };
 
 /// Begins a background open (`BackgroundOpen::Active`) and snapshots current keyboard focus.
@@ -259,23 +259,8 @@ pub fn sync_empty_side(host: &mut dyn PanelsHost) -> bool {
     if !host.side_mut().empty_span.step(&id, open_empty) {
         return false;
     }
-    let woke = host.wake_panel_launchers();
-    // One left from an earlier opening shows again rather than being joined by another.
-    if shown_new_tab(host, &id, SessionPane::Side, None).is_some() {
-        return woke;
-    }
-    // Focus stays where it is, as Desktop's does: a terminal exiting doesn't take it.
-    let side = host.side_mut();
-    let new = NewTabEntry {
-        id: format!("new:{}", side.next_new_serial),
-        pane: SessionPane::Side,
-        session_id: id,
-        over: None,
-    };
-    side.next_new_serial += 1;
-    side.chosen_new_tab.insert(SessionPane::Side, new.id.clone());
-    side.adding.push(new);
-    true
+    // True 0-tab empty state renders the launcher card stack directly without a "New tab" pill.
+    host.wake_panel_launchers()
 }
 
 pub fn toggle_bottom_region(host: &mut dyn PanelsHost) {

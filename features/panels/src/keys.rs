@@ -11,7 +11,7 @@ use crate::closing::{Effect, Event};
 use crate::host::PanelsHost;
 use crate::state::{
     CloseTabGuardEffect, CloseTabGuardEvent, EdgeFlightEffect, EdgeFlightEvent, ResolvedEntry, ResolvedRegion,
-    SideMenu, adopt_child_strip, all_panels, bottom_open, close_side_tab, dismiss_side_new_tab, open_side_new_tab,
+    SideMenu, adopt_child_strip, all_panels, bottom_open, close_side_tab, dismiss_side_new_tab,
     release_pane_width_hold, reopen_closed_side_tab, resolve_side_region, routed_unlisted, select_side_tab, shown_new_tab,
     side_open, sync_empty_side,
     toggle_bottom_region, toggle_side_region,
@@ -202,6 +202,43 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
         return true;
     }
 
+    if let SideMenu::Add { pane, active } = host.side().menu
+        && matches!(ev.key, Key::Down | Key::Up | Key::Enter)
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+    {
+        if let Some(reg) = resolve_side_region(host) {
+            let entries = crate::menus::add_menu_entries(&reg);
+            if !entries.is_empty() {
+                let len = entries.len();
+                match ev.key {
+                    Key::Down => {
+                        tx.instant();
+                        let next = active.map_or(0, |i| (i + 1) % len);
+                        host.side_mut().menu = SideMenu::Add { pane, active: Some(next) };
+                        return true;
+                    }
+                    Key::Up => {
+                        tx.instant();
+                        let next = active.map_or(len - 1, |i| (i + len - 1) % len);
+                        host.side_mut().menu = SideMenu::Add { pane, active: Some(next) };
+                        return true;
+                    }
+                    Key::Enter => {
+                        if let Some((_, desc, launch)) = entries.get(active.unwrap_or(0)) {
+                            tx.instant();
+                            host.side_mut().menu = SideMenu::Closed;
+                            launch.run(host, desc.id, pane, tx);
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let on_session = host.active_session_id().is_some() && !host.settings_open();
     if !on_session {
         return false;
@@ -285,7 +322,8 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
     if Bind::PaneTabNew.matches_tx(ev, tx) {
         tx.instant();
         let pane = host.side().active_pane_focus;
-        open_side_new_tab(host, pane);
+        host.wake_panel_launchers();
+        host.side_mut().menu = SideMenu::Add { pane, active: Some(0) };
         return true;
     }
 
