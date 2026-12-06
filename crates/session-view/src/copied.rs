@@ -176,10 +176,54 @@ pub fn mark_copied<S: TimelineHost>(s: &mut S, key: impl Into<String>, tx: &mut 
     }
 }
 
+/// Whether any copy button currently shows a tick.
+#[inline]
+pub fn is_empty<S: TimelineHost>(s: &S) -> bool {
+    s.copied_state().ticks.is_empty()
+}
+
 /// Whether copy button `key` shows its tick (`poll` evicts expired entries before view, so view
 /// memos never read the 60 Hz frame clock).
 pub fn is_copied<S: TimelineHost>(s: &S, key: &str) -> bool {
     s.copied_state().ticks.contains_key(key)
+}
+
+/// Allocation-free check for a copy key composed of `prefix` + `suffix`.
+pub fn is_copied_prefixed<S: TimelineHost>(s: &S, prefix: &str, suffix: &str) -> bool {
+    let ticks = &s.copied_state().ticks;
+    if ticks.is_empty() {
+        return false;
+    }
+    let len = prefix.len() + suffix.len();
+    ticks.keys().any(|k| k.len() == len && k.starts_with(prefix) && k.ends_with(suffix))
+}
+
+/// Order-independent hash stamp of all active copy ticks without allocating or sorting a `Vec`.
+pub fn stamp<S: TimelineHost>(s: &S) -> u64 {
+    let ticks = &s.copied_state().ticks;
+    if ticks.is_empty() {
+        return 0;
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    ticks.keys().fold(0u64, |sum, key| {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        sum.wrapping_add(h.finish())
+    })
+}
+
+/// Order-independent hash stamp of active copy ticks whose key contains `needle`.
+pub fn stamp_containing<S: TimelineHost>(s: &S, needle: &str) -> u64 {
+    let ticks = &s.copied_state().ticks;
+    if ticks.is_empty() {
+        return 0;
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    ticks.keys().filter(|k| k.contains(needle)).fold(0u64, |sum, key| {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        sum.wrapping_add(h.finish())
+    })
 }
 
 /// The copy buttons showing their ticks now, in order (`poll` evicts expired entries before view).

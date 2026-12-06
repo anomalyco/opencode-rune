@@ -161,7 +161,8 @@ pub fn turn_of(t: &Transcript, message: usize) -> (usize, usize) {
         let mut c = c.borrow_mut();
         let same = c.0.as_ref().is_some_and(|(s, n, l)| *s == t.session && *n == t.messages.len() && l.as_deref() == last);
         if !same {
-            c.1 = t.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::User { .. })).map(|(i, _)| i).collect();
+            c.1.clear();
+            c.1.extend(t.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::User { .. })).map(|(i, _)| i));
             c.0 = Some((t.session.clone(), t.messages.len(), last.map(str::to_owned)));
         }
         (c.1.partition_point(|&i| i < message) + 1, c.1.len())

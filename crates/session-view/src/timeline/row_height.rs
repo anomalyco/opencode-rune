@@ -128,9 +128,10 @@ pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout:
         {
             return None;
         }
-        let prompt = crate::fold::key(id);
-        if crate::disclosure::is_shutting(s, &prompt) { return None; }
-        let open = s.expanded().contains(&prompt);
+        let expanded = s.expanded();
+        let prompt_state = expanded.get_prefixed(crate::fold::KEY_PREFIX, id);
+        if matches!(prompt_state, Some(crate::disclosure::Disclosure::Shutting { .. })) { return None; }
+        let open = prompt_state == Some(crate::disclosure::Disclosure::Open);
         let fold_user = s.fold_user_messages();
         let past = fold_user && open && crate::fold::is_past(&t.session, id);
         let viewport = if fold_user && crate::fold::needs_viewport(text) {
@@ -138,18 +139,16 @@ pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout:
         } else {
             crate::fold::default_viewport()
         };
-        let quote_prefix = format!("quote-open:{id}:");
-        let quotes = s.expanded().stamp(&quote_prefix);
-        if s.expanded().touched().any(|(k, _)| k.starts_with(&quote_prefix) && crate::disclosure::is_shutting(s, k)) {
+        let quotes = expanded.stamp_parts("quote-open:", id, ":");
+        if expanded.any_shutting_parts("quote-open:", id, ":") {
             return None;
         }
-        let meta = super::prompt_meta(s, t, Some(*message));
         let mut h = DefaultHasher::new();
         (
             layout, &t.session, &r.key, id.as_str(), text.as_str(),
             [*above, *below, fold_user, open, past, s.assistive()],
             [top.to_bits(), viewport.to_bits(), r.room_under(s).to_bits()],
-            quotes, s.user_status_version(id), &meta,
+            quotes, s.user_status_version(id),
         )
             .hash(&mut h);
         return Some(h.finish());
@@ -168,16 +167,7 @@ pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout:
     (layout, &t.session, &r.key, &a.id, part, scan.hash, body.len(), pt.to_bits(), r.room_under(s).to_bits(),
         s.diagrams().hidden_in(body), s.expanded().stamp(&r.key)).hash(&mut h);
     // Same row-local keys as the Markdown element memo, without sorting/copying strings.
-    let overrides = s.code_wrap_overrides().map_or(0u64, |overrides| {
-        overrides.iter().filter(|(key, _)| key.strip_prefix(r.key.as_str()).is_some_and(|rest|
-            rest.starts_with(':') || rest.starts_with("-md-") || rest.starts_with("-v-")))
-            .fold(0u64, |sum, pair| {
-                let mut one = DefaultHasher::new();
-                pair.hash(&mut one);
-                sum.wrapping_add(one.finish())
-            })
-    });
-    overrides.hash(&mut h);
+    super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key).hash(&mut h);
     // Async media/math can resize text without a transcript edit.
     (s.media_store().markdown.version(), s.media_store().videos.version(),
         rune_kit::math::version(&r.key)).hash(&mut h);
