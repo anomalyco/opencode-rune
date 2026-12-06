@@ -33,6 +33,92 @@ const TAIL_FEATHER: f32 = 16.0;
 /// matching `El::truncate_fade` and official's single-line truncation in
 /// `packages/session-ui/src/timeline-next/timeline-next.css:31-37`).
 const OVERFLOW_FADE: f32 = 19.5;
+/// Room reserved to the right of `words` inside `turns::group`'s trigger row:
+/// `gap(4.0)` + arrow `ml(2.0)` + arrow `w(16.0)`.
+const TRIGGER_CHEVRON_W: f32 = 22.0;
+
+fn str_width_upper(s: &str) -> f32 {
+    if s.is_ascii() {
+        return s.len() as f32 * 12.5;
+    }
+    s.chars().map(|c| if c.is_ascii() { 12.5 } else { 20.0 }).sum()
+}
+
+fn track_width_upper(a: &activity::Activity) -> f32 {
+    let badge_pad = 2.0 * crate::activity::BADGE_PX;
+    let len = a.cars.len();
+    let mut w = 0.0f32;
+    for (idx, car) in a.cars.iter().enumerate() {
+        if !car.verb.is_empty() {
+            w += str_width_upper(&car.verb) + 6.0;
+        }
+        for (i, ns) in car.chips.iter().enumerate() {
+            w += str_width_upper(ns) + badge_pad + if i + 1 < car.chips.len() { 4.0 } else { 0.0 };
+        }
+        if !car.chips.is_empty() && !car.clauses.is_empty() {
+            w += 1.0 + 16.0;
+        }
+        for (ci, c) in car.clauses.iter().enumerate() {
+            if ci > 0 {
+                w += 16.0;
+            }
+            w += str_width_upper(&c.text);
+        }
+        if idx + 1 < len {
+            w += 12.0 + 10.0;
+        }
+    }
+    w
+}
+
+fn track_overflows(a: &activity::Activity, avail_w: f32) -> bool {
+    if track_width_upper(a) <= avail_w + 0.5 {
+        return false;
+    }
+    let badge_pad = 2.0 * crate::activity::BADGE_PX;
+    let tnum = UI.features("'tnum' 1");
+    let measure = |s: &str, style| rune::text::measure(s, &[], style, None).0;
+    let comma_w = measure(", ", UI);
+    let len = a.cars.len();
+    let dot_w = if len > 1 { measure("\u{00b7}", UI) + 12.0 } else { 0.0 };
+    let mut w = 0.0f32;
+    for (idx, car) in a.cars.iter().enumerate() {
+        if !car.verb.is_empty() {
+            w += measure(&car.verb, UI) + 6.0;
+        }
+        for (i, ns) in car.chips.iter().enumerate() {
+            w += measure(ns, UI) + badge_pad + if i + 1 < car.chips.len() { 4.0 } else { 0.0 };
+        }
+        if !car.chips.is_empty() && !car.clauses.is_empty() {
+            w += 1.0 + comma_w;
+        }
+        for (ci, c) in car.clauses.iter().enumerate() {
+            if ci > 0 {
+                w += comma_w;
+            }
+            if c.count.is_some() {
+                let num_end = c.text.find(char::is_whitespace).unwrap_or(c.text.len());
+                let num_str = &c.text[..num_end];
+                if num_str.parse::<usize>().is_ok() {
+                    w += measure(num_str, tnum);
+                    let rest = &c.text[num_end..];
+                    if !rest.is_empty() {
+                        w += measure(rest, UI);
+                    }
+                    continue;
+                }
+            }
+            w += measure(&c.text, UI);
+        }
+        if idx + 1 < len {
+            w += dot_w;
+        }
+        if w > avail_w + 0.5 {
+            return true;
+        }
+    }
+    w > avail_w + 0.5
+}
 
 thread_local! {
     /// Group keys already painted once, so initial mount lands at rest while subsequent train cars
@@ -174,12 +260,12 @@ pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, a: &act
 
     // Keep the single-line train-car strip bounded inside the trigger before the disclosure
     // chevron (`packages/session-ui/src/timeline-next/timeline-next.css:31-37`, `opencode#66821`).
-    // Only apply the trailing fade when the cars overflow the available width so fitting labels
-    // stay crisp to their final glyph.
-    let clip_w = rune::memo::layout_size_in(key, "words").map(|[w, _]| w);
-    let track_w = rune::memo::layout_size_in(key, "track").map(|[w, _]| w);
-    let fits = matches!((clip_w, track_w), (Some(c), Some(t)) if t <= c + 0.5);
-    let overflows = matches!((clip_w, track_w), (Some(c), Some(t)) if t > c + 0.5);
+    // Resolve overflow from the persistent column width (fast conservative upper bound, exact
+    // `text::measure` only when near/over the edge) instead of per-row `layout_size_in` reads,
+    // which started at `None` on every newly mounted row and forced `settle_layout_reads` to
+    // discard Pass 1 and run a full second view/commit/text pass on every tab switch and scroll.
+    let avail_w = (crate::genui::width(s) - TRIGGER_CHEVRON_W).max(0.0);
+    let overflows = track_overflows(a, avail_w);
 
     let words = row()
         .key("words")
@@ -192,10 +278,10 @@ pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, a: &act
         .motion(SLIDE)
         .child(track);
 
-    if fits {
-        words
+    if overflows {
+        words.clip_fade_linear(0.0, 0.0, OVERFLOW_FADE, 0.0)
     } else {
-        words.clip_fade_linear(0.0, 0.0, if overflows { OVERFLOW_FADE } else { 0.0 }, 0.0)
+        words
     }
 }
 

@@ -49,14 +49,22 @@ pub fn needs_viewport(text: &str) -> bool {
     text.len() > 30 * OVER && text.trim_end().split('\n').count() <= OVER
 }
 
+fn clamped_viewport_bits(r: [f32; 4]) -> u32 {
+    r[2].clamp(0.0, default_viewport()).to_bits()
+}
+
 /// Timeline viewport width for prompt folding (clamped to the content column so wide window
-/// resizes don't invalidate row memos).
+/// resizes don't invalidate row memos). Prefers the persistent `timeline_frame` key so cold tab
+/// switches never record an uncached per-session `scroll-{session}` layout read.
 pub fn viewport<S: TimelineHost>(s: &S, session: &str) -> f32 {
     let v = s
         .fold_user_messages()
-        .then(|| rune::memo::layout_with(&format!("scroll-{session}"), |r| r[2].min(default_viewport())))
+        .then(|| match s.timeline_frame() {
+            Some(frame) => rune::memo::layout_with(frame, clamped_viewport_bits),
+            None => rune::memo::layout_with(&format!("scroll-{session}"), clamped_viewport_bits),
+        })
         .flatten()
-        .unwrap_or_else(default_viewport);
+        .map_or_else(default_viewport, f32::from_bits);
     VIEWPORT_W.set(v);
     v
 }
@@ -115,6 +123,17 @@ pub fn lines(text: &str, width: f32) -> usize {
     // At 14 pt a line holds 30 characters or more in any bubble; shorter text can't pass 12.
     if hard > OVER || text.len() <= 30 * OVER {
         return hard;
+    }
+    // At 14 pt proportional sans every printable ASCII glyph (including narrow `i`/`l`/`.`/space)
+    // is wider than 2.5 pt, so a huge single-line paste (e.g. minified JSON) cannot fit in `OVER`
+    // lines; short-circuit before shaping the entire blob in Parley during view().
+    let w = width.max(1.0);
+    let max_ascii = ((w / 2.5).ceil() as usize).saturating_mul(OVER);
+    if text.len() > max_ascii
+        && text.is_ascii()
+        && text.bytes().filter(|&b| b >= 0x20 && b != 0x7f).count() > max_ascii
+    {
+        return OVER + 1;
     }
     let (_, h) = measure(text, width);
     hard.max((h / crate::style::bubble_font(true).line_px()).round() as usize)
