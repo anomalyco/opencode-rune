@@ -26,9 +26,9 @@ pub(super) fn in_slot(what: El) -> El {
 
 /// What a status draws in a row's slot: the busy glyph, or a status dot.
 pub(crate) fn status_mark(p: &Pal, status: TabItemStatus) -> El {
-    use session_view::style::{DOT, Dot, session_busy, status_dot};
+    use session_view::style::{DOT, Dot, status_dot};
     match status {
-        TabItemStatus::Busy => session_busy(p),
+        TabItemStatus::Busy => session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0),
         TabItemStatus::Attention => status_dot(p, Dot::Attention, DOT),
         TabItemStatus::Unread => status_dot(p, Dot::Unread, DOT),
         TabItemStatus::Failed => status_dot(p, Dot::Failed, DOT),

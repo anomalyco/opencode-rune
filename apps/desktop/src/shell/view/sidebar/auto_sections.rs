@@ -71,10 +71,10 @@ fn header(s: &App, p: &Pal, g: &Group, first: bool) -> El {
         None => icon(&ic::SERVER, 14.0).color(p.icon_muted),
     };
     let tag = g.server.as_ref().filter(|_| g.spans_servers).and_then(crate::servers::runtime::tag);
-    use session_view::style::{DOT, Dot, session_busy, status_dot};
+    use session_view::style::{DOT, Dot, status_dot};
     let dot = |d: Dot| el().key("mark").child(status_dot(p, d, DOT));
     let mark = auto_groups::mark(s, g).map(|m| match m {
-        Mark::Busy => session_busy(p),
+        Mark::Busy => activity_ring(p).key("ring"),
         Mark::Attention => dot(Dot::Attention),
         Mark::Unread => dot(Dot::Unread),
     });

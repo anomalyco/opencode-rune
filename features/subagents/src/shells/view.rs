@@ -5,8 +5,8 @@ use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
 use rune_knobs::Knobs;
 use rune_theme_opencode::icons as ic;
 use session_view::focus::FocusExt;
-use session_view::palette::{Elevate as _, Pal};
-use session_view::style::{INSTANT, UI, io_loader};
+use session_view::palette::{Elevate as _, Pal, kit};
+use session_view::style::{INSTANT, UI};
 
 use super::tail;
 use super::{Shell, dispatch};
@@ -207,7 +207,7 @@ pub fn one_line(command: &str) -> String {
 }
 
 /// The Stop pill: "Stop", its tooltip saying what it stops; pressed once it turns into a red
-/// "Stop?" that a second press confirms. While the stop is out, the IO loader.
+/// "Stop?" that a second press confirms. While the stop is out, the loader.
 fn build_stop_button_shell(p: &Pal, kind: Kind, stopping: bool, armed: bool) -> El {
     let label = match kind {
         Kind::Subagent => opencode_i18n::t!("session.running.stop.subagent"),
@@ -219,7 +219,7 @@ fn build_stop_button_shell(p: &Pal, kind: Kind, stopping: bool, armed: bool) -> 
     // the pointer reaches it (`packages/app/src/session/composer/activity-chips.css:101-114`).
     let b = row().key("stop").role("button").label(label).h(20.0).center().radius(4.0);
     if stopping {
-        return b.w(20.0).child(io_loader(p, 14.0)).disabled(true).busy(true);
+        return b.w(20.0).child(rune_kit::Loader::new().size(14.0).build(kit(p))).disabled(true).busy(true);
     }
     let word = opencode_i18n::t!("session.activity.shell.stop");
     let (words, ink, fill, hover) = if armed {

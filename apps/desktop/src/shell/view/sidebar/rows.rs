@@ -5,7 +5,7 @@
 use super::*;
 use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
-use session_view::style::{DOT, Dot, session_busy, status_dot};
+use session_view::style::{DOT, Dot, status_dot};
 
 /// A collapsible section's title (`text-[12px] font-medium`) and a group's (`text-[13px]`, 440).
 const SECTION: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0);
@@ -13,7 +13,7 @@ const GROUP: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
 /// The Sessions, Pinned and Recent headers (`text-[13px] leading-4 font-medium`).
 pub(super) const HEADER: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
 /// A row's faint trailing label and a collapsed group's count (`text-[11px]`).
-const LABEL: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
+const LABEL: TextStyle = TextStyle::new(11.0, 400.0).lh(16.0);
 /// A ghost-muted Button's label.
 const BUTTON: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 
@@ -32,12 +32,12 @@ pub(super) struct SessionRow<'a> {
 }
 
 /// `ProjectSessionRow`: 28 tall, 32 in (14 more per step), its title in the text colour while
-/// current and faint otherwise, the busy glyph while it works or a status dot while unread or
-/// failed; its menu on a right-click. A press opens it.
+/// current and faint otherwise, a ring while it works or a status dot while unread or failed;
+/// its menu on a right-click. A press opens it.
 pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     let id = r.session.id.clone();
     let mark = match s.tab_status(&id) {
-        Some(crate::TabStatus::Busy) => Some(session_busy(p)),
+        Some(crate::TabStatus::Busy) => Some(activity_ring(p).key("ring")),
         _ if crate::session_menu::preferences::muted(r.server, &id) => Some(super::pins::muted_mark(p)),
         Some(crate::TabStatus::Unread) if !r.active => Some(status_dot(p, Dot::Unread, DOT)),
         Some(crate::TabStatus::Failed) if !r.active => Some(status_dot(p, Dot::Failed, DOT)),

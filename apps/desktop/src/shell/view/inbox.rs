@@ -490,7 +490,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
     let mut end = row().key("end").gap(6.0).center_y();
     match e.status {
         InboxStatus::Ready => {}
-        InboxStatus::Working => end = end.child(session_view::style::session_busy(p)),
+        InboxStatus::Working => end = end.child(activity_ring(p)),
         status => {
             use session_view::style::{DOT, Dot, status_dot};
             let dot = match status {

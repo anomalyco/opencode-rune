@@ -4,19 +4,15 @@
 //! the row opens it ([`super::hover`]); picking an effort picks the model with it. It appears at
 //! once, 160 pt wide, 6 pt past the row's end with its first option level with the row
 //! (`placeFlyout`, `select-dialog-machine.ts:348-359`).
-//!
-//! It wears the dialog's own look beside it, so the two read as one surface: [`LIST`]'s 12 pt
-//! concentric corners, 6 pt inset and 32 pt rows 2 pt apart, the dialog's `bg_base` fill, its
-//! lit row on `row_active`, and the dialog's 0.5 pt rule between sections.
 
 use opencode_kit::model::capitalize;
-use rune::{Align, El, Side, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, Side, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use super::hover::ModelHover;
 use super::{Kind, PickerHost};
 use crate::palette::Pal;
-use crate::popover::{self as pop, LIST, MENU};
+use crate::popover::{self as pop, MENU};
 use crate::style::UI;
 
 /// `FLYOUT_WIDTH_PX`.
@@ -44,11 +40,11 @@ pub trait EffortFlyout: PickerHost + Sized + 'static {
 impl<S: PickerHost + 'static> EffortFlyout for S {}
 
 /// What the flyout hangs from, inside the model row `key` while its flyout is open: a line
-/// across the row 6 pt above it, so the flyout's first option, 6 pt into it, lands level with
+/// across the row 2 pt above it, so the flyout's first option, 2 pt into it, lands level with
 /// the row.
 pub fn anchor<S: PickerHost>(s: &S, key: &str) -> Option<El> {
     (s.pickers().hover.flyout_model() == Some(key) && s.pickers().open() == Some(Kind::Model)).then_some(())?;
-    Some(el().key("effort-anchor").pin(Some(0.0), Some(-LIST.inset), Some(0.0), None).h(0.0).transition(Transition::none()))
+    Some(el().key("effort-anchor").pin(Some(0.0), Some(-MENU.inset), Some(0.0), None).h(0.0).transition(Transition::none()))
 }
 
 /// Element key of the keyboard-highlighted option inside `#effort-flyout` (`effort-default`,
@@ -76,7 +72,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
     let keyed = active_option_key(s);
     let lit = keyed.as_deref().or_else(|| pk.hover.lit());
     let now = s.model_effort(flyout).unwrap_or_default();
-    let mut list = col().key("effort-options").w_full().py(LIST.inset).gap(LIST.row_gap);
+    let mut list = col().key("effort-options").w_full().py(MENU.inset);
     if let Some((label, reached)) = s.model_budget(flyout) {
         list = list.child(text(label).font(UI).color(if reached { p.v2.danger.fg } else { p.muted }).padding(8.0)).child(separator(p, "budget-rule"));
     }
@@ -102,8 +98,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
     }));
     list = list.child(separator(p, "details-separator"));
     list = list.child(details(p, &model.group, pk.catalog.limits.get(&model.key).copied().unwrap_or(0), &model.inputs, model.tools));
-    let surface = pop::surface::<S>(p, LIST, "effort-flyout", opencode_i18n::t!("ui.promptInput.chooseVariant")).fill(p.bg_base);
-    let menu = super::hover::flyout::<S>(surface.w(W).child(list));
+    let menu = super::hover::flyout::<S>(pop::surface::<S>(p, MENU, "effort-flyout", opencode_i18n::t!("ui.promptInput.chooseVariant")).w(W).child(list));
     let mut placed = menu.anchored("effort-anchor", Side::Right, Align::Start, GAP).anchored_round();
     // Match Official `placeFlyout` (`select-dialog-machine.ts:554-572`): keep full 160 pt width
     // and slide inward over the dialog layer when neither side has room (instead of shrinking
@@ -139,8 +134,8 @@ fn slide_inward_dx() -> Option<f32> {
     (dx.abs() >= 0.5).then_some(dx)
 }
 
-/// An option: the dialog's 32 pt row with its 6 pt corners, lit on `row_active` as the dialog's
-/// rows are, 12 pt before its words and 6 after, inside the flyout's 6 pt inset.
+/// A `menu-v2-item` (`menu.css:35-161`): 28 pt, 12 pt before its words and 6 after, 4 pt
+/// corners, on the hover overlay while the pointer is on it, inside the flyout's 2 pt inset.
 fn item<S: PickerHost>(
     p: &Pal,
     lit: Option<&str>,
@@ -153,8 +148,8 @@ fn item<S: PickerHost>(
 ) -> El {
     let option = id.to_owned();
     let lit = lit == Some(id);
-    let mut r = row().key(id.to_owned()).role(role).label(label.to_owned()).h(LIST.row_h).w_full().pl(MENU.pad_l).pr(MENU.pad_r).gap(8.0).center_y().radius(LIST.row_radius)
-        .fill(pop::lit(p, lit))
+    let mut r = row().key(id.to_owned()).role(role).label(label.to_owned()).h(MENU.row_h).w_full().pl(MENU.pad_l).pr(MENU.pad_r).gap(8.0).center_y().radius(MENU.row_radius)
+        .fill(if lit { p.hover } else { Color::TRANSPARENT })
         .transition(Transition::none())
         .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
             tx.instant();
@@ -166,13 +161,12 @@ fn item<S: PickerHost>(
     if let Some(c) = checked {
         r = r.checked(c);
     }
-    row().key(format!("{id}-inset")).w_full().px(LIST.inset).child(r)
+    row().key(format!("{id}-inset")).w_full().px(MENU.inset).child(r)
 }
 
-/// The dialog's rule under its search (`search_row`): a 0.5 pt hairline across the whole flyout,
-/// 4 pt above and below.
+/// `menu-v2-separator`: 1 pt across the whole flyout, 2 pt above and below.
 fn separator(p: &Pal, key: &str) -> El {
-    rune::hairline(p.border).key(key.to_owned()).w_full().my(4.0)
+    el().key(key.to_owned()).w_full().h(1.0).my(MENU.inset).fill(p.border_muted)
 }
 
 /// Favorite's shortcut as Compact Square keycap chips.
@@ -193,7 +187,7 @@ fn details(p: &Pal, provider: &str, context: u64, inputs: &[String], tools: bool
         _ => opencode_i18n::t!("model.details.input.video"),
     }).chain(tools.then(|| opencode_i18n::t!("model.details.tools"))).collect();
     // `select-dialog.css:229-231` (`padding: 2px` on `[data-scrollable]`) + `details.tsx:151` (`px-3 py-2`).
-    col().key("effort-details").w_full().px(MENU.pad_l + LIST.inset).py(8.0)
+    col().key("effort-details").w_full().px(12.0 + MENU.inset).py(8.0)
         .child(text(summary).key("summary").font(STATS).color(p.muted).wrap())
         .children((!abilities.is_empty()).then(|| text(abilities.join(", ")).key("abilities").font(STATS).color(p.muted).wrap()))
 }
