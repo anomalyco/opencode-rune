@@ -53,8 +53,9 @@ fn main() {
 
         let wrapper =
             PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set")).join("mimalloc-static.cc");
-        let include = static_source.to_string_lossy().replace('\\', "/");
-        fs::write(&wrapper, format!("#include \"{include}\"\n"))
+        // MSVC may read this wrapper in the ANSI code page. Use the existing
+        // source include directory so non-ASCII checkout paths stay out of it.
+        fs::write(&wrapper, "#include \"static.c\"\n")
             .expect("failed to write mimalloc C++ wrapper");
         build.file(wrapper);
     } else {
