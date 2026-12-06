@@ -341,7 +341,7 @@ pub fn fold_with_flags<'a>(
             Entry::Skip | Entry::Idle => continue,
             Entry::Step(a) => *a,
         };
-        let live_msg = live && Some(mi) == last;
+        let live_msg = live && Some(mi) == last && a.completed.is_none();
         // Keys count each kind apart, as the server's ordinals do: a thought arriving or
         // showing up in a refetched copy doesn't re-key the answer beside it.
         let (mut texts, mut thoughts) = (0, 0);

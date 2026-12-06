@@ -201,7 +201,18 @@ pub fn group<S: TimelineHost>(
                     let messages = t.messages.get(span.clone())?;
                     let steps: Vec<Step> = at.get(i..i + n)?.iter().map(|l| l.step(messages, flat)).collect::<Option<_>>()?;
                     let cx = crate::tools::Ctx { session: &session, live, sticky: top + 28.0 + HEADER_PAD };
-                    Some((step_item(s, &p, cx, &group_key, &steps, live, fade, &after_ids, &output_after), closing_step(s, &group_key, &steps, &output_after)))
+                    let step_fade = if matches!(steps.first(), Some(Step::Text { .. })) {
+                        let text_live = live
+                            && j + 1 == count
+                            && at.get(i).and_then(|l| match messages.get(l.entry as usize) {
+                                Some(opencode_kit::model::Message::Assistant(a)) => Some((l.part as usize, a)),
+                                _ => None,
+                            }).is_some_and(|(pi, a)| a.completed.is_none() && pi + 1 == a.parts.len());
+                        if text_live { fade } else { 0.0 }
+                    } else {
+                        fade
+                    };
+                    Some((step_item(s, &p, cx, &group_key, &steps, live, step_fade, &after_ids, &output_after), closing_step(s, &group_key, &steps, &output_after)))
                 }).flatten().unwrap_or_else(|| (col(), false));
                 // The gap is the row's own, so the list holds rows alone. Each step is the
                 // innermost owner of the row it opens, so it feathers its own moving edge, and
