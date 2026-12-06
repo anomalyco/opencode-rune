@@ -59,7 +59,7 @@ pub(crate) enum TabWarmth {
 enum WarmthInput { Active, Busy { recheck: bool }, WarmMru, Idle(CoolKind) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum WarmthOutcome { Keep { state: TabWarmth, due: Option<f64> }, Evict }
+enum WarmthOutcome { Keep { state: TabWarmth, due: Option<f64> }, Evict { idle_since: f64, kind: CoolKind } }
 
 fn step_warmth(prev: Option<TabWarmth>, input: WarmthInput, now: f64) -> WarmthOutcome {
     let since = match prev {
@@ -77,7 +77,7 @@ fn step_warmth(prev: Option<TabWarmth>, input: WarmthInput, now: f64) -> WarmthO
         WarmthInput::Idle(kind) => {
             let due = since + kind.grace_secs();
             if now + CLOCK_EPS >= due {
-                WarmthOutcome::Evict
+                WarmthOutcome::Evict { idle_since: since, kind }
             } else {
                 WarmthOutcome::Keep { state: TabWarmth::Cooling { idle_since: since, kind }, due: Some(due) }
             }
@@ -197,14 +197,16 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
 
     let mut state = std::mem::take(s.kernel.slots.get_or_default(&HIBERNATE));
     let route_or_tabs = prev_fp.is_none_or(|p| p.route_ver != fp.route_ver || p.tabs_ver != fp.tabs_ver);
+    let sessions_changed = prev_fp.is_none_or(|p| p.sessions_len != fp.sessions_len);
     let on_session = matches!(Tracked::untracked(&s.route), Route::Session { .. });
-    if route_or_tabs || (on_session && state.active_tab.is_none()) {
+    if route_or_tabs || (on_session && (state.active_tab.is_none() || sessions_changed)) {
         state.active_tab = update_recent_tabs(s, &mut state.recent_tabs);
     }
     let active_tab = state.active_tab.as_ref();
     // Run an already-due sweep even when non-navigation fingerprint fields change so frequent
     // background activity (`running`, `inboxes`, `parked_stamp`) cannot starve overdue eviction.
-    // Defer synchronous eviction only on tab/route click frames (`route_or_tabs`).
+    // Defer synchronous eviction when `route_or_tabs` changes (tab/route click frames, and
+    // background tab title/dir refreshes that bump `tabs_ver`).
     let effect = if !changed || (tick_due && !route_or_tabs) {
         step_phase(&mut state.phase, PhaseEvent::Tick { now })
     } else {
@@ -398,9 +400,13 @@ fn eval_current_server(
                 warm_ids.insert(sid.clone());
                 earliest_due = min_due(earliest_due, due);
             }
-            WarmthOutcome::Evict => {
+            WarmthOutcome::Evict { idle_since, kind } => {
                 evict.push(sid.clone());
-                if apply_evict { warmth.remove(&key); }
+                if apply_evict {
+                    warmth.remove(&key);
+                } else {
+                    warmth.insert(key, TabWarmth::Cooling { idle_since, kind });
+                }
             }
         }
     }
