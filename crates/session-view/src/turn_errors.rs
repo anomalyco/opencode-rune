@@ -424,9 +424,9 @@ fn switched_divider<S: TimelineHost>(
         let variant_only = previous.is_some_and(|x| x.provider == model.provider && x.id == model.id);
         let (label, variant) = if variant_only {
             let label = if model.variant.is_empty() || model.variant == "default" {
-                opencode_i18n::t!("ui.sessionTimeline.notice.variantDefault").to_owned()
+                opencode_i18n::t!("rune.notice.effortDefault").to_owned()
             } else {
-                opencode_i18n::t!("ui.sessionTimeline.notice.variantSwitched", variant = model.variant)
+                opencode_i18n::t!("rune.notice.effortSwitched", effort = capitalize(&model.variant))
             };
             (label, None)
         } else {

@@ -201,6 +201,7 @@ impl App {
 
     /// Sends `tab` to the window under the pointer, where it joins the strip, and drops it here.
     fn move_tab_to(&mut self, tab: Tab, target: Target, tx: &mut Tx) {
+        self.leave_session_queue_edit(&tab.id);
         let draft = (self.draft_text(&tab.id), self.draft_parked(&tab.id));
         let id = tab.uid();
         let at = target.at;
@@ -291,6 +292,7 @@ impl App {
             }
         }
         let id = self.tabs.remove(i).id;
+        self.leave_session_queue_edit(&id);
         let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
         r.drafts.remove(&id);
         r.parked.remove(&id);

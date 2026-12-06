@@ -27,7 +27,6 @@ pub mod trace;
 pub use boot::start_first_reads;
 pub use saved::{catalog as saved_catalog, gutters as saved_gutters, list as saved_list};
 #[cfg(windows)]
-#[cfg(windows)]
 pub use boot::leave_install_folder;
 #[cfg(windows)]
 pub use boot::warm_gpu_if_asked;
@@ -778,6 +777,7 @@ fn first_reads(s: &mut App, tx: &mut Tx) -> bool {
     match result {
         Ok(first) => {
             s.apply_first(first);
+            crate::reconnect::heard(s);
             rune::marks::mark("server.first_reads");
             step(s, LaunchEvent::Landed { reached, now, health_version: crate::servers::health::version() }, tx);
             s.show_outbox();
