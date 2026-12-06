@@ -302,6 +302,20 @@ impl CacheStore<'_> {
         self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data)) });
     }
 
+    /// Like [`Self::put`], accepting an owned `Vec<u8>` so an unchanged row skips the `Arc<[u8]>`
+    /// copy altogether.
+    pub fn put_vec(&self, key: &str, version: i64, data: Vec<u8>) {
+        let sum = (version, twox_hash::XxHash3_64::oneshot(&data));
+        {
+            let mut cache = self.storage.cache();
+            if cache.cache_sums.get(key) == Some(&sum) {
+                return;
+            }
+            cache.cache_sums.insert(key.to_owned(), sum);
+        }
+        self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data.into())) });
+    }
+
     pub fn discard(&self, key: &str) {
         self.storage.cache().cache_sums.remove(key);
         self.storage.send(Cmd::Cache { key: key.to_owned(), value: None });
