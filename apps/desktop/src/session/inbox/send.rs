@@ -46,8 +46,15 @@ impl App {
                 return;
             }
             if q.editing().is_some() {
-                tx.instant();
-                return self.confirm_queue_edit(alternate);
+                self.confirm_queue_edit(alternate);
+                if session_view::TimelineHost::smooth_timeline(self) {
+                    tx.animated();
+                    tx.motion(opencode_ui::roll::SLIDE);
+                    tx.follow_edge();
+                } else {
+                    tx.instant();
+                }
+                return;
             }
         }
         // With no draft to send, Mod+Enter in a normal-mode composer promotes and steers the next
@@ -104,7 +111,18 @@ impl App {
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             return self.submit_shell(alternate, tx);
         }
-        if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() { return; }
+        if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() {
+            if session_view::TimelineHost::smooth_timeline(self) {
+                tx.animated();
+                tx.motion(opencode_ui::roll::SLIDE);
+                if mode != SubmitMode::InPlace && self.settings.scroll_to_bottom_on_submit {
+                    tx.follow_edge();
+                }
+            } else {
+                tx.instant();
+            }
+            return;
+        }
         let wire = self.mention_wire();
         if wire.text.is_empty() && !self.composer_ext.attach.any() && !self.kernel.slots.get(&crate::quote::QUOTE).any() {
             return;
@@ -114,6 +132,15 @@ impl App {
             return;
         }
         self.suggest(crate::suggestions::machine::Event::Close, tx);
+        if session_view::TimelineHost::smooth_timeline(self) {
+            tx.animated();
+            tx.motion(opencode_ui::roll::SLIDE);
+            if mode != SubmitMode::InPlace && self.settings.scroll_to_bottom_on_submit {
+                tx.follow_edge();
+            }
+        } else {
+            tx.instant();
+        }
         if self.run_slash(&wire.text, tx) {
             return;
         }
@@ -201,6 +228,8 @@ impl App {
                     if !stay_in_place {
                         tx.follow_edge();
                     }
+                } else {
+                    tx.instant();
                 }
                 tx.motion(opencode_ui::roll::SLIDE);
                 tx.launch(from.as_str(), format!("queued-{local}"));
