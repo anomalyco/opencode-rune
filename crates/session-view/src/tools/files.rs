@@ -173,11 +173,18 @@ fn changed<'a>(c: &Call<'a>, f: &'a Value) -> Option<Entry<'a>> {
     (additions > 0 || deletions > 0).then_some(Entry { call: *c, path, kind, additions, deletions, source: Source::Patch(patch) })
 }
 
-/// A run of file tools (or a script's diff-bearing changes): each changed path is its own
-/// rounded card separated by the small timeline gap (`timeline-next.css:76-94`, `opencode#67341`),
-/// open as Timeline detail's Edits say.
+/// A run of file tools: one stacked accordion card of a row per changed path with shared outer
+/// corners and 1 pt overlapped dividers (`accordion.css:15`), open as Timeline detail's Edits say.
+/// Intentional Rune choice over official's New timeline separated cards (`timeline-next.css:85`).
 pub fn group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
-    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false))
+    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false), false)
+}
+
+/// Consecutive diff-bearing script file changes (`ScriptChangeGroup`, `tool-renderer.tsx:1245`,
+/// `opencode#66751`): one stacked accordion card with shared outer corners, 1 pt overlapped
+/// dividers (`accordion.css:15`), and per-file disclosure keyed by each path's first change id.
+pub fn stacked_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
+    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false), true)
 }
 
 /// [`group`] with each file shut until pressed, whatever Timeline detail says, as Changed files
@@ -185,7 +192,7 @@ pub fn group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
 /// `closing` mounts the rest under a wrapper of no height, so a list springing shut falls from
 /// N files to `shown` rather than to none.
 pub fn shut_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], shown: usize, closing: bool) -> El {
-    group_with(s, p, cx, calls, false, (shown, closing))
+    group_with(s, p, cx, calls, false, (shown, closing), false)
 }
 
 /// Like [`shut_group`] directly over a borrowed slice of `FileDiff.Info` JSON objects (for
@@ -199,20 +206,41 @@ pub fn shut_files<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, call_id: &str, files
         metadata: &Value::Null,
     };
     let single = [call];
-    group_entries(s, p, cx, &call, &single, files.iter().filter_map(|f| changed(&call, f)), false, (shown, closing))
+    group_entries(s, p, cx, &call, &single, files.iter().filter_map(|f| changed(&call, f)), false, (shown, closing), false)
 }
 
-fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bool, split: (usize, bool)) -> El {
+/// Outer-corner and border-overlap shape for one row in a stacked file accordion.
+#[derive(Clone, Copy)]
+struct RowShape {
+    first: bool,
+    last: bool,
+    overlap: bool,
+}
+
+fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bool, split: (usize, bool), per_item_key: bool) -> El {
     let Some(first) = calls.first() else { return col() };
-    let keep_diff = |file_path: &str| {
+    let keep_diff = |key_id: &str, file_path: &str| {
         if !open && s.expanded().none_touched() {
             return false;
         }
         let shown = super::session_relative(s, cx.session, file_path);
-        let k = sub_key(first.id, format!("file:{shown}"));
+        let k = sub_key(key_id, format!("file:{shown}"));
         crate::disclosure::is_open(s, &k, open)
     };
-    group_entries(s, p, cx, first, calls, calls.iter().flat_map(|c| entries(c, &keep_diff)), open, split)
+    group_entries(
+        s,
+        p,
+        cx,
+        first,
+        calls,
+        calls.iter().flat_map(|c| {
+            let key_id = if per_item_key { c.id } else { first.id };
+            entries(c, &|fp| keep_diff(key_id, fp))
+        }),
+        open,
+        split,
+        per_item_key,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,6 +253,7 @@ fn group_entries<'a, S: TimelineHost>(
     entries: impl Iterator<Item = Entry<'a>>,
     open: bool,
     split: (usize, bool),
+    per_item_key: bool,
 ) -> El {
     let mut items: Vec<Item<'a>> = Vec::new();
     for e in entries {
@@ -244,12 +273,13 @@ fn group_entries<'a, S: TimelineHost>(
         let d = Display::of(s, cx, pending, false);
         return still(trigger(s, p, cx, first, d, Trigger { title: title.into(), ..Default::default() }, Press::None, None));
     }
-    // Every changed file (direct edit or Code Mode script) renders as its own rounded card
-    // separated by `rhythm::S` (`timeline-next.css:76-94`, `opencode#67341`).
+    // Consecutive file changes share one stacked accordion card with shared outer corners and
+    // 1 pt overlapped dividers (`accordion.css:15`).
+    let len = items.len();
     let (shown, closing) = split;
-    let shown = shown.min(items.len());
-    let mut visible = col().key("files-shown").w_full().gap(crate::timeline::rhythm::S);
-    let mut tail = col().key("files-tail").w_full().pt(crate::timeline::rhythm::S).gap(crate::timeline::rhythm::S);
+    let shown = shown.min(len);
+    let mut visible = col().key("files-shown").w_full();
+    let mut tail = col().key("files-tail").w_full();
     let mut has_tail = false;
     let mut keyed: Vec<&str> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -257,7 +287,15 @@ fn group_entries<'a, S: TimelineHost>(
         // The first row a call shows carries its key, so opening the call from the host keeps it in view.
         let row_key = if keyed.contains(&owner.id) { format!("file-{}-{i}", first.id) } else { format!("tool-{}", owner.id) };
         keyed.push(owner.id);
-        let file = file_item(s, p, cx, first.id, item, row_key, open);
+        // In a script patch group, each file opens by the id of its first change so a later
+        // change to the same file keeps the row's disclosure state (`tool-renderer.tsx:1268`).
+        let disc_group = if per_item_key { owner.id } else { first.id };
+        let shape = RowShape {
+            first: i == 0,
+            last: i + 1 == len || (closing && i + 1 == shown),
+            overlap: i > 0,
+        };
+        let file = file_item(s, p, cx, disc_group, item, row_key, open, shape);
         if i < shown {
             visible = visible.child(file);
         } else {
@@ -274,8 +312,10 @@ fn group_entries<'a, S: TimelineHost>(
     card
 }
 
-/// One file's rounded card, and under it the change while open, and the file's errors.
-fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item, row_key: String, default_open: bool) -> El {
+/// One row inside a stacked file accordion, and under it the change while open, and the file's
+/// errors.
+#[allow(clippy::too_many_arguments)]
+fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item, row_key: String, default_open: bool, shape: RowShape) -> El {
     let shown = super::session_relative(s, cx.session, item.path);
     let k = sub_key(group, format!("file:{shown}"));
     // Until pressed, `default_open` decides: Timeline detail's Edits, or shut in Changed files.
@@ -284,8 +324,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let errors = diagnostics(p, owner.metadata, path(owner.input).unwrap_or(item.path));
     // The card's bottom corners round whichever section ends it: the errors, the change or the row.
     let end = errors.is_none();
-    let top = RADIUS;
-    let bottom = if end && !open { RADIUS } else { 0.0 };
+    let top = if shape.first { RADIUS } else { 0.0 };
+    let bottom = if shape.last && end && !open { RADIUS } else { 0.0 };
     let (dir, name) = match shown.rfind(['/', '\\']) {
         Some(at) => (&shown[..=at], &shown[at + 1..]),
         None => ("", shown),
@@ -362,9 +402,14 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     }
     let header = header.child(trigger);
     // A key holds no `/`, which separates the parts of a path.
-    let mut out = col().key(format!("item-{}", shown.replace(['/', '\\'], ":"))).w_full().child(header);
+    let mut out = col().key(format!("item-{}", shown.replace(['/', '\\'], ":"))).w_full();
+    if shape.overlap {
+        // Stacked accordion items overlap by 1 pt so adjacent borders stay 1 pt (`accordion.css:15`).
+        out = out.mt(-1.0);
+    }
+    out = out.child(header);
     if open {
-        let corner = if end { RADIUS } else { 0.0 };
+        let corner = if shape.last && end { RADIUS } else { 0.0 };
         let diffs = item.diffs(chained);
         let plain_add = item.kind() == Kind::Add;
         let views = col().key("views").w_full().children(diffs.into_iter().map(|fd| super::diff::view::<S>(p, fd, plain_add)));
@@ -393,20 +438,23 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         // An intentional Rune extra: Desktop lists a file's errors under a lone edit or write but
         // never in a group's file card. Here they close the file's part of the card, 1 pt up so
         // their divider stands in for the bottom border of the row or the change above.
-        let err_r = RADIUS;
+        let err_r = if shape.last { RADIUS } else { 0.0 };
         let inner = (err_r - 1.0).max(0.0);
-        out = out.child(
-            col()
-                .key("errors")
-                .w_full()
-                .mt(-1.0)
-                .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
-                .border_layout()
-                .fill(p.bg_base)
-                .corners([0.0, 0.0, err_r, err_r])
-                .clip_corners([0.0, 0.0, err_r, err_r])
-                .child(errors.corners([0.0, 0.0, inner, inner])),
-        );
+        let err_box = col()
+            .key("errors")
+            .w_full()
+            .mt(-1.0)
+            .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
+            .border_layout()
+            .fill(p.bg_base)
+            .corners([0.0, 0.0, err_r, err_r])
+            .child(errors.corners([0.0, 0.0, inner, inner]));
+        let err_box = if err_r > 0.0 {
+            err_box.clip_corners([0.0, 0.0, err_r, err_r])
+        } else {
+            err_box.clip_soft(0.0)
+        };
+        out = out.child(err_box);
     }
     out
 }
