@@ -18,6 +18,28 @@ use crate::tabs::Tab;
 
 pub static TAB_GROUPS: Slot<TabGroupsState> = Slot::new();
 
+/// Untracked stamp covering every source that can change `servers::registry::visible(s)` count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ServerStamp {
+    servers: u64,
+    plugin_sources: u64,
+    sidecar: u64,
+    source: u64,
+    hidden: u64,
+}
+
+/// Untracked stamp covering every input that can create or change an auto group while `on(s)` is true.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AutoStamp {
+    tabs: u64,
+    sessions: u64,
+    projects: u64,
+    checkout: u64,
+    tab_groups: u64,
+    strip_motion: u64,
+    servers: ServerStamp,
+}
+
 /// Transient layout geometry and active horizontal tear-out state, kept outside tracked view state
 /// so layout callbacks never dirty or trigger view rebuilds (`ours.md` §3.2).
 #[derive(Default)]
@@ -26,6 +48,8 @@ pub struct GroupLayout {
     pub tearing: Cell<bool>,
     seen_tabs_ver: Cell<Option<u64>>,
     seen_current_ver: Cell<Option<(u64, u64, u64, u64)>>,
+    seen_auto_ver: Cell<Option<AutoStamp>>,
+    visible_servers: Cell<Option<(ServerStamp, usize)>>,
 }
 
 pub static LAYOUT: Slot<GroupLayout> = Slot::new();
@@ -77,8 +101,48 @@ pub fn on(s: &App) -> bool {
         && s.settings.sidebar_organize.effective() == crate::settings::Organize::List
 }
 
+fn server_stamp(s: &App) -> ServerStamp {
+    ServerStamp {
+        servers: crate::servers::version(),
+        plugin_sources: crate::plugin_host::server_sources::version(),
+        sidecar: crate::servers::runtime::sidecar_stamp(),
+        source: rune::Tracked::version(&s.source),
+        hidden: crate::projects::home::store_version(),
+    }
+}
+
+fn auto_stamp(s: &App) -> AutoStamp {
+    AutoStamp {
+        tabs: rune::Tracked::version(&s.tabs),
+        sessions: rune::Tracked::version(&s.sessions),
+        projects: rune::Tracked::version(&s.projects),
+        checkout: s.checkout.version(),
+        tab_groups: s.kernel.slots.version(&TAB_GROUPS),
+        strip_motion: s.kernel.slots.version(&crate::tabs::strip_motion::STRIP_MOTION),
+        servers: server_stamp(s),
+    }
+}
+
+/// Visible server count without `registry::visible`'s extra `Vec<Entry>` clone, cached against
+/// `ServerStamp` in the untracked `LAYOUT` slot.
 pub fn servers(s: &App) -> usize {
-    crate::servers::registry::visible(s).len()
+    let stamp = server_stamp(s);
+    let cache = &s.kernel.slots.untracked(&LAYOUT).visible_servers;
+    if let Some((seen, count)) = cache.get()
+        && seen == stamp
+    {
+        return count;
+    }
+    let all = crate::servers::registry::list(s);
+    let count = if all.is_empty() {
+        0
+    } else {
+        let hidden = crate::projects::home::hidden();
+        let shown = all.iter().filter(|e| !hidden.contains(&e.key())).count();
+        if shown > 0 { shown } else { 1 }
+    };
+    cache.set(Some((stamp, count)));
+    count
 }
 
 pub fn effective_mode(s: &App) -> Mode {
@@ -100,6 +164,8 @@ pub fn restore(s: &mut App) {
     let layout = s.kernel.slots.untracked(&LAYOUT);
     layout.seen_tabs_ver.set(Some(tabs_ver));
     layout.seen_current_ver.set(Some(cur_ver));
+    layout.seen_auto_ver.set(None);
+    layout.visible_servers.set(None);
 }
 
 fn save(s: &App) {
@@ -217,26 +283,44 @@ fn has_unremembered_auto_group(s: &App) -> bool {
         st.doc.group_order.iter().any(|k| k.strip_prefix(prefix) == Some(seed))
             && st.doc.colors.keys().any(|k| k.strip_prefix(prefix) == Some(seed))
     };
+    if mode == Mode::None {
+        return false;
+    }
+    let hidden = crate::projects::home::hidden();
+    let visible = |t: &Tab| hidden.is_empty() || !hidden.contains(&t.server) || s.tab_visible(t);
     match mode {
         Mode::None => false,
-        Mode::Server => s.tabs.iter().any(|t| s.tab_visible(t) && !known("server:", t.server.as_str())),
-        Mode::Project => s.tabs.iter().any(|t| s.tab_visible(t) && !known("project:", project_seed(s, t))),
+        Mode::Server => s.tabs.iter().any(|t| visible(t) && !known("server:", t.server.as_str())),
+        Mode::Project => s.tabs.iter().any(|t| visible(t) && !known("project:", project_seed(s, t))),
     }
 }
 
 /// Records the position and default color of any newly visible automatic group (`rememberAutoGroups`,
-/// #65165), using an allocation-free fast check so steady-state frames do no work.
+/// #65165), gated behind an untracked version stamp so steady-state frames allocate nothing.
 pub fn remember_auto(s: &mut App) -> bool {
-    if !on(s) || !has_unremembered_auto_group(s) {
+    if !on(s) {
+        return false;
+    }
+    let stamp = auto_stamp(s);
+    if s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.get() == Some(stamp) {
+        return false;
+    }
+    if !has_unremembered_auto_group(s) {
+        s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.set(Some(stamp));
         return false;
     }
     let items = metas(s);
     let remembered = groups(s, &items).and_then(|gs| model::remember_auto_groups(&gs, &s.kernel.slots.untracked(&TAB_GROUPS).doc));
-    let Some((group_order, colors)) = remembered else { return false };
+    let Some((group_order, colors)) = remembered else {
+        s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.set(Some(stamp));
+        return false;
+    };
     update(s, |d| {
         d.group_order = group_order;
         d.colors = colors;
     });
+    let after = auto_stamp(s);
+    s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.set(Some(after));
     true
 }
 
