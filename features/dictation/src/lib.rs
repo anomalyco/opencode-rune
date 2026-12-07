@@ -62,6 +62,15 @@ pub(crate) const ERROR_TIMEOUT: f64 = 5.0;
 const FAKE_SLOW_START: f64 = 1.2;
 pub const FAKE_WORDS: &str = "keep the retry budget as it is and add a test for the reconnect";
 
+/// The draft a recording started in: its server, and its draft key (a session's id, or a draft
+/// tab's). The words go there even when the window moves to another draft before Hex answers,
+/// and Send only goes ahead while that draft still shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub server: String,
+    pub draft: String,
+}
+
 /// Which submit shortcut ended a dictation recording.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubmitKind {
@@ -78,6 +87,15 @@ pub trait DictationHost: opencode_kernel::AppEnv {
     fn dictation_mut(&mut self) -> &mut Dictation;
     /// Mutable access to the composer text editor for inserting dictated words at the caret.
     fn composer_mut(&mut self) -> &mut TextEdit;
+    /// The draft the composer holds now, if any.
+    fn dictation_origin(&self) -> Option<Origin>;
+    /// Whether `origin`'s draft is still the one the composer holds.
+    fn dictation_holds(&self, origin: &Origin) -> bool;
+    /// Runs `f` on `origin`'s editor: the composer while it still shows that draft, else the
+    /// draft parked for when it shows again.
+    fn dictate_into(&mut self, origin: &Origin, f: &mut dyn FnMut(&mut TextEdit));
+    /// Says the words went to their own draft because another one shows now.
+    fn dictation_moved(&mut self) {}
     /// Whether `ev` matches the host's configured Dictate shortcut (default ⇧⌘M).
     fn is_dictate_bind(&self, ev: &KeyEvent, tx: &Tx) -> bool;
     /// Keycap labels for the Dictate shortcut tooltip (e.g. `["⇧", "⌘", "M"]`).
@@ -225,14 +243,16 @@ pub fn start(host: &mut dyn DictationHost) {
         return;
     }
     let now = host.clock();
-    run(host, Event::Toggle { now, held: false }, None);
+    let origin = host.dictation_origin();
+    run(host, Event::Toggle { now, held: false, origin }, None);
 }
 
 /// Stops the microphone; the words land at the caret when Hex has them.
 pub fn stop(host: &mut dyn DictationHost) {
     if host.dictation().recording() {
         let now = host.clock();
-        run(host, Event::Toggle { now, held: false }, None);
+        let origin = host.dictation_origin();
+        run(host, Event::Toggle { now, held: false, origin }, None);
     }
 }
 
@@ -245,7 +265,8 @@ pub fn toggle(host: &mut dyn DictationHost, tx: &mut Tx) {
     tx.instant();
     tx.follow_edge();
     let now = tx.clock();
-    run(host, Event::Toggle { now, held: false }, Some(tx));
+    let origin = host.dictation_origin();
+    run(host, Event::Toggle { now, held: false, origin }, Some(tx));
 }
 
 /// Clears a failed dictation error back to idle; true when an error was present.
@@ -308,22 +329,29 @@ fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> bool 
         Some(Effect::Cancel(cmd)) => {
             let _ = cmd.send(Cmd::Cancel).ok();
         }
-        Some(Effect::Words { words, send }) => {
-            insert(host, &words);
+        Some(Effect::Words { origin, words, send }) => {
+            // A send only goes ahead while the draft it was spoken in still shows; otherwise the
+            // words wait in that draft for when its tab comes back.
+            let shown = origin.as_ref().is_none_or(|origin| host.dictation_holds(origin));
+            insert(host, origin.as_ref(), &words);
             if let Some(tx) = tx {
                 if let Some(kind) = send {
-                    host.submit_prompt(kind, tx);
+                    if shown {
+                        host.submit_prompt(kind, tx);
+                    } else {
+                        host.dictation_moved();
+                    }
                 } else {
                     tx.follow_edge();
                 }
             }
         }
-        Some(Effect::TimedOut { words, cancel }) => {
+        Some(Effect::TimedOut { origin, words, cancel }) => {
             // Hex's thread is told to stop; a late answer is fenced off by the recording's attempt.
             if let Some(cmd) = cancel {
                 let _ = cmd.send(Cmd::Cancel).ok();
             }
-            insert(host, &words);
+            insert(host, origin.as_ref(), &words);
         }
         None => {}
     }
@@ -347,7 +375,8 @@ pub fn key(host: &mut dyn DictationHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.instant();
             tx.follow_edge();
             let now = tx.clock();
-            run(host, Event::Toggle { now, held: true }, Some(tx));
+            let origin = host.dictation_origin();
+            run(host, Event::Toggle { now, held: true, origin }, Some(tx));
         }
         return true;
     }
@@ -479,15 +508,25 @@ pub fn poll(host: &mut dyn DictationHost, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The words at the caret, replacing a selection, with a space from the text either side.
-fn insert(host: &mut dyn DictationHost, words: &str) {
+/// The words at the caret of the recording's origin (or the composer, with no origin), replacing
+/// a selection, with a space from the text either side. A stale byte offset from a caret that
+/// moved under it is clamped to a character boundary before anything reads it.
+fn insert(host: &mut dyn DictationHost, origin: Option<&Origin>, words: &str) {
     let words = words.trim();
     if words.is_empty() {
         return;
     }
-    let c = host.composer_mut();
+    match origin {
+        Some(origin) => host.dictate_into(origin, &mut |c| insert_at(c, words)),
+        None => insert_at(host.composer_mut(), words),
+    }
+}
+
+fn insert_at(c: &mut TextEdit, words: &str) {
     let (start, end) = (c.anchor.min(c.focus), c.anchor.max(c.focus));
-    let before = c.text[..start.min(c.text.len())].chars().next_back().is_some_and(|ch| !ch.is_whitespace());
+    let start = c.text.floor_char_boundary(start.min(c.text.len()));
+    let end = c.text.floor_char_boundary(end.max(start).min(c.text.len()));
+    let before = c.text[..start].chars().next_back().is_some_and(|ch| !ch.is_whitespace());
     let after = c.text.get(end..).and_then(|t| t.chars().next()).is_some_and(|ch| !ch.is_whitespace());
     let mut put = String::new();
     if before {

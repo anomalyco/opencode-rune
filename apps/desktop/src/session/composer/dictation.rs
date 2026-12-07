@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 #[cfg(not(target_arch = "wasm32"))]
-use rune::{KeyEvent, TextEdit, Tx, Waker};
+use rune::{KeyEvent, Mark, MarkRange, TextEdit, Tx, Waker};
 
 use crate::App;
 
@@ -91,6 +91,47 @@ impl DictationHost for App {
         } else {
             &mut self.composer
         }
+    }
+
+    fn dictation_origin(&self) -> Option<Origin> {
+        let draft = crate::restore::draft_key(&self.route)?;
+        let server = match &*self.route {
+            crate::Route::Session { server, .. } => server.clone(),
+            crate::Route::Draft(id) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == *id)
+                .map(|t| t.server.clone())
+                .unwrap_or_else(crate::servers::runtime::current),
+            _ => return None,
+        };
+        Some(Origin { server: server.to_string(), draft })
+    }
+
+    fn dictation_holds(&self, origin: &Origin) -> bool {
+        self.composer_holds(&origin.draft) && self.dictation_origin().as_ref() == Some(origin)
+    }
+
+    fn dictate_into(&mut self, origin: &Origin, f: &mut dyn FnMut(&mut TextEdit)) {
+        if self.dictation_holds(origin) {
+            f(self.composer_mut());
+            return;
+        }
+        // Its tab moved on: the words wait in the draft they were spoken in.
+        let mut draft = self.capture_draft(&origin.draft);
+        let mut edit = TextEdit::new(std::mem::take(&mut draft.entry.text));
+        edit.set_marks(draft.entry.pills.iter().map(|(r, id)| MarkRange::new(r.clone(), Mark::Pill(id.clone()))).collect());
+        if edit.text.is_char_boundary(draft.caret) {
+            edit.set_caret(draft.caret);
+        }
+        f(&mut edit);
+        draft.entry = crate::rewind::Entry::of(&edit);
+        draft.caret = edit.range().1.min(edit.text.len());
+        self.apply_draft(&origin.draft, draft);
+    }
+
+    fn dictation_moved(&mut self) {
+        crate::status_toast::say(self, opencode_i18n::t!("rune.dictation.moved"), String::new());
     }
 
     fn is_dictate_bind(&self, ev: &KeyEvent, tx: &Tx) -> bool {

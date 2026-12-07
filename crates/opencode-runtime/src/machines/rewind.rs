@@ -26,14 +26,18 @@ pub struct Rollback<D = SavedDraft> {
     pub revert: Option<String>,
     /// Runs the rewind stopped, which show again.
     pub stopped: Vec<String>,
+    /// What a failure puts back, while the composer still holds `left`.
     pub draft: Option<D>,
+    /// The draft the operation left in the composer: a rollback replaces it only while it's still
+    /// what the composer holds, so words typed while waiting stay.
+    pub left: Option<D>,
     /// The Rewound toast it showed.
     pub toast: Option<u64>,
 }
 
 impl<D> Default for Rollback<D> {
     fn default() -> Self {
-        Self { revert: None, stopped: Vec::new(), draft: None, toast: None }
+        Self { revert: None, stopped: Vec::new(), draft: None, left: None, toast: None }
     }
 }
 
@@ -187,12 +191,14 @@ impl<D: Clone> SessionRevert<D> {
             // Rune's toast shows on the press, so its Undo can come before the rewind's answer:
             // the undo's request follows the rewind's on the one writer, and the rewind's late
             // answer belongs to an attempt no longer current.
-            Event::ToastUndo { attempt, now, rollback } => {
+            Event::ToastUndo { attempt, now, mut rollback } => {
                 let (prior, draft) = match &self.state {
                     State::Restored { attempt: a, prior, draft, .. } if *a == attempt => (prior.clone(), draft.clone()),
                     State::Running { attempt: a, operation: Operation::Rewind { prior, draft, .. }, .. } if *a == attempt => (prior.clone(), draft.clone()),
                     _ => return Effects::none(),
                 };
+                // The undo puts `draft` back: a failure rolls it back only while that still shows.
+                rollback.left = Some(draft.clone());
                 let mut effects = self.start(Operation::UndoRewind { prior, rollback }, now);
                 effects.push(Effect::RestoreDraft { draft });
                 effects
