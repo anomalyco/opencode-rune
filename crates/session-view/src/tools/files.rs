@@ -484,16 +484,17 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
 
 /// "Created", "Deleted" (13 px medium) or `+N` / `-M`, showing only the side that changed
 /// (`[data-component="diff-changes"] [data-empty] { display: none }`, `timeline-next.css:99-101`).
-fn change(p: &Pal, item: &Item, chained: Option<&FileDiff>) -> Option<El> {
+fn change_badge(p: &Pal, kind: Kind, counts: (u64, u64)) -> Option<El> {
     let word = |w: &'static str, c| Some(text(w).key("change").font(UI_MED.lh(19.5)).color(c));
-    match item.kind() {
+    match kind {
         Kind::Add => word(opencode_i18n::t!("ui.patch.action.created"), p.diff.add_icon),
         Kind::Delete => word(opencode_i18n::t!("ui.patch.action.deleted"), p.diff.del_icon),
         Kind::Update => {
-            let (a, d) = item.counts(chained);
+            let (a, d) = counts;
             (a > 0 || d > 0).then(|| {
                 row()
                     .key("change")
+                    .dir(rune::Direction::Ltr)
                     .gap(8.0)
                     .center_y()
                     .children((a > 0).then(|| text(format!("+{a}")).dir(rune::Direction::Ltr).font(COUNTS).color(p.diff.add_text)))
@@ -502,6 +503,13 @@ fn change(p: &Pal, item: &Item, chained: Option<&FileDiff>) -> Option<El> {
         }
     }
 }
+
+fn change(p: &Pal, item: &Item, chained: Option<&FileDiff>) -> Option<El> {
+    let kind = item.kind();
+    let counts = if kind == Kind::Update { item.counts(chained) } else { (0, 0) };
+    change_badge(p, kind, counts)
+}
+
 /// A script's change without a diff to show (`ScriptChanges`' `file-counts`, `timeline-next.css:54-65`,
 /// `opencode#67341`): 32 pt bordered row matching the file accordion header without a chevron,
 /// stacking into the same card via `shape` with `+N -M` / "Created" / "Deleted" beside the name.
@@ -517,20 +525,16 @@ pub(super) fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, 
         words = words.child(text(dir.to_owned()).key("dir").font(PATH).color(p.muted).truncate_head().shrink().min_w(0.0));
     }
     words = words.child(text(name.to_owned()).key("file").font(PATH).color(p.text).truncate_fade().shrink().min_w(0.0));
-    // "Created" and "Deleted" read as the counts do (`diff-changes-additions`,
-    // `diff-changes-deletions`): 14 pt mono in the diff's text colours.
-    let word = |w: &'static str, c| text(w).key("change").font(COUNTS).color(c);
-    let (a, d) = (crate::activity::rules::count(&file["additions"]), crate::activity::rules::count(&file["deletions"]));
-    let change = match file["status"].as_str() {
-        Some("added") => Some(word(opencode_i18n::t!("ui.patch.action.created"), p.diff.add_text)),
-        Some("deleted") => Some(word(opencode_i18n::t!("ui.patch.action.deleted"), p.diff.del_text)),
-        _ if a > 0 || d > 0 => Some(
-            row().key("change").dir(rune::Direction::Ltr).gap(8.0).center_y()
-                .children((a > 0).then(|| text(format!("+{a}")).dir(rune::Direction::Ltr).font(COUNTS).color(p.diff.add_text)))
-                .children((d > 0).then(|| text(format!("-{d}")).dir(rune::Direction::Ltr).font(COUNTS).color(p.diff.del_text))),
-        ),
-        _ => None,
+    // Intentionally match `file_item`'s 13 px medium sans "Created"/"Deleted" badge rather than
+    // official `ScriptChangeCounts` (`tool-renderer.tsx:1312-1320`), which reused the 14 px mono
+    // `diff-changes-*` classes for the words and mismatched adjacent diff rows in the same card.
+    let kind = match file["status"].as_str() {
+        Some("added") => Kind::Add,
+        Some("deleted") => Kind::Delete,
+        _ => Kind::Update,
     };
+    let counts = (crate::activity::rules::count(&file["additions"]), crate::activity::rules::count(&file["deletions"]));
+    let change = change_badge(p, kind, counts);
     let top = if shape.first { RADIUS } else { 0.0 };
     let bottom = if shape.last { RADIUS } else { 0.0 };
     let mut out = row()
