@@ -84,6 +84,9 @@ const ROW_VALUE = Object.freeze({
     dir: "ltr",
 });
 
+const ROW_LABEL_DENSE = Object.freeze({ ...ROW_LABEL, lineHeight: 14 });
+const ROW_VALUE_DENSE = Object.freeze({ ...ROW_VALUE, lineHeight: 14 });
+
 const META = Object.freeze({
     size: 11,
     weight: "regular",
@@ -230,11 +233,27 @@ function rightCell(w, child, key) {
 }
 
 function fmt1(v) {
-    return typeof v === "number" && isFinite(v) ? v.toFixed(1) : "—";
+    if (typeof v !== "number" || !isFinite(v)) return "—";
+    const s = v.toFixed(1);
+    return s === "-0.0" ? "0.0" : s;
 }
 
 function fmt2(v) {
-    return typeof v === "number" && isFinite(v) ? v.toFixed(2) : "—";
+    if (typeof v !== "number" || !isFinite(v)) return "—";
+    const s = v.toFixed(2);
+    return s === "-0.00" ? "0.00" : s;
+}
+
+// Formats a signed MB/s slope without IEEE 754 negative zero (`-0.0 MB/s` -> `0.0 MB/s`).
+function fmtSignedRate(mbPerSec, digits) {
+    if (typeof mbPerSec !== "number" || !isFinite(mbPerSec)) return "—";
+    const d = digits === 2 ? 2 : 1;
+    const raw = mbPerSec.toFixed(d);
+    const zero = d === 2 ? "0.00" : "0.0";
+    if (raw === zero || raw === `-${zero}`) {
+        return `${zero} MB/s`;
+    }
+    return `${mbPerSec > 0 ? "+" : ""}${raw} MB/s`;
 }
 
 // Short percentile formatter: NEVER rounds a sub-budget value `[budget - 0.05, budget)` up to `"5.0"`.
@@ -547,11 +566,15 @@ function primaryMemory(sample, platform) {
             commitBytes: null,
             anonBytes: null,
             heapBytes: null,
+            allocCommitBytes: null,
+            allocReservedBytes: null,
             secondary: { label: "Commit", bytes: null },
         };
     }
     const rssBytes = finiteNum(sample.residentBytes);
     const heapBytes = finiteNum(sample.heapLiveBytes);
+    const allocCommitBytes = finiteNum(sample.allocatorCommittedBytes);
+    const allocReservedBytes = finiteNum(sample.allocatorReservedBytes);
     // macOS (`footprintBytes != null`): checked before `platform` so macOS behavior and macOS
     // seeded scenes stay exact on every host. Pair STRICTLY with `footprintPeakBytes`.
     const footprintBytes = finiteNum(sample.footprintBytes);
@@ -567,6 +590,8 @@ function primaryMemory(sample, platform) {
             commitBytes: null,
             anonBytes: null,
             heapBytes,
+            allocCommitBytes,
+            allocReservedBytes,
             secondary: { label: "RSS", bytes: rssBytes },
         };
     }
@@ -589,6 +614,8 @@ function primaryMemory(sample, platform) {
             commitBytes,
             anonBytes,
             heapBytes,
+            allocCommitBytes,
+            allocReservedBytes,
             secondary: { label: "RSS", bytes: rssBytes },
         };
     }
@@ -611,15 +638,142 @@ function primaryMemory(sample, platform) {
         commitBytes,
         anonBytes,
         heapBytes,
+        allocCommitBytes,
+        allocReservedBytes,
         secondary,
     };
 }
 
-function memoryTooltip(pm, mem) {
+// Honest live-heap vs non-heap breakdown; never mixes committed VA into a resident bar when
+// `allocatorCommittedBytes > primaryBytes` (for example after Windows trims working set).
+function memoryBreakdown(pm) {
+    if (!pm || pm.bytes === null || pm.bytes <= 0 || pm.heapBytes === null || pm.heapBytes < 0) {
+        return null;
+    }
+    const primaryBytes = pm.bytes;
+    const heapBytes = pm.heapBytes;
+    const clampedHeap = Math.min(heapBytes, primaryBytes);
+    const nonHeapPrivateBytes = Math.max(0, primaryBytes - heapBytes);
+    const heapPct = Math.round((clampedHeap / primaryBytes) * 100);
+    const overheadPct = 100 - heapPct;
+    const allocCommitBytes =
+        pm.allocCommitBytes !== null && pm.allocCommitBytes >= 0 ? pm.allocCommitBytes : null;
+    const allocReservedBytes =
+        pm.allocReservedBytes !== null && pm.allocReservedBytes >= 0 ? pm.allocReservedBytes : null;
+    const allocatorGapBytes =
+        allocCommitBytes !== null ? Math.max(0, allocCommitBytes - heapBytes) : null;
+    const nonAllocCommitBytes =
+        allocCommitBytes !== null && pm.commitBytes !== null && pm.commitBytes >= allocCommitBytes
+            ? pm.commitBytes - allocCommitBytes
+            : null;
+    const barLiveFrac = clampedHeap / primaryBytes;
+    // Since resident(mimalloc) <= committed(mimalloc), when `allocCommitBytes <= primaryBytes`
+    // `allocatorGapBytes` is a strict upper bound on resident mimalloc slack and
+    // `primaryBytes - allocCommitBytes` is a strict lower bound on non-allocator resident bytes.
+    const barHasSlack =
+        pm.kind === "privateWs" &&
+        allocCommitBytes !== null &&
+        allocCommitBytes <= primaryBytes &&
+        allocatorGapBytes > 0;
+    const barSlackFrac = barHasSlack ? allocatorGapBytes / primaryBytes : 0;
+    const barOtherFrac = Math.max(0, 1 - barLiveFrac - barSlackFrac);
+    const minNonAllocResidentBytes = barHasSlack ? primaryBytes - allocCommitBytes : null;
+    return {
+        primaryBytes,
+        heapBytes,
+        nonHeapPrivateBytes,
+        heapPct,
+        overheadPct,
+        allocCommitBytes,
+        allocReservedBytes,
+        allocatorGapBytes,
+        nonAllocCommitBytes,
+        barHasSlack,
+        barLiveFrac,
+        barSlackFrac,
+        barOtherFrac,
+        minNonAllocResidentBytes,
+    };
+}
+
+function formatBreakdownParts(pm, bd) {
+    const out = [];
+    const gapLabel = pm.kind === "privateWs" ? "Non-heap private" : "Overhead";
+    out.push(`Heap live ${fmtMb(bd.heapBytes, false)} (${bd.heapPct}%)`);
+    if (bd.allocCommitBytes !== null) {
+        out.push(`${gapLabel} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%)`);
+        const resNote =
+            bd.allocReservedBytes !== null ? `, ${fmtMb(bd.allocReservedBytes, false)} reserved` : "";
+        out.push(
+            `Mimalloc commit ${fmtMb(bd.allocCommitBytes, false)} (${fmtMb(bd.allocatorGapBytes, false)} alloc slack${resNote})`
+        );
+        if (bd.nonAllocCommitBytes !== null) {
+            out.push(`Non-alloc commit ${fmtMb(bd.nonAllocCommitBytes, false)} (GPU, stacks, OS heap)`);
+        }
+    } else {
+        out.push(
+            `${gapLabel} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%: alloc + GPU + stacks)`
+        );
+        if (bd.allocReservedBytes !== null) {
+            out.push(`Mimalloc reserved ${fmtMb(bd.allocReservedBytes, false)}`);
+        }
+    }
+    return out;
+}
+
+function memorySplitTooltip(pm, bd) {
+    const parts = [`${pm.label} ${fmtMb(pm.bytes, false)}`];
+    parts.push(...formatBreakdownParts(pm, bd));
+    if (bd.barHasSlack && bd.minNonAllocResidentBytes !== null) {
+        parts.push(
+            `Bar: live ${bd.heapPct}%, alloc slack ≤ ${fmtMb(bd.allocatorGapBytes, false)}, other ≥ ${fmtMb(bd.minNonAllocResidentBytes, false)}`
+        );
+    }
+    return parts.join(" · ");
+}
+
+function memorySplitBar(key, dark, pm, bd) {
+    if (!bd) return null;
+    const trackFill = ui.hex(dark ? "#ffffff1a" : "#00000016");
+    const liveFill = ui.hex(dark ? "#e8e8e8a8" : "#161616a8");
+    const slackFill = ui.hex(dark ? "#ffffff4d" : "#00000047");
+    const segs = [];
+    if (bd.barLiveFrac > 0.001) {
+        segs.push(ui.box({ key: `${key}-live`, h: 3, grow: bd.barLiveFrac, fill: liveFill }));
+    }
+    if (bd.barHasSlack && bd.barSlackFrac > 0.001) {
+        segs.push(ui.box({ key: `${key}-slack`, h: 3, grow: bd.barSlackFrac, fill: slackFill }));
+    }
+    if (bd.barOtherFrac > 0.001) {
+        segs.push(ui.box({ key: `${key}-other`, h: 3, grow: bd.barOtherFrac }));
+    }
+    return ui.row(
+        {
+            key,
+            w: "full",
+            h: 3,
+            radius: 1.5,
+            fill: trackFill,
+            clip: true,
+            shrink: false,
+            help: memorySplitTooltip(pm, bd),
+            helpSide: "top",
+        },
+        segs
+    );
+}
+
+function memoryTooltip(pm, mem, preBreakdown) {
     if (!mem || !mem.latest || !pm) return undefined;
+    const bd = preBreakdown !== undefined ? preBreakdown : memoryBreakdown(pm);
     const parts = [];
     if (pm.kind === "privateWs") {
         parts.push(`Private WS ${fmtMb(pm.bytes, false)} (Task Manager)`);
+        if (bd) {
+            parts.push(...formatBreakdownParts(pm, bd));
+        } else if (pm.heapBytes !== null) {
+            parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
+        }
         if (pm.rssBytes !== null) {
             const shared =
                 pm.sharedBytes !== null ? ` (≈ ${fmtMb(pm.sharedBytes, false)} shared WS)` : "";
@@ -631,16 +785,25 @@ function memoryTooltip(pm, mem) {
         parts.push(`Footprint ${fmtMb(pm.bytes, false)}`);
         if (pm.peakBytes !== null) parts.push(`Peak ${fmtMb(pm.peakBytes, false)}`);
         if (pm.rssBytes !== null) parts.push(`RSS ${fmtMb(pm.rssBytes, false)}`);
+        if (bd) {
+            parts.push(...formatBreakdownParts(pm, bd));
+        } else if (pm.heapBytes !== null) {
+            parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
+        }
     } else {
         parts.push(`RSS ${fmtMb(pm.bytes, false)}`);
         if (pm.peakBytes !== null) parts.push(`Peak ${fmtMb(pm.peakBytes, false)}`);
         if (pm.commitBytes !== null) parts.push(`Commit ${fmtMb(pm.commitBytes, false)}`);
         if (pm.anonBytes !== null) parts.push(`Anon RSS ${fmtMb(pm.anonBytes, false)}`);
+        if (bd) {
+            parts.push(...formatBreakdownParts(pm, bd));
+        } else if (pm.heapBytes !== null) {
+            parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
+        }
     }
-    if (pm.heapBytes !== null) parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
     if (mem.slopeMbS !== null) {
         const prefix = pm.kind === "rss" ? "Slope" : "RSS slope";
-        parts.push(`${prefix} ${mem.slopeMbS >= 0 ? "+" : ""}${mem.slopeMbS.toFixed(1)} MB/s`);
+        parts.push(`${prefix} ${fmtSignedRate(mem.slopeMbS, 1)}`);
     }
     if (mem.restDropMb !== null) {
         const prefix = pm.kind === "rss" ? "Rest" : "RSS rest";
@@ -678,6 +841,39 @@ function summarizeMemory(proc) {
     return { supported: true, waiting: false, latest, slopeMbS, restDropMb, restAtMs };
 }
 
+// Revision-keyed per-window cache skipping redundant 4 Hz memory decoding between 1 Hz OS samples.
+function cachedMemoryState(env, proc) {
+    const rev = proc && typeof proc.revision === "number" ? proc.revision : 0;
+    const status = proc ? proc.status : null;
+    const cached = env && env._memCache;
+    if (rev > 0 && cached && cached.rev === rev && cached.status === status && cached.platform === env.platform) {
+        return cached;
+    }
+    const mem = summarizeMemory(proc);
+    const pm = mem.supported && !mem.waiting ? primaryMemory(mem.latest, env.platform) : primaryMemory(null, env.platform);
+    const bd = mem.supported && !mem.waiting ? memoryBreakdown(pm) : null;
+    const entry = { rev, status, platform: env.platform, mem, pm, bd };
+    if (env && rev > 0) {
+        env._memCache = entry;
+    }
+    return entry;
+}
+
+// Revision-keyed per-window cache skipping stage slice allocation/sorting on 1 Hz memory-only ticks.
+function cachedStageData(env, win, mode) {
+    const rev = win && typeof win.revision === "number" ? win.revision : 0;
+    const capture = win ? win.capture : null;
+    const cached = env && env._stageCache;
+    if (rev > 0 && cached && cached.rev === rev && cached.mode === mode && cached.capture === capture) {
+        return cached.data;
+    }
+    const data = resolveStageData(win, mode);
+    if (env && rev > 0) {
+        env._stageCache = { rev, mode, capture, data };
+    }
+    return data;
+}
+
 function buildCopyReport(snap, platform) {
     const w = snap.window;
     const l = w.latency;
@@ -702,11 +898,9 @@ function buildCopyReport(snap, platform) {
     } else {
         const s = mem.latest;
         const pm = primaryMemory(s, platform);
-        const heap = fmtMb(s.heapLiveBytes, false);
-        const slope =
-            mem.slopeMbS !== null
-                ? `${mem.slopeMbS >= 0 ? "+" : ""}${mem.slopeMbS.toFixed(2)} MB/s`
-                : "n/a";
+        const bd = memoryBreakdown(pm);
+        const heap = bd ? `${fmtMb(s.heapLiveBytes, false)} (${bd.heapPct}%)` : fmtMb(s.heapLiveBytes, false);
+        const slope = mem.slopeMbS !== null ? fmtSignedRate(mem.slopeMbS, 2) : "n/a";
         const nonRssPrimary = pm.kind !== "rss";
         const parts = [`${pm.label.toLowerCase()} ${fmtMb(pm.bytes, false)}`];
         if (pm.kind === "privateWs") {
@@ -726,7 +920,24 @@ function buildCopyReport(snap, platform) {
             }
             parts.push(`${pm.secondary.label.toLowerCase()} ${fmtMb(pm.secondary.bytes, false)}`);
         }
-        parts.push(`heap ${heap}`, `${nonRssPrimary ? "rssSlope" : "slope"} ${slope}`);
+        parts.push(`heap ${heap}`);
+        if (bd) {
+            const gapKey = pm.kind === "privateWs" ? "nonHeapPrivate" : "overhead";
+            parts.push(`${gapKey} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%)`);
+            if (bd.allocCommitBytes !== null) {
+                parts.push(
+                    `allocCommit ${fmtMb(bd.allocCommitBytes, false)}`,
+                    `allocSlack ${fmtMb(bd.allocatorGapBytes, false)}`
+                );
+                if (bd.nonAllocCommitBytes !== null) {
+                    parts.push(`nonAllocCommit ${fmtMb(bd.nonAllocCommitBytes, false)}`);
+                }
+            }
+            if (bd.allocReservedBytes !== null) {
+                parts.push(`allocReserved ${fmtMb(bd.allocReservedBytes, false)}`);
+            }
+        }
+        parts.push(`${nonRssPrimary ? "rssSlope" : "slope"} ${slope}`);
         if (mem.restDropMb !== null) {
             parts.push(
                 `${nonRssPrimary ? "rssRest" : "rest"} ${mem.restDropMb > 0 ? "-" : "+"}${Math.abs(mem.restDropMb)} MB`
@@ -1074,7 +1285,8 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
         const inputMs = showInput ? latestInputMs(w) : null;
         const allocStr = fmtAllocMean(w.meanAllocBytes);
 
-        const trailingActions = opts.trailingActions || null;
+        const trailingActions =
+            typeof opts.trailingActions === "function" ? opts.trailingActions() : opts.trailingActions || null;
         const statusText =
             w.capture === "frozen"
                 ? "Frozen"
@@ -1229,7 +1441,7 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
     const w = snap.window;
     // Read stage mode outside `v.Memo` so any host state subscriptions stay active on memo hits.
     const mode = preMode || (env.getStageMode() === "spike" ? "spike" : "avg");
-    const data = preData || resolveStageData(w, mode);
+    const data = preData || cachedStageData(env, w, mode);
     const isBreach = !!(w.latency && w.latency.verdict === "breach");
     const activeCulpritKey = isBreach && data.available ? data.culpritGroup : null;
     const headingCulprit = isBreach ? data.culpritPretty : null;
@@ -1407,9 +1619,11 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
 
 function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPrefix, trailingActions, actionsKey) {
     const p = snap.process;
-    const mem = summarizeMemory(p);
+    const ms = cachedMemoryState(env, p);
+    const mem = ms.mem;
     const themeTag = dark ? "d" : "l";
-    const pm = mem.supported && !mem.waiting ? primaryMemory(mem.latest, env.platform) : null;
+    const pm = mem.supported && !mem.waiting ? ms.pm : null;
+    const bd = ms.bd;
     const nonRssPrimary = !!(pm && pm.kind !== "rss");
     const restKey = mem.restAtMs != null ? Math.round(mem.restAtMs) : "none";
     const hasActions = !!trailingActions;
@@ -1426,9 +1640,7 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
         const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
         const slopePrefix = nonRssPrimary ? "RSS " : "";
         const slopeText =
-            mem.slopeMbS === null
-                ? "—"
-                : `${slopePrefix}${mem.slopeMbS >= 0 ? "+" : ""}${mem.slopeMbS.toFixed(1)} MB/s`;
+            mem.slopeMbS === null ? "—" : `${slopePrefix}${fmtSignedRate(mem.slopeMbS, 1)}`;
 
         const headerRight = [];
         if (showRestInline) {
@@ -1451,8 +1663,9 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             );
         }
         if (trailingActions) {
+            const actionNode = typeof trailingActions === "function" ? trailingActions() : trailingActions;
             if (headerRight.length > 0) headerRight.push(ui.box({ w: 2, h: 1, shrink: false }));
-            headerRight.push(trailingActions);
+            headerRight.push(actionNode);
         }
 
         const headerRow = ui.row(
@@ -1504,6 +1717,11 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
               ? "Physical footprint (solid), peak (dashed), and live heap (dashed)."
               : "RSS working set (solid), peak (dashed), and live heap (dashed).";
 
+        const heapSub = bd ? `${bd.heapPct}%` : null;
+        const heapHelp = bd
+            ? `Counted allocator live heap bytes (${bd.heapPct}% of ${pm.label}; ${fmtMb(bd.nonHeapPrivateBytes, false)} / ${bd.overheadPct}% ${isPrivateWs ? "non-heap private" : "overhead"})`
+            : "Counted allocator live heap bytes";
+
         const metricDefs = [];
         if (isPrivateWs) {
             const baseRssHelp =
@@ -1524,18 +1742,31 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
                 });
             }
             if (rowBudgetTier >= 3) {
+                let commitHelp = "Private committed virtual memory (PrivateUsage)";
+                if (bd && bd.allocCommitBytes !== null) {
+                    const resNote =
+                        bd.allocReservedBytes !== null
+                            ? `, ${fmtMb(bd.allocReservedBytes, false)} reserved`
+                            : "";
+                    const otherNote =
+                        bd.nonAllocCommitBytes !== null
+                            ? ` + Non-alloc ${fmtMb(bd.nonAllocCommitBytes, false)} (GPU, stacks, OS heap)`
+                            : "";
+                    commitHelp = `${commitHelp}: Heap live ${fmtMb(bd.heapBytes, false)} + Mimalloc slack ${fmtMb(bd.allocatorGapBytes, false)} (commit ${fmtMb(bd.allocCommitBytes, false)}${resNote})${otherNote}`;
+                }
                 metricDefs.push({
                     key: `${keyPrefix}-commit`,
                     label: "Commit",
                     value: fmtMb(pm.commitBytes, false),
-                    help: "Private committed virtual memory (PrivateUsage)",
+                    help: commitHelp,
                 });
             }
             metricDefs.push({
                 key: `${keyPrefix}-heap`,
                 label: "Heap live",
+                sub: heapSub,
                 value: fmtMb(s.heapLiveBytes, false),
-                help: "Counted allocator live heap bytes",
+                help: heapHelp,
             });
         } else {
             const secHelp =
@@ -1551,7 +1782,9 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             metricDefs.push({
                 key: `${keyPrefix}-heap`,
                 label: "Heap live",
+                sub: heapSub,
                 value: fmtMb(s.heapLiveBytes, false),
+                help: heapHelp,
             });
         }
 
@@ -1559,37 +1792,46 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
         const rowH = dense ? 14 : 15;
         const rowGap = dense ? 1.5 : 2;
         const valW = metricDefs.length >= 4 ? 68 : 62;
+        const labelStyle = dense ? ROW_LABEL_DENSE : ROW_LABEL;
+        const valueStyle = dense ? ROW_VALUE_DENSE : ROW_VALUE;
         const metricRows = metricDefs.map((d) => {
             const rowProps = { key: d.key, w: "full", h: rowH, align: "center", justify: "between", gap: 6 };
             if (d.help) {
                 rowProps.help = d.help;
                 rowProps.helpSide = "top";
             }
-            return ui.row(rowProps, [
-                ui.text(d.label, dense ? { ...ROW_LABEL, lineHeight: rowH } : ROW_LABEL),
-                rightCell(valW, ui.text(d.value, dense ? { ...ROW_VALUE, lineHeight: rowH } : ROW_VALUE)),
-            ]);
+            const leftNode = d.sub
+                ? ui.row({ gap: 4, align: "center", shrink: false }, [
+                      ui.text(d.label, labelStyle),
+                      ui.text(d.sub, MICRO),
+                  ])
+                : ui.text(d.label, labelStyle);
+            return ui.row(rowProps, [leftNode, rightCell(valW, ui.text(d.value, valueStyle))]);
         });
 
+        const baseHeroPriHelp = bd
+            ? `${memorySplitTooltip(pm, bd)} · Task Manager Memory`
+            : "Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory).";
         const heroPriHelp =
             !showHeroPeak && pm.peakBytes !== null
-                ? `Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory). RSS peak ${fmtMb(pm.peakBytes, false)}.`
-                : "Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory).";
-        const heroItems = isPrivateWs
-            ? [
-                  ui.row(
-                      {
-                          key: `${keyPrefix}-hero-pri`,
-                          gap: 5,
-                          align: "center",
-                          shrink: false,
-                          help: heroPriHelp,
-                          helpSide: "top",
-                      },
-                      [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)]
-                  ),
-              ]
-            : [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)];
+                ? `${baseHeroPriHelp} · RSS peak ${fmtMb(pm.peakBytes, false)}`
+                : baseHeroPriHelp;
+        const heroItems =
+            isPrivateWs || bd
+                ? [
+                      ui.row(
+                          {
+                              key: `${keyPrefix}-hero-pri`,
+                              gap: 5,
+                              align: "center",
+                              shrink: false,
+                              help: isPrivateWs ? heroPriHelp : memorySplitTooltip(pm, bd),
+                              helpSide: "top",
+                          },
+                          [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)]
+                      ),
+                  ]
+                : [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)];
 
         if (pm.peakBytes != null && showHeroPeak) {
             heroItems.push(sepDot(`${keyPrefix}-pk`));
@@ -1618,14 +1860,26 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             }
         }
 
+        const splitBar = memorySplitBar(`${keyPrefix}-split`, dark, pm, bd);
+        const visualBlock = splitBar
+            ? ui.col({ key: `${keyPrefix}-vis`, w: "full", grow: 1, minH: 46, gap: 3 }, [
+                  chartTray(
+                      `${keyPrefix}-tray`,
+                      { w: "full", grow: 1, minH: 40, radius: 6, pad: 3, help: sparkHelp, helpSide: "top" },
+                      sparkImg
+                  ),
+                  splitBar,
+              ])
+            : chartTray(
+                  `${keyPrefix}-tray`,
+                  { w: "full", grow: 1, minH: 48, radius: 6, pad: 3, help: sparkHelp, helpSide: "top" },
+                  sparkImg
+              );
+
         return ui.col({ key: `${keyPrefix}-col`, w: "full", h: "full", grow: 1, minH: 0, gap: 5 }, [
             headerRow,
             ui.row({ key: `${keyPrefix}-hero`, w: "full", gap: 5, align: "center", shrink: false }, heroItems),
-            chartTray(
-                `${keyPrefix}-tray`,
-                { w: "full", grow: 1, minH: 48, radius: 6, pad: 3, help: sparkHelp, helpSide: "top" },
-                sparkImg
-            ),
+            visualBlock,
             ui.col({ key: `${keyPrefix}-rows`, w: "full", gap: rowGap, shrink: false }, metricRows),
         ]);
     });
@@ -1663,7 +1917,7 @@ function renderBottomFullBody(env, v, snap, winW, cardH, dark, themeId) {
         const frameW = Math.max(180, avail - stageW - memW);
         const ringSize = Math.min(86, Math.max(54, Math.floor(Math.min(innerH - 56, stageW * 0.31))));
         const tightAct = memW < 280;
-        const actions = slotActions("bf", env, "right", tightAct, fullReserve);
+        const actions = () => slotActions("bf", env, "right", tightAct, fullReserve);
         const stacked3 = env.canExport() && frameW < 268;
         cols.push(
             ui.col({ key: "bf-c1", grow: 1, minW: 0, h: "full" }, [
@@ -1694,7 +1948,7 @@ function renderBottomFullBody(env, v, snap, winW, cardH, dark, themeId) {
         const stageW = Math.min(270, Math.max(200, Math.floor(avail * 0.40)));
         const frameW = Math.max(160, avail - stageW);
         const ringSize = Math.min(74, Math.max(54, Math.floor(Math.min(innerH - 56, stageW * 0.30))));
-        const actions = slotActions("bf", env, "right", true, 0);
+        const actions = () => slotActions("bf", env, "right", true, 0);
         const stacked = frameW < (env.canExport() ? 364 : 340);
         cols.push(
             ui.col({ key: "bf-c1", grow: 1, minW: 0, h: "full" }, [
@@ -1718,7 +1972,7 @@ function renderBottomFullBody(env, v, snap, winW, cardH, dark, themeId) {
         );
     } else {
         const frameW = Math.max(160, cardW - 28);
-        const actions = slotActions("bf", env, "right", true, fullReserve);
+        const actions = () => slotActions("bf", env, "right", true, fullReserve);
         const stacked = frameW < (env.canExport() ? 444 : 420);
         cols.push(
             ui.col({ key: "bf-c1", grow: 1, minW: 0, h: "full" }, [
@@ -1761,7 +2015,8 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
     const p = snap.process;
     const budget = l.budgetMs || BUDGET_MS;
     const ceil = resolveCeil(w, budget);
-    const mem = summarizeMemory(p);
+    const ms = cachedMemoryState(env, p);
+    const mem = ms.mem;
     const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
 
     const innerW = Math.max(0, cardW - BOTTOM_CTL_RIGHT * 2);
@@ -1782,7 +2037,7 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
     const tapeH = 26;
     const themeTag = dark ? "d" : "l";
 
-    const pm = primaryMemory(mem.latest, env.platform);
+    const pm = ms.pm;
     const memoKey =
         `${w.revision}:${p ? p.revision : "n"}:${p ? p.status : "n"}:${pm.kind}:${activityKey(w.activity)}:${l.verdict}:${budget}:${ceil}:` +
         `${themeId}:${themeTag}:${tapeH}:${showStage ? 1 : 0}${showMem ? 1 : 0}${showSlope ? 1 : 0}${showAct ? 1 : 0}${showTray ? 1 : 0}:${ctlReserve}:${exportKey}`;
@@ -1792,7 +2047,7 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
         const act = fmtActivity(w.activity, false);
         const stage = tapeStageSummary(w);
         const memStr = mem.latest ? fmtMb(pm.bytes, false) : "—";
-        const memTip = memoryTooltip(pm, mem);
+        const memTip = memoryTooltip(pm, mem, ms.bd);
 
         const rightItems = [];
         if (showStage) {
@@ -1821,7 +2076,7 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
                 ui.row(memProps, [
                     ui.text(memStr, META_MED),
                     showSlope
-                        ? ui.text(`${tapeSlopePrefix}+${mem.slopeMbS.toFixed(1)} MB/s`, {
+                        ? ui.text(`${tapeSlopePrefix}${fmtSignedRate(mem.slopeMbS, 1)}`, {
                               ...MICRO,
                               color: mutedAmberHex(dark),
                               weight: "medium",
@@ -1903,15 +2158,21 @@ function renderBottomSlot(env, v, snap, winW, availH, dark, themeId, compact) {
             },
             [
                 body,
-                pinnedCardControls(
-                    "perf-bottom",
-                    "chevron-up",
-                    env,
-                    effectiveCompact,
-                    forcedCompact,
-                    { top: pinTop, right: BOTTOM_CTL_RIGHT },
-                    BOTTOM_CTL_SIZE,
-                    BOTTOM_CTL_ICON
+                memo(
+                    v,
+                    "perf-bottom-pin",
+                    `${effectiveCompact ? 1 : 0}:${forcedCompact ? 1 : 0}:${pinTop}:${dark ? 1 : 0}:${themeId}`,
+                    () =>
+                        pinnedCardControls(
+                            "perf-bottom",
+                            "chevron-up",
+                            env,
+                            effectiveCompact,
+                            forcedCompact,
+                            { top: pinTop, right: BOTTOM_CTL_RIGHT },
+                            BOTTOM_CTL_SIZE,
+                            BOTTOM_CTL_ICON
+                        )
                 ),
             ]
         ),
@@ -1956,13 +2217,13 @@ function renderRightFullBody(env, v, snap, cardW, availH, dark, themeId) {
     const plotH = Math.max(34, frameH - 117);
     const ringSize = innerW >= 300 ? 84 : innerW >= 230 ? 68 : 54;
     const stageMode = showStages ? (env.getStageMode() === "spike" ? "spike" : "avg") : null;
-    const stageData = showStages ? resolveStageData(snap.window, stageMode) : null;
+    const stageData = showStages ? cachedStageData(env, snap.window, stageMode) : null;
     const stageRows = stageData ? Math.max(6, stageData.slices.length) : 6;
     const stagesH = Math.max(ringSize + 68, stageRows * 16 + 72);
     const memAvailH = Math.max(120, innerH - frameH - stagesH - 49);
     const sparkH = Math.max(40, memAvailH - 89);
 
-    const actions = slotActions("rf", env, "bottom", true, fullReserve);
+    const actions = () => slotActions("rf", env, "bottom", true, fullReserve);
     const s1Props = hasLower
         ? { key: "rf-s1", w: "full", h: frameH, shrink: false }
         : { key: "rf-s1", w: "full", grow: 1, minH: 0, shrink: false };
@@ -2024,8 +2285,9 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId) {
     const p = snap.process;
     const budget = l.budgetMs || BUDGET_MS;
     const ceil = resolveCeil(w, budget);
-    const mem = summarizeMemory(p);
-    const pm = primaryMemory(mem.latest, env.platform);
+    const ms = cachedMemoryState(env, p);
+    const mem = ms.mem;
+    const pm = ms.pm;
     const themeTag = dark ? "d" : "l";
 
     const showMiniSpark = mem.supported && !mem.waiting && cardH >= 360;
@@ -2096,7 +2358,7 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId) {
     const memEl = mem.supported
         ? memo(v, "rt-mem-memo", memKey, () => {
               const memShort = mem.latest ? fmtMb(pm.bytes, true) : "—";
-              const memTip = memoryTooltip(pm, mem);
+              const memTip = memoryTooltip(pm, mem, ms.bd);
               const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
               const items = [
                   ui.text(memShort, {
@@ -2181,15 +2443,21 @@ function renderRightSlot(env, v, snap, availWinW, availH, dark, themeId, rtl, co
             },
             [
                 body,
-                pinnedCardControls(
-                    "perf-right",
-                    rtl ? "chevron-right" : "chevron-left",
-                    env,
-                    effectiveCompact,
-                    forcedCompact,
-                    { top: RIGHT_CTL_TOP, right: RIGHT_CTL_RIGHT },
-                    RIGHT_CTL_SIZE,
-                    RIGHT_CTL_ICON
+                memo(
+                    v,
+                    "perf-right-pin",
+                    `${effectiveCompact ? 1 : 0}:${forcedCompact ? 1 : 0}:${rtl ? 1 : 0}:${dark ? 1 : 0}:${themeId}`,
+                    () =>
+                        pinnedCardControls(
+                            "perf-right",
+                            rtl ? "chevron-right" : "chevron-left",
+                            env,
+                            effectiveCompact,
+                            forcedCompact,
+                            { top: RIGHT_CTL_TOP, right: RIGHT_CTL_RIGHT },
+                            RIGHT_CTL_SIZE,
+                            RIGHT_CTL_ICON
+                        )
                 ),
             ]
         ),
