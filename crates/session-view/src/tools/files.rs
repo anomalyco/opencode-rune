@@ -177,14 +177,16 @@ fn changed<'a>(c: &Call<'a>, f: &'a Value) -> Option<Entry<'a>> {
 /// corners and 1 pt overlapped dividers (`accordion.css:15`), open as Timeline detail's Edits say.
 /// Intentional Rune choice over official's New timeline separated cards (`timeline-next.css:85`).
 pub fn group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
-    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false), false)
+    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false), (true, true), false)
 }
 
 /// Consecutive diff-bearing script file changes (`ScriptChangeGroup`, `tool-renderer.tsx:1245`,
-/// `opencode#66751`): one stacked accordion card with shared outer corners, 1 pt overlapped
-/// dividers (`accordion.css:15`), and per-file disclosure keyed by each path's first change id.
-pub fn stacked_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
-    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false), true)
+/// `opencode#66751`): stacked rows with 1 pt overlapped dividers (`accordion.css:15`), shared
+/// outer corners controlled by `edges` `(first_in_card, last_in_card)` so sibling non-diff
+/// [`counts_row`] entries join the same card, and per-file disclosure keyed by each path's first
+/// change id.
+pub(super) fn stacked_group_edges<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], edges: (bool, bool)) -> El {
+    group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit), (usize::MAX, false), edges, true)
 }
 
 /// [`group`] with each file shut until pressed, whatever Timeline detail says, as Changed files
@@ -192,7 +194,7 @@ pub fn stacked_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -
 /// `closing` mounts the rest under a wrapper of no height, so a list springing shut falls from
 /// N files to `shown` rather than to none.
 pub fn shut_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], shown: usize, closing: bool) -> El {
-    group_with(s, p, cx, calls, false, (shown, closing), false)
+    group_with(s, p, cx, calls, false, (shown, closing), (true, true), false)
 }
 
 /// Like [`shut_group`] directly over a borrowed slice of `FileDiff.Info` JSON objects (for
@@ -206,18 +208,28 @@ pub fn shut_files<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, call_id: &str, files
         metadata: &Value::Null,
     };
     let single = [call];
-    group_entries(s, p, cx, &call, &single, files.iter().filter_map(|f| changed(&call, f)), false, (shown, closing), false)
+    group_entries(s, p, cx, &call, &single, files.iter().filter_map(|f| changed(&call, f)), false, (shown, closing), (true, true), false)
 }
 
 /// Outer-corner and border-overlap shape for one row in a stacked file accordion.
 #[derive(Clone, Copy)]
-struct RowShape {
-    first: bool,
-    last: bool,
-    overlap: bool,
+pub(super) struct RowShape {
+    pub(super) first: bool,
+    pub(super) last: bool,
+    pub(super) overlap: bool,
 }
 
-fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bool, split: (usize, bool), per_item_key: bool) -> El {
+#[allow(clippy::too_many_arguments)]
+fn group_with<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    cx: Ctx,
+    calls: &[Call],
+    open: bool,
+    split: (usize, bool),
+    edges: (bool, bool),
+    per_item_key: bool,
+) -> El {
     let Some(first) = calls.first() else { return col() };
     let keep_diff = |key_id: &str, file_path: &str| {
         if !open && s.expanded().none_touched() {
@@ -239,6 +251,7 @@ fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bo
         }),
         open,
         split,
+        edges,
         per_item_key,
     )
 }
@@ -253,6 +266,7 @@ fn group_entries<'a, S: TimelineHost>(
     entries: impl Iterator<Item = Entry<'a>>,
     open: bool,
     split: (usize, bool),
+    edges: (bool, bool),
     per_item_key: bool,
 ) -> El {
     let mut items: Vec<Item<'a>> = Vec::new();
@@ -291,9 +305,9 @@ fn group_entries<'a, S: TimelineHost>(
         // change to the same file keeps the row's disclosure state (`tool-renderer.tsx:1268`).
         let disc_group = if per_item_key { owner.id } else { first.id };
         let shape = RowShape {
-            first: i == 0,
-            last: i + 1 == len || (closing && i + 1 == shown),
-            overlap: i > 0,
+            first: i == 0 && edges.0,
+            last: (i + 1 == len && edges.1) || (closing && i + 1 == shown),
+            overlap: i > 0 || !edges.0,
         };
         let file = file_item(s, p, cx, disc_group, item, row_key, open, shape);
         if i < shown {
@@ -413,48 +427,57 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         let diffs = item.diffs(chained);
         let plain_add = item.kind() == Kind::Add;
         let views = col().key("views").w_full().children(diffs.into_iter().map(|fd| super::diff::view::<S>(p, fd, plain_add)));
-        // Flush under the row, a hairline over the change (`edit-content`); the row's bottom
-        // border is the content's top, which has none of its own (`border-top: 0`). No reveal
-        // transition: official mounts the diff directly (`patch.tsx:157-167`, `accordion.css`)
-        // without re-animating sibling rows or the enclosing group.
+        // Flush under the row, 1 pt up so a uniform 1 pt border overlaps the header's bottom
+        // border cleanly and paints continuous rounded bottom corners (non-uniform `border_sides`
+        // with `clip_corners` cuts off curved corners). Inner body clips to `corner - 1` so diff
+        // lines stay inside the border without clipping the border stroke. No reveal transition:
+        // official mounts the diff directly (`patch.tsx:157-167`, `accordion.css`) without
+        // re-animating sibling rows or the enclosing group.
+        let inner = (corner - 1.0).max(0.0);
+        let body = col()
+            .key("body")
+            .w_full()
+            .child(rule(0.5, p.border_muted).key("hairline"))
+            .child(readable(p, views));
+        let body = if inner > 0.0 {
+            body.corners([0.0, 0.0, inner, inner]).clip_corners([0.0, 0.0, inner, inner])
+        } else {
+            body.clip_soft(0.0)
+        };
         let content = col()
             .key("content")
             .w_full()
-            .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
+            .mt(-1.0)
+            .border(1.0, p.border)
             .border_layout()
             .fill(p.layer1)
             .corners([0.0, 0.0, corner, corner])
             .transition(rune::Transition::none())
-            .child(rule(0.5, p.border_muted).key("hairline"))
-            .child(readable(p, views));
-        let content = if corner > 0.0 {
-            content.clip_corners([0.0, 0.0, corner, corner])
-        } else {
-            content.clip_soft(0.0)
-        };
+            .child(body);
         out = out.child(content);
     }
     if let Some(errors) = errors {
         // An intentional Rune extra: Desktop lists a file's errors under a lone edit or write but
-        // never in a group's file card. Here they close the file's part of the card, 1 pt up so
-        // their divider stands in for the bottom border of the row or the change above.
+        // never in a group's file card. Here they close the file's part of the card, 1 pt up so a
+        // uniform 1 pt border overlaps the row or change above and keeps rounded bottom corners.
         let err_r = if shape.last { RADIUS } else { 0.0 };
         let inner = (err_r - 1.0).max(0.0);
-        let err_box = col()
-            .key("errors")
-            .w_full()
-            .mt(-1.0)
-            .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
-            .border_layout()
-            .fill(p.bg_base)
-            .corners([0.0, 0.0, err_r, err_r])
-            .child(errors.corners([0.0, 0.0, inner, inner]));
-        let err_box = if err_r > 0.0 {
-            err_box.clip_corners([0.0, 0.0, err_r, err_r])
+        let err_inner = if inner > 0.0 {
+            errors.corners([0.0, 0.0, inner, inner]).clip_corners([0.0, 0.0, inner, inner])
         } else {
-            err_box.clip_soft(0.0)
+            errors.clip_soft(0.0)
         };
-        out = out.child(err_box);
+        out = out.child(
+            col()
+                .key("errors")
+                .w_full()
+                .mt(-1.0)
+                .border(1.0, p.border)
+                .border_layout()
+                .fill(p.bg_base)
+                .corners([0.0, 0.0, err_r, err_r])
+                .child(err_inner),
+        );
     }
     out
 }
@@ -480,9 +503,9 @@ fn change(p: &Pal, item: &Item, chained: Option<&FileDiff>) -> Option<El> {
     }
 }
 /// A script's change without a diff to show (`ScriptChanges`' `file-counts`, `timeline-next.css:54-65`,
-/// `opencode#67341`): 32 pt bordered rounded card matching the file accordion header without a chevron,
-/// with `+N -M` / "Created" / "Deleted" sitting beside the file name (`flex: 0 1 auto`).
-pub fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &Value) -> El {
+/// `opencode#67341`): 32 pt bordered row matching the file accordion header without a chevron,
+/// stacking into the same card via `shape` with `+N -M` / "Created" / "Deleted" beside the name.
+pub(super) fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &Value, shape: RowShape) -> El {
     let path = file["file"].as_str().unwrap_or("");
     let shown = super::session_relative(s, cx.session, path);
     let (dir, name) = match shown.rfind(['/', '\\']) {
@@ -508,14 +531,16 @@ pub fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &
         ),
         _ => None,
     };
-    row()
+    let top = if shape.first { RADIUS } else { 0.0 };
+    let bottom = if shape.last { RADIUS } else { 0.0 };
+    let mut out = row()
         .key(key)
         .w_full()
         .h(32.0)
         .px(12.0)
         .gap(8.0)
         .center_y()
-        .radius(RADIUS)
+        .corners([top, top, bottom, bottom])
         .fill(p.bg_base)
         .border(1.0, p.border)
         .border_layout()
@@ -523,7 +548,11 @@ pub fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &
         .label(shown.to_owned())
         .child(icon(rune_theme_opencode::file_icons::file(name), 16.0).key("icon").color(p.text).a11y_hidden())
         .child(words)
-        .children(change)
+        .children(change);
+    if shape.overlap {
+        out = out.mt(-1.0);
+    }
+    out
 }
 
 /// A file's errors after the change (severity 1, the first three), as Desktop's
