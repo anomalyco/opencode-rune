@@ -132,16 +132,19 @@ impl App {
             return;
         }
         self.suggest(crate::suggestions::machine::Event::Close, tx);
-        if session_view::TimelineHost::smooth_timeline(self) {
-            tx.animated();
-            tx.motion(opencode_ui::roll::SLIDE);
-            if mode != SubmitMode::InPlace && self.settings.scroll_to_bottom_on_submit {
+        let trimmed = wire.text.trim();
+        let has_slash_args = trimmed.contains(char::is_whitespace);
+        let is_cd = matches!(trimmed.split_whitespace().next(), Some("/cd"));
+        if self.run_slash(&wire.text, tx) {
+            if has_slash_args
+                && !is_cd
+                && self.composer.text.is_empty()
+                && session_view::TimelineHost::smooth_timeline(self)
+            {
+                tx.animated();
+                tx.motion(opencode_ui::roll::SLIDE);
                 tx.follow_edge();
             }
-        } else {
-            tx.instant();
-        }
-        if self.run_slash(&wire.text, tx) {
             return;
         }
         let command = self.slash_command(&wire.text);
@@ -228,8 +231,6 @@ impl App {
                     if !stay_in_place {
                         tx.follow_edge();
                     }
-                } else {
-                    tx.instant();
                 }
                 tx.motion(opencode_ui::roll::SLIDE);
                 tx.launch(from.as_str(), format!("queued-{local}"));

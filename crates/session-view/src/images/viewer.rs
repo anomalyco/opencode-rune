@@ -503,6 +503,7 @@ pub fn viewer<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         .key("image-viewer")
         .role("img")
         .label(v.name.clone())
+        .transition(Transition::none())
         .child(picture);
     let unclipped = home_in_view(s, cx);
     let preview = Preview::new(zoom::<S>, natural, image)
