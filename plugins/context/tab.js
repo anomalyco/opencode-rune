@@ -834,8 +834,8 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
                 ? "Includes initial setup not exposed by this server over HTTP (AGENTS.md, skills, MCP, catalog), tool schemas, ephemeral plugin context hooks, and tokenizer variance."
                 : "Includes tokenizer variance, unpersisted request-time additions (tool schemas or ephemeral plugin context hooks), and any unmeasured media.";
             rows.push(
-                ui.box({ key: "ul-other-x", w: "full", pl: 33, pr: 12, py: 7, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
-                    ui.text(note, { ...MICRO, color: "text-faint", wrap: true }),
+                ui.col({ key: "ul-other-x", w: "full", minW: 0, pl: 33, pr: 12, py: 7, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
+                    ui.text(note, { ...MICRO, color: "text-faint", wrap: true, w: "full", minW: 0, shrink: true }),
                 ])
             );
         }
@@ -1065,7 +1065,7 @@ function panel(env, view, props) {
     } else if (snap.source === "error") {
         body.push(statusCard("u-error", 28, 8, compact([
             ui.text("Could not load breakdown", { ...LINE_MED, color: "text-chrome" }),
-            snap.note && ui.text(snap.note, { ...MICRO, color: "text-faint", wrap: true }),
+            snap.note && ui.text(snap.note, { ...MICRO, color: "text-faint", wrap: true, w: "full", minW: 0, shrink: true }),
             ui.row(
                 { role: "button", h: 24, px: 10, center: true, radius: 4, fill: "surface-2", hover: "surface-hover", label: "Retry", onPress: view.Handler(() => { delete env.state.db[sid]; bump(env); }) },
                 [ui.text("Retry", { ...MICRO, color: "text-chrome" })]
@@ -1081,15 +1081,15 @@ function panel(env, view, props) {
             body.push(buildMap(env, view, pal, snap, innerW, smallSet));
         } else if (snap.reconcile.kind === "mismatch") {
             body.push(
-                ui.box(
-                    { w: "full", px: 12, py: 8, radius: 6, fill: "surface-1", border: "border-base", borderWidth: 0.5 },
-                    [ui.text(`Estimates exceed model total by ${snap.reconcile.overPct}%. Showing unscaled counts.`, { ...MICRO, color: "status-warning", wrap: true })]
+                ui.col(
+                    { w: "full", minW: 0, px: 12, py: 8, radius: 6, fill: "surface-1", border: "border-base", borderWidth: 0.5 },
+                    [ui.text(`Estimates exceed model total by ${snap.reconcile.overPct}%. Showing unscaled counts.`, { ...MICRO, color: "status-warning", wrap: true, w: "full", minW: 0, shrink: true })]
                 )
             );
         }
 
         if (snap.reconcile.kind === "drift") {
-            body.push(ui.text(`Breakdown scaled down ${snap.reconcile.overPct}% to match provider prompt total (cross-model tokenizer drift).`, { ...MICRO, color: "text-faint", wrap: true }));
+            body.push(ui.text(`Breakdown scaled down ${snap.reconcile.overPct}% to match provider prompt total (cross-model tokenizer drift).`, { ...MICRO, color: "text-faint", wrap: true, w: "full", minW: 0, shrink: true }));
         }
         if (snap.steps.length > 0) {
             body.push(buildTemporal(env, view, pal, snap, innerW, smallSet));
