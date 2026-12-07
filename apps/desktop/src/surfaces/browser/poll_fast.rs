@@ -20,7 +20,7 @@ pub(super) fn cell<T>(t: &Tracked<T>) -> (u32, u64) {
 }
 
 #[inline]
-fn slot<T: 'static>(app: &App, s: &opencode_kernel::Slot<T>) -> (u32, u64) {
+fn slot<T: 'static>(app: &App, s: &'static opencode_kernel::Slot<T>) -> (u32, u64) {
     (app.kernel.slots.cell_id(s), app.kernel.slots.version(s))
 }
 
