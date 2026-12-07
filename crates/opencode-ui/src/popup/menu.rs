@@ -560,26 +560,46 @@ pub(super) fn key_at(menu: &Menu, n: usize) -> Option<String> {
 /// The widest row of `menu`, its glyph, label and shortcut with the row's padding and the
 /// surface's inset.
 pub(super) fn hug_width(menu: &Menu) -> f32 {
-    let label = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+    let list_look = if menu.card { super::CARD } else if menu.select { super::SELECT } else { MENU };
+    let item_look = if menu.card {
+        super::CARD
+    } else if menu.select {
+        super::SELECT
+    } else {
+        crate::popover::Look { pad_l: menu.item_inset.unwrap_or(MENU.pad_l), pad_r: menu.item_end.unwrap_or(MENU.pad_r), ..MENU }
+    };
+    let sub_look = if menu.card {
+        super::CARD
+    } else if menu.select {
+        super::SELECT
+    } else {
+        crate::popover::Look { pad_r: menu.item_end.unwrap_or(MENU.pad_r), ..MENU }
+    };
+    let ui = crate::style::UI;
+    let ui_med = crate::style::UI_MED;
+    let diff_count = TextStyle::new(14.0, 440.0).mono().lh(21.0);
     let w = |s: &str, st| rune::text::measure(s, &[], st, None).0;
     let rows = menu.entries.iter().map(|e| match e {
         Entry::Item(i) => {
-            let words = |s: &Option<String>, prefix: &str, gap: f32| s.as_deref().map_or(0.0, |t| gap + w(&format!("{prefix}{t}"), label));
-            let check = if i.checked || matches!(i.glyph, Some(Glyph::Status(_))) { MENU.gap + 16.0 } else { 0.0 };
-            i.glyph.map_or(0.0, |_| 16.0 + MENU.gap)
-                + w(&i.title, label)
-                + if i.keycaps.is_empty() { 0.0 } else { MENU.gap + crate::keycap::chord_width(&i.keycaps, crate::keycap::Size::Md) }
-                + words(&i.hint, "· ", 4.0)
-                + words(&i.note, "", MENU.gap)
-                + check
+            let font = if i.medium { ui_med } else { ui };
+            let lead = if i.glyph.is_some() || i.project.is_some() { 16.0 + item_look.gap } else { 0.0 };
+            let check = if i.checked || matches!(i.glyph, Some(Glyph::Status(_))) { item_look.gap + 16.0 } else { 0.0 };
+            let keycaps = if i.keycaps.is_empty() { 0.0 } else { item_look.gap + crate::keycap::chord_width(&i.keycaps, crate::keycap::Size::Md) };
+            let hint = i.hint.as_deref().map_or(0.0, |t| 4.0 + w(&format!("· {t}"), ui));
+            let note = i.note.as_deref().map_or(0.0, |t| 2.0 * item_look.gap + w(t, ui));
+            let diff = i.diff.map_or(0.0, |(a, d)| item_look.gap + w("·", ui) + 8.0 + w(&format!("+{a}"), diff_count) + 8.0 + w(&format!("-{d}"), diff_count));
+            item_look.pad_l + lead + w(&i.title, font) + hint + note + diff + check + keycaps + item_look.pad_r
         }
-        Entry::Group(t) => w(t, GROUP),
-        Entry::Sub(sub) => sub.glyph.map_or(0.0, |_| 16.0 + MENU.gap) + w(&sub.title, label) + MENU.gap + 16.0,
+        Entry::Group(t) => MENU.pad_l + w(t, GROUP) + MENU.pad_r,
+        Entry::Sub(sub) => {
+            let lead = sub.glyph.and_then(Glyph::mono).map_or(0.0, |_| 16.0 + sub_look.gap);
+            sub_look.pad_l + lead + w(&sub.title, ui) + sub_look.gap + 16.0 + sub_look.pad_r
+        }
         Entry::Separator => 0.0,
     });
-    // `w-max` with no border (`menu.css:6-18`: the ring is the box shadow, outside the box). A label
-    // as wide as its text fits: text fades only past half a point over.
-    rows.fold(0.0, f32::max) + menu.item_inset.unwrap_or(MENU.pad_l) + menu.item_end.unwrap_or(MENU.pad_r) + 2.0 * MENU.inset
+    // `w-max` with no border (`menu.css:6-18`: the ring is the box shadow, outside the box);
+    // round up so sub-pixel glyph advances never trigger `truncate_fade` in tight layouts.
+    (rows.fold(0.0, f32::max) + 2.0 * list_look.inset).ceil()
 }
 
 fn convert_popup_entries(mut menu: Menu, entries: &[PopupEntry], prefix: &str) -> Menu {
