@@ -22,6 +22,7 @@ use opencode_ui::palette::Pal;
 use opencode_ui::style::SESSION as SPEECH_BUBBLE;
 
 pub mod badge;
+pub mod directory;
 pub mod fuzzysort;
 pub mod index;
 pub mod list;
@@ -101,6 +102,11 @@ pub trait MentionsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// The composer's directory: the active session's, or where a new draft starts.
     fn active_directory(&self) -> String;
+    /// The server's home folder, for `~` in a `/cd` path. Defaults to the one the session's
+    /// directory implies.
+    fn directory_home(&self, directory: &str) -> String {
+        opencode_kit::path::infer_home(directory)
+    }
     /// Metadata for session `id`, if loaded.
     fn session_info(&self, id: &str) -> Option<&SessionInfo>;
     /// All loaded session metadata.
@@ -226,10 +232,14 @@ pub struct Mentions {
     /// The open list's file and session searches.
     pub search: search::Search,
     pub seq: Seq,
+    /// The `/cd` directory list's search, the mention file search over a literal path.
+    pub directories: search::Search,
+    pub directory_seq: Seq,
     /// Sessions the server found for a query's first word.
     pub(crate) found: Vec<SessionInfo>,
     files_fetch: Latest<(Attempt, Option<Vec<String>>)>,
     sessions_fetch: Latest<(Attempt, Option<Vec<SessionInfo>>)>,
+    directory_fetch: Latest<(Attempt, Option<Vec<String>>)>,
     /// The fixture's files, searched locally.
     pub file_index: Vec<String>,
     fixture_paths: RefCell<LivePaths>,
@@ -244,6 +254,7 @@ impl Mentions {
         self.catalog_fetch.set_waker(waker.clone());
         self.files_fetch.set_waker(waker.clone());
         self.sessions_fetch.set_waker(waker.clone());
+        self.directory_fetch.set_waker(waker.clone());
         self.fixture_paths.get_mut().set_waker(waker);
     }
 
@@ -451,7 +462,7 @@ pub fn sync_search(host: &mut dyn MentionsHost, tx: &mut Tx) {
     let effects = {
         let m = host.mentions_mut();
         match query.as_deref() {
-            Some(q) => search::step(&mut m.seq, &mut m.search, search::Event::Changed { query: q, server, now }),
+            Some(q) => search::step(&mut m.seq, &mut m.search, search::Event::Changed { query: q, files: server, sessions: server, literal: false, now }),
             None => search::step(&mut m.seq, &mut m.search, search::Event::Closed),
         }
     };

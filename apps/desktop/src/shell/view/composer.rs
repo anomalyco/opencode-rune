@@ -150,7 +150,10 @@ impl session_view::dock::DockHost for App {
 impl ComposerHost for App {
     fn composer_docked_actions(&self) -> bool { touch::mounted(self) }
     fn composer_active_option(&self) -> Option<String> {
-        self.mention_active().map(|k| format!("mention-{k}")).or_else(|| self.slash_active().map(|id| format!("command-{id}")))
+        self.mention_active()
+            .map(|k| format!("mention-{k}"))
+            .or_else(|| self.directory_active().map(|id| format!("directory-{id}")))
+            .or_else(|| self.slash_active().map(|id| format!("command-{id}")))
     }
     fn composer_edit(&self) -> &TextEdit {
         rune::Tracked::untracked(&self.composer)

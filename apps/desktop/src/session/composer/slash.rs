@@ -55,6 +55,7 @@ impl SlashHost for App {
                     keys,
                     // `/rename` takes a title (`message-timeline.tsx:306-307`).
                     args: self.kernel.commands.get(c.id).is_some_and(|e| e.words.is_some()),
+                    complete: c.complete,
                 })
             })
             .collect();
@@ -67,6 +68,7 @@ impl SlashHost for App {
             // A plugin's keys show too, as Desktop's `/terminal` shows Ctrl+` (`editor.tsx:1400-1402`).
             keys: crate::keymap::command_strokes(self, c.id),
             args: c.args,
+            complete: None,
         }));
         own
     }
