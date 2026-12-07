@@ -193,7 +193,7 @@ impl RowSpec {
                                         } else {
                                             let async_ver = (
                                                 has_math.then(super::row_height::math_version_tracked),
-                                                steps_have_mermaid_fence(&steps).then(crate::diagram::shown_id),
+                                                steps_have_mermaid_fence(&steps).then(|| s.diagrams().open_id()),
                                             );
                                             let aux = (cx.tools_aux(s, Some(&self.key), &steps), async_ver);
                                             cached_steps = Some(steps);
@@ -338,7 +338,7 @@ impl RowSpec {
                                 }
                                 if can_memo {
                                     let copied = (open || shutting).then(|| crate::copied::stamp(s));
-                                    let async_ver = (has_math.then(|| rune_kit::math::version(&self.key)), has_mermaid.then(crate::diagram::shown_id));
+                                    let async_ver = (has_math.then(|| super::row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| s.diagrams().open_id()));
                                     let ver = (turn_cx, group_hash::of(s, t, range.clone(), true, &detail, script_diffs, flatten_cm), group, [live, *thinking, open, shutting], [pt.to_bits(), fade.to_bits()], copied, async_ver);
                                     return self.memo_row(p, shell, ver, || {
                                         let Some(steps) = cached_steps.or_else(|| steps_from_locs(at, slice, script_diffs)) else { return self.wrap(s, col()) };
@@ -486,7 +486,7 @@ impl RowSpec {
                                 if has_math && let Some(m) = s.math_client() { m.hold(); }
                                 (
                                     has_math.then(super::row_height::math_version_tracked),
-                                    lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(crate::diagram::shown_id),
+                                    lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(|| s.diagrams().open_id()),
                                 )
                             });
                             let body_hash = (open || closing).then(|| {

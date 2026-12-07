@@ -535,13 +535,13 @@ fn strip_container_prefix(mut line: &str) -> &str {
             line = rest;
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).or_else(|| trimmed.strip_prefix("+ ")) {
+        if let Some(rest) = trimmed.strip_prefix(['-', '*', '+']).and_then(|r| r.strip_prefix([' ', '\t'])) {
             line = rest;
             continue;
         }
         let digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
         if digits.len() < trimmed.len()
-            && let Some(rest) = digits.strip_prefix(". ").or_else(|| digits.strip_prefix(") "))
+            && let Some(rest) = digits.strip_prefix(['.', ')']).and_then(|r| r.strip_prefix([' ', '\t']))
         {
             line = rest;
             continue;
@@ -575,7 +575,11 @@ pub(crate) fn has_mermaid_fence(body: &str) -> bool {
     }
     body.lines().any(|line| {
         let Some(info) = strip_fence_open(strip_container_prefix(line)) else { return false };
-        let lang = info.trim_start_matches([' ', '\t']).split(char::is_whitespace).next().unwrap_or("");
+        let lang = info
+            .trim_start_matches([' ', '\t'])
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .next()
+            .unwrap_or("");
         lang.eq_ignore_ascii_case("mermaid")
     })
 }
@@ -604,7 +608,11 @@ fn has_indented_fence(body: &str) -> bool {
 /// (including syntax highlighting) stay hot across pane resize drags.
 pub(crate) fn markdown_width<S: TimelineHost>(s: &S, body: &str) -> (f32, bool) {
     let has_fence = body.contains("```") || body.contains("~~~");
-    if may_have_table(body) || (has_fence && (rune_kit::math::may_have_math_fence(body) || has_indented_fence(body))) {
+    let may_display_math = body.contains("$$")
+        || body.contains("\\[")
+        || (has_fence && rune_kit::math::may_have_math_fence(body))
+        || (body.contains('\n') && body.lines().any(|l| strip_container_prefix(l).trim_end() == "$"));
+    if may_have_table(body) || may_display_math || (has_fence && has_indented_fence(body)) {
         (crate::genui::width(s), false)
     } else if has_fence && has_mermaid_fence(body) {
         (crate::genui::diagram_width(s), false)

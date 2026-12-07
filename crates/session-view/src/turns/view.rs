@@ -204,7 +204,7 @@ pub fn group<S: TimelineHost>(
         let has_md_media = steps.iter().any(|st| matches!(st, Step::Text { body } if body.contains("![")));
         let has_diagram = steps.iter().any(|st| matches!(st, Step::Text { body } | Step::Thought { body, .. } if crate::timeline::group_hash::has_mermaid_fence(body)));
         let media_ver = has_md_media.then(|| (s.media_store().markdown.version(), s.media_store().viewing.as_ref().map(|v| v.id.as_str())));
-        let diagram_ver = has_diagram.then(crate::diagram::shown_id);
+        let diagram_ver = has_diagram.then(|| s.diagrams().open_id());
         let version = (key, &*keys, flat, flatten, media_ver, diagram_ver);
         let (count, session, p, group_key) = (items.len(), session.to_owned(), *p, key.to_owned());
         let (row_keys, span, step_keys) = (keys.clone(), turn, keys.clone());

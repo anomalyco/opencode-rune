@@ -432,7 +432,7 @@ impl<S: 'static> Inner<S> {
                         file.additions(),
                         file.deletions(),
                         st.collapsed(fu),
-                        (self.sticky_x.then(|| view_w(st).map(f32::to_bits)), self.sticky_x),
+                        (view_w(st).map(f32::to_bits), self.sticky_x),
                     ),
                     || self.file_header(s, st, fu, false),
                 )

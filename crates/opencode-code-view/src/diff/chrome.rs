@@ -289,8 +289,11 @@ fn file_header_wrap(pal: &Pal, st: &DiffDocState, f: usize, sticky: bool, sticky
         .w_full()
         .role("heading")
         .label(format!("{full_path}, {adds} added, {dels} removed"));
-    if !sticky && sticky_x && let Some(w) = view_w(st) {
-        h = h.w(w).sticky_left(0.0);
+    if let (false, Some(w)) = (sticky, view_w(st)) {
+        h = h.w(w);
+        if sticky_x {
+            h = h.sticky_left(0.0);
+        }
     }
     h = h.child(inner);
     // Stacked under a rendered file before it (never on the first rendered file, including

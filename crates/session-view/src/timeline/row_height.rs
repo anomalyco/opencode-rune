@@ -177,6 +177,13 @@ pub(crate) fn math_version_tracked() -> u64 {
     math_version()
 }
 
+/// Subscribes the active memo/region to `MATH_GEN` and returns row `key`'s per-row math version.
+#[inline]
+pub(super) fn math_row_version_tracked(key: &str) -> u64 {
+    record_math_read();
+    rune_kit::math::version(key)
+}
+
 /// Version stamp for `El::virtual_row_heights_version`.
 ///
 /// Pauses `Tracked` recording so reading version inputs never subscribes the enclosing
