@@ -603,16 +603,17 @@ pub fn close_rune_mcp(host: &mut dyn RuneMcpHost) {
 
 pub fn poll(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
     sync_window(host);
+    poll_calls_only(host, tx)
+}
+
+/// Drains incoming routed MCP calls and expires timed-out plugin calls without re-running `sync_window`.
+pub fn poll_calls_only(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
     let mut changed = false;
-    loop {
-        let Ok(routed) = host.rune_mcp().rx.try_recv() else { break };
+    while let Ok(routed) = host.rune_mcp().rx.try_recv() {
         tools::execute(host, &routed.target_session, routed.call, tx);
         changed = true;
     }
-    if host.expire_plugin_calls(tx) {
-        changed = true;
-    }
-    changed
+    changed | host.expire_plugin_calls(tx)
 }
 
 fn mcp_active(host: &dyn RuneMcpHost) -> Option<&Server> {
