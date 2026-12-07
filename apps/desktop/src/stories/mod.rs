@@ -200,11 +200,19 @@ const ARRIVED: &str = "msg_zzzzstory0000";
 
 // The playground.
 
+/// Whether this build keeps its storybook: debug builds and headless captures (the audit's release
+/// captures open stories too, `--playground`). A release window registers none of it.
+fn storybook_enabled() -> bool {
+    cfg!(debug_assertions) || crate::headless()
+}
+
 /// The window's storybook: each story a scene, its triggers, knobs and variants.
 pub fn playground() -> Playground<App> {
+    if !storybook_enabled() {
+        return Playground::<App>::new().enabled(false);
+    }
     let mut pg = Playground::<App>::new()
-        // The audit's headless release captures open stories too (`--playground`).
-        .enabled(cfg!(debug_assertions) || crate::headless())
+        .enabled(true)
         .scenes(|name| name.contains('/'))
         .fresh(fresh)
         .keep(keep)
@@ -268,10 +276,17 @@ fn save_folds(folded: &[String]) {
 
 pub type SceneEntry = (&'static str, fn(&mut App));
 
-/// The app's scenes, then a scene per story under its path.
+/// The app's scenes, then a scene per story under its path (a release window, which keeps no
+/// storybook, has the app's own only). Built once: every window's spec takes the same list.
 pub fn scenes() -> &'static [SceneEntry] {
-    let all: Vec<_> = self::scenes::all().into_iter().chain(stories().iter().map(|st| (st.path, st.scene))).collect();
-    Box::leak(all.into_boxed_slice())
+    static ALL: OnceLock<Vec<SceneEntry>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let scenes = self::scenes::all();
+        if !storybook_enabled() {
+            return scenes;
+        }
+        scenes.into_iter().chain(stories().iter().map(|st| (st.path, st.scene))).collect()
+    })
 }
 
 /// A story's world: the fixture, opened on its session, with what stays the same between the

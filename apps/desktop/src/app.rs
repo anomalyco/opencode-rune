@@ -428,7 +428,8 @@ impl App {
         if let Some(z) = tabs::load_zoom() {
             *self.zoom = z.clamp(shortcuts::ZOOM_MIN, shortcuts::ZOOM_MAX);
         }
-        *self.settings = settings::load();
+        // The launch's one read of storage, shared with its fonts, colour scheme and titlebar.
+        *self.settings = crate::appearance::launch_settings();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         *self.layout = layout_state::Shell::at_rest(self.settings.effective_tab_layout());
         tabs::pins::restore(self);

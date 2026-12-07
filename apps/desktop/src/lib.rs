@@ -178,25 +178,24 @@ pub(crate) fn init_features() {
     });
 }
 
-/// The app's fonts (`packages/app/src/index.css`, `opencode#64797`): Inter (variable) for UI,
-/// and OpenMono Regular (weights below 600), Bold (600 and up), Italic, and Nerd Fonts icons for
-/// both code and the terminal, plus optional CommitMono cuts.
+/// The app's faces (`packages/app/src/index.css`, `opencode#64797`), by their file name: Inter
+/// (variable) for UI, OpenMono Regular (weights below 600), Bold (600 and up), Italic, and Nerd
+/// Fonts icons for both code and the terminal, plus optional CommitMono cuts.
 #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
-const FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/InterVariable.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Italic.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Icons.ttf"),
-    include_bytes!("../assets/fonts/CommitMono-400-Regular.otf"),
-    include_bytes!("../assets/fonts/CommitMono-700-Regular.otf"),
-    include_bytes!("../assets/fonts/CommitMono-400-Italic.otf"),
-    include_bytes!("../assets/fonts/CommitMono-700-Italic.otf"),
+const FACES: &[(&str, &[u8])] = &[
+    ("InterVariable.ttf", include_bytes!("../assets/fonts/InterVariable.ttf")),
+    ("OpenMono-Regular.ttf", include_bytes!("../assets/fonts/OpenMono-Regular.ttf")),
+    ("OpenMono-Bold.ttf", include_bytes!("../assets/fonts/OpenMono-Bold.ttf")),
+    ("OpenMono-Italic.ttf", include_bytes!("../assets/fonts/OpenMono-Italic.ttf")),
+    ("OpenMono-Icons.ttf", include_bytes!("../assets/fonts/OpenMono-Icons.ttf")),
+    ("CommitMono-400-Regular.otf", include_bytes!("../assets/fonts/CommitMono-400-Regular.otf")),
+    ("CommitMono-700-Regular.otf", include_bytes!("../assets/fonts/CommitMono-700-Regular.otf")),
+    ("CommitMono-400-Italic.otf", include_bytes!("../assets/fonts/CommitMono-400-Italic.otf")),
+    ("CommitMono-700-Italic.otf", include_bytes!("../assets/fonts/CommitMono-700-Italic.otf")),
 ];
-/// A packaged macOS app's fonts are files in its bundle (`bundle`), mapped so the system does not
-/// read them before the exe's first run. A font whose file is missing is left out.
-#[cfg(bundle_assets)]
-const FONT_FILES: &[&str] = &[
+/// Every face name, in registration order.
+#[cfg(not(target_arch = "wasm32"))]
+const ALL_FACES: &[&str] = &[
     "InterVariable.ttf",
     "OpenMono-Regular.ttf",
     "OpenMono-Bold.ttf",
@@ -207,14 +206,74 @@ const FONT_FILES: &[&str] = &[
     "CommitMono-400-Italic.otf",
     "CommitMono-700-Italic.otf",
 ];
-#[cfg(bundle_assets)]
-pub(crate) fn fonts() -> &'static [&'static [u8]] {
-    static MAPPED: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
-    MAPPED.get_or_init(|| FONT_FILES.iter().filter_map(|file| crate::bundle::map(&format!("fonts/{file}"))).collect())
+/// The faces every window registers before its first frame: what the default appearance draws in.
+#[cfg(not(target_arch = "wasm32"))]
+const PREPAINT_FACES: &[&str] = &["InterVariable.ttf", "OpenMono-Regular.ttf", "OpenMono-Bold.ttf", "OpenMono-Italic.ttf"];
+/// Commit Mono's cuts, which only a saved UI, code, or terminal font names.
+#[cfg(not(target_arch = "wasm32"))]
+const COMMIT_MONO_FACES: &[&str] = &[
+    "CommitMono-400-Regular.otf",
+    "CommitMono-700-Regular.otf",
+    "CommitMono-400-Italic.otf",
+    "CommitMono-700-Italic.otf",
+];
+/// OpenMono's Nerd Fonts icons (`2.1 MB`), which only code and terminals fall back to.
+#[cfg(not(target_arch = "wasm32"))]
+const ICONS_FACE: &str = "OpenMono-Icons.ttf";
+
+/// A face's bytes, embedded.
+#[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
+fn face(name: &str) -> Option<&'static [u8]> {
+    FACES.iter().find(|(file, _)| *file == name).map(|(_, bytes)| *bytes)
 }
-#[cfg(not(bundle_assets))]
+
+/// A face in a packaged macOS app's `fonts/` beside its exe, mapped so the system does not read it
+/// before the exe's first run. A font whose file is missing is left out.
+#[cfg(all(not(target_arch = "wasm32"), bundle_assets))]
+fn face(name: &str) -> Option<&'static [u8]> {
+    crate::bundle::map(&format!("fonts/{name}"))
+}
+
+/// The bytes of `names` this build has, in order.
+#[cfg(not(target_arch = "wasm32"))]
+fn faces(names: &[&str]) -> Vec<&'static [u8]> {
+    names.iter().filter_map(|name| face(name)).collect()
+}
+
+/// The faces a window registers before its first frame: the default appearance's, and Commit
+/// Mono's when this launch's saved fonts draw in it. Commit Mono's cuts and OpenMono's Nerd Fonts
+/// icons (3.2 MB together) wait for `late_fonts`, once the first frame is up; a headless run,
+/// which has no one waiting on it, registers them all up front.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fonts() -> &'static [&'static [u8]] {
-    FONTS
+    static SET: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        if crate::headless() && !crate::realtime() {
+            return faces(ALL_FACES);
+        }
+        let mut names = PREPAINT_FACES.to_vec();
+        if crate::appearance::launch_selects_commit_mono() {
+            names.extend_from_slice(COMMIT_MONO_FACES);
+        }
+        faces(&names)
+    })
+}
+
+/// The faces a window registers once its first frame is presented (`launch::ready`): OpenMono's
+/// Nerd Fonts icons, and Commit Mono's cuts unless this launch's saved fonts already took them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn late_fonts() -> &'static [&'static [u8]] {
+    static SET: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        if crate::headless() && !crate::realtime() {
+            return Vec::new();
+        }
+        let mut names = vec![ICONS_FACE];
+        if !crate::appearance::launch_selects_commit_mono() {
+            names.extend_from_slice(COMMIT_MONO_FACES);
+        }
+        faces(&names)
+    })
 }
 /// In a browser, only the fonts the default appearance draws in: the page fetches OpenMono's italic
 /// and Commit Mono once its first frame is up (`LATE_FONTS`), and OpenMono's Nerd Fonts icons
@@ -225,6 +284,10 @@ const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
     include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
 ];
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
+    FONTS
+}
 /// The fonts a browser fetches after its first frame, which the web build serves from `fonts/`
 /// beside the page (`scripts/web.ps1`).
 #[cfg(target_arch = "wasm32")]

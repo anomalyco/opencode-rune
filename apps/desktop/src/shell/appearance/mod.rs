@@ -58,15 +58,96 @@ pub const FACE_WEIGHTS: &[rune::text::FaceWeights] = &[
     rune::text::FaceWeights { family: "CommitMono", weight: 700.0, range: (600.0, 900.0) },
 ];
 
+/// A launch's settings and the families they pick, parsed once: the first windows' fonts, colour
+/// scheme and titlebar and `App::load` take this copy instead of reading storage again. Dropped
+/// once the first frame is up (`launch_presented`), so a window opened later reads what the user
+/// has saved since.
+#[derive(Default)]
+struct Launch {
+    settings: Option<crate::settings::Settings>,
+    families: Option<(&'static str, &'static str)>,
+}
+
+static LAUNCH: std::sync::OnceLock<std::sync::Mutex<Launch>> = std::sync::OnceLock::new();
+
+fn launch() -> std::sync::MutexGuard<'static, Launch> {
+    LAUNCH.get_or_init(|| std::sync::Mutex::new(Launch::default())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Launch {
+    /// The saved settings, read on the first window's behalf.
+    fn settings(&mut self) -> &crate::settings::Settings {
+        self.settings.get_or_insert_with(crate::settings::load)
+    }
+
+    /// The saved families, leaked once for every window this launch opens with them.
+    fn families(&mut self) -> (&'static str, &'static str) {
+        if let Some(families) = self.families {
+            return families;
+        }
+        let mut settings = self.settings().clone();
+        apply_font_args(&mut settings);
+        let (sans, mono) = families(&settings);
+        let sans: &'static str = Box::leak(sans.into_boxed_str());
+        let mono: &'static str = Box::leak(mono.into_boxed_str());
+        let picked = (sans, mono);
+        self.families = Some(picked);
+        picked
+    }
+}
+
+/// The launch's saved settings, as `App::load` takes them.
+pub(crate) fn launch_settings() -> crate::settings::Settings {
+    launch().settings().clone()
+}
+
+/// The launch's first frame is up (`launch::ready`): the faces it doesn't draw register now, before
+/// the reads that can bring code and terminals to the screen (a browser fetches them instead,
+/// `LATE_FONTS`), and a window opened from now on reads the settings as they are then.
+pub(crate) fn launch_presented(tx: &mut Tx) {
+    register_late_faces(tx);
+    *launch() = Launch::default();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_late_faces(tx: &mut Tx) {
+    for bytes in crate::late_fonts() {
+        tx.add_font(*bytes);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn register_late_faces(_: &mut Tx) {}
+
+/// Whether this launch's saved fonts draw in Commit Mono before its first frame: a UI, code, or
+/// terminal font naming the bundled cuts (`--ui-font` and `--code-font` count, as they do for a
+/// fixture run's defaults).
+pub(crate) fn launch_selects_commit_mono() -> bool {
+    crate::init_features();
+    let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { launch_settings() };
+    apply_font_args(&mut settings);
+    let (sans, mono) = families(&settings);
+    let names_commit_mono = |list: &str| {
+        list.split(',').any(|family| family.trim().trim_matches('"').eq_ignore_ascii_case("CommitMono"))
+    };
+    names_commit_mono(&sans)
+        || names_commit_mono(&mono)
+        || settings.terminal_font == 0
+        || settings.terminal_font_name.trim().trim_matches('"').eq_ignore_ascii_case("CommitMono")
+}
+
 /// The families a window opens with: the saved settings (a fixture run's are the defaults),
 /// with `--ui-font` and `--code-font` applied as `apply_args` applies them.
 pub fn launch_families() -> (&'static str, &'static str) {
     crate::init_features();
-    let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { crate::settings::load() };
-    apply_font_args(&mut settings);
-    let (sans, mono) = families(&settings);
-    // Once per launch: the window's spec keeps them for the app's life.
-    (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()))
+    if crate::arg("--fixture").is_some() {
+        let mut settings = Default::default();
+        apply_font_args(&mut settings);
+        let (sans, mono) = families(&settings);
+        // Once per launch: the window's spec keeps them for the app's life.
+        return (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()));
+    }
+    launch().families()
 }
 
 /// The native window color scheme a window opens with: saved settings (or the default `System`
@@ -82,7 +163,7 @@ pub fn launch_color_scheme() -> rune::ColorScheme {
     {
         crate::settings::Scheme::default()
     } else {
-        crate::settings::load().scheme
+        launch().settings().scheme
     };
     scheme.color_scheme()
 }
