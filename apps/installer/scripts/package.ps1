@@ -121,10 +121,26 @@ if ($Payload) {
     }
     $i18nDst = Join-Path $stage 'i18n'
     Copy-Item -LiteralPath $i18nSrc -Destination $i18nDst -Recurse
-    $spans = @(Get-ChildItem -LiteralPath $i18nDst -File -Filter '*.spans')
-    $texts = @(Get-ChildItem -LiteralPath $i18nDst -File -Filter '*.txt')
-    if ($spans.Count -eq 0 -or $spans.Count -ne $texts.Count) {
-        throw "incomplete language files in $i18nSrc ($($texts.Count) .txt, $($spans.Count) .spans)"
+    $localeManifest = Get-Content -LiteralPath (Join-Path $root 'crates/opencode-i18n/locales/locales.json') -Raw | ConvertFrom-Json
+    $expectedIds = @($localeManifest.locales | ForEach-Object { $_.id } | Where-Object { $_ -ne 'en' })
+    if ($expectedIds.Count -eq 0) {
+        throw 'crates/opencode-i18n/locales/locales.json lists no non-English locales'
+    }
+    $expectedFiles = @($expectedIds | ForEach-Object { "$_.txt"; "$_.spans" } | Sort-Object -Unique)
+    $unexpectedDirs = @(Get-ChildItem -LiteralPath $i18nDst -Directory | ForEach-Object Name)
+    if ($unexpectedDirs.Count -gt 0) {
+        throw "unexpected subdirectories in ${i18nDst}: $($unexpectedDirs -join ', ')"
+    }
+    $actualItems = @(Get-ChildItem -LiteralPath $i18nDst -File)
+    $actualFiles = @($actualItems | ForEach-Object Name | Sort-Object)
+    $missing = @($expectedFiles | Where-Object { $_ -cnotin $actualFiles })
+    $extra = @($actualFiles | Where-Object { $_ -cnotin $expectedFiles })
+    if ($missing.Count -gt 0 -or $extra.Count -gt 0) {
+        throw "language files in $i18nSrc do not match locales.json (missing: [$($missing -join ', ')]; extra: [$($extra -join ', ')])"
+    }
+    $emptySpans = @($actualItems | Where-Object { $_.Extension -eq '.spans' -and $_.Length -eq 0 } | ForEach-Object Name)
+    if ($emptySpans.Count -gt 0) {
+        throw "zero-byte span tables in ${i18nDst}: $($emptySpans -join ', ')"
     }
     if (-not $cross) {
         $reported = (& $exe --version | Out-String).Trim()
