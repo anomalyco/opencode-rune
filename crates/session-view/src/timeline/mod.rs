@@ -301,7 +301,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 if i >= height_keys.stable_rows { return None; }
                 let r = height_keys.get(i)?;
                 height_marks.height_for(&r.key, || {
-                    if height_keys.stable_rows == height_keys.len() { row_height::shape(s, t, r, layout) }
+                    if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout) }
                     else { row_height::prefix_shape(s, t, r, layout) }
                 })
             }).flatten());

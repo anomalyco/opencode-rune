@@ -157,7 +157,7 @@ impl App {
     }
 
     /// Wall clock floored to the current second (epoch ms), tracked on `NOW_SECOND` for 1 Hz
-    /// countdowns and elapsed labels without subscribing regions to 60 Hz `now_ms`.
+    /// countdowns and elapsed labels. This read schedules no wakes.
     pub(crate) fn now_second_ms(&self) -> i64 {
         match *self.kernel.slots.get(&NOW_SECOND) {
             Some(sec) => sec * 1_000,
@@ -175,6 +175,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.sync_history();
     let now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
     *s.now_ms = now_ms;
+    // Only advance on a new wall second during an existing poll. Visible-run subscribers
+    // own their 1 Hz wake; this clock never creates an idle timer.
     let sec = now_ms.div_euclid(1_000);
     if *s.kernel.slots.untracked(&NOW_SECOND) != Some(sec) {
         *s.kernel.slots.get_mut(&NOW_SECOND) = Some(sec);

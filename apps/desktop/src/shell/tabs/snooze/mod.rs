@@ -468,7 +468,7 @@ pub fn menu_lines(s: &App, uid: &str) -> Vec<Line> {
 
 /// The Snooze submenu itself.
 pub fn submenu(s: &App) -> Menu {
-    let now = *s.now_ms;
+    let now = s.now_minute_ms();
     let mut menu = Menu::new(opencode_i18n::t!("rune.tabs.snooze"))
         .min_width(272.0)
         .items(For::ALL.map(|f| Item::new(f.id(), f.label()).note(when(f.until(now), now))));
