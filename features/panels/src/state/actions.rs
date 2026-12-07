@@ -176,8 +176,17 @@ pub fn dismiss_side_new_tab(host: &mut dyn PanelsHost, new_id: &str) {
     }
 }
 
-/// Toggles the right-hand side region on its smooth spring (`⌥⌘B`, `⇧⌘R`, or header toggle).
+/// Toggles the right-hand side region on its smooth spring (`⌥⌘B` or `⇧⌘R`).
 pub fn toggle_side_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
+    toggle_side_region_inner(host, tx, false);
+}
+
+/// Toggles the right-hand side region from the header/strip review toggle button itself.
+pub fn press_side_toggle(host: &mut dyn PanelsHost, tx: &mut Tx) {
+    toggle_side_region_inner(host, tx, true);
+}
+
+fn toggle_side_region_inner(host: &mut dyn PanelsHost, tx: &mut Tx, from_toggle: bool) {
     host.wake_panel_launchers();
     let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
     let was = panes_shown(host);
@@ -185,10 +194,13 @@ pub fn toggle_side_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
     let was_open = side_stored_open(host);
     let shared = host.shared_side_panel();
     if was_open {
+        let on_toggle = from_toggle || matches!(tx.focused(), Some("side-toggle" | "side-toggle-slot"));
         let returning = host.side().focus.is_focused() && host.side().active_pane_focus != SessionPane::Bottom;
         // Closing gives focus back to the prompt when it was in the region (`panels.tsx`
         // `toggle`'s `giveBackFocus`), rather than to nothing.
-        if tx.focused() == Some("side-toggle") {
+        // The toggle in the region's strip belongs to the session: closing from it hands focus to
+        // the header's toggle (`panels.tsx`, opencode#65308, UP-146).
+        if on_toggle {
             tx.focus_when_shown("side-toggle", tx.focus_visible());
         } else if returning {
             tx.return_focus("prompt", tx.focus_visible());

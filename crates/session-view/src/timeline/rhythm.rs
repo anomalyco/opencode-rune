@@ -300,14 +300,13 @@ pub(super) fn space_at(t: &Transcript, out: &mut [RowSpec], at: std::ops::Range<
             if let RowContent::Notice { pt, .. } = &mut out[i].content {
                 *pt = 0.0;
             }
-            // Stacked dividers sit `DIVIDER_GAP` apart via `compaction::side`; any other row above
-            // a divider holds the block gap below itself (`Over::Above`, `timeline-next/spacing.ts`).
-            out[up].under = if up_divider {
+            // Stacked dividers sit `DIVIDER_GAP` apart via `compaction::side`, and a divider under
+            // an active `TurnTail` carries its own `Over::Tail` gap so the running tail's height
+            // stays fixed; any other row above holds the block gap below itself (`Over::Above`).
+            out[up].under = if up_divider || matches!(out[up].content, RowContent::TurnTail { .. }) {
                 0.0
             } else if let (Some(prev), Some(h)) = (prev, here) {
                 (gap(prev, h) - prev.bottom - h.top).max(0.0).round()
-            } else if matches!(out[up].content, RowContent::TurnTail { .. }) {
-                (L - crate::working::LANE_TEXT_BOTTOM).max(0.0).round()
             } else {
                 L
             };

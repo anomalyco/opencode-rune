@@ -15,8 +15,8 @@ use crate::host::PanelsHost;
 use crate::keys::closing_side_entry;
 use crate::resize::{ResizeEvent, step_resize_drag};
 use crate::state::{
-    CloseTabGuardEvent, ResolvedRegion, SPLIT_MIN_H, resolve_side_region, session_side_mut, side_mounted, side_open,
-    toggle_side_region,
+    CloseTabGuardEvent, ResolvedRegion, SPLIT_MIN_H, press_side_toggle, resolve_side_region, session_side_mut,
+    side_mounted, side_open,
 };
 use crate::width::{SESSION_MIN_W, chat_width, chat_width_max, side_width, split_ratio};
 
@@ -112,6 +112,7 @@ pub fn side_region<H: PanelsHost + 'static>(
     let laid_w = host.side().laid_w.get();
     let on_session = host.active_session_id().is_some() && !host.settings_open();
     let col_open = on_session && side_open(host);
+    let in_strip = toggle_in_strip(host);
     let shown = col_open || cx.layout_size("side-region").is_some_and(|[sw, _]| sw > 0.5);
     let w = side_width(host, laid_w);
     let scale = cx.env().scale;
@@ -120,7 +121,7 @@ pub fn side_region<H: PanelsHost + 'static>(
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         (chrome.top.to_bits(), chrome.foot.to_bits(), chrome.stamp),
-        (on_session, col_open, shown, w.to_bits()),
+        (on_session, col_open, shown, in_strip, w.to_bits()),
         bottom_reserve.to_bits(),
         crate::width::active_compact_in_pane(host, SessionPane::Side),
         host.plugin_surfaces_version(),
@@ -318,52 +319,78 @@ fn split_handle<H: PanelsHost + 'static>(col_h: f32, split_h: f32) -> El {
 /// mirroring `sidebar_toggle`): one mounted button rides `SIDE_SPRING` across its reserved slots in
 /// the session header and the open side strip (`side-toggle-slot`) without unmounting or clipping
 /// inside `side-region-clip` while its glyph cross-fades `LAYOUT_RIGHT` <-> `LAYOUT_RIGHT_FULL`.
+/// While the open strip owns the toggle (`toggle_in_strip`), `side-toggle-slot` holds the Tab stop
+/// right after the strip's `+` (`opencode#65213`, `UP-131`) and `side-toggle` draws its focus ring.
 pub fn side_toggle<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Option<El> {
     Some(
         side_toggle_shell(host, p)?
-            .on_press_tx(|s: &mut H, tx: &mut Tx| toggle_side_region(s, tx)),
+            .on_press_tx(|s: &mut H, tx: &mut Tx| press_side_toggle(s, tx)),
     )
 }
 
-/// Whether the open side region's first strip reserves the toggle's slot instead of the chat header.
-/// Returns `false` when the open `Side` pane is a chromeless sole-tab compact strip so the
-/// chat header reserves `header-side-slot` beside the sliding toggle.
+/// Whether the floating top-end `side-toggle` chrome button is shown: active session header in a
+/// wide non-settings window outside Storybook `--stage` captures (matching `shell/view/header.rs`
+/// and `view/pane.rs`, where neither slot is reserved on stage).
+fn side_toggle_shown(host: &dyn PanelsHost) -> bool {
+    let Some(sid) = host.active_session_id() else { return false };
+    !host.settings_open() && !host.narrow() && !host.stage_active() && host.session_has_header(sid)
+}
+
+/// Whether the open side region's first strip reserves the toggle's slot and Tab stop instead of
+/// the chat header (`opencode#65213`, `UP-131`). Returns `false` when the open `Side` pane is a
+/// chromeless sole-tab compact strip so the chat header reserves `header-side-slot` beside the
+/// sliding toggle.
 pub fn toggle_in_strip(host: &dyn PanelsHost) -> bool {
-    side_open(host) && !host.stage_active() && !crate::width::side_bar_hidden(host)
+    side_toggle_shown(host) && side_open(host) && !crate::width::side_bar_hidden(host)
 }
 
 fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
     // A narrow window has none (`screen.tsx:456`).
-    let sid = host.active_session_id()?;
-    if host.settings_open() || host.narrow() || host.stage_active() || !host.session_has_header(sid) {
+    if !side_toggle_shown(host) {
         return None;
     }
     let open = side_open(host);
+    let in_strip = open && !crate::width::side_bar_hidden(host);
     // On the session header's and strip's centre line, 12 pt inside the card's end edge (`8 + 12 = 20`).
     // When the side region is open without a tab bar (sole-tab compact strip), slide inward on
     // `SIDE_SPRING` along the chat panel's end edge.
-    let side_offset = if open && crate::width::side_bar_hidden(host) {
+    let side_offset = if open && !in_strip {
         side_width(host, host.side().laid_w.get()) + 8.0
     } else {
         0.0
     };
-    Some(
-        el().key("side-toggle")
-            .pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
-            .motion(SIDE_SPRING)
+    let mut toggle = el()
+        .key("side-toggle")
+        .pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
+        .motion(SIDE_SPRING)
+        .help(opencode_i18n::t!("command.review.toggle"))
+        .help_keys(Bind::SideToggle.keycaps())
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hover)
+        .press(p.pressed)
+        .hover_motion(INSTANT, INSTANT);
+    toggle = if in_strip {
+        toggle
+            .focusable(false)
+            .a11y_hidden()
+            .focus_ring_for(
+                "side-toggle-slot",
+                opencode_ui::focus::WIDTH,
+                opencode_ui::focus::INSET,
+                opencode_ui::focus::color(p),
+            )
+    } else {
+        toggle
             .role("button")
             // `SessionHeaderActions`: "Toggle review" and its keybind in the tooltip under it.
             .label_static(opencode_i18n::t!("command.review.toggle"))
             .expanded(open)
-            .help(opencode_i18n::t!("command.review.toggle"))
-            .help_keys(Bind::SideToggle.keycaps())
-            .size(28.0, 28.0)
-            .radius(6.0)
             .focus_inset(p)
-            .center()
-            .hover(p.hover)
-            .press(p.pressed)
-            .hover_motion(INSTANT, INSTANT)
+    };
+    Some(
+        toggle
             .child(
                 icon(&LAYOUT_RIGHT_FULL, 16.0)
                     .color(p.icon_muted)

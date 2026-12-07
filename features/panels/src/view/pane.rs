@@ -164,7 +164,7 @@ fn compute_bar_hash(
         (
             preview_key,
             shown_new.map(|n| n.id.as_str()),
-            (reserve_toggle, compact_bar),
+            (reserve_toggle, compact_bar, super::toggle_in_strip(host)),
             focused,
             matches!(host.side().menu, crate::state::SideMenu::Add { pane: mp, .. } if mp == pane),
             host.side().pane_drag.dragging(),
