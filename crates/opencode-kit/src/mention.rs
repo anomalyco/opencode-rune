@@ -115,8 +115,11 @@ pub fn parse(text: &str, m: &Value) -> Vec<UserMention> {
     let mut push_mention = |at: &Value, kind: MentionKind| {
         let (Some(start), Some(end)) = (at["start"].as_u64(), at["end"].as_u64()) else { return };
         let (Some(a), Some(b)) = (byte_at(text, start as usize), byte_at(text, end as usize)) else { return };
-        let slice = &text[a..b];
-        if a >= b || at["text"].as_str().is_some_and(|t| t != slice) {
+        if a >= b {
+            return;
+        }
+        let Some(slice) = text.get(a..b) else { return };
+        if at["text"].as_str().is_some_and(|t| t != slice) {
             return;
         }
         let kind = match kind {

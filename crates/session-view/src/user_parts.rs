@@ -62,11 +62,6 @@ pub fn mention_style(p: &Pal, kind: MentionKind) -> PillStyle {
     if p.forced { style.ring(p.border, 0.5) } else { style }
 }
 
-/// Pill look by id alone. Pills that aren't mentions keep Rune's default.
-pub fn mention_pill_style(p: &Pal) -> impl Fn(&str) -> PillStyle + 'static {
-    let p = *p;
-    move |id: &str| mention_kind_of(id).map_or_else(PillStyle::new, |k| mention_style(&p, k))
-}
 
 /// Live composer pill look, resolving `attachment:<key>` pills against attached media and pill
 /// labels so pasted screenshots and image attachments show the photo glyph while typing.
