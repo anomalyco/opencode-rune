@@ -48,6 +48,59 @@ const NUMBER_INSET: f32 = 2.0;
 /// Width of the fade where long lines run under the no-wrap viewers' edges.
 pub const EDGE_FADE: f32 = 24.0;
 pub const CHUNK_LINES: u32 = 128;
+/// Maximum cached 128-line highlight chunks per `CodeDocState` / `DiffDocState` (8,192 lines,
+/// ~2.5 MiB worst case; previously 512 chunks = 65,536 lines / ~20 MiB per open viewer).
+pub(crate) const MAX_HIGHLIGHT_CHUNKS: usize = 64;
+/// Radius (in chunks) retained around the requested chunk when trimming an over-budget chunk map.
+pub(crate) const KEEP_CHUNK_RADIUS: u32 = 8;
+/// Maximum laid-out row height entries cached per document.
+const MAX_ROW_HEIGHTS: usize = 4_096;
+
+/// Shrinks `v` once finished building if its slack exceeds 25% of `len` (above `min_slack`).
+pub(crate) fn shrink_vec_slack<T>(v: &mut Vec<T>, min_slack: usize) {
+    let slack = v.capacity().saturating_sub(v.len());
+    if slack >= min_slack && slack > v.len() / 4 {
+        v.shrink_to_fit();
+    }
+}
+
+/// Shrinks `s` once immutable if its slack exceeds 25% of `len` (and at least `min_slack` bytes).
+pub(crate) fn shrink_string_slack(s: &mut String, min_slack: usize) {
+    let slack = s.capacity().saturating_sub(s.len());
+    if slack >= min_slack && slack > s.len() / 4 {
+        s.shrink_to_fit();
+    }
+}
+
+/// Releases excess hash-table bucket capacity once a map shrinks well below its allocation.
+pub(crate) fn shrink_map_slack<K: Eq + Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
+    if m.capacity() > m.len().saturating_mul(2).saturating_add(floor) {
+        m.shrink_to(m.len().max(floor));
+    }
+}
+
+/// Clears `m` and releases its bucket table when it grew past `floor`.
+pub(crate) fn clear_shrink_map<K: Eq + Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
+    m.clear();
+    if m.capacity() > floor {
+        m.shrink_to(floor);
+    }
+}
+
+/// Inserts a highlight chunk while keeping `cache` within [`MAX_HIGHLIGHT_CHUNKS`], retaining
+/// chunks that satisfy `keep` (the viewport neighborhood) instead of wiping the whole cache.
+pub(crate) fn insert_chunk<K: Eq + Hash>(
+    cache: &mut ChunkMap<K>,
+    key: K,
+    built: std::sync::Arc<HighlightChunk>,
+    keep: impl Fn(&K) -> bool,
+) {
+    if cache.len() >= MAX_HIGHLIGHT_CHUNKS {
+        cache.retain(|k, _| keep(k));
+        shrink_map_slack(cache, 16);
+    }
+    cache.insert(key, built);
+}
 
 /// Keybind matcher for the two host shortcuts code and diff views listen for:
 /// Find (`⌘F` / `Ctrl+F`) and Copy selection (`⌘C` / `Ctrl+C`).
@@ -254,7 +307,8 @@ impl SourceLines {
     }
 
     /// `new` for text read on a worker, kept rather than copied.
-    pub fn from_string(src: String) -> Self {
+    pub fn from_string(mut src: String) -> Self {
+        shrink_string_slack(&mut src, 1024);
         let mut lines = Vec::new();
         let mut max_cols = 0u32;
         let mut start = 0usize;
@@ -313,8 +367,8 @@ pub fn visual_columns(line: &str) -> u32 {
 
 /// Cached 128-line highlight chunk for either a `SourceLines` or a slice of lines.
 pub struct HighlightChunk {
-    starts: Vec<u32>,
-    hl: std::sync::Arc<[Highlight]>,
+    starts: Box<[u32]>,
+    hl: Box<[Highlight]>,
     line_hashes: Box<[u64]>,
 }
 
@@ -380,14 +434,15 @@ impl HighlightChunk {
             buf.push('\n');
         }
         let base = buf.len();
-        let mut starts = Vec::with_capacity(CHUNK_LINES as usize + 1);
+        let cap = (last.saturating_sub(first) as usize).saturating_add(2);
+        let mut starts = Vec::with_capacity(cap);
         for m in first..=last {
             starts.push((buf.len() - base) as u32);
             buf.push_str(line(m));
             buf.push('\n');
         }
         starts.push((buf.len() - base) as u32);
-        let hl: std::sync::Arc<[Highlight]> = lex(&buf, base).into();
+        let hl: Box<[Highlight]> = lex(&buf, base).into_boxed_slice();
         let line_count = starts.len().saturating_sub(1);
         let mut line_hashes = Vec::with_capacity(line_count);
         let mut idx = 0usize;
@@ -414,7 +469,7 @@ impl HighlightChunk {
             line_hashes.push(h.finish());
         }
         std::sync::Arc::new(Self {
-            starts,
+            starts: starts.into_boxed_slice(),
             hl,
             line_hashes: line_hashes.into_boxed_slice(),
         })
@@ -467,6 +522,9 @@ impl RowHeights {
     /// time, as one scrolls in, isn't a change).
     pub fn record(&self, key: &str, h: f32) -> bool {
         let mut map = self.0.borrow_mut();
+        if map.len() >= MAX_ROW_HEIGHTS && !map.contains_key(key) {
+            clear_shrink_map(&mut map, 64);
+        }
         match map.insert(key.to_owned(), h) {
             Some(old) => (old - h).abs() >= 0.25,
             None => false,
@@ -474,16 +532,18 @@ impl RowHeights {
     }
 
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        clear_shrink_map(&mut self.0.borrow_mut(), 64);
     }
 
     /// Keeps laid-out heights for `cl1..=cl{prefix}` across an edit below `prefix`.
     pub fn retain_prefix(&self, prefix: u32) {
-        self.0.borrow_mut().retain(|k, _| {
+        let mut map = self.0.borrow_mut();
+        map.retain(|k, _| {
             k.strip_prefix("cl")
                 .and_then(|n| n.parse::<u32>().ok())
                 .is_some_and(|n| n <= prefix)
         });
+        shrink_map_slack(&mut map, 64);
     }
 }
 

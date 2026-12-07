@@ -12,14 +12,18 @@ use std::sync::{Arc, Mutex};
 
 use rune::{Image, ImageCache, Pixels, Waker};
 
-use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, live_weight, load_thumb, md_effective_pt, scaled_weight};
+use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, live_weight, load_thumb, md_effective_pt, scaled_weight, shrink_map};
 
-/// Maximum decoded CPU pixel bytes kept in `MdStore`.
-pub(super) const MD_PIXEL_BUDGET: usize = 32 << 20;
-/// Tighter decoded pixel budget kept when resting (leaves room for active viewport markdown images).
-pub(super) const MD_REST_PIXEL_BUDGET: usize = 24 << 20;
-/// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots.
-pub(super) const MD_BYTES_BUDGET: usize = 24 << 20;
+/// Maximum decoded CPU pixel bytes kept in `MdStore` (current-frame images are always pinned).
+pub(super) const MD_PIXEL_BUDGET: usize = 16 << 20;
+/// Tighter decoded pixel budget kept when resting (current-frame images remain pinned).
+pub(super) const MD_REST_PIXEL_BUDGET: usize = 8 << 20;
+/// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots while active.
+pub(super) const MD_BYTES_BUDGET: usize = 12 << 20;
+/// Tighter encoded bytes kept in `MdStore` when resting or when a server has no open tabs.
+pub(super) const MD_REST_BYTES_BUDGET: usize = 6 << 20;
+/// Cap on cached `Slot::Failed` records (e.g. dead favicons / missing paths).
+const MD_MAX_FAILED_ENTRIES: usize = 256;
 /// Maximum simultaneous markdown image fetch+decode worker tasks (bounds peak RAM).
 const MAX_READERS: usize = 4;
 
@@ -308,7 +312,7 @@ impl MdStore {
         None
     }
 
-    /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_BYTES_BUDGET`.
+    /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_REST_BYTES_BUDGET`.
     pub fn rest(&self) {
         self.land();
         for slot in self.slots.borrow_mut().values_mut() {
@@ -317,7 +321,8 @@ impl MdStore {
                 *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
             }
         }
-        self.trim_pinned(0, MD_BYTES_BUDGET, None);
+        self.trim_pinned(0, MD_REST_BYTES_BUDGET, None);
+        shrink_map(&mut self.slots.borrow_mut(), 0);
     }
 
     pub(super) fn trim(&self, pixel_budget: usize, bytes_budget: usize) {
@@ -374,6 +379,11 @@ impl MdStore {
                 bytes_total = bytes_total.saturating_sub(bytes.len());
             }
         }
+        let failed = slots.values().filter(|s| matches!(s, Slot::Failed(_))).count();
+        if failed > MD_MAX_FAILED_ENTRIES {
+            slots.retain(|_, s| !matches!(s, Slot::Failed(_)));
+        }
+        shrink_map(&mut slots, 16);
     }
 
     /// Takes what the readers fetched: each picture already decoding.

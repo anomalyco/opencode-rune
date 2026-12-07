@@ -15,6 +15,8 @@ use crate::{CHUNK_LINES, ChunkMap, ExpandMode, HighlightChunk, RowHeights, Sourc
 
 pub const BAND_LINES: u32 = 18;
 const MAX_INTERNED_BANDS: usize = 65_536;
+/// Baseline band-key table retained across window rest (4,608 lines, ~10 KiB).
+const REST_INTERNED_BANDS: usize = 256;
 
 static NEXT_LINE_ID: AtomicU64 = AtomicU64::new(1);
 static BAND_KEYS: OnceLock<RwLock<Arc<[Box<str>]>>> = OnceLock::new();
@@ -23,10 +25,22 @@ fn key_store() -> &'static RwLock<Arc<[Box<str>]>> {
     BAND_KEYS.get_or_init(|| RwLock::new(Arc::from([])))
 }
 
+fn rest_band_keys() {
+    let Some(store) = BAND_KEYS.get() else { return };
+    let Ok(mut guard) = store.try_write() else { return };
+    // Only trim once every large `CodeDocState` has released its clone of the table.
+    if guard.len() > REST_INTERNED_BANDS && Arc::strong_count(&guard) == 1 {
+        *guard = Arc::from(&guard[..REST_INTERNED_BANDS]);
+    }
+}
+
 /// Grows the shared `"cb0"..` band-key table up to `bands` (capped at [`MAX_INTERNED_BANDS`]), so
 /// `virtual_rows` borrows band keys without formatting on the UI thread.
 pub fn ensure_band_keys(bands: usize) {
     let want = bands.min(MAX_INTERNED_BANDS);
+    if want > REST_INTERNED_BANDS {
+        rune::register_thread_rest_hook(rest_band_keys);
+    }
     if key_store().read().unwrap_or_else(|e| e.into_inner()).len() >= want {
         return;
     }
@@ -34,7 +48,12 @@ pub fn ensure_band_keys(bands: usize) {
     if guard.len() >= want {
         return;
     }
-    let cap = want.next_power_of_two().min(MAX_INTERNED_BANDS);
+    let cap = if want <= REST_INTERNED_BANDS {
+        want.next_power_of_two()
+    } else {
+        want.next_multiple_of(REST_INTERNED_BANDS)
+    }
+    .min(MAX_INTERNED_BANDS);
     let mut vec: Vec<Box<str>> = Vec::with_capacity(cap);
     vec.extend(guard.iter().cloned());
     for b in guard.len()..cap {
@@ -162,8 +181,11 @@ impl Prepared {
             for (i, (line, range)) in matches.iter().enumerate() {
                 by_line.entry(*line).or_default().push((range.clone(), i == 0));
             }
+            crate::shrink_vec_slack(&mut matches, 32);
+            crate::shrink_map_slack(&mut by_line, 16);
             PreparedFind { query, slab, matches, by_line }
         });
+        crate::shrink_vec_slack(&mut chunks, 4);
 
         Self {
             source,
@@ -359,7 +381,7 @@ pub struct PreparedDiffDoc {
     hide_file_headers: bool,
     only: Option<usize>,
     chunks: ChunkMap<(u32, rune_kit::diff::Side, u32)>,
-    side_lines: Vec<Vec<[Vec<u32>; 2]>>,
+    side_lines: Vec<Vec<[Box<[u32]>; 2]>>,
     gaps: Vec<Vec<GapSpan>>,
     digits: Vec<u32>,
     columns: u32,
