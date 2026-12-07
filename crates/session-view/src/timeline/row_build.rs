@@ -667,7 +667,7 @@ impl RowSpec {
                         Message::Notice(x) => Some(x),
                         _ => None,
                     });
-                    col().w_full().pt(*pt).child(crate::turn_errors::notice_with(s, p, n, along_n, from_n, *run))
+                    col().w_full().pt(if crate::turn_errors::is_divider(n) { 0.0 } else { *pt }).child(crate::turn_errors::notice_with(s, p, n, along_n, from_n, *run))
                 }
                 _ => unreachable!(),
             },

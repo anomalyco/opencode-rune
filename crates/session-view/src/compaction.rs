@@ -181,20 +181,20 @@ pub enum Over {
     Waiting,
 }
 
-/// The room a divider stands from `beside`: the turn's usual gap from other rows, none from a
-/// row that brings its own, and [`DIVIDER_GAP`] line to line within a stack.
+/// Stack half-gap when `beside` is another divider ([`DIVIDER_GAP`] line to line); non-divider
+/// block spacing (`L` 32 pt / `S` 16 pt) is owned by `timeline::rhythm` (`timeline-next/spacing.ts`,
+/// `separator.tsx`, `compaction.tsx`).
 pub fn side<S: TimelineHost>(s: &S, beside: Beside) -> f32 {
     match beside {
-        Beside::Other => 16.0,
-        Beside::Spaced => 0.0,
+        Beside::Other | Beside::Spaced => 0.0,
         Beside::Divider => (s.knobs().get(&DIVIDER_GAP).max(WORDS) - WORDS) / 2.0,
     }
 }
 
-/// The room over and under a divider's words at `run`, in its own row: none over them where
-/// the row above holds it ([`Over`]).
+/// The room over and under a divider's words at `run`, in its own row: 8 pt when it starts the
+/// session (`timeline_top` supplies the other 8 pt), else none where the row above holds it ([`Over`]).
 pub fn space<S: TimelineHost>(s: &S, run: Run) -> (f32, f32) {
-    (if run.over == Over::Own { side(s, run.above) } else { 0.0 }, side(s, run.below))
+    (if run.over == Over::Own { 8.0 } else { 0.0 }, side(s, run.below))
 }
 
 /// Flat muted hairlines flank the label (OpenCode b181df309d, `timeline-separator.tsx`).
@@ -317,7 +317,11 @@ fn quiet_view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, run: Run) -> El {
         // Stuck, the bar keeps its fill over the room above its words, which the row above
         // holds: it reaches up into that room, and the row is no taller for it.
         if run.over == Over::Above {
-            let room = side(s, run.above);
+            let room = if run.above == Beside::Divider {
+                side(s, Beside::Divider) * 2.0
+            } else {
+                crate::timeline::rhythm::S
+            };
             bar = bar.pt(room);
             out = out.mt(-room);
         }
@@ -327,9 +331,9 @@ fn quiet_view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, run: Run) -> El {
         let summary = col()
             .key("summary")
             .w_full()
-            // The turn's usual gap under the divider's words, whatever row comes next.
-            .pt((16.0 - under).max(0.0))
-            .pb(8.0)
+            // Match official QuietCompaction (`compaction.tsx:176`, `gap-[var(--timeline-gap-m)]`).
+            .pt((crate::timeline::rhythm::M - under - crate::timeline::rhythm::prose_top_inset(body)).max(0.0).round())
+            .pb(if run.below == Beside::Divider { 8.0 } else { 0.0 })
             .transition(Transition::none())
             .child(markdown_tinted::<S>(p, body, 0.0, false, p.muted, crate::genui::width(s)))
             .children(usage(c).map(|u| text(u).key("usage").font(UI).color(p.faint).mt(8.0)));

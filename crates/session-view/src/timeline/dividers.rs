@@ -91,7 +91,7 @@ fn flush_switch_run(t: &Transcript, run: &[RowSpec], out: &mut Vec<RowSpec>) {
         let id = t.messages[message].id();
         RowSpec {
             key: format!("n-{id}"),
-            content: RowContent::Notice { message, alongside, from, run: Run::default(), pt: super::rhythm::NOTICE_PT },
+            content: RowContent::Notice { message, alongside, from, run: Run::default(), pt: 0.0 },
             streaming: false,
             under: 0.0,
             divider: None,

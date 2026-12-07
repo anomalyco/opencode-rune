@@ -4,6 +4,7 @@
 mod pane;
 mod strip;
 
+use opencode_ui::focus::FocusExt;
 use opencode_ui::keymap::Bind;
 use rune::{Anim, Curve, Cursor, Cx, Drag, Easing, El, Icon, Phase, Spring, Tx, col, el, icon};
 use opencode_ui::palette::{Elevate as _, Pal};
@@ -313,53 +314,43 @@ fn split_handle<H: PanelsHost + 'static>(col_h: f32, split_h: f32) -> El {
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_split_resize_drag(s, col_h, split_h, d, tx))
 }
 
-/// Floating top-right toggle button (`SessionReviewToggle` in `screen.tsx:408`), kept outside panel motion.
-/// While the side region is open its first strip holds the toggle instead ([`strip_toggle`]), so Tab
-/// reaches it after that strip's `+` rather than before the chat (opencode#65213).
+/// Persistent top-end side-panel toggle button (`SessionReviewToggle` in `packages/app/src/session/screen.tsx`,
+/// mirroring `sidebar_toggle`): one mounted button rides `SIDE_SPRING` across its reserved slots in
+/// the session header and the open side strip (`side-toggle-slot`) without unmounting or clipping
+/// inside `side-region-clip` while its glyph cross-fades `LAYOUT_RIGHT` <-> `LAYOUT_RIGHT_FULL`.
 pub fn side_toggle<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Option<El> {
-    if toggle_in_strip(host) {
-        return None;
-    }
     Some(
-        side_toggle_shell(host, p, true)?
+        side_toggle_shell(host, p)?
             .on_press_tx(|s: &mut H, tx: &mut Tx| toggle_side_region(s, tx)),
     )
 }
 
-/// The toggle at the end of the side region's first strip, in its reserved slot.
-pub(crate) fn strip_toggle<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Option<El> {
-    Some(side_toggle_shell(host, p, false)?.on_press_tx(|s: &mut H, tx: &mut Tx| toggle_side_region(s, tx)))
-}
-
-/// Whether the open side region's first strip holds the toggle (it reserves the slot then).
+/// Whether the open side region's first strip reserves the toggle's slot instead of the chat header.
 /// Returns `false` when the open `Side` pane is a chromeless sole-tab compact strip so the
-/// floating toggle button stays visible in the chat header.
+/// chat header reserves `header-side-slot` beside the sliding toggle.
 pub fn toggle_in_strip(host: &dyn PanelsHost) -> bool {
     side_open(host) && !host.stage_active() && !crate::width::side_bar_hidden(host)
 }
 
-fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El> {
+fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
     // A narrow window has none (`screen.tsx:456`).
     let sid = host.active_session_id()?;
-    if host.settings_open() || host.narrow() || !host.session_has_header(sid) {
+    if host.settings_open() || host.narrow() || host.stage_active() || !host.session_has_header(sid) {
         return None;
     }
     let open = side_open(host);
-    let toggle = el().key("side-toggle");
-    // On the session header's centre line, 12pt in from the chat panel's end edge. When the side
-    // region is open without a tab bar (sole-tab compact strip), shift inward past its slot.
-    let side_offset = if crate::width::side_bar_hidden(host) {
+    // On the session header's and strip's centre line, 12 pt inside the card's end edge (`8 + 12 = 20`).
+    // When the side region is open without a tab bar (sole-tab compact strip), slide inward on
+    // `SIDE_SPRING` along the chat panel's end edge.
+    let side_offset = if open && crate::width::side_bar_hidden(host) {
         side_width(host, host.side().laid_w.get()) + 8.0
     } else {
         0.0
     };
-    let toggle = if pinned {
-        toggle.pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
-    } else {
-        toggle
-    };
     Some(
-        toggle
+        el().key("side-toggle")
+            .pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
+            .motion(SIDE_SPRING)
             .role("button")
             // `SessionHeaderActions`: "Toggle review" and its keybind in the tooltip under it.
             .label_static(opencode_i18n::t!("command.review.toggle"))
@@ -368,6 +359,7 @@ fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El>
             .help_keys(Bind::SideToggle.keycaps())
             .size(28.0, 28.0)
             .radius(6.0)
+            .focus_inset(p)
             .center()
             .hover(p.hover)
             .press(p.pressed)
