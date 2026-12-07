@@ -575,7 +575,7 @@ function primaryMemory(sample, platform) {
     const anonBytes = finiteNum(sample.anonymousResidentBytes);
     // Windows (`PROCESS_MEMORY_COUNTERS_EX2`): `anonymousResidentBytes` is Task Manager's exact
     // `PrivateWorkingSetSize`. Keep total `RSS`, `RSS peak` (`PeakWorkingSetSize` — Windows EX2
-    // does not expose peak Private WS), `Shared DLLs ≈ RSS − Private WS`, and `Commit` visible.
+    // does not expose peak Private WS), `Shared WS ≈ RSS − Private WS`, and `Commit` visible.
     if (platform === "windows" && anonBytes !== null) {
         const sharedBytes = rssBytes !== null && rssBytes >= anonBytes ? rssBytes - anonBytes : null;
         return {
@@ -622,7 +622,7 @@ function memoryTooltip(pm, mem) {
         parts.push(`Private WS ${fmtMb(pm.bytes, false)} (Task Manager)`);
         if (pm.rssBytes !== null) {
             const shared =
-                pm.sharedBytes !== null ? ` (≈ ${fmtMb(pm.sharedBytes, false)} shared DLLs)` : "";
+                pm.sharedBytes !== null ? ` (≈ ${fmtMb(pm.sharedBytes, false)} shared WS)` : "";
             parts.push(`RSS ${fmtMb(pm.rssBytes, false)}${shared}`);
         }
         if (pm.peakBytes !== null) parts.push(`RSS peak ${fmtMb(pm.peakBytes, false)}`);
@@ -715,7 +715,7 @@ function buildCopyReport(snap, platform) {
                 parts.push(`rssPeak ${fmtMb(pm.peakBytes, false)}`);
             }
             if (pm.sharedBytes != null) {
-                parts.push(`sharedDlls ~${fmtMb(pm.sharedBytes, false)}`);
+                parts.push(`sharedWs ~${fmtMb(pm.sharedBytes, false)}`);
             }
             if (pm.commitBytes != null) {
                 parts.push(`commit ${fmtMb(pm.commitBytes, false)}`);
@@ -1416,10 +1416,11 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
     const showRestInline = mem.restDropMb !== null && (!hasActions || sparkW >= 340);
     const showSlopeInline = !hasActions || sparkW >= (nonRssPrimary ? 275 : 255);
     const rowBudgetTier = sparkH >= 72 ? 4 : sparkH >= 56 ? 3 : 2;
-    const compactPeakLabel = !!(pm && pm.kind === "privateWs" && sparkW < 235);
+    // Keep "RSS peak" explicit beside Private WS; omit from hero (still in tooltip) when too narrow.
+    const showHeroPeak = !(pm && pm.kind === "privateWs" && sparkW < 224);
     const memoKey =
         `${p ? p.revision : "n"}:${p ? p.status : "n"}:${themeId}:${themeTag}:${restKey}:` +
-        `${pm ? pm.kind : ""}:${actionsKey || (hasActions ? "1" : "0")}:${showRestInline ? 1 : 0}${showSlopeInline ? 1 : 0}:${rowBudgetTier}:${compactPeakLabel ? 1 : 0}`;
+        `${pm ? pm.kind : ""}:${actionsKey || (hasActions ? "1" : "0")}:${showRestInline ? 1 : 0}${showSlopeInline ? 1 : 0}:${rowBudgetTier}:${showHeroPeak ? 1 : 0}`;
 
     return memo(v, `${keyPrefix}-memory`, memoKey, () => {
         const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
@@ -1505,17 +1506,21 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
 
         const metricDefs = [];
         if (isPrivateWs) {
-            const rssHelp =
+            const baseRssHelp =
                 pm.sharedBytes !== null
-                    ? `Total working set (Private WS + ≈ ${fmtMb(pm.sharedBytes, false)} shared OS/app DLLs)`
-                    : "Total working set (includes shared OS/app DLLs)";
+                    ? `Total working set (Private WS + ≈ ${fmtMb(pm.sharedBytes, false)} shareable WS: DLLs, mapped files, and shared memory)`
+                    : "Total working set (includes shareable DLLs, mapped files, and shared memory)";
+            const rssHelp =
+                !showHeroPeak && pm.peakBytes !== null
+                    ? `${baseRssHelp} · RSS peak ${fmtMb(pm.peakBytes, false)}`
+                    : baseRssHelp;
             metricDefs.push({ key: `${keyPrefix}-rss`, label: "RSS", value: fmtMb(pm.rssBytes, false), help: rssHelp });
             if (rowBudgetTier >= 4 && pm.sharedBytes !== null) {
                 metricDefs.push({
                     key: `${keyPrefix}-shared`,
-                    label: "Shared DLLs",
+                    label: "Shared WS",
                     value: `≈ ${fmtMb(pm.sharedBytes, false)}`,
-                    help: "Approximate shared working set (RSS − Private WS): shared OS, GPU, and app DLLs",
+                    help: "Approximate shareable working set (RSS − Private WS): shared DLLs, mapped files, and shared memory",
                 });
             }
             if (rowBudgetTier >= 3) {
@@ -1566,6 +1571,10 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             ]);
         });
 
+        const heroPriHelp =
+            !showHeroPeak && pm.peakBytes !== null
+                ? `Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory). RSS peak ${fmtMb(pm.peakBytes, false)}.`
+                : "Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory).";
         const heroItems = isPrivateWs
             ? [
                   ui.row(
@@ -1574,7 +1583,7 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
                           gap: 5,
                           align: "center",
                           shrink: false,
-                          help: "Private WS = Task Manager Memory; RSS adds shared OS/app DLLs.",
+                          help: heroPriHelp,
                           helpSide: "top",
                       },
                       [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)]
@@ -1582,7 +1591,7 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
               ]
             : [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)];
 
-        if (pm.peakBytes != null) {
+        if (pm.peakBytes != null && showHeroPeak) {
             heroItems.push(sepDot(`${keyPrefix}-pk`));
             if (isPrivateWs) {
                 heroItems.push(
@@ -1596,7 +1605,7 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
                             helpSide: "top",
                         },
                         [
-                            ui.text(compactPeakLabel ? "Peak" : pm.peakLabel, MICRO),
+                            ui.text(pm.peakLabel, MICRO),
                             ui.text(fmtMb(pm.peakBytes, false), META),
                         ]
                     )
@@ -1807,11 +1816,12 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
                 memProps.help = memTip;
                 memProps.helpSide = "top";
             }
+            const tapeSlopePrefix = pm.kind === "privateWs" ? "RSS " : "";
             rightItems.push(
                 ui.row(memProps, [
                     ui.text(memStr, META_MED),
                     showSlope
-                        ? ui.text(`+${mem.slopeMbS.toFixed(1)} MB/s`, {
+                        ? ui.text(`${tapeSlopePrefix}+${mem.slopeMbS.toFixed(1)} MB/s`, {
                               ...MICRO,
                               color: mutedAmberHex(dark),
                               weight: "medium",
@@ -2007,7 +2017,7 @@ function renderRightFullBody(env, v, snap, cardW, availH, dark, themeId) {
 
 // ---- Layout 4: Right · Tape (chromeless `52 pt` full-height vertical strip) --------------------
 
-function renderRightTapeBody(env, v, snap, availH, dark, themeId, rtl) {
+function renderRightTapeBody(env, v, snap, availH, dark, themeId) {
     const cardH = Math.max(200, availH - 8);
     const w = snap.window;
     const l = w.latency;
@@ -2082,7 +2092,7 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId, rtl) {
     });
 
     // Separate 1 Hz memo so `memorySparkMini` stays completely calm across 4 Hz frame ticks.
-    const memKey = `${p ? p.revision : "n"}:${p ? p.status : "n"}:${themeId}:${themeTag}:${trackW}:${showMiniSpark ? 1 : 0}:${pm.kind}:${rtl ? 1 : 0}`;
+    const memKey = `${p ? p.revision : "n"}:${p ? p.status : "n"}:${themeId}:${themeTag}:${trackW}:${showMiniSpark ? 1 : 0}:${pm.kind}`;
     const memEl = mem.supported
         ? memo(v, "rt-mem-memo", memKey, () => {
               const memShort = mem.latest ? fmtMb(pm.bytes, true) : "—";
@@ -2111,7 +2121,8 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId, rtl) {
               const colProps = { key: "rt-mem", align: "center", gap: 4, shrink: false };
               if (memTip) {
                   colProps.help = memTip;
-                  colProps.helpSide = rtl ? "right" : "left";
+                  // Rune mirrors `El::help_side` automatically under `Flow::Rtl` (`flatten.rs`).
+                  colProps.helpSide = "left";
               }
               return ui.col(colProps, items);
           })
@@ -2152,7 +2163,7 @@ function renderRightSlot(env, v, snap, availWinW, availH, dark, themeId, rtl, co
     const effectiveCompact = compact || forcedCompact;
     const cardW = effectiveCompact ? RIGHT_TAPE_W : fullW;
     const body = effectiveCompact
-        ? renderRightTapeBody(env, v, snap, availH, dark, themeId, rtl)
+        ? renderRightTapeBody(env, v, snap, availH, dark, themeId)
         : renderRightFullBody(env, v, snap, cardW, availH, dark, themeId);
 
     // Rune's `pr` is logical and auto-mirrors under `Flow::Rtl` — do not swap to `pl`.
