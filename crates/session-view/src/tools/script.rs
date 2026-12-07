@@ -50,14 +50,6 @@ pub struct OutputPlacement<'a> {
     pub output_after: std::collections::HashMap<String, (&'a str, String)>,
 }
 
-/// One contiguous segment inside a stacked script-changes card: either a run of diff-bearing
-/// changes rendered through [`super::files::stacked_group_edges`] (merging repeated edits to the
-/// same path) or a single non-diff [`super::files::counts_row`].
-enum Segment {
-    Patch(std::ops::Range<usize>),
-    Counts(usize),
-}
-
 /// Splits `list` into stacked card blocks, breaking only after a change that places a non-empty
 /// script `Output` row below it.
 fn blocks(
@@ -79,28 +71,11 @@ fn blocks(
     out
 }
 
-fn segments(list: &[(&str, &str, usize, &Value)], range: std::ops::Range<usize>) -> Vec<Segment> {
-    let mut out: Vec<Segment> = Vec::new();
-    let mut i = range.start;
-    while i < range.end {
-        if !is_card(list[i].3) {
-            out.push(Segment::Counts(i));
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < range.end && is_card(list[i].3) {
-            i += 1;
-        }
-        out.push(Segment::Patch(start..i));
-    }
-    out
-}
-
 /// A script's changes, `(msg, script, index, file)` in order (`ScriptChanges`,
-/// `tool-renderer.tsx:1178-1292`, `opencode#66751`). Consecutive changes (both diff-bearing
-/// accordions and non-diff counts rows) share one stacked card; a non-empty script `Output` row
-/// splits blocks and sits `M - 2` below its block.
+/// `tool-renderer.tsx:1178-1292`, `opencode#66751`). Consecutive changes share one stacked card,
+/// with diff-bearing accordions first (merging repeated edits to the same path) and non-diff
+/// counts rows sorted to the bottom; a non-empty script `Output` row splits blocks and sits
+/// `M - 2` below its block.
 pub fn changes<S: TimelineHost>(
     s: &S,
     p: &Pal,
@@ -115,47 +90,51 @@ pub fn changes<S: TimelineHost>(
         let last_change = list[block.end - 1];
         let block_key = change_id(first_change.0, first_change.1, first_change.2);
         let last_id = change_id(last_change.0, last_change.1, last_change.2);
-        let segs = segments(list, block);
-        let seg_count = segs.len();
+        let (diffs, counts): (Vec<usize>, Vec<usize>) = block.partition(|&i| is_card(list[i].3));
+        let has_diffs = !diffs.is_empty();
         let mut card = col().key(format!("change-{block_key}")).w_full();
-        for (seg_idx, seg) in segs.into_iter().enumerate() {
-            let first_seg = seg_idx == 0;
-            let last_seg = seg_idx + 1 == seg_count;
-            let piece = match seg {
-                Segment::Patch(range) => {
-                    let slice = &list[range];
-                    let ids: Vec<String> = slice.iter().map(|&(m, sc, idx, _)| change_id(m, sc, idx)).collect();
-                    let probes: Vec<Call> = slice
-                        .iter()
-                        .zip(&ids)
-                        .map(|(&(_, _, _, file), id)| Call {
-                            id,
-                            name: "patch",
-                            status: &ToolStatus::Completed,
-                            input: &Value::Null,
-                            metadata: file,
-                        })
-                        .collect();
-                    let tag = (u8::from(first_seg) << 1) | u8::from(last_seg);
-                    let drawn = super::cached_tag(s, p, cx, &probes, tag, || {
-                        let payloads: Vec<Value> = slice.iter().map(|&(_, _, _, file)| payload(file)).collect();
-                        let calls: Vec<Call> = probes
-                            .iter()
-                            .zip(&payloads)
-                            .map(|(probe, metadata)| Call { metadata, ..*probe })
-                            .collect();
-                        super::files::stacked_group_edges(s, p, cx, &calls, (first_seg, last_seg))
-                    });
-                    col().key(format!("patch-{}", ids[0])).w_full().child(drawn)
-                }
-                Segment::Counts(at) => {
-                    let (msg, script, index, file) = list[at];
-                    let id = change_id(msg, script, index);
-                    let shape = super::files::RowShape { first: first_seg, last: last_seg, overlap: !first_seg };
-                    super::files::counts_row(s, p, cx, format!("change-{id}"), file, shape)
-                }
+        if has_diffs {
+            let ids: Vec<String> = diffs
+                .iter()
+                .map(|&i| {
+                    let (m, sc, idx, _) = list[i];
+                    change_id(m, sc, idx)
+                })
+                .collect();
+            let probes: Vec<Call> = diffs
+                .iter()
+                .zip(&ids)
+                .map(|(&i, id)| Call {
+                    id,
+                    name: "patch",
+                    status: &ToolStatus::Completed,
+                    input: &Value::Null,
+                    metadata: list[i].3,
+                })
+                .collect();
+            let last_in_card = counts.is_empty();
+            let tag = u8::from(last_in_card);
+            let drawn = super::cached_tag(s, p, cx, &probes, tag, || {
+                let payloads: Vec<Value> = diffs.iter().map(|&i| payload(list[i].3)).collect();
+                let calls: Vec<Call> = probes
+                    .iter()
+                    .zip(&payloads)
+                    .map(|(probe, metadata)| Call { metadata, ..*probe })
+                    .collect();
+                super::files::stacked_group_edges(s, p, cx, &calls, (true, last_in_card))
+            });
+            card = card.child(col().key(format!("patch-{}", ids[0])).w_full().child(drawn));
+        }
+        let count_len = counts.len();
+        for (ci, at) in counts.into_iter().enumerate() {
+            let (msg, script, index, file) = list[at];
+            let id = change_id(msg, script, index);
+            let shape = super::files::RowShape {
+                first: !has_diffs && ci == 0,
+                last: ci + 1 == count_len,
+                overlap: has_diffs || ci > 0,
             };
-            card = card.child(piece);
+            card = card.child(super::files::counts_row(s, p, cx, format!("change-{id}"), file, shape));
         }
         out = out.child(if has_above { card.mt(CARD_GAP) } else { card });
         has_above = true;
