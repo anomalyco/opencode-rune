@@ -156,11 +156,13 @@ pub(super) fn resolve(
 ) -> (KnownParents, bool) {
     let version = host.sessions_version();
     let cache = &host.rune_mcp().parents;
-    if let Some(cached) = cache.borrow().get(server, &endpoint, version) {
-        if let Some(keep) = keep
-            && cache.borrow().entries.iter().any(|e| !keep.contains(&e.server))
-        {
-            cache.borrow_mut().retain_servers(keep, retired);
+    let cached = cache.borrow().get(server, &endpoint, version);
+    if let Some(cached) = cached {
+        if let Some(keep) = keep {
+            let needs_prune = cache.borrow().entries.iter().any(|e| !keep.contains(&e.server));
+            if needs_prune {
+                cache.borrow_mut().retain_servers(keep, retired);
+            }
         }
         return (cached, false);
     }

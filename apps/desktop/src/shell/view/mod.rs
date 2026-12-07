@@ -682,8 +682,12 @@ fn automations_region(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
     rune::region_with("automations-panel", inputs, || crate::automations::view::page(s, p, panel_sz))
 }
 
-/// Inline `Route::Settings` cached region.
+/// Inline `Route::Settings` and popped-out Settings window cached region.
 pub(super) fn settings_region(s: &App, p: &Pal, settings_sz: (f32, f32)) -> El {
+    // Sync thread-local `ROWS_WRAP` / `COMPACT` before checking the cache so multi-window hits
+    // (main vs. popped-out Settings) always keep this window's own panel layout width.
+    let narrow = settings_sz.0 > 0.0 && settings_sz.0 < 800.0;
+    crate::settings::note_panel_width(if narrow { settings_sz.0 - 8.0 } else { 0.0 }, s.layout.narrow.sm());
     let inputs = (
         (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),

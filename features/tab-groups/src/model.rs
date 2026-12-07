@@ -249,7 +249,7 @@ fn color_bit(c: Color) -> u8 {
 
 fn hash_color_mask(seed: &str, used_mask: u8) -> Color {
     let hash = seed.encode_utf16().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)));
-    let mut free = [Color::Blue; 6];
+    let mut free = [Color::Blue; AUTO_COLORS.len()];
     let mut len = 0usize;
     for c in AUTO_COLORS {
         if used_mask & color_bit(c) == 0 {
@@ -366,7 +366,7 @@ fn apply_saved_order(mut groups: Vec<Group>, order: &[String]) -> Vec<Group> {
         return groups;
     }
     if order.len() <= 16 {
-        groups.sort_by_key(|g| order.iter().position(|k| k == &g.key).unwrap_or(usize::MAX));
+        groups.sort_by_key(|g| order.iter().rposition(|k| k == &g.key).unwrap_or(usize::MAX));
     } else {
         let rank: HashMap<&str, usize> = order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         groups.sort_by_key(|g| rank.get(g.key.as_str()).copied().unwrap_or(usize::MAX));

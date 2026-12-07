@@ -15,15 +15,20 @@ pub(super) mod touch;
 /// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
 /// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
 /// session subtree without double-hashing `composer_surfaces_version`.
-pub(super) fn composer_dock_inputs<'a>(
-    s: &'a App,
+pub(super) fn composer_dock_hash(
+    s: &App,
     p: &Pal,
     composer_surfaces_ver: u64,
     pill_tip_ver: u64,
-) -> impl std::hash::Hash + 'a {
+    known_session_ver: Option<(&str, u64)>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
     let (session_ver, is_child) = match &*s.route {
         Route::Session { id, .. } => (
-            Some(crate::plugin_host::services::session_version(s, id)),
+            Some(known_session_ver.filter(|(k, _)| *k == id).map_or_else(
+                || crate::plugin_host::services::session_version(s, id),
+                |(_, v)| v,
+            )),
             s.session(id).is_some_and(|i| i.parent.is_some()),
         ),
         _ => (None, false),
@@ -31,7 +36,7 @@ pub(super) fn composer_dock_inputs<'a>(
     // Native desktop never uses the touch composer dock (`packages/app/src/composer/editor/editor.tsx:121-124`).
     let touch = cfg!(target_arch = "wasm32") && session_view::style::touch_controls();
     let touch_server_ver = touch.then(|| (crate::servers::runtime::version(), crate::servers::health::version()));
-    (
+    let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         session_view::style::dock_w().to_bits(),
@@ -44,17 +49,21 @@ pub(super) fn composer_dock_inputs<'a>(
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
         (session_ver, is_child),
         rune::Tracked::untracked(&s.composer),
-    )
+    );
+    let mut h = std::hash::DefaultHasher::new();
+    inputs.hash(&mut h);
+    h.finish()
 }
 
 pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
-    let inputs = composer_dock_inputs(
+    let hash = composer_dock_hash(
         s,
         p,
         crate::plugin_host::composer_surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
+        None,
     );
-    composer_dock_with(s, p, &inputs)
+    composer_dock_with(s, p, hash)
 }
 
 pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash) -> El {

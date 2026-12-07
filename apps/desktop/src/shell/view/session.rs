@@ -63,14 +63,17 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let composer_surfaces_ver = crate::plugin_host::composer_surfaces_version(s);
     let pill_tip_ver = crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]);
     let speech_listening = crate::speech::listening(s);
-    let shells_follow_ver = s.kernel.slots.untracked(&crate::subagents::SHELLS).follow.version();
+    let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
+    let shells_follow_ver = shells.follow.version();
+    let capsule_seen = shells.capsule_seen(id);
+    let session_ver_id = crate::plugin_host::services::session_version(s, id);
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
     let shown_extras = displayed.map(|shown| {
         (
             s.kernel.slots.untracked(&crate::files::FILES).reply_version(shown),
             session_view::TimelineHost::more_above(s, shown),
             crate::plugin_host::services::timeline::highlighted_row(s, shown),
-            crate::plugin_host::services::session_version(s, shown),
+            if shown == id { session_ver_id } else { crate::plugin_host::services::session_version(s, shown) },
         )
     });
     let header_meta = (
@@ -79,7 +82,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         opencode_kit::model::project_sandboxes_version(),
         s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::version(),
-        crate::plugin_host::services::session_version(s, id),
+        session_ver_id,
     );
     let timeline_area_inputs = (
         (id, displayed, with_header, toggle_in_strip, opening_inert, opening_err),
@@ -89,11 +92,12 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         (content_w.to_bits(), session_view::style::dock_w().to_bits(), device_scale),
         (hover_none, permanent_cpu, speech_listening, session_view::timeline::projection_wanted()),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
-        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver),
+        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen),
         (header_meta, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
     );
-    let composer_inputs = composer_dock_inputs(s, p, composer_surfaces_ver, pill_tip_ver);
-    let page_inputs = (min_h_zero, &timeline_area_inputs, &composer_inputs);
+    let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_ver_id)));
+    let debug_health = (*s.diag.debug).then(crate::servers::health::version);
+    let page_inputs = (min_h_zero, debug_health, &timeline_area_inputs, composer_hash);
     rune::region_with(page_key, page_inputs, || {
         let info = s.session(id);
         let timeline = rune::region_with("timeline-area", &timeline_area_inputs, || {
@@ -193,7 +197,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                 tx.live_only();
             })
             .child(timeline)
-            .child(composer_dock_with(s, p, &composer_inputs));
+            .child(composer_dock_with(s, p, composer_hash));
         page.children(s.diag.debug.then(|| status_bar(s, p, info)))
     })
 }
