@@ -16,7 +16,7 @@ use rune::Tx;
 use crate::App;
 use crate::popup::{self, Menu};
 
-pub use opencode_feature_settings::{CODE_FONTS, ReduceMotion, UI_FONTS, families, font_index};
+pub use opencode_feature_settings::{CODE_FONTS, ReduceMotion, UI_FONTS, families};
 
 static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -58,82 +58,122 @@ pub const FACE_WEIGHTS: &[rune::text::FaceWeights] = &[
     rune::text::FaceWeights { family: "CommitMono", weight: 700.0, range: (600.0, 900.0) },
 ];
 
-/// A launch's settings and the families they pick, parsed once: the first windows' fonts, colour
-/// scheme and titlebar and `App::load` take this copy instead of reading storage again. Dropped
-/// once the first frame is up (`launch_presented`), so a window opened later reads what the user
-/// has saved since.
+/// One-way launch cache for saved settings and the font families they pick:
+/// `Cold -> Booting -> Presented`. While `Booting`, the initial windows' fonts, colour scheme,
+/// saved titlebar, and `App::load` share one read of storage. Once the first frame is presented
+/// ([`launch_presented`]) or any preference is saved or mutated, it transitions permanently to
+/// `Presented` so later windows (including plugin auxiliary windows, which have no `on_ready`
+/// hook) always read fresh settings without re-latching a stale copy.
 #[derive(Default)]
-struct Launch {
-    settings: Option<crate::settings::Settings>,
-    families: Option<(&'static str, &'static str)>,
+enum Launch {
+    #[default]
+    Cold,
+    Booting {
+        settings: Box<crate::settings::Settings>,
+        families: (&'static str, &'static str),
+    },
+    Presented,
 }
 
 static LAUNCH: std::sync::OnceLock<std::sync::Mutex<Launch>> = std::sync::OnceLock::new();
 
-fn launch() -> std::sync::MutexGuard<'static, Launch> {
-    LAUNCH.get_or_init(|| std::sync::Mutex::new(Launch::default())).lock().unwrap_or_else(|e| e.into_inner())
+fn launch_cell() -> &'static std::sync::Mutex<Launch> {
+    LAUNCH.get_or_init(|| std::sync::Mutex::new(Launch::Cold))
 }
 
-impl Launch {
-    /// The saved settings, read on the first window's behalf.
-    fn settings(&mut self) -> &crate::settings::Settings {
-        self.settings.get_or_insert_with(crate::settings::load)
+/// Interns a CSS family list in a bounded map (`<= 32` custom entries, matching
+/// `terminal_preview_family`), returning static slices directly for bundled choices.
+fn intern_family(list: String, fallback: &'static str) -> &'static str {
+    if let Some(f) = UI_FONTS.iter().chain(CODE_FONTS.iter()).find(|f| f.family == list) {
+        return f.family;
     }
+    type Map = std::collections::HashMap<String, &'static str>;
+    static INTERNED: std::sync::OnceLock<std::sync::Mutex<Map>> = std::sync::OnceLock::new();
+    let map = INTERNED.get_or_init(|| std::sync::Mutex::new(Map::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&cached) = guard.get(&list) {
+        return cached;
+    }
+    if guard.len() < 32 {
+        let leaked: &'static str = Box::leak(list.clone().into_boxed_str());
+        guard.insert(list, leaked);
+        return leaked;
+    }
+    fallback
+}
 
-    /// The saved families, leaked once for every window this launch opens with them.
-    fn families(&mut self) -> (&'static str, &'static str) {
-        if let Some(families) = self.families {
-            return families;
+fn families_for(mut settings: crate::settings::Settings) -> (&'static str, &'static str) {
+    apply_font_args(&mut settings);
+    let (sans, mono) = families(&settings);
+    (intern_family(sans, UI_FONTS[0].family), intern_family(mono, CODE_FONTS[0].family))
+}
+
+fn with_launch<R>(
+    on_booting: impl FnOnce(&crate::settings::Settings, (&'static str, &'static str)) -> R,
+    on_presented: impl FnOnce(crate::settings::Settings) -> R,
+) -> R {
+    {
+        let guard = launch_cell().lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            Launch::Booting { settings, families } => return on_booting(settings, *families),
+            Launch::Presented => {
+                drop(guard);
+                return on_presented(crate::settings::load());
+            }
+            Launch::Cold => {}
         }
-        let mut settings = self.settings().clone();
-        apply_font_args(&mut settings);
-        let (sans, mono) = families(&settings);
-        let sans: &'static str = Box::leak(sans.into_boxed_str());
-        let mono: &'static str = Box::leak(mono.into_boxed_str());
-        let picked = (sans, mono);
-        self.families = Some(picked);
-        picked
+    }
+    let loaded = crate::settings::load();
+    let computed = families_for(loaded.clone());
+    let mut guard = launch_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, Launch::Cold) {
+        *guard = Launch::Booting { settings: Box::new(loaded), families: computed };
+    }
+    match &*guard {
+        Launch::Booting { settings, families } => on_booting(settings, *families),
+        Launch::Presented => {
+            drop(guard);
+            on_presented(crate::settings::load())
+        }
+        Launch::Cold => unreachable!(),
     }
 }
 
-/// The launch's saved settings, as `App::load` takes them.
+/// The saved settings for a window setup: cached during `Booting`, read fresh once `Presented`.
 pub(crate) fn launch_settings() -> crate::settings::Settings {
-    launch().settings().clone()
+    with_launch(|s, _| s.clone(), |s| s)
 }
 
-/// The launch's first frame is up (`launch::ready`): the faces it doesn't draw register now, before
-/// the reads that can bring code and terminals to the screen (a browser fetches them instead,
-/// `LATE_FONTS`), and a window opened from now on reads the settings as they are then.
-pub(crate) fn launch_presented(tx: &mut Tx) {
-    register_late_faces(tx);
-    *launch() = Launch::default();
+/// Permanently ends the `Booting` cache once the first frame is up or settings are mutated/saved.
+pub(crate) fn launch_presented() {
+    *launch_cell().lock().unwrap_or_else(|e| e.into_inner()) = Launch::Presented;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn register_late_faces(tx: &mut Tx) {
-    for bytes in crate::late_fonts() {
-        tx.add_font(*bytes);
-    }
+fn names_commit_mono(list: &str) -> bool {
+    list.split(',').any(|family| {
+        let family = family.trim().trim_matches(['"', '\'']).trim();
+        family.eq_ignore_ascii_case("CommitMono") || family.eq_ignore_ascii_case("Commit Mono")
+    })
 }
 
-#[cfg(target_arch = "wasm32")]
-fn register_late_faces(_: &mut Tx) {}
+/// Whether `settings` draws UI, code, or the terminal in the bundled Commit Mono cuts.
+pub(crate) fn settings_select_commit_mono(settings: &crate::settings::Settings) -> bool {
+    let (sans, mono) = families(settings);
+    names_commit_mono(&sans)
+        || names_commit_mono(&mono)
+        || settings.terminal_font == 0
+        || names_commit_mono(&settings.terminal_font_name)
+}
 
 /// Whether this launch's saved fonts draw in Commit Mono before its first frame: a UI, code, or
 /// terminal font naming the bundled cuts (`--ui-font` and `--code-font` count, as they do for a
 /// fixture run's defaults).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn launch_selects_commit_mono() -> bool {
     crate::init_features();
     let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { launch_settings() };
     apply_font_args(&mut settings);
-    let (sans, mono) = families(&settings);
-    let names_commit_mono = |list: &str| {
-        list.split(',').any(|family| family.trim().trim_matches('"').eq_ignore_ascii_case("CommitMono"))
-    };
-    names_commit_mono(&sans)
-        || names_commit_mono(&mono)
-        || settings.terminal_font == 0
-        || settings.terminal_font_name.trim().trim_matches('"').eq_ignore_ascii_case("CommitMono")
+    settings_select_commit_mono(&settings)
 }
 
 /// The families a window opens with: the saved settings (a fixture run's are the defaults),
@@ -141,13 +181,17 @@ pub(crate) fn launch_selects_commit_mono() -> bool {
 pub fn launch_families() -> (&'static str, &'static str) {
     crate::init_features();
     if crate::arg("--fixture").is_some() {
-        let mut settings = Default::default();
-        apply_font_args(&mut settings);
-        let (sans, mono) = families(&settings);
-        // Once per launch: the window's spec keeps them for the app's life.
-        return (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()));
+        return families_for(Default::default());
     }
-    launch().families()
+    with_launch(
+        |_, families| families,
+        |settings| {
+            if settings_select_commit_mono(&settings) {
+                crate::ensure_commit_mono(None);
+            }
+            families_for(settings)
+        },
+    )
 }
 
 /// The native window color scheme a window opens with: saved settings (or the default `System`
@@ -163,18 +207,45 @@ pub fn launch_color_scheme() -> rune::ColorScheme {
     {
         crate::settings::Scheme::default()
     } else {
-        launch().settings().scheme
+        with_launch(|s, _| s.scheme, |s| s.scheme)
     };
     scheme.color_scheme()
 }
 
-/// `--ui-font <name>` and `--code-font <name>` pick a row's font by name ("SF Pro").
+fn find_bundled_font(fonts: &[opencode_feature_settings::Font], typed: &str) -> Option<usize> {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>();
+    let typed = squash(typed);
+    fonts.iter().position(|f| squash(f.name) == typed)
+}
+
+/// `--ui-font <name>` and `--code-font <name>` pick a row's font by name ("SF Pro"), clearing any
+/// saved custom family name when `name` matches a bundled choice (case- and space-insensitively).
 fn apply_font_args(settings: &mut crate::settings::Settings) {
     if let Some(name) = crate::arg("--ui-font") {
-        settings.ui_font = font_index(&UI_FONTS, Some(&name));
+        let trimmed = name.trim();
+        match if trimmed.is_empty() { Some(0) } else { find_bundled_font(&UI_FONTS, trimmed) } {
+            Some(i) => {
+                settings.ui_font = i;
+                settings.ui_font_name.clear();
+            }
+            None => {
+                settings.ui_font = 0;
+                settings.ui_font_name = trimmed.to_owned();
+            }
+        }
     }
     if let Some(name) = crate::arg("--code-font") {
-        settings.code_font = font_index(&CODE_FONTS, Some(&name));
+        let trimmed = name.trim();
+        match if trimmed.is_empty() { Some(0) } else { find_bundled_font(&CODE_FONTS, trimmed) } {
+            Some(i) => {
+                settings.code_font = i;
+                settings.code_font_name.clear();
+            }
+            None => {
+                settings.code_font = 0;
+                settings.code_font_name = trimmed.to_owned();
+            }
+        }
     }
 }
 
@@ -196,8 +267,12 @@ pub fn apply_args(app: &mut App) {
     apply_font_args(&mut app.settings);
 }
 
-/// Picks up a change in macOS's Reduce motion.
-pub fn poll(s: &mut App) -> bool {
+/// Picks up a change in macOS's Reduce motion and registers Commit Mono on demand if `TERM_FONT`
+/// selects it via the tuning panel.
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    if (s.diag.knobs.get(&crate::terminal::TERM_FONT).round() as usize) == 0 {
+        crate::ensure_commit_mono(Some(tx));
+    }
     let system = s.appearance_state.motion.system.get();
     if system == s.appearance_state.motion.applied {
         return false;
@@ -228,6 +303,9 @@ impl App {
             s.terminal_font = i;
             s.terminal_font_name = name;
         });
+        if settings_select_commit_mono(&self.settings) {
+            crate::ensure_commit_mono(Some(tx));
+        }
         self.diag.knobs.set(&crate::terminal::TERM_FONT, i as f32);
     }
 
@@ -244,6 +322,9 @@ impl App {
             s.ui_font = i.min(UI_FONTS.len() - 1);
             s.ui_font_name = name;
         });
+        if settings_select_commit_mono(&self.settings) {
+            crate::ensure_commit_mono(Some(tx));
+        }
         let (sans, mono) = families(&self.settings);
         tx.set_font_families(sans, mono);
     }
@@ -261,6 +342,9 @@ impl App {
             s.code_font = i.min(CODE_FONTS.len() - 1);
             s.code_font_name = name;
         });
+        if settings_select_commit_mono(&self.settings) {
+            crate::ensure_commit_mono(Some(tx));
+        }
         let (sans, mono) = families(&self.settings);
         tx.set_font_families(sans, mono);
     }

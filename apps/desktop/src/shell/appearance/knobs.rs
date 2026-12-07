@@ -69,6 +69,9 @@ pub fn apply_arg(s: &mut App, pair: &str) {
     let v = knob.labels.iter().position(|l| l.eq_ignore_ascii_case(value)).map(|i| i as f32).or_else(|| value.parse().ok());
     if let Some(v) = v {
         s.diag.knobs.set(knob, v);
+        if (s.diag.knobs.get(&crate::terminal::TERM_FONT).round() as usize) == 0 {
+            crate::ensure_commit_mono(None);
+        }
     }
 }
 

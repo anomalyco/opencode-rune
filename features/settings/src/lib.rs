@@ -525,6 +525,7 @@ pub fn load() -> Settings {
 /// Written behind; an unchanged set writes nothing.
 pub fn save(settings: &Settings) {
     stored::save(settings);
+    host::notify_saved();
 }
 
 /// Opens Settings on its first page, Preferences.

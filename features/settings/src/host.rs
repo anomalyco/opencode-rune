@@ -31,12 +31,20 @@ use crate::types::{ReduceMotion, TabLayout, TextRenderer};
 pub struct SettingsConfig {
     pub build_channel: &'static str,
     pub build_version: &'static str,
+    pub on_save: Option<fn()>,
 }
 
 const DEFAULT_CONFIG: SettingsConfig = SettingsConfig {
     build_channel: "local",
     build_version: "0.0.0",
+    on_save: None,
 };
+
+pub(crate) fn notify_saved() {
+    if let Some(on_save) = CONFIG.get().and_then(|c| c.on_save) {
+        on_save();
+    }
+}
 
 static CONFIG: OnceLock<SettingsConfig> = OnceLock::new();
 

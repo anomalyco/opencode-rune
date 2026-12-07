@@ -433,6 +433,9 @@ pub fn sync_settings(exclude_id: &str, next: &crate::settings::Settings) {
             let prev_keybinds = s.settings.keybinds.clone();
             let prev_spell = s.settings.spellcheck_languages.clone();
             *s.settings = next;
+            if crate::appearance::settings_select_commit_mono(&s.settings) {
+                crate::ensure_commit_mono(Some(tx));
+            }
             if prev_scheme != s.settings.scheme {
                 tx.set_color_scheme(s.settings.scheme.color_scheme());
             }

@@ -502,7 +502,7 @@ pub fn browser_waker(handle: rune::AppHandle<App>) -> rune::Waker {
 /// `on_ready`, after the first frame: starts the probe, Beta tab read and first server reads once.
 pub fn ready(s: &mut App, tx: &mut Tx) -> bool {
     #[cfg(any(target_os = "windows", target_os = "linux"))] image_pages::first_frame();
-    crate::appearance::launch_presented(tx);
+    crate::appearance::launch_presented();
     if s.live() {
         s.launch.network_change = (*s.waker).clone().and_then(network::subscribe);
         #[cfg(not(target_arch = "wasm32"))]

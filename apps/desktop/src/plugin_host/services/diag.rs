@@ -205,6 +205,7 @@ pub fn get(app: &App, name: &str) -> Data {
         "sources.icons" => word(if on(k.get(&SOURCES_ICONS)) { "site" } else { "letters" }),
         "perf.seed" => crate::shell::perf::seed_view_data(app),
         _ if !debug_build() => Data::Nil,
+        "components" => Data::Bool(crate::stories::storybook_enabled()),
         "speed" => Data::Number(f64::from(k.get(&crate::knobs::SPEED))),
         "slow" => Data::Bool(on(k.get(&crate::knobs::SLOW))),
         "knobs" => Data::Bool(k.open),
@@ -226,7 +227,7 @@ pub fn apply(app: &mut App, name: &str, value: Data, tx: &mut rune::Tx) {
         ("speed", Data::Integer(x)) => app.diag.knobs.set(&crate::knobs::SPEED, x as f32),
         ("slow", Data::Bool(on)) => app.diag.knobs.set(&crate::knobs::SLOW, if on { 1.0 } else { 0.0 }),
         ("knobs", Data::Bool(open)) if open != app.diag.knobs.open => app.diag.knobs.toggle(),
-        ("components", _) => tx.open_playground(),
+        ("components", _) if crate::stories::storybook_enabled() => tx.open_playground(),
         ("direction", Data::String(d)) => opencode_i18n::set_direction(if d == "rtl" {
             opencode_i18n::Direction::Rtl
         } else {

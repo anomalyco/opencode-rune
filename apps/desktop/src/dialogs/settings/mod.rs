@@ -30,6 +30,7 @@ pub fn init() {
     opencode_feature_settings::configure(SettingsConfig {
         build_channel: crate::updater::build_channel(),
         build_version: crate::updater::build_version(),
+        on_save: Some(crate::appearance::launch_presented),
     });
 }
 
@@ -640,6 +641,7 @@ impl SettingsHost for App {
     }
 
     fn on_settings_changed(&mut self) {
+        crate::appearance::launch_presented();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         if !self.window.id.is_empty() {
             crate::windows::sync_settings(&self.window.id, &self.settings);

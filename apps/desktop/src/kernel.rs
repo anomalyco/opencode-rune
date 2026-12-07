@@ -389,8 +389,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         crate::glitch::poll(s, tx)
     });
     // Precaution: `egg.poll` reads `reduced_motion`, which `appearance.poll` updates.
-    b.schedule(stage::INGEST_LOCAL, "appearance.poll", |s, _, _| {
-        crate::appearance::poll(s)
+    b.schedule(stage::INGEST_LOCAL, "appearance.poll", |s, _, tx| {
+        crate::appearance::poll(s, tx)
     })
     .after("egg.poll");
     b.schedule(stage::INGEST_LOCAL, "text_rendering.poll", |s, _, tx| {

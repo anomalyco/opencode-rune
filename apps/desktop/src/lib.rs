@@ -206,10 +206,17 @@ const ALL_FACES: &[&str] = &[
     "CommitMono-400-Italic.otf",
     "CommitMono-700-Italic.otf",
 ];
-/// The faces every window registers before its first frame: what the default appearance draws in.
+/// The faces every window registers before its first frame: Inter and every OpenMono face
+/// (including `OpenMono Icons`, which `CODE_FONTS` names in `AppSpec::families.1`).
 #[cfg(not(target_arch = "wasm32"))]
-const PREPAINT_FACES: &[&str] = &["InterVariable.ttf", "OpenMono-Regular.ttf", "OpenMono-Bold.ttf", "OpenMono-Italic.ttf"];
-/// Commit Mono's cuts, which only a saved UI, code, or terminal font names.
+const PREPAINT_FACES: &[&str] = &[
+    "InterVariable.ttf",
+    "OpenMono-Regular.ttf",
+    "OpenMono-Bold.ttf",
+    "OpenMono-Italic.ttf",
+    "OpenMono-Icons.ttf",
+];
+/// Commit Mono's cuts (~1.1 MB), registered only when a saved or runtime font selects them.
 #[cfg(not(target_arch = "wasm32"))]
 const COMMIT_MONO_FACES: &[&str] = &[
     "CommitMono-400-Regular.otf",
@@ -217,9 +224,6 @@ const COMMIT_MONO_FACES: &[&str] = &[
     "CommitMono-400-Italic.otf",
     "CommitMono-700-Italic.otf",
 ];
-/// OpenMono's Nerd Fonts icons (`2.1 MB`), which only code and terminals fall back to.
-#[cfg(not(target_arch = "wasm32"))]
-const ICONS_FACE: &str = "OpenMono-Icons.ttf";
 
 /// A face's bytes, embedded.
 #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
@@ -240,41 +244,47 @@ fn faces(names: &[&str]) -> Vec<&'static [u8]> {
     names.iter().filter_map(|name| face(name)).collect()
 }
 
-/// The faces a window registers before its first frame: the default appearance's, and Commit
-/// Mono's when this launch's saved fonts draw in it. Commit Mono's cuts and OpenMono's Nerd Fonts
-/// icons (3.2 MB together) wait for `late_fonts`, once the first frame is up; a headless run,
-/// which has no one waiting on it, registers them all up front.
+/// Whether Commit Mono's cuts belong in the initial font slice before frame 1.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn fonts() -> &'static [&'static [u8]] {
-    static SET: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| {
-        if crate::headless() && !crate::realtime() {
-            return faces(ALL_FACES);
-        }
-        let mut names = PREPAINT_FACES.to_vec();
-        if crate::appearance::launch_selects_commit_mono() {
-            names.extend_from_slice(COMMIT_MONO_FACES);
-        }
-        faces(&names)
+fn commit_mono_at_boot() -> bool {
+    static AT_BOOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AT_BOOT.get_or_init(|| {
+        (crate::headless() && !crate::realtime()) || crate::appearance::launch_selects_commit_mono()
     })
 }
 
-/// The faces a window registers once its first frame is presented (`launch::ready`): OpenMono's
-/// Nerd Fonts icons, and Commit Mono's cuts unless this launch's saved fonts already took them.
+/// The faces a window registers before its first frame: Inter and OpenMono (including Nerd Fonts
+/// icons), plus Commit Mono's cuts only when this launch's saved fonts select them (or in a
+/// non-realtime headless capture). Unselected Commit Mono waits for [`ensure_commit_mono`] on
+/// demand so default-font launches skip indexing 1.1 MB of unused cuts and never trigger a
+/// second-frame font relayout.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn late_fonts() -> &'static [&'static [u8]] {
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
     static SET: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| {
-        if crate::headless() && !crate::realtime() {
-            return Vec::new();
-        }
-        let mut names = vec![ICONS_FACE];
-        if !crate::appearance::launch_selects_commit_mono() {
-            names.extend_from_slice(COMMIT_MONO_FACES);
-        }
-        faces(&names)
-    })
+    SET.get_or_init(|| faces(if commit_mono_at_boot() { ALL_FACES } else { PREPAINT_FACES }))
 }
+
+/// Registers Commit Mono's four cuts once, on demand, the first time a runtime font change or
+/// knob selects them in a launch that omitted them from [`fonts`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ensure_commit_mono(mut tx: Option<&mut rune::Tx>) {
+    if commit_mono_at_boot() {
+        return;
+    }
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        for bytes in faces(COMMIT_MONO_FACES) {
+            if let Some(tx) = tx.as_deref_mut() {
+                tx.add_font(bytes);
+            } else {
+                rune::text::add_font(bytes);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn ensure_commit_mono(_: Option<&mut rune::Tx>) {}
 /// In a browser, only the fonts the default appearance draws in: the page fetches OpenMono's italic
 /// and Commit Mono once its first frame is up (`LATE_FONTS`), and OpenMono's Nerd Fonts icons
 /// (`OpenMono-Icons.ttf`) when a terminal first attaches (`TERMINAL_FONTS`).

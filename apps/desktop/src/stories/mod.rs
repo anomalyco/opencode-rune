@@ -200,10 +200,20 @@ const ARRIVED: &str = "msg_zzzzstory0000";
 
 // The playground.
 
-/// Whether this build keeps its storybook: debug builds and headless captures (the audit's release
-/// captures open stories too, `--playground`). A release window registers none of it.
-fn storybook_enabled() -> bool {
-    cfg!(debug_assertions) || crate::headless()
+/// Whether this launch keeps its storybook: debug builds, headless captures, or an explicit
+/// `--playground` / `--scene` / `--list-scenes` invocation. Normal release windows skip story
+/// registration, and the Debug bar hides `COMPONENTS` when this returns false.
+pub(crate) fn storybook_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(debug_assertions)
+            || crate::headless()
+            || std::env::args().any(|a| {
+                matches!(a.as_str(), "--playground" | "--scene" | "--list-scenes")
+                    || a.starts_with("--playground=")
+                    || a.starts_with("--scene=")
+            })
+    })
 }
 
 /// The window's storybook: each story a scene, its triggers, knobs and variants.

@@ -286,6 +286,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const speed = debugBuild ? (Diagnostics.Get("speed") ?? 1) : 1;
             const slow = debugBuild && Diagnostics.Get("slow") === true;
             const knobs = debugBuild && Diagnostics.Get("knobs") === true;
+            const components = debugBuild && Diagnostics.Get("components") === true;
             const direction = devTools ? (Diagnostics.Get("direction") ?? "ltr") : "ltr";
             const focused = devTools && machine.focusActive(focus);
             const version = [
@@ -297,6 +298,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 String(speed),
                 String(slow),
                 String(knobs),
+                String(components),
                 direction,
                 String(focused),
                 String(dark),
@@ -551,14 +553,18 @@ module.exports = plugin.defineWindow((ctx) => {
                                 Layout.OpenPanel("console");
                             }
                         ),
-                        link(
-                            "debug-bar-components",
-                            I18n.T("lab.label"),
-                            I18n.T("lab.tip"),
-                            () => {
-                                Diagnostics.Set("components", true);
-                            }
-                        ),
+                        ...(components
+                            ? [
+                                  link(
+                                      "debug-bar-components",
+                                      I18n.T("lab.label"),
+                                      I18n.T("lab.tip"),
+                                      () => {
+                                          Diagnostics.Set("components", true);
+                                      }
+                                  ),
+                              ]
+                            : []),
                         // Plex Mono draws an x between figures as a multiplication sign.
                         toggle(
                             "debug-bar-speed",
