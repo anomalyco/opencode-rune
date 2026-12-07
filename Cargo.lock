@@ -3882,6 +3882,7 @@ dependencies = [
  "opencode-servers",
  "rune",
  "rusqlite",
+ "rusty-leveldb",
  "serde",
  "serde_json",
  "sha2",
