@@ -260,7 +260,7 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, details:
                     }
                 }
             })
-            .on_press_tx(fold_from_header)
+            .on_press_tx(fold_from_header::<S>)
             .focusable(false)
             .no_focus_ring()
     } else {
