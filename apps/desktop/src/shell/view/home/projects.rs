@@ -220,11 +220,6 @@ fn open_menu(s: &mut App, server: &ServerKey, id: &str, dir: &str, tx: &mut Tx) 
     crate::servers::runtime::with_server(s, server, |s| open_project_menu_in(s, id, Some(dir), menu_key(server, id, dir), tx));
 }
 
-/// `open_menu` under the element keyed `anchor`, for the server the window works against.
-pub(crate) fn open_project_menu(s: &mut App, id: &str, anchor: String, tx: &mut Tx) {
-    open_project_menu_in(s, id, None, anchor, tx);
-}
-
 fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String, tx: &mut Tx) {
     let proj = dir
         .and_then(|d| {

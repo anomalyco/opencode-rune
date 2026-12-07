@@ -10,7 +10,6 @@ use opencode_i18n::{key, t};
 use opencode_kit::servers::ServerKey;
 use opencode_ui::keymap::{self, Bind};
 use rune::{Icon, Key, KeyEvent, TextEdit, Tx};
-use rune_theme_opencode::icons as ic;
 
 use crate::host::SettingsHost;
 use crate::pages::{self, ExtensionsTab, Page};

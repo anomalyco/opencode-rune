@@ -10,7 +10,7 @@ use super::menu::{Entry, Glyph, Look, Menu, hug_width, key_at, row_key};
 use super::rows::{self, CHEVRON, detail_row, diff_note};
 use super::search::{SEARCH_H, search_field};
 use super::state::{choose, choose_at, close, hover_row, left, moved, open_sub_at};
-use super::{CARD, CONTEXT_MIN_W, GAP, GROUP, GROUP_H, PRESS_ON_DOWN, PopupHost, SELECT, SURFACE, focus, standard};
+use super::{CONTEXT_MIN_W, GAP, GROUP, GROUP_H, PRESS_ON_DOWN, PopupHost, SURFACE, focus, standard};
 
 /// The drawn menu and the scrim under it that dismisses it, for the window's top layer.
 pub fn view<S: PopupHost + 'static>(s: &S, p: &Pal) -> Vec<El> {
@@ -170,18 +170,12 @@ fn build<S: PopupHost + 'static>(
         1 => sub.to_owned(),
         _ => format!("{sub}-{level}"),
     };
-    let mut list = popover::List::new(&name("popup-rows", "popup-sub-rows"), if menu.card { CARD } else if menu.select { SELECT } else { MENU });
+    let mut list = popover::List::new(&name("popup-rows", "popup-sub-rows"), menu.list_look());
     if let (Some(s), Some(placeholder)) = (s, search_placeholder) {
         list.other(search_field(s, p, placeholder), SEARCH_H);
     }
     let role = if menu.selected.is_some() { "menuitemradio" } else { "menuitem" };
-    let item_look = if menu.card {
-        CARD
-    } else if menu.select {
-        SELECT
-    } else {
-        popover::Look { pad_l: menu.item_inset.unwrap_or(MENU.pad_l), pad_r: menu.item_end.unwrap_or(MENU.pad_r), ..MENU }
-    };
+    let item_look = menu.item_look();
     for (n, entry) in menu.entries.iter().enumerate() {
         match entry {
             Entry::Item(i) if i.detail => list.other(detail_row(p, item_look, &row_key(&i.id), i), item_look.row_h),
@@ -292,7 +286,7 @@ fn build<S: PopupHost + 'static>(
                     Some(g) => o.lead(icon(g, 16.0).color(p.icon_muted)),
                     None => o,
                 };
-                let look = if menu.card { CARD } else if menu.select { SELECT } else { popover::Look { pad_r: menu.item_end.unwrap_or(MENU.pad_r), ..MENU } };
+                let look = menu.sub_look();
                 let row = popover::option_hover_tx::<S>(
                     p,
                     look,
