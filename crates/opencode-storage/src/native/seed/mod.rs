@@ -16,10 +16,13 @@
 //! 2. **Strict channel isolation:** [`snapshot::pick_dir`] uses deterministic channel priority
 //!    from `dirs::official()`. A present-but-unreadable preferred source fails and retries rather
 //!    than silently settling from another channel.
-//! 3. **Explicit allow-list + security boundary (PR #599):** passwords/tokens, `ssh.servers`,
-//!    `wsl.servers`, `plugin.pairing/*`, `plugin.browser/{site-permissions,remote-sign-ins,welcomed,
-//!    history,tabs}`, `plugin.updater/{ready,seen}`, `bundledCliVersion`, third-party `plugin`
-//!    enable/trust rows, and encrypted Chromium partitions are never silently transferred.
+//! 3. **Explicit allow-list for seamless cutover:** migrates remote HTTP servers (including
+//!    `http.password` so password-protected servers stay connected), saved SSH hosts
+//!    (`plugin.ssh/servers`), saved WSL distros (`plugin.wsl/servers`), `plugin.servers`
+//!    inventory, pairing (`keepScreenActive`, `address`), browser preferences (incl.
+//!    `remoteSignIns`) & `rune.sitePermissions`. Excludes genuinely cross-runtime/incompatible
+//!    items (`bundledCliVersion`, `plugin` third-party table, `plugin.updater/{ready,seen}`,
+//!    `plugin.browser/{history,tabs,welcomed}`, and encrypted Chromium partitions).
 //! 4. **Reserved budgets + compact boot record:** global, window, plugin, and comment bytes have
 //!    independent caps so large globals never displace `windowIds`/`tabs`/`lastActiveUrl`.
 //!    Electron's historical `layout.sessionTabs`/`sessionView` bloat (often 170+ KiB) is stripped
@@ -34,6 +37,7 @@ mod image;
 mod legacy;
 mod leveldb;
 mod panels;
+mod plugins;
 mod server;
 mod settings;
 mod snapshot;
@@ -64,9 +68,10 @@ use self::snapshot::{
     MAX_SETTINGS_JSON_BYTES, MAX_WINDOW_STATE_BYTES, PickResult, open_snapshot, pick_dir,
     read_capped,
 };
+use self::plugins::collect_plugin_prefs;
 use self::workspace::{
     OpenSessionRef, collect_open_comments, collect_open_model_selection,
-    collect_open_review_sessions, collect_safe_plugin_prefs,
+    collect_open_review_sessions,
 };
 pub(crate) use self::commit::{commit, prior_attempts};
 use super::boot_record;
@@ -305,9 +310,11 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
         }
     }
 
-    // 4. Safe built-in plugin preferences (`file`, `review`, `updater`, `browser` UI booleans).
-    let plugin_rows = collect_safe_plugin_prefs(
+    // 4. Built-in plugin stores (`ssh`, `wsl`, `plugin.servers`, `pairing`, `file`, `review`,
+    //    `updater`, `browser` prefs & site permissions).
+    let plugin_rows = collect_plugin_prefs(
         &state,
+        &native_settings,
         raw_layout.as_ref(),
         globals.raw_review_panel.as_ref(),
         ext.raw_v3.as_ref(),

@@ -64,11 +64,13 @@ fn scrub_scoped_pair(raw: &str) -> Option<String> {
     Some(format!("{}\0{rest}", scrub_server_key(srv)?))
 }
 
-/// Strictly allow-lists and normalizes Official's `opencode.global.dat / server` JSON:
-/// - Preserves server `list` order, `type`, `displayName`, `label`, `http.url` (userinfo stripped),
-///   and `http.username`. Deliberately scrubs `http.password` and `authToken` (PR #599).
+/// Allow-lists and normalizes Official's `opencode.global.dat / server` JSON for seamless cutover:
+/// - Preserves server `list` order, `type`, `displayName`, `label`, `http.url` (normalized),
+///   `http.username`, and `http.password` so password-protected remote servers stay connected
+///   without 401 failures (matching `apps/desktop/src/workspace/servers/mod.rs:101-134`).
+/// - Drops transient `authToken` (cleared by Electron on `add()`) and strips `?query`/`#fragment`.
 /// - Validates `usedProjectIDs` (preserving exact project ordering per server scope),
-///   `lastProjectID`, `hostnames`, `projects`, and `hidden` (scrubbing userinfo if any key is a URL).
+///   `lastProjectID`, `hostnames`, `projects`, and `hidden`.
 pub(super) fn scrub_server_json(raw: &str) -> Option<(String, HashSet<String>)> {
     let root = serde_json::from_str::<Value>(raw).ok()?;
     let obj = root.as_object()?;
@@ -150,23 +152,19 @@ pub(super) fn scrub_server_json(raw: &str) -> Option<(String, HashSet<String>)> 
                     {
                         continue;
                     }
-                    let (raw_url, username) = if let Some(hm) = em.get("http").and_then(Value::as_object) {
-                        (
-                            hm.get("url").and_then(Value::as_str),
-                            hm.get("username").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                        )
-                    } else {
-                        (
-                            em.get("url").and_then(Value::as_str),
-                            em.get("username").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                        )
-                    };
+                    let src = em.get("http").and_then(Value::as_object).unwrap_or(em);
+                    let raw_url = src.get("url").and_then(Value::as_str);
+                    let username = src.get("username").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let password = src.get("password").and_then(Value::as_str).filter(|s| !s.is_empty());
                     let Some(url) = raw_url.and_then(strip_url_userinfo) else { continue };
                     imported_urls.insert(url.trim_end_matches('/').to_owned());
                     let mut clean_http = Map::new();
                     clean_http.insert("url".into(), json!(url));
                     if let Some(user) = username {
                         clean_http.insert("username".into(), json!(user));
+                    }
+                    if let Some(pwd) = password {
+                        clean_http.insert("password".into(), json!(pwd));
                     }
                     let mut clean = Map::new();
                     clean.insert("type".into(), json!("http"));

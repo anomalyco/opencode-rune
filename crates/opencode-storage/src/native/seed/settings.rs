@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::legacy::OfficialState;
 use super::leveldb::RendererStorage;
-use super::workspace::read_renderer_plugin;
+use super::plugins::read_renderer_plugin;
 
 const MAX_SETTINGS_V3_BYTES: usize = 512 * 1024;
 const MAX_LANGUAGE_BYTES: usize = 256;
