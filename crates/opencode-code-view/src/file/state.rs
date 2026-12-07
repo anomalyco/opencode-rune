@@ -210,6 +210,7 @@ impl CodeDocState {
         let count = self.line_count();
         self.line_ids = if binary { std::sync::Arc::from([]) } else { fresh_line_ids(count) };
         self.row_keys = if binary { std::sync::Arc::from([]) } else { band_keys(count) };
+        crate::prepared::register_band_keys_rest(self.row_keys.len());
         self.digits = (count.max(1).ilog10() + 1).max(3);
         crate::clear_shrink_map(&mut self.chunks.borrow_mut(), 16);
         self.heights.clear();
@@ -260,6 +261,7 @@ impl CodeDocState {
         let large = self.source.len() > 512 || !stale_chunks.is_empty();
         let old_source = std::mem::replace(&mut self.source, prepared.source);
         let old_ids = std::mem::replace(&mut self.line_ids, prepared.line_ids);
+        crate::prepared::register_band_keys_rest(prepared.row_keys.len());
         self.row_keys = prepared.row_keys;
         let old_slab = std::mem::replace(&mut self.slab, Slab::Absent);
         let old_matches = (std::mem::take(&mut self.matches), std::mem::take(&mut self.by_line_matches));

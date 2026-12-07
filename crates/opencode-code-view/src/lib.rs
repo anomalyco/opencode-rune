@@ -48,13 +48,12 @@ const NUMBER_INSET: f32 = 2.0;
 /// Width of the fade where long lines run under the no-wrap viewers' edges.
 pub const EDGE_FADE: f32 = 24.0;
 pub const CHUNK_LINES: u32 = 128;
-/// Maximum cached 128-line highlight chunks per `CodeDocState` / `DiffDocState` (8,192 lines,
-/// ~2.5 MiB worst case; previously 512 chunks = 65,536 lines / ~20 MiB per open viewer).
-pub(crate) const MAX_HIGHLIGHT_CHUNKS: usize = 64;
+/// Maximum cached 128-line highlight chunks per `CodeDocState` / `DiffDocState` (16,384 lines,
+/// ~5 MiB worst case; -75% vs prior 512 chunks = 65,536 lines / ~20 MiB per open viewer, while
+/// avoiding re-lex thrash on ~10k-line wrapped narrow Changes files and multi-file split diffs).
+pub(crate) const MAX_HIGHLIGHT_CHUNKS: usize = 128;
 /// Radius (in chunks) retained around the requested chunk when trimming an over-budget chunk map.
 pub(crate) const KEEP_CHUNK_RADIUS: u32 = 8;
-/// Maximum laid-out row height entries cached per document.
-const MAX_ROW_HEIGHTS: usize = 4_096;
 
 /// Shrinks `v` once finished building if its slack exceeds 25% of `len` (above `min_slack`).
 pub(crate) fn shrink_vec_slack<T>(v: &mut Vec<T>, min_slack: usize) {
@@ -518,16 +517,28 @@ impl RowHeights {
         self.0.borrow().get(key).copied()
     }
 
-    /// Records row `key`'s height; whether a height it had changed (a row seen for the first
-    /// time, as one scrolls in, isn't a change).
+    /// Records row `key`'s height sparsely: rows matching the default [`LINE_H`] are omitted (or
+    /// removed when reverting to default), preserving all wrapped and annotated row heights without
+    /// allocating entries for plain single-line rows.
     pub fn record(&self, key: &str, h: f32) -> bool {
         let mut map = self.0.borrow_mut();
-        if map.len() >= MAX_ROW_HEIGHTS && !map.contains_key(key) {
-            clear_shrink_map(&mut map, 64);
+        if (h - LINE_H).abs() < 0.25 {
+            let changed = map.remove(key).is_some_and(|old| (old - h).abs() >= 0.25);
+            if changed {
+                shrink_map_slack(&mut map, 64);
+            }
+            return changed;
         }
-        match map.insert(key.to_owned(), h) {
-            Some(old) => (old - h).abs() >= 0.25,
-            None => false,
+        match map.get_mut(key) {
+            Some(old) => {
+                let changed = (*old - h).abs() >= 0.25;
+                *old = h;
+                changed
+            }
+            None => {
+                map.insert(key.to_owned(), h);
+                false
+            }
         }
     }
 

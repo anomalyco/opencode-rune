@@ -28,9 +28,18 @@ fn key_store() -> &'static RwLock<Arc<[Box<str>]>> {
 fn rest_band_keys() {
     let Some(store) = BAND_KEYS.get() else { return };
     let Ok(mut guard) = store.try_write() else { return };
-    // Only trim once every large `CodeDocState` has released its clone of the table.
-    if guard.len() > REST_INTERNED_BANDS && Arc::strong_count(&guard) == 1 {
+    // Reset the global table regardless of existing clones: open large docs keep their own `Arc`
+    // snapshot until closed, while newly opened small files stop pinning the oversized table.
+    if guard.len() > REST_INTERNED_BANDS {
         *guard = Arc::from(&guard[..REST_INTERNED_BANDS]);
+    }
+}
+
+/// Registers [`rest_band_keys`] on the calling (UI) thread when a document adopts an oversized
+/// band-key table (must not rely on `Prepared::new`, which runs on a background worker thread).
+pub(crate) fn register_band_keys_rest(len: usize) {
+    if len > REST_INTERNED_BANDS {
+        rune::register_thread_rest_hook(rest_band_keys);
     }
 }
 
@@ -38,9 +47,6 @@ fn rest_band_keys() {
 /// `virtual_rows` borrows band keys without formatting on the UI thread.
 pub fn ensure_band_keys(bands: usize) {
     let want = bands.min(MAX_INTERNED_BANDS);
-    if want > REST_INTERNED_BANDS {
-        rune::register_thread_rest_hook(rest_band_keys);
-    }
     if key_store().read().unwrap_or_else(|e| e.into_inner()).len() >= want {
         return;
     }

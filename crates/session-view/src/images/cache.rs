@@ -39,9 +39,10 @@ pub(super) const PREPARE_PIXEL_BUDGET: usize = 8 << 20;
 pub const PIXEL_BUDGET: usize = 24 << 20;
 /// Tighter decoded pixel budget kept when resting (current-frame tiles remain pinned).
 pub const REST_PIXEL_BUDGET: usize = 8 << 20;
-/// Maximum encoded `media:` ref bytes kept in `MediaStore` while active.
-pub const REF_BYTES_BUDGET: usize = 12 << 20;
-/// Tighter encoded `media:` ref bytes kept when resting or when a server has no open tabs.
+/// Maximum encoded `media:` ref bytes kept in `MediaStore` while active or on mounted-tab rest
+/// (preserves full-resolution bytes for lightbox opens after idle rest without refetching).
+pub const REF_BYTES_BUDGET: usize = 24 << 20;
+/// Tighter encoded `media:` ref bytes kept when a server has zero open tabs (`rest_pixels`).
 pub const REST_REF_BYTES_BUDGET: usize = 6 << 20;
 /// Cap on auxiliary metadata caches (`ref_sizes`, `shas`, and failed `Media.state` records).
 pub const MAX_META_ENTRIES: usize = 256;
@@ -566,7 +567,10 @@ pub(crate) fn take_inline_copy(
         (digest == hash).then_some(k)
     })?;
     if Arc::strong_count(&images[&key].prepared.bytes) == 1 {
-        return images.remove(&key).map(|e| e.prepared);
+        return images.remove(&key).map(|e| {
+            shas.remove(&e.prepared.image.id());
+            e.prepared
+        });
     }
     Some(images[&key].prepared.clone())
 }
@@ -590,6 +594,27 @@ pub(crate) fn shrink_store_tables(
 pub(crate) fn slice_max_pt(files: &[opencode_kit::model::Attachment]) -> f32 {
     let count = files.iter().filter(|f| super::shows(std::slice::from_ref(f))).count();
     if count == 1 { SINGLE_THUMB_MAX_PT } else { THUMB_MAX_PT }
+}
+
+/// Thumbnail target logical size across an assistant message's tool parts (320 pt only when the
+/// whole message holds 1 shown image, since sibling tool calls merge into one bento gallery).
+pub(crate) fn assistant_max_pt(parts: &[opencode_kit::model::Part]) -> f32 {
+    let count: usize = parts
+        .iter()
+        .filter_map(|p| match p {
+            opencode_kit::model::Part::Tool { files, .. } => {
+                Some(files.iter().filter(|f| super::shows(std::slice::from_ref(f))).count())
+            }
+            _ => None,
+        })
+        .sum();
+    if count == 1 { SINGLE_THUMB_MAX_PT } else { THUMB_MAX_PT }
+}
+
+/// Whether `last_frame` is the current or immediately preceding render frame (protects later
+/// visible rows that have not yet run on frame `N` when an earlier row triggers eviction).
+pub(crate) fn is_recent_frame(last_frame: u64, cur_frame: Option<u64>) -> bool {
+    cur_frame.is_some_and(|cur| last_frame > 0 && last_frame.saturating_add(1) >= cur)
 }
 
 pub(crate) enum Pin<'a> {
@@ -617,12 +642,12 @@ pub(crate) fn evict_pixels(
     while total > budget {
         let oldest_inline = images
             .iter()
-            .filter(|(k, e)| !matches!(pin, Pin::Inline(pk) if pk == **k) && cur_frame != Some(e.last_frame))
+            .filter(|(k, e)| !matches!(pin, Pin::Inline(pk) if pk == **k) && !is_recent_frame(e.last_frame, cur_frame))
             .min_by_key(|(_, e)| e.last_used)
             .map(|(&k, e)| (k, e.last_used));
         let oldest_ref = refs
             .iter()
-            .filter(|(k, s)| s.pixel_weight() > 0 && !matches!(pin, Pin::Ref(pr) if pr == k.as_str()) && cur_frame != Some(s.last_frame()))
+            .filter(|(k, s)| s.pixel_weight() > 0 && !matches!(pin, Pin::Ref(pr) if pr == k.as_str()) && !is_recent_frame(s.last_frame(), cur_frame))
             .min_by_key(|(_, s)| s.last_used())
             .map(|(k, s)| (k.clone(), s.last_used()));
         let victim = match (oldest_inline, oldest_ref) {
@@ -664,7 +689,7 @@ pub(crate) fn evict_ref_bytes(
     while total > budget {
         let oldest = refs
             .iter()
-            .filter(|(k, s)| pin != Some(k.as_str()) && cur_frame != Some(s.last_frame()))
+            .filter(|(k, s)| pin != Some(k.as_str()) && !is_recent_frame(s.last_frame(), cur_frame))
             .min_by_key(|(_, s)| (s.pixel_weight() > 0, s.last_used()))
             .map(|(k, _)| k.clone());
         let Some(hash) = oldest else { break };

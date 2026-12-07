@@ -299,7 +299,9 @@ impl DiffDocState {
                     .collect()
             })
             .collect();
-        self.full_texts.retain(|p, _| files.iter().any(|f| f.path() == p));
+        if !self.full_texts.is_empty() {
+            self.full_texts.retain(|p, _| files.iter().any(|f| f.path() == p));
+        }
         // A folded full-context diff carries its whole new text, so its unchanged ranges expand
         // without a fetch, and a stale text from an earlier load gives way to it.
         for f in &files {

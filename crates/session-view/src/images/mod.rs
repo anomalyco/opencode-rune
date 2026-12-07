@@ -24,8 +24,8 @@ use crate::palette::Pal;
 pub use cache::Media;
 use cache::{
     PIXEL_BUDGET, REF_BYTES_BUDGET, REST_PIXEL_BUDGET, REST_REF_BYTES_BUDGET, RefSlot,
-    SINGLE_THUMB_MAX_PT, THUMB_MAX_PT, cap_map, dimensions, display_scale, load_thumb,
-    prune_orphan_inline, scaled_weight, shrink_store_tables, slice_max_pt, target_px,
+    SINGLE_THUMB_MAX_PT, THUMB_MAX_PT, assistant_max_pt, cap_map, dimensions, display_scale,
+    load_thumb, prune_orphan_inline, scaled_weight, shrink_store_tables, slice_max_pt, target_px,
 };
 pub use drag::{Dragged, draggable};
 pub use viewer::{Strip, Viewing, opens, poll, shown, view_image, viewer};
@@ -119,8 +119,7 @@ pub fn prepare_images(messages: &[Message], cache: &ImageCache) -> Vec<PreparedI
     let scale = display_scale();
     let mut prepared = Vec::new();
     let mut weight = 0usize;
-    let mut add_slice = |files: &[Attachment]| {
-        let max_pt = slice_max_pt(files);
+    let mut add_slice = |files: &[Attachment], max_pt: f32| {
         let max_px = target_px(max_pt, scale);
         for f in files.iter().rev() {
             if !decodable(&f.mime) || f.media.is_some() || f.bytes.is_empty() || prepared.len() >= cache::PREPARE_MAX_IMAGES {
@@ -135,13 +134,10 @@ pub fn prepare_images(messages: &[Message], cache: &ImageCache) -> Vec<PreparedI
     };
     for m in messages.iter().rev() {
         match m {
-            Message::User { id, .. } => add_slice(&user_files(id)),
+            Message::User { id, .. } => { let files = user_files(id); add_slice(&files, slice_max_pt(&files)); }
             Message::Assistant(a) => {
-                for p in a.parts.iter().rev() {
-                    if let Part::Tool { files, .. } = p {
-                        add_slice(files);
-                    }
-                }
+                let max_pt = assistant_max_pt(&a.parts);
+                a.parts.iter().rev().for_each(|p| if let Part::Tool { files, .. } = p { add_slice(files, max_pt); });
             }
             _ => {}
         }
@@ -256,8 +252,7 @@ impl MediaStore {
         use opencode_kit::model::{Part, user_files};
         let scale = display_scale();
         let (mut ready, mut checked, mut weight) = (true, 0usize, 0usize);
-        let mut check_slice = |files: &[Attachment]| {
-            let max_pt = slice_max_pt(files);
+        let mut check_slice = |files: &[Attachment], max_pt: f32| {
             let max_px = target_px(max_pt, scale);
             for f in files.iter().rev() {
                 if !decodable(&f.mime) || (f.media.is_none() && f.bytes.is_empty()) || checked >= cache::PREPARE_MAX_IMAGES {
@@ -273,8 +268,11 @@ impl MediaStore {
         };
         for message in t.messages.iter().rev().take(LATEST) {
             match message {
-                Message::User { id, .. } => check_slice(&user_files(id)),
-                Message::Assistant(a) => a.parts.iter().rev().for_each(|p| if let Part::Tool { files, .. } = p { check_slice(files); }),
+                Message::User { id, .. } => { let files = user_files(id); check_slice(&files, slice_max_pt(&files)); }
+                Message::Assistant(a) => {
+                    let max_pt = assistant_max_pt(&a.parts);
+                    a.parts.iter().rev().for_each(|p| if let Part::Tool { files, .. } = p { check_slice(files, max_pt); });
+                }
                 _ => {}
             }
         }
@@ -306,9 +304,11 @@ impl MediaStore {
     pub fn rest(&self) {
         prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &self.media.state);
         self.evict_pixels(REST_PIXEL_BUDGET, cache::Pin::None);
-        self.evict_ref_bytes(REST_REF_BYTES_BUDGET, None, true);
+        // Keep encoded bytes within active 24 MiB budget while a tab is mounted so clicking a
+        // visible image after idle rest still opens full-resolution in the lightbox.
+        self.evict_ref_bytes(REF_BYTES_BUDGET, None, true);
         self.media.prune_orphaned_ready(&self.refs.borrow());
-        self.markdown.trim(markdown::MD_REST_PIXEL_BUDGET, markdown::MD_REST_BYTES_BUDGET);
+        self.markdown.trim(markdown::MD_REST_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET);
         self.shrink_tables(0);
     }
 
