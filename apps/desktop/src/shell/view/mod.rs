@@ -259,7 +259,6 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     let p = pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
     cx.reduced_motion(*s.appearance_state.reduced_motion);
-    cx.time_scale(crate::knobs::time_scale(s));
     let w = *s.sidebar_w;
     let side_tabs = s.shows_sidebar();
     // A narrow window's panel runs edge to edge, 1 pt clear for its outline (`--shell-inline-inset`).
@@ -684,7 +683,7 @@ fn automations_region(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
 }
 
 /// Inline `Route::Settings` cached region.
-fn settings_region(s: &App, p: &Pal, settings_sz: (f32, f32)) -> El {
+pub(super) fn settings_region(s: &App, p: &Pal, settings_sz: (f32, f32)) -> El {
     let inputs = (
         (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),

@@ -12,7 +12,15 @@ pub(super) mod touch;
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
 
-pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
+/// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
+/// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
+/// session subtree without double-hashing `composer_surfaces_version`.
+pub(super) fn composer_dock_inputs<'a>(
+    s: &'a App,
+    p: &Pal,
+    composer_surfaces_ver: u64,
+    pill_tip_ver: u64,
+) -> impl std::hash::Hash + 'a {
     let (session_ver, is_child) = match &*s.route {
         Route::Session { id, .. } => (
             Some(crate::plugin_host::services::session_version(s, id)),
@@ -23,7 +31,7 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
     // Native desktop never uses the touch composer dock (`packages/app/src/composer/editor/editor.tsx:121-124`).
     let touch = cfg!(target_arch = "wasm32") && session_view::style::touch_controls();
     let touch_server_ver = touch.then(|| (crate::servers::runtime::version(), crate::servers::health::version()));
-    let inputs = (
+    (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         session_view::style::dock_w().to_bits(),
@@ -32,14 +40,24 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
         session_view::scroller::device_scale().to_bits(),
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
-        crate::plugin_host::composer_surfaces_version(s),
-        (
-            crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
-            crate::plugin_host::services::composer_state::ghost_version(s),
-        ),
+        composer_surfaces_ver,
+        (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
         (session_ver, is_child),
         rune::Tracked::untracked(&s.composer),
+    )
+}
+
+pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
+    let inputs = composer_dock_inputs(
+        s,
+        p,
+        crate::plugin_host::composer_surfaces_version(s),
+        crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
     );
+    composer_dock_with(s, p, &inputs)
+}
+
+pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash) -> El {
     rune::region_with("composer-dock", inputs, || {
         // Child/subagent sessions hide the prompt composer, queue, and free-limit panel, showing
         // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
