@@ -263,7 +263,7 @@ impl Queue {
         }
     }
 
-    fn edit_mut(&mut self) -> Option<&mut Edit> {
+    pub fn edit_mut(&mut self) -> Option<&mut Edit> {
         match &mut self.state {
             State::Editing { edit } | State::EditingWhileMutating { edit, .. } => Some(edit),
             _ => None,

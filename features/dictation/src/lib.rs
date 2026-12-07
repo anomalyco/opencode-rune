@@ -194,6 +194,22 @@ impl Dictation {
         self.rec().is_some()
     }
 
+    /// The draft the active recording started in, if any.
+    pub fn origin(&self) -> Option<&Origin> {
+        self.rec().and_then(|rec| rec.origin.as_ref())
+    }
+
+    /// Rebinds an active recording's origin draft when `from` becomes `to` (such as a failed
+    /// new-session start rolling back to its draft tab).
+    pub fn remap_origin_draft(&mut self, from: &str, to: &str) {
+        if let Phase::Starting { rec, .. } | Phase::Listening { rec, .. } | Phase::Finishing { rec, .. } = &mut self.phase
+            && let Some(origin) = &mut rec.origin
+            && origin.draft == from
+        {
+            origin.draft = to.to_owned();
+        }
+    }
+
     pub fn error(&self) -> Option<&str> {
         match &self.phase {
             Phase::Failed { problem, .. } => Some(&problem.says),

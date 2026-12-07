@@ -303,10 +303,16 @@ impl App {
 
     /// Drops empty draft tabs (other than `keep`) and clears their parked/history entries.
     fn prune_empty_drafts(&mut self, keep: Option<&str>) {
+        let dictating = crate::dictation::origin_draft(self);
         let stale: Vec<String> = self
             .tabs
             .iter()
-            .filter(|t| t.is_draft() && keep != Some(t.id.as_str()) && !self.draft_has_content(&t.id))
+            .filter(|t| {
+                t.is_draft()
+                    && keep != Some(t.id.as_str())
+                    && dictating != Some(t.id.as_str())
+                    && !self.draft_has_content(&t.id)
+            })
             .map(|t| t.id.clone())
             .collect();
         if stale.is_empty() {

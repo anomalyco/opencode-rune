@@ -197,10 +197,11 @@ impl<D: Clone> SessionRevert<D> {
                     State::Running { attempt: a, operation: Operation::Rewind { prior, draft, .. }, .. } if *a == attempt => (prior.clone(), draft.clone()),
                     _ => return Effects::none(),
                 };
-                // The undo puts `draft` back: a failure rolls it back only while that still shows.
+                // The undo puts `draft` back before sending its write, so a synchronous failure
+                // rolls back against the restored draft rather than being overwritten after.
                 rollback.left = Some(draft.clone());
-                let mut effects = self.start(Operation::UndoRewind { prior, rollback }, now);
-                effects.push(Effect::RestoreDraft { draft });
+                let mut effects = Effects::one(Effect::RestoreDraft { draft });
+                effects.extend(self.start(Operation::UndoRewind { prior, rollback }, now));
                 effects
             }
             Event::Succeeded { attempt } => self.succeed(attempt),

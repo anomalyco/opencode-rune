@@ -33,6 +33,31 @@ pub(crate) fn is_active(s: &App) -> bool {
     }
 }
 
+/// Draft key targeted by an active dictation recording, if any (always `None` on `wasm32`).
+pub(crate) fn origin_draft(s: &App) -> Option<&str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.get(&DICTATION).origin().map(|o| o.draft.as_str())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        None
+    }
+}
+
+/// Rebinds an active dictation recording's origin draft when `from` rolls back into `to`.
+pub(crate) fn remap_origin_draft(s: &mut App, from: &str, to: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.get_mut(&DICTATION).remap_origin_draft(from, to);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, from, to);
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn toolbar(_: &App, _: &crate::palette::Pal) -> Option<rune::El> {
     None
@@ -100,16 +125,19 @@ impl DictationHost for App {
             crate::Route::Draft(id) => self
                 .tabs
                 .iter()
-                .find(|t| t.id == *id)
+                .find(|t| t.is_draft() && t.id == *id)
                 .map(|t| t.server.clone())
-                .unwrap_or_else(crate::servers::runtime::current),
+                .unwrap_or_else(|| crate::servers::runtime::active(self).clone()),
             _ => return None,
         };
         Some(Origin { server: server.to_string(), draft })
     }
 
     fn dictation_holds(&self, origin: &Origin) -> bool {
-        self.composer_holds(&origin.draft) && self.dictation_origin().as_ref() == Some(origin)
+        !self.settings_open()
+            && self.has_composer()
+            && self.composer_holds(&origin.draft)
+            && self.dictation_origin().as_ref() == Some(origin)
     }
 
     fn dictate_into(&mut self, origin: &Origin, f: &mut dyn FnMut(&mut TextEdit)) {
@@ -117,17 +145,47 @@ impl DictationHost for App {
             f(self.composer_mut());
             return;
         }
-        // Its tab moved on: the words wait in the draft they were spoken in.
-        let mut draft = self.capture_draft(&origin.draft);
-        let mut edit = TextEdit::new(std::mem::take(&mut draft.entry.text));
-        edit.set_marks(draft.entry.pills.iter().map(|(r, id)| MarkRange::new(r.clone(), Mark::Pill(id.clone()))).collect());
-        if edit.text.is_char_boundary(draft.caret) {
-            edit.set_caret(draft.caret);
+        let _ = self.show_draft();
+        if self.composer_holds(&origin.draft) && self.dictation_origin().as_ref() == Some(origin) {
+            f(self.composer_mut());
+            return;
         }
-        f(&mut edit);
-        draft.entry = crate::rewind::Entry::of(&edit);
-        draft.caret = edit.range().1.min(edit.text.len());
-        self.apply_draft(&origin.draft, draft);
+        // Its tab moved on: the words wait in the draft they were spoken in.
+        if !self.edit_parked_queue_draft(&origin.draft, f) {
+            let mut draft = self.capture_draft(&origin.draft);
+            let mut edit = crate::restore::take_kept_edit(self, &origin.draft)
+                .filter(|e| e.text == draft.entry.text)
+                .unwrap_or_else(|| {
+                    let mut e = TextEdit::new(std::mem::take(&mut draft.entry.text));
+                    e.set_marks(
+                        draft
+                            .entry
+                            .pills
+                            .iter()
+                            .filter(|(r, _)| e.text.get(r.clone()).is_some_and(|s| !s.is_empty()))
+                            .map(|(r, id)| MarkRange::new(r.clone(), Mark::Pill(id.clone())))
+                            .collect(),
+                    );
+                    if e.text.is_char_boundary(draft.caret) {
+                        e.set_caret(draft.caret);
+                    }
+                    e
+                });
+            f(&mut edit);
+            draft.entry = crate::rewind::Entry::of(&edit);
+            draft.caret = edit.range().1.min(edit.text.len());
+            self.apply_draft(&origin.draft, draft);
+            crate::restore::keep_edit(self, origin.draft.clone(), Some(edit));
+        }
+        if origin.draft.starts_with("draft_")
+            && !self.tabs.iter().any(|t| t.is_draft() && t.id == origin.draft)
+            && !self.gestures.closed.entries().any(|c| c.tab.is_draft() && c.tab.id == origin.draft)
+        {
+            let tab = crate::tabs::Tab::draft(&origin.draft, (*self.default_dir).clone())
+                .on(opencode_kit::servers::ServerKey::new(&origin.server));
+            self.tabs.push(tab);
+            self.save_tabs();
+        }
     }
 
     fn dictation_moved(&mut self) {
