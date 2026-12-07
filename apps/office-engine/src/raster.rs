@@ -242,10 +242,14 @@ impl Gpu {
                 err_flag.store(true, Ordering::Release);
             }));
 
-            let init_threads = std::thread::available_parallelism()
-                .ok()
-                .and_then(|n| NonZeroUsize::new(n.get().clamp(2, 8)))
-                .or_else(|| NonZeroUsize::new(2));
+            let init_threads = if cfg!(target_os = "macos") {
+                NonZeroUsize::new(1)
+            } else {
+                std::thread::available_parallelism()
+                    .ok()
+                    .and_then(|n| NonZeroUsize::new(n.get().clamp(2, 8)))
+                    .or_else(|| NonZeroUsize::new(2))
+            };
             let make_renderer = |use_cpu: bool| {
                 Renderer::new(
                     &device,
@@ -396,9 +400,11 @@ fn force_cpu_env() -> bool {
 }
 
 async fn request_adapter(instance: &wgpu::Instance, fallback: bool) -> Option<wgpu::Adapter> {
-    // Respect `WGPU_POWER_PREF` when set; otherwise let the OS choose its primary adapter instead
-    // of forcing `LowPower` onto a small iGPU on multi-GPU workstations (e.g. Ryzen iGPU + Arc B50).
-    let power_preference = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::None);
+    // Respect `WGPU_POWER_PREF` when set. On Windows default to `None` so DXGI picks the primary
+    // display adapter instead of forcing a small iGPU over a discrete GPU (e.g. Arc B50); keep
+    // `LowPower` on macOS/Linux so wgpu-core still sorts hardware adapters ahead of `llvmpipe`.
+    let default = if cfg!(windows) { wgpu::PowerPreference::None } else { wgpu::PowerPreference::LowPower };
+    let power_preference = wgpu::PowerPreference::from_env().unwrap_or(default);
     instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference,

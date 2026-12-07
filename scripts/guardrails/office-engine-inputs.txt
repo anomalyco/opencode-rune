@@ -8,7 +8,7 @@ a5fa130ea2ecbab9a786780dba631ff15c3b2f41 apps/office-engine/scripts/package-maco
 827df3223276ae1ccfa81a294e774884d7e4251f apps/office-engine/scripts/package-windows.ps1
 facc3a61d3d7bc2978a332d519028b9fe79e44da apps/office-engine/scripts/serve.ts
 38ba55bda84e97be85c6ce0e4cf3b9e333867cb5 apps/office-engine/src/main.rs
-f9aea1d169c22759908b04fcdb146f01dccad981 apps/office-engine/src/raster.rs
+72a924f9b330ce7672ff3ea7c5f08403d804a9ab apps/office-engine/src/raster.rs
 4d3b00ca34d94a8e5be5ee713b690a17960393ba apps/office-engine/src/worker.rs
 162dcdd9af628e4f8e3eab125d1af27f79ed359d crates/office-preview/Cargo.toml
 ef6a497dc359065d1c5bcfbc24e017b5bc4e127d crates/office-preview/src/cjk.rs
@@ -27,7 +27,7 @@ d894e9106b989b1e2e7dd4ed057aba6f1a3c3553 crates/office-preview/src/xlsx/copy.rs
 b789b74533bccf7967bb88e5165bf5a34ba599c9 crates/office-preview/src/xlsx/links.rs
 ad0ef5f073a5423f90d314fd4150be368003a973 crates/office-preview/src/xlsx/mod.rs
 7da03e4e2d1818dfa9447b0630a4150fb89bc4c7 crates/office-preview/src/xlsx/scene.rs
-f3f732636019a89ffa0d008e123268487a8e5036 crates/office-preview/src/xlsx/text.rs
+fdf32ad60fdb669623ad7d40164604594df26227 crates/office-preview/src/xlsx/text.rs
 c8eec1131cda80fa73a858b13f6654dce7cc6c9e crates/office-protocol/Cargo.toml
 1b1a9de1667fa25c5f5820d78c14191ba31c5f37 crates/office-protocol/src/cjk.rs
 c035b259850f290c714b6697c7cc36d070aa944f crates/office-protocol/src/lib.rs

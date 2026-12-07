@@ -508,7 +508,7 @@ fn build_shaped_line(
         let seg_bold = chain.bold && !face.bold;
         let seg_italic = chain.italic && !face.italic;
         any_bold |= seg_bold;
-        any_italic |= seg_italic;
+        any_italic |= chain.italic || face.italic;
         max_ascent = max_ascent.max(face.ascender * seg_scale);
         max_descent = max_descent.max(face.descent * seg_scale);
         runs.push(ShapedRun { face, offset_x: cursor, glyphs, bold: seg_bold, italic: seg_italic });
@@ -627,13 +627,19 @@ impl PreparedText {
     /// Returns true when the run (including highlight, synthetic bold/italic, and a conservative
     /// overhang pad) lies strictly inside `clip`, so Vello can skip pushing a clip layer.
     pub fn fits_inside(&self, clip: Rect) -> bool {
+        let base_pad = (self.font_size_px * 0.15).max(2.0);
+        let ul_descent = if self.underline || self.dashed_underline {
+            (-self.primary.underline_pos * self.scale + (self.primary.underline_thickness * self.scale).max(0.5) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
         let ascent = self.shaped.max_ascent.max(self.primary.ascender * self.scale);
-        let descent = self.shaped.max_descent.max(self.primary.descent * self.scale);
-        let pad_x = 2.0
+        let descent = self.shaped.max_descent.max(self.primary.descent * self.scale).max(ul_descent);
+        let pad_x = base_pad
             + if self.highlight.is_some() { 2.0 } else { 0.0 }
             + if self.shaped.any_bold { BOLD_OFFSET_PX } else { 0.0 }
             + if self.shaped.any_italic { ascent.max(descent) * ITALIC_SHEAR as f32 } else { 0.0 };
-        let pad_y = 2.0 + if self.highlight.is_some() { 1.0 } else { 0.0 };
+        let pad_y = base_pad + if self.highlight.is_some() { 1.0 } else { 0.0 };
         f64::from(self.pen - pad_x) >= clip.x0
             && f64::from(self.pen + self.shaped.width + pad_x) <= clip.x1
             && f64::from(self.baseline - ascent - pad_y) >= clip.y0
@@ -737,7 +743,7 @@ fn system_cjk_font_paths() -> &'static [PathBuf] {
                 return Vec::new();
             };
             let fonts = PathBuf::from(root).join("Fonts");
-            ["msyh.ttc", "Deng.ttf", "simsun.ttc", "simhei.ttc", "msjh.ttc", "YuGothR.ttc", "malgun.ttf"]
+            ["msyh.ttc", "Deng.ttf", "simsun.ttc", "simhei.ttf", "msjh.ttc", "YuGothR.ttc", "malgun.ttf"]
                 .into_iter()
                 .map(|name| fonts.join(name))
                 .collect()

@@ -504,13 +504,17 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
             true
         }
         (State::Open(open), Response::Copied { sheet, ticket, copy, .. }) if sheet == open.sheet.index => {
-            UI.with_borrow_mut(|ui| ui.extend(open.sheet.grid.copied(ticket, copy)));
-            false
+            let effect = open.sheet.grid.copied(ticket, copy);
+            let changed = effect.is_some();
+            UI.with_borrow_mut(|ui| ui.extend(effect));
+            changed
         }
         (State::Open(open), Response::Position { sheet, ticket, rect, .. }) if sheet == open.sheet.index => {
             let Some(layout) = &open.sheet.layout else { return false };
-            UI.with_borrow_mut(|ui| ui.extend(open.sheet.grid.positioned(ticket, rect, layout, &super::sheet::scroll_key(id))));
-            false
+            let effect = open.sheet.grid.positioned(ticket, rect, layout, &super::sheet::scroll_key(id));
+            let changed = effect.is_some();
+            UI.with_borrow_mut(|ui| ui.extend(effect));
+            changed
         }
         // Accept any monotonically newer frame for the active sheet so continuous scrolling paints
         // intermediate rendered frames progressively instead of staying frozen on the pre-scroll
@@ -528,6 +532,7 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
             true
         }
         (State::Open(open), Response::FrameFailed { sheet, ticket, error, .. }) if sheet == open.sheet.index && ticket == open.sheet.ticket => {
+            open.sheet.asked = None;
             eprintln!("office: sheet frame failed: {error}");
             false
         }

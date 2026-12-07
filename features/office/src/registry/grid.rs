@@ -36,7 +36,7 @@ pub fn show_sheet(id: u64, viewport: [f64; 4]) {
         let Some(doc) = r.docs.get_mut(&id) else { return };
         let State::Open(open) = &mut doc.state else { return };
         let visible = viewport.map(f64::round);
-        if visible[2] < 1.0 || visible[3] < 1.0 {
+        if !visible.iter().all(|v| v.is_finite()) || visible[2] < 1.0 || visible[3] < 1.0 {
             return;
         }
         let ratio = if open.sheet.ratio > 0.0 { open.sheet.ratio } else { 1.0 };
@@ -84,6 +84,8 @@ fn buffered_viewport(
     let base_pad_x = if vw >= 64.0 { (vw * 0.45).clamp(128.0, 448.0).min(vw * 0.5).round() } else { 0.0 };
     let base_pad_y = if vh >= 64.0 { (vh * 0.30).clamp(96.0, 288.0).min(vh * 0.5).round() } else { 0.0 };
 
+    // Keep `lead + trail` constant (`1.3 * pad`) across moving and idle callbacks so the pixel-
+    // budget scaling factor `s` does not oscillate when scroll settles.
     let split = |pad: f64, delta: f64, frozen: bool| -> (f64, f64) {
         if pad < 1.0 {
             (0.0, 0.0)
@@ -94,7 +96,7 @@ fn buffered_viewport(
         } else if delta < 0.0 {
             (pad, (pad * 0.30).round())
         } else {
-            ((pad * 0.30).round(), (pad * 0.70).round())
+            ((pad * 0.45).round(), (pad * 0.85).round())
         }
     };
     let (mut lx, mut tx) = split(base_pad_x, vx - prev_scroll[0], frozen_x);
@@ -128,20 +130,26 @@ fn buffered_viewport(
         ly = (ly * s).floor();
         ty = (ty * s).floor();
     }
+    if !frozen_x && lx.min(tx) < 2.0 {
+        (lx, tx) = (0.0, 0.0);
+    }
+    if !frozen_y && ly.min(ty) < 2.0 {
+        (ly, ty) = (0.0, 0.0);
+    }
 
     let covered = |v: f64, dim: f64, a: f64, adim: f64, lead: f64, trail: f64, base_pad: f64, frozen: bool| -> bool {
+        let size_ok = adim <= dim + base_pad * 1.5 + 64.0;
         if frozen {
-            return (v - a).abs() < 0.5 && (adim - (dim + trail)).abs() < 1.0;
+            return (v - a).abs() < 0.5 && adim + 0.5 >= dim && size_ok;
         }
         let min_pad = lead.min(trail);
         if min_pad < 2.0 {
-            return (v - a).abs() < 0.5 && (dim - adim).abs() < 0.5;
+            return v >= a && v + dim <= a + adim && size_ok;
         }
         // Strictly smaller than `min_pad` so a freshly requested buffer never re-triggers immediately.
-        let trigger = (base_pad * 0.20).min(min_pad - 1.0).max(0.0);
+        let trigger = (base_pad * 0.20).min((min_pad * 0.5).floor()).max(0.0);
         let left_ok = if a <= 0.0 { v >= 0.0 } else { v >= a + trigger };
         let right_ok = v + dim <= a + adim - trigger;
-        let size_ok = adim <= dim + base_pad * 1.5 + 64.0;
         left_ok && right_ok && size_ok
     };
 
@@ -167,11 +175,27 @@ pub fn drawn_at(mark: u32, ratio: f64) {
         let State::Open(open) = &mut doc.state else { return };
         let css_w = open.sheet.frame.as_ref().map_or(1000.0, |f| f.bitmap.css_width).max(1.0);
         let tol = (1.0 / css_w).max(0.001);
-        if (open.sheet.ratio - ratio).abs() < tol {
+        if !ratio.is_finite() || ratio <= 0.0 || (open.sheet.ratio - ratio).abs() < tol {
             return;
         }
         open.sheet.ratio = ratio;
-        let Some(viewport) = open.sheet.asked else { return };
+        let Some(existing) = open.sheet.asked else { return };
+        let view = open.sheet.grid.view;
+        let visible = [
+            f64::from(view.scroll[0]),
+            f64::from(view.scroll[1]),
+            f64::from(view.size[0] - view.header_w),
+            f64::from(view.size[1] - crate::sheet::HEADER_H),
+        ]
+        .map(f64::round);
+        // Re-clamp overscan at the new DPR so a 1x -> HiDPI upgrade cannot exceed texture/pixel budgets.
+        let viewport = if visible.iter().all(|v| v.is_finite()) && visible[2] >= 1.0 && visible[3] >= 1.0 {
+            buffered_viewport(visible, open.sheet.last_scroll, None, open.sheet.layout.as_deref(), ratio)
+                .unwrap_or(existing)
+        } else {
+            existing
+        };
+        open.sheet.asked = Some(viewport);
         open.sheet.ticket += 1;
         let pw = (viewport[2] * ratio).round().max(1.0) as u32;
         let ph = (viewport[3] * ratio).round().max(1.0) as u32;
