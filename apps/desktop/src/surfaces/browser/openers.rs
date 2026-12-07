@@ -361,12 +361,13 @@ impl App {
             let browser: &mut super::BrowserPane = &mut self.workspace_panes.browser;
             changed |= browser.openers.sync_unnamed(&browser.host);
         }
-        let settled = super::poll_fast::openers_stamp(self);
+        // Store the pre-pass stamp so any mutation during this turn re-runs one settle pass
+        // (preserving `sync_unnamed`'s two-pass `had_error` resolution).
         rune::Tracked::untracked(&self.workspace_panes.browser)
             .visibility
             .cache
             .openers_stamp
-            .set(Some(settled));
+            .set(Some(stamp));
         changed
     }
 

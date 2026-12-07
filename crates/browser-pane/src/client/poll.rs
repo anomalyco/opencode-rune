@@ -29,6 +29,7 @@ fn shared_status_eq(s: &SharedEngine, other: &EngineStatus) -> bool {
             | EnginePhase::Connected { stage: LiveStage::Connecting, .. },
             EngineStatus::Connecting,
         ) => true,
+        #[cfg(feature = "engine")]
         _ => s.status() == *other,
     }
 }

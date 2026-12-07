@@ -41,10 +41,12 @@ impl App {
             return false;
         }
         let side_closing = self.kernel.slots.untracked(&crate::panels::SIDE).closing.session().is_some();
+        let is_idle = matches!(browser.visibility.slide, super::poll::CloseSlide::Idle);
+        let panel_surfaces_empty = browser.panel_surfaces.borrow().is_empty();
         if !hard_hidden
             && !side_closing
-            && matches!(browser.visibility.slide, super::poll::CloseSlide::Idle)
-            && browser.panel_surfaces.borrow().is_empty()
+            && is_idle
+            && panel_surfaces_empty
             && let super::poll::PaneTrack::Observed { visible, .. } = &browser.visibility.track
         {
             let host = &browser.host;
@@ -58,8 +60,15 @@ impl App {
             b.unseen_tabs.retain(|&id| host.tab(id).is_some() && !visible.contains(&id));
             return b.unseen_tabs.len() != before;
         }
-        let stamp = super::poll_fast::vis_stamp(self);
-        if browser.visibility.cache.unseen_stamp.get() == Some(stamp) {
+        let embeds_empty = self
+            .kernel
+            .slots
+            .untracked(&crate::plugin_host::native::embeds::EMBEDS)
+            .entries
+            .is_empty();
+        let stamp_eligible = hard_hidden && !side_closing && is_idle && panel_surfaces_empty && embeds_empty;
+        let stamp = stamp_eligible.then(|| super::poll_fast::vis_stamp(self));
+        if let Some(s) = stamp && browser.visibility.cache.unseen_stamp.get() == Some(s) {
             return false;
         }
         let ids: Vec<u64> = browser.unseen_tabs.iter().copied().collect();
@@ -73,12 +82,17 @@ impl App {
                 changed = true;
             }
         }
-        let settled = super::poll_fast::vis_stamp(self);
+        let provably_static = stamp_eligible && !changed && {
+            let (side_open, bottom_open) = (self.side_stored_open(), self.bottom_stored_open());
+            (!side_open && !bottom_open)
+                || super::poll_fast::try_fast_visible_pane_tabs(self, side_open, bottom_open)
+                    .is_some_and(|f| f.cacheable)
+        };
         rune::Tracked::untracked(&self.workspace_panes.browser)
             .visibility
             .cache
             .unseen_stamp
-            .set(Some(settled));
+            .set(if provably_static { stamp } else { None });
         changed
     }
 }

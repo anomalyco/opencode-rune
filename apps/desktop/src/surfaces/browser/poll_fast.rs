@@ -344,7 +344,7 @@ fn classify_listed_key(
         }
         return live_browser_tab_id(app, host, key).map(ListedKeyKind::Browser);
     }
-    let owner = plugins.list.iter().find(|p| p.manifest.id == plugin)?;
+    let owner = plugins.list.iter().find(|p| p.manifest.id == plugin && p.running())?;
     let script = owner.adopted_script()?;
     // Collect candidate list panel IDs onto the stack under a short `contribs` borrow so
     // `stamp_surface_deps` below never nests a second `RefCell` borrow on `contribs`.
@@ -448,7 +448,7 @@ pub(super) fn try_fast_visible_pane_tabs(
         && plugins
             .list
             .iter()
-            .any(|p| p.half.is_builtin(PLUGIN) && p.adopted_script().is_some());
+            .any(|p| p.half.is_builtin(PLUGIN) && p.running() && p.adopted_script().is_some());
     let act = tabs.active.as_deref()?;
     let act_kind = classify_listed_key(app, plugins, host, view_sid, act, tabs, builtin_browser_ok)?;
     let act_pane = session_tab_pane(tabs, act);

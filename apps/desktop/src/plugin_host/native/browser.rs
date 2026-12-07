@@ -522,7 +522,12 @@ pub fn version(app: &App) -> u64 {
         && browser.active_app_reviews.borrow().is_empty();
     let cache_key = can_cache.then(|| crate::surfaces::browser::poll_fast::browser_version_stamp(app, gh_gen, editor_focused));
     if let Some(k) = cache_key && let Some((prev, hash)) = browser.visibility.cache.dep_version.get() && prev == k {
-        let _ = (&*app.route, &*app.tabs, &*app.sessions, &**app.checkout.tracked(), app.kernel.slots.get(&crate::panels::SIDE), app.kernel.slots.get(&super::embeds::EMBEDS));
+        // Mirror miss-path Tracked reads: omit `Tracked<BrowserPane>` (#2554) and avoid
+        // subscribing to `app.sessions` on direct root tabs (`panel_session_id` reads it only for subagents).
+        let _ = (app.kernel.slots.get(&crate::panels::SIDE), app.panel_session_id());
+        if !browser.host.tabs().is_empty() || browser.host.focused_tab_id().is_some() {
+            let _ = app.kernel.slots.get(&super::embeds::EMBEDS);
+        }
         return hash;
     }
     let mut h = std::hash::DefaultHasher::new();
