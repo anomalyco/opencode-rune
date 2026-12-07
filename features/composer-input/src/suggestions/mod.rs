@@ -206,6 +206,7 @@ fn apply_suggestion(host: &mut dyn SuggestionsHost, effect: Effect, tx: &mut Tx)
             if let Some(entry) = host.prompts().entries(shell).get(index).cloned() {
                 let caret = caret.unwrap_or(entry.text.len());
                 entry.put(host.composer_mut(), caret);
+                tx.follow_edge();
                 host.suggest_mut().search.focused = false;
                 if host.auto_focus_composer(tx) {
                     host.composer_mut().focused = true;
@@ -214,6 +215,7 @@ fn apply_suggestion(host: &mut dyn SuggestionsHost, effect: Effect, tx: &mut Tx)
         }
         Effect::Restore { saved, focus } => {
             saved.entry.put(host.composer_mut(), saved.caret);
+            tx.follow_edge();
             if focus {
                 host.suggest_mut().search.focused = false;
                 if host.auto_focus_composer(tx) {
@@ -331,7 +333,7 @@ fn directory_argument(text: &str, commands: &[String]) -> Option<(String, String
 /// (`onKeyDown`); then PageUp and PageDown, which the lists don't page, stay with them.
 pub fn suggest_key(host: &mut dyn SuggestionsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let open = host.suggest().state.is_open();
-    let key = keys(ev);
+    let key = keys(ev, tx);
     if !open && !matches!(key, machine::Key::Escape | machine::Key::Backspace | machine::Key::Cancel) {
         return false;
     }
@@ -366,7 +368,11 @@ pub fn history_key(host: &mut dyn SuggestionsHost, ev: &KeyEvent, tx: &mut Tx) -
         let composer = host.composer();
         (composer.text.len(), composer.focus, Saved { entry: Entry::of(composer), caret: composer.focus })
     };
-    suggest(host, Event::HistoryStep { up, len, caret, entries, draft }, tx)
+    let stepped = suggest(host, Event::HistoryStep { up, len, caret, entries, draft }, tx);
+    if stepped {
+        tx.follow_edge();
+    }
+    stepped
 }
 
 /// Shift+↑: the history list over an empty draft, its newest entry previewed.
@@ -459,13 +465,13 @@ pub fn poll_suggestions(host: &mut dyn SuggestionsHost, tx: &mut Tx) -> bool {
 }
 
 /// How the machine tells a key apart (`key.down`): Ctrl+N and Ctrl+P step as the arrows do.
-fn keys(ev: &KeyEvent) -> machine::Key {
+fn keys(ev: &KeyEvent, tx: &Tx) -> machine::Key {
     use machine::Key as K;
-    if let Some(step) = session_view::popover::nav_step(ev, true) {
+    if let Some(step) = session_view::popover::nav_step_tx(ev, true, tx) {
         return K::Step(step);
     }
     // `prompt.stop`'s other keys (^G) cancel the list; its Escape stays Escape.
-    if ev.key != Key::Escape && opencode_ui::keymap::Bind::Stop.matches(ev) {
+    if ev.key != Key::Escape && opencode_ui::keymap::Bind::Stop.matches_tx(ev, tx) {
         return K::Cancel;
     }
     match &ev.key {

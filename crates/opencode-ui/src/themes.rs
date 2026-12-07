@@ -34,6 +34,11 @@ enum Tokens {
 }
 
 impl Info {
+    /// Looks up raw hex token `key` for `dark` mode (used for plugin theme swatches).
+    pub fn token(&self, dark: bool, key: &str) -> Option<&str> {
+        self.tokens()[usize::from(dark)].get(key).and_then(Value::as_str)
+    }
+
     fn tokens(&self) -> &[Map<String, Value>; 2] {
         match &self.tokens {
             Tokens::Given(tokens) => tokens,
@@ -136,6 +141,12 @@ pub type PluginThemeEntry = (String, String, [Map<String, Value>; 2]);
 /// removing any whose plugin was disabled, unloaded, or withdrew its contribution. Moves
 /// [`generation`] only when the resolved set changes.
 pub fn sync_plugin_themes(entries: Vec<PluginThemeEntry>) {
+    if entries.is_empty() {
+        let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|list| !list.iter().any(|t| t.plugin_owned)) {
+            return;
+        }
+    }
     let resolved: Vec<PluginThemeEntry> = entries
         .into_iter()
         .map(|(id, name, tokens)| (id, name, overlay_tokens(tokens)))

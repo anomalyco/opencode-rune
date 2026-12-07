@@ -9,19 +9,24 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+mod cache;
 pub mod jobs;
 pub mod reply;
 pub mod shells;
 
+pub use cache::running_subagents;
+
 use std::collections::HashSet;
 
-use opencode_kit::model::{self, Message, Part, SessionInfo, Transcript};
-use rune::{El, KeyEvent, Tx, col, row, text};
+use opencode_kit::model::{SessionInfo, Transcript};
+use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, row, text};
 use rune_knobs::{Knob, Knobs};
 use session_view::focus::FocusExt;
+use session_view::inline::InlineSwap;
 use session_view::odometer::odometer;
 use session_view::palette::{Elevate as _, Pal};
-use session_view::style::{INSTANT, UI, UI_MED, activity_ring_sized};
+use session_view::roll::SLIDE;
+use session_view::style::{INSTANT, UI, activity_ring_sized};
 
 pub use session_view::knobs::CAPSULE_RADIUS;
 pub use session_view::subagent_card::{elapsed, run_time};
@@ -75,10 +80,32 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn transcripts_version(&self) -> Option<u64> {
         None
     }
+    /// Monotonic version of `session`'s own transcript, used to memoize followable shell calls
+    /// across interleaved subagent/background streams.
+    fn transcript_version(&self, _session: &str) -> Option<u64> {
+        self.transcripts_version()
+    }
     /// Session `session`'s first message that may have changed since version `since` of
     /// [`Self::transcripts_version`], when only a streamed reply's writes came between; `None`
     /// when anything else may have changed it.
     fn transcript_changed_from(&self, _session: &str, _since: u64) -> Option<usize> {
+        None
+    }
+    /// Unique `(shells_cell, running_cell, sessions_cell)` identity disambiguating thread-local
+    /// caches across multiple host windows sharing `ServerData`.
+    fn host_cache_id(&self) -> (u32, u32, u32) {
+        (0, 0, 0)
+    }
+    /// Monotonic version of `shells()` when tracked by the host.
+    fn shells_version(&self) -> Option<u64> {
+        None
+    }
+    /// Monotonic version of `running_sessions()` when tracked by the host.
+    fn running_sessions_version(&self) -> Option<u64> {
+        None
+    }
+    /// Monotonic version of `sessions()` when tracked by the host.
+    fn session_infos_version(&self) -> Option<u64> {
         None
     }
     /// Set of currently running session IDs.
@@ -138,6 +165,10 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     /// Schedules a background shell/subagent server request (or executes inline when
     /// `sync_if_headless` is true in headless mode).
     fn spawn_shell_request(&mut self, job: SubagentJob);
+    /// Reconciles active sessions and background jobs with the server after a subagent stop
+    /// settles, clearing stale entries if the server already settled them or an SSE event was
+    /// missed.
+    fn reconcile_subagent_stop(&mut self) {}
 
     /// Identifies the currently active server so per-server job trackers and `Unsupported` flags
     /// stay isolated across server switches.
@@ -170,59 +201,16 @@ pub fn subtree_running(host: &dyn SubagentsHost, id: &str) -> bool {
     host.running_sessions().iter().any(|r| descends(host, r, id))
 }
 
-/// The clock running times count to: the host clock's last whole second.
+/// Subscribe the status bar's region to whole seconds, even while a tool emits no events.
+/// The visible-run poll in `timeline-extras::agent_rows` owns the existing 1 Hz wake.
 pub fn run_clock(host: &dyn SubagentsHost) -> i64 {
-    host.now_ms().div_euclid(1000) * 1000
+    host.now_second_ms()
 }
 
 /// The open activity panel's elapsed-time clock, backed by the host's dedicated clock slot so
 /// ticking never dirties [`Shells`] or the timeline (`ours.md` §3.2).
 pub(crate) fn panel_clock(host: &dyn SubagentsHost) -> i64 {
     host.activity_clock_sec() * 1000
-}
-
-/// The sessions running below `id`, and idle descendants whose tree still runs a background job,
-/// oldest first, named and dated by their latest call in `id`'s transcript when there is one
-/// (`requests/background.ts`'s `subagents`, anomalyco/opencode#64790, #64951).
-pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
-    let mut below: Vec<&str> = host.running_sessions().iter().map(String::as_str).collect();
-    below.extend(jobs::running(host).flat_map(|j| ancestors(host, j.owner()).take(32)));
-    below.sort_unstable();
-    below.dedup();
-    below.retain(|r| *r != id && descends(host, r, id));
-    if below.is_empty() {
-        return Vec::new();
-    }
-    let mut calls: Vec<(&str, &str, &str, Option<i64>)> = Vec::new();
-    for m in host.transcript(id).map_or(&[][..], |t| &t.messages[..]) {
-        let Message::Assistant(a) = m else { continue };
-        for p in &a.parts {
-            if let Part::Tool { name, title, input, metadata, .. } = p
-                && matches!(name.as_str(), "task" | "subagent")
-                && let Some(child) = model::subagent_session(input, metadata)
-            {
-                let agent = input["agent"].as_str().or(input["subagent_type"].as_str()).unwrap_or("");
-                calls.push((child, title, agent, model::tool_ran(metadata)));
-            }
-        }
-    }
-    let mut out: Vec<Running> = below
-        .into_iter()
-        .map(|r| {
-            let info = host.session_info(r);
-            let call = calls.iter().rev().find(|c| c.0 == r);
-            let agent = call.map(|c| c.2).filter(|a| !a.is_empty()).or(info.map(|i| i.agent.as_str())).unwrap_or("");
-            let label = call
-                .map(|c| c.1.to_owned())
-                .filter(|l| !l.is_empty())
-                .or(info.map(|i| i.title.clone()))
-                .unwrap_or_else(|| r.to_owned());
-            let started = if info.is_some_and(|i| i.created > 0) { host.run_started(r, call.and_then(|c| c.3)) } else { 0 };
-            Running { session: r.to_owned(), agent: agent.to_owned(), label, started }
-        })
-        .collect();
-    out.sort_by(|a, b| (a.started, &a.session).cmp(&(b.started, &b.session)));
-    out
 }
 
 /// Closes the activity menu and opens a subagent's session from its parent's timeline.
@@ -286,26 +274,125 @@ pub fn capsule<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Optio
 
 /// The capsule's counts: running subagents, background scripts, and background shells with the
 /// one its list shows.
-fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
-    (
-        running_subagents(host, id).len(),
-        jobs::scripts(host, id).len(),
-        shells::running_for(host, id).len() + usize::from(shells::held(host)),
-    )
+pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
+    let subs = running_subagents(host, id);
+    let scr = jobs::scripts(host, id);
+    let sh = shells::running_for(host, id);
+    let extra = if host.active_session_id() == Some(id) {
+        usize::from(shells::held_for(host, &subs, &scr, &sh))
+    } else {
+        usize::from(shells::held(host))
+    };
+    (subs.len(), scr.len(), sh.len() + extra)
+}
+
+struct CapsuleStyle<'a> {
+    p: &'a Pal,
+    id: &'a str,
+    seen: bool,
+    reduced: bool,
+}
+
+fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, trailing_sep: Option<&str>, is_trailing: bool) -> El {
+    let (p, id, seen, reduced) = (st.p, st.id, st.seen, st.reduced);
+    let num_end = label.find(char::is_whitespace).unwrap_or(label.len());
+    let num_str = &label[..num_end];
+    let (count_el, noun_str) = if num_str.parse::<usize>().is_ok() {
+        let num = if reduced {
+            text(num_str.to_owned()).key("n").font(UI.features("'tnum' 1")).color(p.text)
+        } else {
+            odometer(format!("chip-{key}-{id}"), num_str.to_owned(), n as f64, UI, p.text)
+        };
+        (Some(num), &label[num_end..])
+    } else {
+        (None, label)
+    };
+
+    let mut grp = row().key(format!("chip-grp-{key}")).gap(0.0).center_y();
+    if !reduced {
+        grp = grp.animate_layout().animated_changes().motion(SLIDE);
+    }
+    if let Some(num) = count_el {
+        grp = grp.child(num);
+    }
+    if !noun_str.is_empty() {
+        grp = grp.child(
+            InlineSwap::new(format!("chip-word-{key}-{id}"), noun_str, UI, p.text)
+                .extend(true)
+                .reduced(reduced)
+                .build(),
+        );
+    }
+    if let Some(sep) = trailing_sep {
+        let mut sep_el = text(sep.to_owned()).key("sep").px(8.0).font(UI).color(p.faint);
+        if seen {
+            sep_el = if reduced {
+                sep_el.transition(Transition::opacity())
+            } else {
+                sep_el.transition(
+                    Transition::opacity()
+                        .springs(SpringPair::new(SLIDE, SLIDE))
+                        .hold_layout(),
+                )
+            };
+        }
+        grp = grp.child(sep_el);
+    }
+    if seen {
+        if reduced {
+            grp = grp.transition(Transition::opacity());
+        } else {
+            // Trailing groups fade cleanly behind the pill's clipped right edge on both add and
+            // remove; front/middle groups use a tight 8 pt leading wipe while gliding.
+            let fade = Effect { opacity: 0.0, ..Effect::IDENTITY };
+            let wipe = Effect {
+                reveal: Some(Reveal { edge: Edge::Leading, feather: 8.0 }),
+                ..Effect::IDENTITY
+            };
+            let effect = if is_trailing { fade } else { wipe };
+            grp = grp.transition(
+                Transition { insertion: effect, removal: effect, ..Transition::identity() }
+                    .springs(SpringPair::new(SLIDE, SLIDE))
+                    .hold_layout(),
+            );
+        }
+    }
+    grp
 }
 
 fn build_capsule_shell(host: &dyn SubagentsHost, p: &Pal, id: &str, subs: usize, scr: usize, sh: usize) -> El {
+    let reduced = host.reduced_motion();
+    let seen = host.shells().capsule_seen(id);
     let summary = activity::summary(subs, scr, sh);
     // Leading glyph sits 8 in and 6 from the words, which keep their own 8 apart
     // (`composer-lane.css:62-66`, `session-activity-summary`'s `gap-2`).
-    let chip = chip(host, p, "activity-chip", summary.label, host.shells().activity.is_open()).pl(8.0).gap(6.0).child(activity_ring_sized(p, 16.0));
-    let mut words = row().key("chip-summary").gap(8.0).center_y();
-    let groups = [("count", summary.subagents, subs), ("scripts", summary.scripts, scr), ("shells", summary.shells, sh)];
-    for (i, (key, label, n)) in groups.into_iter().filter(|g| g.2 > 0).enumerate() {
-        if i > 0 {
-            words = words.child(text(summary.between.clone()).key(format!("chip-between-{key}")).font(UI).color(p.faint));
-        }
-        words = words.child(odometer(format!("chip-{key}-{id}"), label, n as f64, UI, p.text));
+    let mut chip = chip(host, p, "activity-chip", summary.label, host.shells().activity.is_open())
+        .pl(8.0)
+        .gap(6.0)
+        .child(activity_ring_sized(p, 16.0));
+    if !reduced {
+        chip = chip.animate_layout().animated_changes().motion(SLIDE);
+    }
+    // Clip words at the capsule's animated inner width (full chip height so the odometer's
+    // vertical roll is never cut) while keeping the outer chip's raised box_shadow unclipped.
+    let mut words = row().key("chip-summary").h(session_view::jump::chip_height()).gap(0.0).center_y().clip_soft(0.0);
+    if !reduced {
+        words = words.animate_layout().animated_changes().motion(SLIDE);
+    }
+    let active: Vec<(&str, &str, usize)> = [
+        ("count", summary.subagents.as_str(), subs),
+        ("scripts", summary.scripts.as_str(), scr),
+        ("shells", summary.shells.as_str(), sh),
+    ]
+    .into_iter()
+    .filter(|g| g.2 > 0)
+    .collect();
+    let style = CapsuleStyle { p, id, seen, reduced };
+    let len = active.len();
+    for (i, (key, label, n)) in active.into_iter().enumerate() {
+        let sep = (i + 1 < len).then_some(summary.between.as_str());
+        let is_trailing = i > 0 && i + 1 == len;
+        words = words.child(capsule_group(&style, key, label, n, sep, is_trailing));
     }
     chip.child(words)
 }
@@ -352,13 +439,15 @@ pub fn chip_with_knobs(knobs: &Knobs, p: &Pal, key: &str, label: String, open: b
 }
 
 /// The capsule's list (`session-activity-panel`): a floating menu above the capsule, start
-/// edges aligned, one 28pt row per running subagent with the spinner, the agent in medium, its
-/// task in muted text and the run time in 11pt at the end, then one per background shell with
-/// the console mark and its command across the agent and task columns. Agents and run times
-/// line up in columns; the task takes the rest and fades out where it's cut once the menu
-/// reaches 360pt. Hovering a row swaps its run time for a stop button. Past 270pt the rows
-/// scroll inside the menu, fading only where rows hide under its edge, and nothing draws
-/// outside it. A shell's row opens its own panel in place (`shells_view::panel`).
+/// edges aligned, one 28pt row per running subagent with the spinner, a named agent's badge
+/// (none for the default `general`), its task in muted text and its own run time in 11pt right
+/// after it, then one per background shell with the console mark and its command. The task
+/// fades out where it's cut once the menu reaches [`PANEL_W`], the width a shell's panel opens
+/// at, so a list with shells in it opens at that width and drilling in doesn't jump. Hovering a
+/// row swaps its run time for a Stop pill that asks once more before it stops anything
+/// (`shells_view::end`). Past 270pt the rows scroll inside the menu, fading only where rows hide
+/// under its edge, and nothing draws outside it. Its corners are concentric with the rows'
+/// (`PANEL_PAD` + `ROW_RADIUS`), the lit row on `row_active` as every popover's is.
 pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> {
     if !host.shells().activity.is_open() {
         return None;
@@ -374,9 +463,9 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         let (visible, hover, stop_key) = (child.clone(), child.clone(), child.clone());
         let name = subagent_name(it);
         let ms = (it.started > 0).then(|| clock - it.started);
-        let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms, layout.time_w);
+        let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms);
         list = list.child(
-            build_subagent_row_shell(p, it, name, layout.agent_w, end_el)
+            build_subagent_row_shell(p, it, name, end_el)
                 .on_visible(move |s: &mut H, on, tx: &mut Tx| prefetch_on_visible(s, &visible, on, tx))
                 .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| prefetch_on_hover(s, &hover, inside, tx))
                 .on_press_tx(move |s: &mut H, tx: &mut Tx| open_child_instant(s, &parent, &child, &title, &agent, tx))
@@ -384,27 +473,24 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         );
     }
     for sc in &layout.scripts {
-        list = list.child(shells_view::script_row(host, p, sc, layout.span, layout.time_w));
+        list = list.child(shells_view::script_row(host, p, sc));
     }
     for sh in &layout.shell_items {
-        list = list.child(shells_view::row_of(host, p, sh, layout.span, layout.time_w));
+        list = list.child(shells_view::row_of(host, p, sh));
     }
     // `MenuScroll` (`activity-chips.tsx:214`). What it holds comes in with the list, not on fades
     // of its own.
     let rows = session_view::scroller::scroller("activity-scroll")
         .bar(session_view::scroller::Bar::MenuScroll)
         .build::<H>(p, col().w_full().h(layout.h).scroll_edge_fade(12.0).scroll_margin(PANEL_PAD).instant_changes(), list);
-    Some(build_panel_frame(host.knobs(), p, layout.natural, layout.label, rows).on_press(|_: &mut H| {}))
+    Some(build_panel_frame(host.knobs(), p, layout.width, layout.label, rows).on_press(|_: &mut H| {}))
 }
 
 struct PanelLayout {
     items: Vec<Running>,
     scripts: Vec<jobs::Script>,
     shell_items: Vec<Shell>,
-    agent_w: f32,
-    time_w: f32,
-    span: f32,
-    natural: f32,
+    width: f32,
     h: f32,
     label: String,
 }
@@ -417,58 +503,68 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
         return None;
     }
     let clock = panel_clock(host);
-    let time_at = |started: i64| if started > 0 { elapsed(clock - started) } else { String::new() };
-    let width = |t: &str, style| rune::text::measure(t, &[], style, None).0;
-    let agent_w = items.iter().map(|it| width(&subagent_name(it), UI_MED)).fold(0.0, f32::max);
-    let times = items.iter().map(|it| it.started).chain(scripts.iter().map(|sc| sc.started)).chain(shell_items.iter().map(|sh| sh.started));
-    let time_w = time_column(times.map(time_at), &width);
-    let label_w = items.iter().map(|it| width(&it.label, UI)).fold(0.0, f32::max);
-    // A script's or shell's command spans the agent and task columns and the gap between them.
+    // Parley shapes an empty string as a synthetic space for caret metrics (`full_width()` > 0),
+    // so an unguarded `measure("")` would count a ghost badge and gap.
+    let width = |t: &str, style| if t.is_empty() { 0.0 } else { rune::text::measure(t, &[], style, None).0 };
+    // A named agent's badge and its gap, then the task: each row's own, with no shared column.
+    let task_w = |it: &Running| {
+        let name = subagent_name(it);
+        let badge = if name.is_empty() { 0.0 } else { shells_view::badge_w(&name) + 6.0 };
+        badge + width(&it.label, UI)
+    };
+    let label_w = items.iter().map(task_w).fold(0.0, f32::max);
     let commands = scripts.iter().map(|sc| sc.label.as_str()).chain(shell_items.iter().map(|sh| sh.command.as_str()));
     let command_w = commands.map(|c| width(&shells_view::one_line(c), shells_view::COMMAND)).fold(0.0, f32::max);
-    let span = (agent_w + 6.0 + label_w).max(command_w);
-    // Panel inset 4 + hairline 0.5, row inset 4, then the mark, agent and task (or command) and
-    // time, 6 apart, with 8 more before the time (`activity-chips.css:9-64`).
-    let natural = 2.0 * (PANEL_PAD + 0.5 + 4.0) + 16.0 + 6.0 + span + 14.0 + time_w + if session_view::style::hover_none() { 46.0 } else { 0.0 };
+    let span = label_w.max(command_w);
+    let starts = items.iter().map(|it| it.started).chain(scripts.iter().map(|sc| sc.started)).chain(shell_items.iter().map(|sh| sh.started));
+    let end_w = starts.map(|started| shells_view::end_w((started > 0).then(|| clock - started))).fold(0.0, f32::max);
+    // Panel inset 4 + hairline 0.5, row inset 4, then the mark, the task (or command) and the
+    // row's end, 6 apart.
+    let natural = 2.0 * (PANEL_PAD + 0.5 + 4.0) + 16.0 + 6.0 + span + 6.0 + end_w + if session_view::style::hover_none() { 46.0 } else { 0.0 };
+    // A list with shells opens as wide as a shell's panel, so drilling into one doesn't jump.
+    let width = if shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil() } else { PANEL_W };
     let n = items.len() + scripts.len() + shell_items.len();
     let h = (n as f32 * panel_row() + 2.0 * PANEL_PAD).min(PANEL_MAX_H);
     let label = activity::summary(items.len(), scripts.len(), shell_items.len()).label;
-    Some(PanelLayout { items, scripts, shell_items, agent_w, time_w, span, natural, h, label })
+    Some(PanelLayout { items, scripts, shell_items, width, h, label })
 }
 
+/// The agent's name in its column: none for the default `general` agent (`events::agent_name`).
 fn subagent_name(it: &Running) -> String {
-    if it.agent.is_empty() { opencode_i18n::t!("ui.tool.agent.default").to_owned() } else { model::capitalize(&it.agent) }
+    session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default()
 }
 
-fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, agent_w: f32, end_el: El) -> El {
+fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, end_el: El) -> El {
     row()
         .key(format!("sub-{}", it.session))
         .role("menuitem")
-        .label(format!("{name} {}", it.label))
+        .label(if name.is_empty() { it.label.clone() } else { format!("{name} {}", it.label) })
         .w_full()
         .h(panel_row())
         .px(4.0)
         .gap(6.0)
         .center_y()
-        .radius(4.0)
+        .radius(ROW_RADIUS)
         .focus_default(p)
-        .hover(p.hover)
+        .hover(p.row_active)
         .hover_motion(INSTANT, INSTANT)
         .hover_group_focus()
         .child(activity_ring_sized(p, 16.0))
-        .child(text(name).font(UI_MED).color(p.text).w(agent_w))
-        .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        // A `general` row's task sits right after the spinner; a named agent's compact badge comes
+        // before its task.
+        .children((!name.is_empty()).then(|| session_view::popover::badge(p, &name).key("agent")))
+        .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0))
         .child(end_el)
 }
 
-fn build_panel_frame(knobs: &Knobs, p: &Pal, natural: f32, label: String, rows: El) -> El {
+fn build_panel_frame(knobs: &Knobs, p: &Pal, width: f32, label: String, rows: El) -> El {
     col()
         .key("activity-panel")
         .role("menu")
         .label(label)
         .above("activity-chip", 8.0)
-        .w(natural.clamp(240.0, 360.0).ceil())
-        .radius(10.0)
+        .w(width)
+        .radius(PANEL_RADIUS)
         .fill(p.layer1)
         .elevate(p.floating)
         .clip_soft(0.0)
@@ -497,15 +593,14 @@ fn open_child_instant(host: &mut dyn SubagentsHost, parent: &str, child: &str, t
     open_child(host, parent, child, title, agent, tx);
 }
 
-/// The run-time column's width: the longest time shown, its figures tabular so ticking moves
-/// nothing until a time gains a unit, as Desktop's grid column is as wide as its longest run
-/// time (`activity-chips.css:77-91`); at least the stop button that swaps in for it.
-fn time_column(times: impl Iterator<Item = String>, width: &impl Fn(&str, rune::TextStyle) -> f32) -> f32 {
-    let widest = |t: &str| width(&t.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>(), ELAPSED);
-    times.map(|t| widest(&t)).fold(20.0, f32::max)
-}
-
 pub(crate) const PANEL_PAD: f32 = 4.0;
+/// A row's corners inside the list's 4 pt inset.
+pub(crate) const ROW_RADIUS: f32 = 4.0;
+/// The list's corners: concentric with its rows' (`popover::Look::radius`).
+pub(crate) const PANEL_RADIUS: f32 = PANEL_PAD + ROW_RADIUS;
+/// The list's width bounds; a shell's panel opens at the widest, so drilling in never jumps.
+const PANEL_MIN_W: f32 = 240.0;
+pub(crate) const PANEL_W: f32 = 420.0;
 pub(crate) fn panel_row() -> f32 {
     if session_view::style::hover_none() { 44.0 } else { 28.0 }
 }

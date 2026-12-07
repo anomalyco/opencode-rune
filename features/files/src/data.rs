@@ -51,10 +51,22 @@ fn skill_file(path: &str) -> Option<&str> {
     path.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("skill://")).map(|_| &path[8..])
 }
 
-/// Whether `path` is no file of the session's folder: one outside it by its absolute path, or a
-/// skill's virtual file. Such a file is in no tree, is not watched and opens in no app.
+/// A file on one of the server's machines (`lnx:/home/kit/out.mp4`, `opencode_kit::machine_path`),
+/// read through the server's machine routes.
+pub fn is_machine_file(path: &str) -> bool {
+    opencode_kit::machine_path::is_machine_path(path)
+}
+
+/// A file in no folder this client can show or open: a skill's virtual file, or a machine's.
+pub fn is_virtual(path: &str) -> bool {
+    is_virtual_skill(path) || is_machine_file(path)
+}
+
+/// Whether `path` is no file of the session's folder: one outside it by its absolute path, a
+/// skill's virtual file or a machine's. Such a file is in no tree, is not watched and opens in
+/// no app.
 pub fn is_outside(path: &str) -> bool {
-    is_virtual_skill(path) || opencode_kit::path::is_absolute(path)
+    is_virtual(path) || opencode_kit::path::is_absolute(path)
 }
 
 /// A skill's virtual file (`readBuiltin`, `model.tsx:257-269`, anomalyco/opencode#66201):
@@ -91,6 +103,13 @@ fn fetch_skill_file(server: &Server, directory: &str, path: &str) -> FilePayload
 pub fn fetch_live_file_payload(server: &Server, directory: &str, path: &str) -> FilePayload {
     if is_virtual_skill(path) {
         return fetch_skill_file(server, directory, path);
+    }
+    if is_machine_file(path) {
+        return match server.machine_file(path) {
+            Ok(bytes) => payload(path, bytes),
+            Err(e) if e.status() == Some(404) => FilePayload::Missing,
+            Err(e) => FilePayload::Failed(e),
+        };
     }
     // A file outside the session's folder is read with its own folder as the Location and its
     // name as the path, as Desktop reads it (`/api/fs/read/todo.md?location[directory]=<folder>`).
@@ -134,12 +153,9 @@ fn payload(path: &str, bytes: Vec<u8>) -> FilePayload {
 }
 
 /// Lists direct children of `rel_dir` (`""` for workspace root) via `/api/fs/list`.
-pub fn fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Vec<(String, bool)> {
-    try_fetch_live_dir(server, directory, rel_dir).unwrap_or_default()
-}
-
-/// `fetch_live_dir`, `None` when the server didn't list it (so nothing is taken as gone).
-pub fn try_fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option<Vec<(String, bool)>> {
+/// Returns `None` when the server/network request fails or returns an invalid payload,
+/// distinguishing a failed ask from a legitimately empty directory (`Some(vec![])`).
+pub fn fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option<Vec<(String, bool)>> {
     let mut url = format!(
         "/api/fs/list?location%5Bdirectory%5D={}",
         percent_encode(directory)
@@ -161,6 +177,11 @@ pub fn try_fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Op
             })
             .collect(),
     )
+}
+
+/// Alias for [`fetch_live_dir`]: `None` when the server didn't list it.
+pub fn try_fetch_live_dir(server: &Server, directory: &str, rel_dir: &str) -> Option<Vec<(String, bool)>> {
+    fetch_live_dir(server, directory, rel_dir)
 }
 
 /// Searches workspace files via `/api/fs/find`, at most `limit` of them.

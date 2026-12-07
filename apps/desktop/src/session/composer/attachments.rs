@@ -115,6 +115,8 @@ fn agent_shown(s: &App) -> bool {
 
 /// Live Shift key state for `Shift+Click` on the composer's Send button.
 pub(crate) static SHIFT_HELD: opencode_kernel::Slot<bool> = opencode_kernel::Slot::new();
+/// Live bare-Alt key state for `Alt+Click` to `@`-mention composer attachments (`opencode#68157`).
+pub(crate) static ALT_HELD: opencode_kernel::Slot<bool> = opencode_kernel::Slot::new();
 
 /// Kernel feature registration for composer attachments, dropzone, slash commands, and suggestions.
 pub struct ComposerInputFeature;
@@ -126,6 +128,7 @@ impl Feature<App> for ComposerInputFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&SHIFT_HELD);
+        builder.register_slot(&ALT_HELD);
         // The composer's commands, after the session's, as Desktop registers them (`composer/commands.tsx:111-161`,
         // mounted after `use-session-commands.tsx`): a palette query lists them in that order.
         builder.add_command(
@@ -150,20 +153,6 @@ impl Feature<App> for ComposerInputFeature {
             .describe(opencode_i18n::key!("command.model.variant.cycle.description"))
             .bind_id(Bind::Variant.id())
             .when(|s| s.has_composer() && s.has_effort()),
-        );
-        // Only for a model that has other speeds, so nothing about speeds shows for the rest
-        // (`composer/commands.tsx`, opencode#65749). It has no key until Settings gives it one.
-        builder.add_command(
-            CommandEntry::<App>::from_key(
-                session_view::pickers::speed::CYCLE_COMMAND,
-                opencode_i18n::key!("command.model.speed.cycle"),
-                crate::commands::order::SPEED,
-                |s, tx| s.cycle_picker(Kind::Speed, false, tx),
-            )
-            .describe(opencode_i18n::key!("command.model.speed.cycle.description"))
-            .slash("speed")
-            .section("models")
-            .when(|s| s.has_composer() && s.has_speeds()),
         );
         // Offered while the agent shows, as Desktop's `disabled: !local.agent.visible()` (`composer/commands.tsx:145-161`).
         builder.add_command(
@@ -315,6 +304,8 @@ impl Feature<App> for ComposerInputFeature {
             .register_slot(&crate::prompt_history::PROMPTS)
             .register_slot(&crate::suggestions::SUGGEST)
             .register_slot(&crate::add_menu::ADD_MENU);
+        #[cfg(target_os = "windows")]
+        builder.register_slot(&crate::session::composer::win_clipboard::PENDING);
         builder.add_setup("composer_input.attach_waker", |s, waker| s.composer_ext.attach.set_waker(waker));
         builder.add_setup("composer_input.slash_waker", |s, waker| s.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.set_waker(waker));
         builder.schedule(
@@ -344,12 +335,19 @@ impl Feature<App> for ComposerInputFeature {
             .schedule(
                 crate::tick::stage::DERIVE_COMPOSER,
                 "composer_input.uploads",
-                |s, _, tx| s.poll_uploads(tx),
+                |s, _, tx| {
+                    let mut changed = s.poll_uploads(tx);
+                    #[cfg(target_os = "windows")]
+                    {
+                        changed |= crate::session::composer::win_clipboard::poll(s, tx);
+                    }
+                    changed
+                },
             )
             .after("session_menu.poll_delete");
         builder.schedule(crate::tick::stage::REACT_PANELS, "composer_input.attach", |s, _, _| {
             if s.composer_ext.attach.poll() {
-                rune::Tracked::touch(&s.composer_ext.attach);
+                rune::Tracked::touch(&s.composer_ext.attach.store);
                 true
             } else {
                 false

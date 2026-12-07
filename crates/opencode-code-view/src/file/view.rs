@@ -80,12 +80,24 @@ impl<S: 'static> CodeViewer<S> {
 
         let count = st.line_count();
         let key_get = self.get.clone();
-        let inner = Rc::new(Inner { look, pal: *p, v: self });
         // Pierre's file starts at its first line (`--diffs-gap-block: 0`, session-ui
         // `pierre/index.ts:329`), and Desktop's file tab leaves 160 px of the panel under the last
         // (`gui-plugins/src/file/view.tsx:480`, `pb-40`).
         let bar = crate::scroll_bar(p);
-        let pad_r = crate::scroll_gutter(&bar, &scroll_key, &format!("{scroll_key}/rows"));
+        let rows_key = format!("{scroll_key}/rows");
+        let pad_r = crate::scroll_gutter(&bar, &scroll_key, &rows_key);
+        let content_w = if wrap { 0.0 } else { content_width(&look, st) };
+        let vw = st.view_width();
+        let avail_w = (vw - pad_r).max(0.0);
+        // Only attach `sticky_left(0.0)` to every visible gutter when horizontal scrolling can
+        // actually occur; omitting it when content fits keeps visible lines `PaintKeep`-reusable.
+        let sticky_x = !wrap && (
+            vw <= 0.0
+                || content_w > avail_w - 0.5
+                || rune::memo::layout_with(&rows_key, move |r| r[2] > vw + 0.5).unwrap_or(true)
+                || !(st.text().len() <= 65_536 && st.text().is_ascii())
+        );
+        let inner = Rc::new(Inner { look, pal: *p, v: self, sticky_x });
         let mut list = col()
             .key("rows")
             .w_full()
@@ -96,7 +108,7 @@ impl<S: 'static> CodeViewer<S> {
             .role("list")
             .label_static(opencode_i18n::t!("rune.file.contents"));
         if !wrap {
-            list = list.min_w(content_width(&inner.look, st).max(st.view_width()));
+            list = list.min_w(content_w.max(vw));
         }
         if let Some(notes) = inner.v.notes.clone() {
             let get = inner.v.get.clone();
@@ -111,9 +123,10 @@ impl<S: 'static> CodeViewer<S> {
                 move |s: &S, b| key_get(s).band_key(b),
                 move |s: &S, b| build_inner.band(s, b),
             )
-            .virtual_rows_version(0u32);
+            .virtual_rows_version(sticky_x);
 
-        let root = wrap_scroll(root_key, scroll_key, wrap, p, bar, list);
+        let gutter_w = if wrap { 0.0 } else { inner.look.number_w(st.digits()) };
+        let root = wrap_scroll(root_key, scroll_key, wrap, gutter_w, p, bar, list);
         match inner.v.notes.clone() {
             Some(notes) => root.on_pointer_move_local(move |s: &mut S, _, tx: &mut Tx| notes.pointer_moved(s, tx)),
             None => root,
@@ -182,14 +195,22 @@ fn content_width(look: &CodeLook, st: &CodeDocState) -> f32 {
     look.number_w(st.digits()) + (st.columns() + 2) as f32 * look.adv
 }
 
-fn wrap_scroll(root_key: String, scroll_key: String, wrap: bool, p: &Pal, bar: rune_kit::ScrollBarStyle, list: El) -> El {
+fn wrap_scroll(root_key: String, scroll_key: String, wrap: bool, gutter_w: f32, p: &Pal, bar: rune_kit::ScrollBarStyle, list: El) -> El {
     let scroll = col()
         .key(scroll_key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false });
-    let scroll = if wrap { scroll } else { scroll.scroll_xy().scroll_edge_fade(EDGE_FADE) }.child(list).scroll_bar_styled(bar);
+    let scroll = if wrap {
+        scroll.child(list).scroll_bar_styled(bar)
+    } else {
+        scroll
+            .scroll_xy()
+            .scroll_edge_fade(EDGE_FADE)
+            .child(list)
+            .scroll_bars_xy_styled(bar, bar.horizontal().track_offset(gutter_w, 0.0))
+    };
     // The rows on `background-stronger`, the panel's own background under them.
     col().key(root_key).w_full().grow(1.0).min_h(0.0).fill(p.bg_base).child(scroll)
 }
@@ -201,7 +222,7 @@ fn row_matches_hash(st: &CodeDocState, n: u32) -> u64 {
     h.finish()
 }
 
-fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: Color) -> El {
+fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: Color, sticky_x: bool) -> El {
     // Pierre's number cell, as a diff's: 2ch in, at least 3ch, 1ch after
     // (`--opencode-diffs-number-inset`, session-ui `pierre/index.ts:270-272`).
     let mut gutter = row()
@@ -213,9 +234,13 @@ fn gutter_base(l: &CodeLook, st: &CodeDocState, n: u32, fill: Color, num_color: 
         .justify_end()
         .items_start()
         .child(text(n.to_string()).font(l.mono).color(num_color));
-    // Unwrapped, the numbers hold to the left edge over the code scrolling under them.
+    // Keep the opaque fill on all unwrapped gutters so row hover never flips across resize;
+    // only attach `sticky_left(0.0)` when horizontal scrolling can actually occur.
     if !st.wrap() {
-        gutter = gutter.fill(fill).sticky_left(0.0);
+        gutter = gutter.fill(fill);
+        if sticky_x {
+            gutter = gutter.sticky_left(0.0);
+        }
     }
     gutter
 }
@@ -245,6 +270,7 @@ struct Inner<S> {
     look: CodeLook,
     pal: Pal,
     v: CodeViewer<S>,
+    sticky_x: bool,
 }
 
 impl<S: 'static> Inner<S> {
@@ -331,6 +357,7 @@ impl<S: 'static> Inner<S> {
                 st.path(),
                 st.digits(),
                 st.wrap(),
+                self.sticky_x,
                 n,
                 hl_hash,
                 selected,
@@ -368,7 +395,7 @@ impl<S: 'static> Inner<S> {
         let num_color = if selected { l.selected_number } else { l.faint };
         let get_mut = self.v.get_mut.clone();
         let notes = self.v.notes.clone();
-        let gutter = gutter_base(l, st, n, fill, num_color).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+        let gutter = gutter_base(l, st, n, fill, num_color, self.sticky_x).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
             tx.instant();
             let st = get_mut(s);
             let before = st.selection();

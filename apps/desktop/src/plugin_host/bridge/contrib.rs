@@ -3,7 +3,7 @@
 //! state (MCP tools, which the MCP hub lists; code block actions, which markdown draws without
 //! the app) are mirrored by [`sync`] whenever contributions change.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,6 +24,20 @@ struct CodeAction {
 thread_local! {
     /// The plugins' code block actions, mirrored by `sync`.
     static CODE_ACTIONS: RefCell<Vec<CodeAction>> = const { RefCell::new(Vec::new()) };
+    /// Bumped strictly when plugin contributions or listed states change (`Add*`, `Withdraw`,
+    /// `adopt`, `stop`, `doze`, hot-reload) so `sync` skips unrelated `plugin_host::bump()` calls.
+    /// Starts at 1 so a new window's `synced` (0) runs an initial sync once booted.
+    static CONTRIB_EPOCH: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Marks plugin contributions dirty so the next poll mirrors code actions, themes, and MCP tools.
+pub fn bump() {
+    CONTRIB_EPOCH.set(CONTRIB_EPOCH.get().wrapping_add(1));
+}
+
+/// Current contribution epoch.
+pub fn epoch() -> u64 {
+    CONTRIB_EPOCH.get()
 }
 
 /// The plugins' MCP tools, mirrored by `sync`.
@@ -39,7 +53,12 @@ pub fn sync(app: &App) {
     if !app.plugins.boot.is_started() {
         return;
     }
-    let all: Vec<CodeAction> = app.plugins.listed().flat_map(|(_, p)| p.half.contribs.borrow().code_block_actions.iter().map(|c| CodeAction { key: c.key, label: c.spec.title.clone(), icon: resolve(&p.manifest.id, &c.spec.icon), languages: c.spec.languages.clone() }).collect::<Vec<_>>()).collect();
+    let mut all = Vec::new();
+    for (_, p) in app.plugins.listed() {
+        for c in &p.half.contribs.borrow().code_block_actions {
+            all.push(CodeAction { key: c.key, label: c.spec.title.clone(), icon: resolve(&p.manifest.id, &c.spec.icon), languages: c.spec.languages.clone() });
+        }
+    }
     CODE_ACTIONS.with(|a| *a.borrow_mut() = all);
     let mut plugin_themes = Vec::new();
     for (_, p) in app.plugins.listed() {
@@ -177,17 +196,19 @@ pub struct SearchEntry {
     pub keywords: String,
 }
 
-/// The settings search index plugins add: the running ones' settings rows, and every installed
-/// plugin's manifest entries (known without running it) that no running plugin registered itself.
+/// The settings search index plugins add: the running ones' settings rows, and manifest fallback
+/// entries for pages where the plugin has not published its own `settings_pages` entry list.
 pub fn settings_search(app: &App) -> Vec<SearchEntry> {
     let mut out: Vec<SearchEntry> = Vec::new();
     for lp in &app.plugins.list {
         let owner = lp.manifest.name.clone();
         let contribs = lp.half.contribs.borrow();
         out.extend(contribs.settings.iter().map(|c| SearchEntry { owner: owner.clone(), page: "plugins".to_owned(), id: c.spec.id.clone(), title: c.spec.title.clone(), description: c.spec.description.clone().unwrap_or_default(), keywords: c.spec.keywords.clone().unwrap_or_default() }));
+        let mut live_pages: Vec<String> = Vec::new();
         for sp in &contribs.settings_pages {
             let page = sp.spec.page.map(|p| p.as_str().to_owned()).unwrap_or_else(|| sp.key.to_owned());
             if let Some(entries) = &sp.spec.entries {
+                live_pages.push(page.clone());
                 for e in entries {
                     if !out.iter().any(|o| o.id == e.id) {
                         out.push(SearchEntry {
@@ -203,7 +224,7 @@ pub fn settings_search(app: &App) -> Vec<SearchEntry> {
             }
         }
         drop(contribs);
-        out.extend(lp.manifest.settings_search.iter().filter(|e| !out.iter().any(|o| o.id == e.id)).map(|e| SearchEntry { owner: owner.clone(), page: e.page.clone(), id: e.id.clone(), title: e.title.clone(), description: e.description.clone().unwrap_or_default(), keywords: e.keywords.clone().unwrap_or_default() }).collect::<Vec<_>>());
+        out.extend(lp.manifest.settings_search.iter().filter(|e| !live_pages.contains(&e.page) && !out.iter().any(|o| o.id == e.id)).map(|e| SearchEntry { owner: owner.clone(), page: e.page.clone(), id: e.id.clone(), title: e.title.clone(), description: e.description.clone().unwrap_or_default(), keywords: e.keywords.clone().unwrap_or_default() }).collect::<Vec<_>>());
     }
     out
 }

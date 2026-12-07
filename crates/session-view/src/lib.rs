@@ -9,7 +9,7 @@
 
 pub use opencode_runtime::detail;
 pub use opencode_ui::keymap::base as keymap;
-pub use opencode_ui::{dialog, focus, odometer, palette, scroller, sheet, themes};
+pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, roll, scroller, sheet, themes};
 
 pub mod activity;
 pub mod agent_start;
@@ -19,6 +19,7 @@ pub mod composer;
 pub mod copied;
 pub mod diagram;
 pub mod disclosure;
+pub mod experiments;
 pub mod dock;
 pub mod fixture;
 pub mod fold;
@@ -43,7 +44,6 @@ pub mod subagent_card;
 pub mod timeline;
 pub mod title;
 pub mod tools;
-pub mod traits;
 pub mod turn_diff;
 pub mod turn_errors;
 pub mod turns;
@@ -58,8 +58,6 @@ use opencode_kit::client::Request;
 use opencode_kit::model::{Inbox, InboxItem, ModelRef, ToolStatus, Transcript};
 use rune::{Cx, El, ScrollPos, SelectionChange, TextHighlight, Tx, Waker};
 use rune_knobs::Knobs;
-
-pub use traits::{TimelineActions, TimelineClock, TimelineStateAccess, TranscriptSource};
 
 /// Bundled per-window state for a host that embeds a session timeline.
 #[derive(Default)]
@@ -116,8 +114,19 @@ pub trait TimelineHost: Sized + 'static {
     fn display_hz(&self) -> Option<f64> {
         None
     }
+    /// Raw wall-clock snapshot, without a reactive subscription. Labels use the coarse clocks.
     fn now_ms(&self) -> i64 {
         0
+    }
+    /// Explicit non-subscribing read, also for hosts whose legacy `now_ms` still tracks reads.
+    fn now_ms_untracked(&self) -> i64 {
+        self.now_ms()
+    }
+    fn now_minute_ms(&self) -> i64 {
+        self.now_ms().div_euclid(60_000) * 60_000
+    }
+    fn now_second_ms(&self) -> i64 {
+        self.now_ms().div_euclid(1_000) * 1_000
     }
     fn reduced_motion(&self) -> bool {
         false
@@ -145,6 +154,11 @@ pub trait TimelineHost: Sized + 'static {
     /// span's messages are compared.
     fn transcript_changed_from(&self, _session: &str, _since: u64) -> Option<usize> {
         None
+    }
+    /// Stable identity of the host's active transcript store (e.g. a per-server `Tracked` cell id),
+    /// disambiguating thread-local session caches across servers that share a session id.
+    fn transcript_source_id(&self) -> u64 {
+        0
     }
     fn session_directory(&self, _session: &str) -> Option<&str> {
         None
@@ -338,11 +352,6 @@ pub trait TimelineHost: Sized + 'static {
     fn switch_model(&mut self, _tx: &mut Tx) {}
     /// Returns focus to the composer after a keyboard-triggered Jump to latest (`virtualizer.tsx:1171`).
     fn focus_composer(&mut self, _tx: &mut Tx) {}
-    /// A move from `previous` to `model` that changed the model's speed, not the model: the
-    /// speed it moved to, none for its standard one (`pickers::Pickers::speed_switch`).
-    fn model_speed_switch(&self, _model: &ModelRef, _previous: &ModelRef) -> Option<Option<String>> {
-        None
-    }
     fn model_name(&self, model: &ModelRef) -> String {
         if model.id.is_empty() {
             model.provider.clone()
@@ -475,6 +484,9 @@ pub trait TimelineHost: Sized + 'static {
     fn turn_tail_extra(&self, _p: &palette::Pal, _session: &str, _lane: bool) -> Option<El> {
         None
     }
+    fn turn_tail_extra_version(&self, _session: &str) -> u64 {
+        0
+    }
     /// Extra elements rendered beneath an assistant turn's footer (`session.message.footer`).
     fn message_footer(&self, _p: &palette::Pal, _info: &timeline::MessageFooterInfo<'_>) -> Vec<El> {
         Vec::new()
@@ -500,6 +512,11 @@ pub trait TimelineHost: Sized + 'static {
     /// The server's `full_codemode` flag (`GET /api/experimental/flag`, `opencode#66509`):
     /// gates script file diffs/counts and enables the flat execute layout.
     fn full_codemode(&self, _session: &str) -> bool {
+        false
+    }
+    /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
+    /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
+    fn flatten_code_mode(&self) -> bool {
         false
     }
     /// Settings › Preferences › Wrap code blocks (`general.wrapCodeBlocks`, anomalyco/opencode#64545).
@@ -589,7 +606,11 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
 /// (only those: `rune_kit::math::version`) swap from the code fallback to the rendered equation
 /// without waiting for user input.
 pub fn poll_math<S: TimelineHost>(s: &S) -> bool {
-    s.math_client().is_some_and(rune_kit::math::Client::changed)
+    let changed = s.math_client().is_some_and(rune_kit::math::Client::changed);
+    if changed {
+        timeline::note_math_changed();
+    }
+    changed
 }
 
 /// All ⌘⇧K knob groups owned by `session-view`.

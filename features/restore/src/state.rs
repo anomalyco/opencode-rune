@@ -1,6 +1,7 @@
 //! Pure restoration state, route/tab/notice DTOs, inbox disclosures, and organized-sidebar
 //! serialization for `opencode-feature-restore`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -159,13 +160,22 @@ impl Default for InboxUi {
 
 impl InboxUi {
     pub fn to_json(self) -> Value {
-        json!({
+        self.to_json_with_cutoffs(None)
+    }
+
+    pub fn to_json_with_cutoffs(self, cutoffs: Option<&BTreeMap<String, i64>>) -> Value {
+        let mut out = json!({
             "workingExpanded": self.working_expanded,
             "recentExpanded": self.recent_expanded,
             "archivedExpanded": self.archived_expanded,
             "workingPlacement": self.working_placement.name(),
             "homeAutomationsExpanded": self.home_automations,
-        })
+        });
+        if let (Some(map), Some(obj)) = (cutoffs, out.as_object_mut()) {
+            let entries: serde_json::Map<String, Value> = map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            obj.insert("serverCutoffs".into(), Value::Object(entries));
+        }
+        out
     }
 
     pub fn from_json(v: &Value) -> InboxUi {
@@ -178,6 +188,117 @@ impl InboxUi {
             home_automations: v["homeAutomationsExpanded"].as_bool().unwrap_or(d.home_automations),
         }
     }
+}
+
+/// Parses `sidebar.inbox`'s persisted `serverCutoffs` map (`opencode#67442`), dropping non-finite
+/// or non-numeric entries while preserving the rest. Returns `None` when the key is absent.
+pub fn parse_inbox_server_cutoffs(v: &Value) -> Option<BTreeMap<String, i64>> {
+    let obj = v.get("serverCutoffs")?.as_object()?;
+    let mut map = BTreeMap::new();
+    for (k, val) in obj {
+        if let Some(ms) = val.as_i64().or_else(|| val.as_f64().filter(|n| n.is_finite()).map(|n| n as i64)) {
+            map.insert(k.clone(), ms);
+        }
+    }
+    Some(map)
+}
+
+/// Trailing quiet delay before live `restore.persist` serializes and diffs dirty state.
+pub(crate) const PERSIST_SETTLE_SECS: f64 = 1.0;
+/// Maximum delay from the first unpersisted change during continuous drag, typing, or streaming.
+pub(crate) const PERSIST_MAX_WAIT_SECS: f64 = 2.0;
+
+/// Explicit debounce state machine for scheduled `restore.persist` version changes.
+/// Stored in a `Cell` on [`Restore`] so tracking dirty windows never bumps the tracked slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum PersistDebounce {
+    #[default]
+    Clean,
+    Pending { seen: RestoreVersions, first_dirty: f64, due: f64, wake_armed: f64 },
+}
+
+pub(crate) enum PersistDebounceEvent {
+    Poll { current: RestoreVersions, persisted: Option<RestoreVersions>, deferred_ready: bool, now: f64 },
+    Flushed,
+}
+
+pub(crate) enum PersistDebounceEffect {
+    Skip,
+    WakeAt(f64),
+    FlushNow,
+}
+
+impl PersistDebounce {
+    pub(crate) fn step(&mut self, event: PersistDebounceEvent) -> PersistDebounceEffect {
+        match (*self, event) {
+            (_, PersistDebounceEvent::Flushed) => {
+                *self = Self::Clean;
+                PersistDebounceEffect::Skip
+            }
+            (_, PersistDebounceEvent::Poll { current, persisted: Some(prev), deferred_ready: false, .. })
+                if current == prev =>
+            {
+                *self = Self::Clean;
+                PersistDebounceEffect::Skip
+            }
+            // Initial poll, hydration transitions, and post-drag deferred side flush run immediately.
+            (_, PersistDebounceEvent::Poll { current, persisted, deferred_ready, .. })
+                if deferred_ready || persisted.is_none_or(|p| p.hydrated != current.hydrated) =>
+            {
+                *self = Self::Clean;
+                PersistDebounceEffect::FlushNow
+            }
+            (Self::Clean, PersistDebounceEvent::Poll { current, now, .. }) => {
+                let due = now + PERSIST_SETTLE_SECS;
+                *self = Self::Pending { seen: current, first_dirty: now, due, wake_armed: due };
+                PersistDebounceEffect::WakeAt(due)
+            }
+            (Self::Pending { seen, first_dirty, due, wake_armed }, PersistDebounceEvent::Poll { current, now, .. }) => {
+                let origin = first_dirty.min(now);
+                let next_due = if current == seen && now >= first_dirty {
+                    due
+                } else {
+                    (now + PERSIST_SETTLE_SECS).min(origin + PERSIST_MAX_WAIT_SECS)
+                };
+                if now + 1e-6 >= next_due {
+                    *self = Self::Clean;
+                    PersistDebounceEffect::FlushNow
+                } else if wake_armed > now + 1e-6 && wake_armed <= next_due + 1e-6 {
+                    *self = Self::Pending { seen: current, first_dirty: origin, due: next_due, wake_armed };
+                    PersistDebounceEffect::Skip
+                } else {
+                    *self = Self::Pending { seen: current, first_dirty: origin, due: next_due, wake_armed: next_due };
+                    PersistDebounceEffect::WakeAt(next_due)
+                }
+            }
+        }
+    }
+}
+
+/// Cheap monotonic version tuple read per poll so [`crate::poll_restore`] skips hashing and
+/// sorting on idle frames and rebuilds only the dirty persistence groups when something changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreVersions {
+    pub route: u64,
+    pub tabs: u64,
+    pub home_return: u64,
+    pub composer: u64,
+    pub attach: u64,
+    pub sidebar_open: u64,
+    pub sidebar_w: u64,
+    pub closed: u64,
+    pub project_state: u64,
+    pub side: u64,
+    pub restore: u64,
+    pub add_menu: u64,
+    pub quote: u64,
+    pub home_state: u64,
+    pub settings_screen: u64,
+    pub settings_pages: u64,
+    pub sessions: u64,
+    pub checkout: u64,
+    pub launch: u64,
+    pub hydrated: bool,
 }
 
 /// The rows this window last wrote (or read): its keys and each draft's document by tab key.
@@ -210,6 +331,9 @@ pub struct Restore {
     /// Which draft the host's composer holds.
     pub shown: Option<String>,
     pub inbox: InboxUi,
+    /// Per-server inbox cutoff timestamps in epoch ms (`sidebar.inbox.serverCutoffs`, `opencode#67442`).
+    /// `None` until first initialized; `0` means no cutoff (already-connected server).
+    pub inbox_server_cutoffs: Option<BTreeMap<String, i64>>,
     /// The saved tabs and closed tabs this build can't read, written back after its own
     /// (`WindowDoc::unread_tabs`), so a launch never loses a tab it doesn't show.
     pub unread_tabs: Vec<Value>,
@@ -217,6 +341,28 @@ pub struct Restore {
     /// What each row was last written as, so a change writes only the rows it changed.
     pub(crate) written: Written,
     pub(crate) stamp: Option<u64>,
+    /// Last seen monotonic version tuple from `RestoreHost::restore_versions` (`Cell` so recording
+    /// post-write versions never bumps the `RESTORE` tracked slot).
+    pub(crate) versions: Cell<Option<RestoreVersions>>,
+    /// Debounce phase for per-frame scheduled `restore.persist` ticks (`Cell`: zero slot bumps).
+    pub(crate) debounce: Cell<PersistDebounce>,
+    /// Last `route` version forwarded to `set_active_exit_session` immediately on route switch.
+    pub(crate) exit_route_ver: Cell<Option<u64>>,
+    /// Last `(restore, tabs, route, checkout, hydrated)` tuple checked by immediate draft journaling.
+    pub(crate) full_drafts_ver: Cell<Option<(u64, u64, u64, u64, bool)>>,
+    /// Order-independent hash of the last open-tab + routed-session ID set used for `side`/`side.rest`.
+    pub(crate) hot_side_hash: Cell<Option<u64>>,
+    /// Last verified 128-bit stamp of `side.rest`'s persisted non-hot sessions + `shared_open`
+    /// while hydrated (`None` before first hydrated diff or after invalidation).
+    pub(crate) side_rest_stamp: Cell<Option<(u64, u64)>>,
+    /// `(side_version, resize_only_bumps)` baseline as of the last verified `side.rest` stamp.
+    pub(crate) side_rest_ver: Cell<Option<(u64, u64)>>,
+    /// `true` when a scheduled poll deferred `side` / `side.rest` persistence during an active
+    /// resize drag, cleared on the first flush after drag end/cancel or on `poll_restore_now`.
+    pub(crate) side_deferred: Cell<bool>,
+    /// Last verified 128-bit canonical stamp of all non-empty drafts and their resolved tab keys
+    /// (`None` before first full sync, after an active-draft write, or after invalidation).
+    pub(crate) drafts_stamp: Cell<Option<(u64, u64)>>,
     /// Whether the window has what the boot didn't hold: its closed tabs and other drafts.
     pub(crate) hydration: Hydration,
     pub(crate) previews: preview::Previews,
@@ -243,6 +389,26 @@ impl Restore {
     /// Saved closed-tab entries this build could not decode, preserved on write.
     pub fn unread_closed(&self) -> &[Value] {
         &self.unread_closed
+    }
+
+    /// Clears cached poll stamps via `Cell` so the next [`crate::poll_restore`] performs a full
+    /// rebuild and value diff (used on forced flush / shutdown without bumping `RESTORE`).
+    pub fn invalidate_cached_stamps(&self) {
+        self.versions.set(None);
+        self.debounce.set(PersistDebounce::Clean);
+        self.exit_route_ver.set(None);
+        self.full_drafts_ver.set(None);
+        self.hot_side_hash.set(None);
+        self.side_rest_stamp.set(None);
+        self.side_rest_ver.set(None);
+        self.side_deferred.set(false);
+        self.drafts_stamp.set(None);
+    }
+
+    /// Forces the next [`crate::poll_restore`] to re-check every persistence group.
+    pub(crate) fn invalidate_stamp(&mut self) {
+        self.stamp = None;
+        self.invalidate_cached_stamps();
     }
 
     /// The drafts whose blob files are still on their way from storage.

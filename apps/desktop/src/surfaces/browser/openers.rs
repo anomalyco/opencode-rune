@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use browser_pane::BrowserHost;
+use browser_pane::{BrowserHost, BrowserTab};
 
 use crate::panels::{SessionPane, panel_key, tabs::split_panel_key};
 use crate::App;
@@ -116,6 +116,30 @@ impl TabOpeners {
         ids
     }
 
+    fn is_unnamed_resolved(before: &UnnamedSnap, tab: &BrowserTab) -> bool {
+        let blank = tab.url.is_empty() || tab.url == "about:blank";
+        if !tab.loading {
+            (before.loading || before.had_error) && (blank || !tab.title.is_empty())
+        } else {
+            !blank && !tab.title.is_empty() && tab.title != before.title && tab.url == before.url
+        }
+    }
+
+    /// Allocation-free pre-check mirroring `sync_unnamed` so callers skip `Tracked::DerefMut`
+    /// when every entry in `unnamed` is already up to date.
+    pub fn needs_sync_unnamed(&self, host: &BrowserHost) -> bool {
+        self.unnamed.iter().any(|(&id, before)| {
+            let Some(tab) = host.tab(id) else {
+                return true;
+            };
+            Self::is_unnamed_resolved(before, tab)
+                || before.url != tab.url
+                || before.title != tab.title
+                || before.loading != tab.loading
+                || before.had_error != tab.load_error.is_some()
+        })
+    }
+
     /// Advances unnamed link-opened tabs against current engine snapshots (`pane-machine.ts` `named`).
     pub fn sync_unnamed(&mut self, host: &BrowserHost) -> bool {
         if self.unnamed.is_empty() {
@@ -130,13 +154,7 @@ impl TabOpeners {
                 continue;
             };
             let Some(before) = self.unnamed.get(&id).cloned() else { continue };
-            let blank = tab.url.is_empty() || tab.url == "about:blank";
-            let is_named = if !tab.loading {
-                (before.loading || before.had_error) && (blank || !tab.title.is_empty())
-            } else {
-                !blank && !tab.title.is_empty() && tab.title != before.title && tab.url == before.url
-            };
-            if is_named {
+            if Self::is_unnamed_resolved(&before, tab) {
                 self.unnamed.remove(&id);
                 changed = true;
             } else {
@@ -313,17 +331,43 @@ impl App {
     }
 
     pub(crate) fn sync_browser_openers(&mut self) -> bool {
-        let mut changed = self.sync_browser_strip_tabs();
-        if let Some(sid) = self.panel_session_id().map(str::to_owned)
-            && let Some(active) = self.active_browser_tab_id()
+        let stamp = super::poll_fast::openers_stamp(self);
+        if rune::Tracked::untracked(&self.workspace_panes.browser)
+            .visibility
+            .cache
+            .openers_stamp
+            .get()
+            == Some(stamp)
         {
-            let prev = self.workspace_panes.browser.openers.last_selected.insert(sid, active);
-            if prev != Some(active) {
-                self.workspace_panes.browser.openers.on_select(prev, active);
-            }
+            return false;
         }
-        let browser: &mut super::BrowserPane = &mut self.workspace_panes.browser;
-        changed |= browser.openers.sync_unnamed(&browser.host);
+        let mut changed = self.sync_browser_strip_tabs();
+        if let Some(sid) = self.panel_session_id()
+            && let Some(active) = self.active_browser_tab_id()
+            && rune::Tracked::untracked(&self.workspace_panes.browser)
+                .openers
+                .last_selected
+                .get(sid)
+                != Some(&active)
+        {
+            let sid = sid.to_owned();
+            let prev = self.workspace_panes.browser.openers.last_selected.insert(sid, active);
+            self.workspace_panes.browser.openers.on_select(prev, active);
+        }
+        if {
+            let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
+            browser.openers.needs_sync_unnamed(&browser.host)
+        } {
+            let browser: &mut super::BrowserPane = &mut self.workspace_panes.browser;
+            changed |= browser.openers.sync_unnamed(&browser.host);
+        }
+        // Store the pre-pass stamp so any mutation during this turn re-runs one settle pass
+        // (preserving `sync_unnamed`'s two-pass `had_error` resolution).
+        rune::Tracked::untracked(&self.workspace_panes.browser)
+            .visibility
+            .cache
+            .openers_stamp
+            .set(Some(stamp));
         changed
     }
 
@@ -335,9 +379,35 @@ impl App {
         if self.workspace_panes.browser.session_tabs.is_empty() {
             return false;
         }
-        let Some(sid) = self.panel_session_id().map(str::to_owned) else {
+        let Some(sid_ref) = self.panel_session_id() else {
             return false;
         };
+        {
+            let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
+            let side = self.kernel.slots.get(&crate::panels::SIDE);
+            let stored = side.sessions.get(sid_ref).map(|st| &st.tab_state.tabs.all);
+            let any_missing = browser.session_tabs.iter().any(|(owner, ids)| {
+                self.panel_root(owner) == sid_ref
+                    && ids.iter().any(|&id| {
+                        !browser.closing_tabs.contains(&id)
+                            && browser.host.tab(id).is_some()
+                            && !stored.is_some_and(|all| {
+                                all.iter().any(|k| {
+                                    split_panel_key(k).is_some_and(|(p, tid)| {
+                                        p == PLUGIN
+                                            && tid.bytes().all(|b| b.is_ascii_digit())
+                                            && (tid == "0" || !tid.starts_with('0'))
+                                            && tid.parse::<u64>() == Ok(id)
+                                    })
+                                })
+                            })
+                    })
+            });
+            if !any_missing {
+                return false;
+            }
+        }
+        let sid = sid_ref.to_owned();
         let missing: Vec<(u64, Option<u64>)> = {
             let browser = &self.workspace_panes.browser;
             let side = self.kernel.slots.get(&crate::panels::SIDE);
@@ -458,6 +528,9 @@ impl App {
     /// A tab a page opened whose first navigation only became the person's download closes once
     /// the download has its place (official `chromium.ts:1076-1083`, `closesUnshown`).
     pub(super) fn close_download_only_tabs(&mut self) -> bool {
+        if !rune::Tracked::untracked(&self.workspace_panes.browser).host.has_download_only_tabs() {
+            return false;
+        }
         let mut changed = false;
         let download_only: Vec<u64> = self.workspace_panes.browser.host.drain_download_only_tabs().collect();
         for tab_id in download_only {

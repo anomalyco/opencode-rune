@@ -10,6 +10,7 @@
 //! only its last [`MESSAGES`] messages, at most [`BYTES`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use opencode_kit::model::{Message, Transcript, preview};
@@ -27,14 +28,24 @@ const BYTES: usize = 2 << 20;
 const INDEX: (&str, &str) = ("rune.copies", "index");
 
 type ArrivedCopy = (String, String, Vec<Message>);
+type EncodedCopy = (ServerKey, String, u64, Vec<u8>);
 
 #[derive(Default)]
 pub struct Copies {
     /// What each session's copy was last written (or read) from.
     written: HashMap<String, u64>,
+    /// Newest stamp queued for background encoding per session (prevents duplicate spawns and
+    /// drops stale worker output superseded by a newer stamp or synchronous shutdown write).
+    pending: HashMap<String, u64>,
     /// Reads the storage thread answered: the server, the session and its decoded messages (none
     /// when it had no copy), for the window's next poll.
     arrived: Arc<Mutex<Vec<ArrivedCopy>>>,
+    /// Lock-free flag set after pushing into `arrived`.
+    has_arrived: Arc<AtomicBool>,
+    /// Copies finished encoding on a background worker, waiting to be handed to storage.
+    encoded: Arc<Mutex<Vec<EncodedCopy>>>,
+    /// Lock-free flag set after pushing into `encoded`.
+    has_encoded: Arc<AtomicBool>,
     /// Sessions asked for: answered or not, each is asked once a run (one with no copy gets one
     /// only by being shown, which fills its transcript anyway).
     asked: HashSet<String>,
@@ -46,14 +57,10 @@ fn key(server: &str, session: &str) -> String {
 
 /// A copy's bytes: the last [`MESSAGES`] messages, fewer while they're over [`BYTES`].
 pub fn encode(messages: &[Message]) -> Vec<u8> {
-    let mut start = messages.len().saturating_sub(MESSAGES);
-    loop {
-        let bytes = preview::encode(&messages[start..]);
-        if bytes.len() <= BYTES || start + 1 >= messages.len() {
-            return bytes;
-        }
-        start += (messages.len() - start) / 4 + 1;
-    }
+    // Keep the byte budget while encoding, as the boot preview does. Serializing all 200
+    // messages and retrying progressively shorter suffixes made the first visit to each
+    // heavy tab do several full copies on the UI thread.
+    preview::encode_suffix_within(&messages[messages.len().saturating_sub(MESSAGES)..], BYTES)
 }
 
 /// The tab of `id` on `server` opens without its transcript in memory: its copy is asked for.
@@ -61,12 +68,12 @@ pub fn ask_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
     if !host.persists() || host.has_transcript(id) || host.restore().copies.asked.contains(id) {
         return;
     }
-    let arrived = {
+    let (arrived, has_arrived) = {
         let copies = &mut host.restore_mut().copies;
         if !copies.asked.insert(id.to_owned()) {
             return;
         }
-        copies.arrived.clone()
+        (copies.arrived.clone(), copies.has_arrived.clone())
     };
     let wake = host.waker();
     let (server, id) = (server.as_str().to_owned(), id.to_owned());
@@ -77,6 +84,7 @@ pub fn ask_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
             Box::new(move |bytes| {
                 let messages = bytes.and_then(|b| preview::decode(&b)).unwrap_or_default();
                 arrived.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((server, id, messages));
+                has_arrived.store(true, Ordering::Release);
                 if let Some(w) = wake {
                     w();
                 }
@@ -89,11 +97,17 @@ pub fn ask_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
 /// transcripts nothing filled meanwhile, and an opening tab waiting on its page lands on its
 /// copy. True when the screen changed.
 pub fn poll_copies(host: &mut dyn RestoreHost, tx: &mut Tx) -> bool {
-    if let RestoreRoute::Session { server, id } = host.route()
+    flush_encoded(host);
+    if let Some(id) = host.active_session_id()
+        && !host.has_transcript(id)
+        && let RestoreRoute::Session { server, id } = host.route()
         && server == host.active_server()
-        && !host.has_transcript(&id)
     {
         ask_copy(host, &server, &id);
+    }
+    let has_arrived = &host.restore().copies.has_arrived;
+    if !has_arrived.load(Ordering::Acquire) || !has_arrived.swap(false, Ordering::AcqRel) {
+        return false;
     }
     let arrived = std::mem::take(&mut *host.restore().copies.arrived.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     let mut changed = false;
@@ -111,14 +125,66 @@ pub fn poll_copies(host: &mut dyn RestoreHost, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Whether session `id`'s copy was written from anything but what `stamp` names.
-pub(crate) fn copy_due(host: &dyn RestoreHost, id: &str, stamp: u64) -> bool {
-    host.restore().copies.written.get(id) != Some(&stamp)
+/// Whether session `id`'s copy needs writing for `stamp`. When `sync` is false, an in-flight
+/// background encode of the same `stamp` suppresses duplicate spawns; when `sync` is true
+/// (window hide/close/quit), unlanded background encodes still flush synchronously.
+pub(crate) fn copy_due(host: &dyn RestoreHost, id: &str, stamp: u64, sync: bool) -> bool {
+    let copies = &host.restore().copies;
+    copies.written.get(id) != Some(&stamp) && (sync || copies.pending.get(id) != Some(&stamp))
+}
+
+/// Returns the suffix slice of `messages` that [`encode`] serializes.
+pub(crate) fn encode_slice(messages: &[Message]) -> &[Message] {
+    &messages[messages.len().saturating_sub(MESSAGES)..]
+}
+
+/// Encodes `messages` on a background worker thread and queues the bytes for [`flush_encoded`].
+pub(crate) fn queue_encode(
+    host: &mut dyn RestoreHost,
+    server: ServerKey,
+    id: String,
+    stamp: u64,
+    messages: Vec<Message>,
+) {
+    let wake = host.waker();
+    let (encoded, has_encoded) = {
+        let copies = &mut host.restore_mut().copies;
+        copies.pending.insert(id.clone(), stamp);
+        (copies.encoded.clone(), copies.has_encoded.clone())
+    };
+    host.run_background(Box::new(move || {
+        rune::marks::mark("state.copy.encode");
+        let bytes = encode(&messages);
+        rune::marks::mark("state.copy.encoded");
+        encoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((server, id, stamp, bytes));
+        has_encoded.store(true, Ordering::Release);
+        if let Some(w) = wake {
+            w();
+        }
+    }));
+}
+
+/// Hands any background-encoded copies that are still current to storage.
+pub(crate) fn flush_encoded(host: &mut dyn RestoreHost) {
+    let has_encoded = &host.restore().copies.has_encoded;
+    if !has_encoded.load(Ordering::Acquire) || !has_encoded.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let ready = std::mem::take(
+        &mut *host.restore().copies.encoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for (server, id, stamp, bytes) in ready {
+        if host.restore().copies.pending.get(&id) == Some(&stamp) {
+            store_copy(host, &server, &id, stamp, bytes);
+        }
+    }
 }
 
 /// Writes session `id`'s copy on `server` (`bytes`, from [`encode`]) as of `stamp`.
 pub(crate) fn store_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str, stamp: u64, bytes: Vec<u8>) {
-    host.restore_mut().copies.written.insert(id.to_owned(), stamp);
+    let copies = &mut host.restore_mut().copies;
+    copies.pending.remove(id);
+    copies.written.insert(id.to_owned(), stamp);
     let (server, id) = (server.as_str().to_owned(), id.to_owned());
     let data: Arc<[u8]> = bytes.into();
     // The index's namespace is read lazily: it's updated on the storage thread once it's in.

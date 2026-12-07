@@ -11,7 +11,7 @@ pub(crate) use crate::shell::{
     chrome::{compositor, forms, glyph_masks, icons, scrollbar, status_toast, wheel, widgets},
     commands,
     commands::type_to_compose,
-    diag::{diagnostics, motion_log},
+    diag::motion_log,
     input::{escape, key_sequence, keymap, keys, shortcuts},
     menus::{add_menu, app_menu, menubar, popover, popup},
     narrow,
@@ -32,6 +32,7 @@ pub(crate) use crate::session::{
     events::{incoming, stream::pace as stream_pace},
     inbox::{
         model as inbox_model, moves as archive_moves, order as inbox_order, queue, send, send_failed, stop, submit,
+        trail as archive_trail,
     },
     menu as session_menu,
     menu::view as session_menu_view,

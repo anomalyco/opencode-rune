@@ -27,7 +27,7 @@ use rune_theme_opencode::icons as ic;
 use crate::palette::{Elevate as _, Pal};
 use crate::style::{UI, UI_MED};
 
-pub use nav::{Highlight, HighlightEvent, Lit, Nav, cycle, nav, nav_step};
+pub use nav::{Highlight, HighlightEvent, Lit, Nav, cycle, nav, nav_step, nav_step_tx, nav_tx};
 pub use slide::jump as jump_highlight;
 
 /// A popover's metrics.
@@ -150,7 +150,7 @@ pub fn scrim_with<S: 'static>(
 /// The search field's text input, bare (the row around it is [`search_row`]); add `.on_edit`
 /// and `.on_input_key` to it. It replaces the model picker's field rather than adding a style.
 pub fn search_field(p: &Pal, key: &str, edit: &TextEdit, placeholder: &str) -> El {
-    crate::style::field(edit, UI)
+    crate::style::field(edit, UI.lh(20.0))
         .key(key.to_owned())
         .single_line()
         .truncate_fade()
@@ -202,9 +202,9 @@ pub fn badge(p: &Pal, label: &str) -> El {
         .child(text(label.to_owned()).font(BADGE).color(p.muted))
 }
 
-/// A row's shortcut at its end.
+/// A row's shortcut at its end as Compact Square keycaps.
 pub fn hint(p: &Pal, keys: &str) -> El {
-    text(keys.to_owned()).key("hint").font(HINT).color(p.faint)
+    crate::keycap::from_label(p, keys, crate::keycap::Size::Md, crate::keycap::Tone::Row).key("hint")
 }
 
 /// One option row. Its parts go in order: lead (an icon), label, what follows the label (a faint
@@ -263,6 +263,17 @@ pub fn option<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S) + 
 /// [`option`] whose `hover` gets the change's [`Tx`]: a menu that moves focus to the row the
 /// pointer lights, as Kobalte's menu items take focus on hover.
 pub fn option_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S, &mut Tx) + 'static, pick: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    option_hover_tx(p, look, o, move |s: &mut S, inside: bool, tx: &mut Tx| {
+        if inside {
+            hover(s, tx);
+        } else {
+            tx.live_only();
+        }
+    }, pick)
+}
+
+/// [`option_tx`] that also notifies `hover` with `false` when the pointer leaves the row.
+pub(crate) fn option_hover_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S, bool, &mut Tx) + 'static, pick: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let slides = o.slides;
     let r = row()
         .key(o.key)
@@ -289,8 +300,8 @@ pub fn option_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S,
                 if inside {
                     tx.instant();
                     if slides { slide::jump(); }
-                    hover(s, tx);
                 }
+                hover(s, inside, tx);
             })
             .on_press_tx(pick)
     };
@@ -305,13 +316,14 @@ pub fn option_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: impl Fn(&mut S,
         let split = row()
             .key("label")
             .dir(rune::Direction::Ltr)
+            .h_full()
             .shrink()
             .min_w(0.0)
             .clip_soft(0.0)
             .center_y()
             .child(text(head.to_owned()).key("head").font(font).color(ink).shrink().min_w(0.0).truncate())
             .child(text(tail.to_owned()).key("tail").font(font).color(ink));
-        row().key("words").grow(1.0).shrink().min_w(0.0).gap(look.gap).center_y().child(split).children(o.after)
+        row().key("words").grow(1.0).shrink().min_w(0.0).h_full().gap(look.gap).center_y().child(split).children(o.after)
     } else {
         let label = match o.mark.filter(|r| r.end <= o.label.len() && o.label.is_char_boundary(r.start) && o.label.is_char_boundary(r.end)) {
             Some(r) => rich(o.label, vec![Span::new(r.start, r.end).color(p.accent)]),
@@ -373,6 +385,13 @@ impl List {
     /// A group's title, the look's `head` below the search row's hairline, or that plus the row
     /// gap below the group above.
     pub fn header(&mut self, p: &Pal, key: impl Into<String>, label: &str) {
+        let content = text(label.to_owned()).font(HEADER).color(p.faint).shrink().truncate();
+        self.custom_header(p, key, content, HEADER_H);
+    }
+
+    /// A group header with custom content (`content_h` tall below `top`), keeping the same
+    /// sticky band, opacity fade, and gradient shade as [`List::header`].
+    pub fn custom_header(&mut self, _p: &Pal, key: impl Into<String>, content: El, content_h: f32) {
         let top = if self.rows.is_empty() { (self.look.head - self.top).max(0.0) } else { self.look.head };
         let e = match &self.stuck {
             // Across the list's inset so rows scroll under an opaque band, its words where the
@@ -384,18 +403,18 @@ impl List {
             Some(stuck) => {
                 let inset = self.look.inset;
                 let band = rune::Shadow { inset: true, spread: 1.0e4, color: stuck.fill, ..Default::default() };
-                row().key(key).transition(Transition::none()).h(top + HEADER_H).mx(-inset).pl(inset + self.look.pad_l + SLOT + self.look.gap).pr(inset).pt(top).pb(2.0)
-                    .stuck_shadow(band).sticky_top(0.0).stuck_fade(top + HEADER_H - 2.0 - self.look.head, 16.0)
+                row().key(key).transition(Transition::none()).h(top + content_h).mx(-inset).pl(inset + self.look.pad_l + SLOT + self.look.gap).pr(inset).pt(top).pb(2.0)
+                    .stuck_shadow(band).sticky_top(0.0).stuck_fade(top + content_h - 2.0 - self.look.head, 16.0)
                     .child(row().key("label").grow(1.0).shrink().min_w(0.0).h_full().center_y().fill(stuck.fill)
-                        .child(text(label.to_owned()).font(HEADER).color(p.faint).shrink().truncate()))
+                        .child(content))
                     // `::after`: the home page's 16 pt eased fade under the stuck header, faded in by
                     // how far rows have scrolled beneath it, whole at 16 (`select-dialog.tsx:817`).
-                    .child(rune::el().key("shade").absolute(0.0, top + HEADER_H).w_full().h(16.0)
+                    .child(rune::el().key("shade").absolute(0.0, top + content_h).w_full().h(16.0)
                         .linear_gradient(std::f32::consts::PI, crate::style::eased_fade(stuck.fill)).stuck_reveal(16.0))
             }
-            None => group_header(p, self.look, key, label, top),
+            None => row().key(key).transition(Transition::none()).h(top + content_h).w_full().pl(self.look.label_x()).pr(self.look.pad_r).pt(top).pb(2.0).child(content),
         };
-        self.push(e, top + HEADER_H);
+        self.push(e, top + content_h);
     }
 
     /// The model dialog's list (`select-dialog.css:98-187`): no room above its first header,

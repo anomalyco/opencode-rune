@@ -19,6 +19,7 @@ pub mod search_index;
 pub mod servers;
 mod session_index;
 pub mod shown;
+mod unarchive;
 pub mod view;
 
 use std::cell::RefCell;
@@ -35,7 +36,7 @@ use rune::{Chord, Direction, El, Key, KeyEvent, Latest, Phase, PointerEvent, Tex
 use opencode_ui::palette::Pal;
 
 pub use entries::{
-    Action, COMMAND_SEARCH_ID, COMMON, COMMON_VIEW, Entry, HOME_COMMON, MATCHES, Move, RECENT, RECENT_SESSIONS, active, entries, matches, merged_roots, merged_roots_for, move_for, project_label,
+    ARCHIVED_SEARCH_ID, Action, COMMAND_SEARCH_ID, COMMON, COMMON_VIEW, Entry, HOME_COMMON, MATCHES, Move, RECENT, RECENT_SESSIONS, active, entries, matches, merged_roots, merged_roots_for, move_for, project_label,
     rank, target,
 };
 pub use poll::{fetch_live_find, poll};
@@ -45,6 +46,8 @@ pub use search_index::{
     Scope, SessionSearch, find_sessions, is_building as session_search_building, poll as poll_session_search, rest as rest_session_search, search_session,
 };
 pub use servers::RemoteSeed;
+pub use session_index::parse_session_id;
+pub use unarchive::{restore_replied, unarchive};
 pub use view::{dialog, highlighted, relative_time, snippet_line, snippet_line_parts, view};
 
 /// Overlay stack identifier for the command/file/session switcher (`opencode_kernel::OverlayStack`).
@@ -183,9 +186,10 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     }
     fn switch_server(&mut self, _server: &ServerKey) {}
     /// Dispatches an unarchive write for `id`; returns `true` when sent to a live server.
-    fn unarchive_session(&mut self, _id: String) -> bool {
-        false
-    }
+    fn unarchive_session(&mut self, _id: String) -> bool { false }
+    /// Lists archived session `id` on `server` again at once, as the Inbox's Unarchive does (a
+    /// refusal files it back); whether its write went.
+    fn unarchive_row(&mut self, _server: &ServerKey, _id: &str) -> bool { false }
     fn unarchive_session_locally(&mut self, _id: &str) {}
 
     // Commands & settings
@@ -591,32 +595,6 @@ pub fn run_action(host: &mut dyn SwitcherHost, action: Action, tx: &mut Tx) {
     }
 }
 
-/// The server answered a restore of archived session `id` (or it timed out, `ok` false).
-pub fn restore_replied(host: &mut dyn SwitcherHost, id: String, ok: bool, why: &str, tx: &mut Tx) {
-    let ours = matches!(&host.switcher().restore, Restore::Restoring { session, .. } if *session == id);
-    if !ours {
-        // Restored after the dialog stopped waiting: it shows as restored, and no tab opens.
-        if ok {
-            host.unarchive_session_locally(&id);
-        }
-        return;
-    }
-    host.switcher_mut().restore = Restore::Idle;
-    if !ok {
-        let title = opencode_i18n::t!("common.requestFailed");
-        host.toast_fail(title.to_owned(), (if why.is_empty() { title } else { why }).to_owned());
-        return;
-    }
-    if host.session(&id).is_none()
-        && let Some(s) = host.switcher().loaded.iter().find(|s| s.id == id).cloned()
-    {
-        host.push_session(s);
-    }
-    host.unarchive_session_locally(&id);
-    close(host, false);
-    host.open_inbox_session(&id, tx);
-}
-
 /// ⌘K and ⇧⌘P toggle "Search everything", ⇧⌘F "Search sessions" and ⌘P,
 /// over a session, "Search everything" again; while open, the list's keys.
 pub fn key(host: &mut dyn SwitcherHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -712,7 +690,7 @@ fn found_message(host: &dyn SwitcherHost, id: &str, query: &str) -> Option<Strin
     let fold = opencode_search::SearchFold::for_query(q);
     let rows = host.palette_fulltext_rows();
     let row = rows.iter().find(|r| r.session == id)?;
-    let titled = host.session(id).is_some_and(|s| fold.fold(&s.title).contains(&fold.fold(q)));
+    let titled = host.session(id).is_some_and(|s| fold.fold(&title_of(s)).contains(&fold.fold(q)));
     row.message.clone().filter(|_| !titled)
 }
 
@@ -775,7 +753,7 @@ pub(crate) fn ui_direction() -> Direction {
 }
 
 pub(crate) fn title_of(s: &SessionInfo) -> String {
-    if s.title.is_empty() { opencode_i18n::t!("rune.session.untitled").into() } else { s.title.clone() }
+    opencode_ui::style::single_line_title(&s.title, opencode_i18n::t!("rune.session.untitled")).into_owned()
 }
 
 pub(crate) fn project_or_dir(project: Option<&Project>, dir: &str) -> String {

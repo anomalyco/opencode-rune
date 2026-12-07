@@ -41,6 +41,10 @@ impl MentionsHost for App {
         &mut self.composer
     }
 
+    fn server_key(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn active_directory(&self) -> String {
         self.composer_directory()
     }
@@ -148,6 +152,35 @@ impl MentionsHost for App {
 
     fn auto_focus_composer(&self, tx: &Tx) -> bool {
         crate::auto_focus_composer(tx)
+    }
+
+    fn mention_attachments(&self) -> Vec<AttachedItem> {
+        let attach = &self.composer_ext.attach;
+        let mut out = Vec::with_capacity(attach.files.len() + attach.paths.len());
+        for f in &attach.files {
+            let preview = attach
+                .store
+                .image_sized(f, 32.0)
+                .filter(|img| img.error().is_none())
+                .map(|img| img.pixels().clone());
+            out.push(AttachedItem {
+                id: opencode_kit::prompt::inline_attachment_key(f),
+                filename: f.name.clone(),
+                detail: String::new(),
+                mime: f.mime.clone(),
+                preview,
+            });
+        }
+        for p in &attach.paths {
+            out.push(AttachedItem {
+                id: opencode_kit::prompt::path_attachment_key(&p.path),
+                filename: p.name.clone(),
+                detail: p.path.clone(),
+                mime: p.mime.clone(),
+                preview: None,
+            });
+        }
+        out
     }
 
     fn mention_query(&self) -> Option<&str> {

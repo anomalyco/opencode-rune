@@ -5,6 +5,8 @@
 //! before the first frame, as a snapshot needs, and connect from `setup`.
 
 mod boot;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod drive;
 #[cfg(target_os = "windows")]
 pub mod compat_layer;
 #[cfg(target_os = "windows")]
@@ -24,7 +26,6 @@ pub mod trace;
 #[cfg(target_arch = "wasm32")]
 pub use boot::start_first_reads;
 pub use saved::{catalog as saved_catalog, gutters as saved_gutters, list as saved_list};
-#[cfg(windows)]
 #[cfg(windows)]
 pub use boot::leave_install_folder;
 #[cfg(windows)]
@@ -500,6 +501,7 @@ pub fn browser_waker(handle: rune::AppHandle<App>) -> rune::Waker {
 
 /// `on_ready`, after the first frame: starts the probe, Beta tab read and first server reads once.
 pub fn ready(s: &mut App, tx: &mut Tx) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "linux"))] image_pages::first_frame();
     if s.live() {
         s.launch.network_change = (*s.waker).clone().and_then(network::subscribe);
         #[cfg(not(target_arch = "wasm32"))]
@@ -776,6 +778,7 @@ fn first_reads(s: &mut App, tx: &mut Tx) -> bool {
     match result {
         Ok(first) => {
             s.apply_first(first);
+            crate::reconnect::heard(s);
             rune::marks::mark("server.first_reads");
             step(s, LaunchEvent::Landed { reached, now, health_version: crate::servers::health::version() }, tx);
             s.show_outbox();

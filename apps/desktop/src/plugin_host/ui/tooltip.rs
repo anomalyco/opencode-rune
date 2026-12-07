@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Align, El, Side, Spring, Tracked, Transition, Tx, col, el};
-use rune_luau::NodeArgs;
+use rune_psychoscript::NodeArgs;
 use session_view::palette::Elevate as _;
 
 use crate::App;
@@ -448,16 +448,20 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
     }
     if visual_changed {
-        tx.instant();
+        // Deferred tooltip content must not snap the rest of this frame.
+        tx.animated();
         return true;
     }
     let _ = changed;
     false
 }
 
-/// Memo dependency version for one rich tooltip `anchor_key`: `generation` while open, `0` while closed.
+/// Memo dependency version for one rich tooltip `anchor_key`: `generation` while open, `0` while
+/// closed. Reads `TOOLTIP` untracked (matching [`slot_version_any`]) so hovering across tooltips
+/// does not subscribe unrelated enclosing `region_with` scopes to the global `TOOLTIP` slot.
+/// Callers inside `region_with` must pass `slot_version_any` (or `hash_dep_scoped`) in region inputs.
 pub(crate) fn dep_version(app: &App, key: &str) -> u64 {
-    let rt = app.kernel.slots.get(&TOOLTIP);
+    let rt = app.kernel.slots.untracked(&TOOLTIP);
     if rt.state.key() == Some(key) { rt.state.generation() } else { 0 }
 }
 
@@ -534,6 +538,7 @@ fn build_card(p: &Pal, tip: PendingTooltip) -> El {
         .elevate(p.floating)
         .transition(Transition::none())
         .motion(Spring::NONE)
+        .instant_changes()
         .inert()
         .anchored_fit(tip.anchor, tip.side, tip.align, tip.gap)
         .anchored_round()

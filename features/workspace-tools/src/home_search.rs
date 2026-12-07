@@ -9,12 +9,17 @@ use std::collections::HashMap;
 
 use opencode_kit::client::Server;
 use opencode_kit::model::{self, Project, SessionInfo};
-use opencode_search::query::{Highlight, cycle};
+use opencode_kit::servers::ServerKey;
+use opencode_search::query::{Highlight, cycle, percent_encode};
 use rune::machine::{Attempt, Effects, Seq};
 use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 
-/// Home lists at most this many sessions (`HOME_SESSION_LIMIT`, `home/sessions/index.ts`).
+/// Home lists at most this many sessions (`HOME_SESSION_LIMIT`, `packages/app/src/home/sessions/index.ts`).
 pub const HOME_SESSION_LIMIT: usize = 64;
+
+/// Per-directory index limit (`HOME_SESSION_INDEX_LIMIT = HOME_SESSION_LIMIT + SESSION_RECENT_LIMIT`,
+/// `packages/app/src/home/sessions/index.ts:18`, `global-sync/types.ts:46`).
+pub const HOME_SESSION_INDEX_LIMIT: usize = HOME_SESSION_LIMIT + 50;
 
 /// `HOME_SESSION_LOOKUP_TIMEOUT_MS`.
 const LOOKUP_TIMEOUT: f64 = 10.0;
@@ -64,6 +69,10 @@ pub trait HomeSearchHost: opencode_kernel::AppEnv {
     }
     fn live_server(&self) -> Option<Server>;
 
+    /// Server currently focused by Home.
+    fn home_server(&self) -> ServerKey {
+        ServerKey::sidecar()
+    }
     /// Current Home search scope key (`"<server>\0<directory>"`) and whether the focused server is
     /// live and healthy.
     fn home_search_scope(&self) -> (String, bool);
@@ -146,6 +155,8 @@ pub enum Event<'a> {
     Resolved { attempt: Attempt, session: Option<Box<SessionInfo>> },
     /// `lookup.timed-out` once the clock reaches `now`.
     Tick { now: f64 },
+    /// One or more sessions were deleted, hidden, or archived: drop a matching exact lookup.
+    Forget { ids: &'a [String] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -214,6 +225,17 @@ impl Search {
                 self.status = Status::Idle;
                 Effects::one(Effect::Abort)
             }
+            Event::Forget { ids } => match &self.status {
+                Status::Found(session) if ids.iter().any(|id| id == &session.id) => {
+                    self.status = Status::Idle;
+                    Effects::none()
+                }
+                Status::LookingUp { id, .. } if ids.iter().any(|gone| gone == id) => {
+                    self.status = Status::Idle;
+                    Effects::one(Effect::Abort)
+                }
+                _ => Effects::none(),
+            },
         }
     }
 
@@ -319,11 +341,29 @@ impl HomeSearch {
     pub fn query_changed(&mut self) {
         self.active.clear();
     }
+
+    /// Drops any exact-id search match (or in-flight lookup) matching `ids`.
+    pub fn forget_exact(&mut self, ids: &[String]) -> bool {
+        let before = self.search.mark();
+        for effect in self.search.step(Event::Forget { ids }) {
+            if matches!(effect, Effect::Abort) {
+                self.lookup.cancel();
+            }
+        }
+        let prev_len = self.loaded.len();
+        self.loaded = self.search.exact().cloned().into_iter().collect();
+        self.search.mark() != before || self.loaded.len() != prev_len
+    }
 }
 
-/// Desktop's `looksLikeSessionID`: `value.length > 20 && value.startsWith("ses_")`.
+/// Desktop's `looksLikeSessionID` (`packages/util/src/session-mention.ts:23-30`):
+/// `value.length > 20 && value.startsWith("ses_")`, plus a deliberate safety guard beyond
+/// official `parseSessionID` rejecting whitespace and URI path/query/fragment delimiters
+/// (`/`, `?`, `#`).
 pub fn looks_like_session_id(s: &str) -> bool {
-    s.len() > 20 && s.starts_with("ses_")
+    s.len() > 20
+        && s.starts_with("ses_")
+        && !s.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
 }
 
 pub fn focus_home_search(host: &mut dyn HomeSearchHost, tx: &mut Tx) {
@@ -355,7 +395,7 @@ fn home_search_step(host: &mut dyn HomeSearchHost, event: Event<'_>, tx: &mut Tx
             Effect::Lookup { attempt, id } => {
                 let Some(server) = host.live_server() else { continue };
                 host.home_search_mut().lookup.request(id, move |id| {
-                    let found = server.get(&format!("/api/session/{id}")).ok().map(|v| model::parse_session(v.get("data").unwrap_or(&v)));
+                    let found = server.get(&format!("/api/session/{}", percent_encode(&id))).ok().map(|v| model::parse_session(v.get("data").unwrap_or(&v)));
                     // An archived session isn't one Home finds (`lookup`).
                     (attempt, found.filter(|s| s.archived.is_none()))
                 });
@@ -447,7 +487,7 @@ pub fn home_roots<'a>(host: &'a dyn HomeSearchHost, selected: Option<&Project>) 
     let selected = selected.cloned();
     host.merged_roots_with(extra)
         .into_iter()
-        .filter(move |ses| selected.as_ref().is_none_or(|proj| host.session_in_project(ses, proj)))
+        .filter(move |ses| ses.archived.is_none() && selected.as_ref().is_none_or(|proj| host.session_in_project(ses, proj)))
 }
 
 /// Opens result `id`, closing the search; a session only its messages matched opens with Find
@@ -555,14 +595,17 @@ pub fn release_home_hold(host: &mut dyn HomeSearchHost, tx: &mut Tx) -> bool {
 /// Keeps the search up with its field, focus, scope and lookup.
 pub fn poll_home_search(host: &mut dyn HomeSearchHost, tx: &mut Tx) -> bool {
     let mut changed = release_home_hold(host, tx);
-    if let Some((attempt, session)) = host.home_search_mut().lookup.take() {
+    // `Latest::take(&self)` uses interior mutability, avoiding a `Tracked` write when empty.
+    if let Some((attempt, session)) = host.home_search().lookup.take() {
         home_search_step(host, Event::Resolved { attempt, session: session.map(Box::new) }, tx);
         tx.instant();
         changed = true;
     }
     // The search goes with Home (`disposed`): back on Home, it starts empty.
     if !host.is_home() {
-        host.home_search_mut().project_sessions.leave_home();
+        if host.home_search().project_sessions.needs_leave_home() {
+            host.home_search_mut().project_sessions.leave_home();
+        }
         if host.home_search().search.focused || !host.home_search().search.query.is_empty() || !host.search_input().text.is_empty() {
             home_search_step(host, Event::Closed, tx);
             host.home_search_mut().search = Search::default();
@@ -583,18 +626,37 @@ pub fn poll_home_search(host: &mut dyn HomeSearchHost, tx: &mut Tx) -> bool {
     }
     let (scope, connected) = host.home_search_scope();
     let project_target = host.home_selected().map(|proj| crate::home_project_sessions::Target {
+        server: host.home_server(),
         scope: scope.clone(),
         directories: host.project_directories(proj),
     });
     let live_server = host.live_server();
-    if host.home_search_mut().project_sessions.poll(project_target, connected, live_server) {
+    let fetched = host.home_search().project_sessions.take_ready();
+    let can_fetch = connected && live_server.is_some();
+    if (fetched.is_some() || host.home_search().project_sessions.needs_sync(project_target.as_ref(), can_fetch))
+        && host.home_search_mut().project_sessions.poll_with(fetched, project_target, connected, live_server)
+    {
         tx.instant();
         changed = true;
     }
     let query = host.search_input().text.trim().to_owned();
     let now = host.clock();
-    let before = host.home_search().search.mark();
-    home_search_step(host, Event::Synced { query: &query, scope: &scope, connected, now }, tx);
-    home_search_step(host, Event::Tick { now }, tx);
-    changed | (host.home_search().search.mark() != before)
+    let (needs_sync, due) = {
+        let s = &host.home_search().search;
+        (query != s.query || scope != s.scope || connected != s.connected, s.due())
+    };
+    let needs_tick = due.is_some_and(|d| now + 1e-9 >= d);
+    if needs_sync || needs_tick {
+        let before = host.home_search().search.mark();
+        if needs_sync {
+            home_search_step(host, Event::Synced { query: &query, scope: &scope, connected, now }, tx);
+        }
+        if needs_tick {
+            home_search_step(host, Event::Tick { now }, tx);
+        }
+        changed |= host.home_search().search.mark() != before;
+    } else if let Some(d) = due {
+        tx.wake_at(d);
+    }
+    changed
 }

@@ -14,7 +14,7 @@ use crate::drag::{choose_side_new_tab, side_new_tab_gesture, side_tab_gesture};
 use crate::host::PanelsHost;
 use crate::state::{
     FocusMode, MouseClose, NewTabEntry, ResolvedEntry, SideMenu, StripScroll, WidthHoldEvent, close_side_tab,
-    dismiss_side_new_tab, open_side_new_tab, promote_preview_tab, release_pane_width_hold, select_side_tab,
+    dismiss_side_new_tab, promote_preview_tab, release_pane_width_hold, select_side_tab,
     toggle_bottom_region,
 };
 use crate::{CloseButtonMode, SessionPane, TERMINAL_PLUGIN};
@@ -84,6 +84,7 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
     shown_new_id: Option<&str>,
     live_new: &[&NewTabEntry],
     reserve_toggle: bool,
+    compact: bool,
 ) -> El {
     // Desktop's panel strip (`tabs.css`, `#review-panel` / `#bottom-panel`): 28 tall tabs 8 apart
     // from a 12 inset, the "+" after the last. The tabs share the room evenly, none wider than
@@ -192,28 +193,40 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
             }
         })
         .child(viewport)
-        .child(
-            el().key(format!("side-add-{slug}"))
+        .child({
+            let menu_open = matches!(host.side().menu, SideMenu::Add { pane: mp, .. } if mp == pane);
+            let mut add = el()
+                .key(format!("side-add-{slug}"))
                 .role("button")
-                .label_static(opencode_i18n::t!("session.tab.new"))
+                .label_static(opencode_i18n::t!("session.tab.add"))
+                .expanded(menu_open)
                 .size(28.0, 28.0)
                 .radius(6.0)
                 .center()
+                .focus_inset(p)
+                .fill(if menu_open { p.pressed } else { Color::TRANSPARENT })
                 .hover(p.hover)
                 .press(p.pressed)
                 .hover_motion(INSTANT, INSTANT)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| on_open_new_tab(s, pane, tx))
-                .on_secondary_press(move |s: &mut H, ev: PointerPress, tx: &mut Tx| on_open_add_menu(s, pane, ev, tx))
-                .child(icon(&ic::PLUS, 16.0).color(p.icon_muted)),
-        );
+                .on_press_tx(move |s: &mut H, tx: &mut Tx| on_toggle_add_menu(s, pane, tx))
+                .on_secondary_press(move |s: &mut H, _: PointerPress, tx: &mut Tx| on_open_add_menu(s, pane, tx))
+                .child(icon(&ic::PLUS, 16.0).color(if menu_open { p.icon } else { p.icon_muted }));
+            // Suppress the tooltip while the menu is open so it doesn't cover the first item.
+            if !menu_open {
+                add = add.help(opencode_i18n::t!("session.tab.add"));
+            }
+            add
+        });
 
-    // Every pane's strip is `--tabs-bar-height` tall; its controls end at the header's inset.
+    // Every pane's strip is `--tabs-bar-height` tall (or compact 28 pt for Bottom tape).
+    let bar_h = if compact { crate::width::COMPACT_BOTTOM_BAR_H } else { 48.0 };
+    let pad_x = if compact { 8.0 } else { 12.0 };
     let mut bar = row()
         .w_full()
-        .h(48.0)
-        .pl(12.0)
-        .pr(12.0)
-        .gap(8.0)
+        .h(bar_h)
+        .pl(pad_x)
+        .pr(pad_x)
+        .gap(if compact { 4.0 } else { 8.0 })
         .center_y()
         .window_drag()
         .child(strip);
@@ -222,14 +235,16 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
         bar = bar.child(
             el().key("bottom-hide")
                 .role("button")
-                .label(Bind::BottomToggle.tip(opencode_i18n::t!("session.panel.bottom.hide")))
+                .label_static(opencode_i18n::t!("session.panel.bottom.hide"))
+                .help(opencode_i18n::t!("session.panel.bottom.hide"))
+                .help_keys(Bind::BottomToggle.keycaps())
                 .size(28.0, 28.0)
                 .radius(6.0)
                 .center()
                 .hover(p.hover)
                 .press(p.pressed)
                 .hover_motion(INSTANT, INSTANT)
-                .on_press(|s: &mut H| toggle_bottom_region(s))
+                .on_press_tx(|s: &mut H, tx| toggle_bottom_region(s, tx))
                 .child(icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted)),
         );
     } else if reserve_toggle {
@@ -239,6 +254,75 @@ pub(super) fn tab_bar<H: PanelsHost + 'static>(
         bar = bar.child(el().key("side-toggle-slot").size(28.0, 28.0).children(toggle));
     }
 
+    bar
+}
+
+/// Sleek narrow header bar for a compact vertical Side tape (`<= 88 pt` wide): keeps the
+/// active tab draggable between panes plus a direct close button without overflowing.
+pub(super) fn compact_side_bar<H: PanelsHost + 'static>(
+    host: &H,
+    p: &Pal,
+    pane: SessionPane,
+    entries: &[&ResolvedEntry],
+    pane_active: Option<&str>,
+) -> El {
+    let active = pane_active
+        .and_then(|k| entries.iter().find(|e| e.key == k).copied())
+        .or_else(|| entries.first().copied());
+    let mut bar = row()
+        .w_full()
+        .h(crate::width::COMPACT_SIDE_BAR_H)
+        .px(4.0)
+        .gap(2.0)
+        .center()
+        .window_drag();
+    if let Some(entry) = active {
+        let drag_key = entry.key.clone();
+        let drag_title = entry.tab.title.clone();
+        let close_key = entry.key.clone();
+        let menu_key = entry.key.clone();
+        let draggable = !entry.tab.pinned && entry.tab.draggable;
+        let focused = is_pane_focused(host, pane, entries, pane_active);
+        let mut grip = el()
+            .key(format!("side-compact-tab-{}", safe_id(&entry.key)))
+            .role("tab")
+            .label(entry.tab.title.clone())
+            .help(entry.tab.title.clone())
+            .size(22.0, 22.0)
+            .radius(5.0)
+            .center()
+            .hover(p.hover)
+            .press(p.pressed)
+            .hover_motion(INSTANT, INSTANT)
+            .on_secondary_press(move |s: &mut H, ev: PointerPress, tx: &mut Tx| on_open_tab_menu(s, &menu_key, ev, tx))
+            .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| {
+                side_tab_gesture(s, &drag_key, &drag_title, draggable, focused, d, tx);
+            });
+        if let Some(glyph) = entry.tab.icon {
+            grip = grip.child(icon(glyph, 13.0).color(if focused { p.text } else { p.muted }));
+        } else {
+            grip = grip.child(text("•").font(TAB_SMALL).color(p.muted));
+        }
+        bar = bar.child(grip);
+        if entry.tab.can_close() {
+            bar = bar.child(
+                el().key(format!("side-compact-close-{}", safe_id(&entry.key)))
+                    .role("button")
+                    .label_static(opencode_i18n::t!("common.close"))
+                    .help(opencode_i18n::t!("common.close"))
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(p.hover)
+                    .press(p.pressed)
+                    .hover_motion(INSTANT, INSTANT)
+                    .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+                        close_side_tab(s, &close_key, tx);
+                    })
+                    .child(icon(&ic::CLOSE, 12.0).color(p.icon_muted)),
+            );
+        }
+    }
     bar
 }
 
@@ -411,7 +495,19 @@ fn tab_trigger<H: PanelsHost + 'static>(
     });
 
     if let Some(label) = lead {
-        pill = pill.child(label.shrink().min_w(0.0));
+        // Match `[data-slot="tabs-trigger"]` (`packages/ui/src/navigation/tabs/tabs.css:62,202,522-527`):
+        // shrink the label with the tab and clip any excess to the trigger's full height so a
+        // custom tab label never paints over the close button.
+        pill = pill.child(
+            row()
+                .key("lead")
+                .h_full()
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .clip_soft(0.0)
+                .child(label.shrink().min_w(0.0)),
+        );
     } else if entry.tab.file.is_some() {
         // `packages/gui-plugins/src/file/label.tsx:8-20`: `<div class="flex items-center gap-x-2 min-w-0">`
         // with 16 pt file icon (`tab-fileicon-color` / `-mono`) and `font-medium` `tracking-normal` label.
@@ -557,26 +653,43 @@ fn on_mouse_dismiss_new_tab(
     pointer: bool,
     tx: &mut Tx,
 ) {
-    tx.instant();
     let event = if pointer { WidthHoldEvent::MouseClose(meta.clone()) } else { WidthHoldEvent::Release };
     host.side_mut().width_holds[pane as usize].step(event);
     dismiss_side_new_tab(host, nid);
+    if crate::side_open(host) {
+        tx.instant();
+    } else {
+        tx.animated();
+    }
 }
 
-fn on_open_new_tab(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx) {
+fn on_toggle_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx) {
     tx.instant();
     release_pane_width_hold(host, pane);
-    open_side_new_tab(host, pane);
-    // A press on `+` is a press inside the region: in Desktop the button takes the focus, so the
-    // region is `data-focused` and its new tab shows in the selected ink (`tabs.css:578-584`).
-    host.side_mut().focus.press();
+    if matches!(host.side().menu, SideMenu::Add { pane: mp, .. } if mp == pane) {
+        host.side_mut().menu = SideMenu::Closed;
+        return;
+    }
+    host.wake_panel_launchers();
+    let active = if tx.focus_visible() { Some(0) } else { None };
+    let side = host.side_mut();
+    side.focus.press();
+    side.active_pane_focus = pane;
+    side.menu = SideMenu::Add { pane, active };
     host.set_composer_focused(false);
+    tx.focus_when_shown("side-add-menu", false);
 }
 
-fn on_open_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, ev: PointerPress, tx: &mut Tx) {
+fn on_open_add_menu(host: &mut dyn PanelsHost, pane: SessionPane, tx: &mut Tx) {
     tx.instant();
+    release_pane_width_hold(host, pane);
     host.wake_panel_launchers();
-    host.side_mut().menu = SideMenu::Add { pane, x: ev.x, y: ev.y };
+    let side = host.side_mut();
+    side.focus.press();
+    side.active_pane_focus = pane;
+    side.menu = SideMenu::Add { pane, active: None };
+    host.set_composer_focused(false);
+    tx.focus_when_shown("side-add-menu", false);
 }
 
 fn on_tab_press(host: &mut dyn PanelsHost, key: &str, tx: &mut Tx) {

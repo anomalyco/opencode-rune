@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use rune_luau::Script;
+use rune_psychoscript::Script;
 
 use crate::hot::Prepared;
 
@@ -284,7 +284,13 @@ impl Hot {
 pub struct Body {
     pub text: Rc<str>,
     pub items: Option<Rc<Items>>,
+    /// Whether this body landed as split `items` (stays `true` after `items` is dropped once
+    /// pinned in the adopted plugin VM so cache hits still expose `{ items, json }`).
+    pub has_items: bool,
     pub generation: i64,
+    /// Generation when this body's `text`/`items` payload landed via `Ok`, preserved when a
+    /// subsequent `Err` reload keeps `last` under a newer `generation`.
+    pub payload_generation: i64,
 }
 
 /// An answer split into the items it lists and the rest of it (its other members).
@@ -313,22 +319,27 @@ pub struct Fetched {
 /// One cached server read (`Server:Resource(path, version)`): asked for at a version, answered
 /// later. A read asked for at a new version keeps showing the last answer while it loads.
 ///
+/// Each fetch carries a caller-supplied `attempt` token and each landed answer takes a monotonic
+/// `generation` floor, so dropping and recreating a ticket (for example via `Server:Invalidate` or
+/// idle pruning) never lets an older in-flight fetch land on a new read or reuses an earlier
+/// generation number.
+///
 /// ```text
-/// Empty ─ Ask(v) ▶ Loading(v) ─ Land(v, Ok) ▶ Ready(v) ─ Ask(w≠v) ▶ Loading(w, last)
-///                             └ Land(v, Err) ▶ Failed(v)
+/// Empty ─ Ask(v, a) ▶ Loading(v, a) ─ Land(a, g, Ok) ▶ Ready(v) ─ Ask(w≠v, b) ▶ Loading(w, b, last)
+///                                   └ Land(a, g, Err) ▶ Failed(v)
 /// ```
 #[derive(Default)]
 pub enum Ticket {
     #[default]
     Empty,
-    Loading { version: u64, last: Option<Body> },
+    Loading { version: u64, attempt: u64, last: Option<Body> },
     Ready { version: u64, body: Body },
     Failed { version: u64, error: String, last: Option<Body> },
 }
 
 pub enum TicketEvent {
-    Ask(u64),
-    Land(u64, Result<Fetched, String>),
+    Ask { version: u64, attempt: u64 },
+    Land { attempt: u64, generation: i64, answer: Result<Fetched, String> },
 }
 
 pub enum TicketEffect {
@@ -339,34 +350,55 @@ impl Ticket {
     pub fn step(self, event: TicketEvent) -> (Ticket, Vec<TicketEffect>) {
         use Ticket as T;
         match (self, event) {
-            (T::Loading { version, last }, TicketEvent::Ask(v)) if v == version => (T::Loading { version, last }, vec![]),
-            (T::Ready { version, body }, TicketEvent::Ask(v)) if v == version => (T::Ready { version, body }, vec![]),
-            (T::Failed { version, error, last }, TicketEvent::Ask(v)) if v == version => (T::Failed { version, error, last }, vec![]),
-            (state, TicketEvent::Ask(v)) => (T::Loading { version: v, last: state.body().cloned() }, vec![TicketEffect::Fetch(v)]),
-            (T::Loading { version, last }, TicketEvent::Land(v, answer)) if v == version => {
-                let generation = last.as_ref().map_or(0, |b| b.generation) + 1;
+            (T::Loading { version, attempt, last }, TicketEvent::Ask { version: v, .. }) if v == version => {
+                (T::Loading { version, attempt, last }, vec![])
+            }
+            (T::Ready { version, body }, TicketEvent::Ask { version: v, .. }) if v == version => (T::Ready { version, body }, vec![]),
+            (T::Failed { version, error, last }, TicketEvent::Ask { version: v, .. }) if v == version => {
+                (T::Failed { version, error, last }, vec![])
+            }
+            (state, TicketEvent::Ask { version: v, attempt }) => {
+                (T::Loading { version: v, attempt, last: state.body().cloned() }, vec![TicketEffect::Fetch(attempt)])
+            }
+            (T::Loading { version, attempt, last }, TicketEvent::Land { attempt: a, generation, answer }) if a == attempt => {
+                let generation = generation.max(last.as_ref().map_or(0, |b| b.generation) + 1);
                 match answer {
-                    Ok(f) => (
-                        T::Ready {
-                            version,
-                            body: Body { text: f.text.into(), items: f.items.map(Rc::new), generation },
-                        },
-                        vec![],
-                    ),
+                    Ok(f) => {
+                        let has_items = f.items.is_some();
+                        (
+                            T::Ready {
+                                version,
+                                body: Body {
+                                    text: f.text.into(),
+                                    items: f.items.map(Rc::new),
+                                    has_items,
+                                    generation,
+                                    payload_generation: generation,
+                                },
+                            },
+                            vec![],
+                        )
+                    }
                     Err(error) => (
                         T::Failed {
                             version,
                             error,
                             last: last
                                 .map(|b| Body { generation, ..b })
-                                .or(Some(Body { text: "".into(), items: None, generation })),
+                                .or(Some(Body {
+                                    text: "".into(),
+                                    items: None,
+                                    has_items: false,
+                                    generation,
+                                    payload_generation: generation,
+                                })),
                         },
                         vec![],
                     ),
                 }
             }
-            // An answer for a version nobody waits for any more.
-            (state, TicketEvent::Land(..)) => (state, vec![]),
+            // An answer for an attempt nobody waits for any more.
+            (state, TicketEvent::Land { .. }) => (state, vec![]),
         }
     }
 
@@ -375,6 +407,15 @@ impl Ticket {
         match self {
             Ticket::Empty => None,
             Ticket::Loading { last, .. } | Ticket::Failed { last, .. } => last.as_ref(),
+            Ticket::Ready { body, .. } => Some(body),
+        }
+    }
+
+    /// Mutable access to the last answer's body, if any.
+    pub fn body_mut(&mut self) -> Option<&mut Body> {
+        match self {
+            Ticket::Empty => None,
+            Ticket::Loading { last, .. } | Ticket::Failed { last, .. } => last.as_mut(),
             Ticket::Ready { body, .. } => Some(body),
         }
     }

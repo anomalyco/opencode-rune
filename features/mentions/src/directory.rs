@@ -7,12 +7,38 @@
 //! (`listPickerDirectory`, `workspaces/selection/domain.ts:422-437`).
 
 use opencode_kit::client::Server;
+use opencode_kit::servers::ServerKey;
 use opencode_kit::servers::fs::{Kind, completion_exact, completion_matches, completion_search};
-use rune::machine::Effects;
-use rune::Tx;
+use rune::machine::{Attempt, Effects, Seq};
+use rune::{Latest, Tx, Waker};
 
 use crate::search;
 use crate::MentionsHost;
+
+/// The directory list's search state, scoped to the server it searched so rows never bleed
+/// across servers.
+#[derive(Default)]
+pub struct State {
+    pub search: search::Search,
+    seq: Seq,
+    server: Option<ServerKey>,
+    fetch: Latest<(ServerKey, Attempt, Option<Vec<String>>)>,
+}
+
+impl State {
+    /// Connects the waker to the listing fetch.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.fetch.set_waker(waker);
+    }
+
+    /// Closes the search when `server`'s connection is removed or replaced.
+    pub fn forget(&mut self, server: &ServerKey) {
+        if self.server.as_ref() == Some(server) {
+            search::step(&mut self.seq, &mut self.search, search::Event::Closed);
+            self.server = None;
+        }
+    }
+}
 
 /// The rows for `query`: the typed path itself when it names a directory with nothing left to
 /// match, then the directories under its parent matched by prefix. `None` when the server
@@ -39,18 +65,23 @@ pub fn rows(server: &Server, directory: &str, home: &str, query: &str) -> Option
 pub fn sync(host: &mut dyn MentionsHost, query: Option<&str>, tx: &mut Tx) {
     let now = tx.clock();
     let live = host.is_live();
-    if query.is_none() && matches!(host.mentions().directories, search::Search::Closed) {
+    let server_key = host.server_key();
+    if query.is_none() && matches!(host.mentions().directory.search, search::Search::Closed) {
         return;
     }
     let effects = {
-        let m = host.mentions_mut();
+        let d = &mut host.mentions_mut().directory;
+        if d.server.as_ref() != Some(&server_key) {
+            search::step(&mut d.seq, &mut d.search, search::Event::Closed);
+            d.server = Some(server_key);
+        }
         match query {
             Some(query) => search::step(
-                &mut m.directory_seq,
-                &mut m.directories,
+                &mut d.seq,
+                &mut d.search,
                 search::Event::Changed { query, files: live, sessions: false, literal: true, now },
             ),
-            None => search::step(&mut m.directory_seq, &mut m.directories, search::Event::Closed),
+            None => search::step(&mut d.seq, &mut d.search, search::Event::Closed),
         }
     };
     run(host, effects, tx);
@@ -65,15 +96,16 @@ fn run(host: &mut dyn MentionsHost, effects: impl IntoIterator<Item = search::Ef
         }
         return;
     };
+    let server_key = host.server_key();
     let directory = host.active_directory();
     let home = host.directory_home(&directory);
     for effect in effects {
         match effect {
             search::Effect::WakeAt(due) => tx.wake_at(due),
             search::Effect::SearchFiles { attempt, query } => {
-                let (server, directory, home) = (server.clone(), directory.clone(), home.clone());
-                host.mentions_mut().directory_fetch.request(query, move |query| {
-                    (attempt, rows(&server, &directory, &home, &query))
+                let (server, server_key, directory, home) = (server.clone(), server_key.clone(), directory.clone(), home.clone());
+                host.mentions_mut().directory.fetch.request(query, move |query| {
+                    (server_key, attempt, rows(&server, &directory, &home, &query))
                 });
             }
             // A directory list never searches sessions.
@@ -87,25 +119,27 @@ fn run(host: &mut dyn MentionsHost, effects: impl IntoIterator<Item = search::Ef
 pub fn poll(host: &mut dyn MentionsHost, tx: &mut Tx) -> bool {
     let now = tx.clock();
     let (fetched, due) = {
-        let m = host.mentions();
-        (m.directory_fetch.take(), m.directories.next_due().is_some_and(|due| now + 1e-9 >= due))
+        let d = &host.mentions().directory;
+        (d.fetch.take(), d.search.next_due().is_some_and(|due| now + 1e-9 >= due))
     };
     if fetched.is_none() && !due {
         return false;
     }
     let (changed, effects) = {
-        let m = host.mentions_mut();
+        let d = &mut host.mentions_mut().directory;
         let mut changed = false;
         let mut effects = Effects::none();
-        if let Some((attempt, paths)) = fetched {
-            let before = m.directories.clone();
-            effects.extend(search::step(&mut m.directory_seq, &mut m.directories, search::Event::Files { attempt, paths }));
-            changed |= m.directories != before;
+        if let Some((srv, attempt, paths)) = fetched
+            && d.server.as_ref() == Some(&srv)
+        {
+            let before = d.search.clone();
+            effects.extend(search::step(&mut d.seq, &mut d.search, search::Event::Files { attempt, paths }));
+            changed |= d.search != before;
         }
-        if m.directories.next_due().is_some_and(|due| now + 1e-9 >= due) {
-            let before = m.directories.clone();
-            effects.extend(search::step(&mut m.directory_seq, &mut m.directories, search::Event::Due { now }));
-            changed |= m.directories != before;
+        if d.search.next_due().is_some_and(|due| now + 1e-9 >= due) {
+            let before = d.search.clone();
+            effects.extend(search::step(&mut d.seq, &mut d.search, search::Event::Due { now }));
+            changed |= d.search != before;
         }
         (changed, effects)
     };
@@ -119,19 +153,19 @@ pub fn poll(host: &mut dyn MentionsHost, tx: &mut Tx) -> bool {
 
 /// The rows to list: this query's, or the last one's while the next search runs.
 pub fn paths(host: &dyn MentionsHost) -> Vec<String> {
-    host.mentions().directories.files().to_vec()
+    host.mentions().directory.search.files().to_vec()
 }
 
 /// Whether the listed rows answer an earlier query, so the keys can't highlight or pick them.
 pub fn stale(host: &dyn MentionsHost, query: &str) -> bool {
-    host.mentions().directories.files_stale(query)
+    host.mentions().directory.search.files_stale(query)
 }
 
 /// Closes the directory search and its timers.
 pub fn close(host: &mut dyn MentionsHost) {
-    if matches!(host.mentions().directories, search::Search::Closed) {
+    if matches!(host.mentions().directory.search, search::Search::Closed) {
         return;
     }
-    let m = host.mentions_mut();
-    search::step(&mut m.directory_seq, &mut m.directories, search::Event::Closed);
+    let d = &mut host.mentions_mut().directory;
+    search::step(&mut d.seq, &mut d.search, search::Event::Closed);
 }

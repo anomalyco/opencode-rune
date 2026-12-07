@@ -23,7 +23,7 @@ const AGE: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.04).feat
 /// Show more and Archived: a ghost-muted Button (`button.css`), 13/20, 440.
 const BUTTON: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04).features("\"tnum\"");
 /// The chevron's turn (`transition-transform`: 150 ms, Tailwind's default ease).
-const TURN: Curve = Curve::tween(0.15, Easing::cubic(0.4, 0.0, 0.2, 1.0));
+const TURN: Spring = Spring::new(0.15, 0.0);
 
 /// The inbox in the sidebar's list slot. `inset` is the sidebar's start and end padding, which
 /// the Working shelf's hairline bleeds across to the panel's edge.
@@ -65,7 +65,8 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
                 el().w_full().pt(space_above(&built, i)).child(item.build(s, &pal, &built_order, &built_drafts, &built_epoch))
             },
         )
-        .virtual_rows_version(version);
+        .virtual_rows_version(version)
+        .virtual_overscan(0.5, 0.25);
     col()
         .key("sidebar-inbox")
         .role("list")
@@ -144,7 +145,8 @@ enum Line {
 /// The list's rows in order: `drafts` drafts under their header, the open session's card when no
 /// group shows it, Needs attention under its header, the pinned and the recent sessions under the
 /// Recent header (`opencode#66494`, with Show more), Working when it isn't the shelf (peeking the
-/// selected session when collapsed, `opencode#66500`), Archived under its toggle, and the empty line.
+/// selected session when collapsed, `opencode#66500`), Archived under its toggle (peeking the
+/// selected archived session when collapsed, `opencode#67280`), and the empty line.
 fn items(order: &Order, ui: InboxUi, drafts: usize) -> Vec<Line> {
     let mut out = Vec::new();
     if drafts > 0 {
@@ -239,7 +241,14 @@ pub(crate) fn reveal(s: &App, key: &str, tx: &mut Tx) {
     let items = items(&order, ui, drafts.len());
     let epoch = epoch(&items, &order);
     let card = format!("ib-{key}");
-    let row = items.iter().find(|l| matches!(l, Line::Card { at, .. } if order.rows[*at].key == card)).map(|l| l.key(&order, &drafts, &epoch));
+    let row = items
+        .iter()
+        .find(|l| match l {
+            Line::Card { at, .. } => order.rows[*at].key == card,
+            Line::Draft { at, .. } => drafts[*at] == key,
+            _ => false,
+        })
+        .map(|l| l.key(&order, &drafts, &epoch));
     tx.scroll_into_view(row.unwrap_or(card));
 }
 
@@ -290,7 +299,7 @@ impl Line {
             Line::Toggle(Group::Archived) => {
                 let open = s.kernel.slots.get(&crate::restore::RESTORE).inbox.archived_expanded;
                 toggle_header(s, p, Group::Archived, open, false).on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+                    if !tx.by_keys() { s.inbox_focus.note_pointer(); }
                     tx.instant();
                     s.toggle_inbox_archived();
                 })
@@ -306,7 +315,7 @@ impl Line {
                 // Focus stays on the button, which goes to the group's end as Show less, and
                 // the list stays where it is (`inbox.tsx`: the same button, its label changed).
                 ghost_button(p, "inbox-more", label).on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+                    if !tx.by_keys() { s.inbox_focus.note_pointer(); }
                     tx.instant();
                     let opening = !s.kernel.slots.get(&crate::restore::RESTORE).inbox.recent_expanded;
                     s.toggle_inbox_recent();
@@ -320,7 +329,7 @@ impl Line {
                     let brought = order.group(Group::Recent).len().saturating_sub(first);
                     let near = brought as f32 * (CARD_H + 2.0) <= 1.5 * s.sidebar_inbox.height;
                     if opening && !near && let Some(row) = order.group(Group::Recent).get(first) {
-                        tx.focus(row.key.clone(), s.sidebar_inbox.focus.ring());
+                        tx.focus(row.key.clone(), s.inbox_focus.ring());
                     }
                 })
             }
@@ -370,7 +379,7 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
         .gap(8.0)
         .pt(7.0)
         // From 1pt into the sidebar to 1pt short of the panel, past the 8pt gutter (`--sidebar-divider-bleed`).
-        .child(el().key("inbox-working-rule").absolute(1.0 - inset.0, 0.0).w(*s.sidebar_w - 2.0 + 8.0).h(1.0).fill(p.border_muted))
+        .child(el().key("inbox-working-rule").pin(Some(1.0 - inset.0), Some(0.0), Some(1.0 - inset.1 - 8.0), None).h(1.0).fill(p.border_muted))
         .child(working_header(s, p, open));
     if s.sidebar_inbox.height > 0.0 {
         shelf = shelf.max_h(s.sidebar_inbox.height * 0.4);
@@ -394,7 +403,7 @@ fn header(p: &Pal, id: &str, label: &str) -> El {
 /// The Working header, on the shelf or in the list: its label shimmers while it's shut.
 fn working_header(s: &App, p: &Pal, open: bool) -> El {
     toggle_header(s, p, Group::Working, open, !open).on_press_tx(|s: &mut App, tx: &mut Tx| {
-        if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+        if !tx.by_keys() { s.inbox_focus.note_pointer(); }
         tx.instant();
         s.toggle_inbox_working();
     })
@@ -404,7 +413,7 @@ fn working_header(s: &App, p: &Pal, open: bool) -> El {
 /// turns shut, and whose label shimmers when `shimmer`.
 fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool) -> El {
     let label = if shimmer {
-        session_view::working::shimmer(s, p, group_label(g), HEADER, 0.0)
+        session_view::working::shimmer(s, p, group_label(g), HEADER)
     } else {
         text(group_label(g)).key("label").font(HEADER).color(p.muted).group_color(p.text)
     };
@@ -427,8 +436,8 @@ fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool) -> El {
                 .key("chevron")
                 .color(p.muted)
                 .group_color(p.text)
-                .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()
-                .rotate_motion(TURN),
+                .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()
+                .motion(TURN),
         )
 }
 
@@ -464,7 +473,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
         .shrink()
         .min_w(0.0)
         .gap(8.0)
-        .center_y()
+        .center_y().py(2.0).mt(-2.0).mb(-2.0)
         .clip_soft(0.0)
         .child(text(name.clone()).font(LINE).color(p.muted).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
     if e.worktree {
@@ -483,18 +492,28 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
         InboxStatus::Ready => {}
         InboxStatus::Working => end = end.child(activity_ring(p)),
         status => {
-            let fill = match status {
-                InboxStatus::Approval | InboxStatus::Input => p.warning,
-                InboxStatus::Failed => p.danger,
-                _ => p.bg_accent,
+            use session_view::style::{DOT, Dot, status_dot};
+            let dot = match status {
+                InboxStatus::Approval | InboxStatus::Input => Dot::Attention,
+                InboxStatus::Failed => Dot::Failed,
+                _ => Dot::Unread,
             };
-            end = end.child(el().key("dot").size(7.0, 7.0).radius(3.5).fill(fill));
+            end = end.child(el().key("dot").child(status_dot(p, dot, DOT)));
         }
     }
-    if let Some(label) = age(e.status, e.since, *s.now_ms) {
+    let key = e.key();
+    if e.status == InboxStatus::Working {
+        if let Some(since) = e.since {
+            let (faint, locale) = (p.faint, opencode_i18n::locale().id());
+            end = end.child(rune::region_with(format!("age-{key}"), (since, faint, locale), || {
+                let min_ms = s.now_minute_ms();
+                let now = if min_ms.saturating_sub(since) >= 60_000 { min_ms } else { s.now_second_ms() };
+                text(age(InboxStatus::Working, Some(since), now).unwrap_or_default()).font(AGE).color(faint)
+            }));
+        }
+    } else if let Some(label) = age(e.status, e.since, s.now_minute_ms()) {
         end = end.child(text(label).key("age").font(AGE).color(p.faint));
     }
-    let key = e.key();
     let (id, menu_id) = (key.clone(), key.clone());
     let archived = info.archived.is_some();
     // `inbox.tsx` `InboxSessionCard`: a pinned session's pin after its title, muted.
@@ -525,7 +544,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
             if focused {
                 let order = crate::session::inbox::focus::visible_card_keys(s);
                 let _ = crate::session::inbox::focus::step(
-                    &mut s.sidebar_inbox.focus,
+                    &mut s.inbox_focus,
                     crate::session::inbox::focus::FocusEvent::Focused {
                         key: follow_key.clone(),
                         group,
@@ -548,7 +567,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
             let now_epoch = epoch(&now_items, &order);
             let now_order = crate::session::inbox::focus::visible_card_keys_from(&order, ui, &now_drafts);
             let effects = crate::session::inbox::focus::step(
-                &mut s.sidebar_inbox.focus,
+                &mut s.inbox_focus,
                 crate::session::inbox::focus::FocusEvent::Blurred {
                     key: &follow_key,
                     now_group,
@@ -575,11 +594,11 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
             }
         })
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+            if !tx.by_keys() { s.inbox_focus.note_pointer(); }
             s.open_inbox_session(&id, tx);
         })
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-            s.sidebar_inbox.focus.note_pointer();
+            s.inbox_focus.note_pointer();
             open_menu(s, &menu_id, archived, press, tx);
         })
         .child(
@@ -619,6 +638,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
 /// A card's right-click menu: Pin (or Unpin), Rename, Export…, the read mark, Archive (or
 /// Unarchive), then Delete…, each on the card's server.
 fn open_menu(s: &mut App, key: &str, archived: bool, at: rune::PointerPress, tx: &mut Tx) {
+    crate::session_menu::hydrate(s);
     let (server, id) = s.inbox_target(key);
     let pin = PinRef::new(server.clone(), id.clone());
     let pinned = pins::state(s).doc.is_pinned(&pin);
@@ -627,10 +647,13 @@ fn open_menu(s: &mut App, key: &str, archived: bool, at: rune::PointerPress, tx:
         crate::session_menu::Line::Item(i) if matches!(i.id, "read" | "unread") => Some(Item::new(i.id, i.title)),
         _ => None,
     })).flatten();
-    // `inbox.tsx:830-845,989-998` (opencode#66576): Rename, Pin/Unpin, Mark read/unread, ---, Copy >, Export…, ---, Archive/Unarchive, Delete….
+    // `inbox.tsx:930-945` (opencode#66576, opencode#67748): Rename, Regenerate title, Pin/Unpin, Mark read/unread, ---, Copy >, Export..., ---, Archive/Unarchive, Delete...
+    let regenerating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(&server, &id);
+    let subagent = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.parent.is_some())).unwrap_or(false);
     let copy_sub = crate::servers::runtime::with_server(s, &server, |s| crate::session_menu::copy::submenu(s, &server, &id)).flatten();
     let mut menu = Menu::new(t!("command.category.session"))
-        .item(Item::new("rename", t!("common.rename")))
+        .item(Item::new("rename", t!("common.rename")).enabled(!regenerating))
+        .item(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(!subagent && !regenerating))
         .item(Item::new("pin", if pinned { t!("sidebar.recent.unpin") } else { t!("sidebar.recent.pin") }))
         .items(read)
         .separator();
@@ -650,7 +673,7 @@ fn open_menu(s: &mut App, key: &str, archived: bool, at: rune::PointerPress, tx:
             // Pins are shared with the other sidebar layouts (`usePins`).
             Some("pin") => pins::update(s, |doc| if pinned { doc.unpin(&pin) } else { doc.pin(pin) }),
             Some("rename") => s.open_rename_dialog(&target),
-            Some(action @ ("export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
+            Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
             Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
             Some("archive") => s.on_inbox_row(&key, |s, id| s.archive_session(id, tx)),
             Some("unarchive") => s.on_inbox_row(&key, |s, id| s.unarchive_session(id)),
@@ -670,7 +693,7 @@ pub(crate) fn draft_ids(s: &App) -> Vec<String> {
     s.tabs
         .iter()
         .rev()
-        .filter(|t| t.is_draft() && (matches!(&*s.route, Route::Draft(id) if *id == t.id) || s.draft_has_content(&t.id)))
+        .filter(|t| t.is_draft() && s.tab_visible(t) && (matches!(&*s.route, Route::Draft(id) if *id == t.id) || s.draft_has_content(&t.id)))
         .map(|t| t.id.clone())
         .collect()
 }
@@ -681,8 +704,7 @@ fn draft_card(s: &App, p: &Pal, tab: &crate::tabs::Tab) -> El {
     let selected = matches!(&*s.route, Route::Draft(id) if *id == tab.id);
     let project = (tab.server == crate::servers::runtime::current()).then(|| s.project_at(&tab.directory)).flatten();
     let name = project_or_dir(project, &tab.directory);
-    let words = s.draft_text(&tab.id).unwrap_or_default();
-    let title = words.trim().lines().next().filter(|l| !l.trim().is_empty()).map_or_else(|| t!("command.session.new").to_owned(), |l| l.trim().to_owned());
+    let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
     let (open, menu) = (tab.uid(), tab.uid());
     let card = col()
         .key(format!("ib-{}", tab.id))
@@ -734,3 +756,44 @@ static SERVER: Icon = Icon {
     view: 20.0,
     body: r#"<rect x="3.35547" y="1.92969" width="13.2857" height="16.1429" stroke="currentColor"/><rect x="3.35547" y="11.9297" width="13.2857" height="6.14286" stroke="currentColor"/><rect x="12.8555" y="14.2852" width="1.42857" height="1.42857" fill="currentColor"/><rect x="10" y="14.2852" width="1.42857" height="1.42857" fill="currentColor"/>"#,
 };
+
+mod archived_peek_scene {
+    use crate::App;
+    use crate::layout_state::TabLayout;
+    use opencode_kit::model::SessionInfo;
+
+    fn open_archived_peek(s: &mut App) {
+        crate::scenes::open_scene(s);
+        s.finish_stream();
+        s.settings.tab_layout = TabLayout::Inbox;
+        *s.layout = crate::layout_state::Shell::at_rest(TabLayout::Inbox);
+        let ui = &mut s.kernel.slots.get_mut(&crate::restore::RESTORE).inbox;
+        ui.working_expanded = true;
+        ui.archived_expanded = false;
+        let here = crate::servers::runtime::active(s).clone();
+        let t0 = *s.now_ms;
+        let dir = s.projects.first().map(|p| p.directory.clone()).unwrap_or_else(|| "/work/demo".into());
+        let make = |id: &str, title: &str, updated: i64, archived: Option<i64>| SessionInfo {
+            id: id.into(),
+            title: title.into(),
+            directory: dir.clone(),
+            updated,
+            idle: Some(updated),
+            viewed: Some(updated),
+            archived,
+            ..SessionInfo::default()
+        };
+        *s.sessions = vec![make("ses_peek_active", "Active session", t0, None)];
+        s.sidebar_inbox.archives.entry(here.clone()).or_default().list = vec![
+            make("ses_peek_archived_other", "Other archived session", t0 - 150, Some(t0 + 20)),
+            make("ses_peek_archived_selected", "Selected archived session", t0 - 50, Some(t0 + 10)),
+        ];
+        *s.route = crate::Route::Session { id: "ses_peek_archived_selected".into(), server: here };
+        s.sidebar_inbox.heard_sessions();
+        crate::inbox_model::settle_now(s, &mut rune::Tx::default());
+    }
+
+    rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+        ("archived-peek", open_archived_peek),
+    ]);
+}

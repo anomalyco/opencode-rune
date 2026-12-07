@@ -1,27 +1,27 @@
 {
-  "generated_at": "2026-11-30",
+  "generated_at": "2026-12-07",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "f11fa553a9642617353fca0a46d1b1f3aea0ebc4",
+  "upstream_head": "c4caf7724f857cb831a226820cc8d38ea1a6e998",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "1c07da20db",
-  "post_1114_commit_count": 946,
-  "post_1114_in_ledger": 345,
-  "post_1114_skipped": 601,
+  "rune_desktop_head": "ba2a6cd4a8",
+  "post_1114_commit_count": 1447,
+  "post_1114_in_ledger": 478,
+  "post_1114_skipped": 969,
   "post_1114_skipped_breakdown": {
-    "test-only": 44,
-    "ci-bench-deps": 35,
-    "docs-site-data": 103,
-    "tui-only": 36,
-    "cli-acp-only": 20,
-    "server-core-ai-codemode-internal": 363
+    "test-only": 68,
+    "ci-bench-deps": 47,
+    "docs-site-data": 137,
+    "tui-only": 49,
+    "cli-acp-only": 71,
+    "server-core-ai-codemode-internal": 597
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 366,
+  "total_ledger_rows": 499,
   "status_counts": {
-    "have it": 269,
-    "not applicable": 95,
+    "have it": 367,
+    "not applicable": 130,
     "differs on purpose": 1,
     "partly": 1,
     "missing": 0
@@ -6806,7 +6806,7 @@
       "summary": "Displays image attachments returned in tool call results as clickable 88 px 3:2 thumbnail tiles below the tool call in the timeline (fetching media: refs or inline data: images from the tool result on demand and opening the image preview on click).",
       "size": "M",
       "status": "have it",
-      "status_evidence": "Ported in opencode-rune #1321 (b60e692ec, head 3d13135037, CI run 45848899722 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped) on top of Rune's existing Part::Tool.files parsing, RowContent::ToolImages, and images::gallery bento grid + lightbox: removed duplicate step-images-* inside open Block::Group (crates/session-view/src/turns/view.rs), rendered failed image refs as retryable OUTLINE_PHOTO button tiles with pointer cursor (crates/session-view/src/images/mod.rs, timeline/attachments.rs, scripts/cursor-allow.txt), and guarded grouped_read with !images::shows(files) (crates/session-view/src/turns/mod.rs). Official: packages/session-ui/src/tools/tool-result-images.tsx, timeline-next/tools/{tool-display,context-group}.tsx, components/message-part.css. Verified headless on Windows x64 PR build (--scene tool-result-images), all 3/3 cases pass: folded group shows loaded PNG + retryable failed tile, expanding group shows zero duplicate step-images-*, clicking loaded tile opens full-size image-preview lightbox. Not run: real window, macOS, Linux. Follow-up #1476 (dev c83e0e2e1) restored tool-result image tile hover border parity.",
+      "status_evidence": "Ported in opencode-rune #1321 (b60e692ec, head 3d13135037, CI run 45848899722 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped) on top of Rune's existing Part::Tool.files parsing, RowContent::ToolImages, and images::gallery bento grid + lightbox: removed duplicate step-images-* inside open Block::Group (crates/session-view/src/turns/view.rs), rendered failed image refs as retryable OUTLINE_PHOTO button tiles with pointer cursor (crates/session-view/src/images/mod.rs, timeline/attachments.rs, scripts/cursor-allow.txt), and guarded grouped_read with !images::shows(files) (crates/session-view/src/turns/mod.rs). Official: packages/session-ui/src/tools/tool-result-images.tsx, timeline-next/tools/{tool-display,context-group}.tsx, components/message-part.css. Verified headless on Windows x64 PR build (--scene tool-result-images), all 3/3 cases pass: folded group shows loaded PNG + retryable failed tile, expanding group shows zero duplicate step-images-*, clicking loaded tile opens full-size image-preview lightbox. Not run: real window, macOS, Linux. Follow-up #1476 (dev c83e0e2e1) restored tool-result image tile hover border parity. Intentional layout divergence (differs on purpose): tool-result images render in Rune's full-width bento grid (crates/session-view/src/images/bento.rs, images::gallery) rather than official's 88 px strip, kept intentionally.",
       "depends_on": "none",
       "risks": "none",
       "workstream": "UPSTREAM"
@@ -9210,6 +9210,3936 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-346",
+      "window": "post-1120",
+      "pr": 67285,
+      "sha": "e3d248298c",
+      "title": "fix(ui): keep floating surfaces clickable over desktop drag regions",
+      "merged": "2026-11-30",
+      "packages": [
+        "ui"
+      ],
+      "main_files": [
+        "packages/ui/src/styles/base.css"
+      ],
+      "summary": "Adds app-region: no-drag to [data-popper-positioner] and [data-floating-overlay] so menus and popovers portalled over desktop drag regions stay clickable in Chromium/Electron.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/popover/mod.rs",
+        "crates/opencode-ui/src/popup/view.rs",
+        "crates/opencode-ui/src/popup/standard.rs",
+        "crates/opencode-ui/src/sheet.rs"
+      ],
+      "status_evidence": "Already satisfied by construction in Rune: on Win32, WM_NCHITTEST queries window_drag_hits() (crates/rune/src/runtime/input/titlebar.rs:708-746), which returns empty while active_modal().is_some() and walks hits in reverse paint order emitting DragHit{drag:false} holes for every hit target above .window_drag(); on macOS, mac::own_window_dragging disables AppKit mouseDownCanMoveWindow and client paint-order hit-testing (top_target -> bare_drag_region) resolves .window_drag(). All Rune floating surfaces and scrims carry .on_press, .modal_tx, or .no_window_drag (crates/opencode-ui/src/{popover/mod.rs,popup/standard.rs,popup/view.rs,sheet.rs,widgets.rs} and apps/desktop/src/plugin_host/ui/surfaces.rs). [verified-hunks]",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-347",
+      "window": "post-1120",
+      "pr": 66850,
+      "sha": "30fd5027db",
+      "title": "feat(app): sign in first when connecting OpenCode",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/connect/console.tsx",
+        "packages/app/src/providers/connect/dialog-machine.ts",
+        "packages/app/src/providers/connect/dialog.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Starts OpenCode provider connection on an account sign-in screen with an API-key fallback link (and back-to-sign-in link on the API key form) plus an Open browser again button on the device-code waiting screen.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/connect/src/dialog.rs",
+        "features/connect/src/steps/mod.rs",
+        "features/connect/src/steps/auth.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "apps/desktop/src/dialogs/connect.rs"
+      ],
+      "status_evidence": "Merged in #1815 (dev 5ac8b5e503, head 658a3eb73e, CI run 46391753168 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): adds Body::ConsoleStart and Body::ConsoleKey, console_start and console_key views with Open Console link and Sign in instead button, Open browser again on ConsoleSignIn, official i18n keys, and --scene connect-console-{start,key,signin}. Verified headless on Windows x64 PR build (run 46387354256, 4/4 exit 0, peak <= 0.59 GiB): connect-console-start renders Connect OpenCode + Sign in with OpenCode + Use an API key instead, tapping console-api-key transitions to ConsoleKey (matching connect-console-key), and connect-console-signin renders ABCD-1234 + Copy sign-in link + Open browser again + Waiting for confirmation. Not run: real window, macOS, Linux.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-348",
+      "window": "post-1120",
+      "pr": 66845,
+      "sha": "c496a4d6bd",
+      "title": "feat(app): show usage badge in the model trigger",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/adapter.ts",
+        "packages/app/src/composer/composer.tsx",
+        "packages/app/src/composer/selection.ts",
+        "packages/app/src/usage/format.ts",
+        "packages/app/src/usage/limits.ts",
+        "packages/app/src/usage/model.tsx"
+      ],
+      "summary": "Displays a Free or remaining-budget badge (neutral or danger when low) next to the selected model name in the composer model trigger based on model pricing and usage limits.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/pickers/mod.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "crates/session-view/src/pickers/view.rs",
+        "apps/desktop/src/shell/view/composer.rs",
+        "apps/desktop/src/session/composer/pickers/mod.rs",
+        "apps/desktop/src/plugin_host/mod.rs",
+        "apps/desktop/src/plugin_host/bridge/cx.rs",
+        "apps/desktop/src/plugin_host/services/session.rs",
+        "plugins/usage/init.luau",
+        "plugins/usage/view.luau",
+        "crates/opencode-plugin-spec/contract.json"
+      ],
+      "status_evidence": "Merged in #1820 (dev f6182db0c6, head a3d7e17e38, CI run 46400028390 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): stores default-tier input_costs, computes model_trigger_badge (Free / low neutral / under-1-request danger / hidden when plenty or reached) with <$0.01 sliver formatting, renders model-trigger-badge inside model_trigger and toolbar folds, adds optional ModelBadge.left in opencode-plugin-spec, auto-loads Console usage limits on active Console model and reloads on session.execution.succeeded in plugins/usage, and adds --scene composer-badge-{free,low,out}. Verified headless on Windows x64 PR build (run 46397122104, 3/3 exit 0, peak <= 0.51 GiB): zero-click composer-badge-low renders neutral $2.50 left and composer-badge-out renders danger $0.50 left beside Claude Opus 5. Not run: real window, macOS, Linux.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-349",
+      "window": "post-1120",
+      "pr": 66847,
+      "sha": "4c8f882613",
+      "title": "feat(app): group free models last in the model picker",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/models/picker-sections.ts",
+        "packages/app/src/providers/models/provider-group.tsx",
+        "packages/app/src/providers/models/select-dialog.tsx",
+        "packages/app/src/providers/models/manage.tsx",
+        "packages/app/src/settings/models/models.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Splits free models into a dedicated Free group listed last in the model picker, Manage Models dialog, and Settings Models page, keeping Console workspace providers grouped together and preserving OpenCode's collapse key when only free models exist.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/catalog.rs",
+        "crates/session-view/src/pickers/mod.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "crates/session-view/src/pickers/dialog.rs",
+        "crates/session-view/src/pickers/drawer.rs",
+        "crates/session-view/src/pickers/manage.rs",
+        "features/settings/src/pages/models.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "apps/desktop/src/dialogs/model_picker/story.rs"
+      ],
+      "status_evidence": "Merged in #1823 (dev dd4226a216, head 63550c0507, CI run 46392521495 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): splits free models into a trailing Free group in the model picker, Manage Models dialog, and Settings Models page, preserving Console workspace provider grouping and OpenCode's collapse key when only free models exist; adds --scene model-picker-free-group, --scene manage-models-free-group, and --scene settings-models-free-group.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-350",
+      "window": "post-1120",
+      "pr": 66848,
+      "sha": "b17bceec97",
+      "title": "feat(app): switch OpenCode accounts from the model picker",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/models/picker-header.tsx",
+        "packages/app/src/providers/models/picker-sections.ts",
+        "packages/app/src/providers/models/select-dialog.tsx",
+        "packages/app/src/providers/models/select-dialog.css",
+        "packages/app/src/providers/connect/controller.ts",
+        "packages/app/src/providers/connect/dialog.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Adds an OpenCode account switcher header inside the model picker dialog so users with multiple Console accounts/workspaces can switch or add accounts directly from the picker.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/pickers/workspace.rs",
+        "crates/session-view/src/pickers/dialog.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "apps/desktop/src/session/composer/pickers/mod.rs",
+        "features/connect/src/lib.rs",
+        "features/connect/src/run.rs",
+        "apps/desktop/src/dialogs/connect.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Merged in #1824 (dev ca9104fa1f, head 45c7ac7b92, CI run 46396197981 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): adds OpenCode workspace account switcher header in the model picker dialog with account switching, Add account, and Manage accounts actions. Verified headless on Windows x64 PR build (run 46396197981, 5/5 PASS).",
+      "depends_on": "UP-349",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-351",
+      "window": "post-1120",
+      "pr": 66849,
+      "sha": "9268e29823",
+      "title": "feat(app): show Go usage in the model picker",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/usage/go-meter.tsx",
+        "packages/app/src/usage/go-meter.css",
+        "packages/app/src/usage/limits.ts",
+        "packages/app/src/usage/format.ts",
+        "packages/app/src/usage/dialog.tsx",
+        "packages/app/src/providers/models/picker-header.tsx",
+        "packages/app/src/providers/models/select-dialog.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Adds a compact Go usage meter (5-hour/weekly/monthly bars and reset copy) inside the model picker header alongside the account switcher and shares it with the usage dialog.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/pickers/go_meter.rs",
+        "crates/session-view/src/pickers/workspace.rs",
+        "crates/session-view/src/pickers/dialog.rs",
+        "plugins/usage/init.luau",
+        "plugins/usage/limits.luau",
+        "crates/opencode-plugin-spec/contract.json",
+        "apps/desktop/src/plugin_host/services/session.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Merged in #1824 (dev ca9104fa1f, head 45c7ac7b92, CI run 46396197981 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): adds Go usage meter (5h/weekly/monthly bars and reset copy) in the model picker workspace header via Models:SetGoUsage from plugins/usage. Verified headless on Windows x64 PR build (run 46396197981, 5/5 PASS).",
+      "depends_on": "UP-350",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-352",
+      "window": "post-1120",
+      "pr": 67280,
+      "sha": "e19c80c505",
+      "title": "fix(app): peek the selected archived session under collapsed Archived",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/titlebar/inbox.tsx"
+      ],
+      "summary": "Keeps a selected archived session peeking under the collapsed Archived toggle instead of lifting it into the top current slot, matching collapsed Working peek behavior.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/session/inbox/model.rs",
+        "apps/desktop/src/session/inbox/order.rs",
+        "apps/desktop/src/shell/view/inbox.rs"
+      ],
+      "status_evidence": "Merged in #1840 (dev 70cda2b0df, head 45f48445b8, CI run 46413755516 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): adds Sections::selected_archived, peek_slice, Order::selected_archived, Order::shows(Group::Archived, folds) peeking the selected archived session under collapsed Archived instead of lifting it to the top, and --scene archived-peek. Verified headless on Windows x64 PR build (run 46413755516, peak <= 0.46 GiB): collapsed Archived peeks only Selected archived session directly under Archived header while Other archived session stays hidden, and clicking Archived header expands both rows. Not run: real window, macOS, Linux.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-353",
+      "window": "post-1120",
+      "pr": 67330,
+      "sha": "45577dc99f",
+      "title": "fix(ui): let selects and menus render on the server",
+      "merged": "2026-11-30",
+      "packages": [
+        "ui"
+      ],
+      "main_files": [
+        "packages/ui/src/context/overlay-focus.tsx"
+      ],
+      "summary": "Adds typeof window === undefined SSR guards to retainOpenGesture and releaseOpenGesture in packages/ui/src/context/overlay-focus.tsx so Console site prerendering mounts selects and menus without throwing.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: adds two SSR guards (if (typeof window === 'undefined') return) in packages/ui/src/context/overlay-focus.tsx:36,44 (+ unit test) for SolidJS server-side rendering of the Console site; zero desktop runtime change. [verified-hunks]",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-354",
+      "window": "post-1120",
+      "pr": 67341,
+      "sha": "6612fe207c",
+      "title": "feat(session-ui): flatten Code Mode execute calls in New timeline",
+      "merged": "2026-11-30",
+      "packages": [
+        "session-ui",
+        "ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/codemode.ts",
+        "packages/session-ui/src/timeline-next/projection.ts",
+        "packages/session-ui/src/timeline-next/tools/codemode-tools.tsx",
+        "packages/session-ui/src/timeline-next/tools/script.tsx",
+        "packages/session-ui/src/timeline-next/tools/activity-label.ts",
+        "packages/session-ui/src/timeline-next/tools/tool-display.tsx",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/ui/src/i18n/en.ts"
+      ],
+      "summary": "Flattens Code Mode execute tool calls with 1..10 collapsed inner calls into normal timeline rows (with xN repeat badges, namespaced MCP mono chips, codemode_search/codemode_llm rows, and script error cards), falling back to a compact Script row with expandable step list above 10 calls.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/turns/codemode.rs",
+        "crates/session-view/src/turns/mod.rs",
+        "crates/session-view/src/turns/view.rs",
+        "crates/session-view/src/tools/codemode.rs",
+        "crates/session-view/src/tools/mod.rs",
+        "crates/session-view/src/tools/error.rs",
+        "crates/session-view/src/tools/files.rs",
+        "crates/session-view/src/tools/execute.rs",
+        "crates/session-view/src/tools/lists.rs",
+        "crates/session-view/src/activity/rules.rs",
+        "crates/session-view/src/activity/events.rs",
+        "crates/session-view/src/activity/event_row.rs",
+        "crates/session-view/src/activity/label.rs",
+        "crates/session-view/src/timeline/mod.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "scripts/cursor-allow.txt",
+        "apps/desktop/src/stories/timeline/tool_group.rs"
+      ],
+      "status_evidence": "Merged in #1853 (dev 98e4a0245b, head 7959461b0f, CI run 46442757908 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): flattens 1..=10 collapsed Code Mode execute calls into synthetic timeline rows with RepeatBadge, NamespaceChip, ScriptTool, McpTool, CodeModeSearchTool, CodeModeLlmTool, RepeatedReadTool, opencode-kit.error metadata on error cards, 32pt counts_row cards, 10 official i18n keys, and --scene codemode-flattened. Verified headless on Windows x64 PR build (run 46442757908, peak <= 0.61 GiB, 0 refusals): codemode-flattened renders Loaded figma tools, Called figma.get_frame (id: \"1:2\", depth: 2), Read app.ts x4, Model Summarize frame layout, expandable Script [Failed] error card with ReferenceError: frame is not defined, and unflattened >10 fan-out Script 12 reads. Not run: real window, macOS, Linux. Follow-up #1900 (dev a5d8ea7e45, run 46517022303 green) aligned separate script file cards, 16 pt counts_row spacing and inline counts, 10x12 shell output padding, 20x20 view-code button, aligned MCP params grid + overflow expandability + scrollable JSON, ExecuteDetails undefined suppression, projection/group_hash invalidation, and /api/experimental/flag retry + canonical dir + config.updated/location.shutdown SSE. Verified headless on Windows x64 PR build (run 46517022303, 5/5 scenes PASS). Follow-up #1918 (dev db14d90510, run 46533576695 green, 3/3 scenes PASS) fixed single-run right-edge inline-args truncation and multiplicative 0.7x namespace_chip border alpha.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-355",
+      "window": "post-1120",
+      "pr": 67350,
+      "sha": "bfb0740fff",
+      "title": "fix(session-ui): show waitingShell when Code Mode execute runs a shell",
+      "merged": "2026-11-30",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/status.ts"
+      ],
+      "summary": "Reports waitingShell in the timeline status line whenever any running/streaming tool part in the current step is a shell or a running Code Mode execute call with a running inner shell call.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/run_state.rs",
+        "apps/desktop/src/stories/timeline/tool_group.rs"
+      ],
+      "status_evidence": "Merged in #1863 (dev 553dc972c9, head a520d6c587, CI run 46449470550 green across guardrails + macOS/Win x64/Win arm64/Linux x64; Linux arm64 skipped): adds is_waiting_shell in crates/session-view/src/run_state.rs scanning all parts of the current assistant step for running/pending shell or running execute with a running inner shell call, plus --scene codemode-waiting-shell. Verified headless on Windows x64 PR build (run 46449470550, 2/2 exit 0, peak <= 0.48 GiB, 0 refusals): --scene codemode-waiting-shell renders Waiting for shell below Ran 1 command · 2 reads, and --scene tools-running keeps Waiting for shell + Move to background CTRL B. Not run: real window, macOS, Linux.",
+      "depends_on": "UP-354",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-356",
+      "window": "post-1120",
+      "pr": 67365,
+      "sha": "eed3c2b723",
+      "title": "fix(server): stop unarchiving archived sessions on prompt",
+      "merged": "2026-11-30",
+      "packages": [
+        "server",
+        "protocol",
+        "core"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/session.ts",
+        "packages/server/src/handlers/session.ts"
+      ],
+      "summary": "Removes server-side unarchiveOnUserInput from session prompt/command/skill/shell handlers and removes the 'An archived session is unarchived.' note from OpenAPI route descriptions and skill docs.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: removes server-side unarchiveOnUserInput in packages/server/src/handlers/session.ts and removes OpenAPI doc-string sentences in packages/protocol/src/groups/session.ts (+ openapi.json and 2 core skill markdown docs) with 0 app/ui/session-ui/client/desktop hunks; Rune desktop never auto-unarchives on prompt/command/shell send and runs unarchive strictly on explicit user unarchive/undo or server-pushed session events. [verified-hunks]",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-357",
+      "window": "post-1120",
+      "pr": 67373,
+      "sha": "fa7bcadfae",
+      "title": "feat(app): polish automations tab layout and inspector",
+      "merged": "2026-11-30",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/automations/view.tsx",
+        "packages/app/src/automations/route.tsx",
+        "packages/app/src/automations/model.ts",
+        "packages/app/src/automations/format.ts",
+        "packages/app/src/automations/code-block.tsx",
+        "packages/app/src/automations/automations.css",
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/shell/tabs/tabs.tsx"
+      ],
+      "summary": "Polishes the Automations tab layout and inspector with structured schedule/action/payload sections, highlighted code blocks with copy button, quick-create / edit-in-new-session prefill wiring, and updated copy.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/surfaces/automations/",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Merged in #1879 (dev 1803fccc40, CI run 46477587034 green; Linux arm64 skipped) + follow-up #1885 (dev f18cd7d4ef, CI run 46483707917 green): ports the 1056 px two-column automations layout, sidebar header/search/grouped list with action icons and live/failed dots, 15 px inspector header with timezone tooltips, calm failure alert card with Fix in session, stacked Action/Arguments/Last output code surface cards, CopyPathButton, updated official en.json strings, draft prefill selection, and --scene automations-failed. Verified headless on Windows x64 PR builds (run 46477587034 4/4 scenes PASS; run 46483707917 2/2 scenes PASS).",
+      "depends_on": "UP-285",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "rune_pr": "#1879"
+    },
+    {
+      "id": "UP-358",
+      "window": "post-1120",
+      "pr": 62756,
+      "sha": "5ad8bac230",
+      "title": "feat(core): keep MCP tools through dropped connections and reconnect on demand",
+      "merged": "2026-11-30",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/mcp/index.ts",
+        "packages/core/src/mcp/pool.ts",
+        "packages/core/src/mcp/resilience.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Caches MCP tool listings server-side through dropped connections with on-demand reconnect behind the mcp_resilience experimental flag and regenerates the OpenAPI/client ConfigEntry flag field.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Not applicable to Rune desktop: server-side MCP connection pool and resilience cache in packages/core/src/mcp/* plus generated ConfigEntry mcp_resilience boolean in packages/client/src/promise/generated/types.ts (0 app/ui/session-ui/desktop hunks; Rune reads experimental flags dynamically as BTreeMap<String, bool>).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-359",
+      "window": "post-1120",
+      "pr": 67428,
+      "sha": "cf64dc5da4",
+      "title": "fix(session-ui): count a stepless script only when its group has nothing else",
+      "merged": "2026-11-30",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline/facts.ts",
+        "packages/session-ui/src/timeline-next/tools/activity-label.ts",
+        "packages/session-ui/src/tools/context-group-label.ts"
+      ],
+      "summary": "Under full_codemode step counting, drops fallback self-counts for stepless execute scripts (such as backgrounded scripts) whenever anything else in the activity group counts, other than the script's own file changes.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/activity/label.rs"
+      ],
+      "status_evidence": "Merged in #1925 (dev 921041c12c, CI run 46545314820 green; Linux arm64 skipped): ports withoutFallbacks to crates/session-view/src/activity/label.rs so stepless execute scripts count as commands only when nothing else in the group counts (excluding their own script changes).",
+      "depends_on": "UP-258",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "rune_pr": "#1925"
+    },
+    {
+      "id": "UP-360",
+      "window": "post-1120",
+      "pr": 67407,
+      "sha": "cbc97db33d",
+      "title": "feat(simulation): per-surface frontend protocol (core + terminal + image modules)",
+      "merged": "2026-11-30",
+      "packages": [
+        "simulation",
+        "protocol",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/protocol/src/simulation.ts",
+        "packages/protocol/src/simulation/image.ts",
+        "packages/protocol/src/simulation/terminal.ts",
+        "packages/simulation/src/frontend/server.ts",
+        "packages/cli-rs/crates/drive/src/protocol.rs"
+      ],
+      "summary": "Splits the internal simulation test-harness frontend protocol into modular core, terminal, and image schemas for packages/simulation and packages/cli-rs parity runs.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Not applicable to Rune desktop: internal simulation harness protocol schemas under packages/protocol/src/simulation*, packages/simulation/*, and packages/cli-rs/* only (0 app/ui/session-ui/desktop/client hunks).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-361",
+      "window": "post-1120",
+      "pr": 67434,
+      "sha": "3ce0e3bcce",
+      "title": "feat(session-ui): keep Code Mode scripts one flat Execute block in New timeline with full_codemode",
+      "merged": "2026-11-30",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/codemode.ts",
+        "packages/session-ui/src/timeline-next/projection.ts",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/timeline-next.css",
+        "packages/session-ui/src/timeline-next/tools/tool-display.tsx",
+        "packages/session-ui/src/timeline/script-output.ts"
+      ],
+      "summary": "When full_codemode is enabled, keeps each Code Mode execute call as one flat Execute block (disabling flattening, restoring ScriptOutputPlacement after adjacent script file changes, drawing stopped scripts as completed, and trimming execute line spacing); when full_codemode is off, keeps flattened calls without script diffs.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/turns/codemode.rs",
+        "crates/session-view/src/turns/mod.rs",
+        "crates/session-view/src/tools/execute.rs",
+        "crates/session-view/src/tools/mod.rs",
+        "crates/session-view/src/tools/script.rs",
+        "crates/session-view/src/timeline/rhythm.rs"
+      ],
+      "status_evidence": "Merged in #1941 (dev 432454d168, CI run 46559388707 green; Linux arm64 skipped): disables execute flattening when full_codemode is true (execute_block = script_diffs), restores the flat Execute block with stopped->completed status override and --execute-line-trim (-2 pt), restores script_output_for_{steps,blocks} (changesAfter on standalone Calls::One execute) with M-2 (18 pt) Output spacing, and limits S (16 pt) spacing to standalone execute parts followed directly by their own script changes.",
+      "depends_on": "UP-354",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "rune_pr": "#1941"
+    },
+    {
+      "id": "UP-362",
+      "window": "post-1120",
+      "pr": 67016,
+      "sha": "6b05ffaad2",
+      "title": "feat(core): experimental blob API",
+      "merged": "2026-12-01",
+      "packages": [
+        "core",
+        "server",
+        "protocol",
+        "client",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/core/src/blob-store.ts",
+        "packages/server/src/handlers/blob.ts",
+        "packages/protocol/src/groups/blob.ts",
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds the server-side experimental blob storage API and database catalog migration, and regenerates OpenAPI, client SDK, and cli-rs bindings.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Not applicable to Rune desktop: server-side experimental blob store in packages/core & packages/server plus generated OpenAPI/client/cli-rs bindings only (0 app/ui/session-ui/desktop hunks).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-363",
+      "window": "post-1120",
+      "pr": 66897,
+      "sha": "f43da2c5ca",
+      "title": "fix(app): keep popular order among connected integrations",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/connect/dialog.tsx"
+      ],
+      "summary": "Sorts connected integrations in the Connect provider picker by Popular order first, then alphabetically for remaining providers.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/connect/src/view.rs"
+      ],
+      "status_evidence": "Merged in #1956 (dev 206c2f4ad4, CI run 46582699486 green; Linux arm64 skipped): ports popular_rank sorting to connected_rows in features/connect/src/view.rs so connected integrations keep Popular order before alphabetical.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "rune_pr": "#1956"
+    },
+    {
+      "id": "UP-364",
+      "window": "post-1120",
+      "pr": 67447,
+      "sha": "3df2df7160",
+      "title": "feat(core): Sign in with Google to use your Google AI Ultra plan",
+      "merged": "2026-12-01",
+      "packages": [
+        "core",
+        "app",
+        "ui",
+        "tui",
+        "cli-rs",
+        "client",
+        "protocol",
+        "schema"
+      ],
+      "main_files": [
+        "packages/app/src/providers/catalog/order.ts",
+        "packages/app/src/providers/connect/controller.ts",
+        "packages/app/src/providers/connect/dialog-machine.ts",
+        "packages/ui/src/assets/icons/provider/google-ai-plan.svg",
+        "packages/ui/src/components/provider-icons/sprite.svg"
+      ],
+      "summary": "Adds google-ai-plan to popularProviders after opencode, adds the google-ai-plan Gemini star provider icon, and auto-selects gemini-4-hydrogen (high variant) and closes the Connect dialog right after Google AI Ultra plan sign-in.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/provider_mark.rs",
+        "crates/opencode-ui/src/widgets.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "features/connect/src/{dialog,lib,run,ui,view}.rs",
+        "features/settings/src/pages/{models,providers}.rs",
+        "apps/desktop/src/dialogs/connect.rs"
+      ],
+      "status_evidence": "Merged in #1967 (dev 123ce373e7, CI run 46598248609 green; Linux arm64 skipped): adds GOOGLE_AI_PLAN provider icon, inserts google-ai-plan after opencode across all four POPULAR lists, and auto-applies gemini-4-hydrogen (high variant) and closes the Connect dialog right after Google AI Ultra plan sign-in. Verified headless on Windows x64 PR build (run 46595266076, 3/3 scenes PASS).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "rune_pr": "#1967"
+    },
+    {
+      "id": "UP-365",
+      "window": "post-1120",
+      "pr": 67442,
+      "sha": "5225062b7c",
+      "title": "fix(app): track inbox session cutoff per server",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/titlebar/inbox-cutoff.ts",
+        "packages/app/src/shell/titlebar/inbox.tsx"
+      ],
+      "summary": "Persists per-server inbox activity cutoffs under sidebar.inbox.serverCutoffs so existing servers keep cutoff 0 while newly added servers start at Date.now() and hide older settled/archived sessions (except a selected archived session).",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/restore/src/{lib,persist,state}.rs",
+        "apps/desktop/src/session/inbox/{cutoff,mod,model,order}.rs"
+      ],
+      "status_evidence": "PR #1983 (dev 92090b8dc8) ports reconcile/reconcile_app/for_server/passes/archived_passes in apps/desktop/src/session/inbox/cutoff.rs, ServerScope-keyed sidebar.inbox.serverCutoffs persistence in features/restore/src/{state,persist,lib}.rs, hydration sync and settled/archived cutoff filtering in model.rs, and inbox_order_key hashing in order.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-366",
+      "window": "post-1120",
+      "pr": 67496,
+      "sha": "d69ee1e8c3",
+      "title": "fix(session-ui): keep the quotes story background under every case",
+      "merged": "2026-12-01",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/message/user-message-quotes.lab.tsx"
+      ],
+      "summary": "Adds shrink-0 to the <section data-story-page> wrapper in packages/session-ui/src/message/user-message-quotes.lab.tsx so the web Lab story background does not shrink vertically under tall cases.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: 1-line CSS change (+shrink-0 on line 658) inside packages/session-ui/src/message/user-message-quotes.lab.tsx (web Lab story harness Page wrapper only; 0 production session-ui files touched, 0 matching Rune desktop story). [verified-hunks]",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-367",
+      "window": "post-1120",
+      "pr": 67499,
+      "sha": "0389cad1b3",
+      "title": "feat(app): close pinned tabs from their right-click menu",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/titlebar/pinned-area.tsx"
+      ],
+      "summary": "Adds a separator and Close tab menu item calling pins.close(props.pin) to the pinned session right-click context menu in packages/app/src/shell/titlebar/pinned-area.tsx.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/view/sidebar/pinned_area.rs"
+      ],
+      "status_evidence": "PR #1991 (dev 7014d216e5) adds a menu separator and common.closeTab item calling pins::close(s, &pin, tx) in apps/desktop/src/shell/view/sidebar/pinned_area.rs::open_pin_menu for both vertical and horizontal pinned sessions, verified with headless UI proof across sidebar and top-tab pinned menus.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-368",
+      "window": "post-1120",
+      "pr": 64180,
+      "sha": "43a85e81ee",
+      "title": "refactor(desktop): simplify deep links and open sessions by id",
+      "merged": "2026-12-01",
+      "packages": [
+        "app",
+        "desktop"
+      ],
+      "main_files": [
+        "packages/app/src/shell/deep-links/machine.ts",
+        "packages/app/src/shell/deep-links/deep-links.tsx",
+        "packages/desktop/src/shared/deep-links.ts"
+      ],
+      "summary": "Simplifies deep-link delivery and adds opencode://session/<id> links that bypass folder confirmation, wait until tabs hydrate and the own server is ready, and probe the own server then other listed servers in order to open the session.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/system/deep_links/{mod,dialog,parse}.rs",
+        "apps/desktop/src/kernel.rs"
+      ],
+      "status_evidence": "PR #1999 (dev 2560b09779) splits apps/desktop/src/workspace/system/deep_links/{mod,dialog,parse}.rs, adds DeepLink::Session and <scheme>://session/<id> parsing without folder confirmation, gates ready_servers on restore hydration, registers SessionLookups in apps/desktop/src/kernel.rs for sequential own-then-listed-server /api/session/{id} lookups, and adds --scene deep-link-session.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-369",
+      "window": "post-1120",
+      "pr": 67505,
+      "sha": "fc18f0a280",
+      "title": "fix(session-ui): show browser note selectors instead of repeating 'Browser annotation'",
+      "merged": "2026-12-01",
+      "packages": [
+        "app",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/message/comment-card.tsx",
+        "packages/session-ui/src/message/user-message-quotes.tsx",
+        "packages/session-ui/src/components/message-part.css",
+        "packages/app/src/composer/editor/editor.tsx"
+      ],
+      "summary": "Shows the browser note's title (selector) as the CommentCard subtitle when commented and as the heading when uncommented, updates the card tooltip to show heading + detail, and removes the duplicate subtitle from inline user-message note references.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/user_parts.rs",
+        "crates/session-view/src/user_quotes.rs",
+        "apps/desktop/src/surfaces/browser/scene.rs"
+      ],
+      "status_evidence": "PR #2005 (dev 0f4694fea3) updates crates/session-view/src/user_parts.rs::note_card (detail shows title || label when commented and subtitle || label when empty; heading falls back to title || label; tooltip shows heading\\ndetail when distinct; LTR subtitle), removes the repeated subtitle in crates/session-view/src/user_quotes.rs::note, and adds --scene browser-note-cards.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-370",
+      "window": "post-1120",
+      "pr": 67515,
+      "sha": "2c17863be2",
+      "title": "feat(session-ui): gate flattened Code Mode timeline behind New Code Mode timeline experiment",
+      "merged": "2026-12-01",
+      "packages": [
+        "app",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/app/src/settings/experimental/experimental.tsx",
+        "packages/app/src/settings/model.tsx",
+        "packages/session-ui/src/timeline-next/projection.ts",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/timeline-next.css",
+        "packages/session-ui/src/timeline-next/tools/script.tsx",
+        "packages/session-ui/src/timeline-next/tools/tool-display.tsx"
+      ],
+      "summary": "Adds the Experimental 'New Code Mode timeline' toggle (newCodeModeTimeline, default false) that flattens Code Mode execute scripts into native timeline rows even under full_codemode (keeping script file diff cards and edit deduplication), adds hover-only </> ExecuteDetails actions on flattened rows, and tightens open context-group spacing to 12 px.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "features/settings/src/{lib,prefs,pages/experimental,search/mod}.rs",
+        "crates/session-view/src/{lib,traits}.rs",
+        "crates/session-view/src/turns/{codemode,mod,view}.rs",
+        "crates/session-view/src/tools/{details,mod,codemode,error}.rs",
+        "crates/session-view/src/timeline/{span,projection,group_hash,mod}.rs",
+        "apps/desktop/src/shell/view/session/host.rs",
+        "apps/desktop/src/stories/timeline/tool_group.rs"
+      ],
+      "status_evidence": "PR #2012 (dev 4dbb8b0bde) ports Settings > Experimental New Code Mode timeline (newCodeModeTimeline, default false), TimelineHost::flatten_code_mode, projection/folding/memo gating, 12 pt uniform group spacing, hover </> ExecuteDetails actions on flattened rows, and --scene codemode-flattened-experiment, verified 5/5 PASS in headless UI proof.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-371",
+      "window": "post-1120",
+      "pr": 67519,
+      "sha": "92f399384e",
+      "title": "fix(session-ui): one separator for switches and failed compactions",
+      "merged": "2026-12-01",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/projection.ts",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/separator.tsx",
+        "packages/session-ui/src/timeline-next/compaction.tsx",
+        "packages/session-ui/src/timeline/timeline-row.ts"
+      ],
+      "summary": "Collapses consecutive agent/model/location switch notices before one prompt into at most one agent+model separator and one location separator (dropping round-trip switches that return to the starting state, resolving multi-model switches from the first switch's previous), and omits the 'Compacting' start separator on failed compactions.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/{notice,preview}.rs",
+        "crates/session-view/src/compaction.rs",
+        "crates/session-view/src/timeline/{dividers,span,mod,delivery,rhythm}.rs",
+        "crates/session-view/src/turn_errors.rs",
+        "apps/desktop/src/session/timeline/agent_rows/event_marks_stories.rs"
+      ],
+      "status_evidence": "PR #2015 (dev 48af5536d1) omits Piece::Start on failed compactions (compaction.rs), adds NoticeKind::Moved.previous (opencode-kit/model/{notice,preview}.rs), adds dividers::pair_switches across all spans including the final span (span.rs, dividers.rs, RowContent::Notice alongside/from), adds turn_errors::switched_divider, and adds --scene switch-compaction-separators (verified 4/4 PASS in headless UI proof).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-372",
+      "window": "post-1120",
+      "pr": 66619,
+      "sha": "4893de4daf",
+      "title": "refactor(app): rename the Lab test harness and fixtures",
+      "merged": "2026-12-01",
+      "packages": [
+        "app",
+        "gui-plugins",
+        "session-ui",
+        "ui"
+      ],
+      "main_files": [
+        "packages/lab/src/lab.tsx",
+        "packages/app/src/lab/catalog.ts",
+        "packages/app/playwright.components.config.ts"
+      ],
+      "summary": "Renames official's web Lab / Playwright component-test harness from packages/stories to packages/lab, renames story helper/fixture files and Playwright imports, and updates comments ('stories' -> 'pages') across app/ui/session-ui.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: pure web Lab / Playwright harness rename (packages/stories -> packages/lab, *.lab.tsx, *.spec.ts, tailwind @source path, and 8 comment-only edits 'stories' -> 'pages'); zero runtime behavior changes.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-373",
+      "window": "post-1120",
+      "pr": 67542,
+      "sha": "387ef23e2d",
+      "title": "fix(app): ignore Stop right after a Send click",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/editor/editor.tsx"
+      ],
+      "summary": "Ignores pointer clicks on Stop within 400 ms of a Send/Steer/Queue click in ComposerEditorSubmitButton and ComposerEditorTouchBar so double-clicking Send does not cancel the run it just started; keyboard Stop stays undelayed.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/composer/mod.rs",
+        "apps/desktop/src/shell/view/composer/touch.rs"
+      ],
+      "status_evidence": "PR #2026 (dev fc4ed1bb3c) adds STOP_AFTER_SEND_SECS (0.4 s) and explicit StopGuardState (record_send_click / stop_from_click) in crates/session-view/src/composer/mod.rs and apps/desktop/src/shell/view/composer/touch.rs while keeping keyboard Stop undelayed; verified 4/4 PASS in headless UI proof (double-click ignored at +150 ms, honored at +550 ms, keyboard Stop immediate).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-374",
+      "window": "post-1120",
+      "pr": 67543,
+      "sha": "ec1c269ff4",
+      "title": "feat(session-ui): add execute details variants lab page",
+      "merged": "2026-12-01",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/tools/execute-details-variants.lab.tsx",
+        "packages/session-ui/src/tools/execute-details-variants.css"
+      ],
+      "summary": "Adds a standalone web Lab exploration page (execute-details-variants.lab.tsx and execute-details-variants.css) comparing visual mockups for ExecuteDetails; zero production code touched.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: standalone web Lab mockup page (execute-details-variants.lab.tsx + execute-details-variants.css only; 0 production session-ui/app files touched).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-375",
+      "window": "post-1120",
+      "pr": 67565,
+      "sha": "544ff79bf1",
+      "title": "fix(app): stop remembering every @-mention session search result",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/model.ts"
+      ],
+      "summary": "Keeps @-mention session search results in a local searchedSessions map instead of calling data.session.remember for every result, remembering a searched session only when actually selected.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/mentions/src/lib.rs",
+        "features/mentions/src/badge.rs",
+        "features/mentions/src/refs.rs"
+      ],
+      "status_evidence": "Already satisfied by construction in Rune: @-mention session search (features/mentions/src/lib.rs:503-509, 568-577) stores results strictly in local Mentions.found (upsert_sessions(&mut m.found, list)) and never pushes search results into App.sessions; mention_title (badge.rs:28), session_ref_of (refs.rs:56), open_session_chip_menu (refs.rs:82), and index.rs:104 read local Mentions.found, and push_session_info (apps/desktop/src/session/composer/mentions.rs:107) runs only in open_mentioned (badge.rs:47-59) when a user opens an unloaded mentioned session. [verified-hunks]",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-376",
+      "window": "post-1120",
+      "pr": 67460,
+      "sha": "20cd1c12f2",
+      "title": "feat(plugin): let plugins edit or drop phone notifications",
+      "merged": "2026-12-01",
+      "packages": [
+        "core",
+        "plugin",
+        "schema"
+      ],
+      "main_files": [
+        "packages/plugin/src/effect/push.ts",
+        "packages/plugin/src/promise/push.ts",
+        "packages/core/src/push/watcher.ts",
+        "packages/schema/src/push.ts"
+      ],
+      "summary": "Adds experimental.push.hook('send') in the server plugin SDK (@opencode/plugin) and packages/core push watcher so server plugins can edit or skip mobile push notifications before delivery.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: server-side mobile push notification plugin hook in packages/core/src/push/*, packages/plugin/src/{effect,promise}/push.ts, and packages/schema/src/push.ts only; zero app/ui/session-ui/gui-plugins/desktop changes.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-377",
+      "window": "post-1120",
+      "pr": 67461,
+      "sha": "8f9c5ac79e",
+      "title": "feat(plugin): let plugins send and clear phone notifications",
+      "merged": "2026-12-01",
+      "packages": [
+        "core",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/plugin/src/effect/push.ts",
+        "packages/plugin/src/promise/push.ts",
+        "packages/core/src/plugin/host.ts",
+        "packages/core/src/push/sender.ts"
+      ],
+      "summary": "Adds experimental.push.send and experimental.push.clear to the server plugin SDK (@opencode/plugin) and packages/core push sender so server plugins can send and dismiss mobile push notifications directly.",
+      "size": "XS",
+      "status": "not applicable",
+      "status_evidence": "Not applicable to Rune desktop: server-side mobile push notification API in packages/core/src/{plugin/host,push/sender}.ts and packages/plugin/src/{effect,promise}/push.ts only; zero app/ui/session-ui/gui-plugins/desktop changes.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-378",
+      "window": "post-1120",
+      "pr": 67580,
+      "sha": "e97c190252",
+      "title": "feat(browser): show session links and PR status on New tab",
+      "merged": "2026-12-02",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/browser/session-links.ts",
+        "packages/gui-plugins/src/browser/github-pr.ts",
+        "packages/gui-plugins/src/browser/pr-status-icon.tsx",
+        "packages/gui-plugins/src/browser/new-tab.tsx",
+        "packages/gui-plugins/src/browser/address-field.tsx",
+        "packages/gui-plugins/src/browser/page-icon.tsx",
+        "packages/gui-plugins/src/browser/i18n/en.ts"
+      ],
+      "summary": "Extracts high-signal links (Console artifacts, GitHub repos/PRs/issues, local dev servers, preview tunnels) from recent session messages, open browser tabs, and session visits; displays a 'From this session' section above deduplicated 'Recent' visits on the side panel's New tab page with live public GitHub PR status icons and titles.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/plugin_host/native/browser/{github_pr,session_links,web}.rs",
+        "apps/desktop/src/plugin_host/native/browser.rs",
+        "plugins/browser/{panel,init}.luau",
+        "plugins/browser/locales/en.json",
+        "plugins/browser/icons/{pr-open,pr-draft,pr-merged,pr-closed,console-logo,github}.svg",
+        "apps/desktop/src/stories/shell/side.rs"
+      ],
+      "status_evidence": "PR #2054 (dev 2a66c109bf) ports session-links extraction/caching/prioritization (session_links/{mod,classify}.rs), TTL-cached public GitHub PR lookup (github_pr.rs via net_trust), 6 official SVG icons (PR status + Console + GitHub), 'From this session' + deduplicated 'Recent' sections in plugins/browser/panel.luau, and --scene browser-new-tab-links (verified 2/2 PASS in headless UI proof).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-379",
+      "window": "post-1120",
+      "pr": 67594,
+      "sha": "18f5774097",
+      "title": "fix(client): keep AppImage runtime env out of the background service",
+      "merged": "2026-12-01",
+      "packages": [
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/service-contender.ts"
+      ],
+      "summary": "Strips APPIMAGE, APPDIR, ARGV0, and OWD inherited from Desktop's Linux AppImage runtime before spawning the background opencode service so child tools do not mistake Desktop's AppImage for their own.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/shell_env.rs"
+      ],
+      "status_evidence": "PR #2062 (dev c7bf7318ef) strips APPIMAGE, APPDIR, ARGV0, and OWD in apps/desktop/src/workspace/servers/sidecar/shell_env.rs (service_env, cached_service_env, login_env, and probe_shell), confirmed with .env_clear() before .envs(env) in sidecar/process.rs:22 and opencode-plugin-runtime/src/process/mod.rs:319.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-380",
+      "window": "post-1120",
+      "pr": 67608,
+      "sha": "4afcc8e6be",
+      "title": "feat(app): time out session deep-link lookups and toast when not found",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/deep-links/session.ts",
+        "packages/app/src/shell/deep-links/deep-links.tsx",
+        "packages/app/src/shell/deep-links/machine.ts"
+      ],
+      "summary": "Tightens session/<id> deep-link validation (^ses[A-Za-z0-9._-]+$, <= 256, no ..), probes all servers in parallel in [own, ...others] priority order with a 15-second timeout, resolves subagent parent chains to their root session tab, and shows a 'This session cannot be found' toast on miss or timeout.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/system/deep_links/{mod,parse,session}.rs"
+      ],
+      "status_evidence": "PR #2070 (dev 14afb0389a) tightens deep_links/parse.rs::session_link (^ses[A-Za-z0-9._-]+$, <=256, no ..), adds deep_links/session.rs with 15 s SESSION_LOOKUP_TIMEOUT, parallel priority-ordered probing, subagent root-chain resolution, session.error.notFound toast, and --scene deep-link-session-not-found.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-381",
+      "window": "post-1120",
+      "pr": 66907,
+      "sha": "eaffc676b1",
+      "title": "chore(app): update OpenMono to 1.001",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/public/assets/OpenMono-OFL.txt",
+        "packages/app/src/assets/fonts/OpenMono-Regular-latin.woff2",
+        "packages/app/src/index.css"
+      ],
+      "summary": "Updates bundled OpenMono font subsets from 1.000 to 1.001 (adding the U+10C0DE OpenCode logo glyph in Regular/Bold/Italic and updating OpenMono-OFL.txt).",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/assets/fonts/OpenMono-Regular.ttf",
+        "apps/desktop/assets/fonts/OpenMono-Bold.ttf",
+        "apps/desktop/assets/fonts/OpenMono-Italic.ttf",
+        "apps/desktop/assets/fonts/OpenMono-Icons.ttf",
+        "apps/desktop/assets/fonts/OpenMono-OFL.txt"
+      ],
+      "status_evidence": "PR #2073 (dev 7e27f9e8a7) rebuilds OpenMono-{Regular,Bold,Italic,Icons}.ttf from official eaffc676b1 woff2 subsets via fontTools (Version 1.001, U+10C0DE present, exact OpenMono / OpenMono Icons family names, hhea 965/-220/65) and updates OpenMono-OFL.txt.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-382",
+      "window": "post-1120",
+      "pr": 67612,
+      "sha": "40ce89c032",
+      "title": "fix(app): disable touch composer on desktop",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/editor/editor.tsx"
+      ],
+      "summary": "Disables the touch composer dock on native desktop (keeping it on web phones and tablets) so Windows remote desktop sessions, 2-in-1s, and pen displays keep the desktop composer.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/view/composer/touch.rs",
+        "apps/desktop/src/shell/view/composer.rs"
+      ],
+      "status_evidence": "PR #2082 (dev 05e482f685) gates apps/desktop/src/shell/view/composer/touch.rs::mounted and apps/desktop/src/shell/view/composer.rs::composer_dock touch memo input behind cfg!(target_arch = \"wasm32\") so native desktop never mounts the touch composer dock while web phones/tablets keep it.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-383",
+      "window": "post-1120",
+      "pr": 67623,
+      "sha": "a389dc2635",
+      "title": "fix(plugin): align AI SDK provider dependency",
+      "merged": "2026-12-01",
+      "packages": [
+        "plugin"
+      ],
+      "main_files": [
+        "packages/plugin/package.json",
+        "bun.lock"
+      ],
+      "summary": "Bumps @ai-sdk/provider from 3.0.8 to 3.0.19 in the JS/TS @opencode/plugin package manifest and updates bun.lock.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] JS/TS @opencode/plugin package.json dependency bump (@ai-sdk/provider 3.0.8 -> 3.0.19) and bun.lock entry only (+2/-4); zero runtime or UI code changed, and opencode-rune has no @ai-sdk/provider or JS/TS @opencode/plugin dependencies (native Rust + Luau plugin runtime).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-384",
+      "window": "post-1120",
+      "pr": 67411,
+      "sha": "1a509ade5b",
+      "title": "feat(codemode): add scoped worker handles and read-only closed workers",
+      "merged": "2026-12-02",
+      "packages": [
+        "codemode",
+        "core",
+        "protocol",
+        "client",
+        "server"
+      ],
+      "main_files": [
+        "packages/core/src/codemode/agents.ts",
+        "packages/protocol/src/groups/session.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds scoped Code Mode worker handles and read-only closed worker sessions on the server, declaring HTTP 409 ConflictError in the OpenAPI schema and generated TS client for /shell and /skill.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side Code Mode worker lifecycle change; only protocol/client delta adds 409 ConflictError to declaredStatuses in generated TS client for POST /api/session/:id/shell and /api/experimental/session/:id/skill. Zero app/desktop/ui changes; opencode-kit::client::Client::write already surfaces any non-2xx HTTP status (including 409) generically.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-385",
+      "window": "post-1120",
+      "pr": 67646,
+      "sha": "5a93249d28",
+      "title": "refactor: remove hot-loop and zero-span Effect.fn wrappers",
+      "merged": "2026-12-01",
+      "packages": [
+        "ai",
+        "client",
+        "core",
+        "server"
+      ],
+      "main_files": [
+        "packages/client/src/rpc-runtime.ts",
+        "packages/server/src/handlers/session.ts"
+      ],
+      "summary": "Switches hot-loop and zero-span TypeScript Effect.fn wrappers to Effect.fnUntraced across server handlers, core, ai, and packages/client/src/rpc-runtime.ts.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "TypeScript Effect-TS internal tracing refactor (1 line in packages/client/src/rpc-runtime.ts: Effect.fn('Client.Rpc.event') -> Effect.fnUntraced); zero wire protocol, API, or desktop/UI behavior change, and Rune uses its native Rust HTTP/SSE client in opencode-kit.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-386",
+      "window": "post-1120",
+      "pr": 66179,
+      "sha": "f07d4687f4",
+      "title": "fix(app): fall back to physical key on non-Latin layouts",
+      "merged": "2026-12-01",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/commands/keymap.ts"
+      ],
+      "summary": "Extends non-Latin physical-key shortcut fallback to all KeyA..KeyZ letters, Digit0..Digit9 digits, and 11 US punctuation keys while keeping logical ASCII keys on Latin alternate layouts.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/keymap/mod.rs",
+        "crates/opencode-ui/src/popover/nav.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "crates/session-view/src/composer/mod.rs",
+        "features/session-menu/src/lib.rs",
+        "features/composer-input/src/suggestions/mod.rs",
+        "features/annotations/src/quote/editor.rs",
+        "features/dictation/src/lib.rs",
+        "apps/desktop/src/shell/nav/history.rs"
+      ],
+      "status_evidence": "Rune's Chord::matches_tx handles non-Latin physical-key fallback for all letters, digits, and 11 punctuation keys; PR #2106 (dev c7cf839df1) wired remaining layout-blind .matches(ev) handlers (PluginBind, popover nav, Favorite, Stop, Dictate, Rewind, history::bracket) to matches_tx(ev, tx).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-387",
+      "window": "post-1120",
+      "pr": 67635,
+      "sha": "e04f8f0e6e",
+      "title": "feat(plugin): let http.request hooks answer a request",
+      "merged": "2026-12-02",
+      "packages": [
+        "core",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/core/src/session/model-request.ts",
+        "packages/plugin/src/effect/session.ts",
+        "packages/plugin/src/promise/session.ts"
+      ],
+      "summary": "Lets server-side @opencode/plugin session http.request hooks short-circuit model requests by populating SessionHttpRequest.response.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side @opencode/plugin SDK hook in packages/core/src/session/model-request.ts and packages/plugin/src/{effect,promise}/session.ts (1 field: response?: Response); zero desktop/app/gui-plugin changes.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-388",
+      "window": "post-1120",
+      "pr": 67520,
+      "sha": "5f97187629",
+      "title": "feat(app): hide servers and their sessions across tabs, sidebars, and notifications",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/servers/registry/controller.ts",
+        "packages/app/src/settings/servers/servers.tsx",
+        "packages/app/src/shell/tabs/tabs.tsx",
+        "packages/app/src/shell/tabs/closed.ts",
+        "packages/app/src/shell/notifications/notification.tsx",
+        "packages/app/src/shell/titlebar/titlebar.tsx"
+      ],
+      "summary": "Allows hiding any server when another visible server remains, adds dimmed Hidden badge and Hide/Show labels in Settings > Servers, hides its tabs/pins/groups/session-list entries/closed-tab restores, leaves active hidden routes immediately, and silences sounds and notifications.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/registry.rs",
+        "features/settings/src/pages/servers.rs",
+        "apps/desktop/src/shell/tabs/actions.rs",
+        "apps/desktop/src/shell/tabs/mod.rs",
+        "apps/desktop/src/shell/tabs/pins.rs",
+        "apps/desktop/src/shell/view/sidebar/pinned_area.rs",
+        "apps/desktop/src/workspace/system/sounds.rs",
+        "apps/desktop/src/workspace/system/notifications.rs"
+      ],
+      "status_evidence": "PR #2117 (dev e3b3a810f5) ports hiding any server (own/HTTP/WSL/SSH) when another visible server remains, adds Hide/Show labels and dimmed Hidden badge in Settings > Servers, leaves active hidden routes/previews immediately, filters visible tabs/pins/groups/sections/drafts/session list/closed-tab restores/project switcher, and suppresses sounds, OS notifications, and speech for hidden servers.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-389",
+      "window": "post-1120",
+      "pr": 67674,
+      "sha": "aeaf2d0cb7",
+      "title": "fix(gui): drop /btw's client timeout so the provider's timeouts apply",
+      "merged": "2026-12-02",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/btw/machine.ts",
+        "packages/gui-plugins/src/btw/model.ts",
+        "packages/gui-plugins/src/btw/panel.tsx",
+        "packages/gui-plugins/src/btw/i18n/en.ts"
+      ],
+      "summary": "Removes the 300 s client-side timeout, timeout failure reason, and timeout error copy from the /btw plugin so server and provider timeouts apply.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "plugins/btw/machine.luau",
+        "plugins/btw/init.luau",
+        "plugins/btw/panel.luau",
+        "plugins/btw/locales/en.json",
+        "crates/opencode-kit/src/integration.rs"
+      ],
+      "status_evidence": "PR #2120 (dev c804e44f77) removes GENERATE_TIMEOUT, task.delay timer, timeout failure variant, and error.timeout copy from plugins/btw and drops the default 600 s HTTP client timeout on POST /api/session/:id/generate in opencode-kit.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-390",
+      "window": "post-1120",
+      "pr": 67305,
+      "sha": "694f39ef69",
+      "title": "feat(core): add worker update RPC and hello-refused protocol hint",
+      "merged": "2026-12-01",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/core/src/machine/driver.ts",
+        "packages/schema/src/machine.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds server-side machine worker update RPC and hello-refused protocol hint, plus optional version?: string on MachineStatus (online) in generated TS client types.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side machine-worker RPC and protocol change; client delta only adds optional version?: string to generated TS MachineStatus (online) type. Zero app/desktop/ui changes and zero MachineStatus consumers in opencode-rune.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-391",
+      "window": "post-1120",
+      "pr": 67315,
+      "sha": "ecb1894e28",
+      "title": "feat(server,cli): add machine update endpoint and opencode machine update command",
+      "merged": "2026-12-02",
+      "packages": [
+        "server",
+        "cli",
+        "cli-rs",
+        "protocol",
+        "schema",
+        "client"
+      ],
+      "main_files": [
+        "packages/server/src/handlers/machine.ts",
+        "packages/cli/src/commands/handlers/machine/update.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds the server machine-update HTTP endpoint, opencode machine update CLI command, and generated TS client/protocol bindings.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server and CLI machine-worker update command plus generated TS client/OpenAPI bindings; zero app/desktop/ui changes and no machine-update UI in opencode-rune.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-392",
+      "window": "post-1120",
+      "pr": 67731,
+      "sha": "8b3bb7dda4",
+      "title": "feat(app): add a Full session row to the /fork picker",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/commands/fork-dialog.tsx",
+        "packages/app/src/session/fork-machine.ts",
+        "packages/app/src/session/fork.ts"
+      ],
+      "summary": "Prepends a searchable Full session row above newest-first prompts in the /fork picker so bare Enter forks the entire session with an empty composer.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/opencode-runtime/src/machines/fork.rs",
+        "features/history/src/fork/machine.rs",
+        "features/history/src/fork/mod.rs"
+      ],
+      "status_evidence": "PR #2140 (dev 966423861d) adds Target/Boundary (Full | Before) to crates/opencode-runtime/src/machines/fork.rs and features/history/src/fork/machine.rs, prepends searchable Full session (dialog.fork.full) above prompts in features/history/src/fork/mod.rs, opens full forks with an empty composer, and supports full fixture forks.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-393",
+      "window": "post-1120",
+      "pr": 67546,
+      "sha": "3f8d69a055",
+      "title": "fix(app): sync external session archive events across session lists",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/server/data.ts",
+        "packages/app/src/home/projects/browse-view.tsx",
+        "packages/app/src/home/sessions/controller.tsx",
+        "packages/app/src/shell/titlebar/recent-sessions-model.ts",
+        "packages/app/src/shell/titlebar/sidebar-customized.tsx"
+      ],
+      "summary": "Syncs external session.archived and session.unarchived SSE events across active/archived session caches, fetches uncached older unarchived sessions, skips subagents, and filters archived sessions out of Home, Project Browser, Recent, and Customized lists.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client.rs",
+        "apps/desktop/src/session/events/mod.rs",
+        "apps/desktop/src/shell/view/home/browse.rs"
+      ],
+      "status_evidence": "PR #2144 (dev e09117cbe3) fixes apply_archive to clear archived-list entries on session.unarchived and fetch uncached older sessions via fetch_info, guards archive filing to root sessions, preserves existing archive timestamps, prepends restored sessions, forwards eventCreated on session.unarchived, and filters live-archived sessions in Project Browser.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-394",
+      "window": "post-1120",
+      "pr": 67544,
+      "sha": "db0e9d8e4f",
+      "title": "fix(app): show quotes instead of attachment counts in the prompt queue",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/composer/queue-machine.ts",
+        "packages/app/src/session/composer/queue-panel.tsx"
+      ],
+      "summary": "Shows quote/note previews (bar + quoted text or icon + note label + optional comment) instead of attachment counts when a queued prompt has no text, and counts extra quotes separately from file attachments.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "queue/view.rs",
+        "queue/machine.rs",
+        "queue/edit.rs"
+      ],
+      "status_evidence": "PR #2151 (dev 89a56296d7) adds session.queue.{quotes,moreQuotes} i18n keys, Preview/RowLabel quote and note previews, and separate quote vs file attachment counts in the prompt queue.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-395",
+      "window": "post-1120",
+      "pr": 67760,
+      "sha": "15ea76f6d1",
+      "title": "fix(session-ui): keep opened group row spacing at 16px in New timeline",
+      "merged": "2026-12-02",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/timeline-next.css"
+      ],
+      "summary": "Keeps opened context-tool-group header and item row spacing at 16 px (--timeline-gap-s) in New timeline, removes py-1 on grouped notices, and changes notice inner row min-height from 20 px to 16 px.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/turns/view.rs",
+        "crates/session-view/src/turn_errors.rs",
+        "crates/session-view/src/timeline/rhythm.rs"
+      ],
+      "status_evidence": "PR #2153 (dev 8c2fd22bcf) sets GROUP_GAP to rhythm::S (16.0), removes py(4.0) on grouped Step::Notice, changes notice min_h to 16.0, and aligns notice edge insets to 0.0.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-396",
+      "window": "post-1120",
+      "pr": 67765,
+      "sha": "9804b7f0ad",
+      "title": "fix(ui): remove hover pill on resize handles",
+      "merged": "2026-12-02",
+      "packages": [
+        "ui",
+        "session-ui",
+        "app"
+      ],
+      "main_files": [
+        "packages/ui/src/components/resize-handle.css",
+        "packages/session-ui/src/v2/components/session-review-v2.css",
+        "packages/app/src/shell/titlebar/tab-nav.css"
+      ],
+      "summary": "Removes the 4 x 40 / 40 x 4 hover and drag pill pseudo-element from all ResizeHandle edges (panels, bottom dock, review sidebar).",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/panels/src/view/mod.rs",
+        "features/panels/src/dock.rs",
+        "apps/desktop/src/plugin_host/native/sidebar.rs"
+      ],
+      "status_evidence": "PR #2157 (dev 77eb24fcd9) removes resize_pill from side/split/bottom panel resize handles and removes the hover/drag pill from the native panel/review sidebar resize handle.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-397",
+      "window": "post-1120",
+      "pr": 67759,
+      "sha": "b39609b5d4",
+      "title": "feat(app): pop settings into a separate window",
+      "merged": "2026-12-02",
+      "packages": [
+        "app",
+        "desktop"
+      ],
+      "main_files": [
+        "packages/app/src/settings/navigation.tsx",
+        "packages/app/src/settings/surface.tsx",
+        "packages/app/src/shell/shell.tsx",
+        "packages/desktop/src/main/windows/index.ts"
+      ],
+      "summary": "Allows popping Settings into a dedicated singleton window with custom drag titlebar, Open in new window button and command, and live cross-window settings and language sync.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/windows/{mod,open,close,placement}.rs",
+        "apps/desktop/src/shell/view/settings_window.rs",
+        "features/settings/src/{shell,host,lib}.rs",
+        "apps/desktop/src/dialogs/settings/{feature,mod}.rs"
+      ],
+      "status_evidence": "PR #2163 (dev bcc1b8eb88) adds the singleton popped-out Settings window, SettingsWindowShell titlebar, Open in new window button and command, and live cross-window settings/zoom/language sync.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-398",
+      "window": "post-1120",
+      "pr": 67758,
+      "sha": "0252a56e9d",
+      "title": "fix(ai): preserve context size across Anthropic fallback",
+      "merged": "2026-12-02",
+      "packages": [
+        "client",
+        "schema"
+      ],
+      "main_files": [
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/types.ts",
+        "packages/client/src/solid/data.ts",
+        "packages/schema/src/session-message.ts",
+        "packages/schema/src/session-event.ts"
+      ],
+      "summary": "Adds optional contextTokens to assistant messages and session step ended/failed events and preserves it in client transcript state.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/mod.rs",
+        "crates/opencode-kit/src/model/parse.rs",
+        "crates/opencode-kit/src/model/transcript.rs",
+        "crates/opencode-kit/src/model/preview.rs"
+      ],
+      "status_evidence": "PR #2170 (dev 6d025930fd) adds Assistant::context_tokens, parses contextTokens from assistant messages and step ended/failed events, and round-trips it in the preview codec.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-399",
+      "window": "post-1120",
+      "pr": 67756,
+      "sha": "6b506d3626",
+      "title": "fix(app): filter hidden models in Recent/Favorites and add bulk visibility menu on direct providers",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/models/picker-sections.ts",
+        "packages/app/src/providers/models/select-dialog.tsx",
+        "packages/app/src/providers/models/provider-group.tsx",
+        "packages/app/src/settings/models/models.tsx",
+        "packages/app/src/settings/settings.css"
+      ],
+      "summary": "Filters hidden models out of Favorites and Recent in the model picker and adds the Enable all / Disable all bulk visibility menu to direct provider headers in Settings > Models.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/pickers/host.rs",
+        "features/settings/src/pages/models.rs"
+      ],
+      "status_evidence": "PR #2171 (dev acd8c8bcb7) filters hidden and speed-variant models out of Favorites/Recent in model_items and adds provider_visibility_menu to direct provider headers in Settings > Models.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-400",
+      "window": "post-1120",
+      "pr": 67747,
+      "sha": "86653a7e16",
+      "title": "feat(app): configure title generation model in Settings",
+      "merged": "2026-12-02",
+      "packages": [
+        "app",
+        "client",
+        "schema"
+      ],
+      "main_files": [
+        "packages/app/src/settings/models/models.tsx",
+        "packages/app/src/settings/models/title-model.ts",
+        "packages/app/src/settings/search-catalog.ts",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Adds Title generation model selector and Reset control on Settings > Models backed by global config agents.title.model, with effort variant support and Settings search indexing.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "features/settings/src/pages/models_title.rs",
+        "features/settings/src/pages/models.rs",
+        "features/settings/src/jobs.rs",
+        "features/settings/src/search/mod.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "PR #2175 (dev ca36d4511c) adds the Title generation model row, Reset button, grouped model/variant menu, config read/write jobs, Settings search entry, and i18n keys.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-401",
+      "window": "post-1120",
+      "pr": 67748,
+      "sha": "71cb050a68",
+      "title": "feat(app): add Regenerate title action across session menus",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/commands/regenerate-title-machine.ts",
+        "packages/app/src/session/commands/regenerate-title.tsx",
+        "packages/app/src/home/sessions/view.tsx",
+        "packages/app/src/session/timeline/message-timeline.tsx",
+        "packages/app/src/shell/titlebar/tab-nav.tsx"
+      ],
+      "summary": "Adds Regenerate title across session menus with a 90 s state machine, disables Rename while regenerating, and shows unchanged/failed regeneration toasts.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "features/session-menu/src/generate_title.rs",
+        "features/session-menu/src/lib.rs",
+        "apps/desktop/src/session/menu.rs",
+        "apps/desktop/src/shell/view/sidebar/{recent,pinned_area}.rs"
+      ],
+      "status_evidence": "PR #2174 (dev 37d1b1374b) adds the Regenerate title state machine, menu items across all session menus, Rename guards while regenerating, and i18n keys.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-402",
+      "window": "post-1120",
+      "pr": 67754,
+      "sha": "f0cedf579e",
+      "title": "feat(app): support paintable drag-to-toggle for model visibility",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/models/paint-machine.ts",
+        "packages/app/src/providers/models/paint.ts",
+        "packages/app/src/providers/models/manage.tsx",
+        "packages/app/src/settings/models/models.tsx",
+        "packages/app/src/settings/settings.css"
+      ],
+      "summary": "Adds press-and-drag visibility painting across model rows in Manage Models and Settings > Models using an explicit state machine.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/model_paint.rs",
+        "crates/session-view/src/pickers/manage.rs",
+        "features/settings/src/pages/models.rs"
+      ],
+      "status_evidence": "PR #2178 (dev d4b6928615) adds opencode_ui::model_paint and wires press-and-drag visibility painting onto Manage Models and Settings > Models rows.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-403",
+      "window": "post-1120",
+      "pr": 67784,
+      "sha": "157bfe3eb3",
+      "title": "fix(app): match the Home Automations icon size to the sidebar",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/home/projects/view.tsx"
+      ],
+      "summary": "Removes size=\"small\" from the Home Automations clock icon so it renders at normal 16 px matching the sidebar Automations row.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/view/home/projects.rs",
+        "apps/desktop/src/shell/view/sidebar.rs"
+      ],
+      "status_evidence": "[verified-hunks] Rune already renders Home Automations via nav_row() using icon(&crate::automations::CLOCK, 16.0) in apps/desktop/src/shell/view/home/projects.rs:74,113, matching sidebar action_row() icon(..., 16.0) in apps/desktop/src/shell/view/sidebar.rs:81,324.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-404",
+      "window": "post-1120",
+      "pr": 67752,
+      "sha": "d94fbc4935",
+      "title": "feat(app): redesign theme picker with swatches and live preview",
+      "merged": "2026-12-02",
+      "packages": [
+        "app",
+        "ui"
+      ],
+      "main_files": [
+        "packages/app/src/settings/appearance/theme-picker-machine.ts",
+        "packages/app/src/settings/appearance/theme-picker.tsx",
+        "packages/app/src/settings/appearance/theme-picker.css",
+        "packages/ui/src/theme/swatch.ts",
+        "packages/ui/src/theme/context.tsx"
+      ],
+      "summary": "Replaces the Appearance theme dropdown with a rich swatch grid picker supporting live hover/keyboard preview and revert on cancel.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/theme_swatch.rs",
+        "features/settings/src/pages/theme_picker.rs",
+        "features/settings/src/pages/appearance.rs",
+        "apps/desktop/src/dialogs/settings/feature.rs",
+        "apps/desktop/src/shell/view/mod.rs"
+      ],
+      "status_evidence": "PR #2180 (dev 9a58bd2394) adds 5-band theme swatches, explicit theme-picker state machine with 180 ms hover warmup / 35 ms settle and live preview, searchable popover overlay, and i18n keys.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-405",
+      "window": "post-1120",
+      "pr": 67793,
+      "sha": "85d9d7620e",
+      "title": "feat(app): add the New navigation experiment",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/navigation/contract.ts",
+        "packages/app/src/shell/navigation/view.ts",
+        "packages/app/src/shell/navigation/list.tsx",
+        "packages/app/src/shell/navigation/row.tsx",
+        "packages/app/src/shell/navigation/tabs.tsx",
+        "packages/app/src/shell/navigation/settings-page.tsx",
+        "packages/app/src/shell/navigation/customize-menu.tsx",
+        "packages/app/src/settings/experimental/experimental.tsx",
+        "packages/app/src/settings/model.tsx"
+      ],
+      "summary": "Adds the New navigation experiment (local/dev builds): Tabs or customizable Sessions sidebar with status/project/server/manual grouping, row detail levels, row actions, running-at-bottom pin bar, customize menu, manual tab groups, and one-time seeding from legacy layout.",
+      "size": "XL",
+      "status": "have it",
+      "rune_files": [
+        "features/settings/src/new_navigation.rs",
+        "features/settings/src/pages/sidebar_nav.rs",
+        "features/settings/src/pages/experimental.rs",
+        "features/settings/src/pages/general.rs",
+        "apps/desktop/src/shell/navigation/{mod,groups,view_model,customize,list,tabs}.rs",
+        "apps/desktop/src/shell/view/{sidebar,titlebar,sidebar/pinned_area}.rs",
+        "apps/desktop/src/shell/tabs/{actions,pins}.rs",
+        "apps/desktop/src/session/menu.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "PR #2187 (dev 7a6b6bed5a, Part 1) lands the New navigation contract, settings.v3 navigation schema, first-enable seeding, Experimental toggle, Sidebar settings UI, search entries, and 95 navigation.* i18n keys. PR #2196 (dev 840c89f434, Part 2) completes the pure navigationView projection, Sessions list/rows, Customize menu, Tabs manual groups, NewNavigationFeature slot wiring, and pr-* channel gate.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-406",
+      "window": "post-1120",
+      "pr": 67800,
+      "sha": "a29a810267",
+      "title": "feat(gui-plugins): show the folder path before the file name in the file viewer",
+      "merged": "2026-12-02",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/file/artifact-toolbar.tsx",
+        "packages/gui-plugins/src/file/artifact-view.css"
+      ],
+      "summary": "Shows the relative folder path in faint ink with a trailing slash before the file name in the file viewer toolbar, with full path tooltip.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/files/src/viewer.rs",
+        "features/files/src/viewer/toolbar.rs"
+      ],
+      "status_evidence": "PR #2189 (dev 73ec288bc1) computes the relative directory from the session root and displays it in faint ink with a trailing slash before the file name in artifact_toolbar.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-407",
+      "window": "post-1120",
+      "pr": 67779,
+      "sha": "f563c1f89a",
+      "title": "feat: navigate to sessions by ID from the command palette",
+      "merged": "2026-12-02",
+      "packages": [
+        "app",
+        "util"
+      ],
+      "main_files": [
+        "packages/util/src/session-mention.ts",
+        "packages/app/src/shell/commands/palette.ts",
+        "packages/app/src/shell/commands/dialog.tsx",
+        "packages/app/src/shell/commands/session-search.tsx",
+        "packages/app/src/session/search.ts"
+      ],
+      "summary": "Parses raw ses_... and @session:ses_... IDs in the command palette and session search with immediate lookup (no debounce), matches sessions by ID substring, surfaces exact archived/subagent IDs, and searches sessions across all visible healthy servers in the command palette.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/switcher/src/session_index.rs",
+        "features/switcher/src/lib.rs",
+        "features/switcher/src/poll.rs",
+        "features/switcher/src/servers.rs",
+        "features/switcher/src/entries.rs"
+      ],
+      "status_evidence": "PR #2197 (dev ef8cc81fde) adds parse_session_id (raw ses_... and @session:ses_...), skips debounce on exact session IDs, enables cross-server session search in SwitcherMode::All, matches sessions by ID substring, and surfaces exact archived/subagent IDs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-408",
+      "window": "post-1120",
+      "pr": 67833,
+      "sha": "0fb65506f4",
+      "title": "refactor(core): keep message tokens context-sized and drop contextTokens field",
+      "merged": "2026-12-02",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/types.ts",
+        "packages/client/src/solid/data.ts",
+        "packages/schema/src/session-message.ts",
+        "packages/schema/src/session-event.ts"
+      ],
+      "summary": "Keeps assistant message tokens context-sized directly and removes the separate contextTokens field from SessionMessage.Assistant, SessionStepEnded, SessionStepFailed, and client transcript state.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/mod.rs",
+        "crates/opencode-kit/src/model/parse.rs",
+        "crates/opencode-kit/src/model/transcript.rs",
+        "crates/opencode-kit/src/model/preview.rs"
+      ],
+      "status_evidence": "PR #2209 (dev bcd7deea3d) drops Assistant::context_tokens and Tokens::parse_context_tokens from opencode-kit model/parse/transcript/preview and bumps preview::VERSION from 3 to 4.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-409",
+      "window": "post-1120",
+      "pr": 67687,
+      "sha": "0af090a73d",
+      "title": "feat(core): add experimental approval and save policies",
+      "merged": "2026-12-02",
+      "packages": [
+        "core",
+        "schema",
+        "client",
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/auto-approve.ts",
+        "packages/app/src/session/requests/model.ts",
+        "packages/app/src/session/requests/session-permission-dock.tsx",
+        "packages/app/src/shell/layout/project-avatar-state.ts",
+        "packages/app/src/shell/notifications/notification.tsx"
+      ],
+      "summary": "Bypasses permission auto-approve when metadata.required is true (across auto-approver, permission dock, attention status, and notifications) and hides Allow always in the permission dock when save is empty.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/pending.rs",
+        "crates/session-view/src/dock/permission.rs",
+        "features/timeline-extras/src/auto_accept.rs",
+        "apps/desktop/src/session/meta/status.rs",
+        "apps/desktop/src/plugin_host/services/session_peer.rs",
+        "features/notifications/src/lib.rs",
+        "apps/desktop/src/workspace/system/sounds.rs"
+      ],
+      "status_evidence": "PR #2216 (dev dba6c35f67) parses can_save and required on Pending::Permission, hides Allow always when save is empty, and bypasses auto-accept for required permissions across dock, auto-accept, status, notifications, and sounds.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-410",
+      "window": "post-1120",
+      "pr": 67894,
+      "sha": "1855aa2465",
+      "title": "chore(release): v2.4.4",
+      "merged": "2026-12-03",
+      "packages": [
+        "app",
+        "desktop",
+        "client",
+        "ui",
+        "session-ui",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "CHANGELOG.md",
+        "bun.lock",
+        "package.json",
+        "packages/app/package.json",
+        "packages/desktop/package.json",
+        "packages/client/package.json"
+      ],
+      "summary": "Version bump release commit for official v2.4.4 updating package.json manifests, bun.lock, and CHANGELOG.md with zero code changes.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Release version bump and CHANGELOG.md commit only; zero runtime or UI code changed.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-411",
+      "window": "post-1120",
+      "pr": 67733,
+      "sha": "673594b7c2",
+      "title": "feat(desktop): edit the pairing address in the Pair a device dialog",
+      "merged": "2026-12-03",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/pairing/index.ts",
+        "packages/gui-plugins/src/pairing/machine.ts",
+        "packages/gui-plugins/src/pairing/page.tsx",
+        "packages/gui-plugins/src/pairing/remote.ts",
+        "packages/gui-plugins/src/pairing/renderer.tsx",
+        "packages/gui-plugins/src/pairing/i18n/en.ts"
+      ],
+      "summary": "Lets users edit and persist a custom HTTPS pairing address (such as Tailscale Serve) in the Pair a device dialog, fetching pairing codes directly without touching remote access, and offers Use an address when remote access fails.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "plugins/pairing/plugin.toml",
+        "plugins/pairing/machine.js",
+        "plugins/pairing/init.js",
+        "plugins/pairing/locales/en.json"
+      ],
+      "status_evidence": "PR #2258 (dev fb81fe25c9) adds the global address store, machine.js address state / address.saved / fetchAddressCode, parseAddress HTTPS validation, inline address editor in ready and failed dialog states, and English locale strings.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-412",
+      "window": "post-1120",
+      "pr": 67840,
+      "sha": "0145e023b7",
+      "title": "fix(app): keep line breaks in question dock text",
+      "merged": "2026-12-03",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/components/question-prompt.css"
+      ],
+      "summary": "Adds white-space: pre-wrap on question dock text so multi-line question text keeps explicit line breaks instead of collapsing them in HTML.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/pending.rs",
+        "crates/session-view/src/dock/question/classic.rs",
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction in Rune: crates/opencode-kit/src/model/pending.rs:123-124 preserves field.title and field.description verbatim, and crates/session-view/src/dock/question/{classic.rs:75-77,composer.rs:65-66} render text_of via rune::text(...).wrap_anywhere(), which natively preserves newline line breaks without HTML whitespace collapsing.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-413",
+      "window": "post-1120",
+      "pr": 67925,
+      "sha": "390f1f3b20",
+      "title": "fix(app): add top padding to the Console no-models step",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/connect/dialog.tsx"
+      ],
+      "summary": "Adds pt-2 (8 px) top padding to the ConsoleNoModels step container in the provider connect dialog.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/connect/src/steps/mod.rs"
+      ],
+      "status_evidence": "PR #2253 (dev 9e8a925a4) adds .pt(8.0) to connect-no-models in build_no_models_layout matching ConsoleNoModels pt-2.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-414",
+      "window": "post-1120",
+      "pr": 67951,
+      "sha": "08410a6f5f",
+      "title": "feat(app): move Keep side panel open below Follow-up behavior",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/settings/general/general.tsx"
+      ],
+      "summary": "Moves the Keep side panel open (sharedSidePanel) switch on Settings > General from above Language to directly below Follow-up behavior.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/settings/src/pages/general.rs"
+      ],
+      "status_evidence": "PR #2287 (dev a98b3c5c94) moves settings-shared-side-panel below settings-follow-up-behavior in features/settings/src/pages/general.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-415",
+      "window": "post-1120",
+      "pr": 67795,
+      "sha": "f2975e462c",
+      "title": "feat(app): New navigation settings, archive, row layout and Home search",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/navigation/model.ts",
+        "packages/app/src/shell/navigation/row-layout.ts",
+        "packages/app/src/shell/navigation/layout-editor.tsx",
+        "packages/app/src/shell/navigation/settings-page.tsx",
+        "packages/app/src/shell/navigation/migrate.ts",
+        "packages/app/src/shell/navigation/archive.ts",
+        "packages/app/src/shell/navigation/hide.ts",
+        "packages/app/src/shell/state/session-preferences.ts",
+        "packages/app/src/home/route.tsx"
+      ],
+      "summary": "Adds full New navigation Sessions settings, Row layout model and editor modal, first-enable migration from tab groups and pins, unified ShowCount with manual groups first, Home inline search integration, auto-archive sweep, and Hide until reply with automatic resurfacing on reply.",
+      "size": "XL",
+      "status": "have it",
+      "rune_files": [
+        "features/settings/src/row_layout.rs",
+        "features/settings/src/new_navigation.rs",
+        "features/settings/src/pages/sidebar_nav.rs",
+        "features/session-menu/src/preferences.rs",
+        "apps/desktop/src/shell/navigation/{layout_editor,migrate,archive,hide,list,view_model,mod}.rs",
+        "apps/desktop/src/shell/view/home.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "PR #2290 (dev 94f80701a4, Part 1) lands settings UI/search, RowLayout model/editor, first-enable migration, Home search, and i18n keys. PR #2295 (dev faa40fa779, Part 2) lands hiddenUntilReply persistence, hide.rs auto-resurface, archive.rs 15-minute auto-archive and selection advance, and custom RowLayout rendering.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-416",
+      "window": "post-1120",
+      "pr": 67972,
+      "sha": "7765fbe494",
+      "title": "fix(app): remove gap between session search bar buttons",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/timeline/search-bar.tsx"
+      ],
+      "summary": "Wraps the previous, next, and close buttons in the session timeline search bar in a zero-gap flex group so the outer 8 px bar gap does not separate them.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/find/src/view.rs"
+      ],
+      "status_evidence": "PR #2294 (dev b92086bba5) wraps steps and close_btn in row().key(\"find-actions\").center_y() in features/find/src/view.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-417",
+      "window": "post-1120",
+      "pr": 67967,
+      "sha": "37c71eb0f6",
+      "title": "feat(ui): add Console icons to the catalog",
+      "merged": "2026-12-03",
+      "packages": [
+        "ui",
+        "app",
+        "session-ui",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/ui/src/icons/catalog.ts",
+        "packages/plugin/src/gui/icon-name.ts",
+        "packages/app/src/settings/servers/unavailable.tsx",
+        "packages/session-ui/src/components/session-review.tsx"
+      ],
+      "summary": "Adds Console icons to the UI icon catalog and switches the review comment menu trigger from dot-grid to outline-dots and server-unavailable retry from refresh alias to outline-rotate-clockwise.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/annotations/src/line_comments/view.rs"
+      ],
+      "status_evidence": "PR #2296 (dev e6fe809efa) replaces retired DOT_GRID on the review comment menu trigger with rune_theme_opencode::icons::OUTLINE_DOTS (features/settings/src/pages/servers/unavailable.rs already uses equivalent ic::REFRESH).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-418",
+      "window": "post-1120",
+      "pr": 67978,
+      "sha": "6a441e6934",
+      "title": "feat(app): polish the New navigation sessions list and fix its slowdown",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/navigation/filter-menu.tsx",
+        "packages/app/src/shell/navigation/list.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Replaces the nested Customize sessions menu with a streamlined Filter sessions menu (flat Status, Project, and Server groups + Clear filters + Reset view) and updates navigation.filter.* i18n keys.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/navigation/customize.rs",
+        "apps/desktop/src/shell/navigation/list.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "PR #2300 (dev ecd410235c) replaces Customize sessions with the streamlined Filter sessions menu and navigation.filter.{title,clear,resetView} keys.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-419",
+      "window": "post-1120",
+      "pr": 67958,
+      "sha": "f3c155a85d",
+      "title": "fix(app): expose composer suggestions to screen readers",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/editor/dom.ts",
+        "packages/app/src/composer/editor/editor.tsx"
+      ],
+      "summary": "Adds combobox, aria-expanded, and aria-activedescendant semantics on the composer and suggestion popover search inputs, with listbox/option/aria-selected roles on suggestion rows.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/composer-input/src/suggestions/popover.rs",
+        "features/composer-input/src/suggestions/history.rs",
+        "features/composer-input/src/slash.rs",
+        "apps/desktop/src/shell/view/composer.rs"
+      ],
+      "status_evidence": "PR #2301 (dev 4f01194d01) adds role=\"combobox\", expanded(true), and active_descendant to suggest_search, adds focus_selected(is_active) to history option rows, and clears composer_active_option while popover search is focused.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-420",
+      "window": "post-1120",
+      "pr": 67989,
+      "sha": "439402a1f4",
+      "title": "fix(app): type into the custom answer from the question list",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Starts typing into the custom answer field when a printable character other than 1-9 or Space is pressed while focused in the question option list.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "PR #2302 (dev 0ed2a35f01) + PR #2316 (dev c157e22662) handle non-1-9/non-Space Key::Text in composer::key by marking d.custom, clearing single-select picks, focusing q-input at end, and inserting the typed character.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-421",
+      "window": "post-1120",
+      "pr": 67990,
+      "sha": "8d55c0b8a0",
+      "title": "fix(app): keep a typed question answer when another is picked",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/question-answer-composer.css",
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Keeps a typed question answer visible in faint ink in the composer field when another preset answer is picked, re-selects it on focus/click, and adds the custom answer radio/checkbox mark button.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "PR #2306 (dev 484bba85cc) keeps typed drafts visible in p.faint when unchosen, re-selects custom on focus/click, and renders the question-custom-mark toggle button.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-422",
+      "window": "post-1120",
+      "pr": 67891,
+      "sha": "27c54ed770",
+      "title": "fix(core): clear worktree rows when the project checkout is gone",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/settings/workspaces/delete-machine.ts",
+        "packages/app/src/settings/workspaces/workspaces.tsx",
+        "packages/app/src/workspaces/paths.ts"
+      ],
+      "summary": "Checks whether the project checkout still exists during worktree delete inspection, flags missing checkouts as unchecked with workspace.status.unchecked, and blocks non-forced bulk deletion.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "features/settings/src/pages/worktrees/delete.rs",
+        "features/settings/src/pages/worktrees.rs",
+        "features/settings/src/jobs.rs"
+      ],
+      "status_evidence": "PR #2305 (dev 4f0bb5d125) + PR #2317 (dev 35ad0a8111) add workspace.status.unchecked, Inspection.unchecked, /api/fs/list 404 detection against p.directory (project_worktree), and bulk-delete blocking on unchecked worktrees.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-423",
+      "window": "post-1120",
+      "pr": 67976,
+      "sha": "5ee699e779",
+      "title": "feat(ui): keep activity and loading indicators animated under reduced motion",
+      "merged": "2026-12-03",
+      "packages": [
+        "ui",
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/index.css",
+        "packages/app/src/home/sessions/view.css",
+        "packages/app/src/shell/search-list.css"
+      ],
+      "summary": "Keeps active session spinners, working indicators, and loading pulse animations running when prefers-reduced-motion is enabled instead of freezing them.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/working.rs",
+        "crates/session-view/src/compaction.rs",
+        "crates/session-view/src/tools/mod.rs"
+      ],
+      "status_evidence": "PR #2312 (dev c3c4df128e) keeps spinner, working status pulse, compaction indicator, and running tool animations active under reduced_motion.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-424",
+      "window": "post-1120",
+      "pr": 67999,
+      "sha": "5ba736b73e",
+      "title": "fix(app): check answers and render Markdown in the New question UI",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/requests/question-machine.ts",
+        "packages/app/src/session/requests/question-answer-composer.css",
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Validates required/minItems/maxItems question answers with inline alert messages and jump-to-first-problem, renders question prompts as Markdown, and hides custom-input chrome when custom answers are disabled.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/opencode-kit/src/model/pending.rs",
+        "crates/session-view/src/dock/question/mod.rs",
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "PR #2316 (dev c157e22662) adds session.question.{number,problem.*} i18n keys, Field::{min_items,max_items}, Problem validation in next(), Markdown prompt rendering, and allow_custom footer handling.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-425",
+      "window": "post-1120",
+      "pr": 67995,
+      "sha": "cb0fa62ee4",
+      "title": "feat(session-ui): show sent time tooltip on response duration",
+      "merged": "2026-12-03",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/message/relative-time.ts",
+        "packages/session-ui/src/message/message-content.tsx",
+        "packages/session-ui/src/components/message-part.css"
+      ],
+      "summary": "Adds a hover tooltip on the assistant response duration showing relative age and local date/time when the response completed.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/timeline/parts.rs",
+        "crates/session-view/src/timeline/tail.rs"
+      ],
+      "status_evidence": "PR #2315 (dev 553f08b288) adds relative_age and sent_time_tooltip in reply_meta and attaches .help(tip).help_above() to the duration item in meta_row.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-426",
+      "window": "post-1120",
+      "pr": 68028,
+      "sha": "f3c24be398",
+      "title": "fix(core): durable tool API follow-ups",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/plugin/src/promise/adapter.ts"
+      ],
+      "summary": "Server-side TypeScript @opencode/plugin durable tool adapter adjustments (resume callback and abort handling).",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Server-side JS/TS @opencode/plugin promise adapter only; Rune desktop does not run or embed packages/plugin/src/promise/adapter.ts.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-427",
+      "window": "post-1120",
+      "pr": 67926,
+      "sha": "d418ec4b7d",
+      "title": "feat(core): make MCP resilience always-on and remove mcp_resilience flag",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Removes the server-side mcp_resilience experimental flag and regenerates client OpenAPI types.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side core flag removal; Rune never read or exposed mcp_resilience.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-428",
+      "window": "post-1120",
+      "pr": 68008,
+      "sha": "929ab4252a",
+      "title": "fix(app): ignore Cmd/Ctrl+Enter that sends a chat draft as a question arrives",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/question-answer-composer.css",
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Prevents a Cmd/Ctrl+Enter pressed in the chat composer from submitting a newly arriving question dock.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "PR #2316 (dev c157e22662) covers the #68008 arrival guard alongside #67999; Rune routes question::key only when focus is already inside the dock (focus_in_dock).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-429",
+      "window": "post-1120",
+      "pr": 68044,
+      "sha": "20828e9f1c",
+      "title": "fix(session-ui): left-align an interrupted reply's copy footer",
+      "merged": "2026-12-03",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/components/message-part.css",
+        "packages/session-ui/src/message/message-content.tsx"
+      ],
+      "summary": "Removes flex-end right alignment on interrupted reply copy footers so Copy, meta, and Interrupted stay left-aligned.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/timeline/tail.rs"
+      ],
+      "status_evidence": "PR #2315 (dev 553f08b288) removes rune::spacer() and right-pinning justify_end() on interrupted reply footers in timeline/tail.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-430",
+      "window": "post-1120",
+      "pr": 68034,
+      "sha": "ea18497b52",
+      "title": "feat(app): run an automation now from the automations list",
+      "merged": "2026-12-03",
+      "packages": [
+        "app",
+        "client",
+        "core"
+      ],
+      "main_files": [
+        "packages/app/src/automations/model.ts",
+        "packages/app/src/automations/route.tsx",
+        "packages/app/src/automations/view.tsx",
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds a Run now button to the automation inspector for active non-event automations backed by POST /api/experimental/automation/:id/run.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client/automations.rs",
+        "apps/desktop/src/surfaces/automations/source.rs",
+        "apps/desktop/src/surfaces/automations/detail.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "PR #2310 (dev ce1cff213) adds Server::run_automation, Operation::Run, automations.action.runNow, and the Run now button for active non-event automations.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-431",
+      "window": "post-1120",
+      "pr": 68043,
+      "sha": "d11a212d63",
+      "title": "fix(app): scroll long permission resource lists in the dock",
+      "merged": "2026-12-03",
+      "packages": [
+        "app",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/session-permission-dock.tsx",
+        "packages/session-ui/src/components/message-part.css"
+      ],
+      "summary": "Caps permission pattern list height at 240 px with vertical scrolling so long resource lists do not overflow the dock.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/permission.rs"
+      ],
+      "status_evidence": "PR #2318 (dev e4595e6b82) caps PATTERNS_MAX_H at 240.0 on the existing permission-patterns scroller.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-432",
+      "window": "post-1120",
+      "pr": 68045,
+      "sha": "c46c0624b1",
+      "title": "feat(core): durable tool calls survive a server restart",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/types.ts",
+        "packages/schema/src/session-event.ts",
+        "packages/schema/src/session-message.ts"
+      ],
+      "summary": "Adds server-side session.tool.durable event and ToolStateRunning.data for resuming durable tool calls after server restart.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side restart persistence and generated client types only; zero UI changes and Rune SSE ignores unknown event types.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-433",
+      "window": "post-1120",
+      "pr": 68052,
+      "sha": "4688075be3",
+      "title": "fix(app): keep cron text for minute lists that skip part of the hour",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/automations/format.ts"
+      ],
+      "summary": "Requires minute-list cron schedules to span the entire 60-minute hour (minutes.length * step === 60) before rendering as Every N minutes.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/surfaces/automations/format.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction: apps/desktop/src/surfaces/automations/format.rs:185-197 (even_step(&minutes, 60)) already enforces values[0] == 0 && cycle.is_multiple_of(step) && values.len() == (cycle / step) as usize.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-434",
+      "window": "post-1120",
+      "pr": 68029,
+      "sha": "ca18a9d1fa",
+      "title": "fix(app): send the typed answer instead of the hovered option in the New question UI",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Ignores pointer hover over preset options while the custom answer input has focus so pressing submit sends the typed answer.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction: composer.rs on_hover_change guards !editing(s, &f, tab), active_option() returns None when editing_here, typed_key() calls next() directly on Enter::Submit, and enter_answer() skips select() when q-input is focused.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-435",
+      "window": "post-1120",
+      "pr": 68062,
+      "sha": "061e8a8c9e",
+      "title": "fix(schema): accept compatibility.requireSignature in model and provider config",
+      "merged": "2026-12-03",
+      "packages": [
+        "schema",
+        "protocol",
+        "client",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/schema/src/model-compatibility.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds optional boolean requireSignature to Model.Compatibility and ProviderCompatibility for Anthropic Messages server-side thinking-block signature behavior.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Server-side model/provider compatibility schema and generated OpenAPI/client types only; Rune does not parse or expose ModelCompatibility or ProviderCompatibility.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-436",
+      "window": "post-1120",
+      "pr": 68073,
+      "sha": "4c300d887d",
+      "title": "fix(core): answer a duplicate permission request ID with 409",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "server",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/permission.ts",
+        "packages/server/src/handlers/permission.ts",
+        "packages/protocol/src/groups/permission.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Returns HTTP 409 Conflict for duplicate permission request IDs on POST /api/permission and adds 409 to declaredStatuses in the generated client.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Server-side ConflictError (409) on permission creation plus 1-line generated declaredStatuses in client.ts; Rune desktop never calls POST /api/permission.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-437",
+      "window": "post-1120",
+      "pr": 68113,
+      "sha": "5d0e74eb0e",
+      "title": "fix(core): settle orphan assistant steps at non-step terminals",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/solid/data.ts",
+        "packages/core/src/session/message-updater.ts"
+      ],
+      "summary": "Settles an open orphan assistant step with event.created on the next session.step.started and clears retry state on latestAssistant even when already completed.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/transcript.rs"
+      ],
+      "status_evidence": "PR #2336 (dev d64bd47b27) settles any open assistant step with Some(now) and clears latest assistant retry before appending a new assistant on session.step.started (session.execution.* already clears retry on latest assistant).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-438",
+      "window": "post-1120",
+      "pr": 68093,
+      "sha": "c9976dd6a4",
+      "title": "fix(app): discard a Session whose create fails after the draft timed out",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/new-session/composer-adapter.ts"
+      ],
+      "summary": "Deletes an orphaned empty session on the server when a create request rejects after its new-session attempt already aborted or timed out.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/lifecycle/new_session/mod.rs",
+        "apps/desktop/src/session/events/incoming.rs"
+      ],
+      "status_evidence": "PR #2338 (dev 5f308044ab) adds App::handle_cancelled_failed and wires it into late Incoming::SendFailed to quietly remove any orphaned server session via srv.delete_session.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-439",
+      "window": "post-1120",
+      "pr": 68102,
+      "sha": "d8d6444d5b",
+      "title": "fix(app): retry catalog reads after a timed-out request",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/catalog/retry.ts",
+        "packages/app/src/providers/catalog/providers.ts",
+        "packages/app/src/providers/models/selection.tsx"
+      ],
+      "summary": "Keeps retrying provider, model, and agent catalog reads on timeouts, transport failures, and 5xx faults with 500 ms to 5 s backoff while connected, stopping on 4xx or malformed responses.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/connect/src/picker_reads.rs"
+      ],
+      "status_evidence": "PR #2339 (dev bb295d3895) adds is_retryable_catalog_error, 500 ms to 5 s uncapped backoff while connected, and connected check in CatalogEvent::Reply.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-440",
+      "window": "post-1120",
+      "pr": 68097,
+      "sha": "1859a2ec22",
+      "title": "fix(client): wait for the full text of a part opened mid-stream",
+      "merged": "2026-12-03",
+      "packages": [
+        "client",
+        "core"
+      ],
+      "main_files": [
+        "packages/client/src/solid/data.ts"
+      ],
+      "summary": "Tracks text and reasoning parts whose started event the client saw, ignores tail deltas onto empty parts read mid-stream (waiting for ended's full text), and clears tracked parts on message reload.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/transcript.rs"
+      ],
+      "status_evidence": "PR #2350 (dev d564b6ccb5) tracks streaming text/reasoning parts across session.{text,reasoning}.{started,delta,ended} and clears them in Transcript::merge_from.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-441",
+      "window": "post-1120",
+      "pr": 68146,
+      "sha": "cc092e9de7",
+      "title": "refactor(browser): add tunnel failure diagnostics and retry transient prewarm errors",
+      "merged": "2026-12-03",
+      "packages": [
+        "gui-plugins",
+        "plugin-browser"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/browser/network-machine.ts",
+        "packages/gui-plugins/src/browser/network.ts",
+        "packages/gui-plugins/src/browser/pane.ts",
+        "packages/gui-plugins/src/browser/tunnel-client.ts",
+        "packages/gui-plugins/src/browser/tunnel-log.ts",
+        "packages/plugin-browser/src/proxy.ts"
+      ],
+      "summary": "Adds an explicit browser tunnel prewarm retry state machine for transient ticket/WebSocket failures and structured, redacted, deduplicated failure diagnostics across tunnel prewarm and 502 proxy rejections.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client/browser_rpc/http.rs",
+        "crates/opencode-kit/src/client/browser_rpc/machine.rs",
+        "crates/opencode-kit/src/client/browser_rpc/tunnel/client.rs",
+        "crates/opencode-kit/src/client/browser_rpc/tunnel/diag.rs",
+        "crates/opencode-kit/src/client/browser_rpc/tunnel/proxy.rs",
+        "crates/opencode-kit/src/client/browser_rpc/tunnel/stream.rs",
+        "apps/desktop/src/surfaces/browser/rpc/diag_log.rs",
+        "apps/desktop/src/surfaces/browser/rpc/tunnel.rs",
+        "apps/desktop/src/workspace/system/export_logs.rs"
+      ],
+      "status_evidence": "PR #2342 (dev 846ec83cd) adds persistent redacted tunnel diagnostics (diag_log.rs, diag.rs, export_logs.rs), structured ticket/WS error classification, 502 proxy rejection logging, and in-place transient prewarm retries.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-442",
+      "window": "post-1120",
+      "pr": 68148,
+      "sha": "0e6b1d8fbc",
+      "title": "fix(desktop): enable smooth scrolling by default on linux",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "desktop"
+      ],
+      "main_files": [
+        "packages/app/src/settings/general/general.tsx",
+        "packages/desktop/src/main/native/smooth-scrolling.ts"
+      ],
+      "summary": "Changes Electron's Linux-only smooth scrolling setting (UP-253) default from false to true so Chromium smooth scrolling stays enabled unless turned off.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Electron/Chromium Linux command-line switch workaround (follow-up to UP-253 #66622); Rune is a native GPU desktop app without Chromium's disable-smooth-scrolling switch.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-443",
+      "window": "post-1120",
+      "pr": 67863,
+      "sha": "3dad49dbca",
+      "title": "feat(plugin): expose session forms to server plugins",
+      "merged": "2026-12-03",
+      "packages": [
+        "core",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/core/src/plugin/host.ts",
+        "packages/plugin/src/effect/session.ts",
+        "packages/plugin/src/promise/adapter.ts",
+        "packages/plugin/src/promise/session.ts"
+      ],
+      "summary": "Exposes session form methods to server-side JS/TS @opencode/plugin plugins via packages/core plugin host and effect/promise SDK adapters.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side JS/TS @opencode/plugin host and SDK surface only; Rune desktop does not host or run server plugins.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-444",
+      "window": "post-1120",
+      "pr": 68152,
+      "sha": "8036fccf0b",
+      "title": "fix(session-ui): space subagent reports evenly between tool groups",
+      "merged": "2026-12-03",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline/projection.ts",
+        "packages/session-ui/src/timeline/session-timeline-row.tsx",
+        "packages/session-ui/src/timeline-next/lab/session-replay.ts"
+      ],
+      "summary": "Adds spaceUnderReports in the legacy timeline projection so AssistantPart rows after synthetic report notices take content spacing and updates ungrouped synthetic notice padding to pt-4, plus adds a reportsBetweenTools replay scenario in timeline-next lab.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/timeline/rhythm.rs",
+        "crates/session-view/src/timeline/span.rs",
+        "crates/session-view/src/turns/mod.rs",
+        "crates/opencode-runtime/src/detail.rs",
+        "crates/session-view/src/turn_errors.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction in Rune's New Timeline rhythm (official only patched legacy packages/session-ui/src/timeline/ plus a lab replay scenario with zero production timeline-next changes): subagent reports fold into Block::Subagent (turns/mod.rs:318-321) or Notice/PendingNotice with Edges { who: Agent, item: Line, top: 6.0, bottom: 6.0, assistant_part: true } (rhythm.rs:179,214,219-220), giving symmetric M (20.0 pt) gaps above and below Block::Group/Block::Calls (including at page start and before grouped script-led groups), separate script notices get symmetric L (32.0 pt) via Who::Event (rhythm.rs:216), and dividers return None from edges_of (rhythm.rs:213) keeping their own room.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-445",
+      "window": "post-1120",
+      "pr": 68180,
+      "sha": "19c015467a",
+      "title": "fix(app): stop reading the Console workspace from provider names",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "tui",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/app/src/composer/model-label.ts",
+        "packages/app/src/providers/catalog/console.ts",
+        "packages/app/src/providers/catalog/console-settle.ts",
+        "packages/app/src/providers/connect/controller.ts",
+        "packages/app/src/providers/connect/dialog-machine.ts",
+        "packages/app/src/providers/models/picker-sections.ts",
+        "packages/app/src/providers/models/select-dialog.tsx",
+        "packages/app/src/settings/providers/providers.tsx"
+      ],
+      "summary": "Stops parsing Console workspace prefixes and suffixes out of provider display names across model picker, connect dialog, composer labels, and Settings, displaying provider names verbatim as sent by the server.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/session/composer/pickers/mod.rs",
+        "apps/desktop/src/shell/view/composer.rs",
+        "crates/session-view/src/pickers/dialog.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "crates/session-view/src/pickers/mod.rs",
+        "crates/session-view/src/pickers/workspace.rs",
+        "features/connect/src/run.rs",
+        "features/connect/src/steps/models.rs",
+        "features/settings/src/pages/models.rs",
+        "features/settings/src/pages/providers.rs"
+      ],
+      "status_evidence": "PR #2385 (dev 0720bc415c) removes all \" / OpenCode\" suffix and \"<workspace> / \" prefix parsing across pickers, connect dialog, composer chip folding, and Settings Models/Providers, identifying OpenCode-integration providers by integration ID only and reading the workspace label from /integration credentials; follow-up PR #2386 (dev eb3dc4be65) updates console_loaded to wait on the active OpenCode credential rather than workspace providers or paid models.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-446",
+      "window": "post-1120",
+      "pr": 68026,
+      "sha": "d21a411cdd",
+      "title": "fix(app): keep focused question answers on Ctrl+Enter",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Guards enterAnswer() in the New question UI so activeOption() is only committed when the options listbox itself has focus, preventing Ctrl+Enter from the Next button while hovering a preset from overwriting a typed or chosen answer.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer.rs",
+        "crates/session-view/src/dock/question/classic.rs"
+      ],
+      "status_evidence": "[verified-hunks] Already enforced in PR #2199 (dev 205367cd8a): composer.rs:638-649 (enter_answer) sets in_list only when tx.focused() starts with \"q-options-\" or \"q-opt-\" (or unfocused with no typed answer), so Ctrl+Enter/Cmd+Enter from q-next, q-dismiss, q-seg-*, q-input, or unfocused with a typed answer skips select() and calls next() directly; classic.rs:490-494 also calls next() directly on advance(ev).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-447",
+      "window": "post-1120",
+      "pr": 68250,
+      "sha": "1f6c458b03",
+      "title": "fix(app): show the scrollbar on the permission dock's command list",
+      "merged": "2026-12-04",
+      "packages": [
+        "session-ui",
+        "app"
+      ],
+      "main_files": [
+        "packages/session-ui/src/components/message-part.css"
+      ],
+      "summary": "Removes hidden-scrollbar rules on permission-patterns and styles its thumb visible at rest (--v2-border-border-muted, darkening to --v2-border-border-strong on hover/active) whenever the permission dock's command list overflows 240 px.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/scroller.rs",
+        "crates/session-view/src/dock/permission.rs"
+      ],
+      "status_evidence": "PR #2407 (dev b31862ac58) adds Scroller::always_visible forwarding ScrollBarStyle::always_visible into native_bar with dynamic 8 pt overflow gutter, and switches permission-patterns from .hidden(...) to .always_visible().build::<S>(...).",
+      "depends_on": "UP-431 (#68043)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-448",
+      "window": "post-1120",
+      "pr": 68197,
+      "sha": "21efffbd9c",
+      "title": "fix(app): paste rich text as text when the clipboard also carries an image",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/editor/interaction.ts"
+      ],
+      "summary": "Treats clipboards containing both text/plain and text/rtf (as Word, Excel, and other Office apps place beside a rendered image) as text pastes rather than image attachments while keeping browser Copy image (text/plain + text/html without RTF) as image attachments.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/composer/attachments.rs"
+      ],
+      "status_evidence": "PR #2409 (dev 0eeafbd65d) adds is_rich_text_paste checking !content.text().is_empty() and either content.rtf().is_some() or offered_types() containing text/rtf or application/rtf, returning false at the top of attachments::paste so both focused .on_input_paste and type_to_compose paste text.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-449",
+      "window": "post-1120",
+      "pr": 68150,
+      "sha": "e8b0c74e87",
+      "title": "feat(server): read files on paired machines",
+      "merged": "2026-12-04",
+      "packages": [
+        "server",
+        "core",
+        "protocol",
+        "client",
+        "util"
+      ],
+      "main_files": [
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/client.ts",
+        "packages/protocol/src/groups/machine.ts",
+        "packages/util/src/path.ts"
+      ],
+      "summary": "Adds server endpoints GET /api/experimental/machine/file/read (with ETag/Range streaming) and GET /api/experimental/machine/file/list, client bindings, and @opencode/util/path machine-path helpers.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client/machine_files.rs",
+        "crates/opencode-kit/src/machine_path.rs"
+      ],
+      "status_evidence": "PR #2358 (dev 4948117e4b) adds machine-path parsing (crates/opencode-kit/src/machine_path.rs) and GET /api/experimental/machine/file/{read,list} client support (crates/opencode-kit/src/client/machine_files.rs).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-450",
+      "window": "post-1120",
+      "pr": 68151,
+      "sha": "511936582b",
+      "title": "feat(app): open machine paths in messages",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "gui-plugins",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/server/api.ts",
+        "packages/app/src/runtime/server/image.ts",
+        "packages/app/src/workspaces/files/model.tsx",
+        "packages/app/src/workspaces/files/path.ts",
+        "packages/gui-plugins/src/file/renderer.tsx",
+        "packages/gui-plugins/src/file/resolve-link.ts",
+        "packages/session-ui/src/components/markdown-image.ts"
+      ],
+      "summary": "Recognizes paired-machine paths (<machine>:<path>) in message links, inline code, markdown images, and file previews, checking existence via machine file list and reading/streaming through the machine file read endpoint.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/surfaces/files/mod.rs",
+        "apps/desktop/src/surfaces/files/reply.rs",
+        "crates/session-view/src/images/markdown.rs",
+        "features/files/src/code_paths.rs",
+        "features/files/src/data.rs",
+        "features/files/src/links.rs",
+        "features/files/src/ops.rs",
+        "features/files/src/video.rs",
+        "features/files/src/viewer/toolbar.rs"
+      ],
+      "status_evidence": "PR #2358 (dev 4948117e4b) recognizes Link::Machine in message links, inline code, reply images, videos, and file viewer, checking existence via machine/file/list and reading/streaming through machine/file/read.",
+      "depends_on": "UP-449 (#68150)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-451",
+      "window": "post-1120",
+      "pr": 68171,
+      "sha": "a0a2acde0e",
+      "title": "fix(app): load only unarchived sessions into the Inbox index",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/titlebar/inbox-model.ts"
+      ],
+      "summary": "Passes archived: false on the Inbox session index query so recently archived sessions do not fill the page and crowd unarchived sessions out of Inbox Recent.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client/worker.rs",
+        "apps/desktop/src/session/inbox/model.rs"
+      ],
+      "status_evidence": "[verified-hunks] Already enforced in PR #2219 (dev f80bd1be4d): crates/opencode-kit/src/client/worker.rs:38 defines SESSION_INDEX_PATH = \"/api/session?parentID=null&archived=false&order=desc&limit=500\" (used by worker.rs:626, boot.rs:261, apps/web/index.html:269 feeding Inbox), while Inbox's collapsed Archived section fetches archived=true separately at apps/desktop/src/session/inbox/model.rs:618; 0 root-session index queries omit archived=false.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-452",
+      "window": "post-1120",
+      "pr": 68275,
+      "sha": "8befdccc73",
+      "title": "fix(app): remember the vertical tabs sidebar's width",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/shell.tsx",
+        "packages/app/src/shell/state/layout.tsx"
+      ],
+      "summary": "Persists the vertical tabs sidebar's width under layout.tabsSidebarWidth (default 240 px) apart from stale legacy layout.sidebar.width.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/restore/src/lib.rs",
+        "features/restore/src/persist.rs"
+      ],
+      "status_evidence": "PR #2413 (dev 6b5ffd58bb) restores finite layout.tabsSidebarWidth clamped to [136, 640] in features/restore/src/lib.rs and persists layout.tabsSidebarWidth in features/restore/src/persist.rs while updating only layout.sidebar.opened.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-453",
+      "window": "post-1120",
+      "pr": 68281,
+      "sha": "8b9000c6e5",
+      "title": "fix(client): report startup failures when stderr stays open",
+      "merged": "2026-12-04",
+      "packages": [
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/service-contender.ts"
+      ],
+      "summary": "Stops waiting indefinitely for stderr pipe EOF after a failed background service contender exits, capping the post-exit stderr drain at 100 ms so descendants inheriting stderr do not suppress startup failure errors.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/service.rs"
+      ],
+      "status_evidence": "PR #2415 (dev 8198bb9f03) adds STDERR_DRAIN (100 ms) and Contender::stderr_eof so failed contender exits wait up to 100 ms or until EOF before reaping stderr_text(), while clean exits and normal EOF reap immediately.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-454",
+      "window": "post-1120",
+      "pr": 68277,
+      "sha": "b2f1864f33",
+      "title": "feat(desktop): add a setting to turn off automatic update checks",
+      "merged": "2026-12-04",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/updater/contract.ts",
+        "packages/gui-plugins/src/updater/i18n/en.ts",
+        "packages/gui-plugins/src/updater/machine.ts",
+        "packages/gui-plugins/src/updater/main.ts",
+        "packages/gui-plugins/src/updater/section.tsx"
+      ],
+      "summary": "Adds an opt-out Check for updates automatically setting under Settings > Preferences > Updates (default true) that suppresses scheduled launch and 10-minute background checks while keeping manual checks working.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/updater/src/lib.rs",
+        "features/updater/src/service.rs",
+        "apps/desktop/src/surfaces/updater.rs",
+        "apps/desktop/src/dialogs/settings/updater_fallback.rs",
+        "plugins/updater/plugin.toml",
+        "plugins/updater/locales/en.json",
+        "plugins/updater/init.js",
+        "plugins/updater/view.js"
+      ],
+      "status_evidence": "PR #2416 (dev 89fc19b52c) adds AUTO_CHECK_PREF (default true), gates Message::Tick in UpdaterService::poll, syncs plugin.updater/autoCheck via sync_auto_check_pref, and adds the settings-auto-check switch in plugins/updater and updater_fallback.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-455",
+      "window": "post-1120",
+      "pr": 68047,
+      "sha": "c5146b7d5e",
+      "title": "feat(app): turn on the New question UI in every build",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/requests/session-question-dock-classic.tsx",
+        "packages/app/src/settings/experimental/experimental.tsx",
+        "packages/app/src/settings/general/general.tsx",
+        "packages/app/src/settings/model.tsx",
+        "packages/app/src/settings/search-catalog.ts"
+      ],
+      "summary": "Enables the New question UI by default in every build, switches its footer button to a labelled normal-size Next/Send button, makes single-choice clicks and number keys commit immediately, uses Enter to send, and hides the classic submit-key setting while active.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/view/composer.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/session-view/src/dock/question/composer.rs",
+        "features/settings/src/pages/general.rs",
+        "features/settings/src/prefs.rs",
+        "features/settings/src/search/mod.rs"
+      ],
+      "status_evidence": "PR #2418 (dev 4ee7f3e484) turns question_composer_available() on in every build with default true, hides settings-question-submit-key in General settings and search while active, replaces the footer icon button with a labelled 28 pt Next/Send button, commits single-choice options on click or 1..9, fixes composer submit key to Enter, and updates the description copy.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-456",
+      "window": "post-1120",
+      "pr": 68288,
+      "sha": "bff29f1643",
+      "title": "fix(desktop): keep an update already staged instead of unpacking it on every start",
+      "merged": "2026-12-04",
+      "packages": [
+        "desktop"
+      ],
+      "main_files": [
+        "packages/desktop/resources/windows/installer.nsh"
+      ],
+      "summary": "Updates Electron's Windows NSIS --stage preInit macro to check whether the target update directory is already unpacked and exit 0 without deleting and re-extracting staged.7z on every start.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/updater/src/windows.rs",
+        "features/updater/src/windows/receipt.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction in Rune's native Windows folder-swap updater (zero NSIS .nsh files): sweep() (features/updater/src/windows.rs:637-704) preserves the active staged .ready-* folder via keep_ready, and Windows::stage() (windows.rs:191-213) checks receipt::staged_dir_if_matches() first and reuses the matching staged directory via verify_quick() without re-downloading or re-unpacking.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-457",
+      "window": "post-1120",
+      "pr": 68276,
+      "sha": "671816d096",
+      "title": "fix(desktop): download update deltas one byte range at a time",
+      "merged": "2026-12-04",
+      "packages": [
+        "desktop"
+      ],
+      "main_files": [
+        "packages/desktop/electron-builder.config.ts",
+        "packages/desktop/script/pack.ts"
+      ],
+      "summary": "Sets useMultipleRangeRequest: false in electron-builder publish configs and serializes all publish fields into resources/app-update.yml so electron-updater requests one byte range per request.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Electron electron-builder / electron-updater app-update.yml multi-range blockmap workaround only; Rune downloads whole ocpatch-v1 delta files and archives via a single plain GET in features/updater/src/engine.rs:207-253 with zero Range/blockmap requests.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-458",
+      "window": "post-1120",
+      "pr": 68315,
+      "sha": "00f645303a",
+      "title": "feat(core): filter the blob list by mime type",
+      "merged": "2026-12-04",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/blob-store.ts",
+        "packages/protocol/src/groups/blob.ts",
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds an optional mime prefix query parameter to GET /api/experimental/blob and regenerates the OpenAPI/TypeScript client bindings.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side GET /api/experimental/blob mime query filter and generated TypeScript client bindings only; Rune desktop does not call the blob list endpoint.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-459",
+      "window": "post-1120",
+      "pr": 68279,
+      "sha": "b554ad2ded",
+      "title": "feat(server): signed ticket URLs for machine file media",
+      "merged": "2026-12-04",
+      "packages": [
+        "server",
+        "protocol",
+        "client",
+        "app"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/machine.ts",
+        "packages/app/src/runtime/server/api.ts",
+        "packages/app/src/workspaces/files/content-machine.ts",
+        "packages/app/src/workspaces/files/model.tsx"
+      ],
+      "summary": "Adds POST /api/experimental/machine/file/ticket issuing short-lived signed read URLs for paired-machine media on password-protected servers, probes the URL with HEAD, falls back to download on error, and marks streamed content stale 60 s before expiry.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client.rs",
+        "crates/opencode-kit/src/client/machine_files.rs",
+        "features/files/src/ops.rs",
+        "features/files/src/video.rs"
+      ],
+      "status_evidence": "PR #2438 (dev b04a9cefee) adds MachineFileTicket, Server::server_relative_url, Server::machine_file_ticket, and Server::head_ticket_ok, streams password-protected paired-machine videos via AuthVideoSource::Stream with fallback to TempMediaFile, and marks FileVideo stale 60 s before expiry for refresh on next ensure_file.",
+      "depends_on": "UP-449 (#68150), UP-450 (#68151)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-460",
+      "window": "post-1120",
+      "pr": 68139,
+      "sha": "01c3c3ffb4",
+      "title": "fix(app): keep the shown permission request when another arrives",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/model.ts",
+        "packages/app/src/session/requests/session-request-tree.ts"
+      ],
+      "summary": "Passes the currently shown permission request ID into sessionPermissionRequest so a newly arriving permission in an earlier session of the tree cannot replace the shown request until it is resolved, filtered out, or outside the tree.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/permission.rs",
+        "crates/session-view/src/dock/question/mod.rs",
+        "apps/desktop/src/kernel.rs"
+      ],
+      "status_evidence": "[verified-hunks] Already enforced in PR #2334 (dev 733edc940): crates/session-view/src/dock/permission.rs:46-87,116-167 (QueueState::Showing, step, queue, sync, active) pins the active request_id for the viewed session while it remains in the tree-scoped, non-replied, !auto_accept||required queue, reconciled in apps/desktop/src/kernel.rs:494 and Dock::forget (dock/question/mod.rs:74-76).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-461",
+      "window": "post-1120",
+      "pr": 68280,
+      "sha": "ad928cbdde",
+      "title": "feat(server): read workspace files through the machine file routes",
+      "merged": "2026-12-04",
+      "packages": [
+        "server",
+        "protocol",
+        "util"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/machine.ts",
+        "packages/server/src/handlers/machine.ts",
+        "packages/util/src/path.ts"
+      ],
+      "summary": "Extends machine-path parsing and machine file routes to accept workspace IDs (wrk_*) alongside paired machine names and rejects malformed leading double-slash or single-backslash paths.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/machine_path.rs"
+      ],
+      "status_evidence": "PR #2435 (dev 25f29410f4) aligns crates/opencode-kit/src/machine_path.rs to all 51 shared machine-paths.json cases, supporting wrk_* workspace paths and rejecting leading double-slash/backslash paths.",
+      "depends_on": "UP-449 (#68150)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-462",
+      "window": "post-1120",
+      "pr": 68341,
+      "sha": "da20b4ea55",
+      "title": "feat(tui): render inline and display Markdown math",
+      "merged": "2026-12-04",
+      "packages": [
+        "tui",
+        "latex",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/latex/src/inline.ts",
+        "packages/latex/src/layout.ts",
+        "packages/latex/src/plugin.ts",
+        "packages/plugin/src/tui/context.ts",
+        "packages/tui/src/ui/inline-math.ts"
+      ],
+      "summary": "Adds inline and display terminal Unicode/ASCII LaTeX math rendering to packages/latex and wires it into the TUI markdown renderer and @opencode/plugin TUI context.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "TUI terminal Unicode/ASCII math plugin (packages/latex + packages/tui + packages/plugin/src/tui) only; Rune desktop already renders inline and display LaTeX math natively via rune-kit::math.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-463",
+      "window": "post-1120",
+      "pr": 67274,
+      "sha": "5f088f1f6a",
+      "title": "fix(app): correct Korean mistranslations and unify terms",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "ui",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/ko.ts",
+        "packages/ui/src/i18n/ko.ts",
+        "packages/gui-plugins/src/browser/i18n/ko.ts",
+        "packages/gui-plugins/src/context/i18n/ko.ts",
+        "packages/gui-plugins/src/debug/i18n/ko.ts",
+        "packages/gui-plugins/src/details/i18n/ko.ts",
+        "packages/gui-plugins/src/file/i18n/ko.ts",
+        "packages/gui-plugins/src/review/i18n/ko.ts",
+        "packages/gui-plugins/src/ssh/i18n/ko.ts",
+        "packages/gui-plugins/src/terminal/i18n/ko.ts",
+        "packages/gui-plugins/src/updater/i18n/ko.ts",
+        "packages/gui-plugins/src/wsl/i18n/ko.ts"
+      ],
+      "summary": "Corrects Korean mistranslations and unifies terminology across app, UI, and 10 GUI plugin Korean i18n catalogs.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/ko.json",
+        "plugins/browser/locales/ko.json",
+        "plugins/context/locales/ko.json",
+        "plugins/debug/locales/ko.json",
+        "plugins/details/locales/ko.json",
+        "plugins/file/locales/ko.json",
+        "plugins/review/locales/ko.json",
+        "plugins/ssh/locales/ko.json",
+        "plugins/terminal/locales/ko.json",
+        "plugins/updater/locales/ko.json",
+        "plugins/wsl/locales/ko.json"
+      ],
+      "status_evidence": "PR #2446 (dev 3b54d2762c) syncs 366 updated Korean strings into crates/opencode-i18n/locales/official/ko.json and 62 updated strings across all 10 built-in GUI plugin ko.json catalogs (+428/-428, 0 placeholder mismatches).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-464",
+      "window": "post-1120",
+      "pr": 68168,
+      "sha": "d1a5bd4fec",
+      "title": "feat(core): suspend running Code Mode scripts on a planned handoff",
+      "merged": "2026-12-04",
+      "packages": [
+        "core",
+        "server",
+        "client",
+        "schema",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/client/src/pty-handoff.ts",
+        "packages/cli-rs/crates/service/src/handoff.rs",
+        "packages/core/src/codemode/tool.ts",
+        "packages/server/src/handlers/persistent-pty-handoff.ts"
+      ],
+      "summary": "Suspends running Code Mode scripts during a planned background service handoff and raises the client persistent PTY handoff request timeout floor to 3 seconds.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/pty_handoff.rs"
+      ],
+      "status_evidence": "PR #2454 (dev bd5a2152e0) adds HANDOFF_TIMEOUT = Duration::from_secs(3) and passes timeout.max(HANDOFF_TIMEOUT) to POST /api/experimental/persistent-pty/handoff in apps/desktop/src/workspace/servers/sidecar/pty_handoff.rs, keeping fallback /shutdown on the regular request timeout.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-465",
+      "window": "post-1120",
+      "pr": 68381,
+      "sha": "a141aa463b",
+      "title": "fix(app): preserve special characters and clean up timers for machine files",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/workspaces/files/path.ts",
+        "packages/app/src/workspaces/files/model.tsx",
+        "packages/app/src/workspaces/files/path.test.ts"
+      ],
+      "summary": "Preserves #, ?, %XX, and POSIX literal backslashes in paired-machine file paths, handles POSIX/Windows parent splitting and case-insensitive Windows matching for machine file existence checks, and anchors signed read URL expiry to the server HTTP Date header with timer cleanup.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-search/src/file_rank.rs",
+        "crates/opencode-kit/src/machine_path.rs",
+        "crates/opencode-kit/src/client/machine_files.rs",
+        "features/files/src/code_paths.rs",
+        "features/files/src/links.rs",
+        "features/files/src/video.rs",
+        "apps/desktop/src/surfaces/files/reply.rs"
+      ],
+      "status_evidence": "PR #2458 (dev 82b07829de) keeps paired-machine paths verbatim in document_path, links::machine (#L-only stripping), and inline-code reply links; adds MachineFile/split_file/matches_entry for POSIX/Windows machine_file_exists; and parses HTTP Date in head_ticket for a lazy monotonic Instant expiry deadline on FileVideo.",
+      "depends_on": "UP-459",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-466",
+      "window": "post-1120",
+      "pr": 68027,
+      "sha": "c3794f2401",
+      "title": "fix(sdk): filter RPC event subscriptions by type upstream",
+      "merged": "2026-12-05",
+      "packages": [
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/effect/rpc.ts",
+        "packages/client/src/promise/rpc.ts",
+        "packages/client/test/promise.test.ts"
+      ],
+      "summary": "Passes { types: [type] } into upstream event subscriptions for Effect and Promise RPC clients so unrelated events do not fill a subscriber queue.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] TypeScript @opencode/client SDK only (packages/client/src/{effect,promise}/rpc.ts + promise.test.ts); Rune desktop has no TypeScript SDK and its shared Rust EventHub::subscribe_to(ty, wake) (crates/opencode-kit/src/client/hub.rs:105-107, Sub::wants at hub.rs:38-40, peer::subscribe_to at apps/desktop/src/surfaces/browser/rpc/express.rs:35) already filters by exact event type before queuing.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-467",
+      "window": "post-1120",
+      "pr": 68396,
+      "sha": "612bedeb75",
+      "title": "chore(release): v2.4.5",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "desktop",
+        "client",
+        "ui",
+        "session-ui",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "CHANGELOG.md",
+        "bun.lock",
+        "package.json",
+        "packages/app/package.json",
+        "packages/desktop/package.json",
+        "packages/client/package.json"
+      ],
+      "summary": "Version bump release commit for official v2.4.5 updating package.json manifests, bun.lock, and CHANGELOG.md with zero code changes.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Release version bump and CHANGELOG.md commit only; zero runtime or UI code changed.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-468",
+      "window": "post-1120",
+      "pr": 68452,
+      "sha": "5b2875caf8",
+      "title": "feat(ui): step through an agent reply's images with the arrow keys",
+      "merged": "2026-12-05",
+      "packages": [
+        "session-ui",
+        "ui"
+      ],
+      "main_files": [
+        "packages/ui/src/components/image-preview.tsx",
+        "packages/session-ui/src/components/image-preview.tsx",
+        "packages/session-ui/src/tools/tool-result-images.tsx"
+      ],
+      "summary": "Lets Left/Right arrow keys step through all previewable images of an agent reply across assistant messages and tool results while at fit, stopping at ends, keeping zoomed images stationary, and moving the hidden origin mark to the shown thumbnail.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/images/viewer.rs",
+        "crates/session-view/src/images/mod.rs"
+      ],
+      "status_evidence": "PR #2481 (dev 6aa9fa553f) adds GalleryItem::{Attachment, Markdown}, GalleryStrip, and reply_strip() collecting Markdown and tool-result images across one assistant turn in timeline order, moves HELD with Viewing.id on step, and ignores Shift+Arrow or arrows while zoomed (zoom.owns_escape()).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-469",
+      "window": "post-1120",
+      "pr": 68157,
+      "sha": "d257125e95",
+      "title": "feat(app): support @mentioning attached prompt media",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "session-ui",
+        "ui",
+        "core"
+      ],
+      "main_files": [
+        "packages/app/src/composer/attachments/attachments.ts",
+        "packages/app/src/composer/prompt-parts.ts",
+        "packages/app/src/composer/editor/editor.tsx",
+        "packages/app/src/composer/editor/interaction.ts",
+        "packages/app/src/composer/request.ts",
+        "packages/session-ui/src/components/message-file.ts"
+      ],
+      "summary": "Supports @-mentioning attached prompt images, PDFs, and path-referenced files inline in the composer, with auto-mention on pasted images, Alt+Click on attachment chips, popover highlight/dim sync, pill demotion on removal, wire serialization/deduplication, and queued edit round-tripping.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/prompt.rs",
+        "crates/opencode-kit/src/mention.rs",
+        "crates/opencode-kit/src/model/attachment.rs",
+        "crates/opencode-kit/src/client/rewrite.rs",
+        "features/mentions/src/attachment.rs",
+        "features/mentions/src/index.rs",
+        "features/mentions/src/list.rs",
+        "features/mentions/src/wire.rs",
+        "crates/session-view/src/composer/attachments.rs",
+        "apps/desktop/src/shell/view/composer.rs"
+      ],
+      "status_evidence": "PR #2514 (dev 7c2c22d71e) adds Attachment mention wire/parsing/deduplication in opencode-kit, Attached section + thumbnail leads + unique label/insertion/demotion helpers in features/mentions, focus ring/dim + Alt+Click + pasted-image auto-mention in session-view/desktop composer, and queued edit pill round-tripping.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-470",
+      "window": "post-1120",
+      "pr": 68531,
+      "sha": "3bf3459ead",
+      "title": "refactor(ai): rename providerMetadata to native",
+      "merged": "2026-12-05",
+      "packages": [
+        "ai",
+        "core",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/ai/src/schema/messages.ts",
+        "packages/core/src/session/hook-message.ts",
+        "packages/plugin/src/message.ts",
+        "packages/plugin/src/effect/session.ts",
+        "packages/plugin/src/promise/session.ts"
+      ],
+      "summary": "Renames providerMetadata to native across packages/ai and packages/core and adds a TypeScript compatibility wrapper for server-side @opencode/plugin session hooks.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side AI SDK, core runner, and @opencode/plugin server hook TypeScript types only; zero desktop/GUI code changed and Rune desktop does not reference providerMetadata.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-471",
+      "window": "post-1120",
+      "pr": 68521,
+      "sha": "0cf4becdfa",
+      "title": "feat(app): show when an automation is running after Run now",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "core",
+        "schema",
+        "client"
+      ],
+      "main_files": [
+        "packages/schema/src/automation.ts",
+        "packages/app/src/automations/model.ts",
+        "packages/app/src/automations/source.ts",
+        "packages/app/src/automations/route.tsx",
+        "packages/app/src/automations/view.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Shows a running spinner in the Automations list row and inspector header/Run now button immediately after clicking Run now and while the server reports running: true, and polls every 1s while Automations is open with a running row.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/automation.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "apps/desktop/src/surfaces/automations/source.rs",
+        "apps/desktop/src/surfaces/automations/list.rs",
+        "apps/desktop/src/surfaces/automations/detail.rs"
+      ],
+      "status_evidence": "PR #2520 (dev d454b92496) parses running on AutomationInfo, adds source::is_running + 1s open fast-polling when any row is running, swaps list row icon/dot and inspector header/Run now button to Loader spinners + ButtonVariant::Loading, and adds automations.{action,status}.running to official/en.json.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-472",
+      "window": "post-1120",
+      "pr": 68593,
+      "sha": "7afed493a9",
+      "title": "feat(app): contextual + dropdown and clean 4-card empty side panel",
+      "merged": "2026-12-06",
+      "packages": [
+        "app",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/plugin/new-tab-machine.ts",
+        "packages/app/src/runtime/plugin/panels.tsx",
+        "packages/app/src/runtime/plugin/side-region.tsx",
+        "packages/app/src/session/commands/use-session-commands.tsx",
+        "packages/gui-plugins/src/browser/renderer.tsx"
+      ],
+      "summary": "Replaces the auto-opened New tab page with a contextual + dropdown menu (also triggered via Mod+T) and a clean 4-card empty side panel, moves Browser to a session.panel launcher at order 15, and keeps Mod+T inside browser tabs opening a new browser tab.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "features/panels/src/state/mod.rs",
+        "features/panels/src/state/actions.rs",
+        "features/panels/src/menus.rs",
+        "features/panels/src/keys.rs",
+        "features/panels/src/view/pane.rs",
+        "features/panels/src/view/strip.rs",
+        "plugins/browser/init.js",
+        "apps/desktop/src/plugin_host/bridge/commands.rs",
+        "apps/desktop/src/shell/panels.rs",
+        "apps/desktop/src/stories/shell/side.rs"
+      ],
+      "status_evidence": "PR #2540 (dev 2089da6605) ports the contextual + dropdown menu with keyboard nav and Mod+T trigger, clean 4-card empty side panel without synthetic New tab auto-open, Browser session.panel launcher, and browser-scoped Mod+T.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-473",
+      "window": "post-1120",
+      "pr": 68428,
+      "sha": "a444549c11",
+      "title": "refactor: cut CI test time by eliminating waits and redundant permutations",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "cli",
+        "client",
+        "core",
+        "gui-plugins",
+        "merman",
+        "sdk",
+        "server",
+        "session-ui",
+        "tui",
+        "util"
+      ],
+      "main_files": [
+        "packages/app/package.json",
+        "packages/app/playwright.config.ts",
+        "packages/client/src/solid/connection.ts",
+        "packages/gui-plugins/package.json",
+        "packages/merman/src/flowchart/drawing.ts"
+      ],
+      "summary": "Refactors Bun/Playwright test scripts, removes redundant test permutations and sleeps, and adds test-only timing/constructor hooks (e.g. optional reconnectDelay defaulting to 1000ms) with zero runtime behavior changes.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "CI/test harness optimization and test-only timing injection (optional reconnectDelay keeping default 1000ms in solid/connection.ts, bun/playwright test scripts, test helper extraction); zero desktop runtime behavior changed.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-474",
+      "window": "post-1120",
+      "pr": 68600,
+      "sha": "8688d2f7d4",
+      "title": "feat(core): add experimental stateful Code Mode REPL",
+      "merged": "2026-12-05",
+      "packages": [
+        "core",
+        "codemode",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/codemode/repl.ts",
+        "packages/codemode/src/codemode/codemode.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds an opt-in server-side stateful Code Mode REPL (codemode_repl flag, not in ui flags) persisting top-level declarations to SQLite across execute calls, regenerating OpenAPI/client types.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side core/codemode REPL runtime and SQLite migration only (codemode_repl is not in schema flag.ui); packages/client/src/promise/generated/types.ts adds only the 1-line generated ConfigEntry field with zero desktop UI impact.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-475",
+      "window": "post-1120",
+      "pr": 68625,
+      "sha": "f3f9d97bc6",
+      "title": "feat(core): add machine control priority, relay governor, and custom relay config",
+      "merged": "2026-12-05",
+      "packages": [
+        "core",
+        "server",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/machine/driver.ts",
+        "packages/core/src/machine/frames.ts",
+        "packages/core/src/machine/iroh.ts",
+        "packages/server/src/handlers/machine.ts",
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds server-side paired-machine control frame priority, relay governor, and machine_relays config option, regenerating TypeScript client API types for MachineInvite.reach.relays and ConfigEntry.machine_relays.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side core/server machine transport and relay governor only; packages/client/src/{effect/api/api.ts,promise/generated/types.ts} add only generated TypeScript type fields with zero desktop UI impact.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-476",
+      "window": "post-1120",
+      "pr": 63056,
+      "sha": "68e00d8ca8",
+      "title": "feat(tui): play videos inline, in a media viewer and in picture-in-picture",
+      "merged": "2026-12-06",
+      "packages": [
+        "tui",
+        "cli-rs",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/tui/src/component/media/viewer.tsx",
+        "packages/cli-rs/crates/tui/src/media/viewer.rs",
+        "packages/schema/src/config/flag.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds terminal inline video playback, fullscreen media viewer, and picture-in-picture behind the TUI-only rich_media flag in packages/tui and packages/cli-rs, plus the 1-line generated ConfigEntry type.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "TUI / cli-rs terminal video viewer only (rich_media flag is explicitly TUI-scoped); packages/client/src/promise/generated/types.ts adds only the 1-line generated ConfigEntry.rich_media field. Rune desktop already plays videos natively via rune::Player.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-477",
+      "window": "post-1120",
+      "pr": 68766,
+      "sha": "95389f6e8a",
+      "title": "refactor: remove experimental model_speeds flag and speed selector",
+      "merged": "2026-12-06",
+      "packages": [
+        "app",
+        "session-ui",
+        "ui",
+        "client",
+        "schema",
+        "core",
+        "tui",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/app/src/composer/commands.tsx",
+        "packages/app/src/composer/composer.tsx",
+        "packages/app/src/composer/editor/editor.tsx",
+        "packages/app/src/composer/selection.ts",
+        "packages/app/src/providers/models/models.tsx",
+        "packages/app/src/providers/models/selection.tsx",
+        "packages/app/src/providers/models/variant.ts",
+        "packages/app/src/runtime/server/persistence.ts",
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/ui/src/i18n/en.ts"
+      ],
+      "summary": "Removes the experimental model_speeds feature flag, experimental.speed model metadata, composer speed selector and cycle command, persisted speed prefs, speed-switch timeline notices, and sibling-speed effort fallback.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/catalog.rs",
+        "crates/session-view/src/pickers/effort.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "crates/session-view/src/pickers/manage.rs",
+        "crates/session-view/src/pickers/menu.rs",
+        "crates/session-view/src/pickers/mod.rs",
+        "crates/session-view/src/pickers/prefs.rs",
+        "crates/session-view/src/pickers/view.rs",
+        "crates/session-view/src/turn_errors.rs",
+        "apps/desktop/src/shell/view/composer.rs",
+        "apps/desktop/src/session/composer/attachments.rs",
+        "features/settings/src/pages/models.rs",
+        "features/settings/src/pages/models_title.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Ported in #2585 (846c5560a5): removes Model.speed/Speed, deletes crates/session-view/src/pickers/speed.rs, removes Kind::Speed/MenuKind::Speed, speed toolbar trigger, model.speed.cycle command, ModelPrefs speed persistence, timeline speed-switch notice, speed.is_none() filters, sibling-speed effort fallback, and the 6 obsolete speed i18n keys while keeping ComposerPicker::Speed in contract.json for 1.x plugin ABI stability.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-478",
+      "window": "post-1120",
+      "pr": 68641,
+      "sha": "c4caf7724f",
+      "title": "refactor(core): replace per-event Match dispatch and forSession binds",
+      "merged": "2026-12-07",
+      "packages": [
+        "core"
+      ],
+      "main_files": [
+        "packages/core/src/session.ts",
+        "packages/core/src/session/message-updater.ts",
+        "packages/core/src/session/projector.ts",
+        "packages/core/src/session/session.ts"
+      ],
+      "summary": "Replaces per-event Effect Match dispatch with plain switch statements in message-updater/projector and removes per-call forSession wrapper bindings in packages/core/src/session.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side TypeScript/Effect internal refactor in packages/core/src/session/ only; zero wire-protocol or desktop UI behavior change.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
     }
   ],
   "browser_security_review": {

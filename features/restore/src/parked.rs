@@ -131,9 +131,38 @@ pub(crate) fn composer_parts(host: &dyn RestoreHost) -> Option<crate::draft_doc:
     })
 }
 
+/// Borrowed `draft_doc::Parts` from an active queue-edit `stash` plus the composer's `context`.
+pub(crate) fn stash_parts<'a>(
+    stash: &'a SavedDraft,
+    context: &'a [ContextFile],
+) -> Option<crate::draft_doc::Parts<'a>> {
+    let caret = stash.caret.min(stash.entry.text.len());
+    if caret == stash.entry.text.len()
+        && stash.files.is_empty()
+        && stash.paths.is_empty()
+        && context.is_empty()
+        && stash.quotes.is_empty()
+        && stash.entry.pills.is_empty()
+    {
+        return None;
+    }
+    Some(crate::draft_doc::Parts {
+        pills: stash.entry.pills.iter().map(|(r, id)| (r.start, r.end, id.as_str())).collect(),
+        caret: Some(caret),
+        files: &stash.files,
+        paths: &stash.paths,
+        context,
+        quotes: stash.quotes.iter().collect(),
+    })
+}
+
 /// Draft `key`'s pieces besides its words (the composer's when it holds them), or `None`.
 pub fn draft_parked(host: &dyn RestoreHost, key: &str) -> Option<Parked> {
-    let p = if composer_holds(host, key) {
+    let p = if let Some((stash, context, _)) = host.active_queue_edit_stash(key) {
+        let mut p = Parked::of(&stash);
+        p.context = context;
+        p
+    } else if composer_holds(host, key) {
         composer_parked(host)
     } else {
         host.restore().parked.get(key)?.clone()
@@ -144,6 +173,7 @@ pub fn draft_parked(host: &dyn RestoreHost, key: &str) -> Option<Parked> {
 /// Keeps `text` and `parked` as draft `key`'s while another shows.
 pub fn park_draft(host: &mut dyn RestoreHost, key: String, text: String, parked: Parked) {
     let r = host.restore_mut();
+    r.edits.remove(&key);
     if parked.worth_keeping(&text) {
         r.parked.insert(key.clone(), parked);
     } else {
@@ -153,6 +183,38 @@ pub fn park_draft(host: &mut dyn RestoreHost, key: String, text: String, parked:
         r.drafts.remove(&key);
     } else {
         r.drafts.insert(key, text);
+    }
+}
+
+/// Soft cap on in-memory parked editors (`Restore::edits`); entries for the just-parked key,
+/// active unsent drafts, and currently open tabs (session or draft) are always retained, while
+/// undo-only editors for closed empty tabs are pruned past this threshold.
+const MAX_KEPT_EDITS: usize = 32;
+
+/// Clones `composer` only when it holds text or undo history worth preserving across switches.
+pub(crate) fn snapshot_edit(composer: &TextEdit) -> Option<TextEdit> {
+    (!composer.text.is_empty() || composer.history_len() != (0, 0)).then(|| composer.clone())
+}
+
+/// Stores or removes a parked editor and prunes closed empty-draft undo entries past [`MAX_KEPT_EDITS`].
+pub(crate) fn keep_edit(host: &mut dyn RestoreHost, key: String, edit: Option<TextEdit>) {
+    match edit {
+        Some(e) => {
+            let over = {
+                let r = host.restore_mut();
+                r.edits.insert(key.clone(), e);
+                r.edits.len() > MAX_KEPT_EDITS
+            };
+            if over {
+                let open: std::collections::HashSet<String> =
+                    host.tabs().into_iter().map(|t| t.id).collect();
+                let r = host.restore_mut();
+                r.edits.retain(|k, _| k == &key || r.drafts.contains_key(k) || open.contains(k));
+            }
+        }
+        None => {
+            host.restore_mut().edits.remove(&key);
+        }
     }
 }
 
@@ -219,10 +281,10 @@ pub fn park_shown_draft(host: &mut dyn RestoreHost) {
     }
     let Some(key) = host.restore_mut().shown.take() else { return };
     host.swap_composer_mode_draft(Some(key.as_str()), None);
-    let edit = host.composer().clone();
+    let edit = snapshot_edit(host.composer());
     let (text, parked) = take_composer_draft(host);
-    host.restore_mut().edits.insert(key.clone(), edit);
-    park_draft(host, key, text, parked);
+    park_draft(host, key.clone(), text, parked);
+    keep_edit(host, key, edit);
     let composer = host.composer_mut();
     let focused = composer.focused;
     *composer = TextEdit::new("");

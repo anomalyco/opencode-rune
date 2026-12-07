@@ -170,7 +170,13 @@ fn collect_items(s: &App) -> (Vec<BrowseItem>, usize) {
                     directory: project.directory.clone(),
                 }),
             ];
-            for (id, title) in sessions.iter().filter(|(_, title)| title.to_lowercase().contains(&query)) {
+            let on_active = server == runtime::active(s);
+            let is_archived = |id: &str| {
+                on_active
+                    && (s.session(id).is_some_and(|i| i.archived.is_some())
+                        || s.inbox_archived().iter().any(|a| a.id == id))
+            };
+            for (id, title) in sessions.iter().filter(|(id, title)| !is_archived(id) && title.to_lowercase().contains(&query)) {
                 items.push(BrowseItem::Row(BrowseRow::Session {
                     key: format!("browse-{id}"),
                     label: title.clone(),
@@ -330,7 +336,7 @@ pub(crate) fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
         .key("browse-query");
     let viewport = col().w_full().min_h(0.0).shrink().clip_soft(0.0);
     let scroll = session_view::scroller::scroller("browse-projects-scroll").build::<App>(p, viewport, list.label(hint));
-    let card = col().role("dialog").label_static(t!("project.browse.title")).padding(16.0).gap(10.0).radius(8.0).fill(p.layer1).elevate(p.overlay)
+    let card = widgets::dialog_card(p, widgets::DialogKind::Form).label_static(t!("project.browse.title")).padding(16.0).gap(10.0)
         .modal_tx(true, close)
         .child(text(t!("project.browse.title")).font(UI_MED).color(p.text)).child(field).child(scroll);
     widgets::sized_modal("browse-projects", p, widgets::DialogSize::Normal, widgets::Fit::Anchored, widgets::dialog_window(cx, *s.zoom), card)
@@ -344,7 +350,22 @@ fn target(s: &App) -> Start<'_> {
     let view = home.servers.iter().find(|v| v.key == *server);
     if view.is_some_and(|v| v.failed() || v.sign_in_required()) { return Start::Reconnect; }
     let preferred = home.last_project.as_ref().filter(|(key, _)| key == server);
-    if let Some(p) = preferred.and_then(|(_, dir)| s.used_projects().into_iter().find(|p| p.directory == *dir)).or_else(|| s.home_selected()).or_else(|| s.last_used_project()).or_else(|| s.used_projects().into_iter().next()) {
+    if let Some(p) = preferred
+        .and_then(|(_, dir)| {
+            let key = opencode_servers::home::same_directory_key(dir);
+            s.used_projects()
+                .into_iter()
+                .find(|p| opencode_servers::home::same_directory_key(&p.directory) == key)
+                .or_else(|| {
+                    crate::projects::unique_projects(s)
+                        .into_iter()
+                        .find(|p| opencode_servers::home::same_directory_key(&p.directory) == key)
+                })
+        })
+        .or_else(|| s.home_selected())
+        .or_else(|| s.last_used_project())
+        .or_else(|| s.used_projects().into_iter().next())
+    {
         return Start::New(p);
     }
     if s.live() && !view.is_some_and(|v| v.loaded) { Start::Loading } else { Start::Add }

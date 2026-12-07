@@ -1,10 +1,12 @@
 //! File viewer toolbars, picture metadata badges, Open-in split button, and the artifact `...` menu.
 
+use opencode_ui::focus::FocusExt;
+use opencode_ui::palette::{Pal, kit};
 use opencode_ui::popup::{Item, Menu, MenuButton as _, PopupHost};
+use opencode_ui::style::{UI_MED, UI_SMALL};
 use rune::{Align, Anim, Color, El, Icon, Shadow, TextStyle, Tx, el, icon, row, text};
 use rune_kit::Loader;
 use rune_theme_opencode::icons as ic;
-use opencode_ui::palette::{Pal, kit};
 
 use crate::{FilesHost, markdown, view};
 
@@ -15,16 +17,18 @@ pub(super) const META_MIN_W: f32 = 600.0;
 
 fn tool_shell(p: &Pal, key: &'static str, glyph: &'static Icon, on: bool, label: &'static str, help: &str) -> El {
     el().key(key)
-        .size(25.0, 25.0)
-        .radius(5.0)
+        .size(28.0, 28.0)
+        .radius(6.0)
         .center()
+        .focus_default(p)
         .fill(if on { p.row_active } else { Color::TRANSPARENT })
-        .hover(p.hover)
+        .hover(if on { p.row_active } else { p.hover })
+        .press(p.pressed)
         .hover_motion(INSTANT, INSTANT)
         .role("button")
         .label(label)
         .help(help.to_owned())
-        .child(icon(glyph, 13.0).color(if on { p.icon } else { p.icon_muted }))
+        .child(icon(glyph, 16.0).color(if on { p.icon } else { p.icon_muted }))
 }
 
 /// A toolbar button: `glyph`, filled while `on`, saying `help` on hover.
@@ -40,19 +44,17 @@ pub(super) fn tool<H: 'static>(
     tool_shell(p, key, glyph, on, label, help).on_press_tx(press)
 }
 
-/// A picture's details in the toolbar (`artifact-metadata`): 13 px `text-faint` tabular figures,
-/// 6 apart with a `·` between, 12 before the actions; shown while the pointer is on the toolbar
-/// or focus is in it, and not at all in a view `META_MIN_W` wide or narrower.
+/// A picture's details in the toolbar (`artifact-metadata`): 12 pt `text-faint` tabular figures,
+/// 6 apart with a `·` between, legible at rest whenever the view is wider than `META_MIN_W`.
 pub(super) fn picture_meta(p: &Pal, items: Vec<String>) -> El {
-    const META: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).features("'tnum' 1");
+    const META: TextStyle = UI_SMALL.features("'tnum' 1");
     let mut out = row()
         .key("files-meta")
         .gap(6.0)
         .mr(6.0)
         .center_y()
         .shrink()
-        .min_w(0.0)
-        .group_opacity(0.0, 1.0);
+        .min_w(0.0);
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             out = out.child(text("·").font(META).color(p.faint));
@@ -236,10 +238,27 @@ fn open_artifact_menu(
 /// actions 8 apart: for a previewable file (`text`) its source / preview toggle and Copy
 /// content, then the `...` menu (Download, the toggle, Reveal in the file manager, Copy path and
 /// Open in).
+/// Folder prefix of `path` relative to `root` (without trailing separator), matching
+/// `packages/gui-plugins/src/file/artifact-toolbar.tsx:31-36` (`opencode#67800`).
+fn artifact_directory<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    let trimmed_root = root.trim_end_matches(['/', '\\']);
+    let relative = if !trimmed_root.is_empty() {
+        path.strip_prefix(trimmed_root)
+            .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
+            .unwrap_or(path)
+    } else {
+        path
+    };
+    let idx = relative.rfind(['/', '\\'])?;
+    let dir = &relative[..idx];
+    (!dir.is_empty()).then_some(dir)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn artifact_toolbar<H: FilesHost + PopupHost + 'static>(
     p: &Pal,
     session_id: &str,
+    root: &str,
     path: &str,
     rendered: bool,
     previewable: bool,
@@ -247,8 +266,9 @@ pub(super) fn artifact_toolbar<H: FilesHost + PopupHost + 'static>(
     menu_open: bool,
     meta: Option<Vec<String>>,
 ) -> El {
-    const NAME: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
+    const NAME: TextStyle = UI_MED;
     let name = opencode_kit::path::basename(path).to_owned();
+    let dir = artifact_directory(root, path).map(str::to_owned);
     let mode_label = if rendered {
         opencode_i18n::t!("plugin.file.view.viewSource")
     } else {
@@ -307,7 +327,27 @@ pub(super) fn artifact_toolbar<H: FilesHost + PopupHost + 'static>(
         .fill(if source && !previewable { p.code_bg } else { p.layer1 })
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
-        .child(text(name).font(NAME).color(p.text).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(
+            row()
+                .key("files-artifact-filename")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .help(path.to_owned())
+                .children(dir.map(|d| {
+                    // Folder prefix truncates with faint ink while keeping its trailing slash
+                    // (`artifact-view.css:41-55`, `opencode#67800`).
+                    row()
+                        .key("files-artifact-dir")
+                        .shrink()
+                        .min_w(0.0)
+                        .center_y()
+                        .child(text(d).font(NAME).color(p.faint).shrink().min_w(0.0).truncate())
+                        .child(text("/").font(NAME).color(p.faint))
+                }))
+                .child(text(name).key("files-artifact-name").font(NAME).color(p.text).shrink().min_w(0.0).truncate()),
+        )
         .child(trailing)
 }
 
@@ -346,8 +386,8 @@ fn artifact_menu(host: &dyn FilesHost, path: &str, source: bool, previewable: bo
     if !outside && host.opens_as_page(path) {
         menu = menu.item(Item::new("open-browser", opencode_i18n::t!("plugin.file.view.openInBrowser")));
     }
-    // A skill's virtual file is in no folder to show.
-    let reveals = !crate::data::is_virtual_skill(path) && if outside { host.can_reveal_outside() } else { host.can_open_in() };
+    // A skill's or a machine's file is in no folder to show.
+    let reveals = !crate::data::is_virtual(path) && if outside { host.can_reveal_outside() } else { host.can_open_in() };
     if reveals {
         menu = menu.item(Item::new(
             "reveal",
@@ -369,7 +409,7 @@ fn action<H: 'static>(
     label: &'static str,
     press: impl Fn(&mut H, &mut Tx) + 'static,
 ) -> El {
-    action_face(p, key, glyph, label).on_press_tx(press)
+    tool_shell(p, key, glyph, false, label, label).on_press_tx(press)
 }
 
 /// [`action`] as a menu button: its menu opens as the mouse button goes down.
@@ -380,19 +420,5 @@ fn menu_action<H: PopupHost + 'static>(
     label: &'static str,
     open: impl Fn(&mut H, &mut Tx) + 'static,
 ) -> El {
-    action_face(p, key, glyph, label).menu_button(key, open)
-}
-
-fn action_face(p: &Pal, key: &'static str, glyph: &'static Icon, label: &'static str) -> El {
-    el().key(key)
-        .size(28.0, 28.0)
-        .radius(6.0)
-        .center()
-        .hover(p.hover)
-        .press(p.pressed)
-        .hover_motion(INSTANT, INSTANT)
-        .role("button")
-        .label(label)
-        .help(label)
-        .child(icon(glyph, 16.0).color(p.icon_muted))
+    tool_shell(p, key, glyph, false, label, label).menu_button(key, open)
 }

@@ -23,7 +23,7 @@ fn add_wide(app: &mut App, sid: &str, table: bool) {
         .join("\n");
     let text = if table { format!("Its stages:\n\n| {head} |\n| {rule} |\n{rows}") } else { format!("The pipeline:\n\n```rust\n{code}\n```") };
     t.messages.push(Message::User { id: "msg_zzscrollwide0".into(), text: "Show me the pipeline and its stages".into() });
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzscrollwide1".into(), completed: Some(1), parts: vec![Part::Text { text }], ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzscrollwide1".into(), completed: Some(1), parts: vec![Part::Text { text }].into(), ..Default::default() }));
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
@@ -54,7 +54,7 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
         crate::open_scene(s);
         s.finish_stream();
         let list: Vec<_> = (1..=40).map(|n| json!({ "name": format!("task-{n:02}"), "description": format!("Run task {n} of the build") })).collect();
-        s.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.commands = crate::slash::commands(&json!(list));
+        s.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(crate::slash::commands(&json!(list)));
         *s.composer = TextEdit::new("");
         s.composer.focused = true;
         s.composer.insert("/");

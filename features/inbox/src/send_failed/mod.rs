@@ -108,6 +108,8 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
 
     /// Whether the window currently shows `session` on the checked-out server (`Route::here`).
     fn is_session_here(&self, session: &str) -> bool;
+    /// Whether this window holds an active pending start for `session` (`Starts::has`).
+    fn is_session_starting(&self, _session: &str) -> bool { false }
 
     /// Active composer text editor.
     fn composer(&self) -> &TextEdit;
@@ -161,6 +163,12 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     /// Notified when prompt `id`'s [`SendResult`] changes (e.g. quote comment editor send waiter).
     fn on_send_result(&mut self, id: &str, result: SendResult) {
         let _ = (id, result);
+    }
+
+    /// Whether `session` currently has a live run under way (`App::busy`).
+    fn is_session_busy(&self, session: &str) -> bool {
+        let _ = session;
+        false
     }
 
     /// Whether `session`'s queue state machine currently has a rewrite/mutation in flight.
@@ -271,6 +279,11 @@ impl Log {
     /// Most recent outbox entry ID recorded for `session`, if any.
     pub fn latest_for_session(&self, session: &str) -> Option<&str> {
         self.sent.iter().rev().find(|s| s.session == session).map(|s| s.id.as_str())
+    }
+
+    /// True while `session` has any unresolved, failed, or recoverable outbox entry (excludes `Accepted`).
+    pub fn has_unresolved_for_session(&self, session: &str) -> bool {
+        self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
     }
 
     /// True while the outbox holds a live create write (`Start` or `Worktree`) for `session`.
@@ -471,10 +484,6 @@ impl Sent {
             _ => None,
         }
     }
-
-    fn phase_is(&self, state: State) -> bool {
-        self.state() == state
-    }
 }
 
 /// Steps prompt `id`'s machine and carries out what it says.
@@ -607,7 +616,7 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
         let server = server.clone();
         check.phase = Check::Checking { again: false };
         check.receipts = rune::Latest::new(waker.clone());
-        check.receipts.request(ask, move |ask| read_receipts(&|path| server.read(path), ask));
+        check.receipts.request(ask, move |ask| read_receipts(&|path| server.read_media_refs(path), ask));
     }
 }
 
@@ -615,7 +624,7 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
 /// holds another session's receipts (or new prompts) behind it.
 pub fn poll_sends(host: &mut dyn SendFailedHost) -> bool {
     let mut changed = outbox::take_mail(host);
-    let ready: Vec<_> = host.unsent_mut().checks.iter_mut()
+    let ready: Vec<_> = host.unsent_untracked().checks.iter()
         .filter_map(|(session, check)| check.receipts.take().map(|r| (session.clone(), r))).collect();
     let mut again = false;
     for (session, receipts) in ready {
@@ -745,7 +754,7 @@ fn fail_send(host: &mut dyn SendFailedHost, id: &str) {
 
 /// Retry on a local prompt that failed: the same request, under its own id.
 pub fn retry_send(host: &mut dyn SendFailedHost, id: &str) {
-    let Some(sent) = host.unsent().get(id).filter(|s| s.phase_is(State::Failed)).cloned() else { return };
+    let Some(sent) = host.unsent().get(id).filter(|s| s.state() == State::Failed).cloned() else { return };
     let Some(prompt) = sent.prompt.clone() else { return };
     let write = host.send_write(&sent.session, prompt);
     if !host.is_fixture() && !host.write(write) {
@@ -768,7 +777,7 @@ pub fn retry_send(host: &mut dyn SendFailedHost, id: &str) {
 
 /// Moves a local failed prompt back into an empty composer for editing.
 pub fn edit_failed_send(host: &mut dyn SendFailedHost, id: &str) {
-    let Some(sent) = host.unsent().get(id).filter(|s| s.phase_is(State::Failed)).cloned() else { return };
+    let Some(sent) = host.unsent().get(id).filter(|s| s.state() == State::Failed).cloned() else { return };
     if !host.is_session_here(&sent.session) || !host.composer().text.is_empty() || host.composer_has_attachments() {
         return;
     }

@@ -138,28 +138,82 @@ pub(crate) fn poll_stream(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
 /// Arms queue/start timers and runs `submit::poll` right after rewind/fork/jump polls.
 pub(crate) fn poll_submit(s: &mut App, tx: &mut Tx) -> bool {
-    s.queue_timers(tx);
+    let changed = s.queue_timers(tx);
     s.start_timers(tx);
-    submit::poll(s, tx)
+    changed | submit::poll(s, tx)
+}
+
+pub(crate) static NOW_MINUTE: opencode_kernel::Slot<Option<i64>> = opencode_kernel::Slot::new();
+pub(crate) static NOW_SECOND: opencode_kernel::Slot<Option<i64>> = opencode_kernel::Slot::new();
+
+impl App {
+    /// Wall clock floored to the current minute (epoch ms), tracked on `NOW_MINUTE` so relative-age
+    /// labels in `"sidebar-contents"` and `"timeline-fade"` rebuild once a minute instead of 60 Hz.
+    pub(crate) fn now_minute_ms(&self) -> i64 {
+        match *self.kernel.slots.get(&NOW_MINUTE) {
+            Some(min) => min * 60_000,
+            None => self.now_ms.div_euclid(60_000) * 60_000,
+        }
+    }
+
+    /// Wall clock floored to the current second (epoch ms), tracked on `NOW_SECOND` for 1 Hz
+    /// countdowns and elapsed labels. This read schedules no wakes.
+    pub(crate) fn now_second_ms(&self) -> i64 {
+        match *self.kernel.slots.get(&NOW_SECOND) {
+            Some(sec) => sec * 1_000,
+            None => self.now_ms.div_euclid(1_000) * 1_000,
+        }
+    }
 }
 
 pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    #[cfg(feature = "frame-profile")]
+    let _profile = crate::tab_profile::scope("poll");
     session_view::scroller::set_device_scale(windows::view_scale(s));
+    // Raw snapshots: a timer/worker wake alone must not invalidate every clock reader.
     *s.clock = now;
     s.sync_history();
-    *s.now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
+    let now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
+    *s.now_ms = now_ms;
+    // Only advance on a new wall second during an existing poll. Visible-run subscribers
+    // own their 1 Hz wake; this clock never creates an idle timer.
+    let sec = now_ms.div_euclid(1_000);
+    if *s.kernel.slots.untracked(&NOW_SECOND) != Some(sec) {
+        *s.kernel.slots.get_mut(&NOW_SECOND) = Some(sec);
+    }
+    let min = now_ms.div_euclid(60_000);
+    if *s.kernel.slots.untracked(&NOW_MINUTE) != Some(min) {
+        *s.kernel.slots.get_mut(&NOW_MINUTE) = Some(min);
+    }
     demo::poll(s);
     // The morph loop is for watching: the composer it lands on doesn't take the keys.
     if s.fixture_run.stage.is_some_and(|st| st.watch()) {
         s.composer.focused = false;
     }
     let scheduler = s.kernel.scheduler.clone();
+    let perf_spans = crate::shell::perf::active_span_handle(s);
     crate::panels::state::flight::begin_poll(s);
-    let changed = scheduler.run_all(s, now, tx);
-    crate::shell::memory_reclaim::poll(s, tx, changed);
-    s.finish_tail_change(tx);
-    crate::panels::state::flight::end_poll(s, tx);
-    changed
+    let app_changed = if let Some(ref spans) = perf_spans {
+        spans.note_poll_pass();
+        scheduler.run_all_timed(s, now, tx, &mut |stage, name, s, now, tx, run| {
+            crate::shell::perf::spans::run_scheduled(spans, stage, name, || run(s, now, tx))
+        })
+    } else {
+        scheduler.run_all(s, now, tx)
+    };
+    let perf_changed = crate::shell::perf::spans::record_opt(
+        perf_spans.as_ref(),
+        crate::shell::perf::spans::POLL_PERSIST_TAIL,
+        None,
+        || {
+            crate::shell::memory_reclaim::poll(s, tx, app_changed);
+            let pc = crate::shell::perf::poll(s, app_changed, tx);
+            s.finish_tail_change(tx);
+            crate::panels::state::flight::end_poll(s, tx);
+            pc
+        },
+    );
+    app_changed || perf_changed
 }
 
 pub(crate) fn setup(s: &mut App, waker: Waker) {
@@ -191,7 +245,9 @@ pub(crate) fn visibility(s: &mut App, shown: bool, tx: &mut Tx) {
     let scheduler = s.kernel.scheduler.clone();
     scheduler.run_visibility(s, shown, tx);
     if !shown && s.persists() {
-        s.poll_restore();
+        let _ = s.show_draft();
+        let _ = s.hydrate_restore();
+        s.poll_restore(true);
         s.poll_preview(true);
         launch::saved_list::save(s);
         launch::saved_catalog::save(s);

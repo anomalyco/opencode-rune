@@ -65,7 +65,7 @@ pub(super) fn scoped(s: &App) -> bool {
 /// pick from the projects column does by pressing outside it. An inline search filters the list
 /// in place, so its query carries over to the new project.
 pub(super) fn picked(s: &mut App, tx: &mut Tx) {
-    if scoped(s) && !s.settings.navigation_prototype() && !s.search.text.is_empty() {
+    if scoped(s) && !s.settings.home_search() && !s.search.text.is_empty() {
         s.clear_home_search(false, tx);
     }
 }
@@ -228,7 +228,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
             list = list.child(el().key(format!("end-{title}")).w_full().h(23.0));
         }
     }
-    let filtering = s.settings.navigation_prototype() && !s.search.text.trim().is_empty();
+    let filtering = s.settings.home_search() && !s.search.text.trim().is_empty();
     if count == 0 && filtering && !s.home_search_loading() {
         let query = s.search.text.trim();
         list = list.child(text(t!("home.sessions.search.noResults", query = query)).key("home-search-empty").font(UI).color(p.muted).px(8.0).pt(24.0));
@@ -408,7 +408,7 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
     let mut r = row()
         .key(format!("r-{}", ses.id))
         .role("button")
-        .label(ses.title.clone())
+        .label(title_of(ses))
         .focusable(true)
         .focus_selected(index == 0)
         .w_full()
@@ -487,6 +487,7 @@ pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) {
 /// worktree and branch, and their branches load (`alt-hold.ts`, `onRevealLocations`).
 pub(crate) fn home_modifiers(s: &mut App, mods: rune::Mods, tx: &mut Tx) {
     *s.kernel.slots.get_mut(&crate::attachments::SHIFT_HELD) = mods.shift;
+    *s.kernel.slots.get_mut(&crate::attachments::ALT_HELD) = mods.alt && !mods.cmd && !mods.ctrl && !mods.shift;
     crate::tabs::sections::modifiers(s, mods);
     // The quote comment editor shows its alternate send while Mod is held, and tab avatars show
     // 1..9 shortcut numbers after holding Mod alone for 400 ms (#63089).

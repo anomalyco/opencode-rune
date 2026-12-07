@@ -27,18 +27,43 @@ mod native {
     /// Seconds between two looks at what the list would show.
     const EVERY: f64 = 2.0;
 
-    /// When the jump list was last looked at (stored in `App::kernel.slots`).
+    type JumpStamp = (bool, u64, u64, u64, u64, u64);
+
+    /// When the jump list was last looked at and the input versions last emitted (stored in `App::kernel.slots`).
     #[derive(Default)]
-    struct JumpListClock(f64);
+    struct JumpListClock {
+        last: std::cell::Cell<f64>,
+        stamp: std::cell::Cell<Option<JumpStamp>>,
+    }
 
     static JUMP_LIST_CLOCK: opencode_kernel::Slot<JumpListClock> = opencode_kernel::Slot::new();
 
     pub(super) fn poll(s: &mut App) {
-        let last = s.kernel.slots.try_untracked(&JUMP_LIST_CLOCK).map_or(0.0, |c| c.0);
-        if !s.live() || !s.persists() || !matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready) || *s.clock - last < EVERY {
+        let now = *s.clock;
+        let last = s.kernel.slots.try_untracked(&JUMP_LIST_CLOCK).map_or(0.0, |c| c.last.get());
+        if !s.live() || !s.persists() || !matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready) || now - last < EVERY {
             return;
         }
-        s.kernel.slots.get_or_default(&JUMP_LIST_CLOCK).0 = *s.clock;
+        let is_sidecar = crate::servers::runtime::active(s).is_sidecar();
+        let stamp: JumpStamp = (
+            is_sidecar,
+            rune::Tracked::version(&s.sessions),
+            rune::Tracked::version(&s.projects),
+            rune::Tracked::version(&s.project_state.used),
+            rune::Tracked::version(&s.recent_page),
+            rune::Tracked::version(&s.appearance_state.language),
+        );
+        if let Some(cell) = s.kernel.slots.try_untracked(&JUMP_LIST_CLOCK) {
+            cell.last.set(now);
+            if cell.stamp.get() == Some(stamp) {
+                return;
+            }
+            cell.stamp.set(Some(stamp));
+        } else {
+            let cell = s.kernel.slots.get_or_default(&JUMP_LIST_CLOCK);
+            cell.last.set(now);
+            cell.stamp.set(Some(stamp));
+        }
         // A run under a scratch root (`RUNE_DIRS_ROOT`) shares the installed app's identity unless it
         // took its own (`--app-id`), and leaves that list alone. Under its own, a pick carries the
         // root back (`--dirs-root`, which only debug builds read) so it reaches this run, not the
@@ -77,14 +102,35 @@ mod native {
             .take(RECENT)
             .map(|p| JumpItem::new(if p.name.is_empty() { crate::projects::folder_name(&p.directory) } else { p.name.clone() }, link(&format!("open?project={}", percent(&p.directory)))).description(p.directory.clone()))
             .collect();
-        let mut sessions: Vec<_> = s.sessions.iter().filter(|i| i.parent.is_none() && i.archived.is_none() && !i.title.is_empty()).collect();
-        sessions.sort_by_key(|i| std::cmp::Reverse(s.recent_page.active_ms(i)));
-        let sessions = sessions.into_iter().take(RECENT).map(|i| JumpItem::new(i.title.clone(), link(&format!("session?id={}", percent(&i.id)))).description(i.directory.clone())).collect();
+        let mut top: Vec<(&opencode_kit::model::SessionInfo, i64)> = Vec::with_capacity(RECENT);
+        for info in s.sessions.iter().filter(|i| i.parent.is_none() && i.archived.is_none() && !i.title.is_empty()) {
+            let ms = s.recent_page.active_ms(info);
+            if top.len() == RECENT && ms <= top[RECENT - 1].1 {
+                continue;
+            }
+            let at = top.partition_point(|&(_, existing)| existing >= ms);
+            if top.len() == RECENT {
+                top.pop();
+            }
+            top.insert(at, (info, ms));
+        }
+        let sessions = top.into_iter().map(|(i, _)| JumpItem::new(i.title.clone(), link(&format!("session?id={}", percent(&i.id)))).description(i.directory.clone())).collect();
         list.category(opencode_i18n::t!("home.projects"), projects).category(opencode_i18n::t!("sidebar.project.recentSessions"), sessions)
     }
 
     fn percent(s: &str) -> String {
-        s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
     }
 }
 

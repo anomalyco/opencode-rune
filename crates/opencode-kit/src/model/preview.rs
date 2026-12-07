@@ -18,10 +18,10 @@ use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
 
 /// Bumped with every change to the layout.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 4;
 /// An inline file larger than this keeps its name and kind but not its bytes (the server's
 /// copy fills it in once it answers): a preview stays a few pages of the database.
-const INLINE_MAX: usize = 32 * 1024;
+const INLINE_MAX: usize = 4 * 1024;
 
 fn varint_len(mut v: usize) -> usize {
     let mut n = 1;
@@ -50,11 +50,12 @@ pub fn encode_suffix_within(messages: &[Message], max_bytes: usize) -> Vec<u8> {
     if messages.is_empty() {
         return encode(&[]);
     }
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut body_len = 0usize;
+    let mut scratch = W(Vec::with_capacity(4096.min(max_bytes)));
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for m in messages.iter().rev() {
-        let next_count = chunks.len() + 1;
-        if !chunks.is_empty()
+        let next_count = ranges.len() + 1;
+        let body_len = scratch.0.len();
+        if !ranges.is_empty()
             && 1usize
                 .saturating_add(varint_len(next_count))
                 .saturating_add(body_len)
@@ -62,23 +63,23 @@ pub fn encode_suffix_within(messages: &[Message], max_bytes: usize) -> Vec<u8> {
         {
             break;
         }
-        let mut one = W(Vec::new());
-        message(&mut one, m);
+        let start = body_len;
+        message(&mut scratch, m);
+        let end = scratch.0.len();
         let next_total = 1usize
             .saturating_add(varint_len(next_count))
-            .saturating_add(body_len)
-            .saturating_add(one.0.len());
-        if !chunks.is_empty() && next_total > max_bytes {
+            .saturating_add(end);
+        if !ranges.is_empty() && next_total > max_bytes {
+            scratch.0.truncate(start);
             break;
         }
-        body_len += one.0.len();
-        chunks.push(one.0);
+        ranges.push((start, end));
     }
-    let mut w = W(Vec::with_capacity(1 + varint_len(chunks.len()) + body_len));
+    let mut w = W(Vec::with_capacity(1 + varint_len(ranges.len()) + scratch.0.len()));
     w.0.push(VERSION);
-    w.n(chunks.len());
-    for chunk in chunks.iter().rev() {
-        w.0.extend_from_slice(chunk);
+    w.n(ranges.len());
+    for &(start, end) in ranges.iter().rev() {
+        w.0.extend_from_slice(&scratch.0[start..end]);
     }
     w.0
 }
@@ -370,7 +371,7 @@ fn read_user_extras(r: &mut R<'_>, id: &str) -> Option<()> {
     if !files.is_empty() {
         super::set_user_files(id, files);
     }
-    let paths = (0..r.n()?).map(|_| Some(PathAttachment { name: r.s()?, mime: r.s()?, path: r.s()? })).collect::<Option<Vec<_>>>()?;
+    let paths = (0..r.n()?).map(|_| Some(PathAttachment { name: r.s()?, mime: r.s()?, path: r.s()?, mentions: Vec::new() })).collect::<Option<Vec<_>>>()?;
     if !paths.is_empty() {
         crate::mention::set_user_path_attachments(id, paths);
     }
@@ -496,7 +497,7 @@ fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
         None
     };
     let retry = if r.b()? { Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? }) } else { None };
-    Some(Assistant { id, completed, parts, text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
+    Some(Assistant { id, completed, parts: parts.into(), text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
 }
 
 fn part(w: &mut W, p: &Part) {
@@ -564,9 +565,14 @@ fn notice(w: &mut W, n: &Notice) {
             model(w, Some(m));
             model(w, previous.as_ref());
         }
-        NoticeKind::Moved { directory } => {
+        NoticeKind::Moved { directory, previous: None } => {
             w.0.push(2);
             w.s(directory);
+        }
+        NoticeKind::Moved { directory, previous: Some(prev) } => {
+            w.0.push(11);
+            w.s(directory);
+            w.s(prev);
         }
         NoticeKind::Instructions { sources } => {
             w.0.push(3);
@@ -623,7 +629,8 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
     let kind = match r.u8()? {
         0 => NoticeKind::Agent { agent: r.s()?, previous: r.os()? },
         1 => NoticeKind::Model { model: read_model(r)??, previous: read_model(r)? },
-        2 => NoticeKind::Moved { directory: r.s()? },
+        2 => NoticeKind::Moved { directory: r.s()?, previous: None },
+        11 => NoticeKind::Moved { directory: r.s()?, previous: Some(r.s()?) },
         3 => NoticeKind::Instructions { sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? },
         4 => NoticeKind::Restart,
         5 => NoticeKind::Finished(Finished {

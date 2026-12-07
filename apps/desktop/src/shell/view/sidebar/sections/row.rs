@@ -24,14 +24,14 @@ pub(super) fn in_slot(what: El) -> El {
     row().key("mark").absolute(0.0, 0.0).size(SLOT, SLOT).center().a11y_hidden().child(what)
 }
 
-/// What a status draws in the slot: the busy glyph, or a 7 pt dot.
-pub(super) fn status_mark(p: &Pal, status: TabItemStatus) -> El {
-    let dot = |key: &'static str, c: Color| el().key(key).size(7.0, 7.0).radius(3.5).fill(c).a11y_hidden();
+/// What a status draws in a row's slot: the busy glyph, or a status dot.
+pub(crate) fn status_mark(p: &Pal, status: TabItemStatus) -> El {
+    use session_view::style::{DOT, Dot, status_dot};
     match status {
         TabItemStatus::Busy => session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0),
-        TabItemStatus::Attention => dot("attention", p.warning),
-        TabItemStatus::Unread => dot("unread", p.bg_accent),
-        TabItemStatus::Failed => dot("failed", p.danger),
+        TabItemStatus::Attention => status_dot(p, Dot::Attention, DOT),
+        TabItemStatus::Unread => status_dot(p, Dot::Unread, DOT),
+        TabItemStatus::Failed => status_dot(p, Dot::Failed, DOT),
     }
 }
 
@@ -51,7 +51,7 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
     let raw_mark = crate::view::tab_strip::status(s, t);
     let muted = !draft && s.project_navigation() && crate::session_menu::preferences::muted(&t.server, &t.id) && raw_mark != Some(TabItemStatus::Busy);
     let mark = if muted { None } else { raw_mark };
-    let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&i| i < 9).map(|i| i + 1);
+    let shortcut = nav_order.iter().take(9).position(|u| u == &uid).map(|i| i + 1);
     let avatar = match (draft, shortcut) {
         (true, Some(n)) => crate::view::tab_strip::draft_avatar(p, active, n, show_hints),
         (true, None) => icon(&crate::view::tab_strip::DRAFT_PENCIL, 16.0).color(if active { p.icon } else { p.icon_muted }),
@@ -71,6 +71,8 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
+                .h(28.0)
+                .center_y()
                 .mr(END_CLEAR)
                 .clip_fade_linear(0.0, 0.0, TITLE_FADE, 0.0)
                 .child(label.truncate_fade_width(0.0).mr(-END_CLEAR))

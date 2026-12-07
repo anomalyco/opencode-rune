@@ -251,14 +251,29 @@ impl crate::BrowserHost {
         Some(url)
     }
 
-    /// The person's Copy image results (PNG, base64), for the app's clipboard.
-    pub fn drain_copied_images(&mut self) -> impl Iterator<Item = String> + '_ {
+    /// True when at least one Copy image result is queued for the host clipboard.
+    pub fn has_copied_images(&self) -> bool {
+        !self.copied_images.is_empty()
+    }
+
+    /// The person's Copy image results (`Ok(png_b64)` or `Err(reason)`), for the app's clipboard.
+    pub fn drain_copied_images(&mut self) -> impl Iterator<Item = Result<String, String>> + '_ {
         self.copied_images.drain(..)
+    }
+
+    /// True when at least one host-bridged text copy/cut result is queued.
+    pub fn has_copied_texts(&self) -> bool {
+        !self.copied_texts.is_empty()
     }
 
     /// Host-bridged text copy/cut results from the engine, for the app's clipboard (#1308).
     pub fn drain_copied_texts(&mut self) -> impl Iterator<Item = String> + '_ {
         self.copied_texts.drain(..)
+    }
+
+    /// True when at least one download-only tab close notification is queued.
+    pub fn has_download_only_tabs(&self) -> bool {
+        !self.download_only_tabs.is_empty()
     }
 
     /// Tabs whose first navigation became the person's download and has its place.
@@ -280,6 +295,36 @@ impl crate::BrowserHost {
 
     pub fn drain_app_links(&mut self) -> impl Iterator<Item = (u64, String)> + '_ {
         self.app_links.drain(..)
+    }
+
+    /// Earliest prompt or deferred-cursor deadline across all tabs without taking `&mut self`.
+    pub fn next_prompt_wake(&self) -> Option<Instant> {
+        let prompt_next = self.tabs.iter().filter_map(|t| t.prompts.wake_at()).min();
+        let cursor_next = self.tabs.iter().filter_map(|t| t.scroll_cursor.wake_at()).min();
+        prompt_next.into_iter().chain(cursor_next).min()
+    }
+
+    /// Whether `tick_prompts(now)` would mutate any tab's prompt or scroll-cursor state.
+    pub fn needs_prompt_tick(&self, now: Instant) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.prompts.wake_at().is_some_and(|at| now >= at) || t.scroll_cursor.needs_tick(now))
+    }
+
+    /// Single-pass combined check returning `(needs_tick, earliest_wake)` for idle polls.
+    /// When `needs_tick` is `true`, `earliest_wake` is `None` (caller runs `tick_prompts(now)`).
+    pub fn prompt_tick_or_wake(&self, now: Instant) -> (bool, Option<Instant>) {
+        let mut earliest: Option<Instant> = None;
+        for t in &self.tabs {
+            let pw = t.prompts.wake_at();
+            if pw.is_some_and(|at| now >= at) || t.scroll_cursor.needs_tick(now) {
+                return (true, None);
+            }
+            for at in [pw, t.scroll_cursor.wake_at()].into_iter().flatten() {
+                earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+            }
+        }
+        (false, earliest)
     }
 
     /// Arms guarded prompt buttons and expires timed-out agent permission prompts.
@@ -312,10 +357,7 @@ impl crate::BrowserHost {
                 changed = true;
             }
         }
-        let prompt_next = self.tabs.iter().filter_map(|t| t.prompts.wake_at()).min();
-        let cursor_next = self.tabs.iter().filter_map(|t| t.scroll_cursor.wake_at()).min();
-        let next = prompt_next.into_iter().chain(cursor_next).min();
-        (changed, next)
+        (changed, self.next_prompt_wake())
     }
 
     /// Clears open dialogs/permissions/auth/pop-ups across tabs on engine disconnect/crash so
@@ -513,7 +555,13 @@ impl crate::BrowserHost {
             EngineMsg::CopiedImage { tab_id, png_b64 } => {
                 // Only for a tab this app opened; at most a few waiting (each is one person's click).
                 if self.tabs.iter().any(|t| t.id == tab_id) && self.copied_images.len() < 4 {
-                    self.copied_images.push_back(png_b64);
+                    self.copied_images.push_back(Ok(png_b64));
+                }
+                true
+            }
+            EngineMsg::CopyImageFailed { tab_id, reason } => {
+                if self.tabs.iter().any(|t| t.id == tab_id) && self.copied_images.len() < 4 {
+                    self.copied_images.push_back(Err(reason));
                 }
                 true
             }

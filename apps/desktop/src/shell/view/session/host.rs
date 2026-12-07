@@ -10,7 +10,7 @@ use crate::{
     narrow, palette, pickers, plugin_host, popup, queue, quote, rewind, send_failed, settings,
     speech, subagents, tool_open, working,
 };
-use crate::app::CODE_WRAP;
+use crate::app::{AGENT_HOVER, CODE_WRAP};
 
 impl session_view::TimelineHost for App {
     fn knobs(&self) -> &rune_knobs::Knobs {
@@ -27,6 +27,15 @@ impl session_view::TimelineHost for App {
     }
     fn now_ms(&self) -> i64 {
         *self.now_ms
+    }
+    fn now_ms_untracked(&self) -> i64 {
+        *self.now_ms
+    }
+    fn now_minute_ms(&self) -> i64 {
+        App::now_minute_ms(self)
+    }
+    fn now_second_ms(&self) -> i64 {
+        App::now_second_ms(self)
     }
     fn reduced_motion(&self) -> bool {
         *self.appearance_state.reduced_motion
@@ -66,6 +75,9 @@ impl session_view::TimelineHost for App {
     }
     fn full_codemode(&self, session: &str) -> bool {
         crate::session::meta::flags::full_codemode(self, session)
+    }
+    fn flatten_code_mode(&self) -> bool {
+        self.settings.new_code_mode_timeline()
     }
     fn wrap_code_blocks(&self) -> bool {
         self.settings.wrap_code_blocks
@@ -108,10 +120,13 @@ impl session_view::TimelineHost for App {
         rune::Tracked::untracked(&self.transcripts).get(session)
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
-        Some(self.family_transcript_version(session).1)
+        Some(self.own_transcript_version(session))
     }
     fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
         App::transcript_changed_from(self, session, since)
+    }
+    fn transcript_source_id(&self) -> u64 {
+        u64::from(rune::Tracked::id(&self.transcripts))
     }
     fn session_directory(&self, session: &str) -> Option<&str> {
         self.session(session).map(|i| i.directory.as_str())
@@ -277,9 +292,6 @@ impl session_view::TimelineHost for App {
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.composer_ext.pickers.model_name(model)
     }
-    fn model_speed_switch(&self, model: &opencode_kit::model::ModelRef, previous: &opencode_kit::model::ModelRef) -> Option<Option<String>> {
-        self.composer_ext.pickers.speed_switch(model, previous)
-    }
     fn tool_row_action(&self, p: &palette::Pal, session: &str, call: &session_view::tools::Call) -> Option<rune::El> {
         tool_open::action(self, p, session, call)
     }
@@ -299,10 +311,10 @@ impl session_view::TimelineHost for App {
         self.prefetch_session(child);
     }
     fn subagent_hover(&self) -> Option<&str> {
-        self.timeline_fx.agent_hover.as_deref()
+        self.kernel.slots.get(&AGENT_HOVER).as_deref()
     }
     fn set_subagent_hover(&mut self, call: Option<String>) {
-        *self.timeline_fx.agent_hover = call;
+        *self.kernel.slots.get_mut(&AGENT_HOVER) = call;
     }
     fn open_subagent(&mut self, parent: &str, child: &str, title: &str, agent: &str, tx: &mut Tx) {
         self.open_child(parent, child, title, agent, tx);
@@ -396,6 +408,9 @@ impl session_view::TimelineHost for App {
     }
     fn turn_tail_extra(&self, p: &palette::Pal, session: &str, lane: bool) -> Option<rune::El> {
         background::hint(self, p, session, lane)
+    }
+    fn turn_tail_extra_version(&self, session: &str) -> u64 {
+        background::hint_version(self, session)
     }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
         plugin_host::message_footer_slots(self, p, info)

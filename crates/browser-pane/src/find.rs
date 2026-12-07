@@ -148,7 +148,7 @@ impl crate::BrowserHost {
     }
 
     /// Sends a typed CDP call allowed by [`crate::policy::check_typed_cdp`] exclusively for native
-    /// Rust `experimental.browser` executors (never exposed to untrusted Luau plugins). Falls back
+    /// Rust `experimental.browser` executors (never exposed to untrusted plugins). Falls back
     /// to `HostMsg::CdpCall` for methods already permitted by `check_cdp`.
     pub fn send_typed_cdp(
         &mut self,
@@ -288,6 +288,11 @@ impl crate::BrowserHost {
     /// Returns the currently registered loopback tunnel proxy for `server_id`, if any.
     pub fn remote_proxy(&self, server_id: &str) -> Option<&crate::protocol::RemoteProxyConfig> {
         self.remote_proxies.get(server_id.trim())
+    }
+
+    /// True when at least one engine-closed tab notification is queued.
+    pub fn has_closed_tabs(&self) -> bool {
+        !self.closed_tabs.is_empty()
     }
 
     /// Drains `(tab_id, fatal_close)` for tabs closed by the engine (`EngineMsg::TabClosed`) so the

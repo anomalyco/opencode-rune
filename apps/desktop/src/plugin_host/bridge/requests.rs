@@ -1,81 +1,131 @@
-//! Carrying out what plugins asked for ([`cx::ask`]) with `&mut App` and the transaction, right
+//! Carrying out what plugins asked for ([`super::cx::ask`]) with `&mut App` and the transaction, right
 //! after the entry that asked.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use opencode_kernel::AppFeedback;
 use rune::Tx;
-use rune_luau::Data;
+use opencode_plugin_runtime::js::{Data, map};
 
-use super::cx::{self, Request};
+use super::cx::Request;
 use crate::App;
 use crate::plugin_host::services::ui::resolve_tab_key;
 use crate::plugin_host::{FlyoutEvent, OpenDialog, Overlay, bump, services};
 
+/// Upper bound on nested re-entrant drain passes for unbounded (`limit == None`) calls so a
+/// request ping-pong loop cannot stall the UI thread indefinitely; leftovers wake next frame.
+const MAX_UNBOUNDED_ROUNDS: usize = 16;
+
+thread_local! {
+    /// Active outer `carry_out_bounded` guard: nested calls (e.g. from `EditorChanged` or
+    /// `RunCommand`) return immediately so queued tail items never jump ahead of the active batch
+    /// and optimistic `in_flight` sets are never cleared early.
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct DrainGuard;
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        DRAINING.set(false);
+    }
+}
+
+/// Whether an outer `carry_out_bounded` batch is currently executing on this thread.
+pub(super) fn is_draining() -> bool {
+    DRAINING.get()
+}
+
 pub fn carry_out(app: &mut App, tx: &mut Tx) {
-    let asked = cx::take_asked(app);
-    if asked.is_empty() {
+    carry_out_bounded(app, tx, None);
+}
+
+/// Drains queued plugin requests in strict FIFO order, optionally capped at `limit` per poll pass.
+/// Nested re-entrant calls return immediately; unbounded outer calls drain nested follow-ups up to
+/// [`MAX_UNBOUNDED_ROUNDS`]. Whenever any request remains queued on exit, arms
+/// `tx.wake_after(Duration::ZERO)` and retains optimistic `in_flight` sets until empty.
+pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
+    if DRAINING.get() || app.plugins.pending_requests.borrow().is_empty() {
         return;
     }
-    let dismiss_msg_popup = asked.iter().any(|(_, request)| {
-        matches!(
-            request,
-            Request::ClosePopover
-                | Request::CopyText(_)
-                | Request::OpenDraft { .. }
-                | Request::NewDraft { .. }
-                | Request::OpenProject { .. }
-                | Request::Toast { .. }
-                | Request::OpenDialog { .. }
-                | Request::OpenPopover { .. }
-                | Request::PromptDialog(_)
-                | Request::OpenIn { .. }
-                | Request::RunCommand { .. }
-                | Request::OpenPanel { .. }
-                | Request::TogglePanel { .. }
-                | Request::HidePanel { .. }
-                | Request::OpenExternal(_)
-                | Request::Reveal(_)
-                | Request::OpenLink { .. }
-                | Request::OpenSettings(_)
-        )
-    });
-    if dismiss_msg_popup
-        && app.popup.tag_str().is_some_and(|t| t.starts_with("session.message\0"))
-    {
-        crate::popup::dismiss(app, tx);
+    DRAINING.set(true);
+    let _guard = DrainGuard;
+    let max_rounds = if limit.is_some() { 1 } else { MAX_UNBOUNDED_ROUNDS };
+    for _ in 0..max_rounds {
+        let asked = {
+            let mut q = app.plugins.pending_requests.borrow_mut();
+            if q.is_empty() {
+                break;
+            }
+            match limit {
+                Some(max) if max > 0 && q.len() > max => q.drain(..max).collect(),
+                _ => std::mem::take(&mut *q),
+            }
+        };
+        let dismiss_msg_popup = asked.iter().any(|(_, request)| {
+            matches!(
+                request,
+                Request::ClosePopover
+                    | Request::CopyText(_)
+                    | Request::OpenDraft { .. }
+                    | Request::NewDraft { .. }
+                    | Request::OpenProject { .. }
+                    | Request::Toast { .. }
+                    | Request::OpenDialog { .. }
+                    | Request::OpenPopover { .. }
+                    | Request::PromptDialog(_)
+                    | Request::OpenIn { .. }
+                    | Request::RunCommand { .. }
+                    | Request::OpenPanel { .. }
+                    | Request::TogglePanel { .. }
+                    | Request::HidePanel { .. }
+                    | Request::OpenExternal(_)
+                    | Request::Reveal(_)
+                    | Request::OpenLink { .. }
+                    | Request::OpenSettings(_)
+            )
+        });
+        if dismiss_msg_popup
+            && app.popup.tag_str().is_some_and(|t| t.starts_with("session.message\0"))
+        {
+            crate::popup::dismiss(app, tx);
+        }
+        for (plugin, request) in asked {
+            apply(app, &plugin, request, tx);
+        }
     }
-    for (plugin, request) in asked {
-        apply(app, &plugin, request, tx);
+    if app.plugins.pending_requests.borrow().is_empty() {
+        services::composer_state::clear_in_flight(app);
+        services::comments::clear_in_flight(app);
+    } else {
+        tx.wake_after(std::time::Duration::ZERO);
     }
-    services::composer_state::clear_in_flight(app);
-    services::comments::clear_in_flight(app);
     bump();
 }
 
 fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx) {
     match request {
-        Request::OpenPanel { panel, session, instance, background, mode, instant } => {
+        Request::OpenPanel { panel, session, instance, pane, background, mode, instant } => {
             if instant {
                 tx.instant();
             }
             let Some(sid) = session.or_else(|| app.active_session_id().map(str::to_owned)) else { return };
             let Some(key) = validated_panel_key(app, plugin, &panel, instance.as_deref()) else { return };
+            let target_pane = pane.map(resolved_session_pane);
             let open_it = |app: &mut App| match mode.unwrap_or_default() {
                 opencode_plugin_spec::OpenPanelMode::Select => {
-                    crate::panels::show_side_tab(app, &sid, &key, None);
+                    crate::panels::show_side_tab(app, &sid, &key, target_pane);
                 }
                 mode if background => {
-                    append_panel_in_background(app, &sid, &key, mode == opencode_plugin_spec::OpenPanelMode::Preview);
+                    append_panel_in_background(app, &sid, &key, target_pane, mode == opencode_plugin_spec::OpenPanelMode::Preview);
                 }
                 opencode_plugin_spec::OpenPanelMode::Preview => {
-                    crate::panels::open_side_tab_for_session(app, &sid, &key, None, true, false);
+                    crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, true, false);
                 }
                 opencode_plugin_spec::OpenPanelMode::Append => {
-                    crate::panels::show_side_tab(app, &sid, &key, None);
+                    crate::panels::show_side_tab(app, &sid, &key, target_pane);
                 }
                 opencode_plugin_spec::OpenPanelMode::Open => {
-                    crate::panels::open_side_tab_for_session(app, &sid, &key, None, false, false);
+                    crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, false, false);
                 }
             };
             if background {
@@ -85,22 +135,52 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             }
             if key == "review:changes" {
                 crate::plugin_host::native::diff::open_review(app, &sid);
+            } else if key == crate::files::data::OPEN_TAB_KEY {
+                crate::plugin_host::native::files::on_open_picker(app, &sid, background);
             }
         }
-        Request::TogglePanel { panel, session, instance, instant } => {
+        Request::TogglePanel { panel, session, instance, pane, instant } => {
             if instant {
                 tx.instant();
             }
             let Some(active) = app.active_session_id().map(str::to_owned) else { return };
             let session = session.unwrap_or(active);
             let Some(key) = validated_panel_key(app, plugin, &panel, instance.as_deref()) else { return };
-            if app.tab_state(&session, &key) == 3 {
+            let covered_by_new_tab = app
+                .kernel
+                .slots
+                .get(&crate::panels::SIDE)
+                .sessions
+                .get(&session)
+                .is_some_and(|st| {
+                    let p = crate::panels::tabs::session_tab_pane(&st.tab_state.tabs, &key);
+                    crate::panels::state::shown_new_tab(app, &session, p, Some(&key)).is_some()
+                });
+            if app.tab_state(&session, &key) == 3 && !covered_by_new_tab {
                 app.close_side_tab(&key, tx);
             } else {
-                crate::panels::open_side_tab_for_session(app, &session, &key, None, false, false);
+                crate::panels::open_side_tab_for_session(app, &session, &key, pane.map(resolved_session_pane), false, false);
                 if key == "review:changes" {
                     crate::plugin_host::native::diff::open_review(app, &session);
                 }
+            }
+        }
+        Request::SetPanelCompact { panel, compact } => {
+            let Some(sid) = app.panel_session_id().map(str::to_owned) else { return };
+            let Some(key) = validated_panel_key(app, plugin, &panel, None) else { return };
+            // Own panels only: a plugin may never force another plugin's panel into compact mode.
+            if !crate::panels::split_panel_key(&key).is_some_and(|(owner, _)| owner == plugin.as_ref()) {
+                return;
+            }
+            if compact && !crate::panels::width::is_panel_compact_eligible(app, &sid, &key) {
+                return;
+            }
+            crate::panels::width::set_panel_compact(app, &sid, &key, compact);
+            tx.instant();
+        }
+        Request::PerfControl(control) => {
+            if app.plugins.is_builtin_plugin(plugin) {
+                crate::shell::perf::apply_control(app, control);
             }
         }
         Request::ClosePanel { panel, instance } => {
@@ -327,7 +407,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                         if w > 0 && h > 0 && decoded_bytes <= MAX_CLIPBOARD_DECODED_BYTES {
                             let id = app.plugins.shared.images.borrow_mut().add(&plugin, img.png(), 0, 0);
                             if id != 0 {
-                                services::map([
+                                map([
                                     ("image", Data::Integer(i64::from(id))),
                                     ("width", Data::Integer(i64::from(w))),
                                     ("height", Data::Integer(i64::from(h))),
@@ -345,11 +425,40 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             });
         }
         Request::Notify(req) => crate::plugin_host::services::notifications::deliver(app, plugin, req),
-        Request::Menu { anchor, menu, done } => {
+        Request::Menu { anchor, mut menu, done } => {
+            // `ServerRowItems` (`packages/app/src/servers/registry/row-items.tsx:24-33`, `opencode#67520`):
+            // plugin server rows (WSL, SSH) also offer Show/Hide in their Settings › Servers row menu.
+            let server_row_key = match &anchor {
+                crate::popup::PopupAnchor::Key(k) => k
+                    .strip_prefix("wsl-row-menu-")
+                    .map(|id| opencode_kit::servers::ServerKey::new(format!("wsl:{id}")))
+                    .or_else(|| k.strip_prefix("ssh-row-menu-").map(|id| opencode_kit::servers::ServerKey::new(format!("ssh:{id}")))),
+                _ => None,
+            };
+            if let Some(ref key) = server_row_key {
+                if crate::servers::registry::is_hidden(app, key) {
+                    menu = menu.item(crate::popup::Item::new("__host:server.show", opencode_i18n::t!("server.menu.show")));
+                } else if crate::servers::registry::can_hide(app, key) {
+                    menu = menu.item(crate::popup::Item::new("__host:server.hide", opencode_i18n::t!("server.menu.hide")));
+                }
+            }
             let done = RefCell::new(Some(done));
-            crate::popup::open(app, menu, anchor, tx, move |_: &mut App, picked: Option<&str>, _: &mut Tx| {
+            crate::popup::open(app, menu, anchor, tx, move |app: &mut App, picked: Option<&str>, tx: &mut Tx| {
+                let forwarded = match (picked, &server_row_key) {
+                    (Some("__host:server.show"), Some(key)) => {
+                        tx.instant();
+                        app.set_server_hidden_tx(key, false, tx);
+                        None
+                    }
+                    (Some("__host:server.hide"), Some(key)) => {
+                        tx.instant();
+                        app.set_server_hidden_tx(key, true, tx);
+                        None
+                    }
+                    (other, _) => other,
+                };
                 if let Some(done) = done.borrow_mut().take() {
-                    done.complete(picked.map_or(Data::Nil, |p| Data::String(p.to_owned())));
+                    done.complete(forwarded.map_or(Data::Nil, |p| Data::String(p.to_owned())));
                 }
             });
         }
@@ -417,6 +526,10 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         Request::ServersChanged => crate::plugin_host::servers_changed(app, tx),
         Request::SetModelBadges { vm, badges } => {
             app.plugins.set_model_badges(plugin, vm, badges);
+            tx.instant();
+        }
+        Request::SetGoUsage { vm, go } => {
+            app.plugins.set_go_usage(plugin, vm, go);
             tx.instant();
         }
         Request::OpenTab { server, session_id, draft_id, directory, focus } => {
@@ -493,6 +606,14 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
     }
 }
 
+fn resolved_session_pane(pane: opencode_plugin_spec::ResolvedPanelPane) -> crate::panels::SessionPane {
+    match pane {
+        opencode_plugin_spec::ResolvedPanelPane::Side => crate::panels::SessionPane::Side,
+        opencode_plugin_spec::ResolvedPanelPane::Split => crate::panels::SessionPane::Split,
+        opencode_plugin_spec::ResolvedPanelPane::Bottom => crate::panels::SessionPane::Bottom,
+    }
+}
+
 /// Resolves `panel` (own id or `"<pluginId>:<panelId>"`) and validates that the target plugin
 /// actually registers a panel provider (waking dormant built-ins when needed) so arbitrary
 /// unregistered strings cannot pollute persisted session tab state.
@@ -510,13 +631,21 @@ fn validated_panel_key(app: &mut App, own_plugin: &str, panel: &str, instance: O
     Some(key)
 }
 
-/// Adds `key` to `sid`'s strip in its default pane without selecting it or switching the active
-/// tab (used when `OpenPanelOptions.background = true`).
-fn append_panel_in_background(app: &mut App, sid: &str, key: &str, preview: bool) {
+/// Adds `key` to `sid`'s strip in `target_pane` (or its default pane) without selecting it or
+/// switching the active tab (used when `OpenPanelOptions.background = true`).
+fn append_panel_in_background(
+    app: &mut App,
+    sid: &str,
+    key: &str,
+    target_pane: Option<crate::panels::SessionPane>,
+    preview: bool,
+) {
     let root = app.panel_root(sid).to_owned();
-    let default_pane = crate::panels::split_panel_key(key)
-        .and_then(|(pl, _)| crate::panels::all_panels(app).into_iter().find(|p| p.plugin == pl))
-        .map(|p| p.home_pane(app));
+    let default_pane = target_pane.or_else(|| {
+        crate::panels::split_panel_key(key)
+            .and_then(|(pl, _)| crate::panels::all_panels(app).into_iter().find(|p| p.plugin == pl))
+            .map(|p| p.home_pane(app))
+    });
     let st = crate::panels::session_side_mut(app, &root);
     let mut next = st.tab_state.tabs.clone();
     if !next.all.iter().any(|k| k == key) {
@@ -572,7 +701,7 @@ pub fn dismiss_dialog(app: &mut App, tx: &mut Tx) {
     close_dialog_overlay(app, tx);
     let found = app.plugins.running().find_map(|(i, p)| (p.half.id == open.plugin).then(|| p.half.contribs.borrow().dialogs.iter().find(|c| c.spec.id == open.id).and_then(|c| c.f("onDismiss").cloned()).map(|f| (i, f))).flatten());
     if let Some((i, f)) = found {
-        super::commands::spawn(app, i, &f, (), tx);
+        super::commands::spawn(app, i, &f, &[], tx);
     }
 }
 

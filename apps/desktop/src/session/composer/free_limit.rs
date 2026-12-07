@@ -42,9 +42,18 @@ pub enum State {
     Active { reset_at: Option<i64> },
 }
 
+/// Explicit timer-arming state for the free-limit expiry wake so each deadline is armed once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ExpiryWake {
+    #[default]
+    Idle,
+    Armed(i64),
+}
+
+#[derive(Debug, Default)]
 pub struct FreeLimit {
     pub state: State,
+    wake: std::cell::Cell<ExpiryWake>,
 }
 
 pub enum Event {
@@ -174,13 +183,24 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn arm_expiry(s: &App, tx: &mut Tx) {
-    let State::Active { reset_at: Some(at) } = s.kernel.slots.get(&FREE_LIMIT).state else { return };
+    let slot = s.kernel.slots.untracked(&FREE_LIMIT);
+    let State::Active { reset_at: Some(at) } = slot.state else {
+        slot.wake.set(ExpiryWake::Idle);
+        return;
+    };
     if s.composer_ext.pickers.has_paid_provider() {
+        slot.wake.set(ExpiryWake::Idle);
         return;
     }
-    let remaining_ms = (at - *s.now_ms).max(0) as u64;
+    let now_ms = *s.now_ms;
+    let remaining_ms = (at - now_ms).clamp(50, 3_600_000);
+    let due_ms = now_ms.saturating_add(remaining_ms);
+    if matches!(slot.wake.get(), ExpiryWake::Armed(prev) if prev > now_ms && prev <= due_ms) {
+        return;
+    }
+    slot.wake.set(ExpiryWake::Armed(due_ms));
     // Wake once when the limit expires (capped at 1 h so wall-clock jumps still settle cleanly).
-    tx.wake_after(Duration::from_millis(remaining_ms.min(3_600_000).max(50)));
+    tx.wake_after(Duration::from_millis(remaining_ms as u64));
 }
 
 fn formatted_reset(reset_at: Option<i64>, now_ms: i64) -> Option<String> {
@@ -197,7 +217,7 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
         State::Active { reset_at } => reset_at,
         _ => None,
     };
-    let description = match formatted_reset(reset_at, *s.now_ms) {
+    let description = match formatted_reset(reset_at, s.now_minute_ms()) {
         Some(time) => t!("session.freeLimit.reset", time = time),
         None => t!("session.freeLimit.noReset").to_owned(),
     };
@@ -277,8 +297,8 @@ impl Feature<App> for FreeLimitFeature {
 fn scene(s: &mut App, reset_at: Option<i64>) {
     crate::scenes::open_scene(s);
     // Keep only a free OpenCode model so `has_paid_provider()` stays false in the scene.
-    s.composer_ext.pickers.provider_order = vec!["opencode".into()];
-    s.composer_ext.pickers.models = vec![crate::pickers::Model {
+    s.composer_ext.pickers.catalog.provider_order = vec!["opencode".into()];
+    s.composer_ext.pickers.catalog.models = vec![crate::pickers::Model {
         key: "opencode:big-pickle".into(),
         id: "big-pickle".into(),
         provider: "opencode".into(),
@@ -290,7 +310,6 @@ fn scene(s: &mut App, reset_at: Option<i64>) {
         latest: false,
         inputs: Default::default(),
         tools: true,
-        speed: None,
     }];
     dispatch(s, Event::Seed(State::Active { reset_at }));
 }

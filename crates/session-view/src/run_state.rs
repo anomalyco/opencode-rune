@@ -9,7 +9,7 @@ use crate::TimelineHost;
 use crate::working::Waiting;
 
 /// A session's run, as its turn's tail shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionRunState {
     /// Nothing runs, and the last turn ended as it should.
     Idle,
@@ -23,15 +23,15 @@ pub enum SessionRunState {
 }
 
 /// What a running turn is doing, as its status line says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiveActivity {
     Working,
     /// The host's words while it starts the session ("Creating worktree", Desktop's
     /// `PreparingSession` status line).
     Preparing(&'static str),
-    /// The turn ends in the thoughts the model is writing (`working::thinking`): Thinking in the
-    /// status line where thoughts group, or the thought's own row standing in for the line where
-    /// thoughts stand apart.
+    /// The turn ends in the thoughts the model is writing (`working::thinking`): the live
+    /// thought row stands at the end of the turn in place of the status line wherever thinking
+    /// shows (`turns::live_thinking_shows`).
     Thinking,
     /// The step's last call is a running shell command.
     WaitingShell,
@@ -84,7 +84,7 @@ impl SessionRunState {
 
 /// What the last turn's tail shows: the status line while the run works, then the reply's
 /// footer, Copy and its meta, with Interrupted after it when the run was stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TurnTailState {
     Live(LiveActivity),
     Completed,
@@ -99,11 +99,10 @@ impl TurnTailState {
         }
         if aborted(message) || run.stopped() { TurnTailState::Interrupted } else { TurnTailState::Completed }
     }
-    /// The status line's activity while it shows: not while a thought's own row stands in for
-    /// it (`in_slot` false, thoughts placed apart), where Thinking takes the line otherwise.
-    pub fn status(self, in_slot: bool) -> Option<LiveActivity> {
+    /// The status line's activity while it shows: `None` while a live thought row stands in for
+    /// it (`LiveActivity::Thinking` is only produced when thinking isn't hidden).
+    pub fn status(self) -> Option<LiveActivity> {
         match self {
-            TurnTailState::Live(LiveActivity::Thinking) if !in_slot => None,
             TurnTailState::Live(a) => Some(a),
             _ => None,
         }
@@ -167,6 +166,11 @@ fn activity<S: TimelineHost>(s: &S, session: &str) -> LiveActivity {
     let step = s.with_transcript(session, |t| {
         let visible = &t.messages[..t.visible_len(revert)];
         let Some(Message::Assistant(a)) = visible.iter().rev().find(|m| matches!(m, Message::Assistant(_))) else { return None };
+        // Match `timelineStatus` (`packages/session-ui/src/timeline-next/status.ts:31-38`, `opencode#67350`):
+        // report `WaitingShell` if any active tool part is a shell or a running `execute` with an active inner shell.
+        if a.parts.iter().any(is_waiting_shell) {
+            return Some((Call::Shell, 0));
+        }
         let last = a.parts.last().and_then(running)?;
         let subagents = a.parts.iter().filter(|p| matches!(running(p), Some(Call::Subagent))).count();
         Some((last, subagents))
@@ -189,6 +193,27 @@ enum Call {
     Script,
     Subagent,
     Other,
+}
+
+/// Matches `isWaitingShell` (`packages/session-ui/src/timeline-next/status.ts:10-16`, `opencode#67350`).
+fn is_waiting_shell(p: &Part) -> bool {
+    let Part::Tool { name, status, metadata, .. } = p else { return false };
+    if !matches!(status, ToolStatus::Running | ToolStatus::Pending) {
+        return false;
+    }
+    if crate::activity::rules::current_name(name) == "shell" {
+        return true;
+    }
+    name == "execute"
+        && *status == ToolStatus::Running
+        && metadata["toolCalls"]
+            .as_array()
+            .is_some_and(|calls| {
+                calls.iter().any(|item| {
+                    crate::turns::codemode::normalized_tool_name(item)
+                        .is_some_and(|(tool, st)| tool == "shell" && st == ToolStatus::Running)
+                })
+            })
 }
 
 fn running(p: &Part) -> Option<Call> {

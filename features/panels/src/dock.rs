@@ -1,14 +1,17 @@
 //! The bottom pane across the session screen (`SessionPane::Bottom`), and the inset it reserves.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use rune::{Cursor, Cx, Drag, El, Phase, Tx, col};
 use opencode_ui::palette::{Elevate as _, Pal};
 
 use crate::SessionPane;
 use crate::host::PanelsHost;
-use crate::resize::{ResizeEffect, ResizeEvent};
+use crate::resize::{ResizeEvent, step_resize_drag};
 use crate::state::{BOTTOM_MIN_H, ResolvedRegion, bottom_open, session_side_mut};
 use crate::tabs::session_tab_pane;
-use crate::view::{SIDE_SPRING, pane_box, resize_pill};
+use crate::view::{SIDE_SPRING, pane_box};
 use crate::width::bottom_height;
 
 /// Pinned tabs always live at the side (`resolve_side_region_now`). A bottom tab must
@@ -45,12 +48,20 @@ pub fn bottom_reserve_height(host: &dyn PanelsHost, reg: Option<&ResolvedRegion>
     0.0
 }
 
-/// The tallest a drag takes the bottom pane: 70% of the window (`window.innerHeight * 0.7`).
+/// The tallest a drag takes the bottom pane: 70% of the main area above `window.bottom`.
 fn bottom_pane_max<H: PanelsHost + 'static>(host: &H, cx: &Cx<H>) -> f32 {
-    (cx.layout_size("zoom").map_or(820.0 / host.zoom(), |[_, h]| h) * 0.7).round()
+    let h = cx
+        .layout_size("window-main")
+        .or_else(|| cx.layout_size("zoom"))
+        .map_or(820.0 / host.zoom(), |[_, h]| h);
+    (h * 0.7).round()
 }
 
 /// The bottom pane across the session screen, while any tab is in it.
+///
+/// Wrapped in `rune::region_with("bottom-dock", ...)` so unrelated shell frames reuse the built
+/// subtree. Replays `resolve_side_region(host)` inside the region so every `Tracked` dependency of
+/// `reg` (including `launchers`, `tab.group`, `tab.fallback`, and `e.pane`) invalidates cleanly.
 pub fn bottom_dock<H: PanelsHost + 'static>(
     host: &H,
     reg: Option<&ResolvedRegion>,
@@ -62,75 +73,158 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
     }
 
     let reg = reg?;
-    let has_bottom = !reg.pane_entries(SessionPane::Bottom).is_empty()
-        || host
-            .side()
-            .adding
-            .iter()
-            .any(|n| n.session_id == reg.session_id && n.pane == SessionPane::Bottom);
-    if !has_bottom {
+    let entries = reg.pane_entries(SessionPane::Bottom);
+    let side = host.side();
+    let has_adding = side.adding.iter().any(|n| n.session_id == reg.session_id && n.pane == SessionPane::Bottom);
+    if entries.is_empty() && !has_adding {
         return None;
     }
     let open = bottom_open(host);
-
     let h = bottom_height(host);
     let max_h = bottom_pane_max(host, cx);
-    let handle = resize_pill(p, host.side().bottom_resize.dragging(), false)
-        .key("bottom-resize")
-        .w_full()
-        .h(8.0)
-        .cursor(Cursor::ResizeRow)
-        .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_bottom_resize_drag(s, h, max_h, d, tx));
+    let scale = cx.env().scale;
+    let pane_w = side.laid_w.get() - host.sidebar_shown_w() - 16.0;
+    let mut eh = DefaultHasher::new();
+    (&reg.session_id, &reg.view_session, &reg.directory, side.resolved_gen.get(), entries.len()).hash(&mut eh);
+    let pane_active = side
+        .sessions
+        .get(&reg.session_id)
+        .and_then(|st| reg.pane_active(SessionPane::Bottom, &st.tab_state.tabs));
+    let held_active = crate::keys::closing_side_entry(host, reg, SessionPane::Bottom).map(|e| e.key.as_str());
+    let focused_key = held_active.or(pane_active.as_deref());
+    for e in &entries {
+        let active = focused_key == Some(e.key.as_str());
+        (
+            (&e.key, e.plugin, e.pane as u8, &e.tab.id, &e.tab.title, e.tab.icon.map(|ic| ic.name), &e.tab.file),
+            (&e.tab.badge, e.tab.group, e.tab.pinned, e.tab.first, e.tab.fallback, e.tab.closable as u8),
+            (e.tab.missing, e.tab.hidden, e.tab.transient, e.tab.draggable),
+            e.provider.lead_stamp(host, p, &e.tab, active),
+        )
+            .hash(&mut eh);
+    }
+    let inputs = (
+        (p.theme, p.generation, p.dark),
+        opencode_i18n::locale().id(),
+        opencode_ui::keymap::overrides::version(),
+        (open, h.to_bits(), max_h.to_bits(), pane_w.to_bits(), scale.to_bits()),
+        crate::width::active_compact_in_pane(host, SessionPane::Bottom),
+        host.plugin_surfaces_version(),
+        host.plugin_tooltip_version(),
+        (host.composer_focused_untracked(), host.stage_active(), host.narrow()),
+        eh.finish(),
+    );
+    Some(rune::region_with("bottom-dock", inputs, || {
+        // Replays cached `ResolvedRegion` tracked reads into this region (O(1) cache hit).
+        let Some(live_reg) = crate::state::resolve_side_region(host) else {
+            return rune::el().key("bottom-dock");
+        };
+        let handle = rune::el()
+            .key("bottom-resize")
+            .w_full()
+            .h(8.0)
+            .cursor(Cursor::ResizeRow)
+            .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_bottom_resize_drag(s, h, max_h, d, tx));
 
-    let pane_w = host.side().laid_w.get() - host.sidebar_shown_w() - 16.0;
-    let body = col()
-        .key("bottom-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .clip_rounded(10.0)
-        // The dock spans the window past the sidebar, 8 in from each side.
-        .child(pane_box(host, p, reg, SessionPane::Bottom, (pane_w, h), cx.env().scale, false).grow(1.0).min_h(0.0));
+        let body = col()
+            .key("bottom-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .clip_rounded(10.0)
+            // The dock spans the window past the sidebar, 8 in from each side.
+            .child(pane_box(host, p, &live_reg, SessionPane::Bottom, (pane_w, h), scale, false).grow(1.0).min_h(0.0));
 
-    let card = col()
-        .key("bottom-panel")
-        .w_full()
-        .h(h)
-        .radius(10.0)
-        .fill(p.bg_base)
-        .elevate(p.raised)
-        .on_press(|s: &mut H| focus_bottom_pane(s))
-        .child(body);
+        let card = col()
+            .key("bottom-panel")
+            .w_full()
+            .h(h)
+            .paint_contained_self()
+            .radius(10.0)
+            .fill(p.bg_base)
+            .elevate(p.raised)
+            .on_press(|s: &mut H| focus_bottom_pane(s))
+            .child(body);
 
-    // Hidden rather than unmounted, so its terminals keep their screens (`screen.tsx:544`); its
-    // height flies shut and open on the side region's spring.
-    let outer = col()
-        .key("bottom-dock")
-        .w_full()
-        .h(if open { h + 16.0 } else { 0.0 })
-        .clip_soft(0.0)
-        .motion(SIDE_SPRING)
-        .pl(8.0)
-        .pr(8.0)
-        .child(col().w_full().pb(8.0).child(handle).child(card));
-    Some(if open { outer } else { outer.inert() })
+        // Hidden rather than unmounted, so its terminals keep their screens (`screen.tsx:544`); its
+        // height flies shut and open on the side region's spring.
+        // `shell/view/mod.rs` pins a thin `bottom-dock-wrap` with `left = sidebar_shown_w()` and
+        // `right = 0.0` (without `.w_full()`) so this `region_with` placeholder stays unmodified for
+        // `same_root_el` flattened-node reuse; `bottom-dock` itself fills that wrapper.
+        let outer = col()
+            .key("bottom-dock")
+            .w_full()
+            .h(if open { h + 16.0 } else { 0.0 })
+            .clip_soft(0.0)
+            .motion(SIDE_SPRING)
+            .pl(8.0)
+            .pr(8.0)
+            .child(col().w_full().pb(8.0).child(handle).child(card));
+        if open { outer } else { outer.inert() }
+    }))
 }
 
 fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag, tx: &mut Tx) {
-    tx.instant();
-    let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
-    let stored = host.side().sessions.get(&sid).and_then(|st| st.bottom_height);
+    use crate::width::{CompactDrag, CompactDragEffect, CompactDragEvent, active_compact_in_pane, set_panel_compact};
+    let mut stored = match host.panel_session_id() {
+        Some(sid) => host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.bottom_height),
+        None if matches!(d.phase, Phase::Up) => None,
+        None => return tx.live_only(),
+    };
+    let min_h = BOTTOM_MIN_H;
+    let hi_h = max_h.max(min_h);
+    let mut mutated = false;
+    match d.phase {
+        Phase::Down => {
+            let active_compact = active_compact_in_pane(host, SessionPane::Bottom);
+            if (active_compact.is_some() && d.clicks <= 1) || !matches!(host.side().compact.bottom_drag, CompactDrag::Idle) {
+                mutated = true;
+                host.side_mut().compact.bottom_drag.step(CompactDragEvent::Down { active_compact, clicks: d.clicks });
+            }
+        }
+        Phase::Move => {
+            if matches!(host.side().compact.bottom_drag, CompactDrag::Armed { .. })
+                && let CompactDragEffect::Promote(ps, pk) = host.side_mut().compact.bottom_drag.step(CompactDragEvent::Move)
+            {
+                mutated = true;
+                set_panel_compact(host, &ps, &pk, false);
+                // Seed anchor and initial size from the promoted full-mode minimum so there is
+                // zero dead drag zone and zero 1-frame flash while keeping original `stored`.
+                let promoted_h = min_h.min(hi_h);
+                host.side_mut().bottom_resize.step(ResizeEvent::Reanchor { size: promoted_h });
+                if stored.map(f32::to_bits) != Some(promoted_h.to_bits()) {
+                    if let Some(sid) = host.panel_session_id().map(str::to_owned) {
+                        session_side_mut(host, &sid).bottom_height = Some(promoted_h);
+                    }
+                    stored = Some(promoted_h);
+                }
+            }
+        }
+        Phase::Up => {
+            if !matches!(host.side().compact.bottom_drag, CompactDrag::Idle) {
+                mutated = true;
+                if let CompactDragEffect::Restore(ps, pk) = host.side_mut().compact.bottom_drag.step(CompactDragEvent::Up { cancelled: d.cancelled() }) {
+                    set_panel_compact(host, &ps, &pk, true);
+                }
+            }
+        }
+    }
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: h, stored, clicks: d.clicks },
         Phase::Move => ResizeEvent::Move { by: -d.dy },
         Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
     };
-    match host.side_mut().bottom_resize.step(event) {
-        ResizeEffect::Size(next_h) => {
-            session_side_mut(host, &sid).bottom_height = Some(next_h.clamp(BOTTOM_MIN_H, max_h.max(BOTTOM_MIN_H)));
-        }
-        ResizeEffect::Restore(stored) => session_side_mut(host, &sid).bottom_height = stored,
-        ResizeEffect::None => {}
+    if step_resize_drag(
+        host,
+        event,
+        |s| s.bottom_resize,
+        |s, r| s.bottom_resize = r,
+        stored,
+        |next_h| Some(next_h.clamp(min_h, hi_h)),
+        |st, v| st.bottom_height = v,
+    ) || mutated {
+        tx.instant();
+    } else {
+        tx.live_only();
     }
 }
 

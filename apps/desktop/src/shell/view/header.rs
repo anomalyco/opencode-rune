@@ -41,7 +41,7 @@ fn ancestors<'a>(s: &'a App, info: &'a SessionInfo) -> Vec<&'a SessionInfo> {
     trail
 }
 
-pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>) -> El {
+pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, toggle_in_strip: bool) -> El {
     let c = super::chrome::chrome();
     let inputs = (
         (p.theme, p.generation, p.dark),
@@ -50,6 +50,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
         session_view::style::touch_controls(),
         crate::icons::finish(s),
         opencode_kit::model::project_sandboxes_version(),
+        s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::version(),
         info.map(|i| {
             let dir = s.queue.starts.directory(&i.id).unwrap_or(&i.directory);
@@ -57,10 +58,11 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
             let generating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &i.id);
             (i.id.clone(), i.parent.clone(), i.title.clone(), dir.to_owned(), i.project.clone(), trail, crate::plugin_host::services::session_version(s, &i.id), generating)
         }),
-        crate::plugin_host::surfaces_version(s),
+        toggle_in_strip,
+        crate::plugin_host::header_surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
     );
-    rune::region_with("session-header", inputs, || header_in(s, p, info, t, ""))
+    rune::region_with("session-header", inputs, || header_in_with_toggle(s, p, info, t, "", toggle_in_strip))
 }
 
 /// The session header (`SessionIdentityHeader`, `SessionHeaderLayout`), keyed `{scope}-header`
@@ -68,13 +70,17 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
 /// section, then the actions (the Find bar and plugins' `session.header` slots: the context ring,
 /// Session details). In a narrow window the location's worktree name hides, then its project
 /// name, then the actions drop their details; only then does the title truncate.
-pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Option<&Transcript>, scope: &str) -> El {
-    let reserve_side = !s.side_open() && s.fixture_run.stage.is_none();
+pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, scope: &str) -> El {
+    header_in_with_toggle(s, p, info, t, scope, crate::panels::view::toggle_in_strip(s))
+}
+
+fn header_in_with_toggle(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Option<&Transcript>, scope: &str, toggle_in_strip: bool) -> El {
+    let reserve_side = !toggle_in_strip && s.fixture_run.stage.is_none();
     let dir = info.map(|i| s.queue.starts.directory(&i.id).unwrap_or(&i.directory));
     let project = info.and_then(|i| s.project_for_session_in(i, dir.unwrap_or(&i.directory)));
     let proj = dir.map(|d| super::project_or_dir(project, d)).unwrap_or_default();
     let trail = info.map(|i| ancestors(s, i)).unwrap_or_default();
-    let worktree = info.filter(|i| i.parent.is_none()).and_then(|_| dir).and_then(|d| super::location::worktree_name(project, d));
+    let worktree = info.filter(|i| i.parent.is_none()).and(dir).and_then(|d| super::location::worktree_name(s, project, d));
     let fit = fit(s, info, &proj, worktree.as_deref(), scope);
     let compact = fit.compact();
 
@@ -154,7 +160,7 @@ pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Option
     // Official `--session-header-inset-end`: `10px` when vertical tabs / Inbox, `12px` in Top tabs
     // (`packages/app/src/shell/shell.tsx:217`, `session-identity-header.tsx:57`, `.css:97`).
     let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
-    row()
+    let bar = row()
         .key(header_key(scope))
         .h(48.0)
         .pl(10.0)
@@ -165,7 +171,10 @@ pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Option
         .child(collapsed_slot(s))
         .child(crumbs)
         .child(actions)
-        .children(scope.is_empty().then(|| el().key(ANCHOR).size(0.0, 28.0).pin(None, Some(10.0), Some(inset_end), None)))
+        .children(scope.is_empty().then(|| el().key(ANCHOR).size(0.0, 28.0).pin(None, Some(10.0), Some(inset_end), None)));
+    // Set `.sticky_top(0.0)` inside the `session-header` region rather than chaining it onto
+    // `region_with`'s returned placeholder in `timeline`, preserving `same_root_el` reuse.
+    if scope.is_empty() { bar.sticky_top(0.0) } else { bar }
 }
 
 /// `SessionHeaderSeparator`: a 13 pt `/` in `icon-faint`, `before` and `after` points of margin.
@@ -173,31 +182,77 @@ fn slash(p: &Pal, before: f32, after: f32) -> El {
     text("/").font(SLASH).color(p.icon_faint).ml(before).mr(after)
 }
 
+/// Retains `key` in `layout_seen.rects` with a shared zero-sized `Same::Static` closure so raw
+/// width changes never trigger `layout_moved`, while keeping the rect warm for tightening passes.
+fn keep_rect(key: &str) {
+    let _ = rune::memo::layout_with(key, |_| ());
+}
+
 /// The header's fit for the width its pieces had at the last layout (`fit.ts`): the routed
 /// header keeps its machine's state from one layout to the next; a copy on a stage starts full.
 fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, scope: &str) -> HeaderFit {
     let Some(info) = info else { return HeaderFit::Full };
-    let width = |key: &str| rune::memo::layout_with(&scoped(scope, key), |r| r[2]);
-    // The location and the actions are as wide as what they show, and a root's limit is none, so
-    // a resize moves none of these; only the title's box grows and shrinks with the window.
-    let Some(location) = width("header-location") else { return HeaderFit::Full };
-    let actions = rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0);
-    let limit = if info.parent.is_some() { (rune::memo::layout_with(&header_key(scope), |r| r[2]).unwrap_or(0.0) - 22.0) * 0.6 } else { f32::INFINITY };
+    let prev = if scope.is_empty() { FIT.get() } else { HeaderFit::Full };
+    let settling = matches!(prev, HeaderFit::Compact { expanded: Some(_), .. });
+    let is_subagent = info.parent.is_some();
+    let keep_actions = || {
+        if !settling {
+            keep_rect("header-actions");
+        }
+    };
+    let keep_subagent = || {
+        if is_subagent {
+            keep_rect(&scoped(scope, "header-location"));
+            keep_rect(&header_key(scope));
+        }
+    };
+    let actions = if settling { rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0) } else { 0.0 };
+    let state = prev.settled(actions);
     let label = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
     let base = Measured {
-        location,
+        location: 0.0,
         title_box: 0.0,
         title: title_width(s, info),
         project: text_w(proj, label) + 8.0,
         worktree: worktree.map(|w| text_w(w, label) + 8.0),
-        limit,
+        limit: f32::INFINITY,
         actions,
     };
-    let state = if scope.is_empty() { FIT.get() } else { HeaderFit::Full }.settled(actions);
-    // Read as the fit it gives, so a resize re-runs the view only when the fit flips.
-    let Some(next) = rune::memo::layout_with(&scoped(scope, "header-title"), move |r| state.measured(Measured { title_box: r[2], ..base })) else {
+    // For root sessions (`limit == INFINITY`), `location` cancels out of every `HeaderFit::measured`
+    // inequality; for subagents, `expanded.min(limit) <= expanded` guarantees `Full` whenever the
+    // unbounded check is `Full`, while keeping `header-location` and header width warm so tightening
+    // settles within `PASSES = 2`.
+    let title_key = scoped(scope, "header-title");
+    let Some(mut next) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..base })) else {
+        keep_actions();
+        keep_subagent();
         return HeaderFit::Full;
     };
+    if is_subagent {
+        if next != HeaderFit::Full {
+            let loc = rune::memo::layout_with(&scoped(scope, "header-location"), |r| r[2]);
+            let hdr = rune::memo::layout_with(&header_key(scope), |r| r[2]);
+            let (Some(location), Some(header_w)) = (loc, hdr) else {
+                keep_actions();
+                return HeaderFit::Full;
+            };
+            let limit = (header_w - 22.0) * 0.6;
+            let bounded = Measured { location, limit, ..base };
+            let Some(exact) = rune::memo::layout_with(&title_key, move |r| state.measured(Measured { title_box: r[2], ..bounded })) else {
+                keep_actions();
+                return HeaderFit::Full;
+            };
+            next = exact;
+        } else {
+            keep_subagent();
+        }
+    }
+    if !settling && matches!(next, HeaderFit::Compact { expanded: Some(_), .. }) {
+        let expanded = rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0);
+        next = HeaderFit::Compact { expanded: Some(expanded), saved: 0.0 };
+    } else {
+        keep_actions();
+    }
     if scope.is_empty() {
         FIT.set(next);
     }
@@ -254,7 +309,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
                 })
                 // While the server generates a new title the present one shimmers (`message-timeline.tsx:702-704`).
                 .child(if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
-                    session_view::working::shimmer(s, p, &title_of(info), CRUMB, 0.0).key("title-generating")
+                    session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
                 } else {
                     crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
                 });

@@ -42,6 +42,10 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
     // when the region is reused or held.
     let content_w = session_view::TimelineHost::content_width(s);
     session_view::style::set_content_w(content_w);
+    // Evaluate `toggle_in_strip` outside `timeline-fade` so panel-resize mutations to
+    // `panels::SIDE` do not invalidate the timeline or header while `toggle_in_strip` and
+    // `content_w` are unchanged.
+    let toggle_in_strip = with_header && crate::panels::view::toggle_in_strip(s);
     let displayed = s.displayed_session(id);
     let timeline = match displayed {
         Some(shown) => {
@@ -53,16 +57,16 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
             let has_pills = !pill_list.is_empty();
             // A long transcript's projection fills in above its newest rows on the frame after its first.
             let inputs = (
-                (p.theme, p.generation, p.dark),
+                (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp()),
                 opencode_i18n::locale().id(),
-                format!("{:?}", super::chrome::chrome()),
+                super::chrome::chrome(),
                 content_w.to_bits(),
-                with_header,
+                (with_header, toggle_in_strip),
                 session_view::style::hover_none(),
                 session_view::style::permanent_cpu_canvas(),
-                crate::plugin_host::surfaces_version(s),
-                crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.message.footer:", "slot:session.header:"]),
-                s.family_transcript_version(shown),
+                crate::plugin_host::session_surfaces_version(s),
+                crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.message.footer:", "slot:session.header:", "code:"]),
+                s.shown_transcript_stamp(shown),
                 (
                     crate::speech::listening(s),
                     session_view::timeline::projection_wanted(),
@@ -71,8 +75,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
                     s.kernel.slots.untracked(&crate::subagents::SHELLS).follow.version(),
                     has_pills,
                     session_view::TimelineHost::more_above(s, shown),
-                    s.opening.as_ref().filter(|o| o.id == shown).and_then(|o| o.error()).map(str::to_owned),
-                    crate::plugin_host::services::timeline::highlighted_row(s, shown).map(str::to_owned),
+                    s.opening.as_ref().filter(|o| o.id == shown).and_then(|o| o.error()),
+                    crate::plugin_host::services::timeline::highlighted_row(s, shown),
                 ),
             );
             let lane = session_view::jump::lane(has_pills);
@@ -84,8 +88,11 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
                 let saved = s.session(shown).is_none().then(|| s.tabs.iter().find(|t| t.id == shown && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                     opencode_kit::model::SessionInfo { id: t.id.clone(), title: t.title.clone(), directory: t.directory.clone(), ..Default::default() }
                 });
-                let head = with_header.then(|| header(s, p, s.session(shown).or(saved.as_ref()), t));
-                let scroll = session_view::timeline::timeline(s, p, shown, t, lane, head);
+                let head = with_header.then(|| header(s, p, s.session(shown).or(saved.as_ref()), t, toggle_in_strip));
+                let scroll = session_view::timeline::timeline(s, p, shown, t, lane, head)
+                    .on_focus_change(|s: &mut App, focused, _| {
+                        if focused { crate::panels::blur_side_focus(s); }
+                    });
                 session_view::jump::timeline_scroll(s, p, shown, scroll, has_pills)
             });
             // Previous and Next message read the prompt in view from where it lies (`message_nav`).
@@ -95,7 +102,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
             session_view::jump::over_scroll(s, p, shown, scroll_fade, pill_list, top)
                 .scroll_bar_hover(&format!("scroll-{shown}"))
                 .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-                s.kernel.slots.get_mut(&crate::message_nav::MESSAGE_NAV).view = Some(r);
+                if s.kernel.slots.untracked(&crate::message_nav::MESSAGE_NAV).view != Some(r) {
+                    s.kernel.slots.get_mut(&crate::message_nav::MESSAGE_NAV).view = Some(r);
+                }
                 if let Some((id, row, place_y)) = s.layout.narrow.reading.borrow_mut().take()
                     && s.narrow() && s.active_session_id() == Some(id.as_str()) && !s.timeline_fx.ends.due(&id)
                 {
@@ -113,14 +122,16 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page: El, with_header: bo
                 let saved = s.session(id).is_none().then(|| s.tabs.iter().find(|t| t.id == id && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                     opencode_kit::model::SessionInfo { id: t.id.clone(), title: t.title.clone(), directory: t.directory.clone(), ..Default::default() }
                 });
-                header(s, p, s.session(id).or(saved.as_ref()), t)
+                header(s, p, s.session(id).or(saved.as_ref()), t, toggle_in_strip)
             });
             col().key("timeline-area").grow(1.0).w_full().children(head)
         }
     };
     let mut page = page
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            s.kernel.slots.get_mut(&crate::message_nav::MESSAGE_NAV).page = Some(r);
+            if s.kernel.slots.untracked(&crate::message_nav::MESSAGE_NAV).page != Some(r) {
+                s.kernel.slots.get_mut(&crate::message_nav::MESSAGE_NAV).page = Some(r);
+            }
             tx.live_only();
         })
         // Only held content belongs to the tab we left. In particular a completed size
@@ -139,11 +150,29 @@ fn pills(s: &App, p: &Pal, id: &str) -> Vec<El> {
     // The timeline's edge rises over their row first, so a pill fades in only once nothing is
     // under it, and goes at once so the edge can come back down (t1129).
     let enter = |pill: El| pill.transition(rune::Transition::asymmetric(rune::Transition::opacity(), rune::Transition::none())).enter_delay(PILL_WAIT);
-    let own: Vec<El> = capsule.into_iter().chain(crate::todos::pill(s, p, id).map(|t| t.ml(gap))).collect();
+    let todo = crate::todos::pill(s, p, id).map(|t| t.ml(gap));
+    let plugin_pills = crate::plugin_host::pill_views(s, p, id);
+    let own_count = usize::from(capsule.is_some()) + usize::from(todo.is_some());
+    let total = own_count + plugin_pills.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(total);
+    if let Some(c) = capsule {
+        out.push(enter(c));
+    }
+    if let Some(t) = todo {
+        out.push(enter(t));
+    }
     // Plugins' pills follow the app's (`SessionPluginPills`), 8 apart.
-    let gap = if own.is_empty() { 0.0 } else { 8.0 };
-    let plugins = crate::plugin_host::pill_views(s, p, id).into_iter().enumerate().map(|(k, pill)| pill.ml(if k == 0 { gap } else { 8.0 }));
-    own.into_iter().chain(plugins).map(enter).collect()
+    let gap = if own_count == 0 { 0.0 } else { 8.0 };
+    // Keep each plugin pill's `region_with` placeholder unmodified for Rune's `same_root_el`
+    // flattened-node reuse by applying margin and enter transition to a thin keyed wrapper.
+    for (k, pill) in plugin_pills.into_iter().enumerate() {
+        let wrap_key = pill.key_ref().map_or_else(|| format!("plugin-pill-wrap-{k}"), |name| format!("{name}-wrap"));
+        out.push(enter(el().key(wrap_key).shrink().min_w(0.0).ml(if k == 0 { gap } else { 8.0 }).child(pill)));
+    }
+    out
 }
 
 /// How long the timeline's edge takes to clear the pills' row (the page's spring).
@@ -158,7 +187,7 @@ pub(crate) fn story_session(s: &App, p: &Pal) -> El {
 
 pub(crate) fn story_header(s: &App, p: &Pal) -> El {
     let Route::Session { id, .. } = &*s.route else { return el() };
-    header(s, p, s.session(id), s.transcripts.get(id))
+    header(s, p, s.session(id), s.transcripts.get(id), crate::panels::view::toggle_in_strip(s))
 }
 
 pub(crate) fn story_composer(s: &App, p: &Pal) -> El {

@@ -37,7 +37,7 @@ pub(crate) struct ManagedTab {
     pub(crate) preview: Option<Arc<PreviewGrant>>,
     #[cfg(target_os = "linux")]
     preview_spec: Option<PreviewSpec>,
-    view_state: Arc<Mutex<ViewRectState>>,
+    pub(super) view_state: Arc<Mutex<ViewRectState>>,
     pub(crate) snap: Arc<Mutex<TabSnapshot>>,
     pub(crate) cdp_id_map: Arc<Mutex<HashMap<i32, CdpPending>>>,
     pub(crate) cdp_ledger: Arc<Mutex<crate::cdp_ledger::EngineCdpLedger>>,
@@ -67,8 +67,8 @@ pub(crate) struct ManagedTab {
     /// Linux: whether it's currently visible in a desktop pane, to reopen it so on transport reset.
     #[cfg(target_os = "linux")]
     shown: bool,
-    #[cfg(any(windows, target_os = "linux"))]
     frames: FrameRing,
+    pub(crate) screen_info_sync: crate::frame_crop::ScreenInfoSync,
 }
 
 pub struct EngineManager {
@@ -246,6 +246,7 @@ impl EngineManager {
                     menu_extras: true,
                     tab_lifecycle: true,
                     tab_hibernation: true,
+                    retain_hidden_frame: true,
                     host_clipboard: true,
                     #[cfg(target_os = "linux")]
                     x11_clipboard: crate::linux_gpu::is_x11(),
@@ -275,7 +276,8 @@ impl EngineManager {
                         .map(|t| t.snap.lock().unwrap().clone())
                         .collect();
                     let _ = self.out_tx.send(EngineMsg::TabList { tabs: list });
-                    for t in self.tabs.values() {
+                    for t in self.tabs.values_mut() {
+                        t.screen_info_sync.step(crate::frame_crop::ScreenInfoEvent::Cleared);
                         #[cfg(windows)]
                         if let Some(ring) = &t.frames {
                             ring.lock().unwrap().forget_reads();
@@ -284,6 +286,11 @@ impl EngineManager {
                         if let Some(ring) = &t.frames {
                             let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
                         }
+                        #[cfg(target_os = "macos")]
+                        crate::frame_crop::step_repaint(
+                            &mut t.frames.lock().unwrap(),
+                            crate::frame_crop::RepaintEvent::Cleared,
+                        );
                         if !tab_lifecycle && t.render_mode.is_awake() {
                             t.host.invalidate(PaintElementType::default());
                         }
@@ -342,6 +349,7 @@ impl EngineManager {
             HostMsg::SetTabUnthrottled { tab_id, active } => self.handle_set_tab_unthrottled(tab_id, active),
             HostMsg::FreezeTab { tab_id, frozen } => self.handle_freeze_tab(tab_id, frozen),
             HostMsg::HibernateTab { tab_id } => self.handle_hibernate_tab(tab_id),
+            HostMsg::DropHiddenFrame { tab_id } => self.handle_drop_hidden_frame(tab_id),
             HostMsg::Navigate { tab_id, url } => {
                 if let Some((is_preview, is_popup, snap_url, is_agent, isolated, ext_allowed, roots)) =
                     self.tabs.get(&tab_id).map(|t| {
@@ -498,26 +506,7 @@ impl EngineManager {
                 }
             }
             HostMsg::Resize { tab_id, width_pt, height_pt, scale } => {
-                if let Some(t) = self.tabs.get(&tab_id) {
-                    let changed = {
-                        let mut v = t.view_state.lock().unwrap();
-                        let d = (v.width_pt - width_pt).abs() > 0.5
-                            || (v.height_pt - height_pt).abs() > 0.5
-                            || (v.scale - scale).abs() > 0.01;
-                        if d {
-                            v.width_pt = width_pt.max(1.0);
-                            v.height_pt = height_pt.max(1.0);
-                            v.scale = scale.max(1.0);
-                        }
-                        d
-                    };
-                    if changed {
-                        t.host.notify_move_or_resize_started();
-                        t.host.notify_screen_info_changed();
-                        t.host.was_resized();
-                        self.on_tab_resize_extensions(tab_id, width_pt, height_pt);
-                    }
-                }
+                self.handle_resize_tab(tab_id, width_pt, height_pt, scale);
             }
             HostMsg::MouseMove { tab_id, x, y, mods, leave } => {
                 if let Some(t) = self.tabs.get(&tab_id) {
@@ -596,16 +585,22 @@ impl EngineManager {
             HostMsg::Ime { tab_id, commit, preedit } => {
                 if let Some(t) = self.tabs.get(&tab_id) {
                     if let Some(c) = commit {
-                        t.host.ime_commit_text(Some(&CefString::from(c.as_str())), None, 0);
+                        t.host.ime_commit_text(
+                            Some(&CefString::from(c.as_str())),
+                            Some(&crate::menu_extras::INVALID_CEF_RANGE),
+                            0,
+                        );
                     } else if let Some(p) = preedit {
                         if p.is_empty() {
                             t.host.ime_cancel_composition();
                         } else {
+                            let end = u32::try_from(p.encode_utf16().count()).unwrap_or(u32::MAX);
+                            let sel = cef::Range { from: end, to: end };
                             t.host.ime_set_composition(
                                 Some(&CefString::from(p.as_str())),
                                 None,
-                                None,
-                                None,
+                                Some(&crate::menu_extras::INVALID_CEF_RANGE),
+                                Some(&sel),
                             );
                         }
                     }
@@ -804,7 +799,7 @@ impl EngineManager {
                             }
                         }
                         Some(crate::menu::MenuFollowUp::CopyImage { url, frame_id }) => {
-                            crate::menu_extras::start_copy_image(t, &self.next_cdp_id, &url, frame_id);
+                            crate::menu_extras::start_copy_image(tab_id, t, &self.next_cdp_id, &url, frame_id, &self.out_tx);
                         }
                         Some(crate::menu::MenuFollowUp::CopyText { text }) => {
                             let _ = self.out_tx.send(EngineMsg::CopiedText { tab_id, text });
@@ -1131,7 +1126,7 @@ impl EngineManager {
         #[cfg(target_os = "linux")]
         let frames: FrameRing = self.transport.frames().map(|f| Arc::new(Mutex::new(f)));
         #[cfg(target_os = "macos")]
-        let frames: FrameRing = ();
+        let frames: FrameRing = Arc::new(Mutex::new(crate::frame_crop::RepaintNeed::Idle));
         #[cfg(any(windows, target_os = "linux"))]
         let shared_texture = frames.is_some();
         #[cfg(target_os = "macos")]
@@ -1145,6 +1140,7 @@ impl EngineManager {
             Arc::new(AtomicU64::new(0)),
             awake.clone(),
             frames.clone(),
+            Arc::new(Mutex::new(crate::popup_paint::CpuPopupState::default())),
             #[cfg(target_os = "linux")]
             self.events.clone(),
             #[cfg(not(target_os = "linux"))]
@@ -1419,8 +1415,8 @@ impl EngineManager {
                 awake,
                 #[cfg(target_os = "linux")]
                 shown: focused,
-                #[cfg(any(windows, target_os = "linux"))]
                 frames,
+                screen_info_sync: crate::frame_crop::ScreenInfoSync::Idle,
             },
         );
         self.on_tab_opened(tab_id, focused, is_popup);

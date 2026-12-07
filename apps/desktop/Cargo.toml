@@ -28,7 +28,7 @@ browser = ["browser-pane/engine"]
 # Harness builds: the browser engine install's injected faults (OPENCODE_BROWSER_FAULT_DISK_FULL).
 browser-faults = ["browser-pane/faults"]
 # Measuring builds: heap dumps by allocation site, with the GPU's allocations, each plugin VM's
-# Luau heap and SQLite's (procwatch `alloc-sites`).
+# JS heap and SQLite's (procwatch `alloc-sites`).
 alloc-sites = ["procwatch/alloc-sites", "rune/alloc-sites"]
 # Per-frame stage timings for a live window, written to RUNE_FRAME_LOG (a diagnostic build).
 frame-profile = ["rune/frame-profile"]
@@ -84,12 +84,12 @@ opencode-plugin-spec = { path = "../../crates/opencode-plugin-spec" }
 project-icon = { path = "../../crates/project-icon" }
 rune-knobs.workspace = true
 rune-parts = { path = "../../crates/rune-parts", features = ["view"] }
-# The plugins (`plugin_host`), run on Luau. mlua is rune-luau's own, named here for the bindings.
-rune-luau = { workspace = true, features = ["serde"] }
-mlua.workspace = true
+# The plugins (`plugin_host`), run on PsychoScript (JS).
+rune-psychoscript = { workspace = true, features = ["serde"] }
 rune-register.workspace = true
 rune = { workspace = true, features = ["avif"] }
 rune-kit = { workspace = true, features = ["markdown", "mermaid", "math"] }
+rune-perf-monitor.workspace = true
 rune-theme-opencode.workspace = true
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -101,6 +101,7 @@ terminal = { path = "../../crates/terminal" }
 # release builds too, as before Rune #834: the harnesses run release builds; `keys-overlay` keeps `--pointer`
 # and `--keys` there (Rune #857). Not in a page, where they would only add to the module.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune-drive = { path = "../../crates/rune-drive" }
 browser-extensions = { path = "../../crates/browser-extensions" }
 browser-pane = { path = "../../crates/browser-pane" }
 # Random ids and passwords for plugins (System:RandomId, the askpass token).
@@ -115,7 +116,6 @@ procwatch.workspace = true
 rune = { workspace = true, features = ["native-file-dialog", "metal-backend", "tooling", "keys-overlay"] }
 rune-mac.workspace = true
 rune-notify.workspace = true
-rune-perf.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 # The build's identity everywhere; its install, uninstall and update registration on Windows.
 win-install = { path = "../../crates/win-install" }
@@ -148,16 +148,15 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 browser-pane = { path = "../../crates/browser-pane", features = ["engine"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 # The exe's icon, version and manifest resources on Windows.
 win-install = { path = "../../crates/win-install", features = ["resources"] }
-# The built-in plugins' Luau compiled to bytecode at build time (`build.rs`), with rune-luau's mlua.
-# Matches target `mlua`'s `serde` feature so native builds compile mlua and bstr once.
-mlua = { workspace = true, features = ["serde"] }
 # The built-in plugins' `locales/*.json`, read into one table each at build time.
 serde_json.workspace = true
+# Precompiles built-in plugin JS modules to `.psbc` bytecode at build time (zero-GUI feature set).
+rune-psychoscript = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

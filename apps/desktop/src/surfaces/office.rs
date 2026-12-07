@@ -1,7 +1,7 @@
 //! Desktop host adapter for `opencode-feature-office` (`features/office`).
 
 pub use opencode_feature_office::{
-    Kind, OfficeCompositor, OfficeEnv, configure, engine, pages, poll, quit, sheet, status,
+    Kind, MAX_BYTES, OfficeCompositor, OfficeEnv, configure, engine, pages, poll, quit, sheet, status,
 };
 
 use opencode_kernel::{Feature, KernelBuilder};
@@ -9,11 +9,11 @@ use opencode_kernel::{Feature, KernelBuilder};
 use crate::App;
 
 /// Desktop adapter around `opencode_feature_office::registry` that bridges `open` to
-/// `rune_luau::{Completer, Data}` so `opencode-feature-office` stays free of `rune-luau`.
+/// `rune_psychoscript::{Completer, Data}` so `opencode-feature-office` stays free of the plugin VM.
 pub mod registry {
     use opencode_feature_office::Kind;
     pub use opencode_feature_office::registry::*;
-    use rune_luau::{Completer, Data};
+    use rune_psychoscript::{Completer, Data};
 
     fn map(fields: impl IntoIterator<Item = (&'static str, Data)>) -> Data {
         Data::Map(

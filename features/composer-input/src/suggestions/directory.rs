@@ -25,7 +25,7 @@ pub fn view<H: SuggestionsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Option<
             label: path.clone(),
             lead: Some(icon(file_icons::folder(&path, false), 16.0).color(p.text)),
             description: String::new(),
-            trail: None,
+            keycaps: Vec::new(),
         })
         .collect();
     let spec = PopoverSpec {

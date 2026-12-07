@@ -325,12 +325,21 @@ pub fn step(turn: Turn, heard: Heard) -> (Turn, Option<Say>) {
 /// Feeds one stream event to the machine (from `App::react`).
 pub fn event(app: &mut App, ty: &str, data: &Value, sid: &str) {
     if matches!(ty, "permission.asked" | "form.created") && open_root(app).is_some_and(|r| r == app.root_of(sid)) {
+        // Only focus the dock when the arriving request is actually the one shown — queued
+        // requests arriving behind an open prompt must not steal focus or reset reading state.
         let key = if ty == "permission.asked" {
-            session_view::dock::permission::PERMISSION_FOCUS.to_owned()
+            let rid = data["id"].as_str().unwrap_or("");
+            (!rid.is_empty() && session_view::dock::permission::asked(app).is_some_and(|p| p.id() == rid))
+                .then(|| session_view::dock::permission::PERMISSION_FOCUS.to_owned())
         } else {
-            session_view::dock::question::initial_focus(app)
+            let rid = if data["form"].is_object() { &data["form"]["id"] } else { &data["id"] };
+            let rid = rid.as_str().unwrap_or("");
+            (!rid.is_empty() && session_view::dock::question::id(app).as_deref() == Some(rid))
+                .then(|| session_view::dock::question::initial_focus(app))
         };
-        app.kernel.slots.get_mut(&SPEECH).focus_dock = Some(key);
+        if let Some(key) = key {
+            app.kernel.slots.get_mut(&SPEECH).focus_dock = Some(key);
+        }
     }
     if !listening(app) {
         return;
@@ -377,23 +386,39 @@ fn poll_inner(app: &mut App, tx: &mut Tx) {
         }
         return;
     }
-    app.kernel.slots.get_mut(&SPEECH).mode.step(ModeEvent::Assistive(true));
+    if !matches!(app.kernel.slots.untracked(&SPEECH).mode, Mode::Listening(_)) {
+        app.kernel.slots.get_mut(&SPEECH).mode.step(ModeEvent::Assistive(true));
+    }
     let shown = dock_request(app);
-    if let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
-        && shown.as_ref().map(|(id, _, _)| id) != l.dock.as_ref()
+    let dock_changed = matches!(
+        &app.kernel.slots.untracked(&SPEECH).mode,
+        Mode::Listening(l) if shown.as_ref().map(|(id, _, _)| id) != l.dock.as_ref()
+    );
+    if dock_changed
+        && let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
     {
-        if let Some((_, words, focus)) = &shown {
-            l.queued.push(Say { words: words.clone(), how: LiveRegion::Assertive });
+        if let Some((id, words, focus)) = shown {
+            l.queued.push(Say { words, how: LiveRegion::Assertive });
             if l.in_prompt {
-                tx.focus(focus.clone(), tx.focus_visible());
+                tx.focus(focus, tx.focus_visible());
             }
+            l.dock = Some(id);
+        } else {
+            l.dock = None;
         }
-        l.dock = shown.map(|(id, _, _)| id);
     }
     terminal_output(app, tx);
-    let queued = match &mut app.kernel.slots.get_mut(&SPEECH).mode {
-        Mode::Listening(l) => std::mem::take(&mut l.queued),
-        Mode::Silent => Vec::new(),
+    let has_queued = matches!(
+        &app.kernel.slots.untracked(&SPEECH).mode,
+        Mode::Listening(l) if !l.queued.is_empty()
+    );
+    let queued = if has_queued {
+        match &mut app.kernel.slots.get_mut(&SPEECH).mode {
+            Mode::Listening(l) => std::mem::take(&mut l.queued),
+            Mode::Silent => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     if !queued.is_empty() {
         let how = if queued.iter().any(|s| s.how == LiveRegion::Assertive) { LiveRegion::Assertive } else { LiveRegion::Polite };
@@ -403,8 +428,11 @@ fn poll_inner(app: &mut App, tx: &mut Tx) {
         }
         tx.announce(words, how);
     }
-    if let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode {
-        l.in_prompt = tx.focused().is_none_or(|k| k == "prompt");
+    let in_prompt = tx.focused().is_none_or(|k| k == "prompt");
+    if matches!(&app.kernel.slots.untracked(&SPEECH).mode, Mode::Listening(l) if l.in_prompt != in_prompt)
+        && let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
+    {
+        l.in_prompt = in_prompt;
     }
 }
 
@@ -416,7 +444,9 @@ fn poll_inner(app: &mut App, tx: &mut Tx) {
 fn terminal_output(app: &mut App, tx: &mut Tx) {
     let focused = tx.focused() == Some(crate::terminal::grid::SCREEN_KEY);
     let Some((wk, id)) = app.terminal_focus().filter(|_| focused) else {
-        if let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode {
+        if matches!(&app.kernel.slots.untracked(&SPEECH).mode, Mode::Listening(l) if !matches!(l.terminal, Output::Detached))
+            && let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
+        {
             l.terminal.step(OutputEvent::Blurred);
         }
         return;
@@ -448,8 +478,13 @@ pub fn terminal_key(app: &mut App, wk: &str, id: &str) {
 /// The request the open page's dock shows: its id, what a reader hears, and the key of what
 /// takes focus.
 fn dock_request(app: &App) -> Option<(String, String, String)> {
-    if let Some(Pending::Permission { id, action, resources, .. }) = session_view::dock::permission::asked(app) {
-        return Some((id, permission_words(&action, resources.first().map(String::as_str)), session_view::dock::permission::PERMISSION_FOCUS.to_owned()));
+    if let Some(Pending::Permission { id, session, action, resources, .. }) = session_view::dock::permission::asked(app) {
+        let base = permission_words(&action, resources.first().map(String::as_str));
+        let words = match session_view::dock::permission::origin(app, &session) {
+            Some(who) => format!("{who}: {base}"),
+            None => base,
+        };
+        return Some((id, words, session_view::dock::permission::PERMISSION_FOCUS.to_owned()));
     }
     let form = session_view::dock::question::asking(app)?;
     let field = form.fields.first();
@@ -471,9 +506,13 @@ fn open_root(app: &App) -> Option<String> {
 }
 
 fn hear(app: &App, ty: &str, data: &Value, sid: &str) -> Option<Heard> {
+    if crate::servers::registry::is_hidden(app, crate::servers::runtime::active(app)) {
+        return None;
+    }
     let open = open_root(app).is_some_and(|r| r == sid);
     let session = sid.to_owned();
-    let has_tab = || app.tabs.iter().any(|t| t.id == sid || t.id == app.root_of(sid));
+    let eligible = || app.session_alert_title(sid).is_some();
+    let family_eligible = || app.session_alert_title(sid).is_some() || app.session_alert_title(app.root_of(sid)).is_some();
     Some(match ty {
         "session.execution.started" if open => Heard::Started { session },
         "session.tool.input.started" => {
@@ -488,17 +527,17 @@ fn hear(app: &App, ty: &str, data: &Value, sid: &str) -> Option<Heard> {
         "session.execution.succeeded" if open => Heard::Succeeded { session, reply: first_sentence(app, sid) },
         "session.execution.failed" if open => Heard::Failed { session, error: data["error"]["message"].as_str().or(data["error"].as_str()).map(str::to_owned) },
         "session.execution.interrupted" if open => Heard::Interrupted { session },
-        "session.execution.succeeded" | "session.execution.failed" if has_tab() => {
-            let title = app.session(sid).map(|s| s.title.clone())?;
+        "session.execution.succeeded" | "session.execution.failed" if eligible() => {
+            let title = app.session(sid).filter(|s| s.parent.is_none()).map(|s| s.title.clone())?;
             Heard::Elsewhere { title, failed: ty == "session.execution.failed" }
         }
         // The open page's own requests are said as its dock shows them (`poll`).
-        "permission.asked" if !open && has_tab() => {
+        "permission.asked" if !open && family_eligible() => {
             let target = data["resources"].as_array().and_then(|r| r.first()).and_then(Value::as_str);
             let title = app.session(sid).map(|s| s.title.clone()).unwrap_or_default();
             Heard::AskedElsewhere { words: format!("{title}: {}", permission_words(data["action"].as_str().unwrap_or(""), target)) }
         }
-        "form.created" if !open && has_tab() => {
+        "form.created" if !open && family_eligible() => {
             let title = app.session(sid).map(|s| s.title.clone()).unwrap_or_default();
             Heard::AskedElsewhere { words: opencode_i18n::t!("sidebar.inbox.announce.input", title = title) }
         }

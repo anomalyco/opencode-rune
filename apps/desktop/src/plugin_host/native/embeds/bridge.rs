@@ -9,13 +9,16 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use base64::Engine as _;
-use mlua::{Lua, MultiValue, Value};
+#[cfg(not(target_arch = "wasm32"))]
+use opencode_plugin_runtime::js::json_to_data;
+use opencode_plugin_runtime::js::{
+    Completer, Data, DirectArgs, HostCtx, JsResult, Val, arg_i64, arg_str,
+};
 use opencode_plugin_spec::ColorSpec;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::Tx;
-use rune_luau::{Completer, Data};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::EVAL_TIMEOUT;
@@ -26,7 +29,7 @@ use super::poll::active_mounted_tab_ids;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{caller_identity, defer_to_owner};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::plugin_host::services::{json_to_data, with_app};
+use crate::plugin_host::services::with_app;
 use crate::App;
 
 /// Maximum CSS bytes for a single `InsertCss` or `opts.css` stylesheet (256 KiB).
@@ -58,25 +61,14 @@ const MAX_CAPTURE_PIXEL_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MSG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Resolves an embed's optional `ColorSpec` into a `rune::Color` for the active color scheme.
+/// Resolves an embed's optional `ColorSpec` into a linear `rune::Color` for the active color scheme.
 pub fn resolve_bg_color(spec: ColorSpec, dark: bool) -> rune::Color {
     match spec {
         ColorSpec::Token(tok) => {
             crate::plugin_host::vm::palette(tok.as_str(), dark).unwrap_or_else(|| crate::palette::pal(dark).bg_base)
         }
-        ColorSpec::Rgba([r, g, b, a]) => rune::Color {
-            r: f32::from(r) / 255.0,
-            g: f32::from(g) / 255.0,
-            b: f32::from(b) / 255.0,
-            a: f32::from(a) / 255.0,
-        },
+        ColorSpec::Rgba(rgba) => opencode_plugin_runtime::theme::srgb_rgba8(rgba),
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn color_to_css(c: rune::Color) -> String {
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b), byte(c.a))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,7 +106,7 @@ pub fn dispatch_remove_css(app: &mut App, tab_id: u64, css_key: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_background_color(app: &mut App, tab_id: u64, color: ColorSpec) {
     let dark = app.plugins.dark.get();
-    let css = color_to_css(resolve_bg_color(color, dark));
+    let css = resolve_bg_color(color, dark).hex();
     let Ok(css_js) = serde_json::to_string(&css) else { return };
     let expr = format!(
         "(() => {{            const bg = {css_js};            if (document.documentElement && !document.documentElement.style.backgroundColor) {{                document.documentElement.style.backgroundColor = bg;            }}            return true;        }})()"
@@ -175,13 +167,13 @@ const BRIDGE_DRAIN_JS: &str = "(() => {    if (!window.__opencodeBridge) {      
 /// Polls the in-page message bridge ONLY for mounted `Ready` embeds whose owning plugin VM has
 /// subscribed to `Embeds.Message`. Zero timers or CDP traffic when unused.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn poll_message_bridges(app: &mut App, now: Instant, tx: &mut Tx) {
+pub fn poll_message_bridges(app: &mut App, now: Instant) -> Option<Instant> {
     if !app.workspace_panes.browser.host.has_live_sidecar() {
-        return;
+        return None;
     }
     let mounted = active_mounted_tab_ids(app);
     if mounted.is_empty() {
-        return;
+        return None;
     }
     let mut due: Vec<(String, u64)> = Vec::new();
     let mut next_wake: Option<Instant> = None;
@@ -235,9 +227,7 @@ pub fn poll_message_bridges(app: &mut App, now: Instant, tx: &mut Tx) {
             next_wake = Some(next_wake.map_or(next_at, |cur| cur.min(next_at)));
         }
     }
-    if let Some(when) = next_wake {
-        tx.wake_after(when.saturating_duration_since(now).max(Duration::from_millis(25)));
-    }
+    next_wake
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -285,12 +275,66 @@ pub fn decode_drained_messages(reply: Result<serde_json::Value, serde_json::Valu
     out
 }
 
+const EMBED_MESSAGE_PROXY_JS: &str = r#"
+return (function(sig, delta) {
+  return {
+    Connect(fn) {
+      const conn = sig.Connect(fn);
+      delta(1);
+      let alive = true;
+      return {
+        get Connected() { return alive && conn.Connected; },
+        Disconnect() {
+          if (alive) {
+            alive = false;
+            delta(-1);
+            conn.Disconnect();
+          }
+        },
+      };
+    },
+    Once(fn) {
+      let alive = true;
+      const conn = sig.Once(function(...args) {
+        if (alive) {
+          alive = false;
+          delta(-1);
+        }
+        return fn(...args);
+      });
+      delta(1);
+      return {
+        get Connected() { return alive && conn.Connected; },
+        Disconnect() {
+          if (alive) {
+            alive = false;
+            delta(-1);
+            conn.Disconnect();
+          }
+        },
+      };
+    },
+    Wait() {
+      delta(1);
+      return sig.Wait().then(
+        function(v) { delta(-1); return v; },
+        function(e) { delta(-1); throw e; }
+      );
+    },
+  };
+});
+"#;
+
 /// Builds the tracked `Embeds.Message` signal proxy so the host polls the JS bridge ONLY
 /// while at least one listener is actively connected to this VM's `Embeds.Message` signal.
-pub fn build_message_signal(lua: &Lua, vmx: &std::rc::Rc<crate::plugin_host::vm::Vmx>) -> mlua::Result<Value> {
+pub fn build_message_signal(
+    ctx: &mut HostCtx<'_>,
+    vmx: &std::rc::Rc<crate::plugin_host::vm::Vmx>,
+) -> JsResult<Val> {
     let p_track = vmx.half.id.clone();
     let vm_track = vmx.vm.clone();
-    let on_msg_delta = lua.create_function(move |_, delta: i64| {
+    let on_msg_delta = ctx.new_local_fn("Embeds.Message.delta", move |ctx, args| {
+        let delta = arg_i64(args, 0).map_err(|e| e.to_val(ctx))?;
         let vm = vm_track.get();
         if vm != 0 {
             crate::plugin_host::cx::with_app(|app| {
@@ -308,67 +352,28 @@ pub fn build_message_signal(lua: &Lua, vmx: &std::rc::Rc<crate::plugin_host::vm:
                 }
             });
         }
-        Ok(())
-    })?;
-    let raw_msg_sig = crate::plugin_host::services::signal(lua, vmx, "Embeds.Message")?;
-    opencode_plugin_runtime::chunk::load(
-        lua,
-        "local sig, delta = ...
-        local proxy = {}
-        function proxy:Connect(fn)
-            local conn = sig:Connect(fn)
-            delta(1)
-            local alive = true
-            return {
-                Disconnect = function()
-                    if alive then
-                        alive = false
-                        delta(-1)
-                        conn:Disconnect()
-                    end
-                end,
-            }
-        end
-        function proxy:Once(fn)
-            local alive = true
-            local conn = sig:Once(function(...)
-                if alive then
-                    alive = false
-                    delta(-1)
-                end
-                fn(...)
-            end)
-            delta(1)
-            return {
-                Disconnect = function()
-                    if alive then
-                        alive = false
-                        delta(-1)
-                        conn:Disconnect()
-                    end
-                end,
-            }
-        end
-        function proxy:Wait()
-            delta(1)
-            local a, b = sig:Wait()
-            delta(-1)
-            return a, b
-        end
-        return proxy",
+        Ok(Val::UNDEFINED)
+    });
+    let raw_msg_sig = crate::plugin_host::services::signal(ctx, vmx, "Embeds.Message")?;
+    opencode_plugin_runtime::chunk::eval_call(
+        ctx,
+        "=Embeds.Message",
+        EMBED_MESSAGE_PROXY_JS,
+        &[raw_msg_sig, on_msg_delta],
     )
-    .set_name("=Embeds.Message")
-    .call((raw_msg_sig, on_msg_delta))
 }
 
 /// Drains all inbound `Embeds.Message` payloads queued for delivery to plugin VMs.
 pub fn take_messages(app: &mut App) -> Vec<(std::rc::Rc<str>, Option<u64>, String, Data)> {
+    if app.kernel.slots.untracked(&super::machine::EMBEDS).inbound_messages.is_empty() {
+        return Vec::new();
+    }
     std::mem::take(&mut app.kernel.slots.get_mut(&super::machine::EMBEDS).inbound_messages)
 }
 
-/// Async handler for `Embeds:CaptureAsync(id) -> ImageId?`.
-pub fn capture_async(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
-    let (embed_id,): (String,) = mlua::FromLuaMulti::from_lua_multi(a, lua)?;
+/// Async handler for `Embeds.CaptureAsync(id) -> ImageId?`.
+pub fn capture_async(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
+    let embed_id = arg_str(ctx, args, 0)?;
     #[cfg(target_arch = "wasm32")]
     {
         let _ = embed_id;
@@ -377,8 +382,8 @@ pub fn capture_async(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let (plugin_id, vm_id) = caller_identity(lua)?;
-        with_app("Embeds:CaptureAsync", |app| {
+        let (plugin_id, vm_id) = caller_identity(ctx)?;
+        with_app("Embeds.CaptureAsync", |app| {
             defer_to_owner(app, move |s: &mut App, _: &mut Tx| {
                 let tab_id = {
                     let embeds = s.kernel.slots.get(&EMBEDS);
@@ -424,6 +429,28 @@ pub fn capture_async(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<
     }
 }
 
+/// Ensures a `CaptureAsync` completer resolves to `Nil` if the worker or callback drops early.
+#[cfg(not(target_arch = "wasm32"))]
+struct CaptureCompleter(Option<Completer>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CaptureCompleter {
+    fn complete(mut self, value: Data) {
+        if let Some(done) = self.0.take() {
+            done.complete(value);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CaptureCompleter {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done.complete(Data::Nil);
+        }
+    }
+}
+
 /// Finishes an in-flight `Embeds:CaptureAsync` CDP screenshot reply, validating liveness and
 /// decoded pixel bounds before storing in the plugin's `Images` store.
 #[cfg(not(target_arch = "wasm32"))]
@@ -443,11 +470,11 @@ pub fn finish_capture(
         done.complete(Data::Nil);
         return;
     }
-    let Ok(val) = reply else {
+    let Ok(mut val) = reply else {
         done.complete(Data::Nil);
         return;
     };
-    let Some(b64) = val.get("data").and_then(serde_json::Value::as_str) else {
+    let Some(serde_json::Value::String(b64)) = val.as_object_mut().and_then(|m| m.remove("data")) else {
         done.complete(Data::Nil);
         return;
     };
@@ -455,20 +482,30 @@ pub fn finish_capture(
         done.complete(Data::Nil);
         return;
     }
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
-        done.complete(Data::Nil);
-        return;
-    };
-    if bytes.is_empty() || bytes.len() > MAX_CAPTURE_DECODED_BYTES || !has_valid_png_dimensions(&bytes) {
-        done.complete(Data::Nil);
-        return;
-    }
-    let img_id = app.plugins.shared.images.borrow_mut().add_with_vm(plugin_id, vm_id, &bytes, 0, 0);
-    if img_id != 0 {
-        done.complete(Data::Integer(i64::from(img_id)));
-    } else {
-        done.complete(Data::Nil);
-    }
+    let plugin_id = plugin_id.to_string();
+    let deliver = app.deliverer();
+    let mut done = CaptureCompleter(Some(done));
+    crate::plugin_host::tasks::run(move || {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
+            return;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_CAPTURE_DECODED_BYTES || !has_valid_png_dimensions(&bytes) {
+            return;
+        }
+        let handoff = CaptureCompleter(done.0.take());
+        deliver(Box::new(move |app: &mut App, _tx: &mut Tx| {
+            let live = app.plugins.list.iter().any(|pl| {
+                &*pl.half.id == plugin_id.as_str()
+                    && pl.running()
+                    && pl.script().and_then(|sc| sc.vm_id()) == vm_id
+            });
+            if !live {
+                return;
+            }
+            let img_id = app.plugins.shared.images.borrow_mut().add_with_vm(&plugin_id, vm_id, &bytes, 0, 0);
+            handoff.complete(if img_id != 0 { Data::Integer(i64::from(img_id)) } else { Data::Nil });
+        }));
+    });
 }
 
 /// Inspects a PNG IHDR header to ensure dimensions stay within atlas and pixel-byte caps.

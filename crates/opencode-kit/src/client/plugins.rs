@@ -44,12 +44,14 @@ impl<T> PluginEndpoint<T> {
 
 /// Whether `err` means the server does not expose this plugin/extension route.
 ///
-/// A `404` tagged `PluginNotFoundError` comes from a server that DOES support the plugin API, so
-/// it stays a typed error rather than disabling controls. Captive portals, `401` sign-outs, and
-/// transport errors also remain typed errors.
+/// A `404` tagged `PluginNotFoundError` or `LocationNotFoundError` comes from a server that DOES
+/// support the plugin API, so it stays a typed error rather than disabling controls. Captive
+/// portals, `401` sign-outs, and transport errors also remain typed errors.
 pub fn is_plugin_endpoint_unsupported(err: &WireError) -> bool {
     match &err.kind {
-        WireKind::Status { status: 404, tag, .. } => tag.as_deref() != Some("PluginNotFoundError"),
+        WireKind::Status { status: 404, tag, .. } => {
+            !matches!(tag.as_deref(), Some("PluginNotFoundError" | "LocationNotFoundError"))
+        }
         WireKind::Status { status: 405 | 501, .. } => true,
         _ => false,
     }
@@ -118,11 +120,41 @@ impl Server {
     }
 
     /// Resolved UI feature flags for `directory` (`GET /api/experimental/flag`,
-    /// `packages/protocol/src/groups/flag.ts`, `opencode#66509`). Flags not listed are off.
-    pub fn flags(&self, directory: Option<&str>) -> Result<std::collections::BTreeMap<String, bool>, WireError> {
+    /// `packages/protocol/src/groups/flag.ts`, `packages/client/src/solid/data.ts:244-252`).
+    /// Distinguishes an older server without the endpoint (404/405/501 without
+    /// `LocationNotFoundError` -> `Unsupported`) from transient/location/malformed errors
+    /// (`Failed`), and preserves the canonical `location.directory` returned by the server.
+    pub fn flags(&self, directory: Option<&str>) -> super::FlagsOutcome {
         let path = format!("/api/experimental/flag{}", location_query(directory));
-        let v = self.get(&path)?;
-        let obj = v.get("data").and_then(Value::as_object).or_else(|| v.as_object());
-        Ok(obj.into_iter().flatten().filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b))).collect())
+        match self.get(&path) {
+            Ok(v) => {
+                let canonical = v
+                    .get("location")
+                    .and_then(|l| l.get("directory"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let Some(obj) = v.get("data").and_then(Value::as_object) else {
+                    return super::FlagsOutcome::Failed;
+                };
+                let flags = obj
+                    .iter()
+                    .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+                    .collect();
+                super::FlagsOutcome::Loaded { canonical, flags }
+            }
+            Err(err) => match err.kind {
+                crate::wire_error::WireKind::Status { status: 404, ref tag, .. }
+                    if tag.as_deref() != Some("LocationNotFoundError") =>
+                {
+                    super::FlagsOutcome::Unsupported
+                }
+                crate::wire_error::WireKind::Status { status: 405 | 501, .. }
+                | crate::wire_error::WireKind::NotOpenCode { status: 404 | 405 | 501, .. } => {
+                    super::FlagsOutcome::Unsupported
+                }
+                _ => super::FlagsOutcome::Failed,
+            },
+        }
     }
 }

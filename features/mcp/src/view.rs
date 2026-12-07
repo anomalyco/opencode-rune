@@ -88,7 +88,7 @@ pub fn dialog<H: McpHost + 'static>(s: &H, p: &Pal, win: [f32; 2], hover_none: b
         _ => list(s, p, open, win[0] < 640.0 || hover_none),
     };
     let (card, top) = build_dialog_card(p, win, body);
-    let card = card.modal(true, |s: &mut H| crate::close_dialog(s, &mut Tx::default()));
+    let card = card.modal_tx(true, |s: &mut H, tx| { crate::close_dialog(s, tx); tx.animated(); });
     ui::modal("mcp", p, card, Some(top))
 }
 
@@ -155,7 +155,7 @@ pub fn trailing<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, m: &McpServer) 
 fn detail<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, name: &str, error: &str, copied: bool) -> El {
     let busy = crate::detail_busy(s, dir, name);
     let back = back_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| crate::close_detail_from_ui(s, tx));
-    let close = close_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| crate::close_dialog(s, tx));
+    let close = close_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| { crate::close_dialog(s, tx); tx.animated(); });
     let details = opencode_i18n::t!("dialog.mcp.error.details", name = name, error = error);
     let (d1, n1, d2, n2) = (dir.to_owned(), name.to_owned(), dir.to_owned(), name.to_owned());
     let error_text = error.to_owned();
@@ -174,7 +174,7 @@ fn detail<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, name: &str, error: &s
         .disabled(busy)
         .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &d2, &n2, true, tx))
         .build(kit(p));
-    build_detail_layout(p, name, error, DetailButtons { back, close, copy_btn, disable_btn, retry_btn })
+    build_detail_layout::<H>(p, name, error, DetailButtons { back, close, copy_btn, disable_btn, retry_btn })
 }
 
 struct DetailButtons {
@@ -188,16 +188,13 @@ struct DetailButtons {
 /// `<Dialog size="large" fit>` (`providers/connect/mcp-dialog.tsx`).
 fn build_dialog_card(p: &Pal, win: [f32; 2], body: El) -> (El, f32) {
     let size = DialogSize::Large;
-    let card = ui::overlay(p, col())
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
         .key("mcp-dialog")
         .role("dialog")
         .label_static(opencode_i18n::t!("dialog.mcp.title"))
         .w(size.width(win[0]))
         .max_h(size.height(win[1]))
-        .radius(12.0)
-        .fill(p.bg_base)
         .clip_soft(0.0)
-        .transition(Transition::none())
         .motion(Spring::NONE)
         .child(body);
     (card, size.top(win[1]))
@@ -211,7 +208,7 @@ fn search_input_shell(edit: &rune::TextEdit, p: &Pal) -> El {
         .shrink()
         .min_w(0.0)
         .color(p.text)
-        .placeholder(opencode_i18n::t!("dialog.mcp.search.placeholder"), p.text.alpha(p.text.a * 0.5))
+        .placeholder(opencode_i18n::t!("dialog.mcp.search.placeholder"), p.faint)
         .caret(p.text, p.selection)
         .selection_style(p.field_selection)
         .label_static(opencode_i18n::t!("dialog.mcp.search.placeholder"))
@@ -319,7 +316,7 @@ fn close_button_shell(p: &Pal) -> El {
         .child(icon(&DIALOG_CLOSE, 16.0).color(p.icon_muted))
 }
 
-fn build_detail_layout(p: &Pal, name: &str, error: &str, buttons: DetailButtons) -> El {
+fn build_detail_layout<H: 'static>(p: &Pal, name: &str, error: &str, buttons: DetailButtons) -> El {
     let header = row()
         .key("mcp-error-header")
         .w_full()
@@ -346,23 +343,35 @@ fn build_detail_layout(p: &Pal, name: &str, error: &str, buttons: DetailButtons)
     col()
         .key("mcp-error")
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .child(header)
         .child(
             col()
                 .key("mcp-error-details")
                 .w_full()
+                .shrink()
+                .min_h(0.0)
                 .px(16.0)
                 .pb(16.0)
                 .gap(12.0)
-                .child(
+                .child(scroller("mcp-error-scroll").build::<H>(
+                    p,
+                    // A long server stack stays in its block, so Copy / Disable / Retry never leave the card.
+                    col()
+                        .w_full()
+                        .max_h(240.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .radius(6.0)
+                        .fill(p.layer3)
+                        .clip_rounded(6.0),
                     col()
                         .w_full()
                         .py(8.0)
                         .px(12.0)
-                        .radius(6.0)
-                        .fill(p.layer3)
                         .child(text(error.to_owned()).font(ERROR).color(p.text).wrap_anywhere().selectable(true).selection_style(p.field_selection)),
-                )
+                ))
                 .child(actions),
         )
 }

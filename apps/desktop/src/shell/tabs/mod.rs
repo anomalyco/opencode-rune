@@ -12,10 +12,13 @@ pub mod auto_groups;
 pub mod badges;
 pub mod groups;
 pub mod hints;
+pub(crate) mod navigation;
 pub mod navigation_switch;
 pub mod pins;
 pub mod recently_closed;
 pub mod sections;
+pub mod snooze;
+pub mod strip_motion;
 
 use opencode_servers::tabs as doc;
 use opencode_kit::servers::{ServerKey, TabKey};
@@ -87,6 +90,14 @@ impl Tab {
         }
     }
 
+    /// Zero-allocation equivalent of `self.uid() == key`.
+    pub fn uid_eq(&self, key: &str) -> bool {
+        match self.kind {
+            TabKind::Session => session_uid_eq(&self.server, &self.id, key),
+            TabKind::Draft => self.id == key,
+        }
+    }
+
     /// Its identity in the window's file (`tabKey`).
     pub fn key(&self) -> TabKey {
         match self.kind {
@@ -129,16 +140,53 @@ pub fn session_uid(server: &ServerKey, id: &str) -> String {
     if server.is_sidecar() { id.to_owned() } else { format!("{id}~{:08x}", fnv(server.as_str())) }
 }
 
+/// Zero-allocation equivalent of `session_uid(server, id) == uid`.
+pub fn session_uid_eq(server: &ServerKey, id: &str, uid: &str) -> bool {
+    if server.is_sidecar() {
+        id == uid
+    } else {
+        let Some(hex) = uid.strip_prefix(id).and_then(|s| s.strip_prefix('~')) else {
+            return false;
+        };
+        hex.len() == 8
+            && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && u32::from_str_radix(hex, 16) == Ok(fnv(server.as_str()))
+    }
+}
+
 /// FNV-1a: the same mark for a server on every run (element keys stay put across launches).
 fn fnv(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
+/// Single-line title for an unsent draft: the first non-empty line with internal whitespace
+/// collapsed to single spaces, or "New session" when blank.
+///
+/// Matches official `packages/app/src/shell/navigation/source.ts:146` and
+/// `packages/app/src/shell/titlebar/inbox.tsx:436` (`draftText(...).split("\n")[0]`), while also
+/// splitting on `\r` and Unicode line/paragraph separators so multi-line drafts never wrap inside
+/// a fixed-height sidebar row.
+pub fn draft_title(raw: Option<&str>) -> String {
+    raw.and_then(|text| {
+        text.split(opencode_ui::style::is_line_break).find_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then(|| opencode_ui::style::collapse_inline_whitespace(trimmed))
+        })
+    })
+    .unwrap_or_else(|| opencode_i18n::t!("command.session.new").to_owned())
+}
+
 /// A tab's label: drafts, sessions still starting and untitled sessions all read "Session", as
-/// a missing or timestamped fallback title does (`sessionTabTitle`).
+/// a missing or timestamped fallback title does (`sessionTabTitle`). Any embedded line breaks or
+/// non-space whitespace are collapsed to single spaces so sidebar rows stay single-line.
 pub fn tab_title(title: &str) -> String {
-    let fallback = ["New session - ", "Child session - "].iter().any(|p| title.strip_prefix(p).is_some_and(is_iso_stamp));
-    if title.is_empty() || fallback { opencode_i18n::t!("session.tab.session").into() } else { title.to_owned() }
+    let trimmed = title.trim();
+    let fallback = ["New session - ", "Child session - "].iter().any(|p| trimmed.strip_prefix(p).is_some_and(is_iso_stamp));
+    if trimmed.is_empty() || fallback {
+        opencode_i18n::t!("session.tab.session").into()
+    } else {
+        opencode_ui::style::single_line_title(trimmed, opencode_i18n::t!("session.tab.session")).into_owned()
+    }
 }
 
 /// `2026-07-11T09:20:00.000Z`, as JavaScript's `toISOString` writes it.
@@ -234,21 +282,35 @@ impl Closed {
     /// Takes the newest closed tab that isn't open again (or `target`'s), dropping stale ones
     /// passed on the way (`takeClosedTab`).
     pub fn take(&mut self, open: &[Tab], target: Option<&str>) -> Option<ClosedTab> {
-        let taken = self.take_entry(open, target)?;
+        self.take_skip(open, target, |_| false)
+    }
+
+    /// `take`, skipping entries matched by `skip` (e.g. tabs on hidden servers) while leaving
+    /// skipped entries in place so unhiding restores them (`packages/app/src/shell/tabs/closed.ts`,
+    /// `opencode#67520`).
+    pub fn take_skip(&mut self, open: &[Tab], target: Option<&str>, skip: impl Fn(&ClosedTab) -> bool) -> Option<ClosedTab> {
+        let taken = self.take_entry(open, target, skip)?;
         self.1.retain(|(id, _)| *id != taken.tab.id);
         Some(taken)
     }
 
-    fn take_entry(&mut self, open: &[Tab], target: Option<&str>) -> Option<ClosedTab> {
+    fn take_entry(&mut self, open: &[Tab], target: Option<&str>, skip: impl Fn(&ClosedTab) -> bool) -> Option<ClosedTab> {
         let is_open = |e: &ClosedTab| open.iter().any(|t| t.kind == e.tab.kind && t.is(&e.tab.server, &e.tab.id));
         if let Some(id) = target {
             let at = self.0.iter().rposition(|e| e.tab.id == id)?;
             return (!is_open(&self.0[at])).then(|| self.0.remove(at));
         }
-        while let Some(e) = self.0.pop() {
-            if !is_open(&e) {
-                return Some(e);
+        let mut i = self.0.len();
+        while i > 0 {
+            i -= 1;
+            if is_open(&self.0[i]) {
+                self.0.remove(i);
+                continue;
             }
+            if skip(&self.0[i]) {
+                continue;
+            }
+            return Some(self.0.remove(i));
         }
         None
     }

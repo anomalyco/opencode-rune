@@ -156,10 +156,7 @@ fn glyph_button(s: &App, p: &Pal) -> El {
         .hover_motion(crate::view::INSTANT, crate::view::INSTANT)
         // Desktop remembers the focused field and puts it back for the Edit items.
         .keeps_text_selection()
-        .menu_button(KEY, |s: &mut App, tx: &mut Tx| {
-            tx.instant();
-            open_menu(s, tx);
-        })
+        .menu_button(KEY, open_menu)
         .child(icon(&ic::MENU, 16.0).color(if open { p.icon } else { p.icon_muted }))
 }
 
@@ -193,7 +190,7 @@ fn menu(s: &App) -> Menu {
                 && let Ok(kb) = bind.parse::<rune::Keybind>()
                 && let Some(chord) = kb.chords().first().copied()
             {
-                item = item.shortcut(crate::keymap::label(chord));
+                item = item.keycaps(crate::keymap::caps(chord)).shortcut(crate::keymap::label(chord));
             }
             item
         };
@@ -218,7 +215,7 @@ fn menu(s: &App) -> Menu {
             match row {
                 None => sub = sub.separator(),
                 Some((row_title, act, keys)) => {
-                    sub = sub.item(Item::new(id(m, r), opencode_i18n::I18N.text(*row_title)).shortcut(label(*keys)).enabled(enabled(s, *act)));
+                    sub = sub.item(Item::new(id(m, r), opencode_i18n::I18N.text(*row_title)).keycaps(caps(*keys)).shortcut(label(*keys)).enabled(enabled(s, *act)));
                     let slug = act_slug(*act);
                     for (idx, entry) in theirs.iter().enumerate() {
                         if !placed[idx]
@@ -303,6 +300,15 @@ fn label(keys: Keys) -> String {
         Keys::Command(bind) => bind.label(),
         Keys::Plugin(bind) => bind.label(),
         Keys::Fixed(keys) => keys.to_owned(),
+    }
+}
+
+fn caps(keys: Keys) -> Vec<String> {
+    match keys {
+        Keys::None => Vec::new(),
+        Keys::Command(bind) => bind.keycaps(),
+        Keys::Plugin(bind) => bind.keycaps(),
+        Keys::Fixed(keys) => opencode_ui::keycap::split_label(keys),
     }
 }
 

@@ -10,6 +10,7 @@
 pub mod catalog;
 pub mod dialog;
 pub mod form;
+mod list_intern;
 pub mod machine;
 pub mod picker_reads;
 pub mod run;
@@ -24,9 +25,11 @@ use rune::machine::Effects;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
 use opencode_kit::model::Model;
+use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
-    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, provider_infos, seed_catalogs, sync_catalogs,
+    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, invalidate_catalogs,
+    on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
 };
 pub use picker_reads::{PickerList, PickerRead, PickerReads};
 pub use run::{ConnectJob, ConnectReply, ConnectRequest, apply_reply, execute_request};
@@ -54,6 +57,8 @@ pub enum AuthHost {
 
 /// The open dialog and what its inputs hold.
 pub struct Open {
+    /// Server this dialog was opened against; parked-server updates ignore it.
+    pub server: ServerKey,
     pub dialog: Dialog,
     /// Where the credential is stored, not whether this endpoint shares a filesystem.
     pub auth_host: AuthHost,
@@ -295,6 +300,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn catalogs(&self) -> &Catalogs;
     fn catalogs_mut(&mut self) -> &mut Catalogs;
 
+    /// Active server key that catalog caches belong to.
+    fn server_key(&self) -> ServerKey {
+        ServerKey::sidecar()
+    }
+
     /// Folder for a composer-launched sign-in (the active session's or draft's directory).
     fn active_directory(&self) -> String;
     /// Active composer directory for per-location `/api/agent` reads (`None` off a composer page,
@@ -354,11 +364,26 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     fn load_models(&mut self, list: &Value);
     /// Updates the host's picker agents list from `/api/agent`.
     fn load_agents(&mut self, list: &Value);
+    /// Applies `list`'s payload keyed by its globally unique non-zero `content_id`, letting hosts
+    /// swap pre-parsed slices from an LRU cache without re-parsing JSON.
+    fn apply_picker_list(&mut self, list: PickerList, content_id: u64, value: &Value) {
+        let _ = content_id;
+        match list {
+            PickerList::Providers => self.load_providers(value),
+            PickerList::Config => self.load_config(value),
+            PickerList::Models => self.load_models(value),
+            PickerList::Agents => self.load_agents(value),
+            PickerList::Integrations => {}
+        }
+    }
+    /// Finalizes a batch of [`Self::apply_picker_list`] calls (e.g. syncing `Model::group` once
+    /// after `Providers` and `Models` swap together).
+    fn finish_picker_batch(&mut self) {}
     /// Marks newly unlocked model keys visible in model preferences.
     fn reveal_models(&mut self, keys: &[String]);
     /// Applies the model picked on the final Models step (into `scope`, or starts a new session
     /// when `scope` is `None`).
-    fn apply_connected_model(&mut self, key: &str, scope: Option<&str>, tx: &mut Tx);
+    fn apply_connected_model(&mut self, key: &str, variant: Option<&str>, scope: Option<&str>, tx: &mut Tx);
     /// Notified after catalog/model data changes (optional hook for host picker/UI refreshes).
     fn on_models_changed(&mut self, tx: &mut Tx) {
         let _ = tx;
@@ -409,14 +434,26 @@ pub(crate) fn apply_modal(host: &mut dyn ConnectHost, event: ModalEvent, tx: &mu
 /// Opens the dialog on its list, or on `provider`'s sign-in. From Settings it signs in at the
 /// server's default location; from the composer, in the composer's folder.
 pub fn open(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: bool, tx: &mut Tx) {
+    open_with(host, provider, from_settings, false, tx);
+}
+
+/// Opens the dialog directly on `provider`'s accounts step when it has any, as picking it from
+/// the provider list does (`DialogConnectProvider` `accounts: true`, `opencode#66848`).
+pub fn open_accounts(host: &mut dyn ConnectHost, provider: &str, from_settings: bool, tx: &mut Tx) {
+    open_with(host, Some(provider), from_settings, true, tx);
+}
+
+fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: bool, accounts_step: bool, tx: &mut Tx) {
     tx.instant();
     host.before_dialog_open();
+    let server = host.server_key();
     let dir = (!from_settings).then(|| host.active_directory()).filter(|d| !d.is_empty());
     let scope = (!from_settings).then(|| host.picker_scope());
     let auth_host = host.auth_host();
     apply_modal(
         host,
         ModalEvent::OpenDialog(Box::new(Open {
+            server,
             dialog: Dialog::default(),
             auth_host,
             dir: dir.clone(),
@@ -434,8 +471,15 @@ pub fn open(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: b
     catalog::sync_catalogs(host, dir);
     if let Some(id) = provider {
         let accounts = accounts_of(host, id);
-        connect_event(host, Event::Selected { provider: id.to_owned(), from_picker: false, accounts }, tx);
+        connect_event(host, Event::Selected { provider: id.to_owned(), from_picker: accounts_step, accounts }, tx);
     }
+}
+
+/// Activates a stored credential directly from outside the Connect dialog (for example, the
+/// model picker's OpenCode account menu, `opencode#66848`), showing the switched toast and
+/// refreshing catalogs and models for the active composer directory.
+pub fn activate_account(host: &mut dyn ConnectHost, provider_name: &str, account_id: &str, account_label: &str) {
+    run::activate_account(host, provider_name, account_id, account_label);
 }
 
 /// Closes the Connect dialog, notifies `OverlayStack`, and opens the ChatGPT plan welcome when
@@ -465,9 +509,10 @@ pub fn preview_step(host: &mut dyn ConnectHost, provider: &str, step: Step) {
     }
 }
 
-/// The folder the currently open Connect dialog targets, if any.
+/// The folder the currently open Connect dialog targets on the active server, if any.
 pub fn connect_dir(host: &dyn ConnectHost) -> Option<&str> {
-    host.connect().dialog().and_then(|o| o.dir.as_deref())
+    let server = host.server_key();
+    host.connect().dialog().filter(|o| o.server == server).and_then(|o| o.dir.as_deref())
 }
 
 /// The integration's accounts as the server lists them, the active one first.
@@ -524,9 +569,11 @@ fn fresh_inputs(host: &mut dyn ConnectHost) {
 
 /// The catalogs changed: the dialog follows the accounts and Claude Agent's login.
 pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
+    let server = host.server_key();
     let Some((id, claude)) = host
         .connect()
         .dialog()
+        .filter(|o| o.server == server)
         .and_then(|o| o.dialog.provider.as_ref())
         .map(|p| (p.id.clone(), matches!(p.step, Step::Claude { .. })))
     else {

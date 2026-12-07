@@ -94,6 +94,10 @@ impl SendFailedHost for App {
         *self.route == Route::here(session.to_owned())
     }
 
+    fn is_session_starting(&self, session: &str) -> bool {
+        self.queue.starts.has(session)
+    }
+
     fn composer(&self) -> &TextEdit {
         &self.composer
     }
@@ -165,6 +169,10 @@ impl SendFailedHost for App {
 
     fn on_send_result(&mut self, id: &str, result: SendResult) {
         crate::quote::send_result(self, id, result);
+    }
+
+    fn is_session_busy(&self, session: &str) -> bool {
+        self.busy(session)
     }
 
     fn is_queue_busy(&self, session: &str) -> bool {

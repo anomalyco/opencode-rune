@@ -1,24 +1,30 @@
-//! The table drawn: keycap chips for a command.
+//! Keycap chip helpers backed by [`crate::keycap`] (Compact Square).
 
-use rune::{El, TextStyle, row, text};
+use rune::{El, TextStyle};
+
+use crate::keycap::{self, LABEL_MD, Size, Tone};
 use crate::palette::Pal;
 
 use super::Bind;
 
-/// `keybind-v2-label`: 11px, 530, line-height 1, 0.05px tracking, tabular figures (`keybind.css:55-75`).
-pub const LABEL: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05).features("\"tnum\", \"lnum\"");
+/// Default label style (`11 pt`, `530`, tabular/lining figures).
+pub const LABEL: TextStyle = LABEL_MD;
 
-/// A command's chord as keycap chips (Desktop's `Keybind`, whose labels are uppercase: CTRL
-/// SHIFT T off macOS, ⇧ ⌘ T on it). Empty when the command has no chord here.
+/// A command's chord as Compact Square keycap chips. Empty when unbound on this platform.
 pub fn keycaps(p: &Pal, bind: Bind) -> El {
     chips(p, bind.keycaps())
 }
 
-/// Desktop's neutral `Keybind` (`keybind.css`): 2px apart, each key 14px tall and at least 14px
-/// wide with 4px sides, 2px corners on `bg-layer-03`, its label uppercase in `text-muted`.
+/// Neutral resting Compact Square keycap chips (`Size::Md`, `Tone::Row`).
 pub fn chips(p: &Pal, caps: Vec<String>) -> El {
-    // A chord reads left to right in any window: Ctrl Shift P, never P Shift Ctrl.
-    caps.iter().fold(row().key("keys").dir(rune::Direction::Ltr).gap(2.0).center_y(), |r, c| {
-        r.child(row().h(14.0).min_w(14.0).px(4.0).center().radius(2.0).fill(p.layer3).child(text(c.to_uppercase()).font(LABEL).color(p.muted)))
-    })
+    keycap::chord(p, caps, Size::Md, Tone::Row)
+}
+
+/// Compact Square keycap chips at a specific [`Size`] and [`Tone`].
+pub fn chips_with<I, S>(p: &Pal, caps: I, size: Size, tone: Tone) -> El
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    keycap::chord(p, caps, size, tone)
 }

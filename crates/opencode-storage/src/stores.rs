@@ -125,8 +125,9 @@ impl DocumentStore<'_> {
     }
 
     /// [`DocumentStore::set`] for a draft the journal recorded at revision `rev`
-    /// ([`crate::journal::record`]): the database keeps the revision with it.
-    pub fn set_rev(&self, key: &str, value: Option<String>, rev: u64) {
+    /// ([`crate::journal::record`]): the database keeps the revision with it. Returns `true` when
+    /// the document changed and a write was queued.
+    pub fn set_rev(&self, key: &str, value: Option<String>, rev: u64) -> bool {
         {
             let cache = self.storage.cache();
             let same = match (cache.docs.get(key), &value) {
@@ -135,7 +136,7 @@ impl DocumentStore<'_> {
                 _ => false,
             };
             if same {
-                return;
+                return false;
             }
         }
         let value: Option<Arc<str>> = value.map(Into::into);
@@ -154,6 +155,7 @@ impl DocumentStore<'_> {
             #[cfg(not(target_arch = "wasm32"))]
             rev,
         });
+        true
     }
 
     /// The keys stored under `prefix` (what's in memory and what waits on disk).
@@ -200,11 +202,13 @@ impl WindowStore<'_> {
     }
 
     /// Records the frame (coalesced for 250 ms). Call it when a move or resize settles and on close.
-    pub fn set_frame(&self, id: &str, frame: WindowFrame) {
+    /// Returns `true` when the frame changed and a write was queued.
+    pub fn set_frame(&self, id: &str, frame: WindowFrame) -> bool {
         if self.storage.cache().windows.insert(id.to_owned(), frame) == Some(frame) {
-            return;
+            return false;
         }
         self.storage.send(Cmd::Window { id: id.to_owned(), frame: Some(frame) });
+        true
     }
 
     /// The window ids saved at the last quit (`opencode.settings` `windowIds`), in order.
@@ -287,7 +291,17 @@ pub struct CacheStore<'a> {
 
 impl CacheStore<'_> {
     pub fn put(&self, key: &str, version: i64, data: Arc<[u8]>) {
-        let sum = (version, twox_hash::XxHash3_64::oneshot(&data));
+        self.put_inner(key, version, data);
+    }
+
+    /// Like [`Self::put`], accepting an owned `Vec<u8>` so an unchanged row skips the `Arc<[u8]>`
+    /// copy altogether.
+    pub fn put_vec(&self, key: &str, version: i64, data: Vec<u8>) {
+        self.put_inner(key, version, data);
+    }
+
+    fn put_inner(&self, key: &str, version: i64, data: impl AsRef<[u8]> + Into<Arc<[u8]>>) {
+        let sum = (version, twox_hash::XxHash3_64::oneshot(data.as_ref()));
         {
             let mut cache = self.storage.cache();
             if cache.cache_sums.get(key) == Some(&sum) {
@@ -295,7 +309,7 @@ impl CacheStore<'_> {
             }
             cache.cache_sums.insert(key.to_owned(), sum);
         }
-        self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data)) });
+        self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data.into())) });
     }
 
     pub fn discard(&self, key: &str) {

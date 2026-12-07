@@ -22,18 +22,20 @@ pub fn card<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call) -> El {
 pub fn card_with<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call, default_open: bool, line_h: f32) -> El {
     let k = super::key(c.id);
     let open = crate::disclosure::is_open(s, &k, default_open);
+    // A fold springing shut keeps its body mounted under the row's clip until it lands.
+    let shutting = !open && crate::disclosure::is_shutting(s, &k);
     let raw = opencode_kit::model::tool_error(c.metadata).unwrap_or("");
     let cleaned = raw.trim_start().strip_prefix("Error:").unwrap_or(raw).trim().to_owned();
     let id = format!("tool-{}", c.id);
     let title = name(c);
     let shell = matches!(c.name, "shell" | "bash");
-    let sub_font = if shell { TOOL_CODE.lh(16.0) } else { UI };
+    let sub_font = if shell { TOOL_CODE } else { UI };
     let sub = subtitle(s, session, c);
     // The Failed tag at the line's end.
     let tag = rune::text::measure(opencode_i18n::t!("ui.toolErrorCard.failed"), &[], UI_MED, None).0 + 12.0;
     // Measured as the shut row lays it out: a subtitle it can't show whole moves into the body.
     let clipped = sub.as_deref().is_some_and(|t| {
-        let room = super::lists::column(session) - 14.0 - 16.0 - rune::text::measure(&title, &[], UI, None).0 - 16.0 - 20.0;
+        let room = super::lists::column(s, session) - 14.0 - 16.0 - rune::text::measure(&title, &[], UI, None).0 - 16.0 - 20.0;
         t.contains('\n') || rune::text::measure(t, &[], sub_font, None).0 + tag > room
     });
     // A failed call reads like the other rows (`timeline-next/tools/error-card.tsx`,
@@ -41,14 +43,17 @@ pub fn card_with<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call, defau
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(text(title.clone()).key("title").font(UI).color(p.muted));
     if let Some(t) = sub.as_deref().filter(|_| !(open && clipped)) {
         let first = t.lines().next().unwrap_or("").to_owned();
-        words = words.child(readable(p, text(first).key("subtitle").font(sub_font).color(p.text).truncate_fade()).shrink().min_w(0.0));
+        let sub_el = readable(p, text(first).key("subtitle").font(sub_font).color(p.text).truncate_fade()).shrink().min_w(0.0);
+        words = words.child(if shell { crate::style::align_baseline(sub_el, UI, sub_font) } else { sub_el });
+    }
+    if let Some(badge) = super::codemode::repeat_badge(p, crate::turns::codemode::repeat_count_of(c.metadata)) {
+        words = words.child(badge);
     }
     words = words.child(crate::activity::tag(p, opencode_i18n::t!("ui.toolErrorCard.failed"), true).key("failed"));
     let button = row()
         .key(id.clone())
         .h(24.0)
         .center_y()
-        .grow(1.0)
         .shrink()
         .min_w(0.0)
         .role("button")
@@ -57,16 +62,23 @@ pub fn card_with<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call, defau
         .radius(4.0)
         .focus_default(p)
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(crate::disclosure::set::<S>(k.clone(), open, id.clone()))
+        .on_press_tx(crate::disclosure::set::<S>(k.clone(), default_open, id.clone()))
         .child(words)
         .child(el().key("arrow").size(14.0, 14.0).ml(6.0).center().child(arrow(p, open).color(p.faint)));
-    let mut line = row().key("line").w_full().min_h(line_h).gap(2.0).center_y().child(button);
-    if let Some(action) = s.tool_row_action(p, session, c) {
-        line = line.child(row().key("actions").child(action));
-    }
+    let actions: Vec<El> = super::source_execute_code_action(s, p, session, c)
+        .into_iter()
+        .chain(s.tool_row_action(p, session, c))
+        .collect();
+    let line = if actions.is_empty() {
+        row().key("line").w_full().min_h(line_h).gap(2.0).center_y().child(button.grow(1.0))
+    } else {
+        row().key("line").w_full().min_h(line_h).gap(2.0).center_y().justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
+    };
     // Its Copy fades in and out over 0.15 s ease (`tool-error-card.css:132-140`).
     let card = col().key("error-card").w_full().hover_group_focus().hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE).child(line);
-    if !open {
+    // A fold springing shut still builds its body: it stays painted under the row's clip until
+    // the fold lands, and the wrapper below takes its height away on the press frame.
+    if !open && !shutting {
         return card;
     }
     let copy_key = format!("copy-tool-{}-error", c.id);
@@ -109,7 +121,10 @@ pub fn card_with<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call, defau
     }
     content = content.child(readable(p, text(cleaned).font(UI.lh(20.0)).color(p.danger).wrap_anywhere()).selection_style(picked).w_full()).child(copy.pin(None, Some(0.0), Some(0.0), None));
     // The error hangs from the nested line like any other row's content; clicking the rail collapses it.
-    card.child(crate::disclosure::reveal(s.knobs(), crate::style::nested_collapsible(p, crate::style::NESTED_GAP, content, crate::disclosure::set::<S>(k, true, id))))
+    let body = crate::disclosure::reveal(s.knobs(), crate::style::nested_collapsible(p, crate::style::NESTED_GAP, content, crate::disclosure::collapse::<S>(k, default_open, id)));
+    // Shutting, the error's height drops now so its row springs at once, its words still
+    // painted under the row's clip until the fold lands.
+    card.child(crate::disclosure::body_slot(body, shutting))
 }
 
 /// The width the shut card of `c` takes whole: the warning mark, the name, the subtitle's first
@@ -120,12 +135,15 @@ pub fn shut_width<S: TimelineHost>(s: &S, session: &str, c: &Call) -> f32 {
     let cleaned = raw.trim_start().strip_prefix("Error:").unwrap_or(raw).trim();
     let shell = matches!(c.name, "shell" | "bash");
     let measure = |t: &str, style| rune::text::measure(t, &[], style, None).0;
-    let sub = subtitle(s, session, c).map_or(0.0, |t| measure(t.lines().next().unwrap_or(""), if shell { TOOL_CODE.lh(16.0) } else { UI }) + 6.0);
+    let sub = subtitle(s, session, c).map_or(0.0, |t| measure(t.lines().next().unwrap_or(""), if shell { TOOL_CODE } else { UI }) + 6.0);
     16.0 + 8.0 + measure(&name(c), UI_MED) + sub + 6.0 + measure(&summary(c.name, cleaned), UI) + 6.0 + 14.0
 }
 
 /// The tool's name, as its trigger says it.
 fn name(c: &Call) -> String {
+    if c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true) {
+        return opencode_i18n::t!("ui.timeline.script.title").to_owned();
+    }
     match c.name {
         // Named by what they did rather than the provider (`error-card.tsx`'s `titles`).
         "websearch" => opencode_i18n::t!("ui.tool.searchWeb").to_owned(),

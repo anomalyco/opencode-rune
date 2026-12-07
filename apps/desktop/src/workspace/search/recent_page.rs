@@ -2,7 +2,7 @@
 //! use the records' live server times (`shell/titlebar/recent-sessions-model.ts:397-417`,
 //! `sidebar-organized.tsx:238-251`, `sidebar-customized.tsx:190-275`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use rune::time::Instant;
 use opencode_kit::client::Request;
@@ -157,15 +157,38 @@ impl Reload {
 }
 
 impl App {
-    /// Replace the page but keep sessions known only from tabs or family reads.
+    /// Replace the page, dropping active roots that vanished from it (archived or deleted while
+    /// disconnected) unless open in a tab or active route, which are re-verified via `Lookup`.
     pub(crate) fn sessions_listed(&mut self, mut list: Vec<SessionInfo>) {
+        let prev_listed: HashSet<String> = self.recent_page.times.keys().cloned().collect();
+        let complete = list.len() < opencode_kit::client::SESSION_INDEX_LIMIT;
         self.recent_page.listed(&list);
+        let new_oldest = self.recent_page.range.map(|(min, _)| min);
         self.recent_reload.step(Event::Listed, Instant::now());
+        let viewed: HashMap<String, Option<i64>> = self.sessions.iter().map(|s| (s.id.clone(), s.viewed)).collect();
         for info in &mut list {
-            if let Some(old) = self.session(&info.id) { info.viewed = info.viewed.max(old.viewed); }
+            if let Some(&old) = viewed.get(&info.id) { info.viewed = info.viewed.max(old); }
         }
-        list.extend(self.sessions.drain(..).filter(|old| !self.recent_page.times.contains_key(&old.id)));
+        let here = crate::servers::runtime::active(self).clone();
+        let mut verify = Vec::new();
+        for old in self.sessions.drain(..) {
+            if self.recent_page.times.contains_key(&old.id) { continue; }
+            let vanished = old.parent.is_none()
+                && old.archived.is_none()
+                && prev_listed.contains(&old.id)
+                && (complete || new_oldest.is_some_and(|oldest| old.active_ms() >= oldest));
+            if vanished {
+                let open = self.tabs.iter().any(|t| !t.is_draft() && t.server == here && t.id == old.id)
+                    || matches!(&*self.route, crate::Route::Session { id, server } if server == &here && *id == old.id);
+                if !open { continue; }
+                verify.push(old.id.clone());
+            }
+            list.push(old);
+        }
         *self.sessions = list;
+        if let Source::Live { requests: Some(r), .. } = &*self.source {
+            for id in verify { r.send(Request::Lookup(id)).ok(); }
+        }
         self.sidebar_inbox.heard_sessions();
         self.note_tab_titles();
     }
@@ -184,10 +207,50 @@ impl App {
     }
 
     pub(crate) fn poll_recent_reload(&mut self, tx: &mut rune::Tx) {
-        match self.recent_reload.step(Event::Poll, Instant::now()) {
-            Effect::Wake(delay) => tx.wake_after(delay),
-            Effect::Fetch => if let Source::Live { requests: Some(r), .. } = &*self.source { r.send(Request::Sessions).ok(); },
-            Effect::None => (),
+        thread_local! {
+            static ARMED_RELOAD: std::cell::RefCell<Vec<(String, u64, Instant, f64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let now = Instant::now();
+        let token = crate::windows::peer::token(self);
+        let target = match self.recent_reload {
+            Reload::Scheduled(at) if now < at => Some(at),
+            _ => None,
+        };
+        match self.recent_reload.step(Event::Poll, now) {
+            Effect::Wake(delay) => {
+                let clock = *self.clock;
+                let due = target.unwrap_or_else(|| now + delay);
+                let win = self.window.id.as_str();
+                let already = ARMED_RELOAD.with(|v| {
+                    let mut entries = v.borrow_mut();
+                    if let Some(slot) = entries.iter_mut().find(|(id, tok, _, _)| id == win && *tok == token) {
+                        if slot.2 == due && slot.3 > clock + 1e-3 && slot.3 - clock <= delay.as_secs_f64() + 0.5 {
+                            return true;
+                        }
+                        slot.2 = due;
+                        slot.3 = clock + delay.as_secs_f64();
+                        return false;
+                    }
+                    if entries.len() >= 16 {
+                        entries.retain(|(_, _, d, _)| *d > now);
+                    }
+                    entries.push((win.to_owned(), token, due, clock + delay.as_secs_f64()));
+                    false
+                });
+                if !already {
+                    tx.wake_after(delay);
+                }
+            }
+            Effect::Fetch => {
+                let win = self.window.id.as_str();
+                ARMED_RELOAD.with(|v| { let mut e = v.borrow_mut(); if !e.is_empty() { e.retain(|(id, tok, _, _)| !(id == win && *tok == token)); } });
+                if let Source::Live { requests: Some(r), .. } = &*self.source { r.send(Request::Sessions).ok(); }
+            }
+            Effect::None => {
+                let win = self.window.id.as_str();
+                ARMED_RELOAD.with(|v| { let mut e = v.borrow_mut(); if !e.is_empty() { e.retain(|(id, tok, _, _)| !(id == win && *tok == token)); } });
+            }
         }
     }
 }

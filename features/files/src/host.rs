@@ -254,6 +254,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         None
     }
+    /// Returns the session whose workspace file tree is currently visible on screen
+    /// (wide Files tab with its sidebar open or `file:open` launcher, or narrow Files tree view).
+    fn files_tree_shown_session(&self) -> Option<String> {
+        None
+    }
     /// Returns `(opened_tab_ids, active_tab_id)` of concrete `file:` tabs (excluding `file:open`)
     /// in session `sid`'s side panel strip, for the narrow Files view.
     fn session_open_file_tabs(&self, sid: &str) -> (Vec<String>, Option<String>) {
@@ -281,6 +286,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Closes side tab `tab_key` in the active session's panel strip.
     fn close_side_tab(&mut self, tab_key: &str, tx: &mut Tx) {
         let _ = (tab_key, tx);
+    }
+    /// Syncs the host's rendered file-picker filter editor (in the built-in `file` plugin) to
+    /// `query` and optionally focuses it (`open_file_picker`).
+    fn set_file_filter(&mut self, query: &str, focus: bool) {
+        let _ = (query, focus);
     }
     /// Clears the side panel's quiet hover/focus state when the user interacts with the file filter.
     fn side_quiet_clear(&mut self) {}
@@ -315,6 +325,12 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Whether workspace-relative `path` should open as a live page in the embedded browser pane.
     fn opens_as_page(&self, path: &str) -> bool {
         let _ = path;
+        false
+    }
+    /// Whether session `sid` can open workspace files (such as open-codec WebM/Ogg videos) in an
+    /// isolated `oc-preview://` browser tab.
+    fn can_preview_in_browser(&self, sid: &str) -> bool {
+        let _ = sid;
         false
     }
     /// Opens workspace-relative `rel_path` as an isolated `oc-preview://` tab for session `sid`.

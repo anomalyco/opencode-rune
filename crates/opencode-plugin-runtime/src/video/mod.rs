@@ -9,12 +9,14 @@ mod state;
 
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 
 use rune::{Player, PlayerState, Waker};
 
 pub use state::{ScrubEvent, VideoInfo, VideoIntent, VideoSnapshot, VideoSource, VideoStatus};
-use state::{LastProps, ScrubSeek, ScrubState, VideoEffect, VideoEvent, VideoPhase, step_phase, step_scrub};
+use state::{LastProps, PreviewSeek, ScrubState, VideoEffect, VideoEvent, VideoPhase, step_phase, step_scrub};
 
 /// Maximum concurrent video handles one plugin may hold.
 const MAX_PLUGIN_VIDEOS: usize = 32;
@@ -75,7 +77,10 @@ impl Entry {
     fn current_tick(&self) -> u64 {
         match &self.phase {
             VideoPhase::Active { player, .. } => {
-                let time = player.time();
+                let time = match self.scrub {
+                    ScrubState::Dragging { preview, .. } => preview.at(),
+                    ScrubState::Idle => player.time(),
+                };
                 if time.is_finite() && time >= 0.0 { (time * 4.0) as u64 } else { 0 }
             }
             _ => 0,
@@ -109,7 +114,10 @@ impl Entry {
             },
             VideoPhase::Active { player, status, .. } => {
                 let (width, height) = player.natural_size().unwrap_or((0, 0));
-                let time = player.time();
+                let time = match self.scrub {
+                    ScrubState::Dragging { preview, .. } => preview.at(),
+                    ScrubState::Idle => player.time(),
+                };
                 let duration = player.duration().filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(0.0);
                 VideoInfo {
                     status: status.clone(),
@@ -178,6 +186,8 @@ pub struct Videos {
     changed: Vec<(String, u32)>,
     #[cfg(not(target_arch = "wasm32"))]
     downloads: Arc<Mutex<Vec<DownloadDone>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    downloads_pending: Arc<AtomicBool>,
 }
 
 impl Videos {
@@ -277,10 +287,15 @@ impl Videos {
                 self.next_attempt += 1;
                 let attempt = self.next_attempt;
                 let downloads = self.downloads.clone();
+                let downloads_pending = self.downloads_pending.clone();
                 let waker = self.waker.clone();
                 let spawned = rune::task::spawn("plugin-video-download", move || {
                     let result = server.download_media_temp(&path, &ext);
-                    downloads.lock().unwrap_or_else(|e| e.into_inner()).push((id, attempt, result));
+                    {
+                        let mut q = downloads.lock().unwrap_or_else(|e| e.into_inner());
+                        q.push((id, attempt, result));
+                        downloads_pending.store(true, Ordering::Release);
+                    }
                     if let Some(w) = waker {
                         w();
                     }
@@ -384,18 +399,11 @@ impl Videos {
                 p.pause();
             }
         }
-        match eff.seek {
-            Some(ScrubSeek::Fast(to)) if to.is_finite() => {
-                if let Some(p) = entry.player() {
-                    p.seek_fast(to.max(0.0));
-                }
-            }
-            Some(ScrubSeek::Exact(to)) if to.is_finite() => {
-                if let Some(p) = entry.player() {
-                    p.seek(to.max(0.0));
-                }
-            }
-            _ => {}
+        if let Some(to) = eff.seek
+            && to.is_finite()
+            && let Some(p) = entry.player()
+        {
+            p.seek(to.max(0.0));
         }
         if eff.play {
             entry.intent.playing = true;
@@ -593,8 +601,13 @@ impl Videos {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let landed = std::mem::take(&mut *self.downloads.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.downloads_pending.load(Ordering::Acquire) {
+            let landed = {
+                let mut q = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+                let items = std::mem::take(&mut *q);
+                self.downloads_pending.store(false, Ordering::Release);
+                items
+            };
             for (id, attempt, result) in landed {
                 let waker = self.waker.clone();
                 if let Some(entry) = self.map.get_mut(&id) {
@@ -611,7 +624,19 @@ impl Videos {
                 }
             }
         }
+        if self.map.is_empty() {
+            return changed;
+        }
         for (&id, entry) in &mut self.map {
+            if matches!(entry.scrub, ScrubState::Dragging { preview: PreviewSeek::Pending(_), .. }) {
+                let eff = step_scrub(&mut entry.scrub, ScrubEvent::Frame, 0.0, false);
+                if let Some(to) = eff.seek
+                    && to.is_finite()
+                    && let Some(p) = entry.player()
+                {
+                    p.seek(to.max(0.0));
+                }
+            }
             if let Some(state) = entry.player().map(Player::state) {
                 let prev = std::mem::replace(&mut entry.phase, VideoPhase::Failed { error: String::new(), transient: false });
                 let (next, eff) = step_phase(prev, VideoEvent::Polled(state));

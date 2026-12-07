@@ -9,6 +9,9 @@ use crate::stories::{Trigger, replay};
 const TARGET: &str = "ses_open_story";
 const MEDIA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// Kernel state slot for the Session opening story's active replay state.
+pub(crate) static OPEN_DEMO: opencode_kernel::Slot<Option<Demo>> = opencode_kernel::Slot::new();
+
 pub struct Demo {
     page: Arc<Page>,
     send: Sender<PageResult>,
@@ -34,7 +37,7 @@ pub fn setup(s: &mut App, at: usize) {
         {"id":"story_image", "type":"user", "text":"Here's the revised dashboard. Does the chart have enough room?", "files":[{"mime":"image/png", "name":"dashboard.png", "uri":format!("media:{MEDIA}")}]},
         {"id":"story_answer", "type":"assistant", "time":{"created":100,"completed":101}, "tokens":{"input":42000}, "content":[{"type":"text","text":"Yes. The chart now fills the available width, and the controls stay aligned with the header.\n\nThe final image size and scroll position should be ready on the first frame."}]}
     ]})));
-    let page = Arc::new(Page { key:Key { id:TARGET.into(), updated:0 }, messages, cursor:None, stubs:vec![], asked:0, history:false, read_of: Default::default(), images:vec![], bytes:0, read:Default::default() });
+    let page = Arc::new(Page { explicit_open: true, key:Key { id:TARGET.into(), updated:0 }, messages, cursor:None, stubs:vec![], asked:0, history:false, read_of: Default::default(), images:vec![], bytes:0, read:Default::default() });
     let (pages, send) = Pages::fixture(prefetched.then(|| page.clone()));
     s.pages.set(pages);
     s.transcripts.remove(TARGET);
@@ -54,7 +57,7 @@ pub fn setup(s: &mut App, at: usize) {
         info.parent = (at == 3).then(|| "ses_open_previous".into());
     }
     s.composer.focused = false;
-    *s.fixture_run.open_demo = Some(Demo { page, send, png, at, before:false });
+    *s.kernel.slots.get_mut(&OPEN_DEMO) = Some(Demo { page, send, png, at, before: false });
 }
 
 /// A Session opening story's setup: the click lands 0.75 s in.
@@ -62,7 +65,7 @@ fn open_at<const AT: usize>(s: &mut App, tx: &mut Play<App>) { open(s, AT, tx) }
 
 fn open(s: &mut App, at: usize, tx: &mut Play<App>) {
     setup(s, at);
-    if let Some(d) = s.fixture_run.open_demo.as_mut() {
+    if let Some(d) = s.kernel.slots.get_mut(&OPEN_DEMO).as_mut() {
         d.before = s.fixture_run.variant == 1;
     }
     tx.after(0.75, click);
@@ -70,7 +73,7 @@ fn open(s: &mut App, at: usize, tx: &mut Play<App>) {
 
 fn click(s: &mut App, tx: &mut Play<App>) {
     tx.clear();
-    let Some(d) = s.fixture_run.open_demo.as_ref() else { return };
+    let Some(d) = s.kernel.slots.get(&OPEN_DEMO).as_ref() else { return };
     let (at, before) = (d.at, d.before);
     if before { s.open_now(TARGET, tx); s.open_page(TARGET, tx); } else { s.open(TARGET, tx); }
     if !matches!(at, 1 | 3) {
@@ -81,11 +84,12 @@ fn click(s: &mut App, tx: &mut Play<App>) {
 
 /// The page arriving, then its picture: the O trigger's later steps.
 pub(crate) fn arrive(s: &mut App, picture: bool) {
-    let Some(d) = s.fixture_run.open_demo.as_ref() else { return };
+    let Some(d) = s.kernel.slots.get(&OPEN_DEMO).as_ref() else { return };
     if picture {
-        s.composer_ext.attach.fixture_media(MEDIA, Some(d.png.clone()));
+        let png = d.png.clone();
+        s.composer_ext.attach.fixture_media(MEDIA, Some(png));
     } else {
-        d.send.send(Ok(d.page.clone())).ok();
+        d.send.send((0, Ok(d.page.clone()))).ok();
     }
 }
 
@@ -98,7 +102,7 @@ fn pixels(s: &mut App, _: &mut Play<App>) {
 }
 
 pub fn view(s: &App, p: &Pal) -> El {
-    let Some(d) = s.fixture_run.open_demo.as_ref() else { return col() };
+    let Some(d) = s.kernel.slots.get(&OPEN_DEMO).as_ref() else { return col() };
     let Route::Session { id, .. } = &*s.route else { return col() };
     let label = if d.before { "Immediate transcript" } else { "Type while the transcript loads" };
     col().key("opening-stage").w_full().h_full()

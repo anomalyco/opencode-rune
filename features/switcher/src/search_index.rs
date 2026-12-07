@@ -281,6 +281,8 @@ pub struct SessionSearch {
     last: RefCell<Vec<CachedAnswer>>,
     /// Bumped by what changes a label without writing the sessions or projects (a worktree).
     generation: Cell<u64>,
+    /// Bumped each time a background index build lands, so cached regions invalidate cleanly.
+    landed: Cell<u64>,
 }
 
 impl SessionSearch {
@@ -291,6 +293,11 @@ impl SessionSearch {
     /// What the rows show changed: the next poll (or a small list's next query) builds again.
     pub fn invalidate(&self) {
         self.generation.set(self.generation.get() + 1);
+    }
+
+    /// Monotonic stamp of landed background index builds and label invalidations.
+    pub fn version(&self) -> (u64, u64) {
+        (self.generation.get(), self.landed.get())
     }
 }
 
@@ -358,8 +365,8 @@ fn session_snapshot(host: &dyn SwitcherHost) -> Snapshot {
             });
             (crate::project_label(host, s), project)
         });
-        let title = if s.title.is_empty() { opencode_i18n::t!("rune.session.untitled") } else { s.title.as_str() };
-        text.push_str(title);
+        let title = opencode_ui::style::single_line_title(&s.title, opencode_i18n::t!("rune.session.untitled"));
+        text.push_str(&title);
         text.push('\0');
         text.push_str(label);
         ids.push(s.id.as_str().into());
@@ -377,6 +384,7 @@ pub fn poll(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -> bool {
         let ss = host.session_search_mut();
         ss.state.get_mut().step(Event::Landed { built, now });
         ss.last.get_mut().clear();
+        ss.landed.set(ss.landed.get().wrapping_add(1));
     }
     // After the first frame, only for lists large enough to need it, while a surface searches.
     let wanted = host.view_runs() > 1 && host.sessions().len() >= EAGER && is_wanted(host);

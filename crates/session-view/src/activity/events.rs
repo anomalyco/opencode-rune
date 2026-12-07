@@ -32,6 +32,7 @@ pub struct Event {
     pub agent: Option<String>,
     pub session: Option<String>,
     pub shell: Option<String>,
+    pub count: Option<u64>,
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -56,6 +57,7 @@ pub fn tool_event(name: &str, title: &str, status: &ToolStatus, input: &Value, m
         agent: if subagent { text(&input["agent"]).or_else(|| text(&input["subagent_type"])) } else { None },
         session: if subagent { opencode_kit::model::subagent_session(input, metadata).map(str::to_owned) } else { None },
         shell: if subagent { None } else { text(&metadata["shellID"]) },
+        count: crate::turns::codemode::repeat_count_of(metadata),
     };
     if *status == ToolStatus::Running {
         return Some(item(if follow_up { Verb::Updated } else { Verb::Started }, false));
@@ -90,6 +92,7 @@ pub fn notice_event(n: &Notice) -> Option<Event> {
         agent: f.agent.clone(),
         session: f.child.clone(),
         shell: f.shell.clone(),
+        count: None,
     })
 }
 
@@ -143,6 +146,14 @@ pub fn subagent_status(e: &Event) -> &'static str {
         Verb::Ran | Verb::Finished => t!("ui.timeline.subagent.completed"),
         v => verb_word(v),
     }
+}
+
+/// A subagent's name as its rows show it: "Explore", "Reviewer". The default `general` agent (or
+/// none named) shows no name, since it's the normal one and a name adds nothing. Desktop says
+/// "General Agent" (`ui.timeline.subagent.name`, `timeline-next/event-row.tsx`); Kit's call
+/// is the bare name, and only for specialised agents.
+pub fn agent_name(agent: Option<&str>) -> Option<String> {
+    agent.map(str::trim).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("general")).map(opencode_kit::model::capitalize)
 }
 
 /// How a group's label counts background shells beside its other calls: "started 1 shell"

@@ -1,349 +1,518 @@
-//! How a streaming reply shows each line it wraps onto (Timeline › New line reveal, p252).
-//! Working sits its lane's gap under the reply; the reply's row opens each new line on its own
-//! quick spring (Line grow), and nothing it holds paints below the row's moving edge:
+//! Causal Adaptive Drip for streaming assistant replies.
 //!
-//! - Clip: the row clips its words at its edge, so the line shows top-down as the row opens.
-//! - Grow, then show: the row opens first, and the line's words come once it has.
-//! - Soft edge: Clip, its edge fading over a few points while it moves.
-//! - Held room: the line of room under a streaming reply that #304 kept, for comparison.
-//!
-//! A reply with a fenced block in it (a diagram, an outline, code) climbs at the stream's pace
-//! instead: one build can add many lines.
+//! Smooths 32 ms or 100 ms server delta batches into steady per-frame byte flow, strictly causal
+//! (`cursor <= arrived`), Markdown-safe (never flashes unclosed `*`, `` ` ``, `[label](url`, or
+//! dangling block markers), strictly monotonic, and draining over 80 ms when a turn ends.
 
-use std::collections::{HashMap, VecDeque};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet, VecDeque}};
 
-use rune::{El, Spring, Tx, col};
-use rune_knobs::{Knob, Knobs};
+use rune::Tx;
 
 use crate::TimelineHost;
 
-pub const NEW_LINE_REVEAL: Knob = Knob::choice("New line reveal", &["Clip", "Grow, then show", "Soft edge", "Held room"], 2)
-    .about("How streamed text shows each new line")
-    .hints(&["Row clips its words as it opens", "Words come once the line is open", "Clip edge fades while it moves", "A line of room under the reply"]);
-/// The row taking a new line, as a spring's duration in milliseconds.
-pub const LINE_GROW: Knob = Knob::new("Line grow", 40.0, 240.0, 80.0).step(5.0).about("Milliseconds streaming text takes to open a line");
-/// Soft edge's fade, in points.
-pub const SOFT_EDGE: Knob = Knob::new("Soft edge", 2.0, 24.0, 8.0).step(1.0).about("Points the soft clip edge fades over");
-/// [`LINE_GROW`] and [`SOFT_EDGE`] with Smooth timeline on: a slower line, a wider feather.
-pub const SMOOTH_LINE_GROW: Knob = Knob::new("Smooth line grow", 40.0, 240.0, 150.0).step(5.0).about("Line grow with Smooth timeline on");
-pub const SMOOTH_SOFT_EDGE: Knob = Knob::new("Smooth soft edge", 2.0, 32.0, 20.0).step(1.0).about("Soft edge with Smooth timeline on");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Reveal {
-    Clip,
-    GrowThenShow,
-    SoftEdge,
-    HeldRoom,
+/// Per-session part key: `(session_id, message_id, part_index)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PartKey {
+    session: String,
+    message: String,
+    part: usize,
 }
 
-impl Reveal {
-    pub const ALL: [Reveal; 4] = [Reveal::Clip, Reveal::GrowThenShow, Reveal::SoftEdge, Reveal::HeldRoom];
+type DripMap = HashMap<String, HashMap<String, HashMap<usize, Drip>>>;
 
-    /// Its value on [`NEW_LINE_REVEAL`].
-    pub fn knob(self) -> f32 {
-        Reveal::ALL.iter().position(|&r| r == self).unwrap_or(0) as f32
-    }
-}
-
-pub fn reveal(k: &Knobs) -> Reveal {
-    Reveal::ALL.get(k.get(&NEW_LINE_REVEAL).round() as usize).copied().unwrap_or(Reveal::Clip)
-}
-
-/// How long a new line takes to open, in milliseconds: [`SMOOTH_LINE_GROW`] with Smooth
-/// timeline on (`smooth`), [`LINE_GROW`] otherwise.
-pub fn grow_ms(k: &Knobs, smooth: bool) -> f32 {
-    k.get(if smooth { &SMOOTH_LINE_GROW } else { &LINE_GROW })
-}
-
-pub fn line_grow(k: &Knobs, smooth: bool) -> Spring {
-    Spring::new(grow_ms(k, smooth) / 1000.0, 0.0)
-}
-
-/// The feather on the row's moving edge, in points: none but for Soft edge.
-pub fn feather(k: &Knobs, smooth: bool) -> f32 {
-    if reveal(k) == Reveal::SoftEdge { k.get(if smooth { &SMOOTH_SOFT_EDGE } else { &SOFT_EDGE }) } else { 0.0 }
-}
-
-/// The room Held room keeps under a streaming reply, over Working: a line of reply text.
-pub(crate) const CUSHION: f32 = 24.0;
-
-
-/// How much of each streaming text part shows, by "message:part": Desktop's paced text, and
-/// Kit's Grow, then show on top of it.
+/// How much of each live streaming text part shows while Adaptive Drip paces batches.
 #[derive(Clone, Default, PartialEq)]
 pub struct Hold {
-    /// Desktop's paced reveal of each live text part (`PacedTextState`).
-    paced: HashMap<String, Paced>,
-    /// Grow, then show: when each part's text reached each length, oldest first. While it holds
-    /// more than one length, its words show only the oldest; its row already takes the newest.
-    held: HashMap<String, VecDeque<(f64, usize)>>,
+    /// Interior-mutable so sub-word cursor ticks and non-text transcript updates never bump
+    /// `Tracked<Hold>`; [`poll`] touches `line_hold_mut()` only when visible output changes.
+    drip: RefCell<DripMap>,
+    poll: RefCell<Poll>,
+    pending: RefCell<Vec<(usize, usize)>>,
+    // Bookkeeping only: advancing the clock must not invalidate the timeline's regions.
+    last_poll: Cell<f64>,
+    /// Last armed `tx.wake_after` deadline on the app clock (deduplicates sub-frame polls).
+    wake_due: Cell<Option<f64>>,
+    /// Keys that already completed or displayed so switching tabs or starting a follow-up turn
+    /// never replays an already-settled reply from 0.
+    seen: RefCell<HashSet<PartKey>>,
+    seen_order: RefCell<VecDeque<PartKey>>,
 }
+
+/// A caught-up turn has no timer work. Revisit it only when its inputs change; keep the
+/// poll clock moving so the next arrival gets exactly the same drip delta as before.
+#[derive(Clone, Default, PartialEq)]
+enum Poll {
+    #[default]
+    Unversioned,
+    Current { session: String, version: Option<u64>, live: bool, instant: bool, len: usize },
+}
+
+/// Explicit lifecycle phase for one dripping text part.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum DripPhase {
+    #[default]
+    Streaming,
+    /// Turn ended with buffered bytes still unreleased; drains linearly over [`DRAIN`].
+    Draining { started_at: f64, from: usize },
+    /// Fully caught up after the turn ended.
+    Done,
+}
+
+/// Continuous leaky-bucket Adaptive Drip state for one streaming text part.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Drip {
+    phase: DripPhase,
+    message: usize,
+    cursor: f64,
+    rate: f64,
+    last_len: usize,
+    last_arrival: f64,
+    ema_batch_dt: f64,
+    last_tick: f64,
+    shown: usize,
+}
+
+/// How long a reply's remaining buffer drains once its turn ends: 80 ms, linearly.
+const DRAIN: f64 = 0.08;
+
+/// Target drip cadence: 120 Hz on ProMotion displays, 60 Hz otherwise.
+fn drip_step(hz: Option<f64>) -> f64 {
+    let hz = hz.filter(|h| h.is_finite() && *h >= 30.0).unwrap_or(60.0).clamp(60.0, 120.0);
+    1.0 / hz
+}
+
+impl Drip {
+    fn new(len: usize, live: bool, already_seen: bool, reduced: bool, now: f64) -> Self {
+        let start = if live && !already_seen && !reduced && len <= 256 { 0 } else { len };
+        Self {
+            phase: if live { DripPhase::Streaming } else { DripPhase::Done },
+            message: 0,
+            cursor: start as f64,
+            rate: 120.0,
+            last_len: len,
+            last_arrival: now,
+            ema_batch_dt: 0.045,
+            last_tick: now,
+            shown: start,
+        }
+    }
+
+    /// Advances the drip state against `text` at `now`, returning `(changed, next_wake)`.
+    fn step(&mut self, text: &str, live: bool, instant: bool, now: f64, step_dt: f64) -> (bool, Option<f64>) {
+        let len = text.len();
+        if instant || len < self.last_len {
+            let changed = self.shown != len || self.last_len != len || self.phase != DripPhase::Done;
+            self.cursor = len as f64;
+            self.shown = len;
+            self.last_len = len;
+            self.last_arrival = now;
+            self.last_tick = now;
+            self.phase = if live { DripPhase::Streaming } else { DripPhase::Done };
+            return (changed, None);
+        }
+        if len > self.last_len {
+            let gap = (now - self.last_arrival).clamp(0.012, 0.25);
+            self.ema_batch_dt = self.ema_batch_dt * 0.7 + gap * 0.3;
+            self.last_arrival = now;
+            self.last_len = len;
+        }
+        self.phase = match (self.phase, live) {
+            (_, true) => DripPhase::Streaming,
+            (DripPhase::Streaming, false) if self.shown < len => DripPhase::Draining { started_at: now, from: self.shown },
+            (DripPhase::Draining { started_at, from }, false) if self.shown < len => DripPhase::Draining { started_at, from },
+            _ => DripPhase::Done,
+        };
+        let dt = (now - self.last_tick).clamp(0.0, 0.1);
+        self.last_tick = now;
+        let target = match self.phase {
+            DripPhase::Streaming => {
+                let backlog = (len as f64 - self.cursor).max(0.0);
+                if backlog > 0.0 {
+                    let tau = (self.ema_batch_dt * 1.15).clamp(0.055, 0.140);
+                    let v_target = (backlog / tau).max(60.0);
+                    let smooth_tau = if v_target > self.rate { 0.035 } else { 0.11 };
+                    let alpha = if dt > 0.0 { 1.0 - (-dt / smooth_tau).exp() } else { 0.25 };
+                    self.rate += (v_target - self.rate) * alpha;
+                    let step = if dt > 0.0 { self.rate * dt } else { self.rate * step_dt };
+                    self.cursor = (self.cursor + step).min(len as f64);
+                }
+                self.cursor.floor() as usize
+            }
+            DripPhase::Draining { started_at, from } => {
+                let done = ((now - started_at) / DRAIN).clamp(0.0, 1.0);
+                let c = from as f64 + (len.saturating_sub(from) as f64) * done;
+                self.cursor = c.max(self.cursor).min(len as f64);
+                if done >= 1.0 { len } else { self.cursor.floor() as usize }
+            }
+            DripPhase::Done => {
+                self.cursor = len as f64;
+                len
+            }
+        };
+        let snapped = if target >= len && !matches!(self.phase, DripPhase::Streaming) {
+            self.phase = DripPhase::Done;
+            len
+        } else {
+            snap_stream_slice(text, target).max(self.shown.min(len))
+        };
+        let changed = snapped != self.shown;
+        self.shown = snapped;
+        if self.shown >= len && !live {
+            self.phase = DripPhase::Done;
+        }
+        let wake = match self.phase {
+            DripPhase::Streaming if self.cursor < len as f64 || self.shown < len => Some(step_dt),
+            DripPhase::Draining { started_at, .. } if self.shown < len => {
+                Some(step_dt.min((started_at + DRAIN - now).max(0.0)))
+            }
+            _ => None,
+        };
+        (changed, wake)
+    }
+}
+
+const SEEN_CAP: usize = 1024;
 
 impl Hold {
-    /// Grow, then show: the bytes of part `part` of `message` whose words show, while its row
-    /// takes more.
-    pub fn shown(&self, message: &str, part: usize) -> Option<usize> {
-        if self.held.is_empty() {
-            return None;
-        }
-        self.held.get(&format!("{message}:{part}")).filter(|at| at.len() > 1).map(|at| at[0].1)
-    }
-
-    /// The bytes of part `part` of `message` the paced reveal shows so far, while it paces.
-    pub fn paced(&self, message: &str, part: usize) -> Option<usize> {
-        if self.paced.is_empty() {
-            return None;
-        }
-        match self.paced.get(&format!("{message}:{part}")) {
-            Some(Paced::Pacing { shown, .. }) => Some(*shown),
-            _ => None,
-        }
-    }
-}
-
-/// Desktop's `TEXT_RENDER_PACE_MS` (`packages/session-ui/src/message/paced-text-machine.ts`):
-/// 24 ms fallback when the display refresh rate is unknown or slower, and the reference time base
-/// for slice sizing so high-refresh displays keep the same catch-up rate without 42 fps stepping.
-const BASE_PACE: f64 = 0.024;
-/// Upper bound on paced text updates per second: displays at 60–180 Hz (including 120/144/160 Hz)
-/// step on every refresh; faster panels (240–500 Hz) lock to an integer frame divisor (e.g. 240 Hz
-/// -> 120 Hz, 360 Hz -> 180 Hz) to bound per-frame markdown/layout work with zero beat judder.
-const MAX_PACE_HZ: f64 = 180.0;
-/// `TEXT_RENDER_IMMEDIATE`: a live backlog up to this long shows at once.
-const IMMEDIATE: usize = 512;
-/// `nextSliceEnd` maximum bytes per [`BASE_PACE`] window.
-const BASE_MAX_SLICE: f64 = 256.0;
-/// `nextSliceEnd` remaining fraction kept per [`BASE_PACE`] window (`1 - 1/4`).
-const BASE_KEEP: f64 = 0.75;
-
-/// Target reveal cadence derived from the window's display refresh rate.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PaceCadence {
-    /// Target interval between paced slices (seconds).
-    pub interval: f64,
-    /// Earliest interval after the last slice before the next slice fires (seconds). When synced
-    /// to a known display rate this sits a quarter display frame below `interval` so minor
-    /// compositor/vsync jitter never skips a frame and halves the rate, while mid-frame wakes
-    /// still wait for the next refresh.
-    pub guard: f64,
-}
-
-impl PaceCadence {
-    pub fn for_display_hz(display_hz: Option<f64>) -> Self {
-        let Some(hz) = display_hz.filter(|hz| hz.is_finite() && *hz > 1.0 / BASE_PACE) else {
-            return Self { interval: BASE_PACE, guard: BASE_PACE };
-        };
-        let divisor = if hz > MAX_PACE_HZ { (hz / MAX_PACE_HZ).ceil() } else { 1.0 };
-        let interval = (divisor / hz).min(BASE_PACE);
-        let guard = ((divisor - 0.25) / hz).clamp(0.001, interval);
-        Self { interval, guard }
-    }
-}
-
-/// A streamed text part's reveal: Desktop's `PacedTextState`
-/// (`packages/session-ui/src/message/paced-text-machine.ts:13-16`), adapted to step at the
-/// display's refresh cadence rather than Desktop's fixed 24 ms DOM throttle while preserving
-/// Desktop's bytes/sec throughput and [`IMMEDIATE`] fast path. A live backlog of more than
-/// [`IMMEDIATE`] bytes (a reconnect's catch-up, a fast model's burst) shows in display-paced
-/// slices rather than all at once. `disposed` is the part leaving [`Hold`]. Desktop counts
-/// UTF-16 units; these count bytes, cut on character boundaries.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Paced {
-    /// The whole text shows: `shown` bytes of it, `sig` the signature of those bytes.
-    Synced { shown: usize, sig: u64 },
-    /// `shown` bytes of a `target` bytes long text show; the last slice landed (or pacing began)
-    /// at `at` and the next slice is due at `due` on the app clock. A delta while it paces keeps
-    /// the due slice no later than before, so a steady stream can't postpone it.
-    Pacing { shown: usize, sig: u64, target: usize, at: f64, due: f64 },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum PacedEvent<'a> {
-    /// The part's text now, whether its turn streams (`sync`), and the display's reveal cadence.
-    Sync { text: &'a str, live: bool, now: f64, cadence: PaceCadence },
-    /// The clock reached `now` (`tick`): a due slice shows.
-    Tick { text: &'a str, now: f64, cadence: PaceCadence },
-}
-
-impl Paced {
-    /// `createPacedTextState`: a part shows all its text as it mounts.
-    pub fn mount(text: &str) -> Paced {
-        Paced::Synced { shown: text.len(), sig: sig(text) }
-    }
-
-    /// `transitionPacedText`. Returns the next slice's due time while it paces.
-    pub fn step(&mut self, event: PacedEvent) -> Option<f64> {
-        *self = match (*self, event) {
-            (Paced::Pacing { shown, target, at, due, .. }, PacedEvent::Tick { text, now, cadence })
-                if now + 1e-9 >= due && text.is_char_boundary(target) =>
+    fn mark_seen(seen: &mut HashSet<PartKey>, order: &mut VecDeque<PartKey>, key: PartKey) {
+        if seen.insert(key.clone()) {
+            if order.len() >= SEEN_CAP
+                && let Some(oldest) = order.pop_front()
             {
-                if target - shown <= IMMEDIATE {
-                    Paced::mount(&text[..target])
-                } else {
-                    let dt = (now - at).clamp(cadence.interval, BASE_PACE);
-                    let end = slice_end(&text[..target], shown, dt);
-                    if end >= target {
-                        Paced::mount(&text[..target])
-                    } else {
-                        Paced::Pacing { shown: end, sig: sig(&text[..end]), target, at: now, due: now + cadence.guard }
-                    }
-                }
+                seen.remove(&oldest);
             }
-            (state, PacedEvent::Tick { .. }) => state,
-            (state, PacedEvent::Sync { text, live, now, cadence }) => {
-                let (shown, shown_sig) = match state {
-                    Paced::Synced { shown, sig } | Paced::Pacing { shown, sig, .. } => (shown, sig),
-                };
-                let same = |n: usize| text.is_char_boundary(n) && n <= text.len();
-                match state {
-                    Paced::Synced { .. } if text.len() == shown && same(shown) && sig(text) == shown_sig => state,
-                    Paced::Pacing { target, .. } if live && text.len() == target => state,
-                    // The length check runs first, so an ordinary delta never reads the whole text.
-                    _ if !live || text.len().saturating_sub(shown) <= IMMEDIATE || !same(shown) || sig(&text[..shown]) != shown_sig => Paced::mount(text),
-                    Paced::Pacing { at, due, .. } => Paced::Pacing { shown, sig: shown_sig, target: text.len(), at, due: due.min(now + cadence.guard) },
-                    Paced::Synced { .. } => Paced::Pacing { shown, sig: shown_sig, target: text.len(), at: now, due: now + cadence.guard },
-                }
-            }
-        };
-        match *self {
-            Paced::Pacing { due, .. } => Some(due),
-            Paced::Synced { .. } => None,
+            order.push_back(key);
         }
+    }
+
+    /// Bytes of part `part` of `message` in `session` revealed so far while Adaptive Drip runs.
+    pub fn paced(&self, session: &str, message: &str, part: usize) -> Option<usize> {
+        let drip = self.drip.borrow();
+        if drip.is_empty() {
+            return None;
+        }
+        drip.get(session)?.get(message)?.get(&part).map(|d| d.shown)
+    }
+
+    /// True while Adaptive Drip is still releasing buffered bytes for `message` in `session`, so
+    /// the turn's `Working` status waits until the final word lands before handing off to `Copy`.
+    pub fn is_draining(&self, session: &str, message: &str) -> bool {
+        let drip = self.drip.borrow();
+        if drip.is_empty() {
+            return false;
+        }
+        drip.get(session).and_then(|s| s.get(message))
+            .is_some_and(|parts| parts.values().any(|d| d.shown < d.last_len))
+    }
+
+    /// True when no streaming text parts are currently tracked by Adaptive Drip.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.drip.borrow().is_empty()
     }
 }
 
-/// `nextSliceEnd`: a quarter of what's left, at most 256 bytes per [`BASE_PACE`] (24 ms), scaled
-/// proportionally to `dt` so high-refresh displays advance smoothly each frame at the same overall
-/// throughput, ended just past a space or punctuation within the next 8 when there is one.
-fn slice_end(text: &str, start: usize, dt: f64) -> usize {
-    let remaining = text.len() - start;
-    let step = if dt >= BASE_PACE - 1e-9 {
-        256.min(remaining.div_ceil(4))
-    } else {
-        let ratio = (dt / BASE_PACE).clamp(0.0, 1.0);
-        let frac = ((remaining as f64) * (1.0 - BASE_KEEP.powf(ratio))).ceil() as usize;
-        let cap = (BASE_MAX_SLICE * ratio).round() as usize;
-        cap.max(1).min(frac.max(1))
-    };
-    let end = text.ceil_char_boundary(text.len().min(start + step));
-    let snap = text[end..].char_indices().take(8).find(|(_, c)| c.is_whitespace() || ".,!?;:)]".contains(*c));
-    snap.map_or(end, |(i, c)| end + i + c.len_utf8())
-}
-
-/// What tells a text's start apart: its length and its first and last 32 bytes, read only when a
-/// burst lands.
-fn sig(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let b = text.as_bytes();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    b.len().hash(&mut h);
-    b[..b.len().min(32)].hash(&mut h);
-    b[b.len().saturating_sub(32)..].hash(&mut h);
-    h.finish()
-}
-
-/// Keeps [`Hold`] up with the open session's streaming text: its paced reveal, and Grow, then
-/// show's held words.
+/// Advances Adaptive Drip for the active session's live turn with zero string clones on steady polls.
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
-    let grow_then_show = reveal(s.knobs()) == Reveal::GrowThenShow;
-    let delay = f64::from(grow_ms(s.knobs(), s.smooth_timeline())) / 1000.0;
-    // Every poll comes here: with nothing streaming in the shown session and nothing held, the
-    // hold isn't written.
-    let live = s.active_session_id().is_some_and(|sid| s.is_session_live(sid));
-    if !live && s.line_hold().paced.is_empty() && s.line_hold().held.is_empty() {
+    if !crate::experiments::drip(s.knobs()) {
+        let hold = s.line_hold();
+        hold.wake_due.set(None);
+        let had_drip = !hold.drip.borrow().is_empty();
+        *hold.poll.borrow_mut() = Poll::Unversioned;
+        hold.pending.borrow_mut().clear();
+        if had_drip {
+            hold.drip.borrow_mut().clear();
+            let _ = s.line_hold_mut();
+        }
+        return had_drip;
+    }
+    let Some(sid) = s.active_session_id() else {
+        s.line_hold().wake_due.set(None);
+        return false;
+    };
+    let live = s.is_session_live(sid);
+    let reduced = s.reduced_motion();
+    let stopped = s.is_session_stopped(sid);
+    let instant = reduced || (!live && stopped);
+    let version = s.transcript_version(sid);
+    let hold = s.line_hold();
+    let prior_len = match &*hold.poll.borrow() {
+        Poll::Current { session, len, .. } if session == sid => Some(*len),
+        _ => None,
+    };
+    let prior = match &*hold.poll.borrow() {
+        Poll::Current { session, version: Some(v), live: l, instant: i, len }
+            if session == sid && *l == live && *i == instant =>
+        {
+            Some((*v, *len))
+        }
+        _ => None,
+    };
+    if prior.is_some_and(|(v, _)| Some(v) == version) && hold.pending.borrow().is_empty() {
+        hold.last_poll.set(now);
+        hold.wake_due.set(None);
         return false;
     }
-    let cadence = PaceCadence::for_display_hz(s.display_hz());
-    let mut hold = s.line_hold().clone();
-    let (mut changed, mut next) = (false, f64::INFINITY);
-    let mut lens: Vec<(String, usize)> = Vec::new();
-    let mut live_keys = std::collections::HashSet::new();
-    let s_ref: &S = &*s;
-    if let Some(sid) = s_ref.active_session_id()
-        && s_ref.is_session_live(sid)
-    {
-        s_ref.with_transcript(sid, |t| {
-            let Some(opencode_kit::model::Message::Assistant(a)) = t.messages.last() else { return };
-            for (i, part) in a.parts.iter().enumerate() {
-                let opencode_kit::model::Part::Text { text } = part else { continue };
-                // Desktop's row mounts once `text.trim()` is non-empty (`timeline-next/projection.ts:117-135`),
-                // so `createPacedTextState` mounts the first rendered chunk whole before pacing later bursts.
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let key = format!("{}:{i}", a.id);
-                let was = hold.paced(&a.id, i);
-                let paced = hold.paced.entry(key.clone()).or_insert_with(|| Paced::mount(text));
-                let mut due = paced.step(PacedEvent::Sync { text, live: true, now, cadence });
-                if due.is_some_and(|d| now + 1e-9 >= d) {
-                    due = paced.step(PacedEvent::Tick { text, now, cadence });
-                }
-                if let Some(d) = due {
-                    next = next.min(d - now);
-                }
-                changed |= hold.paced(&a.id, i) != was;
-                let shown = match hold.paced[&key] {
-                    Paced::Synced { shown, .. } | Paced::Pacing { shown, .. } => shown,
-                };
-                lens.push((key.clone(), shown));
-                live_keys.insert(key);
-            }
-        });
-    }
-    // A part that stopped streaming shows whole (`sync` with `live: false`).
-    let before = hold.paced.len();
-    hold.paced.retain(|k, _| live_keys.contains(k));
-    changed |= hold.paced.len() != before;
-    if !grow_then_show {
-        changed |= !hold.held.is_empty();
-        hold.held.clear();
-    } else {
-        for (key, len) in lens {
-            let at = hold.held.entry(key).or_insert_with(|| VecDeque::from([(now - delay, 0)]));
-            match at.back() {
-                Some(&(_, last)) if len < last => *at = VecDeque::from([(now - delay, len)]),
-                Some(&(_, last)) if len == last => {}
-                _ => at.push_back((now, len)),
+    let turn_boundary = |m: &opencode_kit::model::Message| {
+        matches!(m, opencode_kit::model::Message::User { .. })
+            || matches!(m, opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle)
+    };
+    if !live && hold.is_empty() {
+        s.line_hold().wake_due.set(None);
+        let same_poll = |len: usize, p: &Poll| {
+            matches!(p, Poll::Current { session, version: v, live: l, instant: i, len: n }
+                if session == sid && *v == version && *l == live && *i == instant && *n == len)
+        };
+        if let Some(len) = s.with_transcript(sid, |t| t.messages.len()) {
+            if !same_poll(len, &hold.poll.borrow()) || !hold.pending.borrow().is_empty() {
+                let mut seen = hold.seen.borrow_mut();
+                let mut seen_order = hold.seen_order.borrow_mut();
+                s.with_transcript(sid, |t| {
+                    for m in t.messages.iter().rev().take_while(|m| !turn_boundary(m)) {
+                        let opencode_kit::model::Message::Assistant(a) = m else { continue };
+                        for (pi, p) in a.parts.iter().enumerate() {
+                            if let opencode_kit::model::Part::Text { text } = p
+                                && !text.trim().is_empty()
+                            {
+                                Hold::mark_seen(&mut seen, &mut seen_order, PartKey { session: sid.to_owned(), message: a.id.clone(), part: pi });
+                            }
+                        }
+                    }
+                });
+                *hold.poll.borrow_mut() = Poll::Current { session: sid.to_owned(), version, live, instant, len };
+                hold.pending.borrow_mut().clear();
+                hold.last_poll.set(now);
+            } else {
+                s.line_hold().last_poll.set(now);
             }
         }
-        hold.held.retain(|key, at| {
-            let was = (at.len() > 1).then(|| at[0].1);
-            // What showed a line-grow ago shows now; once it's all shown, the part shows whole.
-            while at.len() > 1 && at[1].0 <= now - delay + 1e-9 {
-                at.pop_front();
+        return false;
+    }
+    let from = prior.map_or(0, |(v, _)| {
+        if Some(v) == version { usize::MAX } else { s.transcript_changed_from(sid, v).unwrap_or(0) }
+    });
+    let step_dt = drip_step(s.display_hz());
+    let last_poll = hold.last_poll.get();
+    let mut changed = false;
+    let mut visible_changed = false;
+    let mut next = f64::INFINITY;
+    let mut checked = None;
+    s.with_transcript(sid, |t| {
+        let from = if prior.is_none_or(|(_, len)| t.messages.len() < len)
+            || t.messages.iter().skip(from).any(|m| matches!(m, opencode_kit::model::Message::User { .. }))
+        { 0 } else { from };
+        let mut pending = hold.pending.borrow_mut();
+        if from == 0 { pending.clear(); }
+        let mut drip = hold.drip.borrow_mut();
+        // Keep already-active drips in the current turn alive across an appended `Idle` notice or
+        // `live` flip so buffered text drains smoothly over 80 ms instead of snapping at turn end.
+        let mut last_idle = None;
+        for (mi, m) in t.messages.iter().enumerate().rev() {
+            match m {
+                opencode_kit::model::Message::User { .. } => break,
+                opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => {
+                    if last_idle.is_none() {
+                        last_idle = Some(mi);
+                    }
+                }
+                opencode_kit::model::Message::Assistant(a) => {
+                    if let Some(parts) = drip.get(sid).and_then(|s| s.get(&a.id)) {
+                        pending.extend(parts.keys().copied().map(|pi| (mi, pi)));
+                    }
+                }
+                _ => {}
             }
-            if let Some(&(t, _)) = at.get(1) {
-                next = next.min(t + delay - now);
+        }
+        // Only edited/new messages need discovery. Stop at any user prompt or `Idle` notice so a
+        // previous run's reply is never re-dripped while a follow-up prompt sits in `inboxes`.
+        for (mi, m) in t.messages.iter().enumerate().skip(from).rev().take_while(|(_, m)| !turn_boundary(m)) {
+            let opencode_kit::model::Message::Assistant(a) = m else { continue };
+            pending.extend(a.parts.iter().enumerate().filter_map(|(pi, p)| matches!(p, opencode_kit::model::Part::Text { .. }).then_some((mi, pi))));
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        let mut seen = hold.seen.borrow_mut();
+        let mut seen_order = hold.seen_order.borrow_mut();
+        let mut keep_len = 0usize;
+        let mut live_keys = Vec::with_capacity(pending.len());
+        for idx in 0..pending.len() {
+            let (mi, i) = pending[idx];
+            let Some(opencode_kit::model::Message::Assistant(a)) = t.messages.get(mi) else { continue };
+            let Some(opencode_kit::model::Part::Text { text }) = a.parts.get(i) else { continue };
+            if text.trim().is_empty() { continue; }
+            let existing = drip.get(sid).and_then(|s| s.get(&a.id)).is_some_and(|p| p.contains_key(&i));
+            let part_live = live && a.completed.is_none() && last_idle.is_none_or(|idle_mi| mi > idle_mi);
+            if !part_live && !existing {
+                Hold::mark_seen(&mut seen, &mut seen_order, PartKey { session: sid.to_owned(), message: a.id.clone(), part: i });
+                continue;
             }
-            changed |= (at.len() > 1).then(|| at[0].1) != was;
-            // Its last length is the base for the next words while it streams.
-            at.len() > 1 || live_keys.contains(key)
+            let d = if let Some(d) = drip.get_mut(sid).and_then(|s| s.get_mut(&a.id)).and_then(|p| p.get_mut(&i)) {
+                // Skipped settled parts still experience the same per-frame dt on their next delta.
+                d.last_tick = last_poll;
+                d
+            } else {
+                visible_changed = true;
+                let key = PartKey { session: sid.to_owned(), message: a.id.clone(), part: i };
+                // Entering a session, completed assistant steps, and non-trailing parts start
+                // at full length so only bytes arriving while viewing this session animate.
+                let already_seen = seen.contains(&key)
+                    || prior_len.is_none()
+                    || a.completed.is_some()
+                    || i + 1 < a.parts.len();
+                let sess_map = match drip.get_mut(sid) {
+                    Some(m) => m,
+                    None => drip.entry(sid.to_owned()).or_default(),
+                };
+                let msg_map = match sess_map.get_mut(&a.id) {
+                    Some(m) => m,
+                    None => sess_map.entry(a.id.clone()).or_default(),
+                };
+                msg_map.entry(i).or_insert_with(|| Drip::new(text.len(), part_live, already_seen, instant, now))
+            };
+            let was_draining = d.shown < d.last_len;
+            d.message = mi;
+            let (c, wake) = d.step(text, part_live, instant, now, step_dt);
+            changed |= c;
+            visible_changed |= c || (d.shown < d.last_len) != was_draining;
+            if let Some(w) = wake {
+                next = next.min(w);
+                pending[keep_len] = (mi, i);
+                keep_len += 1;
+            }
+            if d.shown >= d.last_len && d.last_len > 0
+                && !seen.iter().any(|k| k.part == i && k.message == a.id && k.session == sid)
+            {
+                Hold::mark_seen(&mut seen, &mut seen_order, PartKey { session: sid.to_owned(), message: a.id.clone(), part: i });
+            }
+            live_keys.push((mi, i));
+        }
+        pending.truncate(keep_len);
+        drip.retain(|session, messages| {
+            messages.retain(|_, parts| {
+                let before = parts.len();
+                parts.retain(|&part, d| {
+                    session == sid && (d.message < from || live_keys.binary_search(&(d.message, part)).is_ok())
+                        && !matches!(d.phase, DripPhase::Done)
+                });
+                let removed = parts.len() != before;
+                if session == sid && prior_len.is_some() {
+                    changed |= removed;
+                    visible_changed |= removed;
+                }
+                !parts.is_empty()
+            });
+            !messages.is_empty()
         });
+        checked = Some(t.messages.len());
+    });
+    {
+        let mut poll = hold.poll.borrow_mut();
+        match checked {
+            Some(len) => match &mut *poll {
+                Poll::Current { session, version: v, live: l, instant: i, len: plen } if session == sid => {
+                    *v = version;
+                    *l = live;
+                    *i = instant;
+                    *plen = len;
+                }
+                slot => *slot = Poll::Current { session: sid.to_owned(), version, live, instant, len },
+            },
+            _ => *poll = Poll::Unversioned,
+        }
     }
-    if hold != *s.line_hold() {
-        *s.line_hold_mut() = hold;
-    }
+    hold.last_poll.set(now);
     if next.is_finite() {
-        tx.wake_after(std::time::Duration::from_secs_f64(next.max(0.0)));
+        let wait = next.max(0.0);
+        let due = now + wait;
+        let already = hold.wake_due.get().is_some_and(|armed| {
+            armed > now + 1e-6 && armed <= due + 1e-6 && armed - now <= wait + 0.5
+        });
+        if !already {
+            hold.wake_due.set(Some(due));
+            tx.wake_after(std::time::Duration::from_secs_f64(wait));
+        }
+    } else {
+        hold.wake_due.set(None);
+    }
+    if visible_changed {
+        let _ = s.line_hold_mut();
     }
     changed
 }
 
-/// A reply's words (`md` of the text and its word fade) in `body`, its padded column. For Grow,
-/// then show, the column takes the whole text's height from an unseen copy in the same grid cell
-/// while only the first `shown` bytes draw, so the row opens a line before its words come. The
-/// words stay its first child either way, keeping their place and their names.
-pub fn words(body: El, md: impl Fn(&str, f32) -> El, text: &str, fade: f32, shown: Option<usize>) -> El {
-    match shown.filter(|&n| n < text.len() && text.is_char_boundary(n)) {
-        None => body.child(md(text, fade)),
-        Some(n) => body
-            .equal_columns(1)
-            .child(md(&text[..n], fade).grid_cell(0))
-            .child(col().key("words-size").w_full().grid_cell(0).opacity(0.0).inert().child(md(text, 0.0))),
+/// Snaps `n` back to a clean word boundary and strips any dangling bare block marker (`1. `,
+/// `- `, `### `, ``` ``` ```, `| ---`) or incomplete table row so a new block never mounts
+/// half-empty. Inline delimiter closing (`**`, `` ` ``, `[label](url`) is handled by
+/// `rune-kit::markdown::stream`.
+fn snap_stream_slice(text: &str, mut n: usize) -> usize {
+    if n >= text.len() {
+        return text.len();
     }
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    let bytes = text.as_bytes();
+    let mut w = n;
+    for _ in 0..16 {
+        if w == 0 {
+            break;
+        }
+        let c = bytes[w - 1];
+        if c == b' ' || b"\n\t.,!?;:)]".contains(&c) {
+            break;
+        }
+        w -= 1;
+    }
+    if w > 0 && text.is_char_boundary(w) && (n - w) < 16 {
+        n = w;
+    }
+    // Hold back an incomplete trailing Markdown table row (`| ...` without its closing `\n`)
+    // so columns never snap mid-row before the cells finish.
+    let cur_ls = text[..n].rfind('\n').map_or(0, |i| i + 1);
+    let cur_line = text[cur_ls..n].trim_start();
+    if cur_line.starts_with('|') && (n - cur_ls) < 280 {
+        n = cur_ls.saturating_sub(1);
+    }
+    loop {
+        let trimmed = text[..n].trim_end_matches([' ', '\t']);
+        let ls = trimmed.rfind('\n').map_or(0, |i| i + 1);
+        let last = trimmed[ls..].trim();
+        if is_bare_block_prefix(last) && ls > 0 {
+            n = ls.saturating_sub(1);
+            continue;
+        }
+        if last.starts_with('|') && last.len() < 280 && ls > 0 {
+            let before = trimmed[..ls.saturating_sub(1)].trim_end_matches([' ', '\t']);
+            let prev_ls = before.rfind('\n').map_or(0, |i| i + 1);
+            let prev = before[prev_ls..].trim();
+            if !prev.starts_with('|') {
+                n = ls.saturating_sub(1);
+                continue;
+            }
+        }
+        break;
+    }
+    n
 }
 
-/// The room over Working: [`CUSHION`] for Held room, else none.
-pub fn room<S: TimelineHost>(s: &S) -> f32 {
-    if reveal(s.knobs()) == Reveal::HeldRoom { CUSHION } else { 0.0 }
+fn is_bare_block_prefix(line: &str) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    if line.bytes().all(|b| b == b'#') {
+        return true;
+    }
+    if matches!(line, "-" | "*" | "+" | ">" | "|" | "---" | "***" | "___") {
+        return true;
+    }
+    let stem = line.strip_suffix('.').or_else(|| line.strip_suffix(')')).unwrap_or(line);
+    if !stem.is_empty() && stem.len() <= 4 && stem.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if line.starts_with('|') && line.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ')) {
+        return true;
+    }
+    if (line.starts_with("```") || line.starts_with("~~~")) && !line.contains(' ') {
+        return true;
+    }
+    false
 }

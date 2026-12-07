@@ -58,8 +58,14 @@ pub fn listen_outbox(host: &dyn SendFailedHost) {
 /// What the storage thread sent back for this server: its stored prompts, a row that couldn't
 /// be saved, a writer that was gone.
 pub(super) fn take_mail(host: &mut dyn SendFailedHost) -> bool {
-    let Some(server) = host.unsent().store.server().map(str::to_owned) else { return false };
-    store::listen(&server, host.waker());
+    let server = {
+        let Some(server) = host.unsent_untracked().store.server() else { return false };
+        store::listen(server, host.waker());
+        if !store::has_mail() {
+            return false;
+        }
+        server.to_owned()
+    };
     let mail = store::take(&server);
     let changed = !mail.is_empty();
     for m in mail {
@@ -125,9 +131,9 @@ pub fn show_outbox(host: &mut dyn SendFailedHost) {
         if already_in_inbox {
             continue;
         }
+        let delivery = s.prompt.as_ref().and_then(|p| p.delivery).unwrap_or(Delivery::Steer);
         let has_steering = host.inboxes().get(&s.session).is_some_and(|i| i.steering().next().is_some());
-        if s.inbox && has_steering {
-            let delivery = s.prompt.as_ref().and_then(|p| p.delivery).unwrap_or(Delivery::Steer);
+        if s.inbox && (delivery == Delivery::Queue || has_steering || host.is_session_busy(&s.session)) {
             let item = InboxItem { id: s.id.clone(), text: s.draft.text.clone(), files: s.files.clone(), delivery };
             let later_pos = (delivery == Delivery::Queue)
                 .then(|| {
@@ -542,30 +548,54 @@ pub(super) fn run_outbox_action(host: &mut dyn SendFailedHost, id: &str, action:
     remove_from_outbox(host, id, action);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutboxAction {
+    Retry,
+    Edit,
+    Delete,
+}
+
+impl OutboxAction {
+    fn parse(action: &str) -> Option<Self> {
+        match action {
+            "outbox-retry" => Some(Self::Retry),
+            "outbox-edit" => Some(Self::Edit),
+            "outbox-delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
 /// The bubble's or its menu's Retry now, Edit in composer or Delete.
 pub fn outbox_action(host: &mut dyn SendFailedHost, id: &str, action: &str) {
+    let Some(kind) = OutboxAction::parse(action) else {
+        return;
+    };
     let Some(s) = host.unsent().get(id).filter(|s| s.journaled).cloned() else {
         return;
     };
-    if action == "outbox-retry" {
-        if s.state() == State::Failed {
-            super::step_send(host, id, Event::Retry);
-            if matches!(s.phase, Phase::Failed { restored: true, .. }) && matches_restored(host, &s) {
-                host.composer_mut().clear();
-                host.clear_composer_attachments_and_quotes();
+    match kind {
+        OutboxAction::Retry => {
+            if s.state() == State::Failed {
+                super::step_send(host, id, Event::Retry);
+                if matches!(s.phase, Phase::Failed { restored: true, .. }) && matches_restored(host, &s) {
+                    host.composer_mut().clear();
+                    host.clear_composer_attachments_and_quotes();
+                }
             }
+            if let Retry::Backoff { attempts, .. } = host.unsent().retry {
+                host.unsent_mut().retry = Retry::Backoff { attempts, until: 0.0 };
+            }
+            pump_outbox(host);
         }
-        if let Retry::Backoff { attempts, .. } = host.unsent().retry {
-            host.unsent_mut().retry = Retry::Backoff { attempts, until: 0.0 };
+        OutboxAction::Edit | OutboxAction::Delete => {
+            let act = if kind == OutboxAction::Edit { AfterCheck::Edit } else { AfterCheck::Delete };
+            if act == AfterCheck::Edit && matches!(s.phase, Phase::Waiting { .. } | Phase::Failed { .. }) && !host.is_session_here(&s.session) {
+                return;
+            }
+            super::step_send(host, id, Event::Act(act));
         }
-        pump_outbox(host);
-        return;
     }
-    let act = if action == "outbox-edit" { AfterCheck::Edit } else { AfterCheck::Delete };
-    if act == AfterCheck::Edit && matches!(s.phase, Phase::Waiting { .. } | Phase::Failed { .. }) && !host.is_session_here(&s.session) {
-        return;
-    }
-    super::step_send(host, id, Event::Act(act));
 }
 
 /// Takes prompt `id` out of the outbox and the timeline; an Edit puts its words in the

@@ -21,8 +21,6 @@ use crate::slash::Slash;
 use crate::{App, Route, Source};
 use opencode_i18n::t;
 
-const SHORTCUT: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(11.0);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Attach,
@@ -52,12 +50,12 @@ impl Item {
         }
     }
 
-    fn shortcut(self) -> String {
+    fn keycaps(self) -> Vec<String> {
         match self {
-            Item::Attach => crate::keymap::Bind::Attach.label(),
-            Item::Commands => "/".into(),
-            Item::Context => "@".into(),
-            Item::Shell => "!".into(),
+            Item::Attach => crate::keymap::Bind::Attach.keycaps(),
+            Item::Commands => vec!["/".into()],
+            Item::Context => vec!["@".into()],
+            Item::Shell => vec!["!".into()],
         }
     }
 }
@@ -303,6 +301,7 @@ impl App {
                     let queue = alternate != (self.settings.follow_up == crate::settings::FollowUp::Queue);
                     prompt.delivery = Some(if queue { Delivery::Queue } else { Delivery::Steer });
                 }
+                let switched = (prompt.delivery != Some(Delivery::Queue)).then(|| prompt.model.clone()).flatten();
                 let staged = self.session(&id).and_then(|i| i.revert.as_ref()).is_some();
                 let w = if staged {
                     Write::SendFromRevert { session: id.clone(), prompt }
@@ -311,6 +310,9 @@ impl App {
                 };
                 if !self.write(w) {
                     return;
+                }
+                if let Some(model) = switched {
+                    self.composer_ext.pickers.note_switched(&id, model);
                 }
                 if staged {
                     self.commit_staged_revert(&id);
@@ -437,7 +439,7 @@ pub fn exit_shell_button(p: &Pal, wide: bool) -> El {
             }
         })
         .child(word)
-        .children(wide.then(|| crate::keymap::chips(p, vec![t!("common.key.esc").to_owned()])))
+        .children(wide.then(|| opencode_ui::keycap::chord(p, [t!("common.key.esc")], opencode_ui::keycap::Size::Sm, opencode_ui::keycap::Tone::Row)))
 }
 
 /// The menu over the + button, and the scrim that closes it as siblings so the anchored menu
@@ -491,7 +493,10 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| s.choose_add(item, tx))
                 .child(text(item.label()).font(UI).color(p.text))
                 .child(spacer())
-                .child(row().key("shortcut").min_w(20.0).center().child(text(item.shortcut()).font(SHORTCUT).color(p.faint))),
+                .child({
+                    let tone = if active { opencode_ui::keycap::Tone::Selected } else { opencode_ui::keycap::Tone::Row };
+                    opencode_ui::keycap::chord(p, item.keycaps(), opencode_ui::keycap::Size::Md, tone).key("shortcut")
+                }),
         );
     }
     let scrim = el().key("add-dismiss")

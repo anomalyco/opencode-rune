@@ -12,7 +12,7 @@ use rune_knobs::Knobs;
 
 use crate::composer::attachments::push_unique;
 use crate::composer::history::{Entry, PromptHistory, arrow_up};
-use crate::composer::{ComposerHost, dock, is_stop_shortcut, land};
+use crate::composer::{ComposerHost, dock, is_stop_shortcut_tx, land};
 use crate::arrivals::{Arrivals, Seen};
 use crate::fixture::{SESSION_ID, transcript};
 use crate::palette::{Pal, pal};
@@ -177,7 +177,7 @@ impl ComposerHost for Host {
         true
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.busy && is_stop_shortcut(ev) {
+        if self.busy && is_stop_shortcut_tx(ev, tx) {
             self.composer_stop(tx);
             return true;
         }
@@ -224,6 +224,7 @@ pub fn is_dark(cx: &Cx<Host>) -> bool {
 /// Renders the read-only session timeline inside a centered panel stage, at `s.zoom` (`Cx::zoom`).
 pub fn view(s: &Host, cx: &mut Cx<Host>) -> El {
     cx.zoom(s.zoom);
+    crate::scroller::set_device_scale(cx.env().scale);
     crate::themes::set_active(&s.theme);
     let p: &Pal = pal(is_dark(cx));
     let body = if s.show_composer {
@@ -313,9 +314,12 @@ pub fn start_motion(s: &mut Host) {
 pub fn stream(s: &mut Host, more: &str) {
     if let Some(t) = s.talk.borrow_mut().as_mut()
         && let Some(Message::Assistant(a)) = t.messages.last_mut()
-        && let Some(Part::Text { text }) = a.parts.last_mut()
     {
-        text.push_str(more);
+        a.parts.update_last(|part| {
+            if let Part::Text { text } = part {
+                text.push_str(more);
+            }
+        });
     }
 }
 

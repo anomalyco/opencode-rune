@@ -29,13 +29,11 @@ pub(super) const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).trackin
 pub(super) const DESC: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(0.05);
 /// `question-custom-input`: 13 px on an 18 px line (`question-prompt.css:397-420`).
 pub(super) const INPUT: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0);
-/// A number key's cap (`keybind-v2` at the shortcut's 10 px, regular).
-const KEY: TextStyle = TextStyle::new(10.0, 400.0).lh(11.0).tracking(0.05).features("\"tnum\", \"lnum\"");
 fn custom_label() -> &'static str {
     opencode_i18n::t!("ui.question.custom.answerPlaceholder")
 }
-/// The footer tray's height: 16 pt over and 8 pt under the 32 pt buttons, inside its borders.
-const TRAY_H: f32 = 57.0;
+/// The footer tray's height: 16 pt over and 8 pt under the 28 pt buttons, inside its borders.
+const TRAY_H: f32 = 53.0;
 /// How far the tray tucks up under the body (`margin-block-start: -9px`).
 const TUCK: f32 = 9.0;
 /// The gap the dock keeps from the top of the pane (`measure`'s `gap`), and its floor.
@@ -144,11 +142,11 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let body = col()
         .key("question")
         .w_full()
-        .pt(8.0)
-        .px(12.0)
+        .pt(10.0)
+        .px(16.0)
         .pb(12.0)
-        .gap(16.0)
-        .radius(10.0)
+        .gap(12.0)
+        .radius(crate::composer::RADIUS)
         .fill(p.bg_base)
         .transition(fade())
         .child(header)
@@ -162,9 +160,9 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
 
     let last = f.last(tab);
     // Both labels keep their room so the button doesn't change width between Next and Submit.
-    let advance_w = [opencode_i18n::t!("ui.common.next"), opencode_i18n::t!("ui.common.submit")].map(|l| rune::text::measure(l, &[], BUTTON, None).0).into_iter().fold(0.0, f32::max) + 30.0;
-    let submit = submit_hint(s.dock_question_submit());
-    let back = if MAC { "⌘[".to_owned() } else { format!("{}+←", opencode_i18n::t!("common.key.alt")) };
+    let advance_w = [opencode_i18n::t!("ui.common.next"), opencode_i18n::t!("ui.common.submit")].map(|l| rune::text::measure(l, &[], BUTTON, None).0).into_iter().fold(0.0, f32::max) + 24.0;
+    let submit = super::submit_keys(s.dock_question_submit());
+    let back = crate::keymap::Bind::QuestionBack.keycaps();
     let footer = row()
         .key("question-footer")
         .w_full()
@@ -176,7 +174,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         // whole device pixels and lays out as such (`border_layout`: 1 pt each side at 1x, 0.667
         // at 1.5x). It sits under the body's bottom edge (`paint_order`), so the body's shadow
         // falls on it.
-        .corners([0.0, 0.0, 10.0, 10.0])
+        .corners([0.0, 0.0, crate::composer::RADIUS, crate::composer::RADIUS])
         .fill(p.layer1)
         .border_sides([0.5, 0.5, 0.5, 0.5], p.border)
         .border_layout()
@@ -184,7 +182,10 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .center_y()
         .transition(fade())
         .child({
-            let b = button(p, "q-dismiss", opencode_i18n::t!("ui.common.dismiss"), Variant::GhostMuted, None, live).help(format!("{} Esc", opencode_i18n::t!("ui.common.dismiss"))).help_above();
+            let b = button(p, "q-dismiss", opencode_i18n::t!("ui.common.dismiss"), Variant::GhostMuted, None, live)
+                .help(opencode_i18n::t!("ui.common.dismiss"))
+                .help_keys([opencode_i18n::t!("common.key.esc")])
+                .help_above();
             if live { b.on_press_tx(|s: &mut S, tx: &mut Tx| if let Some(f) = asking(s) { dismiss(s, &f, tx) }) } else { b }
         })
         .child(spacer())
@@ -193,7 +194,10 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .key("q-actions")
                 .gap(8.0)
                 .children((tab > 0).then(|| {
-                    let b = button(p, "q-back", opencode_i18n::t!("ui.common.back"), Variant::Neutral, None, live).help(format!("{} {back}", opencode_i18n::t!("ui.common.back"))).help_above();
+                    let b = button(p, "q-back", opencode_i18n::t!("ui.common.back"), Variant::Neutral, None, live)
+                        .help(opencode_i18n::t!("ui.common.back"))
+                        .help_keys(back)
+                        .help_above();
                     if live {
                         b.on_press_tx(|s: &mut S, tx: &mut Tx| {
                             let Some(f) = asking(s) else { return };
@@ -209,7 +213,8 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                     let b = button(p, "q-next", label, if last { Variant::Contrast } else { Variant::Neutral }, None, live)
                         .w(advance_w)
                         .justify_center()
-                        .help(format!("{label} {submit}"))
+                        .help(label)
+                        .help_keys(submit)
                         .help_above();
                     if live { b.on_press_tx(|s: &mut S, tx: &mut Tx| if let Some(f) = asking(s) { next(s, &f, tx) }) } else { b }
                 }),
@@ -327,12 +332,19 @@ pub(super) fn mark(p: &Pal, multi: bool, picked: bool, keyboard: bool) -> El {
 /// and `box-shadow` ease on `feedback` (`--keybind-transition-duration`, `keybind.css`): the fill
 /// and the outline are two layers that cross-fade.
 pub(super) fn shortcut(p: &Pal, n: usize, picked: bool, keyboard: bool) -> El {
+    use crate::keycap::{Size, Tone, fill as cap_fill, ink as cap_ink, optical_offset};
     let ease = feedback(keyboard);
-    let layer = |key: &'static str, on: bool| el().key(key).absolute(0.0, 0.0).w_full().h_full().radius(2.0).opacity(if on { 1.0 } else { 0.0 }).opacity_motion(ease);
-    let fill = layer("fill", !picked).fill(p.layer3);
-    let ring = layer("ring", picked).box_shadow(Shadow { spread: 1.0, color: p.q.border_strong, inset: true, ..Shadow::default() });
-    let cap = row().key("cap").h(14.0).min_w(14.0).px(4.0).center().radius(2.0).child(fill).child(ring);
-    row().key("shortcut").h(20.0).self_center().center_y().child(cap.child(text(n.to_string()).font(KEY).color(p.muted)))
+    let (side, _, radius, _, font) = Size::Sm.metrics();
+    let label = n.to_string();
+    let (dx, dy) = optical_offset(&label, font);
+    let layer = |key: &'static str, on: bool| el().key(key).absolute(0.0, 0.0).w_full().h_full().radius(radius).opacity(if on { 1.0 } else { 0.0 }).opacity_motion(ease);
+    let fill = layer("fill", !picked).fill(cap_fill(p, Tone::Row));
+    let ring = layer("ring", picked)
+        .fill(cap_fill(p, Tone::Selected))
+        .box_shadow(Shadow { spread: 0.75, color: p.q.border_strong, inset: true, ..Shadow::default() });
+    let glyph = text(label).font(font).color(cap_ink(p, if picked { Tone::Selected } else { Tone::Row })).offset(dx, dy);
+    let cap = row().key("cap").w(side).h(side).center().radius(radius).child(fill).child(ring).child(glyph);
+    row().key("shortcut").h(20.0).self_center().center_y().child(cap)
 }
 
 /// "Type your own answer" (`question-option[data-custom]`): its mark, the field in an answer's
@@ -346,7 +358,7 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
     let on = s.dock().custom_on(&k);
     let edit = s.dock().typed.get(&k).cloned().unwrap_or_else(|| TextEdit::new(""));
     let (id, field_key) = (f.id.clone(), field.key.clone());
-    let input = crate::style::field(&edit, INPUT)
+    let mut input = crate::style::field(&edit, INPUT)
         .key("q-input")
         .spellcheck(s.composer_spellcheck())
         .label(custom_label())
@@ -355,19 +367,35 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
         .w_full()
         .color(p.text)
         .placeholder(custom_label(), if editing { p.faint } else { p.text })
-        .caret(p.text, p.selection).selection_style(p.field_selection)
-        .on_edit(move |s: &mut S| s.dock_mut().typed_mut(&id, &field_key))
-        .on_input_change(|s: &mut S, _| {
-            let Some(f) = asking(s) else { return };
-            let (tab, _) = place(s, &f);
-            let k = f.key(tab);
-            let d = s.dock_mut();
-            d.custom.insert(k.clone());
-            if !f.multi(tab) {
-                d.picks.remove(&k);
-            }
-        })
-        .on_input_key(|s: &mut S, ev, tx| typed_key(s, ev, tx));
+        .caret(p.text, p.selection).selection_style(p.field_selection);
+    if live {
+        input = input
+            .on_edit(move |s: &mut S| s.dock_mut().typed_mut(&id, &field_key))
+            .on_focus_change(|s: &mut S, focused: bool, _tx: &mut Tx| {
+                if focused {
+                    s.composer_edit_mut().focused = false;
+                    if let Some(f) = asking(s) {
+                        let (tab, _) = place(s, &f);
+                        let d = dock(s, &f);
+                        d.focus = rows(&f.fields[tab]).len();
+                        d.keyboard = false;
+                    }
+                }
+            })
+            .on_input_change(|s: &mut S, _| {
+                let Some(f) = asking(s) else { return };
+                let (tab, _) = place(s, &f);
+                let k = f.key(tab);
+                let d = dock(s, &f);
+                d.custom.insert(k.clone());
+                if !f.multi(tab) {
+                    d.picks.remove(&k);
+                }
+            })
+            .on_input_key(|s: &mut S, ev, tx| typed_key(s, ev, tx));
+    } else {
+        input = input.disabled(true).focusable(false);
+    }
     // Six lines at most, then it scrolls inside itself, with a plain `overflow-y: auto` box's bar.
     let input = crate::scroller::scroller(format!("q-input-scroll-{tab}")).build::<S>(p, col().grow(1.0).min_w(0.0).max_h(FIELD_MAX_H), input);
     // Open, the field gets a box of its own with the focus ring. 5 over and under its 18 pt
@@ -477,7 +505,7 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let m = ev.mods;
-    if editing(s, &f, tab) || m.alt || m.ctrl || m.cmd || matches!(ev.key, Key::Command(_)) {
+    if editing(s, &f, tab) || tx.focused() == Some("q-input") || m.alt || m.ctrl || m.cmd || matches!(ev.key, Key::Command(_)) {
         return false;
     }
     let digit = match &ev.key {
@@ -577,6 +605,9 @@ pub(super) fn enter_field<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
 fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(f) = asking(s) else { return false };
     let (tab, _) = place(s, &f);
+    if super::busy(s, &f) {
+        return ev.key == Key::Escape || back(ev) || advance(ev);
+    }
     let n = rows(&f.fields[tab]).len();
     let m = ev.mods;
     if ev.key == Key::Escape {
@@ -590,7 +621,7 @@ fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         stop_typing(s, &f, tab);
         return key(s, ev, tx);
     }
-    let at_start = s.dock().typed.get(&f.key(tab)).is_none_or(|t| t.focus == 0 && t.anchor == 0);
+    let at_start = s.dock().typed.get(&f.key(tab)).is_none_or(|t| !t.is_composing() && t.focus == 0 && t.anchor == 0);
     if ev.key == Key::Up && n > 0 && at_start && !m.shift && !m.alt && !m.cmd && !m.ctrl {
         tx.instant();
         stop_typing(s, &f, tab);

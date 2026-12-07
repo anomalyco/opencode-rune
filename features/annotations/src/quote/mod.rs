@@ -457,6 +457,7 @@ fn add_text(host: &mut dyn QuoteHost, text: String, from: Option<serde_json::Val
     tx.clear_text_selection();
     // The card lands in the click, with nothing moving, as in Desktop.
     tx.instant();
+    tx.follow_edge();
     let (key, anchor) = {
         let q = host.quotes_mut();
         let source = q.selection.take().filter(|_| !outside).map(|h| h.source).unwrap_or_default();
@@ -577,6 +578,8 @@ pub fn toolbar<H: QuoteHost + 'static>(s: &H, p: &Pal, cx: &mut Cx<H>) -> Option
     Some(
         bar_with::<H>(p, placed.truncated, |s: &mut H, tx: &mut Tx| add(s, !tx.mods().alt, tx))
             .absolute(placed.x, placed.y)
+            .unmirrored()
+            .paint_contained_self()
             .opacity(placed.opacity),
     )
 }

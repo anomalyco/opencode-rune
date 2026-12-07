@@ -17,12 +17,14 @@ pub mod sidebar;
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 use opencode_kit::client::{DEFAULT_SERVER, Write};
 use opencode_kit::model::{LocationInfo, Project, ProjectIcon, SessionInfo};
 use opencode_kit::path;
 use opencode_kit::servers::ServerKey;
-use rune::{FileDialogOptions, Tx};
+use rune::{Tracked, Tx};
 use serde_json::{Map, Value, json};
 
 pub use host::{
@@ -35,10 +37,9 @@ use host::storage_update_host;
 /// Overlay stack identifier for the remote directory picker dialog (`opencode_kernel::OverlayStack`).
 pub const REMOTE_PICKER_OVERLAY_ID: &str = "dialog.remote_picker";
 
+/// Window-scoped project/sidebar UI state (everything except per-server `used` project IDs).
 #[derive(Default)]
-pub struct ProjectsState {
-    /// Projects this client has opened or used, most recent first.
-    pub used: Vec<String>,
+pub struct ProjectsInner {
     /// Whether Home's compact project filter popover is open.
     pub home_menu_open: bool,
     /// The narrow Home's projects dropdown's width: its popover takes it (`sameWidth`).
@@ -58,21 +59,47 @@ pub struct ProjectsState {
     pub recent: sidebar::Recent,
 }
 
+/// Per-server `used` project IDs and window-scoped sidebar/Home project state, split into two
+/// [`Tracked`] cells so per-server checkout swaps trade `used` with `std::mem::swap` without
+/// bumping window-scoped UI state.
+#[derive(Default)]
+pub struct ProjectsState {
+    /// Projects this client has opened or used, most recent first.
+    pub used: Tracked<Vec<String>>,
+    state: Tracked<ProjectsInner>,
+}
+
+impl Deref for ProjectsState {
+    type Target = ProjectsInner;
+    #[inline]
+    fn deref(&self) -> &ProjectsInner {
+        &self.state
+    }
+}
+
+impl DerefMut for ProjectsState {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ProjectsInner {
+        &mut self.state
+    }
+}
+
 impl ProjectsState {
-    /// Hash of the fields read by [`home::sync`] (`used`, `organize_order`, `organize_expanded`),
-    /// so Home's sync stamp does not churn when per-server swaps restore identical values.
+    /// Per-window cell ID of the sidebar/organize/Home project state.
+    #[inline]
+    pub fn state_id(&self) -> u32 { Tracked::id(&self.state) }
+
+    /// Monotonic write version of the window-scoped sidebar/organize/Home project state.
+    #[inline]
+    pub fn state_version(&self) -> u64 {
+        Tracked::version(&self.state)
+    }
+
+    /// Untracked hash of the fields read by [`home::sync`] (`used`), so Home's sync stamp does
+    /// not churn when per-server swaps restore identical values.
     pub fn home_sync_stamp(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        self.used.hash(&mut h);
-        self.organize_order.hash(&mut h);
-        self.organize_expanded.len().hash(&mut h);
-        let mut expanded_xor = 0u64;
-        for k in &self.organize_expanded {
-            let mut eh = DefaultHasher::new();
-            k.hash(&mut eh);
-            expanded_xor ^= eh.finish();
-        }
-        expanded_xor.hash(&mut h);
+        Tracked::untracked(&self.used).hash(&mut h);
         h.finish()
     }
 
@@ -197,7 +224,7 @@ pub fn init_used_projects(host: &mut dyn ProjectsHost, saved: Option<Vec<String>
             }
         }
     }
-    host.project_state_mut().used = used;
+    *host.project_state_mut().used = used;
 }
 
 /// Marks project `id` as used most recently by this client and saves the list in live mode.
@@ -206,13 +233,21 @@ pub fn touch_project(host: &mut dyn ProjectsHost, id: &str) {
         return;
     }
     let now = host.now_ms();
-    if let Some(p) = host.projects_mut().iter_mut().find(|p| p.id == id) {
-        p.active = p.active.max(now);
+    if let Some(idx) = host.projects().iter().position(|p| p.id == id)
+        && host.projects()[idx].active < now
+    {
+        host.projects_mut()[idx].active = now;
     }
-    let used = &mut host.project_state_mut().used;
-    used.retain(|x| x != id);
-    used.insert(0, id.to_owned());
-    save_used_projects(host);
+    let already_first = {
+        let used = Tracked::untracked(&host.project_state().used);
+        used.first().map(String::as_str) == Some(id) && !used[1..].iter().any(|x| x == id)
+    };
+    if !already_first {
+        let used = &mut *host.project_state_mut().used;
+        used.retain(|x| x != id);
+        used.insert(0, id.to_owned());
+        save_used_projects(host);
+    }
 }
 
 /// Persists `project_state.used` to `opencode.global.dat` (`server.usedProjectIDs`) when live and
@@ -223,13 +258,25 @@ pub fn save_used_projects(host: &mut dyn ProjectsHost) {
         return;
     }
     let scope = used_projects_scope(host, &base);
-    let ids = host.project_state().used.clone();
+    let ids = host.project_state().used.to_vec();
     storage_update_host(host, home::GLOBAL, "server", |m| {
         let used = m.entry("usedProjectIDs").or_insert_with(|| Value::Object(Map::new()));
         if let Some(used) = used.as_object_mut() {
             used.insert(scope, json!(ids));
         }
     });
+}
+
+/// All projects on the server, most recently active first, one per directory
+/// (`projects.unique()` in `packages/app/src/runtime/server/runtime.tsx`).
+pub fn unique_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
+    let mut by_activity: Vec<&Project> = host.projects().iter().collect();
+    by_activity.sort_by_key(|p| std::cmp::Reverse(p.active));
+    let mut seen_dirs = HashSet::new();
+    by_activity
+        .into_iter()
+        .filter(|p| seen_dirs.insert(opencode_servers::home::same_directory_key(&p.directory)))
+        .collect()
 }
 
 /// Projects this client has used, in the server's order (most recently active first), one per
@@ -244,15 +291,9 @@ pub fn used_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
         .filter_map(|id| projects.iter().find(|p| &p.id == id))
         .map(|p| opencode_servers::home::same_directory_key(&p.directory))
         .collect();
-    let mut by_activity: Vec<&Project> = projects.iter().collect();
-    by_activity.sort_by_key(|p| std::cmp::Reverse(p.active));
-    let mut seen_dirs = HashSet::new();
-    by_activity
+    unique_projects(host)
         .into_iter()
-        .filter(|p| {
-            let dir = opencode_servers::home::same_directory_key(&p.directory);
-            used_dirs.contains(&dir) && seen_dirs.insert(dir)
-        })
+        .filter(|p| used_dirs.contains(&opencode_servers::home::same_directory_key(&p.directory)))
         .collect()
 }
 
@@ -261,17 +302,6 @@ pub fn used_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
 pub fn last_used_project(host: &dyn ProjectsHost) -> Option<&Project> {
     let projects = host.projects();
     host.project_state().used.iter().find_map(|id| projects.iter().find(|p| &p.id == id))
-}
-
-/// The used projects: those in the retired Projects sidebar's saved order first, then the
-/// others, most recently active first.
-pub fn organized_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
-    let used = used_projects(host);
-    let active = host.active_server();
-    let order = host.project_state().organize_order.get(active.as_str()).map_or(&[][..], Vec::as_slice);
-    let mut list: Vec<&Project> = order.iter().filter_map(|id| used.iter().find(|p| &p.id == id).copied()).collect();
-    list.extend(used.iter().filter(|p| !order.contains(&p.id)).copied());
-    list
 }
 
 /// Server projects this client hasn't added or has hidden from its used list.
@@ -288,9 +318,17 @@ pub fn other_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
 }
 
 /// Removes project `id` from this client's used list (`HomeProjects` Close); the server keeps it.
+/// Clears Home's selection back to all projects on the active server if the hidden project was
+/// selected.
 pub fn hide_project(host: &mut dyn ProjectsHost, id: &str, tx: &mut Tx) {
     tx.instant();
     let dir = host.project(id).map(|p| opencode_servers::home::same_directory_key(&p.directory));
+    let active_server = host.active_server();
+    let was_selected = dir.as_deref().is_some_and(|d| {
+        let sel = home::selection(host);
+        sel.server.as_ref() == Some(&active_server)
+            && sel.directory.as_deref().is_some_and(|sd| opencode_servers::home::same_directory_key(sd) == d)
+    });
     let drop_ids: HashSet<String> = host
         .projects()
         .iter()
@@ -303,10 +341,14 @@ pub fn hide_project(host: &mut dyn ProjectsHost, id: &str, tx: &mut Tx) {
         st.home_menu_open = false;
     }
     save_used_projects(host);
+    if was_selected {
+        home::focus(host, &active_server);
+    }
 }
 
 /// A Home project row: selects project `id` of the server the window works against, or, when
-/// it's selected, goes back to all of the server's projects (`project.toggled`).
+/// it's selected, goes back to all of the server's projects (`project.toggled`, matching
+/// `packages/app/src/shell/layout/helpers.ts:15-23`).
 pub fn toggle_home_project(host: &mut dyn ProjectsHost, id: &str, tx: &mut Tx) {
     tx.instant();
     let server = host.active_server();
@@ -370,25 +412,29 @@ fn project_containing<'a>(host: &'a dyn ProjectsHost, dir: &str) -> Option<&'a P
         .max_by_key(|p| p.directory.len())
 }
 
-/// Opens the native folder chooser (`⌘O`, "Open project") and opens the chosen folder.
+/// Opens the project folder chooser (`⌘O`, "Open project") for the active server — the native OS
+/// folder dialog when the server shares this computer's filesystem, or [`remote_picker`] otherwise
+/// (WSL, SSH, remote HTTP, or another loopback port) — and opens the chosen folder
+/// (`packages/app/src/workspaces/selection/picker.tsx:29-76`).
 pub fn open_project_dialog(host: &mut dyn ProjectsHost, tx: &mut Tx) {
     tx.instant();
+    let server = host.active_server();
     let restore_composer = host.before_open_project_dialog();
     host.project_state_mut().home_menu_open = false;
-    let options = FileDialogOptions { title: opencode_i18n::t!("command.project.open").into(), ..Default::default() };
-    host.open_folder_dialog(
-        options,
-        tx,
-        Box::new(move |h, result, tx| match result {
-            Ok(Some(path)) => open_project_dir(h, &path.to_string_lossy(), true, tx),
-            Ok(None) => {
-                if restore_composer {
-                    h.restore_composer_focus();
-                }
-            }
-            Err(e) => h.toast_fail(opencode_i18n::t!("rune.status.folderPickerFailed"), &e),
-        }),
-    );
+    let title: String = opencode_i18n::t!("command.project.open").into();
+    let target = server.clone();
+    let on_pick: remote_picker::OnPick = Rc::new(move |h, dir, tx| {
+        if h.active_server() != target {
+            h.switch_server(&target);
+        }
+        open_project_dir(h, &dir, true, tx);
+    });
+    let on_cancel: Option<remote_picker::OnCancel> = restore_composer.then(|| {
+        Rc::new(|h: &mut dyn ProjectsHost, _tx: &mut Tx| {
+            h.restore_composer_focus();
+        }) as remote_picker::OnCancel
+    });
+    remote_picker::pick_settling(host, &server, title, tx, on_pick, on_cancel);
 }
 
 /// Adds `raw_dir` as a project and, when `start_session` is true, opens a new session in it.
@@ -407,6 +453,7 @@ pub fn open_project_dir(host: &mut dyn ProjectsHost, raw_dir: &str, start_sessio
     tx.instant();
     let id = ensure_local_project(host, &dir, None);
     touch_project(host, &id);
+    home::note_project_opened(host, tx);
     host.sort_projects();
     if start_session {
         let ses = make_fixture_session(host, &id, &dir);
@@ -444,6 +491,7 @@ pub fn apply_project_opened(
         host.set_draft_dir(dir.clone());
     }
     touch_project(host, &project_id);
+    home::note_project_opened(host, tx);
     let server_label = host
         .live_server()
         .map(|s| s.base.trim_start_matches("http://").to_owned())

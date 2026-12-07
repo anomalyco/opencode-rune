@@ -243,6 +243,11 @@ pub enum HostMsg {
     HibernateTab {
         tab_id: u64,
     },
+    /// Host-authoritative hidden-frame eviction: releases `tab_id`'s retained GPU snapshot
+    /// slots if `tab_id` is currently hidden.
+    DropHiddenFrame {
+        tab_id: u64,
+    },
     Navigate {
         tab_id: u64,
         url: String,
@@ -608,6 +613,9 @@ pub enum EngineMsg {
         /// Linux: CEF initialized with X11 Ozone (`ozone-platform=x11`), whose clipboard is X11.
         #[serde(default)]
         x11_clipboard: bool,
+        /// The engine retains a bounded LRU of single last-frame snapshots across tab switches.
+        #[serde(default)]
+        retain_hidden_frame: bool,
     },
     ProfileCookies {
         request_id: u64,
@@ -718,6 +726,12 @@ pub enum EngineMsg {
     CopiedImage {
         tab_id: u64,
         png_b64: String,
+    },
+    /// Copy image failed after its fallbacks; `reason` is a short machine token (e.g. `"too_large"`).
+    CopyImageFailed {
+        tab_id: u64,
+        #[serde(default)]
+        reason: String,
     },
     /// Selected text copied or cut by the user for the host app's clipboard (#1308).
     CopiedText {
