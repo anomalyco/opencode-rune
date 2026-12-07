@@ -1,10 +1,8 @@
 // Unified Context tab in OpenCode v2 / Anomaly design language:
-//   1. Header + full-window ShareBar with `opencode.ai/data` 2x2 dot-matrix headroom & 85% needle tick
-//   2. Compact proportional Map inside a recessed 2px-padded `surface-1` tray (concentric radii, top sheen, 1-level zoom)
-//   3. Compact temporal strip (`Added` zero-gridline dot-masked bars | `Total` cumulative 1.5px area curve)
-//   4. Full granular Ledger (`Session` vs `Setup & rules`), synchronized cross-highlighting + inline drilldown
-//
-// Design motifs unified from: `plugins/usage/view.js`, `opencode.ai/data`, `anomalyco/opencode-console`, `anoma.ly/hex`.
+//   1. Header + full-window ShareBar with 85% auto-compact needle tick
+//   2. Compact proportional Map inside a recessed 3px-padded `surface-1` tray
+//   3. Compact temporal strip (`Added` dot-masked bars | `Total` cumulative curve | `Cache` hit rate)
+//   4. Full granular Ledger (`Session` vs `Setup & rules`), synchronized cross-highlighting + drilldown
 
 const ui = require("@opencode/ui");
 const palette = require("./palette");
@@ -51,6 +49,10 @@ function compact(arr) {
 
 function rText(text, w, props) {
     return ui.row({ w, justify: "end", align: "center", shrink: false }, [ui.text(text, props)]);
+}
+
+function fmtNum(env, n) {
+    return env.I18n.Number(Math.round(n || 0));
 }
 
 function inlineDot() {
@@ -100,20 +102,6 @@ function subtleHint(text) {
     });
 }
 
-function isHoverEnter(ev) {
-    if (typeof ev === "boolean") return ev;
-    if (ev && typeof ev === "object") {
-        if (typeof ev.hovered === "boolean") return ev.hovered;
-        if (typeof ev.entered === "boolean") return ev.entered;
-        if (typeof ev.inside === "boolean") return ev.inside;
-        if (typeof ev.over === "boolean") return ev.over;
-        if (typeof ev.hover === "boolean") return ev.hover;
-        if (ev.kind === "hover-enter" || ev.kind === "enter") return true;
-        if (ev.kind === "hover-leave" || ev.kind === "leave") return false;
-    }
-    return false;
-}
-
 const SMALL_KEY = "__small";
 const HOVER_LEAVE_MS = 115;
 
@@ -125,8 +113,7 @@ function cancelHoverLeave(env) {
 }
 
 function setHover(env, catId, ev) {
-    const inside = isHoverEnter(ev);
-    if (inside) {
+    if (ev && ev.entered) {
         cancelHoverLeave(env);
         if (env.state.hoveredCat !== catId) {
             env.state.hoveredCat = catId;
@@ -153,26 +140,19 @@ function toggleSelect(env, catId) {
     bump(env);
 }
 
-// Compute which small buckets fold into the `Setup` tile so hover/click works BOTH ways!
-function computeSmallIds(snap) {
+// Small buckets that fold into the `Setup` / `Other` tile so hover/click stays bidirectional.
+function computeSmallSet(snap) {
     const denom = Math.max(1, snap.measured);
-    const ids = [];
+    const set = new Set();
     for (const b of snap.buckets) {
-        if (b.displayTok > 0 && b.displayTok / denom < 0.018) ids.push(b.id);
+        if (b.displayTok > 0 && b.displayTok / denom < 0.018) set.add(b.id);
     }
-    return ids;
+    return set;
 }
 
 function focusMatches(focus, catId, smallSet) {
     if (!focus) return false;
-    if (focus === SMALL_KEY) return smallSet.has(catId);
-    return focus === catId;
-}
-
-function focusSpecForSvg(focus, smallIds) {
-    if (!focus) return null;
-    if (focus === SMALL_KEY) return smallIds.length > 0 ? smallIds.join(",") : null;
-    return focus;
+    return focus === SMALL_KEY ? smallSet.has(catId) : focus === catId;
 }
 
 function newState() {
@@ -180,11 +160,10 @@ function newState() {
         selectedCat: null,
         hoveredCat: null,
         hoverTimer: null,
-        timeMode: "added",     // "added" | "total" | "cache"
+        timeMode: "added", // "added" | "total" | "cache"
         showAllCats: Object.create(null),
         rawOpening: 0,
-        rawModal: null, // { seq, sid, tab: "text"|"json", filter: "all"|"system"|"messages", state: "loading"|"ready"|"error", data?, error?, collapsed: {} }
-        open: Object.create(null),
+        rawModal: null,
         rev: 0,
         export: { kind: "idle" },
         db: Object.create(null),
@@ -194,8 +173,8 @@ function newState() {
     };
 }
 
-// Double-buffered image display: registers Dep.Image on `wantedId` so redraw fires the instant
-// off-thread decode lands, while keeping the previous loaded frame visible (zero blank flash!).
+// Double-buffered image display: registers Dep.Image on `wantedId` so redraw fires when
+// off-thread decode lands while keeping the previous loaded frame visible (zero flash).
 function readyImage(env, slot, wantedId) {
     if (wantedId) {
         const st = env.Images.State(wantedId);
@@ -227,13 +206,11 @@ function layoutTreemap(items, x0, y0, w0, h0) {
 
     function worstAspect(row, rowSum, side, remSum, remArea) {
         if (rowSum <= 0 || side <= 0 || remSum <= 0 || remArea <= 0) return Infinity;
-        const rowArea = (rowSum / remSum) * remArea;
-        const thickness = rowArea / side;
+        const thickness = ((rowSum / remSum) * remArea) / side;
         if (thickness <= 0) return Infinity;
         let worst = 0;
         for (const it of row) {
-            const a = (it.value / remSum) * remArea;
-            const len = a / thickness;
+            const len = ((it.value / remSum) * remArea) / thickness;
             const r = len > thickness ? len / thickness : thickness / Math.max(0.0001, len);
             if (r > worst) worst = r;
         }
@@ -246,14 +223,12 @@ function layoutTreemap(items, x0, y0, w0, h0) {
         const side = horiz ? h : w;
         const remArea = w * h;
         const row = [list[idx]];
-        let rowSum = list[idx].value;
-        idx++;
+        let rowSum = list[idx++].value;
         while (idx < list.length) {
             const cand = list[idx];
             const curW = worstAspect(row, rowSum, side, remSum, remArea);
             row.push(cand);
-            const nextW = worstAspect(row, rowSum + cand.value, side, remSum, remArea);
-            if (nextW <= curW) { rowSum += cand.value; idx++; }
+            if (worstAspect(row, rowSum + cand.value, side, remSum, remArea) <= curW) { rowSum += cand.value; idx++; }
             else { row.pop(); break; }
         }
         const frac = Math.max(0, Math.min(1, rowSum / Math.max(1e-9, remSum)));
@@ -281,12 +256,12 @@ function layoutTreemap(items, x0, y0, w0, h0) {
     return out;
 }
 
-const rawModal = rawModalMod.create({ CAT_ICON, SUB, rText, compact, bump });
+const rawModal = rawModalMod.create({ CAT_ICON, SUB, rText, compact, bump, fmtNum });
 
 // ============================================================================
-// COMPACT PROPORTIONAL MAP (`h: 112-128px`, concentric radii, top sheen, dot headroom)
+// COMPACT PROPORTIONAL MAP
 // ============================================================================
-function buildMap(env, view, pal, snap, innerW, trackImage, smallIds, smallSet) {
+function buildMap(env, view, pal, snap, innerW, smallSet) {
     const sel = env.state.selectedCat;
     const hov = env.state.hoveredCat;
     const focus = hov || sel;
@@ -330,7 +305,6 @@ function buildMap(env, view, pal, snap, innerW, trackImage, smallIds, smallSet) 
     const unattrW = unattrTok > 0 ? mapW * (unattrTok / grandSum) : 0;
     const knownW = Math.max(0, mapW - unattrW);
 
-    // Order left -> right: [Known tiles largest -> smallest] | [Hatched Unattributed] | [Dot-matrix Free]
     const rects = layoutTreemap(knownItems, 0, 0, knownW, mapH);
     if (unattrW > 2) {
         rects.push({
@@ -341,55 +315,54 @@ function buildMap(env, view, pal, snap, innerW, trackImage, smallIds, smallSet) 
             h: mapH,
         });
     }
+
     const tiles = rects.map((r) => {
-        // Outer hitbox spans the EXACT edge-to-edge cell (zero gap between hover zones!).
+        // Outer hitbox spans the exact edge-to-edge cell (zero gap between hover zones).
         const hx = Math.round(r.x);
         const hy = Math.round(r.y);
         const isRightEdge = r.x + r.w >= mapW - 0.5;
         const isBottomEdge = r.y + r.h >= mapH - 0.5;
         const hw = Math.max(2, (isRightEdge ? mapW : Math.round(r.x + r.w)) - hx);
         const hh = Math.max(2, (isBottomEdge ? mapH : Math.round(r.y + r.h)) - hy);
-        const pad = 1; // preserves crisp 2px visual tray moat between adjacent cards
+        const pad = 1; // crisp 2px visual tray moat between adjacent cards
         const rw = Math.max(2, hw - pad * 2);
         const rh = Math.max(2, hh - pad * 2);
         const isSmall = r.item.kind === "small";
+        const isOther = r.item.kind === "other";
         const styleCat = isSmall ? "baseline" : r.item.cat;
         const st = palette.cat(pal, styleCat);
-        const isFree = r.item.kind === "free";
-        const isOther = r.item.kind === "other";
-        const interactive = !isFree;
         const isPinned = sel != null && (isSmall ? (sel === SMALL_KEY || smallSet.has(sel)) : sel === r.item.cat);
         const isFocused = focus != null && (isSmall ? (focus === SMALL_KEY || smallSet.has(focus)) : focus === r.item.cat);
-        const isDim = focus != null && !isFocused && !isFree;
+        const isDim = focus != null && !isFocused;
 
         let bgImg = null;
         let bgFit = "cover";
-        if (isOther) { bgImg = readyImage(env, "shared-hatch", sprites.hatchSvg(env.Images, env.state.cache, pal)); bgFit = "cover"; }
-        else if (!isFree && rw >= 12 && rh >= 12) { bgImg = readyImage(env, "shared-sheen", sprites.sheenSvg(env.Images, env.state.cache, pal)); bgFit = "fill"; }
+        if (isOther) { bgImg = readyImage(env, "shared-hatch", sprites.hatchSvg(env.Images, env.state.cache, pal)); }
+        else if (rw >= 12 && rh >= 12) { bgImg = readyImage(env, "shared-sheen", sprites.sheenSvg(env.Images, env.state.cache, pal)); bgFit = "fill"; }
 
-        // Strict full-word-or-icon-only: never abbreviate or ellipsis inside a tile.
         const dispLabel = r.item.label;
         const needW = Math.ceil((dispLabel || "").length * 7.2) + 34;
         const showName = rw >= needW && rh >= 24;
         const showVal = rw >= 48 && rh >= 42;
         const tall = rw >= 90 && rh >= 56;
-        const actionHint = isPinned ? " \u00b7 click again for all" : interactive ? " \u00b7 click to filter" : "";
+        const actionHint = isPinned ? " \u00b7 click again for all" : " \u00b7 click to filter";
         const iconName = CAT_ICON[styleCat] || "file-document";
-
+        const iconColor = isOther ? "text-muted" : st.iconHex;
         const tileRad = Math.max(2, Math.min(4, Math.floor(Math.min(rw, rh) * 0.45)));
         const bw = isPinned ? 1 : isFocused ? 0.75 : 0.5;
+
         const innerCard = ui.frame(
             {
                 w: "full",
                 h: "full",
                 radius: tileRad,
                 clip: true,
-                fill: isFree ? "bg-base" : st.fillHex,
-                border: isFocused ? "border-strong" : isFree ? "border-weak" : "border-base",
+                fill: st.fillHex,
+                border: isFocused ? "border-strong" : "border-base",
                 borderWidth: bw,
                 opacity: isDim ? (hov ? 0.62 : 0.42) : 1,
-                hover: interactive ? "surface-hover" : undefined,
-                press: interactive ? "surface-press" : undefined,
+                hover: "surface-hover",
+                press: "surface-press",
                 hoverTransition: 0.18,
             },
             compact([
@@ -399,119 +372,126 @@ function buildMap(env, view, pal, snap, innerW, trackImage, smallIds, smallSet) 
                     radius: Math.max(1, tileRad - bw),
                     pin: { left: bw, top: bw, right: bw, bottom: bw },
                 }),
-                !showName &&
-                    !isFree &&
-                    rw >= 22 &&
-                    rh >= 22 &&
-                    (rw >= 46 && rh >= 58
-                        ? ui.col(
-                              { pin: { left: 7, top: 7, right: 6, bottom: 7 }, justify: "between" },
-                              [
-                                  ui.icon(iconName, { size: 13, color: isOther ? "text-muted" : st.iconHex }),
-                                  ui.text(analyze.fmtPct(r.item.share), {
-                                      size: 12,
-                                      weight: "medium",
-                                      lineHeight: 14,
-                                      tracking: -0.03,
-                                      tabular: true,
-                                      color: isOther ? "text-muted" : "text-chrome",
-                                      noWrap: true,
-                                  }),
-                              ]
-                          )
-                        : ui.box(
-                              { pin: { left: 0, top: 0, right: 0, bottom: 0 }, center: true },
-                              [ui.icon(iconName, { size: 14, color: isOther ? "text-muted" : st.iconHex })]
-                          )),
-                showName &&
-                    ui.col(
-                        {
-                            pin: { left: tall ? 9 : 6, top: tall ? 7 : 5, right: tall ? 8 : 5, bottom: tall ? 7 : 4 },
-                            justify: tall ? "between" : "start",
-                            gap: 1,
-                        },
-                        compact([
-                            ui.row(
-                                { gap: 5, align: "center", w: "full" },
-                                compact([
-                                    !isFree && ui.icon(iconName, { size: 12, color: isOther ? "text-muted" : st.iconHex }),
-                                    ui.text(dispLabel, {
-                                        size: 11,
-                                        weight: "medium",
-                                        lineHeight: 14,
-                                        tracking: -0.02,
-                                        color: isFree ? "text-faint" : "text-chrome",
-                                        truncate: true,
-                                        shrink: true,
-                                        minW: 0,
-                                    }),
-                                ])
-                            ),
-                            showVal &&
-                                ui.row({ gap: 5, align: "end" }, compact([
-                                    ui.text(analyze.fmtPct(r.item.share), {
-                                        size: tall ? 14 : 11,
-                                        weight: tall ? "medium" : "regular",
-                                        lineHeight: tall ? 16 : 13,
-                                        tracking: -0.03,
-                                        tabular: true,
-                                        color: isFree ? "text-faint" : tall ? "text-chrome" : "text-muted",
-                                        noWrap: true,
-                                    }),
-                                    tall &&
-                                        ui.text(analyze.fmtTok(r.item.value), {
-                                            size: 10,
-                                            lineHeight: 14,
-                                            tabular: true,
-                                            color: "text-faint",
-                                            noWrap: true,
-                                        }),
-                                ])),
+                !showName && rw >= 22 && rh >= 22 && (
+                    rw >= 46 && rh >= 58
+                        ? ui.col({ pin: { left: 7, top: 7, right: 6, bottom: 7 }, justify: "between" }, [
+                            ui.icon(iconName, { size: 13, color: iconColor }),
+                            ui.text(analyze.fmtPct(r.item.share), {
+                                size: 12,
+                                weight: "medium",
+                                lineHeight: 14,
+                                tracking: -0.03,
+                                tabular: true,
+                                color: isOther ? "text-muted" : "text-chrome",
+                                noWrap: true,
+                            }),
                         ])
-                    ),
+                        : ui.box({ pin: { left: 0, top: 0, right: 0, bottom: 0 }, center: true }, [
+                            ui.icon(iconName, { size: 14, color: iconColor }),
+                        ])
+                ),
+                showName && ui.col(
+                    {
+                        pin: { left: tall ? 9 : 6, top: tall ? 7 : 5, right: tall ? 8 : 5, bottom: tall ? 7 : 4 },
+                        justify: tall ? "between" : "start",
+                        gap: 1,
+                    },
+                    compact([
+                        ui.row({ gap: 5, align: "center", w: "full" }, [
+                            ui.icon(iconName, { size: 12, color: iconColor }),
+                            ui.text(dispLabel, {
+                                size: 11,
+                                weight: "medium",
+                                lineHeight: 14,
+                                tracking: -0.02,
+                                color: "text-chrome",
+                                truncate: true,
+                                shrink: true,
+                                minW: 0,
+                            }),
+                        ]),
+                        showVal && ui.row({ gap: 5, align: "end" }, compact([
+                            ui.text(analyze.fmtPct(r.item.share), {
+                                size: tall ? 14 : 11,
+                                weight: tall ? "medium" : "regular",
+                                lineHeight: tall ? 16 : 13,
+                                tracking: -0.03,
+                                tabular: true,
+                                color: tall ? "text-chrome" : "text-muted",
+                                noWrap: true,
+                            }),
+                            tall && ui.text(analyze.fmtTok(r.item.value), {
+                                size: 10,
+                                lineHeight: 14,
+                                tabular: true,
+                                color: "text-faint",
+                                noWrap: true,
+                            }),
+                        ])),
+                    ])
+                ),
             ])
         );
 
         return ui.box(
             {
                 key: `um-${r.item.id}`,
-                role: interactive ? "button" : undefined,
-                label: interactive ? r.item.label : undefined,
+                role: "button",
+                label: r.item.label,
                 pin: { left: hx, top: hy },
                 w: hw,
                 h: hh,
                 pad,
                 help: `${r.item.label} \u00b7 ${analyze.fmtTok(r.item.value)} (${analyze.fmtPct(r.item.share)})${actionHint}`,
-                onHover: interactive ? view.Handler((ev) => setHover(env, r.item.cat, ev)) : undefined,
-                onPress: interactive ? view.Handler(() => toggleSelect(env, r.item.cat)) : undefined,
+                onHover: view.Handler((ev) => setHover(env, r.item.cat, ev)),
+                onPress: view.Handler(() => toggleSelect(env, r.item.cat)),
             },
             [innerCard]
         );
     });
 
-    // Quiet inline hover/selection readout right on the existing label line (zero layout shift!).
-    const bar = ui.row({ w: "full", h: 20, align: "center" }, [
-        ui.text("Used context", { ...SUB, color: "text-muted", noWrap: true }),
-    ]);
-
     return ui.col({ key: "sec-map", w: "full", gap: 4 }, [
-        bar,
+        ui.row({ w: "full", h: 20, align: "center" }, [
+            ui.text("Used context", { ...SUB, color: "text-muted", noWrap: true }),
+        ]),
         ui.box(
             { w: "full", pad: trayPad, radius: 7, fill: "surface-1", border: "border-weak", borderWidth: 0.5, clip: true },
             [ui.frame({ key: "um-frame", w: mapW, h: mapH }, tiles)]
         ),
     ]);
 }
+
 // ============================================================================
-// COMPACT TEMPORAL STRIP (`h: 54px`, dot-matrix headroom, Added | Total toggle)
+// COMPACT TEMPORAL STRIP (`Added` | `Total` | `Cache`)
 // ============================================================================
-function buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet) {
+function forEachBin(cols, n, fn) {
+    for (let b = 0; b < cols; b++) {
+        const s0 = Math.floor((b / cols) * n);
+        const s1 = Math.min(n, Math.max(s0 + 1, Math.floor(((b + 1) / cols) * n)));
+        fn(b, s0, s1);
+    }
+}
+
+function buildBarPlot(key, sharedDot, chartH, padT, padB, n, barNodes) {
+    return ui.frame({ key, w: "full", h: chartH, shrink: false, clip: true }, compact([
+        sharedDot && ui.image({ image: sharedDot, fit: "cover", opacity: 0.72, pin: { left: 0, top: 0, right: 0, bottom: 0 } }),
+        n > 0 && ui.row({ pin: { left: 0, right: 0, top: padT, bottom: padB }, gap: 2, align: "end" }, barNodes),
+    ]));
+}
+
+function barCell(key, h, fill, opacity) {
+    return ui.box(
+        { key, grow: 1, minW: 1, maxW: 28, h, radius: 1, fill: "surface-1", clip: true },
+        [ui.box({ w: "full", h: "full", radius: 1, fill, opacity })]
+    );
+}
+
+function buildTemporal(env, view, pal, snap, innerW, smallSet) {
     const steps = snap.steps || [];
     const mode = env.state.timeMode;
     const chartH = 44;
     const focusKey = env.state.hoveredCat || env.state.selectedCat;
     const n = steps.length;
-    // Fixed stable column count bucketed softly so minor resize drags never re-bin bars!
     const maxCols = innerW >= 520 ? 48 : innerW >= 380 ? 36 : 26;
     const cols = Math.max(1, Math.min(maxCols, n));
 
@@ -530,18 +510,14 @@ function buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet) {
         const colTotals = new Array(cols).fill(0);
         const colCats = new Array(cols).fill("codemode");
         const colHasFocus = new Array(cols).fill(false);
-        const colSwitch = new Array(cols).fill(false);
         let peak = 1, peakIdx = 0;
 
         if (n > 0) {
-            for (let b = 0; b < cols; b++) {
-                const s0 = Math.floor((b / cols) * n);
-                const s1 = Math.max(s0 + 1, Math.floor(((b + 1) / cols) * n));
+            forEachBin(cols, n, (b, s0, s1) => {
                 const catSum = Object.create(null);
                 let sumPos = 0;
-                for (let i = s0; i < Math.min(n, s1); i++) {
+                for (let i = s0; i < s1; i++) {
                     const st = steps[i];
-                    if (st.modelSwitched || st.afterCompaction) colSwitch[b] = true;
                     const isTrueStart = i === 0 && (st.index === 1 || st.index === undefined);
                     const add = Math.max(0, (isTrueStart ? st.prompt : st.delta) || 0);
                     sumPos += add;
@@ -558,7 +534,7 @@ function buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet) {
                 let bestC = "codemode", bestV = -1;
                 for (const k of Object.keys(catSum)) if (catSum[k] > bestV) { bestV = catSum[k]; bestC = k; }
                 colCats[b] = bestC;
-            }
+            });
             let restPeak = 0, restIdx = 0;
             for (let b = cols >= 4 ? 1 : 0; b < cols; b++) {
                 if (colTotals[b] > restPeak) { restPeak = colTotals[b]; restIdx = b; }
@@ -577,55 +553,34 @@ function buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet) {
             }
             const bh = Math.max(3, Math.min(innerH, Math.round((tot / peak) * innerH)));
             const catId = colCats[b];
-            const st = palette.cat(pal, catId);
             const isPeak = b === peakIdx && focusKey == null;
             const hi = focusKey != null && (colHasFocus[b] || focusMatches(focusKey, catId, smallSet));
             const dim = focusKey != null && !hi;
-            barNodes.push(
-                ui.box(
-                    { key: `tb-${b}`, grow: 1, minW: 1, maxW: 28, h: bh, radius: 1, fill: "surface-1", clip: true },
-                    [ui.box({ w: "full", h: "full", radius: 1, fill: hi ? "surface-inverse" : st.dotHex, opacity: dim ? 0.30 : hi || isPeak ? 0.96 : 0.80 })]
-                )
-            );
+            barNodes.push(barCell(`tb-${b}`, bh, hi ? "surface-inverse" : palette.cat(pal, catId).dotHex, dim ? 0.30 : hi || isPeak ? 0.96 : 0.80));
         }
-        plotNode = ui.frame({ key: "ut-bars", w: "full", h: chartH, shrink: false, clip: true }, compact([
-            sharedDot && ui.image({ image: sharedDot, fit: "cover", opacity: 0.72, pin: { left: 0, top: 0, right: 0, bottom: 0 } }),
-            n > 0 && ui.row({ pin: { left: 0, right: 0, top: padT, bottom: padB }, gap: 2, align: "end" }, barNodes),
-        ]));
+        plotNode = buildBarPlot("ut-bars", sharedDot, chartH, padT, padB, n, barNodes);
     } else if (mode === "cache") {
-        // Pure synchronous fluid native GPU bars for 0-100% cache hit rate (zero SVG flicker!).
         leftText = "0\u2013100%";
         midText = snap.cacheMissCount > 0 ? `${snap.sessCachePctText} \u00b7 ${snap.cacheMissCount} misses` : snap.sessCachePctText;
         rightText = `last ${snap.cachePct}%`;
         const barNodes = [];
-        for (let b = 0; b < cols; b++) {
-            const s0 = Math.floor((b / cols) * n);
-            const s1 = Math.max(s0 + 1, Math.floor(((b + 1) / cols) * n));
+        forEachBin(cols, n, (b, s0, s1) => {
             let sumRead = 0, sumPrompt = 0, hadMiss = false;
-            for (let i = s0; i < Math.min(n, s1); i++) {
+            for (let i = s0; i < s1; i++) {
                 const st = steps[i];
                 sumRead += st.cacheRead || 0;
                 sumPrompt += st.prompt || 0;
                 if (i > 0 && st.prompt > 0 && (st.cacheRead || 0) / st.prompt < 0.5) hadMiss = true;
             }
             const pct = sumPrompt > 0 ? Math.max(0, Math.min(1, sumRead / sumPrompt)) : 0;
-            const isMiss = hadMiss && pct < 0.65;
             if (pct <= 0.01) {
                 barNodes.push(ui.box({ key: `cb-${b}`, grow: 1, minW: 1, maxW: 28, h: 2, radius: 0.75, fill: b === 0 ? "surface-3" : "status-warning", opacity: b === 0 ? 0.7 : 0.85 }));
             } else {
-                const bh = Math.max(3, Math.round(pct * innerH));
-                barNodes.push(
-                    ui.box(
-                        { key: `cb-${b}`, grow: 1, minW: 1, maxW: 28, h: bh, radius: 1, fill: "surface-1", clip: true },
-                        [ui.box({ w: "full", h: "full", radius: 1, fill: isMiss ? "status-warning" : "text-muted", opacity: isMiss ? 0.82 : pct >= 0.9 ? 0.85 : 0.62 })]
-                    )
-                );
+                const isMiss = hadMiss && pct < 0.65;
+                barNodes.push(barCell(`cb-${b}`, Math.max(3, Math.round(pct * innerH)), isMiss ? "status-warning" : "text-muted", isMiss ? 0.82 : pct >= 0.9 ? 0.85 : 0.62));
             }
-        }
-        plotNode = ui.frame({ key: "ut-cache", w: "full", h: chartH, shrink: false, clip: true }, compact([
-            sharedDot && ui.image({ image: sharedDot, fit: "cover", opacity: 0.72, pin: { left: 0, top: 0, right: 0, bottom: 0 } }),
-            n > 0 && ui.row({ pin: { left: 0, right: 0, top: padT, bottom: padB }, gap: 2, align: "end" }, barNodes),
-        ]));
+        });
+        plotNode = buildBarPlot("ut-cache", sharedDot, chartH, padT, padB, n, barNodes);
     } else {
         const wanted = sprites.totalCurveSvg(env.Images, env.state.cache, pal, steps, snap.limit, snap.compactionTrigger, snap.sig);
         const shown = readyImage(env, "time-total", wanted);
@@ -635,7 +590,6 @@ function buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet) {
             shown && ui.image({ image: shown, fit: "fill", pin: { left: 0, top: 0, right: 0, bottom: 0 } }),
         ]));
     }
-    void trackImage;
 
     const title = mode === "added" ? "Added over time" : mode === "total" ? "Cumulative growth" : "Cache hit rate";
     return ui.col({ key: "sec-time", w: "full", gap: 4 }, [
@@ -660,10 +614,11 @@ function buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet) {
         ),
     ]);
 }
+
 // ============================================================================
 // GRANULAR LEDGER (`Session` + `Setup & rules` with inline drilldown)
 // ============================================================================
-function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, includeFooterRows, smallSet) {
+function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRows, smallSet) {
     const denom = snap.measured > 0 ? snap.measured : Math.max(1, snap.estTotal);
     const suppressed = snap.reconcile.kind === "mismatch";
     const wide = innerW >= 420;
@@ -671,7 +626,9 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
     const rows = [];
 
     const hasOtherRow = includeFooterRows && snap.reconcile.kind === "under" && snap.unattributedTok >= Math.max(400, denom * 0.015);
-    const hasMediaRow = includeFooterRows && snap.media.count > 0 && snap.media.measuredTok <= 0;
+    const hasMediaBucket = snap.buckets.some((b) => b.id === "media" && b.estTok > 0);
+    const hasMediaRow = includeFooterRows && snap.media.count > 0 && !(snap.media.measuredTok > 0) && !hasMediaBucket;
+
     for (let bi = 0; bi < buckets.length; bi++) {
         const b = buckets[bi];
         const isFirstRow = bi === 0;
@@ -691,8 +648,8 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
 
         let hint = null;
         if (wide) {
-            if (b.id === "codemode" && snap.codeInTok + snap.codeOutTok > 0) {
-                const inP = Math.round((snap.codeInTok / (snap.codeInTok + snap.codeOutTok)) * 100);
+            if (b.id === "codemode" && (b.inTok || 0) + (b.outTok || 0) > 0) {
+                const inP = Math.round(((b.inTok || 0) / ((b.inTok || 0) + (b.outTok || 0))) * 100);
                 hint = subtleHint(`${inP}% in`);
             } else if (b.id === "media" && snap.media.count > 0) {
                 hint = subtleHint(`${snap.media.count}${snap.media.bytes > 0 ? ` \u00b7 ${analyze.fmtBytes(snap.media.bytes)}` : ""}`);
@@ -705,6 +662,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
             }
         }
 
+        const label = analyze.bucketLabel(b, st.label, snap.media);
         rows.push(
             ui.frame(
                 {
@@ -717,7 +675,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                     hover: canOpen ? "surface-hover" : undefined,
                     press: canOpen ? "surface-press" : undefined,
                     hoverTransition: 0.18,
-                    label: analyze.bucketLabel(b, st.label, snap.media),
+                    label,
                     onHover: view.Handler((ev) => setHover(env, b.id, ev)),
                     onPress: canOpen ? view.Handler(() => toggleSelect(env, b.id)) : undefined,
                 },
@@ -733,7 +691,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                         },
                         compact([
                             ui.icon(CAT_ICON[b.id] || "file-document", { size: 13, color: isFocus ? "text-chrome" : st.iconHex }),
-                            ui.text(analyze.bucketLabel(b, st.label, snap.media), {
+                            ui.text(label, {
                                 ...(isSel || isSelGroup ? LINE_MED : LINE),
                                 color: "text-chrome",
                                 truncate: true,
@@ -742,11 +700,10 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                                 grow: 1,
                             }),
                             hint,
-                            !suppressed &&
-                                ui.box(
-                                    { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
-                                    fw > 0 ? [ui.box({ w: Math.max(2, fw), h: 3, fill: isFocus ? "surface-inverse" : st.dotHex })] : []
-                                ),
+                            !suppressed && ui.box(
+                                { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
+                                fw > 0 ? [ui.box({ w: Math.max(2, fw), h: 3, fill: isFocus ? "surface-inverse" : st.dotHex })] : []
+                            ),
                             rText(analyze.fmtTok(snap.measured > 0 && !suppressed ? b.displayTok : b.estTok), 42, { ...LINE_MED, tabular: true, color: "text-chrome", noWrap: true }),
                             rText(suppressed ? "\u2014" : analyze.fmtPct(b.shareUsed), 36, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
                         ])
@@ -755,10 +712,10 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
             )
         );
 
-        if (isSel && (canOpen || b.id === "baseline")) {
+        if (isSel && canOpen) {
             const expLast = bi === buckets.length - 1 && !hasOtherRow && !hasMediaRow;
             const list = b.items.slice();
-            if (b.id === "baseline" && !list.some((x) => x.id === "srv-sys-base" || (x.ref && x.ref.k === "sys_base"))) {
+            if (b.id === "baseline" && !list.some((x) => x.id === "srv-sys-base" || (x.ref && (x.ref.kind === "system" || x.ref.k === "sys_base")))) {
                 list.unshift({
                     id: "sys-base-prompt",
                     label: "Base & model system prompt",
@@ -769,8 +726,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                 });
             }
             const showAll = env.state.showAllCats[b.id] === true;
-            const limit = showAll ? list.length : 8;
-            const visible = list.slice(0, limit);
+            const visible = showAll ? list : list.slice(0, 8);
             const extraCount = Math.max(0, list.length - visible.length);
             const subNodes = visible.map((it, idx) => {
                 const clickable = !!it.ref;
@@ -789,9 +745,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                         press: clickable ? "surface-press" : undefined,
                         hoverTransition: 0.14,
                         hoverGroup: clickable,
-                        onPress: clickable
-                            ? view.Handler(() => rawModal.openRawModal(env, snap.sid, it))
-                            : undefined,
+                        onPress: clickable ? view.Handler(() => rawModal.openRawModal(env, snap.sid, it)) : undefined,
                     },
                     compact([
                         ui.text(it.label, {
@@ -802,12 +756,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                             minW: 0,
                             grow: 1,
                         }),
-                        clickable &&
-                            ui.icon("chevron-right", {
-                                size: 12,
-                                color: "icon-weak",
-                                revealOnHover: true,
-                            }),
+                        clickable && ui.icon("chevron-right", { size: 12, color: "icon-weak", revealOnHover: true }),
                         rText(it.unpersisted ? "default" : analyze.fmtTok(it.tokens), it.unpersisted ? 48 : 42, {
                             ...MICRO,
                             tabular: true,
@@ -817,26 +766,15 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
                     ])
                 );
             });
+            const subFooter = (key, text, color, onPress, label) => ui.row(
+                { key, role: "button", label, w: "full", h: 24, pl: 33, pr: 12, align: "center", hover: "surface-hover", press: "surface-press", hoverTransition: 0.14, onPress: view.Handler(onPress) },
+                [ui.text(text, { ...MICRO, tabular: true, color })]
+            );
             if (extraCount > 0) {
-                subNodes.push(
-                    ui.row(
-                        {
-                            key: `ulxm-${b.id}`,
-                            role: "button",
-                            w: "full",
-                            h: 24,
-                            pl: 33,
-                            pr: 12,
-                            align: "center",
-                            hover: "surface-hover",
-                            onPress: view.Handler(() => {
-                                env.state.showAllCats[b.id] = true;
-                                bump(env);
-                            }),
-                        },
-                        [ui.text(`Show ${extraCount} more`, { ...MICRO, color: "text-faint" })]
-                    )
-                );
+                subNodes.push(subFooter(`ulxm-${b.id}`, `Show ${extraCount} more`, "text-faint", () => { env.state.showAllCats[b.id] = true; bump(env); }));
+            }
+            if (b.count > b.items.length && b.items.length > 0) {
+                subNodes.push(subFooter(`ulxr-${b.id}`, `Largest ${b.items.length} of ${b.count} \u00b7 View all in Raw`, "text-weak", () => rawModal.openRawModal(env, snap.sid), `View all ${b.count} in Raw`));
             }
             rows.push(
                 ui.col(
@@ -847,71 +785,75 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, trackImage, incl
         }
     }
 
-    if (includeFooterRows) {
-        if (snap.reconcile.kind === "under" && snap.unattributedTok >= Math.max(400, denom * 0.015)) {
-            const uRatio = snap.unattributedTok / denom;
-            const uW = Math.round(uRatio * barW);
-            const hId = readyImage(env, "shared-hatch", sprites.hatchSvg(env.Images, env.state.cache, pal));
-            const isSel = env.state.selectedCat === "unattributed";
-            if (rows.length > 0) rows.push(ui.box(DIVIDER_STRONG));
+    if (hasOtherRow) {
+        const uRatio = snap.unattributedTok / denom;
+        const uW = Math.round(uRatio * barW);
+        const hId = readyImage(env, "shared-hatch", sprites.hatchSvg(env.Images, env.state.cache, pal));
+        const isSel = env.state.selectedCat === "unattributed";
+        const anyFocus = env.state.hoveredCat || env.state.selectedCat;
+        if (rows.length > 0) rows.push(ui.box(DIVIDER_STRONG));
+        rows.push(
+            ui.row(
+                {
+                    key: "ul-other",
+                    role: "button",
+                    w: "full",
+                    h: 30,
+                    px: 12,
+                    gap: 8,
+                    align: "center",
+                    fill: isSel ? "surface-1" : env.state.hoveredCat === "unattributed" ? "surface-hover" : undefined,
+                    hover: "surface-hover",
+                    press: "surface-press",
+                    hoverTransition: 0.18,
+                    opacity: anyFocus && anyFocus !== "unattributed" ? 0.52 : 1,
+                    label: "Unattributed",
+                    onHover: view.Handler((ev) => setHover(env, "unattributed", ev)),
+                    onPress: view.Handler(() => toggleSelect(env, "unattributed")),
+                },
+                compact([
+                    ui.icon(CAT_ICON.unattributed, { size: 13, color: isSel ? "text-chrome" : "text-muted" }),
+                    ui.text("Unattributed", { ...LINE, color: "text-muted", shrink: true, minW: 0, grow: 1 }),
+                    wide && !snap.baseRendered && snap.source === "api" && ui.text("initial setup not over HTTP", {
+                        ...MICRO,
+                        color: "text-faint",
+                        noWrap: true,
+                        help: "Stock remote server doesn't expose initial AGENTS.md, skills index, MCP instructions, tool catalog, or tool schemas over HTTP yet (needs /api/experimental/session/:id/context/usage).",
+                    }),
+                    ui.box(
+                        { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
+                        uW > 0 && hId ? [ui.image({ image: hId, w: uW, h: 3, fit: "cover" })] : []
+                    ),
+                    rText(analyze.fmtTok(snap.unattributedTok), 42, { ...LINE, tabular: true, color: "text-muted", noWrap: true }),
+                    rText(analyze.fmtPct(uRatio), 36, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
+                ])
+            )
+        );
+        if (isSel) {
+            const note = snap.source === "api"
+                ? "Includes initial setup not exposed by this server over HTTP (AGENTS.md, skills, MCP, catalog), tool schemas, ephemeral plugin context hooks, and tokenizer variance."
+                : "Includes tokenizer variance, unpersisted request-time additions (tool schemas or ephemeral plugin context hooks), and any unmeasured media.";
             rows.push(
-                ui.row(
-                    {
-                        key: "ul-other",
-                        role: "button",
-                        w: "full",
-                        h: 30,
-                        px: 12,
-                        gap: 8,
-                        align: "center",
-                        fill: isSel ? "surface-1" : env.state.hoveredCat === "unattributed" ? "surface-hover" : undefined,
-                        hover: "surface-hover",
-                        press: "surface-press",
-                        hoverTransition: 0.18,
-                        opacity: (env.state.hoveredCat || env.state.selectedCat) && (env.state.hoveredCat || env.state.selectedCat) !== "unattributed" ? 0.52 : 1,
-                        label: "Unattributed",
-                        onHover: view.Handler((ev) => setHover(env, "unattributed", ev)),
-                        onPress: view.Handler(() => toggleSelect(env, "unattributed")),
-                    },
-                    compact([
-                        ui.icon(CAT_ICON.unattributed, { size: 13, color: isSel ? "text-chrome" : "text-muted" }),
-                        ui.text("Unattributed", { ...LINE, color: "text-muted", shrink: true, minW: 0, grow: 1 }),
-                    wide && !snap.baseRendered && snap.source === "api" && ui.text("initial setup not over HTTP", { ...MICRO, color: "text-faint", noWrap: true, help: "Stock remote server doesn't expose initial AGENTS.md, skills index, MCP instructions, tool catalog, or tool schemas over HTTP yet (needs /api/experimental/session/:id/context/usage)." }),
-                        ui.box(
-                            { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
-                            uW > 0 && hId ? [ui.image({ image: hId, w: uW, h: 3, fit: "cover" })] : []
-                        ),
-                        rText(analyze.fmtTok(snap.unattributedTok), 42, { ...LINE, tabular: true, color: "text-muted", noWrap: true }),
-                        rText(analyze.fmtPct(uRatio), 36, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
-                    ])
-                )
+                ui.box({ key: "ul-other-x", w: "full", pl: 33, pr: 12, py: 7, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
+                    ui.text(note, { ...MICRO, color: "text-faint", wrap: true }),
+                ])
             );
-            if (isSel) {
-                const note = snap.source === "api"
-                    ? "Includes initial setup not exposed by this server over HTTP (AGENTS.md, skills, MCP, catalog), tool schemas, ephemeral plugin context hooks, and tokenizer variance."
-                    : "Includes tokenizer variance, unpersisted request-time additions (tool schemas or ephemeral plugin context hooks), and any unmeasured media.";
-                rows.push(
-                    ui.box({ key: "ul-other-x", w: "full", pl: 33, pr: 12, py: 7, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
-                        ui.text(note, { ...MICRO, color: "text-faint", wrap: true }),
-                    ])
-                );
-            }
         }
-        if (snap.media.count > 0 && snap.media.measuredTok <= 0) {
+    }
 
-            const dimTip = snap.media.sampleDims.length > 0 ? ` (${snap.media.sampleDims[0]})` : "";
-            rows.push(ui.box(DIVIDER));
-            rows.push(
-                ui.row(
-                    { key: "ul-img", w: "full", h: 25, px: 12, gap: 8, align: "center", help: `Image tile tokens are opaque to the client${dimTip}.` },
-                    compact([
-                        ui.icon(CAT_ICON.media, { size: 13, color: pal.cats.media.iconHex }),
-                        ui.text(`${snap.media.count} images`, { ...SUB, color: "text-muted", shrink: true, minW: 0, grow: 1 }),
-                        ui.text(`${analyze.fmtBytes(snap.media.bytes)}${wide ? dimTip : ""}`, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
-                    ])
-                )
-            );
-        }
+    if (hasMediaRow) {
+        const dimTip = snap.media.sampleDims.length > 0 ? ` (${snap.media.sampleDims[0]})` : "";
+        rows.push(ui.box(DIVIDER));
+        rows.push(
+            ui.row(
+                { key: "ul-img", w: "full", h: 25, px: 12, gap: 8, align: "center", help: `Image tile tokens are opaque to the client${dimTip}.` },
+                [
+                    ui.icon(CAT_ICON.media, { size: 13, color: pal.cats.media.iconHex }),
+                    ui.text(`${snap.media.count} images`, { ...SUB, color: "text-muted", shrink: true, minW: 0, grow: 1 }),
+                    ui.text(`${analyze.fmtBytes(snap.media.bytes)}${wide ? dimTip : ""}`, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
+                ]
+            )
+        );
     }
 
     return ui.col(
@@ -941,34 +883,28 @@ function panel(env, view, props) {
     const padX = width < 380 ? 14 : 20;
     const innerW = Math.max(210, Math.floor(width - padX * 2));
     const exporting = env.state.export.kind === "exporting" && env.state.export.sessionId === sid;
-    const trackImage = (id) => { if (id) env.Images.State(id); };
 
-    // 1. TIGHT HEADER + FULL-WINDOW NEEDLE RAIL
+    // 1. HEADER + FULL-WINDOW NEEDLE RAIL
     const pctNum = snap.usagePct != null ? snap.usagePct : 0;
     const heroHelp = snap.limit
-        ? `${analyze.fmtExact(snap.measured)} / ${analyze.fmtExact(snap.limit)} tokens`
-        : `${analyze.fmtExact(snap.measured)} tokens`;
-
-    const warnTag = snap.overflow
-        ? ui.text("Over limit", { ...MICRO, color: "status-danger-strong", noWrap: true })
-        : null;
+        ? `${fmtNum(env, snap.measured)} / ${fmtNum(env, snap.limit)} tokens`
+        : `${fmtNum(env, snap.measured)} tokens`;
+    const warnTag = snap.overflow ? ui.text("Over limit", { ...MICRO, color: "status-danger-strong", noWrap: true }) : null;
 
     const railSegs = snap.buckets.filter((b) => b.displayTok > 0).map((b) => ({ cat: b.id, value: b.displayTok }));
     if (snap.unattributedTok > 0) railSegs.push({ cat: "unattributed", value: snap.unattributedTok });
     const railDenom = snap.limit && snap.limit > 0 ? Math.max(snap.limit, snap.measured) : Math.max(1, snap.measured);
-    const smallIds = computeSmallIds(snap);
-    const smallSet = new Set(smallIds);
+    const smallSet = computeSmallSet(snap);
     const focusKey = env.state.hoveredCat || env.state.selectedCat;
+
     let railNode;
     if (snap.reconcile.kind !== "mismatch" && snap.measured > 0) {
         const safeD = Math.max(1, railDenom);
         const segNodes = [];
         let shownSum = 0;
-        for (let i = 0; i < railSegs.length; i++) {
-            const seg = railSegs[i];
+        for (const seg of railSegs) {
             if (seg.value / safeD < 0.0025) continue;
             shownSum += seg.value;
-            const st = palette.cat(pal, seg.cat);
             const hi = focusMatches(focusKey, seg.cat, smallSet);
             const dim = focusKey != null && !hi;
             segNodes.push(
@@ -977,7 +913,7 @@ function panel(env, view, props) {
                     grow: seg.value,
                     h: 4,
                     radius: 1,
-                    fill: seg.cat === "unattributed" ? "surface-3" : hi ? "surface-inverse" : st.dotHex,
+                    fill: seg.cat === "unattributed" ? "surface-3" : hi ? "surface-inverse" : palette.cat(pal, seg.cat).dotHex,
                     opacity: dim ? (env.state.hoveredCat ? 0.36 : 0.28) : hi ? 1 : 0.92,
                 })
             );
@@ -993,29 +929,29 @@ function panel(env, view, props) {
                 w: "full",
                 h: 8,
                 shrink: false,
-                help: snap.compactionTrigger ? `Tick marks default 15% auto-compact reserve (${analyze.fmtTok(snap.compactionTrigger)})` : undefined,
+                help: snap.compactionTrigger ? `Tick marks auto-compact trigger (${analyze.fmtTok(snap.compactionTrigger)})` : undefined,
             },
             compact([
                 ui.box({ pin: { left: 0, right: 0, top: 2 }, h: 4, radius: 1.5, fill: "surface-2" }),
                 ui.row({ pin: { left: 0, right: 0, top: 2 }, h: 4, gap: 1, align: "center" }, segNodes),
-                hasNotch &&
-                    ui.row({ pin: { left: 0, right: 0, top: 0, bottom: 0 }, align: "center" }, [
-                        ui.spacer({ grow: notchRatio }),
-                        ui.box({ key: "rs-notch", w: 1.5, h: 8, radius: 0.75, fill: "text-faint", opacity: 0.85, shrink: false }),
-                        ui.spacer({ grow: Math.max(0.001, 1 - notchRatio) }),
-                    ]),
+                hasNotch && ui.row({ pin: { left: 0, right: 0, top: 0, bottom: 0 }, align: "center" }, [
+                    ui.spacer({ grow: notchRatio }),
+                    ui.box({ key: "rs-notch", w: 1.5, h: 8, radius: 0.75, fill: "text-faint", opacity: 0.85, shrink: false }),
+                    ui.spacer({ grow: Math.max(0.001, 1 - notchRatio) }),
+                ]),
             ])
         );
     } else {
         railNode = ui.box({ w: "full", h: 4, radius: 1.5, fill: "surface-2", shrink: false });
     }
+
     const showCache = snap.measured > 0 && (snap.cacheStepCount > 1 || snap.cacheRead > 0);
     const cacheLow = snap.cacheStepCount >= 3 && snap.sessCachePct < 50;
     const writeNote = snap.sessCacheWrite > 0 ? ` \u00b7 ${analyze.fmtTok(snap.sessCacheWrite)} write` : "";
     const scopeLbl = snap.compacted ? "since compaction" : "full session";
     const stepLbl = `${snap.cacheStepCount} ${snap.cacheStepCount === 1 ? "request" : "requests"}`;
     const missBit = snap.cacheMissCount > 0 ? ` \u00b7 ${snap.cacheMissCount} ${snap.cacheMissCount === 1 ? "miss" : "misses"} (<50%)` : "";
-    const cacheHelp = `Share of input tokens served from cache (${scopeLbl} \u00b7 ${stepLbl})\n${analyze.fmtExact(snap.sessCacheRead)} read \u00b7 ${analyze.fmtExact(snap.sessCacheIn)} fresh${writeNote}\nLast request: ${snap.cachePct}%${missBit}`;
+    const cacheHelp = `Share of input tokens served from cache (${scopeLbl} \u00b7 ${stepLbl})\n${fmtNum(env, snap.sessCacheRead)} read \u00b7 ${fmtNum(env, snap.sessCacheIn)} fresh${writeNote}\nLast request: ${snap.cachePct}%${missBit}`;
     const cacheActive = env.state.timeMode === "cache";
 
     const hGap = (w) => ui.box({ w, h: 1, shrink: false });
@@ -1024,34 +960,33 @@ function panel(env, view, props) {
     const tokLabel = snap.limit
         ? (innerW < 270 ? analyze.fmtTok(snap.measured) : `${analyze.fmtTok(snap.measured)} / ${analyze.fmtTok(snap.limit)}`)
         : "";
-    const cacheBtn = (compactRow) =>
-        ui.row(
-            {
-                key: "u-cache-btn",
-                role: "button",
-                h: compactRow ? 18 : 22,
-                px: compactRow ? 0 : 5,
-                radius: 4,
-                align: "center",
-                opacity: cacheActive ? 1 : 0.78,
-                hover: "surface-hover",
-                hoverTransition: 0.18,
-                label: `Cache hit ${snap.sessCachePctText}`,
-                help: cacheHelp,
-                onPress: view.Handler(() => {
-                    env.state.timeMode = cacheActive ? "added" : "cache";
-                    bump(env);
-                }),
-            },
-            [
-                ui.text(`Cache hit ${snap.sessCachePctText}`, {
-                    ...(compactRow ? MICRO : LINE),
-                    tabular: true,
-                    color: cacheLow ? "status-warning" : cacheActive ? "text-chrome" : "text-faint",
-                    noWrap: true,
-                }),
-            ]
-        );
+    const cacheBtn = (compactRow) => ui.row(
+        {
+            key: "u-cache-btn",
+            role: "button",
+            h: compactRow ? 18 : 22,
+            px: compactRow ? 0 : 5,
+            radius: 4,
+            align: "center",
+            opacity: cacheActive ? 1 : 0.78,
+            hover: "surface-hover",
+            hoverTransition: 0.18,
+            label: `Cache hit ${snap.sessCachePctText}`,
+            help: cacheHelp,
+            onPress: view.Handler(() => {
+                env.state.timeMode = cacheActive ? "added" : "cache";
+                bump(env);
+            }),
+        },
+        [
+            ui.text(`Cache hit ${snap.sessCachePctText}`, {
+                ...(compactRow ? MICRO : LINE),
+                tabular: true,
+                color: cacheLow ? "status-warning" : cacheActive ? "text-chrome" : "text-faint",
+                noWrap: true,
+            }),
+        ]
+    );
 
     const header = ui.col({ key: "u-head", w: "full", gap: stackCache ? 6 : 8 }, compact([
         ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
@@ -1070,17 +1005,10 @@ function panel(env, view, props) {
                 tokLabel && hGap(7),
                 tokLabel && inlineDot(),
                 tokLabel && hGap(7),
-                tokLabel &&
-                    ui.text(tokLabel, {
-                        ...LINE,
-                        tabular: true,
-                        color: "text-muted",
-                        noWrap: true,
-                    }),
+                tokLabel && ui.text(tokLabel, { ...LINE, tabular: true, color: "text-muted", noWrap: true }),
                 inlineCache && hGap(7),
                 inlineCache && inlineDot(),
-                // 2px box + 5px button left pad = exact 7.0px visual gap matching left side of dot!
-                inlineCache && hGap(2),
+                inlineCache && hGap(2), // 2px box + 5px button left pad = 7px matching left of dot
                 inlineCache && cacheBtn(false),
                 inlineCache && warnTag && hGap(4),
                 inlineCache && warnTag,
@@ -1121,61 +1049,36 @@ function panel(env, view, props) {
             ]),
         ]),
         railNode,
-        stackCache &&
-            ui.row({ w: "full", align: "center", justify: "between", gap: 6 }, compact([
-                cacheBtn(true),
-                warnTag,
-            ])),
+        stackCache && ui.row({ w: "full", align: "center", justify: "between", gap: 6 }, compact([cacheBtn(true), warnTag])),
     ]));
 
-    // 2. LOADING / ERROR / EMPTY / MISMATCH GUARD
+    // 2. LOADING / ERROR / EMPTY / CONTENT
     const body = [];
+    const statusCard = (key, py, gap, children) => ui.col(
+        { key, w: "full", py, px: 16, center: true, gap, radius: 6, fill: "bg-base", border: "border-base", borderWidth: 0.5 },
+        children
+    );
     if (snap.source === "loading") {
-        body.push(
-            ui.col(
-                { key: "u-loading", w: "full", py: 32, px: 16, center: true, gap: 6, radius: 6, fill: "bg-base", border: "border-base", borderWidth: 0.5 },
-                [
-                    ui.text(snap.note ? `Reading active context (${snap.note})\u2026` : "Reading active context\u2026", { ...SUB, color: "text-muted" }),
-                ]
-            )
-        );
+        body.push(statusCard("u-loading", 32, 6, [
+            ui.text(snap.note ? `Reading active context (${snap.note})\u2026` : "Reading active context\u2026", { ...SUB, color: "text-muted" }),
+        ]));
     } else if (snap.source === "error") {
-        body.push(
-            ui.col(
-                { key: "u-error", w: "full", py: 28, px: 16, center: true, gap: 8, radius: 6, fill: "bg-base", border: "border-base", borderWidth: 0.5 },
-                [
-                    ui.text("Could not load breakdown", { ...LINE_MED, color: "text-chrome" }),
-                    snap.note && ui.text(snap.note, { ...MICRO, color: "text-faint", wrap: true }),
-                    ui.row(
-                        {
-                            role: "button",
-                            h: 24,
-                            px: 10,
-                            center: true,
-                            radius: 4,
-                            fill: "surface-2",
-                            hover: "surface-hover",
-                            label: "Retry",
-                            onPress: view.Handler(() => { delete env.state.db[sid]; bump(env); }),
-                        },
-                        [ui.text("Retry", { ...MICRO, color: "text-chrome" })]
-                    ),
-                ].filter(Boolean)
-            )
-        );
+        body.push(statusCard("u-error", 28, 8, compact([
+            ui.text("Could not load breakdown", { ...LINE_MED, color: "text-chrome" }),
+            snap.note && ui.text(snap.note, { ...MICRO, color: "text-faint", wrap: true }),
+            ui.row(
+                { role: "button", h: 24, px: 10, center: true, radius: 4, fill: "surface-2", hover: "surface-hover", label: "Retry", onPress: view.Handler(() => { delete env.state.db[sid]; bump(env); }) },
+                [ui.text("Retry", { ...MICRO, color: "text-chrome" })]
+            ),
+        ])));
     } else if (snap.reconcile.kind === "no_request" && snap.baseEstTok <= 0) {
-        body.push(
-            ui.col(
-                { w: "full", py: 32, px: 16, center: true, gap: 4, radius: 6, fill: "bg-base", border: "border-base", borderWidth: 0.5 },
-                [
-                    ui.text("No context yet", { ...LINE_MED, color: "text-chrome" }),
-                    ui.text("Send a message to see what fills the window.", { ...SUB, color: "text-muted" }),
-                ]
-            )
-        );
+        body.push(statusCard(undefined, 32, 4, [
+            ui.text("No context yet", { ...LINE_MED, color: "text-chrome" }),
+            ui.text("Send a message to see what fills the window.", { ...SUB, color: "text-muted" }),
+        ]));
     } else {
         if (snap.reconcile.kind !== "mismatch" && snap.measured > 0) {
-            body.push(buildMap(env, view, pal, snap, innerW, trackImage, smallIds, smallSet));
+            body.push(buildMap(env, view, pal, snap, innerW, smallSet));
         } else if (snap.reconcile.kind === "mismatch") {
             body.push(
                 ui.box(
@@ -1185,46 +1088,31 @@ function panel(env, view, props) {
             );
         }
 
-        if (snap.steps.length > 0) {
-            if (snap.reconcile.kind === "drift") {
+        if (snap.reconcile.kind === "drift") {
             body.push(ui.text(`Breakdown scaled down ${snap.reconcile.overPct}% to match provider prompt total (cross-model tokenizer drift).`, { ...MICRO, color: "text-faint", wrap: true }));
         }
-        body.push(buildTemporal(env, view, pal, snap, innerW, trackImage, smallSet));
+        if (snap.steps.length > 0) {
+            body.push(buildTemporal(env, view, pal, snap, innerW, smallSet));
         }
 
-        // Partition buckets cleanly into `Session` (conversation/tool work) vs `Setup & rules` (killable config & reconnect churn).
         const sessionBuckets = snap.buckets.filter((b) => SESSION_IDS.includes(b.id));
         const setupBuckets = snap.buckets.filter((b) => SETUP_IDS.includes(b.id));
         const useDisp = snap.measured > 0 && snap.reconcile.kind !== "mismatch";
-        const sessionSum = sessionBuckets.reduce((a, b) => a + (useDisp ? b.displayTok : b.estTok), 0);
-        const setupSum = setupBuckets.reduce((a, b) => a + (useDisp ? b.displayTok : b.estTok), 0);
-
-        if (sessionBuckets.length > 0) {
+        const ledgerSection = (key, title, list, includeFooter) => {
+            const sum = list.reduce((a, b) => a + (useDisp ? b.displayTok : b.estTok), 0);
             body.push(
-                ui.col({ key: "sec-sess", w: "full", gap: 4 }, [
+                ui.col({ key, w: "full", gap: 4 }, [
                     ui.row({ w: "full", h: 20, align: "center", justify: "between" }, [
-                        ui.text("Session", { ...SUB, color: "text-muted" }),
-                        ui.text(analyze.fmtTok(sessionSum), { ...MICRO, tabular: true, color: "text-faint" }),
+                        ui.text(title, { ...SUB, color: "text-muted" }),
+                        ui.text(analyze.fmtTok(sum), { ...MICRO, tabular: true, color: "text-faint" }),
                     ]),
-                    buildLedgerCard(env, view, pal, snap, sessionBuckets, innerW, trackImage, setupBuckets.length === 0, smallSet),
+                    buildLedgerCard(env, view, pal, snap, list, innerW, includeFooter, smallSet),
                 ])
             );
-        }
-
-        if (setupBuckets.length > 0) {
-            body.push(
-                ui.col({ key: "sec-setup", w: "full", gap: 4 }, [
-                    ui.row({ w: "full", h: 20, align: "center", justify: "between" }, [
-                        ui.text("Setup & rules", { ...SUB, color: "text-muted" }),
-                        ui.text(analyze.fmtTok(setupSum), { ...MICRO, tabular: true, color: "text-faint" }),
-                    ]),
-                    buildLedgerCard(env, view, pal, snap, setupBuckets, innerW, trackImage, true, smallSet),
-                ])
-            );
-        }
+        };
+        if (sessionBuckets.length > 0) ledgerSection("sec-sess", "Session", sessionBuckets, setupBuckets.length === 0);
+        if (setupBuckets.length > 0) ledgerSection("sec-setup", "Setup & rules", setupBuckets, true);
     }
-
-
 
     return ui.col({ key: "context-tab", w: "full", h: "full", pt: props.placement === "mobile" ? 0 : 6 }, [
         ui.col({ key: "context-scroll", w: "full", grow: 1, minH: 0, scrollY: true }, [

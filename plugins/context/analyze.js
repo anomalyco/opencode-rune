@@ -3,7 +3,7 @@
 //   - GET /api/experimental/session/:id/context/raw?includePrompt=true
 //   - GET /api/session/:id/message/:mid (lazy single-part text & on-demand media)
 //
-// Always queries the server API FIRST on BOTH local and remote servers. When a stock
+// Queries the server API FIRST on both local and remote servers. When a stock
 // server returns non-OK (e.g. 404), delegates to optional `./fallback.js` if present.
 
 // TEMPORARY stock-server fallback: delete `fallback.js` once anomalyco/opencode#68429 ships everywhere.
@@ -11,38 +11,23 @@ let fallback = null;
 try { fallback = require("./fallback"); } catch (_e) { fallback = null; }
 
 const MISSING_SERVER_ERR = "Context breakdown requires a server with /api/experimental/session/:id/context/usage.";
+const CATS = ["compaction", "codemode", "files", "shell", "agents", "media", "skills", "agents_global", "agents_local", "mcp", "cm_catalog", "baseline", "reasoning", "chat", "notices"];
+const CAT_SET = new Set(CATS);
+const MAX_TEXT = 120000;
+const MAX_IMG_BYTES = 4 * 1024 * 1024;
+const ENCRYPTED_THINKING = "(Encrypted provider thinking \u2014 no readable text.)";
 
-function allocateCells(weights, total) {
-    const out = Object.create(null);
-    if (total <= 0) return out;
-    let sum = 0;
-    for (let i = 0; i < weights.length; i++) if (weights[i].value > 0) sum += weights[i].value;
-    if (sum <= 0) return out;
-    let used = 0;
-    const rems = [];
-    for (let i = 0; i < weights.length; i++) {
-        const w = weights[i];
-        if (w.value > 0) {
-            const exact = (w.value / sum) * total;
-            const fl = Math.floor(exact);
-            out[w.id] = fl;
-            used += fl;
-            rems.push({ id: w.id, rem: exact - fl });
-        }
-    }
-    rems.sort((a, b) => b.rem - a.rem);
-    for (let i = 0; i < Math.min(total - used, rems.length); i++) out[rems[i].id] = (out[rems[i].id] || 0) + 1;
-    return out;
-}
+// 1-entry cache for `usage?includeText=true` keyed by `${sessionID}:${throughSeq}`.
+let usageTextCache = null;
+const knownSeq = Object.create(null);
 
-function medianPositive(vals) {
-    if (vals.length < 5) return null;
-    const copy = vals.slice().sort((a, b) => a - b);
-    return copy[Math.floor(copy.length / 2)];
-}
+const num = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+const estSecTok = (s) => (s && s.length > 0 ? Math.max(1, Math.round(s.length / 3.1)) : 0);
 
-function num(v, fb) {
-    return typeof v === "number" && Number.isFinite(v) ? v : fb;
+function truncateText(str) {
+    const s = String(str || "");
+    const truncated = s.length > MAX_TEXT;
+    return { chars: s.length, truncated, text: truncated ? s.slice(0, MAX_TEXT) + "\n\n\u2026 (truncated)" : s };
 }
 
 function truncOutJs(v) {
@@ -89,8 +74,7 @@ function recentMsgTextJs(m) {
 }
 
 function fmtTok(n) {
-    const abs = Math.abs(n || 0);
-    const sign = n < 0 ? "-" : "";
+    const abs = Math.abs(n || 0), sign = n < 0 ? "-" : "";
     if (abs >= 1000000) {
         const v = abs / 1000000;
         if (v >= 10 || Math.abs(v - Math.round(v)) < 0.004) return `${sign}${Math.round(v)}M`;
@@ -100,10 +84,6 @@ function fmtTok(n) {
     if (abs >= 10000) return `${sign}${Math.round(abs / 1000)}k`;
     if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(1)}k`;
     return `${sign}${Math.round(abs)}`;
-}
-
-function fmtExact(n) {
-    return Math.round(n || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
 function fmtBytes(b) {
@@ -116,644 +96,437 @@ function fmtPct(ratio) {
     const p = (ratio || 0) * 100;
     if (p <= 0) return "0%";
     if (p < 0.1) return "<0.1%";
-    if (p < 1) return `${p.toFixed(1)}%`;
-    return `${Math.round(p)}%`;
+    return p < 1 ? `${p.toFixed(1)}%` : `${Math.round(p)}%`;
 }
 
-function bucketLabel(b, fallback, mediaInfo) {
-    if (!b) return fallback || "";
+function bucketLabel(b, fb, mediaInfo) {
+    if (!b) return fb || "";
     if (b.id === "agents_global") return b.count > 1 ? `AGENTS.md (${b.count} global)` : "AGENTS.md (global)";
     if (b.id === "agents_local") return b.count > 1 ? `AGENTS.md (${b.count} dirs)` : "AGENTS.md (project)";
     if (b.id === "media") {
         const mimes = mediaInfo && Array.isArray(mediaInfo.mimes) ? mediaInfo.mimes : [];
-        const hasNonImgMime = mimes.some((m) => /^(application\/pdf|pdf|audio|video)/i.test(String(m || "")));
-        const hasNonImgItem = Array.isArray(b.items) && b.items.some((it) => /\.(pdf|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i.test(String((it && it.label) || "")));
-        return hasNonImgMime || hasNonImgItem ? "Media" : "Images";
+        const hasNonImg = mimes.some((m) => /^(application\/pdf|pdf|audio|video)/i.test(String(m || "")))
+            || (Array.isArray(b.items) && b.items.some((it) => /\.(pdf|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i.test(String((it && it.label) || ""))));
+        return hasNonImg ? "Media" : "Images";
     }
-    return fallback || b.id;
+    return fb || b.id;
 }
 
-function normalizeServerRef(r, cat, label) {
-    if (!r || typeof r !== "object") {
-        if (cat === "agents_global" || cat === "agents_local" || cat === "mcp" || cat === "cm_catalog" || cat === "skills" || cat === "baseline") {
-            return { k: "srv_sys", cat, label: String(label || "") };
-        }
-        return null;
+// Single authoritative reconciliation from measured provider prompt vs unscaled estimate.
+function computeReconcile(measured, estTotal) {
+    if (measured <= 0) return { reconcile: { kind: "no_request" }, scale: 1, unattributedTok: 0 };
+    if (estTotal <= measured) {
+        const residualTok = measured - estTotal;
+        return { reconcile: { kind: "under", residualTok, residualPct: Math.round((residualTok / measured) * 100) }, scale: 1, unattributedTok: residualTok };
     }
-    if (r.k) return r; // already normalized local ref
-    const mid = r.messageID || r.mid || "";
-    switch (r.kind) {
-        case "reasoning": return mid ? { k: "rsn", mid, idx: typeof r.index === "number" ? r.index : undefined } : null;
-        case "assistant_text": return mid ? { k: "txt", mid, idx: typeof r.index === "number" ? r.index : undefined } : null;
-        case "tool": return mid ? { k: "tool", mid, cid: r.partID || "", name: r.toolName || "" } : null;
-        case "message": return mid ? (cat === "media" ? { k: "img", mid, idx: typeof r.index === "number" ? r.index : undefined, name: r.name || "" } : { k: "msg", mid }) : null;
-        case "user_skill": return mid ? { k: "uskill", mid, name: r.name || "" } : null;
-        case "compaction_summary": return mid ? { k: "comp_sum", mid } : null;
-        case "compaction_kept": return mid ? { k: "comp_kept", mid } : null;
-        case "compaction_recent": return mid ? { k: "comp_recent", mid } : null;
-        case "compaction_native": return mid ? { k: "comp_native", mid } : null;
-        case "system_base": return { k: "sys_base" };
-        case "tools": return { k: "raw_tools_note", cm: true };
-        case "instruction":
-        case "instruction_agent":
-        case "instruction_mcp":
-        case "instruction_skill":
-        case "instruction_codemode":
-        case "instruction_reference":
-            return { k: "srv_sys", cat, label: String(label || r.name || ""), source: r.source || "", idx: typeof r.index === "number" ? r.index : undefined, name: r.name || "" };
-        default:
-            return mid ? { k: "msg", mid } : null;
-    }
-}
-function serverUsageToRaw(srv) {
-    if (!srv || !Array.isArray(srv.buckets)) return null;
-    const CATS = ["compaction", "codemode", "files", "shell", "agents", "media", "skills", "agents_global", "agents_local", "mcp", "cm_catalog", "baseline", "reasoning", "chat", "notices"];
-    const bucketEst = Object.create(null), bucketCnt = Object.create(null), bucketItems = Object.create(null);
-    for (const k of CATS) { bucketEst[k] = 0; bucketCnt[k] = 0; bucketItems[k] = []; }
-    let skillIndexCount = 0, skillLoadedCount = 0, mcpUpdateCount = 0, cmUpdateCount = 0;
-    let codeInTok = 0, codeOutTok = 0, execPureCount = 0, execMixedCount = 0, baseRendered = false;
-
-    for (const b of srv.buckets) {
-        if (!b || bucketEst[b.id] === undefined) continue;
-        bucketEst[b.id] = num(b.tokens, 0);
-        bucketCnt[b.id] = num(b.count, 0);
-        bucketItems[b.id] = (Array.isArray(b.items) ? b.items : []).map((it) => ({
-            id: it.id,
-            cat: b.id,
-            label: b.id === "baseline" ? String(it.label || "").replace(/^ref:\s*/i, "") : it.label,
-            tokens: num(it.tokens, 0),
-            inTok: num(it.inTok, 0),
-            outTok: num(it.outTok, 0),
-            stepIdx: it.step,
-            ref: normalizeServerRef(it.ref, b.id, it.label),
-        }));
-        const meta = b.meta || {};
-        if (b.id === "skills") { skillIndexCount = num(meta.indexCount, 0); skillLoadedCount = num(meta.loadedCount, 0); }
-        if (b.id === "mcp") mcpUpdateCount = num(meta.updateCount, 0);
-        if (b.id === "cm_catalog") cmUpdateCount = num(meta.updateCount, 0);
-        if (b.id === "codemode") {
-            codeInTok = num(meta.inTok, 0); codeOutTok = num(meta.outTok, 0);
-            execPureCount = num(meta.pureCount, num(meta.pureExecCount, 0)); execMixedCount = num(meta.mixedCount, num(meta.mixedExecCount, 0));
-        }
-        if (b.id === "baseline" && meta.rendered) baseRendered = true;
-    }
-
-    // Add request-time `system[0]` (base harness/agent prompt) & `tools.definitions[]` schemas from PR #68429 `prompt`
-    const pr = srv.prompt;
-    if (pr && pr.available) {
-        const s0 = Array.isArray(pr.system) ? pr.system[0] : null;
-        const hasSysBase = bucketItems.baseline.some((x) => x.id === "srv-sys-base" || (x.ref && (x.ref.k === "sys_base" || x.ref.source === "core/system")));
-        if (s0 && num(s0.tokens, 0) > 0 && !hasSysBase) {
-            bucketEst.baseline += num(s0.tokens, 0);
-            bucketCnt.baseline += 1;
-            bucketItems.baseline.unshift({
-                id: "srv-sys-base",
-                cat: "baseline",
-                label: s0.label || "Base & model system prompt",
-                tokens: num(s0.tokens, 0),
-                ref: { k: "sys_base" },
-            });
-            baseRendered = true;
-        }
-        const hasTools = bucketItems.cm_catalog.some((x) => x.id === "srv-tool-schemas" || (x.ref && x.ref.k === "raw_tools_note"));
-        if (num(pr.toolTokens, 0) > 0 && !hasTools) {
-            bucketEst.cm_catalog += num(pr.toolTokens, 0);
-            bucketCnt.cm_catalog += num(pr.toolCount, 1);
-            bucketItems.cm_catalog.push({
-                id: "srv-tool-schemas",
-                cat: "cm_catalog",
-                label: `Native tool schemas (${num(pr.toolCount, 0) || "core"})`,
-                tokens: num(pr.toolTokens, 0),
-                ref: { k: "raw_tools_note", cm: true },
-            });
-        }
-    }
-
-    const w = srv.window || {};
-    const c = srv.cache || {};
-    const md = srv.media || {};
-    const steps = (Array.isArray(srv.steps) ? srv.steps : []).map((s) => ({
-        index: num(s.index, 0),
-        prompt: num(s.prompt, 0),
-        delta: num(s.delta, 0),
-        cacheRead: num(s.cacheRead, 0),
-        cachePct: num(s.cachePct, 0),
-        modelSwitched: !!s.modelSwitched,
-        afterCompaction: !!s.afterCompaction,
-        primaryCat: s.primaryCat || "codemode",
-        label: s.label || "",
-        items: [],
-    }));
-    const lastStep = steps.length ? steps[steps.length - 1] : null;
-    const measured = num(w.measured, lastStep ? lastStep.prompt : 0);
-    return {
-        ok: true,
-        compacted: !!srv.compacted,
-        compactionCount: num(srv.compactionCount, 0),
-        baseRendered,
-        baseEstTok: 0,
-        baseItems: [],
-        skillIndexCount,
-        skillLoadedCount,
-        mcpUpdateCount,
-        cmUpdateCount,
-        lastUsage: measured > 0 ? {
-            input: c.last ? num(c.last.input, 0) : Math.max(0, measured - (lastStep ? lastStep.cacheRead : 0)),
-            cacheRead: c.last ? num(c.last.read, 0) : (lastStep ? lastStep.cacheRead : 0),
-            cacheWrite: c.last ? num(c.last.write, 0) : 0,
-            output: num(w.lastOutput, 0),
-            reasoning: num(w.lastReasoning, 0),
-            prompt: measured,
-        } : null,
-        cacheTotals: {
-            input: c.session ? num(c.session.input, 0) : num(c.input, 0),
-            read: c.session ? num(c.session.read, 0) : num(c.read, 0),
-            write: c.session ? num(c.session.write, 0) : num(c.write, 0),
-            misses: num(c.misses, 0),
-            steps: num(c.steps, steps.length),
-        },
-        bucketEst,
-        bucketCnt,
-        bucketItems,
-        codeInTok,
-        codeOutTok,
-        execPureCount,
-        execMixedCount,
-        reasoningDroppedOnTurn: !!srv.reasoningDroppedOnTurn,
-        reasoningNativeBytes: num(srv.reasoningNativeBytes, 0),
-        media: {
-            count: num(md.count, 0),
-            bytes: num(md.bytes, 0),
-            dimsKnown: Array.isArray(md.dims) ? md.dims.length : 0,
-            sampleDims: Array.isArray(md.dims) ? md.dims.slice(0, 4).map((d) => `${d.width}x${d.height}`) : [],
-            mimes: Array.isArray(md.dims) ? [...new Set(md.dims.map((d) => String(d.mime || "").replace(/^image\//, "")).filter(Boolean))].slice(0, 4) : [],
-            measuredTok: num(md.measuredTokens, 0),
-            measuredCount: num(md.measuredCount, 0),
-        },
-        totalCalls: 0,
-        steps,
-        calls: [],
-    };
+    const over = (estTotal - measured) / measured;
+    const overPct = Math.max(1, Math.round(over * 100));
+    if (over <= 0.05) return { reconcile: { kind: "tolerance", overPct, scale: measured / estTotal }, scale: measured / estTotal, unattributedTok: 0 };
+    if (over <= 0.15) return { reconcile: { kind: "drift", overPct, scale: measured / estTotal }, scale: measured / estTotal, unattributedTok: 0 };
+    return { reconcile: { kind: "mismatch", overPct }, scale: 0, unattributedTok: 0 };
 }
 
-function buildSnapshot(sid, source, note, raw, session, models) {
-    const lastU = raw && typeof raw.lastUsage === "object" ? raw.lastUsage : null;
-    const nonCached = lastU ? num(lastU.input, 0) : session && session.usage ? session.usage.input : 0;
-    const cacheRead = lastU ? num(lastU.cacheRead, 0) : session && session.usage ? session.usage.cacheRead : 0;
-    const cacheWrite = lastU ? num(lastU.cacheWrite, 0) : session && session.usage ? session.usage.cacheWrite : 0;
-    const lastOutput = lastU ? num(lastU.output, 0) : session && session.usage ? session.usage.output : 0;
-    const lastReasoning = lastU ? num(lastU.reasoning, 0) : session && session.usage ? session.usage.reasoning : 0;
-    const measured = nonCached + cacheRead + cacheWrite;
-
-    const provider = session ? session.usageProviderId || session.providerId : null;
-    const modelId = session ? session.usageModelId || session.modelId : null;
+function finalizeSnapshot(o, win, session, models) {
+    const provider = (win && win.model && win.model.providerID) || (session && (session.usageProviderId || session.providerId)) || null;
+    const modelId = (win && win.model && win.model.id) || (session && (session.usageModelId || session.modelId)) || null;
     const catalog = provider && modelId ? models.Get(provider, modelId) : null;
-    const limit = catalog && catalog.contextLimit > 0 ? catalog.contextLimit : null;
+    const srvLimit = win ? num(win.limit, 0) : 0;
+    const limit = srvLimit > 0 ? srvLimit : (catalog && catalog.contextLimit > 0 ? catalog.contextLimit : null);
+    const srvTrig = win ? num(win.compactionTrigger, 0) : 0;
+    const srvRes = win ? num(win.reserve, 0) : 0;
+    const compactionTrigger = srvTrig > 0 ? srvTrig : limit ? Math.max(1, limit - (srvRes > 0 ? srvRes : Math.max(16000, Math.round(limit * 0.15)))) : null;
 
-    const reserveTok = limit ? Math.max(16000, Math.round(limit * 0.15)) : null;
-    const compactionTrigger = limit && reserveTok ? Math.max(1, limit - reserveTok) : null;
-    const usagePct = limit && measured > 0 ? Math.round((measured / limit) * 100) : null;
-    const toCompact = compactionTrigger != null ? compactionTrigger - measured : null;
-    const overflow = limit != null && measured > limit;
-
-    const bEst = (raw && raw.bucketEst) || {};
-    const bCnt = (raw && raw.bucketCnt) || {};
-    const bItems = (raw && raw.bucketItems) || {};
-    const catOrder = ["compaction", "codemode", "files", "shell", "agents", "media", "skills", "agents_global", "agents_local", "mcp", "cm_catalog", "baseline", "reasoning", "chat", "notices"];
-
-    let estTotal = 0;
-    for (const cid of catOrder) estTotal += Math.max(0, num(bEst[cid], 0));
-
-    let reconcile;
-    let scale = 1.0;
-    let unattributedTok = 0;
-    if (measured <= 0) {
-        reconcile = { kind: "no_request" };
-    } else if (estTotal <= measured) {
-        unattributedTok = measured - estTotal;
-        reconcile = { kind: "under", residualTok: unattributedTok, residualPct: Math.round((unattributedTok / measured) * 100) };
-    } else {
-        const over = (estTotal - measured) / measured;
-        const overPct = Math.max(1, Math.round(over * 100));
-        if (over <= 0.05) { scale = measured / estTotal; reconcile = { kind: "tolerance", overPct, scale }; }
-        else if (over <= 0.15) { scale = measured / estTotal; reconcile = { kind: "drift", overPct, scale }; }
-        else { scale = 0; reconcile = { kind: "mismatch", overPct }; }
-    }
-
-    const codeInTok = num(raw && raw.codeInTok, 0);
-    const codeOutTok = num(raw && raw.codeOutTok, 0);
-    const winDenom = limit && limit > 0 ? limit : Math.max(1, measured, estTotal);
+    const { measured, estTotal } = o;
+    const { reconcile, scale, unattributedTok } = computeReconcile(measured, estTotal);
     const usedDenom = measured > 0 ? measured : Math.max(1, estTotal);
-
     const buckets = [];
-    for (const cid of catOrder) {
-        const est = Math.max(0, num(bEst[cid], 0));
-        const cnt = Math.max(0, num(bCnt[cid], 0));
-        const disp = reconcile.kind === "mismatch" ? 0 : measured > 0 ? Math.round(est * scale) : est;
-        const shareUsed = usedDenom > 0 ? (measured > 0 && reconcile.kind !== "mismatch" ? disp : est) / usedDenom : 0;
-        const shareWindow = winDenom > 0 ? disp / winDenom : 0;
-        if (est > 0) {
-            buckets.push({
-                id: cid, estTok: est, displayTok: disp, shareUsed, shareWindow, count: cnt,
-                inTok: cid === "codemode" ? codeInTok : null,
-                outTok: cid === "codemode" ? codeOutTok : null,
-                items: Array.isArray(bItems[cid]) ? bItems[cid] : [],
-            });
-        }
+    for (const b of o.rawBuckets) {
+        if (!b || b.estTok <= 0) continue;
+        const disp = reconcile.kind === "mismatch" ? 0 : measured > 0 ? Math.round(b.estTok * scale) : b.estTok;
+        const shareUsed = (measured > 0 && reconcile.kind !== "mismatch" ? disp : b.estTok) / usedDenom;
+        buckets.push({ id: b.id, estTok: b.estTok, displayTok: disp, shareUsed, count: b.count, inTok: b.inTok, outTok: b.outTok, items: b.items });
     }
     buckets.sort((a, b) => b.estTok - a.estTok);
 
-    const steps = Array.isArray(raw && raw.steps) ? raw.steps : [];
-    const posDeltas = [];
-    for (let i = 1; i < steps.length; i++) if (steps[i].delta > 0) posDeltas.push(steps[i].delta);
-    const calls = Array.isArray(raw && raw.calls) ? raw.calls : [];
-    let maxCallTok = 0;
-    for (let i = 0; i < calls.length; i++) if (calls[i].tokens > maxCallTok) maxCallTok = calls[i].tokens;
-
-    const rm = (raw && raw.media) || {};
-    const media = {
-        count: num(rm.count, 0),
-        bytes: num(rm.bytes, 0),
-        dimsKnown: num(rm.dimsKnown, 0),
-        sampleDims: Array.isArray(rm.sampleDims) ? rm.sampleDims : [],
-        mimes: Array.isArray(rm.mimes) ? rm.mimes : [],
-        measuredTok: num(rm.measuredTok, 0),
-        measuredCount: num(rm.measuredCount, 0),
-    };
-
-    const medDelta = medianPositive(posDeltas);
-    const estStepsToCompact = medDelta && medDelta > 0 && toCompact != null && toCompact > 0 ? Math.max(1, Math.round(toCompact / medDelta)) : null;
-
-    const cachePct = measured > 0 ? Math.round((cacheRead / measured) * 100) : 0;
-    const ct = (raw && raw.cacheTotals) || null;
-    const sessCacheIn = ct ? num(ct.input, nonCached) : nonCached;
-    const sessCacheRead = ct ? num(ct.read, cacheRead) : cacheRead;
-    const sessCacheWrite = ct ? num(ct.write, cacheWrite) : cacheWrite;
-    const sessCacheSum = sessCacheIn + sessCacheRead + sessCacheWrite;
-    const sessCacheRatio = sessCacheSum > 0 ? (sessCacheRead / sessCacheSum) * 100 : cachePct;
-    const sessCachePct = Math.round(sessCacheRatio);
-    const sessCachePctText = `${sessCacheRatio.toFixed(2)}%`;
+    const lastDenom = o.lastIn + o.lastRead + o.lastWrite;
+    const cachePct = lastDenom > 0 ? Math.round((o.lastRead / lastDenom) * 100) : (measured > 0 ? Math.round((o.lastRead / measured) * 100) : 0);
+    const sessDenom = o.sessIn + o.sessRead + o.sessWrite;
+    const sessRatio = sessDenom > 0 ? (o.sessRead / sessDenom) * 100 : cachePct;
 
     return {
-        sid, source, note, measured, nonCachedInput: nonCached, cacheRead, cacheWrite,
-        cachePct, sessCachePct, sessCachePctText, sessCacheRead, sessCacheIn, sessCacheWrite,
-        cacheMissCount: ct ? num(ct.misses, 0) : 0,
-        cacheStepCount: ct ? num(ct.steps, steps.length) : steps.length,
-        lastOutput, lastReasoning, limit, compactionTrigger, reserveTok, usagePct, toCompact, overflow,
-        compacted: !!(raw && raw.compacted),
-        compactionCount: num(raw && raw.compactionCount, 0),
-        reasoningDroppedOnTurn: !!(raw && raw.reasoningDroppedOnTurn),
-        reasoningNativeBytes: num(raw && raw.reasoningNativeBytes, 0),
-        baseEstTok: num(raw && raw.baseEstTok, 0),
-        baseRendered: !!(raw && raw.baseRendered),
-        baseItems: Array.isArray(raw && raw.baseItems) ? raw.baseItems : [],
-        skillIndexCount: num(raw && raw.skillIndexCount, 0),
-        skillLoadedCount: num(raw && raw.skillLoadedCount, 0),
-        mcpUpdateCount: num(raw && raw.mcpUpdateCount, 0),
-        cmUpdateCount: num(raw && raw.cmUpdateCount, 0),
-        estTotal, reconcile, buckets, unattributedTok,
-        codeInTok, codeOutTok,
-        execPureCount: num(raw && raw.execPureCount, 0),
-        execMixedCount: num(raw && raw.execMixedCount, 0),
-        media, steps, calls,
-        totalCalls: num(raw && raw.totalCalls, calls.length),
-        maxCallTok, medianStepDelta: medDelta, estStepsToCompact,
-        sig: `${sid}:${source}:${measured}:${estTotal}:${steps.length}:${calls.length}:${media.count}:${media.measuredTok}:${limit || 0}`,
+        sid: o.sid, source: o.source, note: o.note, measured,
+        cacheRead: o.lastRead, cachePct,
+        sessCachePct: Math.round(sessRatio), sessCachePctText: `${sessRatio.toFixed(2)}%`,
+        sessCacheRead: o.sessRead, sessCacheIn: o.sessIn, sessCacheWrite: o.sessWrite,
+        cacheMissCount: o.cacheMissCount, cacheStepCount: o.cacheStepCount,
+        limit, compactionTrigger,
+        usagePct: limit && measured > 0 ? Math.round((measured / limit) * 100) : null,
+        overflow: limit != null && measured > limit,
+        compacted: !!o.compacted, baseEstTok: o.baseEstTok || 0, baseRendered: !!o.baseRendered,
+        skillLoadedCount: o.skillLoadedCount || 0, mcpUpdateCount: o.mcpUpdateCount || 0, cmUpdateCount: o.cmUpdateCount || 0,
+        estTotal, reconcile, buckets, unattributedTok, media: o.media, steps: o.steps,
+        sig: `${o.sid}:${o.source}:${measured}:${estTotal}:${o.steps.length}:${o.media.count}:${o.media.measuredTok || 0}:${limit || 0}`,
     };
 }
 
-async function tryServerContextUsage(env, sid, includeText) {
+// Direct single-pass mapping from slim `anomalyco/opencode#68429` `/context/usage` JSON.
+function snapshotFromServer(sid, srv, session, models) {
+    const byId = Object.create(null);
+    const getOrCreate = (id) => (byId[id] || (byId[id] = { id, estTok: 0, count: 0, inTok: null, outTok: null, items: [] }));
+
+    for (const b of srv.buckets) {
+        if (!b || !CAT_SET.has(b.id)) continue;
+        const e = getOrCreate(b.id);
+        e.estTok = Math.max(0, num(b.tokens, 0));
+        e.count = Math.max(0, num(b.count, 0));
+        if (b.inTok != null || b.outTok != null) { e.inTok = num(b.inTok, 0); e.outTok = num(b.outTok, 0); }
+        e.items = (Array.isArray(b.items) ? b.items : []).map((it) => ({
+            id: it.id, cat: b.id,
+            label: b.id === "baseline" ? String(it.label || "").replace(/^ref:\s*/i, "") : it.label,
+            tokens: num(it.tokens, 0), chars: num(it.chars, 0),
+            inTok: it.inTok != null ? num(it.inTok, 0) : undefined,
+            outTok: it.outTok != null ? num(it.outTok, 0) : undefined,
+            ref: it.ref && typeof it.ref === "object" ? it.ref : null,
+        }));
+    }
+
+    // Derive prompt totals from arrays and fold request-time `system[0]` / `tools[]` if missing from `buckets`.
+    const pr = srv.prompt;
+    const sysArr = pr && Array.isArray(pr.system) ? pr.system : [];
+    const toolArr = pr && Array.isArray(pr.tools) ? pr.tools : [];
+    const available = sysArr.length > 0 || toolArr.length > 0;
+    const s0 = sysArr[0];
+    if (s0 && num(s0.tokens, 0) > 0 && !(byId.baseline && byId.baseline.items.some((x) => x.id === "srv-sys-base" || (x.ref && (x.ref.kind === "system" || x.ref.source === "core/system"))))) {
+        const t = getOrCreate("baseline");
+        t.estTok += num(s0.tokens, 0);
+        t.count += 1;
+        t.items.unshift({ id: "srv-sys-base", cat: "baseline", label: s0.label || "Base & model system prompt", tokens: num(s0.tokens, 0), chars: num(s0.chars, 0), ref: { kind: "system", source: s0.source || "core/system", index: 0, name: s0.label || "" } });
+    }
+    let toolTokens = 0, toolChars = 0;
+    for (const tl of toolArr) { toolTokens += num(tl && tl.tokens, 0); toolChars += num(tl && tl.chars, 0); }
+    if (toolTokens > 0 && !(byId.cm_catalog && byId.cm_catalog.items.some((x) => x.id === "srv-tool-schemas" || (x.ref && x.ref.kind === "tools")))) {
+        const t = getOrCreate("cm_catalog");
+        t.estTok += toolTokens;
+        t.count += 1;
+        t.items.push({ id: "srv-tool-schemas", cat: "cm_catalog", label: `Native tool schemas (${toolArr.length || "core"})`, tokens: toolTokens, chars: toolChars, ref: { kind: "tools" } });
+    }
+
+    const rawBuckets = Object.values(byId);
+    const bucketSum = rawBuckets.reduce((a, b) => a + b.estTok, 0);
+    const estTotal = Math.max(bucketSum, num(srv.estimatedTotal, 0));
+
+    const steps = (Array.isArray(srv.steps) ? srv.steps : []).map((s, i) => {
+        const inp = num(s.input, 0), cr = num(s.cacheRead, 0), cw = num(s.cacheWrite, 0);
+        const prompt = num(s.prompt, inp + cr + cw);
+        const denom = inp + cr + cw || prompt;
+        return { index: i + 1, prompt, delta: num(s.delta, 0), cacheRead: cr, cachePct: denom > 0 ? Math.round((cr / denom) * 100) : 0, primaryCat: s.primary || "codemode", label: s.label || "" };
+    });
+
+    const w = srv.window || {}, c = srv.cache || {}, cl = c.last || {}, cs = c.session || {};
+    const lastStep = steps.length ? steps[steps.length - 1] : null;
+    const lastRead = num(cl.cacheRead, lastStep ? lastStep.cacheRead : 0);
+    const lastWrite = num(cl.cacheWrite, 0);
+    const rawMeasured = num(w.measured, 0);
+    const lastIn = num(cl.input, rawMeasured > 0 ? Math.max(0, rawMeasured - lastRead - lastWrite) : 0);
+    const measured = rawMeasured > 0 ? rawMeasured : (lastIn + lastRead + lastWrite || (lastStep ? lastStep.prompt : 0));
+
+    const md = srv.media || {}, dims = Array.isArray(md.dims) ? md.dims : [];
+    const media = {
+        count: num(md.count, 0), bytes: num(md.bytes, 0),
+        sampleDims: dims.slice(0, 4).map((d) => `${d.width}x${d.height}`),
+        mimes: [...new Set(dims.map((d) => String(d.mime || "").replace(/^image\//, "")).filter(Boolean))].slice(0, 4),
+    };
+
+    return finalizeSnapshot({
+        sid, source: "server", note: "server /context/usage", measured, estTotal, rawBuckets, steps, media,
+        lastIn, lastRead, lastWrite,
+        sessIn: num(cs.input, lastIn), sessRead: num(cs.cacheRead, lastRead), sessWrite: num(cs.cacheWrite, lastWrite),
+        cacheMissCount: num(c.misses, 0), cacheStepCount: steps.length,
+        compacted: !!srv.compacted, baseRendered: available || !!(byId.baseline && byId.baseline.estTok > 0),
+    }, w, session, models);
+}
+
+// Tiny adapter for disposable `./fallback.js` output (and empty loading/error snapshots).
+function snapshotFromFallback(sid, source, note, raw, session, models) {
+    const r = raw || {}, lastU = r.lastUsage && typeof r.lastUsage === "object" ? r.lastUsage : null, su = session && session.usage;
+    const lastIn = lastU ? num(lastU.input, 0) : (su ? su.input : 0);
+    const lastRead = lastU ? num(lastU.cacheRead, 0) : (su ? su.cacheRead : 0);
+    const lastWrite = lastU ? num(lastU.cacheWrite, 0) : (su ? su.cacheWrite : 0);
+    const bEst = r.bucketEst || {}, bCnt = r.bucketCnt || {}, bItems = r.bucketItems || {};
+    const rawBuckets = [];
+    let estTotal = 0;
+    for (const cid of CATS) {
+        const est = Math.max(0, num(bEst[cid], 0));
+        estTotal += est;
+        if (est > 0) rawBuckets.push({ id: cid, estTok: est, count: Math.max(0, num(bCnt[cid], 0)), inTok: cid === "codemode" ? num(r.codeInTok, 0) : null, outTok: cid === "codemode" ? num(r.codeOutTok, 0) : null, items: Array.isArray(bItems[cid]) ? bItems[cid] : [] });
+    }
+    const steps = Array.isArray(r.steps) ? r.steps : [], ct = r.cacheTotals || null, rm = r.media || {};
+    const media = { count: num(rm.count, 0), bytes: num(rm.bytes, 0), sampleDims: Array.isArray(rm.sampleDims) ? rm.sampleDims : [], mimes: Array.isArray(rm.mimes) ? rm.mimes : [], measuredTok: num(rm.measuredTok, 0) };
+    return finalizeSnapshot({
+        sid, source, note, measured: lastIn + lastRead + lastWrite, estTotal, rawBuckets, steps, media,
+        lastIn, lastRead, lastWrite,
+        sessIn: ct ? num(ct.input, lastIn) : lastIn, sessRead: ct ? num(ct.read, lastRead) : lastRead, sessWrite: ct ? num(ct.write, lastWrite) : lastWrite,
+        cacheMissCount: ct ? num(ct.misses, 0) : 0, cacheStepCount: ct ? num(ct.steps, steps.length) : steps.length,
+        compacted: !!r.compacted, baseEstTok: num(r.baseEstTok, 0), baseRendered: !!r.baseRendered,
+        skillLoadedCount: num(r.skillLoadedCount, 0), mcpUpdateCount: num(r.mcpUpdateCount, 0), cmUpdateCount: num(r.cmUpdateCount, 0),
+    }, null, session, models);
+}
+
+async function tryServerGet(env, path, timeout) {
     try {
-        const q = includeText ? "?includeText=true" : "";
-        const res = await env.Server.RequestAsync("GET", `/api/experimental/session/${sid}/context/usage${q}`, null, { timeout: 4 });
+        const res = await env.Server.RequestAsync("GET", path, null, { timeout });
         if (res && res.ok && res.json) return res.json.data || res.json;
     } catch (_e) {}
     return null;
 }
 
-async function tryServerContextRaw(env, sid, includePrompt) {
-    try {
-        const q = includePrompt ? "?includePrompt=true" : "";
-        const res = await env.Server.RequestAsync("GET", `/api/experimental/session/${sid}/context/raw${q}`, null, { timeout: 8 });
-        if (res && res.ok && res.json) return res.json.data || res.json;
-    } catch (_e) {}
-    return null;
+async function getUsageWithText(env, sid, seqHint) {
+    const seq = seqHint != null ? seqHint : knownSeq[sid];
+    if (seq != null && usageTextCache && usageTextCache.key === `${sid}:${seq}`) return usageTextCache.data;
+    const srv = await tryServerGet(env, `/api/experimental/session/${sid}/context/usage?includeText=true`, 4);
+    if (srv) {
+        const respSeq = srv.throughSeq != null ? srv.throughSeq : seq;
+        if (respSeq != null) { knownSeq[sid] = respSeq; usageTextCache = { key: `${sid}:${respSeq}`, data: srv }; }
+    }
+    return srv;
 }
 
-function startUsageFetch(env, dbStates, sid, key, prevRaw, prevSource, prevNote) {
-    dbStates[sid] = { kind: "loading", key, prevRaw, prevSource, prevNote, pages: 0 };
+function startUsageFetch(env, dbStates, sid, key, prev) {
+    dbStates[sid] = { kind: "loading", key, prev, pages: 0 };
     task.spawn(async () => {
+        const commit = (next) => { const cur = dbStates[sid]; if (cur && cur.key === key) { dbStates[sid] = next; env.refresh(); } };
         try {
-            // Prefer server-side GET /api/experimental/session/:id/context/usage FIRST on both local and remote!
-            const srv = await tryServerContextUsage(env, sid, false);
-            const srvRaw = srv ? serverUsageToRaw(srv) : null;
-            if (srvRaw) {
-                const latest = dbStates[sid];
-                if (!latest || latest.key !== key) return;
-                dbStates[sid] = { kind: "ready", source: "server", note: "server /context/usage", key, raw: srvRaw };
-                env.refresh();
-                return;
+            const srv = await tryServerGet(env, `/api/experimental/session/${sid}/context/usage`, 4);
+            if (srv && Array.isArray(srv.buckets)) {
+                if (srv.throughSeq != null) knownSeq[sid] = srv.throughSeq;
+                return commit({ kind: "ready", source: "server", note: "server /context/usage", key, srv });
             }
-            if (!fallback) {
-                const latest = dbStates[sid];
-                if (latest && latest.key === key) {
-                    dbStates[sid] = { kind: "error", key, reason: MISSING_SERVER_ERR, prevRaw, prevSource, prevNote };
-                    env.refresh();
-                }
-                return;
-            }
-            const fb = await fallback.loadUsage(env, sid, (pg) => {
-                const cur = dbStates[sid];
-                if (cur && cur.key === key) cur.pages = pg;
-            });
-            const latest = dbStates[sid];
-            if (!latest || latest.key !== key) return;
-            if (fb && fb.ok) {
-                dbStates[sid] = { kind: "ready", source: fb.source, note: fb.note, key, raw: fb.raw };
-            } else {
-                dbStates[sid] = { kind: "error", key, reason: (fb && fb.error) || "request failed", prevRaw, prevSource, prevNote };
-            }
-            env.refresh();
+            if (!fallback) return commit({ kind: "error", key, reason: MISSING_SERVER_ERR, prev });
+            const fb = await fallback.loadUsage(env, sid, (pg) => { const cur = dbStates[sid]; if (cur && cur.key === key) cur.pages = pg; });
+            commit(fb && fb.ok
+                ? { kind: "ready", source: fb.source, note: fb.note, key, raw: fb.raw }
+                : { kind: "error", key, reason: (fb && fb.error) || "request failed", prev });
         } catch (e) {
-            const latest = dbStates[sid];
-            if (latest && latest.key === key) {
-                dbStates[sid] = { kind: "error", key, reason: String(e), prevRaw, prevSource, prevNote };
-                env.refresh();
-            }
+            commit({ kind: "error", key, reason: String(e), prev });
         }
     });
 }
 
 function load(env, dbStates, sid, session) {
-    const ver = session ? session.messagesVersion : 0;
-    const key = `${sid}:${ver}`;
+    const key = `${sid}:${session ? session.messagesVersion : 0}`;
     const cur = dbStates[sid];
-
     if (sid && (!cur || cur.key !== key)) {
-        const prevRaw = cur ? (cur.kind === "ready" ? cur.raw : cur.prevRaw) : null;
-        const prevSource = cur ? (cur.kind === "ready" ? cur.source : cur.prevSource) : null;
-        const prevNote = cur ? (cur.kind === "ready" ? cur.note : cur.prevNote) : null;
-        startUsageFetch(env, dbStates, sid, key, prevRaw, prevSource, prevNote);
+        const prev = cur ? (cur.kind === "ready" ? { source: cur.source, note: cur.note, srv: cur.srv, raw: cur.raw } : cur.prev) : null;
+        startUsageFetch(env, dbStates, sid, key, prev);
     }
-
     const st = dbStates[sid];
-    if (st && st.kind === "ready") return buildSnapshot(sid, st.source || "server", st.note, st.raw, session, env.Models);
-    if (st && st.prevRaw) return buildSnapshot(sid, st.prevSource || "api", st.prevNote, st.prevRaw, session, env.Models);
-
-    const empty = buildSnapshot(sid, "api", null, {}, session, env.Models);
+    const entry = st && st.kind === "ready" ? st : st && st.prev;
+    if (entry) return entry.srv ? snapshotFromServer(sid, entry.srv, session, env.Models) : snapshotFromFallback(sid, entry.source || "api", entry.note, entry.raw, session, env.Models);
+    const empty = snapshotFromFallback(sid, "api", null, null, session, env.Models);
     if (sid && st && st.kind === "loading") { empty.source = "loading"; empty.note = st.pages > 0 ? `page ${st.pages}` : null; }
     else if (sid && st && st.kind === "error") { empty.source = "error"; empty.note = st.reason || "failed to load messages"; }
     return empty;
 }
 
 async function fetchRawIndex(env, sid) {
-    // 1. Prefer single-call GET /api/experimental/session/:id/context/raw?includePrompt=true (~5.6ms p50).
-    const srvRaw = await tryServerContextRaw(env, sid, true);
+    const srvRaw = await tryServerGet(env, `/api/experimental/session/${sid}/context/raw?includePrompt=true`, 8);
     if (srvRaw && Array.isArray(srvRaw.parts)) {
-        const items = srvRaw.parts.map((p, i) => ({
-            idx: typeof p.index === "number" ? p.index : i,
-            slot: p.slot || "messages",
-            wire: p.wire || "",
-            role: p.role || "user",
-            cat: p.category || "baseline",
-            title: String(p.title || "").slice(0, 56),
-            chars: num(p.chars, 0),
-            estTok: num(p.tokens, 0),
-            offsetTok: num(p.offsetTokens, 0),
-            ref: normalizeServerRef(p.ref, p.category || "baseline", p.title || ""),
-            meta: p.meta || "",
-            inlineText: typeof p.text === "string" ? p.text : undefined,
-        }));
-        const mk = srvRaw.model ? `${srvRaw.model.providerID || ""}/${srvRaw.model.id || ""}` : "";
+        if (srvRaw.throughSeq != null) knownSeq[sid] = srvRaw.throughSeq;
+        let totalChars = 0, totalEstTok = 0, msgParts = 0;
+        const msgIds = new Set();
+        const items = srvRaw.parts.map((p, i) => {
+            const chars = num(p.chars, 0), estTok = num(p.tokens, 0), slot = p.slot || "messages";
+            totalChars += chars;
+            totalEstTok += estTok;
+            if (slot === "messages") { msgParts += 1; if (p.ref && p.ref.messageID) msgIds.add(p.ref.messageID); }
+            return {
+                idx: typeof p.index === "number" ? p.index : i, slot, wire: p.wire || "", role: p.role || "user",
+                cat: p.category || "baseline", title: String(p.title || "").slice(0, 56),
+                chars, estTok, offsetTok: num(p.offsetTokens, 0),
+                ref: p.ref && typeof p.ref === "object" ? p.ref : null,
+                meta: p.meta || "", inlineText: typeof p.text === "string" ? p.text : undefined,
+            };
+        });
+        const m = srvRaw.model;
         return {
-            ok: true,
-            source: srvRaw.source === "captured" || srvRaw.source === "live" ? "live-server+api" : "server-raw",
-            model: mk,
+            ok: true, source: srvRaw.source === "live" ? "live-server+api" : "server-raw",
+            throughSeq: srvRaw.throughSeq,
+            model: m ? (typeof m === "string" ? m : `${m.providerID || ""}/${m.id || ""}`) : "",
             measuredPrompt: num(srvRaw.measuredPrompt, 0),
-            messageCount: num(srvRaw.messageCount, 0),
-            totalChars: num(srvRaw.totalChars, 0),
-            totalEstTok: num(srvRaw.totalEstimatedTokens, items.reduce((a, x) => a + x.estTok, 0)),
-            items,
+            messageCount: msgIds.size || msgParts, totalChars, totalEstTok, items,
         };
     }
-
-    if (!fallback) {
-        return { ok: false, error: MISSING_SERVER_ERR };
-    }
-    const srv = await tryServerContextUsage(env, sid, true);
-    return fallback.fetchRawIndex(env, sid, srv);
+    if (!fallback) return { ok: false, error: MISSING_SERVER_ERR };
+    return fallback.fetchRawIndex(env, sid, await getUsageWithText(env, sid));
 }
 
-async function fetchItemText(env, sid, item) {
-    if (item && typeof item.inlineText === "string") {
-        return { ok: true, meta: item.meta || "live server", chars: item.inlineText.length, truncated: false, text: item.inlineText };
+function createMediaCollector() {
+    const images = [];
+    let unresolved = false;
+    const modOf = (m) => (m === "application/pdf" ? "pdf" : m.startsWith("audio/") ? "audio" : m.startsWith("video/") ? "video" : "binary");
+    const add = (entry, fallbackName, allowNonImage) => {
+        if (!entry || typeof entry !== "object") return;
+        const mime = String(entry.mime || (entry.media && entry.media.mime) || "");
+        if (!mime) return;
+        const uri = typeof entry.uri === "string" ? entry.uri : "";
+        const raw = entry.data || (entry.media && entry.media.data) || (uri.startsWith("data:") ? uri : "");
+        const s = typeof raw === "string" ? raw : "";
+        if (!s && uri.startsWith("media:")) { unresolved = true; if (mime.startsWith("image/")) return; }
+        const b64Len = s.startsWith("data:") ? Math.max(0, s.length - s.indexOf(",") - 1) : s.length;
+        const bytes = b64Len > 0 ? Math.round(b64Len * 0.75) : 0;
+        const name = String(entry.name || fallbackName || (mime.startsWith("image/") ? "image" : modOf(mime)));
+        if (mime.startsWith("image/")) {
+            if (images.length >= 4 || bytes <= 0) return;
+            const base = { name, mime, bytes, width: entry.width || 0, height: entry.height || 0 };
+            images.push(bytes <= MAX_IMG_BYTES ? { ...base, dataUrl: s.startsWith("data:") ? s : `data:${mime};base64,${s}` } : { ...base, omitted: true });
+        } else if (allowNonImage) {
+            images.push({ name, mime, bytes, modality: modOf(mime), nonImage: true });
+        }
+    };
+    return { images, isUnresolved: () => unresolved, add };
+}
+
+function formatToolPart(p, media) {
+    const st = p.state || {};
+    const inpRaw = st.input && typeof st.input.code === "string" ? st.input.code : typeof st.input === "string" ? st.input : JSON.stringify(st.input || {}, null, 2);
+    const list = Array.isArray(st.content) ? st.content : [];
+    for (const c of list) if (c && c.type !== "text") media.add(c, p.name, false);
+    const outRaw = list.map((c) => (c && c.type === "text" ? c.text || "" : `[${(c && (c.mime || c.type)) || "media"}${c && c.name ? ": " + c.name : ""}]`)).join("\n");
+    const errRaw = st.error ? JSON.stringify(st.error, null, 2) : "";
+    const inpT = truncateText(inpRaw), outT = truncateText(outRaw);
+    const sections = [
+        { kind: "input", label: "Input", text: inpT.text, tokens: estSecTok(inpRaw) },
+        { kind: "output", label: "Output", text: outT.text || "(empty)", tokens: estSecTok(outRaw) },
+    ];
+    let chars = inpT.chars + outT.chars, truncated = inpT.truncated || outT.truncated;
+    if (errRaw) {
+        const errT = truncateText(errRaw);
+        sections.push({ kind: "error", label: "Error", text: errT.text, tokens: estSecTok(errRaw) });
+        chars += errT.chars;
+        truncated = truncated || errT.truncated;
     }
-    if (!item || !item.ref) {
-        return { ok: false, error: "Preview unavailable for this item." };
+    return { meta: p.name, chars, truncated, sections, text: sections.map((s) => `\u2500\u2500 ${s.label.toUpperCase()} \u2500\u2500\n${s.text}`).join("\n\n") };
+}
+
+function findPromptEntry(sys, ref, item) {
+    const src = String(ref.source || "").toLowerCase(), name = String(ref.name || "").toLowerCase();
+    const lbl = String((item && (item.label || item.title)) || ref.name || "").toLowerCase(), cat = (item && item.cat) || "";
+    if (typeof ref.index === "number" && sys[ref.index] && sys[ref.index].text && (!src || String(sys[ref.index].source || "").toLowerCase().startsWith(src))) return sys[ref.index];
+    return (src && typeof ref.index === "number" && sys.find((p) => p && p.text && String(p.source || "").toLowerCase() === `${src}[${ref.index}]`))
+        || (src && name && sys.find((p) => p && p.text && String(p.source || "").toLowerCase() === src && String(p.label || "").toLowerCase().includes(name)))
+        || (lbl && sys.find((p) => p && p.text && String(p.label || "").toLowerCase() === lbl))
+        || (name && sys.find((p) => p && p.text && String(p.label || "").toLowerCase() === name))
+        || (lbl && sys.find((p) => p && p.text && String(p.label || "").toLowerCase().includes(lbl)))
+        || (src && sys.find((p) => p && p.text && String(p.source || "").toLowerCase() === src))
+        || sys.find((p) => p && p.text && (
+            (cat === "cm_catalog" && String(p.source || "").startsWith("core/codemode"))
+            || (cat === "mcp" && p.source === "core/mcp-guidance")
+            || (cat === "skills" && p.source === "core/skill-guidance")
+            || ((cat === "agents_local" || cat === "agents_global") && String(p.source || "").startsWith("core/instructions") && (!lbl || String(p.label || "").toLowerCase().includes(lbl) || String(p.text || "").toLowerCase().includes(lbl)))
+            || (cat === "baseline" && lbl && String(p.source || "").toLowerCase().includes(lbl))
+        )) || null;
+}
+
+function extractMessageMedia(m, content, ref, media) {
+    const fl = Array.isArray(m.files) ? m.files.filter((f) => f && f.mime && f.mime !== "text/plain" && f.mime !== "application/x-directory") : [];
+    const idx = typeof ref.index === "number" ? ref.index : ref.idx;
+    const pick = (typeof idx === "number" && fl[idx]) || (ref.name && fl.find((f) => f.name === ref.name)) || fl[0];
+    if (pick) { media.add(pick, pick.name, true); return media.images[0] && media.images[0].nonImage ? `${media.images[0].modality} attachment` : "image attachment"; }
+    for (const p of content) if (p && p.type === "tool" && p.state && Array.isArray(p.state.content)) for (const c of p.state.content) if (c && c.type !== "text") media.add(c, p.name, true);
+    return "media attachment";
+}
+
+function formatCompaction(m, tag) {
+    if (tag === "kept" || m.type !== "compaction") return { meta: `serialized into <recent-context> (${m.type})`, text: recentMsgTextJs(m) || String(m.text || JSON.stringify(m, null, 2)) };
+    if (tag === "native" || (m.native && m.native.messages && !m.summary)) return { meta: "native provider checkpoint", text: JSON.stringify((m.native && m.native.messages) || [], null, 2) };
+    if (tag === "recent") return { meta: "stored recent context", text: String((m.metadata && m.metadata.recent) || "") };
+    let text = String(m.summary || "");
+    if (m.metadata && Array.isArray(m.metadata.subagents) && m.metadata.subagents.length) {
+        text += "\n\n\u2500\u2500 SUBAGENTS \u2500\u2500\n" + m.metadata.subagents.map((s) => `- ${s.id} (${s.agent}, ${s.status}): ${s.title || ""}`).join("\n");
     }
+    return { meta: "compaction checkpoint summary", text };
+}
+
+async function fetchItemText(env, sid, item, throughSeq) {
+    if (item && typeof item.inlineText === "string") return { ok: true, meta: item.meta || "live server", ...truncateText(item.inlineText) };
+    if (!item || !item.ref) return { ok: false, error: "Preview unavailable for this item." };
     const ref = item.ref;
-    if (ref.k === "sys_base" || ref.k === "sys_unpersisted") {
-        const srv = await tryServerContextUsage(env, sid, true);
-        const srvSys = srv && Array.isArray(srv.system) ? srv.system[0] : srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system[0] : null;
-        if (srvSys && srvSys.text) {
-            return { ok: true, meta: "live server · system[0]", chars: srvSys.text.length, truncated: false, text: srvSys.text };
-        }
-        if (fallback) {
-            const fb = await fallback.fetchItemText(env, sid, item);
-            if (fb) return fb;
-        }
+
+    // 1. Prompt-backed refs (`system`, `instruction`, `tools` + legacy fallback equivalents).
+    if (ref.kind === "system" || ref.k === "sys_base" || ref.k === "sys_unpersisted") {
+        const srv = await getUsageWithText(env, sid, throughSeq);
+        const sys = srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system : [];
+        const hit = (ref.kind === "system" && findPromptEntry(sys, ref, item)) || sys[0];
+        if (hit && hit.text) return { ok: true, meta: `live server \u00b7 ${hit.source || "system[0]"}`, ...truncateText(hit.text) };
+        if (fallback) { const fb = await fallback.fetchItemText(env, sid, ref.k ? item : { ...item, ref: { k: "sys_base" } }); if (fb) return fb; }
         return { ok: false, error: MISSING_SERVER_ERR };
     }
-    if (ref.k === "srv_sys") {
-        const srv = await tryServerContextUsage(env, sid, true);
-        const sys = srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system : [];
-        const lbl = String(ref.label || "").toLowerCase();
-        const src = String(ref.source || "").toLowerCase();
-        const match =
-            (lbl && sys.find((p) => p && p.text && String(p.label || "").toLowerCase() === lbl)) ||
-            (lbl && sys.find((p) => p && p.text && String(p.label || "").toLowerCase().includes(lbl))) ||
-            (src && typeof ref.idx === "number" && sys.find((p) => p && p.text && String(p.source || "").toLowerCase() === `${src}[${ref.idx}]`)) ||
-            (src && sys.find((p) => p && p.text && String(p.source || "").toLowerCase() === src)) ||
-            sys.find((p) => p && p.text && (
-                (ref.cat === "cm_catalog" && String(p.source || "").startsWith("core/codemode")) ||
-                (ref.cat === "mcp" && p.source === "core/mcp-guidance") ||
-                (ref.cat === "skills" && p.source === "core/skill-guidance") ||
-                ((ref.cat === "agents_local" || ref.cat === "agents_global") && String(p.source || "").startsWith("core/instructions") && (!lbl || String(p.label || "").toLowerCase().includes(lbl) || String(p.text || "").toLowerCase().includes(lbl))) ||
-                (ref.cat === "baseline" && lbl && String(p.source || "").toLowerCase().includes(lbl))
-            ));
-        if (match && match.text) {
-            const txt = String(match.text);
-            const MAX = 120000;
-            return {
-                ok: true,
-                meta: `live server · ${match.source || "system"}`,
-                chars: txt.length,
-                truncated: txt.length > MAX,
-                text: txt.length > MAX ? txt.slice(0, MAX) + "\n\n… (truncated)" : txt,
-            };
-        }
-        return { ok: false, error: "Verbatim text not returned by server for this item." };
+    if (ref.kind === "instruction" && !ref.messageID) {
+        const srv = await getUsageWithText(env, sid, throughSeq);
+        const hit = findPromptEntry(srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system : [], ref, item);
+        return hit && hit.text ? { ok: true, meta: `live server \u00b7 ${hit.source || "system"}`, ...truncateText(hit.text) } : { ok: false, error: "Verbatim text not returned by server for this item." };
     }
-    if (ref.k === "raw_tools_note") {
-        const srv = await tryServerContextUsage(env, sid, true);
-        const srvTools = srv && Array.isArray(srv.tools) ? srv.tools : srv && srv.prompt && Array.isArray(srv.prompt.tools) ? srv.prompt.tools : null;
-        if (srvTools && srvTools.length > 0) {
-            const txt = srvTools.map((t) => `=== ${t.label || t.name || "tool"}${t.tokens ? ` (~${t.tokens} tok)` : ""} ===\n${t.text || JSON.stringify(t.schema || t, null, 2)}`).join("\n\n");
-            const MAX = 120000;
-            return {
-                ok: true,
-                meta: "live server · tools.definitions[]",
-                chars: txt.length,
-                truncated: txt.length > MAX,
-                text: txt.length > MAX ? txt.slice(0, MAX) + "\n\n… (truncated)" : txt,
-            };
+    if (ref.kind === "tools" || ref.k === "raw_tools_note") {
+        const srv = await getUsageWithText(env, sid, throughSeq);
+        const tools = srv && srv.prompt && Array.isArray(srv.prompt.tools) ? srv.prompt.tools : [];
+        if (tools.length > 0) {
+            const pick = ref.name ? tools.filter((t) => t && (t.label === ref.name || t.source === ref.name)) : tools;
+            const joined = (pick.length ? pick : tools).map((t) => `=== ${t.label || "tool"}${t.tokens ? ` (~${t.tokens} tok)` : ""} ===\n${t.text || JSON.stringify(t, null, 2)}`).join("\n\n");
+            return { ok: true, meta: "live server \u00b7 tools.definitions[]", ...truncateText(joined) };
         }
         const tlist = ref.cm ? ["execute", "subagent", "skill", "question", "cancel"] : ["read", "edit", "write", "shell", "grep", "glob", "subagent", "skill"];
-        return {
-            ok: true,
-            meta: "built in memory at request time (~1.2–1.5k tok)",
-            chars: 0,
-            truncated: false,
-            text: "Native tool JSON schemas sent in `tools.definitions[]`:\n\n" + tlist.map((t) => "- " + t + " (JSON schema)").join("\n") + "\n\nOpenCode constructs `tools.definitions[]` from the live tool snapshot at request time and does not store the JSON schemas in `opencode.db`.\n\nOnce draft PR #68429 (`GET /api/experimental/session/:id/context/usage?includeText=true`) is served, every full JSON schema populates automatically right here.",
-        };
+        return { ok: true, meta: "built in memory at request time (~1.2\u20131.5k tok)", chars: 0, truncated: false, text: "Native tool JSON schemas sent in `tools.definitions[]`:\n\n" + tlist.map((t) => `- ${t} (JSON schema)`).join("\n") + "\n\nOpenCode builds `tools.definitions[]` at request time. Connect to a server with `/api/experimental/session/:id/context/usage?includeText=true` to inspect full JSON schemas." };
     }
-    if (ref.k === "remote_inst_note") {
-        if (fallback) {
-            const fb = await fallback.fetchItemText(env, sid, item);
-            if (fb) return fb;
-        }
-        return { ok: false, error: MISSING_SERVER_ERR };
-    }
-    // Message-backed items: lazy single-message HTTP fetch (works on both local and remote servers).
-    if (ref.mid) {
-        const res = await env.Server.RequestAsync("GET", `/api/session/${sid}/message/${ref.mid}`, null, { timeout: 15 });
-        if (res && res.ok && res.json) {
-            const m = res.json.data || res.json;
+
+    // 2. Message-backed refs (`part`, `message`, `compaction`, `instruction` w/ messageID, and legacy `ref.mid`).
+    const mid = ref.messageID || ref.mid;
+    if (mid) {
+        const m = await tryServerGet(env, `/api/session/${sid}/message/${mid}`, 15);
+        if (m) {
             const content = Array.isArray(m.content) ? m.content : [];
-            let text = "", meta = m.type || "", unresolvedMedia = false;
-            const images = [];
-            const MAX_IMG_BYTES = 4 * 1024 * 1024;
-            const addImg = (name, mime, raw, w, h, uri) => {
-                if (!mime || !String(mime).startsWith("image/") || images.length >= 4) return;
-                const s = typeof raw === "string" ? raw : "";
-                if (!s && typeof uri === "string" && uri.startsWith("media:")) { unresolvedMedia = true; return; }
-                const bytes = s.startsWith("data:") ? Math.round((s.length - s.indexOf(",") - 1) * 0.75) : Math.round(s.length * 0.75);
-                if (s.length > 0 && bytes <= MAX_IMG_BYTES) {
-                    images.push({ name: String(name || "image"), mime: String(mime), bytes, width: w || 0, height: h || 0, dataUrl: s.startsWith("data:") ? s : `data:${mime};base64,${s}` });
-                } else if (bytes > 0) {
-                    images.push({ name: String(name || "image"), mime: String(mime), bytes, width: w || 0, height: h || 0, omitted: true });
-                }
-            };
-            if (ref.k === "rsn") {
-                const ps = content.filter((p) => p.type === "reasoning");
-                text = ps.map((p) => p.text || "").filter(Boolean).join("\n\n") || "(Encrypted provider thinking — no readable text.)";
-                meta = "thinking";
-            } else if (ref.k === "txt") {
-                text = content.filter((p) => p.type === "text").map((p) => p.text || "").join("\n\n");
-                meta = "assistant message";
-            } else if (ref.k === "tool") {
-                const p = content.find((x) => x.type === "tool" && ((ref.cid && x.id === ref.cid) || x.name === ref.name));
-                if (p) {
-                    const st = p.state || {};
-                    const inp = st.input && typeof st.input.code === "string" ? st.input.code : typeof st.input === "string" ? st.input : JSON.stringify(st.input || {}, null, 2);
-                    for (const c of (Array.isArray(st.content) ? st.content : [])) {
-                        if (c && c.type !== "text") {
-                            addImg(c.name || p.name, c.mime || (c.media && c.media.mime), c.data || (c.media && c.media.data) || (typeof c.uri === "string" && c.uri.startsWith("data:") ? c.uri : ""), 0, 0, c.uri);
-                        }
-                    }
-                    const out = (Array.isArray(st.content) ? st.content : []).map((c) => (c.type === "text" ? c.text || "" : `[${c.mime || c.type || "media"}${c.name ? ": " + c.name : ""}]`)).join("\n");
-                    meta = p.name;
-                    const err = st.error ? `\n\n── ERROR ──\n${JSON.stringify(st.error, null, 2)}` : "";
-                    text = `── INPUT ──\n${inp}\n\n── OUTPUT ──\n${out || "(empty)"}${err}`;
-                }
-            } else if (ref.k === "uskill") {
-                const sk = (Array.isArray(m.skills) ? m.skills : []).find((s) => !ref.name || s.name === ref.name);
-                meta = "inline skill";
-                text = sk ? String(sk.text || "") : String(m.text || "");
-            } else if (ref.k === "comp_sum") {
-                meta = "compaction checkpoint summary";
-                text = String(m.summary || "");
-                if (m.metadata && Array.isArray(m.metadata.subagents) && m.metadata.subagents.length) {
-                    text += "\n\n── SUBAGENTS ──\n" + m.metadata.subagents.map((s) => `- ${s.id} (${s.agent}, ${s.status}): ${s.title || ""}`).join("\n");
-                }
-            } else if (ref.k === "comp_kept") {
-                meta = `serialized into <recent-context> (${m.type})`;
-                text = recentMsgTextJs(m) || String(m.text || JSON.stringify(m, null, 2));
-            } else if (ref.k === "comp_recent") {
-                meta = "stored recent context";
-                text = String((m.metadata && m.metadata.recent) || "");
-            } else if (ref.k === "comp_native") {
-                meta = "native provider checkpoint";
-                text = JSON.stringify((m.native && m.native.messages) || [], null, 2);
-            } else if (ref.k === "img") {
-                const fl = Array.isArray(m.files) ? m.files.filter((f) => f && f.mime && f.mime !== "text/plain" && f.mime !== "application/x-directory") : [];
-                const pick = (typeof ref.idx === "number" && fl[ref.idx]) || (ref.name && fl.find((f) => f.name === ref.name)) || fl[0];
-                if (pick) {
-                    const pm = String(pick.mime || "");
-                    if (pm.startsWith("image/")) {
-                        meta = "image attachment";
-                        addImg(pick.name, pm, pick.data || (typeof pick.uri === "string" && pick.uri.startsWith("data:") ? pick.uri : ""), pick.width, pick.height, pick.uri);
-                    } else {
-                        const mod = pm === "application/pdf" ? "pdf" : pm.startsWith("audio/") ? "audio" : pm.startsWith("video/") ? "video" : "binary";
-                        meta = `${mod} attachment`;
-                        const raw = pick.data || (typeof pick.uri === "string" && pick.uri.startsWith("data:") ? pick.uri.slice(pick.uri.indexOf(",") + 1) : "");
-                        if (!raw && typeof pick.uri === "string" && pick.uri.startsWith("media:")) unresolvedMedia = true;
-                        images.push({ name: String(pick.name || mod), mime: pm, bytes: raw ? Math.round(String(raw).length * 0.75) : 0, modality: mod, nonImage: true });
-                    }
-                } else {
-                    meta = "media attachment";
-                    for (const p of content) {
-                        if (p && p.type === "tool" && p.state && Array.isArray(p.state.content)) {
-                            for (const c of p.state.content) {
-                                if (c && c.type !== "text") {
-                                    const cm = String(c.mime || (c.media && c.media.mime) || "");
-                                    if (cm.startsWith("image/")) addImg(c.name || p.name, cm, c.data || (c.media && c.media.data) || (typeof c.uri === "string" && c.uri.startsWith("data:") ? c.uri : ""), 0, 0, c.uri);
-                                    else if (cm) {
-                                        const mod = cm === "application/pdf" ? "pdf" : cm.startsWith("audio/") ? "audio" : cm.startsWith("video/") ? "video" : "binary";
-                                        const cd = c.data || (c.media && c.media.data) || "";
-                                        images.push({ name: String(c.name || p.name || mod), mime: cm, bytes: cd ? Math.round(String(cd).length * 0.75) : 0, modality: mod, nonImage: true });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                text = "";
+            const media = createMediaCollector();
+            let text = "", meta = m.type || "", toolRes = null;
+            const partId = ref.partID || ref.cid, toolName = ref.toolName || (ref.k === "tool" ? ref.name : "");
+            const p = (ref.kind === "part" || ref.k === "tool")
+                ? ((partId && content.find((x) => x && x.id === partId))
+                    || (typeof ref.index === "number" && content[ref.index])
+                    || (toolName && content.find((x) => x && x.type === "tool" && x.name === toolName))
+                    || null)
+                : null;
+
+            if (p && p.type === "tool") {
+                toolRes = formatToolPart(p, media);
+            } else if (p && p.type === "reasoning") {
+                meta = "thinking"; text = p.text || ENCRYPTED_THINKING;
+            } else if (p && p.type === "text") {
+                meta = "assistant message"; text = p.text || "";
+            } else if (ref.kind === "compaction" || (ref.k && ref.k.startsWith("comp_"))) {
+                ({ meta, text } = formatCompaction(m, ref.source || ref.name || (ref.k ? ref.k.slice(5) : "")));
+            } else if (ref.k === "img" || item.cat === "media") {
+                meta = extractMessageMedia(m, content, ref, media);
+            } else if (ref.k === "uskill" || (item.cat === "skills" && m.type === "user" && Array.isArray(m.skills))) {
+                const sk = (Array.isArray(m.skills) ? m.skills : []).find((s) => !ref.name || s.name === ref.name) || (typeof ref.index === "number" && m.skills && m.skills[ref.index]);
+                meta = "inline skill"; text = sk ? String(sk.text || "") : String(m.text || "");
+            } else if (ref.k === "rsn" || (ref.kind === "part" && item.cat === "reasoning")) {
+                meta = "thinking"; text = content.filter((x) => x && x.type === "reasoning").map((x) => x.text || "").filter(Boolean).join("\n\n") || ENCRYPTED_THINKING;
+            } else if (ref.k === "txt" || (ref.kind === "part" && item.cat === "chat" && content.length)) {
+                meta = "assistant message"; text = content.filter((x) => x && x.type === "text").map((x) => x.text || "").join("\n\n");
             } else {
-                text = m.text || m.summary || (m.command ? `$ ${m.command}\n\n${typeof m.output === "string" ? m.output : JSON.stringify(m.output || "", null, 2)}` : JSON.stringify(m, null, 2));
+                text = p ? JSON.stringify(p, null, 2) : (m.text || m.summary || (m.command ? `$ ${m.command}\n\n${typeof m.output === "string" ? m.output : JSON.stringify(m.output || "", null, 2)}` : JSON.stringify(m, null, 2)));
             }
-            if (unresolvedMedia && fallback && env.Server.IsLocal()) {
+
+            if (media.isUnresolved() && fallback && env.Server.IsLocal()) {
                 const loc = await fallback.fetchItemText(env, sid, item);
                 if (loc && loc.ok) return loc;
             }
-            const MAX = 120000;
-            const truncated = text.length > MAX;
-            return { ok: true, meta, chars: text.length, truncated, text: truncated ? text.slice(0, MAX) + "\n\n… (truncated)" : text, images: images.length ? images : undefined };
+            const images = media.images.length ? media.images : undefined;
+            return toolRes ? { ok: true, ...toolRes, images } : { ok: true, meta, ...truncateText(text), images };
         }
     }
-    // Local SQLite fallback (instruction_blob refs & offline message blob lookup) when fallback.js is present.
-    if (fallback) {
-        const fb = await fallback.fetchItemText(env, sid, item);
-        if (fb) return fb;
-    }
+
+    // 3. Disposable local SQLite / remote note fallback when `fallback.js` is present.
+    if (fallback) { const fb = await fallback.fetchItemText(env, sid, item); if (fb) return fb; }
     return { ok: false, error: fallback ? "Full content is only available locally until the server exposes /context/usage." : MISSING_SERVER_ERR };
 }
 
-module.exports = {
-    allocateCells,
-    load,
-    fetchItemText,
-    fetchRawIndex,
-    fmtTok,
-    fmtExact,
-    fmtBytes,
-    fmtPct,
-    bucketLabel,
-    num,
-    normalizeServerRef,
-    serverUsageToRaw,
-    buildSnapshot,
-    truncOutJs,
-    serToolOutJs,
-    recentMsgTextJs,
-};
+module.exports = { load, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel, num, serToolOutJs, recentMsgTextJs };

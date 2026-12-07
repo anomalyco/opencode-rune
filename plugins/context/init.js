@@ -33,10 +33,9 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     ctx.BindHotState(
-        () => ({ open: state.open, selectedCat: state.selectedCat, timeMode: state.timeMode }),
+        () => ({ selectedCat: state.selectedCat, timeMode: state.timeMode }),
         (saved) => {
             if (saved && typeof saved === "object") {
-                if (saved.open && typeof saved.open === "object") state.open = saved.open;
                 if (typeof saved.selectedCat === "string") state.selectedCat = saved.selectedCat;
                 if (saved.timeMode === "added" || saved.timeMode === "total" || saved.timeMode === "cache") state.timeMode = saved.timeMode;
             }
