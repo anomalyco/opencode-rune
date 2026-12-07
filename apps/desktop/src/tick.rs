@@ -76,9 +76,10 @@ pub(crate) mod stage {
 /// Maximum interval (seconds) between full background system polls while a pane or sidebar
 /// resize handle is actively dragged so long drags never starve deferred polls.
 const DRAG_BG_INTERVAL_SECS: f64 = 0.10;
-/// Minimum interval (seconds) before re-running strictly background/persistence systems on a
-/// back-to-back same-frame `pollCount: 2` re-poll at 165 Hz (`~6.06 ms` frame budget).
-const SAME_FRAME_BG_INTERVAL_SECS: f64 = 0.005;
+/// Trailing single-shot flush delay (seconds) armed only when a same-clock follow-up poll
+/// (`now.to_bits() == prev.to_bits()`) defers background work, guaranteeing deferred systems run
+/// promptly if the window goes idle after that frame without spinning at the same clock.
+const SAME_FRAME_FLUSH_DELAY_SECS: f64 = 0.016;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PollMode {
@@ -142,9 +143,13 @@ pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, tx: &mut Tx) -> bool
         tf.last_bg_srv_at.set(Some(now));
         return true;
     }
-    let interval = if dragging { DRAG_BG_INTERVAL_SECS } else { SAME_FRAME_BG_INTERVAL_SECS };
-    if let Some(prev) = last && now >= prev && (now - prev) + 1e-4 < interval {
-        tx.wake_at(prev + interval);
+    if dragging {
+        if let Some(prev) = last && now >= prev && (now - prev) + 1e-4 < DRAG_BG_INTERVAL_SECS {
+            tx.wake_at(prev + DRAG_BG_INTERVAL_SECS);
+            return false;
+        }
+    } else if last.is_some_and(|prev| prev.to_bits() == now.to_bits()) {
+        tx.wake_at(now + SAME_FRAME_FLUSH_DELAY_SECS);
         return false;
     }
     tf.last_bg_srv_at.set(Some(now));
@@ -176,8 +181,8 @@ fn select_poll_mode(s: &mut App, now: f64, tx: &mut Tx) -> PollMode {
         tf.last_drag_bg_at.set(Some(now));
         return PollMode::Full;
     }
-    if let Some(prev) = tf.last_bg_at.get() && now >= prev && (now - prev) + 1e-4 < SAME_FRAME_BG_INTERVAL_SECS {
-        tx.wake_at(prev + SAME_FRAME_BG_INTERVAL_SECS);
+    if tf.last_bg_at.get().is_some_and(|prev| prev.to_bits() == now.to_bits()) {
+        tx.wake_at(now + SAME_FRAME_FLUSH_DELAY_SECS);
         return PollMode::SameFrame;
     }
     tf.last_bg_at.set(Some(now));
@@ -185,12 +190,16 @@ fn select_poll_mode(s: &mut App, now: f64, tx: &mut Tx) -> PollMode {
     PollMode::Full
 }
 
+/// Purely periodic/background systems safe to skip on same-clock follow-up polls
+/// (`PollMode::SameFrame`) and active resize drags (`PollMode::Drag`).
+/// `tab-groups.poll` stays always-live (O(1) via `AutoGroupStamp`) so input-to-commit tab
+/// reconciliation/expansion never flickers; `restore.persist` stays live on `SameFrame` so
+/// immediate composer draft journaling never lags a poll (deferred only in `Drag`).
 #[inline]
 fn is_always_deferrable_bg(name: &'static str, settings_open: bool) -> bool {
     matches!(
         name,
-        "restore.persist"
-            | "windows.persist"
+        "windows.persist"
             | "tab_hibernate.poll"
             | "annotations.poll_saved"
             | "updater.poll_owed"
@@ -212,7 +221,6 @@ fn is_always_deferrable_bg(name: &'static str, settings_open: bool) -> bool {
             | "open_in.poll"
             | "tips.poll"
             | "automations.poll"
-            | "tab-groups.poll"
             | "auto_tab_groups.poll"
             | "snooze-tabs.poll"
             | "workspace_tools.rune_mcp"
@@ -238,7 +246,8 @@ fn should_run_system(mode: PollMode, settings_open: bool, name: &'static str) ->
             !is_always_deferrable_bg(name, settings_open)
                 && !matches!(
                     name,
-                    "session_menu.unread"
+                    "restore.persist"
+                        | "session_menu.unread"
                         | "session_menu.preferences"
                         | "restore.places"
                         | "restore.undo"

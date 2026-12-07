@@ -169,15 +169,17 @@ impl RuneMcpHost for App {
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let inputs = sync_inputs(s);
-    if s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).is_some_and(|c| c.0.get() == Some(inputs)) {
-        return opencode_feature_workspace_tools::rune_mcp::poll_calls_only(s, tx);
+    if !s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).is_some_and(|c| c.0.get() == Some(inputs)) {
+        opencode_feature_workspace_tools::rune_mcp::sync_window(s);
+        // Capture post-sync inputs strictly before `poll_calls_only` so `sync_window`'s own
+        // normalizations are cached while any state mutation triggered by an executed MCP tool
+        // call (`dormant::wake_owners`, `NewDraft`, `OpenDraft`, `RunCommand`) misses next poll.
+        let after = sync_inputs(s);
+        if let Some(cell) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+            cell.0.set(Some(after));
+        }
     }
-    let changed = opencode_feature_workspace_tools::rune_mcp::poll(s, tx);
-    let after = sync_inputs(s);
-    if let Some(cell) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
-        cell.0.set(Some(after));
-    }
-    changed
+    opencode_feature_workspace_tools::rune_mcp::poll_calls_only(s, tx)
 }
 
 impl App {

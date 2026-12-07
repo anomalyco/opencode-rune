@@ -657,7 +657,7 @@ fn routing_stamp(host: &dyn RuneMcpHost, server: &Server) -> u64 {
     h.finish()
 }
 
-fn sync_window(host: &dyn RuneMcpHost) {
+pub fn sync_window(host: &dyn RuneMcpHost) {
     let active_srv = mcp_active(host);
     let next = active_srv.map(|server| (routing_stamp(host, server), host.sessions_version()));
     let mcp = host.rune_mcp();
