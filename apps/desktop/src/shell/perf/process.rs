@@ -82,7 +82,7 @@ mod native {
     ///
     /// `mi_stats_get` validates `size == sizeof(mi_stats_t)` and `version == MI_STAT_VERSION`
     /// before copying (`v3/src/stats.c:588`), returning `false` on any ABI mismatch without writing.
-    #[repr(C)]
+    #[repr(C, align(8))]
     #[allow(dead_code)]
     struct MiStats {
         size: usize,
@@ -131,6 +131,7 @@ mod native {
         chunk_bins: [MiStatCount; 6],
     }
 
+    const _: () = assert!(std::mem::align_of::<MiStats>() >= 8);
     const _: () = assert!(
         std::mem::size_of::<MiStats>() == 2 * std::mem::size_of::<usize>() + 173 * 24 + 25 * 8
     );
@@ -194,12 +195,15 @@ mod native {
     /// Note: `mi_process_info` (`v3/src/stats.c:544-571`) cannot be used for allocator-only commit
     /// on Windows because `_mi_prim_process_info` (`v3/src/prim/windows/prim.c:583-586`) overwrites
     /// `current_commit` with process-wide `PROCESS_MEMORY_COUNTERS.PagefileUsage`.
-    /// `mi_stats_get` reads `subproc->stats` directly (`reserved`/`committed` are maintained in
-    /// `v3/src/os.c` and `v3/src/arena.c` even when `MI_STAT == 0` in release). On Unix release
-    /// builds (`!MI_DEBUG && MI_SECURE<=2`), `_mi_prim_decommit` sets `*needs_recommit = false`
-    /// (`v3/src/prim/unix/prim.c:514-515`), so `committed.current` is not decremented on `madvise`
-    /// purges (`v3/src/os.c:590`); accordingly `committed_bytes` is only reported on Windows where
-    /// `VirtualFree(MEM_DECOMMIT)` sets `*needs_recommit = true` (`prim/windows/prim.c:385-389`).
+    /// `mi_stats_get` (`v3/src/stats.c:611-622`) copies `subproc->stats`, acquires mimalloc's
+    /// `subproc->heaps_lock`, and merges the calling thread's heap stats (`v3/src/stats.c:445-449`),
+    /// so callers invoke it outside `SharedProcess::inner`. `reserved` and `committed` are
+    /// maintained unconditionally in `v3/src/os.c` and `v3/src/arena.c` even at release `MI_STAT == 0`.
+    /// On Unix release builds (`!MI_DEBUG && MI_SECURE<=2`), `_mi_prim_decommit` sets
+    /// `*needs_recommit = false` (`v3/src/prim/unix/prim.c:514-515`), so `committed.current` is not
+    /// decremented on `madvise` purges (`v3/src/os.c:590`); accordingly `committed_bytes` is only
+    /// reported on Windows where `VirtualFree(MEM_DECOMMIT)` sets `*needs_recommit = true`
+    /// (`prim/windows/prim.c:385-389`).
     #[allow(unsafe_code)]
     fn sample_mimalloc_stats() -> Option<AllocatorStats> {
         unsafe extern "C" {
@@ -217,6 +221,8 @@ mod native {
         if !unsafe { mi_stats_get(&raw mut stats) } {
             return None;
         }
+        // Relaxed-atomic cross-thread commit/decommit skew can momentarily read negative; map to
+        // `None` rather than clamping to a misleading `0`.
         let reserved_bytes = u64::try_from(stats.reserved.current).ok();
         #[cfg(target_os = "windows")]
         let committed_bytes = u64::try_from(stats.committed.current).ok();
@@ -285,14 +291,28 @@ mod native {
         ProcessLease { inner }
     }
 
+    /// Locks `sp.inner`, ingesting any unrecorded `MemorySample` while calling
+    /// `sample_mimalloc_stats()` outside the mutex so `sp.inner` is never held across mimalloc's
+    /// `subproc->heaps_lock`.
+    fn lock_and_ingest(sp: &SharedProcess) -> std::sync::MutexGuard<'_, SharedInner> {
+        let Some(sample) = sp.sampler.latest() else {
+            return sp.inner.lock().unwrap_or_else(|e| e.into_inner());
+        };
+        let st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.last_ingested_at.is_some_and(|prev| sample.at <= prev) {
+            return st;
+        }
+        drop(st);
+        let alloc = sample_mimalloc_stats();
+        let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
+        ingest_locked(&mut st, sample, alloc);
+        st
+    }
+
     pub fn poll_sample(lease: &ProcessLease, now: Instant) -> u64 {
         let sp = shared();
-        let latest = sp.sampler.latest();
         let (should_request, rev) = {
-            let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sample) = latest {
-                ingest_locked(&mut st, sample);
-            }
+            let mut st = lock_and_ingest(sp);
             let due = st
                 .last_requested_at
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= REQUEST_CADENCE);
@@ -310,12 +330,8 @@ mod native {
     pub fn note_rest(lease: Option<&ProcessLease>, now: Instant) {
         let Some(lease) = lease else { return };
         let sp = shared();
-        let latest = sp.sampler.latest();
         let armed = {
-            let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sample) = latest {
-                ingest_locked(&mut st, sample);
-            }
+            let mut st = lock_and_ingest(sp);
             let before = st.history.samples().last().copied().and_then(|s| {
                 let fresh = now.saturating_duration_since(s.at) <= MAX_REST_BEFORE_AGE;
                 fresh.then_some(s.usage.resident).flatten()
@@ -333,12 +349,12 @@ mod native {
         }
     }
 
-    fn ingest_locked(st: &mut SharedInner, sample: MemorySample) {
+    fn ingest_locked(st: &mut SharedInner, sample: MemorySample, alloc: Option<AllocatorStats>) {
         if st.last_ingested_at.is_some_and(|prev| sample.at <= prev) {
             return;
         }
         st.last_ingested_at = Some(sample.at);
-        st.latest_allocator = sample_mimalloc_stats().map(|alloc| (sample.at, alloc));
+        st.latest_allocator = alloc.map(|a| (sample.at, a));
         st.history.push(sample);
         if let RestReclaimState::AwaitingAfter { before_rss, rest_at } = st.rest_reclaim
             && sample.at > rest_at
@@ -353,11 +369,7 @@ mod native {
 
     pub fn snapshot() -> PerfProcess {
         let sp = shared();
-        let latest = sp.sampler.latest();
-        let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sample) = latest {
-            ingest_locked(&mut st, sample);
-        }
+        let st = lock_and_ingest(sp);
         let latest_alloc = st.latest_allocator;
         let samples: Vec<PerfMemoryPoint> = st
             .history
@@ -381,21 +393,13 @@ mod native {
 
     pub fn clone_history() -> Option<ProcessHistory> {
         let sp = shared();
-        let latest = sp.sampler.latest();
-        let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sample) = latest {
-            ingest_locked(&mut st, sample);
-        }
+        let st = lock_and_ingest(sp);
         Some(st.history.clone())
     }
 
     pub fn with_history<R>(f: impl FnOnce(Option<&ProcessHistory>, &'static str) -> R) -> R {
         let sp = shared();
-        let latest = sp.sampler.latest();
-        let mut st = sp.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sample) = latest {
-            ingest_locked(&mut st, sample);
-        }
+        let st = lock_and_ingest(sp);
         let status = if st.history.export_sample_count() == 0
             && st.history.samples().next().is_none()
         {

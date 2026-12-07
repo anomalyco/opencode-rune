@@ -644,40 +644,91 @@ function primaryMemory(sample, platform) {
     };
 }
 
-// Honest live-heap vs non-heap breakdown; never mixes committed VA into a resident bar when
-// `allocatorCommittedBytes > primaryBytes` (for example after Windows trims working set).
-function memoryBreakdown(pm) {
-    if (!pm || pm.bytes === null || pm.bytes <= 0 || pm.heapBytes === null || pm.heapBytes < 0) {
-        return null;
-    }
-    const primaryBytes = pm.bytes;
-    const heapBytes = pm.heapBytes;
-    const clampedHeap = Math.min(heapBytes, primaryBytes);
-    const nonHeapPrivateBytes = Math.max(0, primaryBytes - heapBytes);
-    const heapPct = Math.round((clampedHeap / primaryBytes) * 100);
-    const overheadPct = 100 - heapPct;
+const HEAP_EXCEEDS_WS_NOTE = "Live heap exceeds resident WS (pages trimmed/paged out)";
+
+function isHeapExceedingPrimary(pm) {
+    return !!(pm && pm.bytes !== null && pm.bytes > 0 && pm.heapBytes !== null && pm.heapBytes > pm.bytes);
+}
+
+// Extracts allocator commit/reserved figures independently of whether resident WS exceeds heap.
+function allocatorCommitInfo(pm) {
+    if (!pm) return null;
     const allocCommitBytes =
         pm.allocCommitBytes !== null && pm.allocCommitBytes >= 0 ? pm.allocCommitBytes : null;
     const allocReservedBytes =
         pm.allocReservedBytes !== null && pm.allocReservedBytes >= 0 ? pm.allocReservedBytes : null;
+    if (allocCommitBytes === null && allocReservedBytes === null) return null;
+    // Omit slack when `heapBytes > allocCommitBytes` (for example relaxed-atomic or partial-slice
+    // commit accounting skew in `arena.c:1095`) instead of manufacturing a `0 MB` value.
     const allocatorGapBytes =
-        allocCommitBytes !== null ? Math.max(0, allocCommitBytes - heapBytes) : null;
+        allocCommitBytes !== null && pm.heapBytes !== null && pm.heapBytes >= 0 && allocCommitBytes >= pm.heapBytes
+            ? allocCommitBytes - pm.heapBytes
+            : null;
     const nonAllocCommitBytes =
         allocCommitBytes !== null && pm.commitBytes !== null && pm.commitBytes >= allocCommitBytes
             ? pm.commitBytes - allocCommitBytes
             : null;
-    const barLiveFrac = clampedHeap / primaryBytes;
-    // Since resident(mimalloc) <= committed(mimalloc), when `allocCommitBytes <= primaryBytes`
-    // `allocatorGapBytes` is a strict upper bound on resident mimalloc slack and
-    // `primaryBytes - allocCommitBytes` is a strict lower bound on non-allocator resident bytes.
+    return { allocCommitBytes, allocReservedBytes, allocatorGapBytes, nonAllocCommitBytes };
+}
+
+function formatAllocatorParts(alloc) {
+    const out = [];
+    if (!alloc) return out;
+    if (alloc.allocCommitBytes !== null) {
+        const details = [];
+        if (alloc.allocatorGapBytes !== null) {
+            details.push(`≈ ${fmtMb(alloc.allocatorGapBytes, false)} alloc slack`);
+        }
+        if (alloc.allocReservedBytes !== null) {
+            details.push(`${fmtMb(alloc.allocReservedBytes, false)} reserved`);
+        }
+        const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+        out.push(`Mimalloc commit ${fmtMb(alloc.allocCommitBytes, false)}${suffix}`);
+        if (alloc.nonAllocCommitBytes !== null) {
+            out.push(`Non-alloc commit ${fmtMb(alloc.nonAllocCommitBytes, false)} (GPU, stacks, OS heap)`);
+        }
+    } else if (alloc.allocReservedBytes !== null) {
+        out.push(`Mimalloc reserved ${fmtMb(alloc.allocReservedBytes, false)}`);
+    }
+    return out;
+}
+
+// Honest live-heap vs non-heap breakdown; returns `null` when `heapBytes > primaryBytes` (after
+// OS working-set trim / pageout) so the UI omits the bar & percentages rather than printing `100%`.
+function memoryBreakdown(pm) {
+    if (
+        !pm ||
+        pm.bytes === null ||
+        pm.bytes <= 0 ||
+        pm.heapBytes === null ||
+        pm.heapBytes < 0 ||
+        pm.heapBytes > pm.bytes
+    ) {
+        return null;
+    }
+    const primaryBytes = pm.bytes;
+    const heapBytes = pm.heapBytes;
+    const nonHeapPrivateBytes = primaryBytes - heapBytes;
+    const heapPct = Math.round((heapBytes / primaryBytes) * 100);
+    const overheadPct = 100 - heapPct;
+    const alloc = allocatorCommitInfo(pm);
+    const allocCommitBytes = alloc ? alloc.allocCommitBytes : null;
+    const allocReservedBytes = alloc ? alloc.allocReservedBytes : null;
+    const allocatorGapBytes = alloc ? alloc.allocatorGapBytes : null;
+    const nonAllocCommitBytes = alloc ? alloc.nonAllocCommitBytes : null;
+    const barLiveFrac = heapBytes / primaryBytes;
+    // Approximate split when `allocCommitBytes <= primaryBytes` and `allocatorGapBytes > 0`:
+    // mimalloc commit-on-demand subtracts partial slices in `arena.c:1095` before OS decommit, and
+    // live allocations may be partially paged out, so tooltip labels use `≈` rather than strict bounds.
     const barHasSlack =
         pm.kind === "privateWs" &&
         allocCommitBytes !== null &&
         allocCommitBytes <= primaryBytes &&
+        allocatorGapBytes !== null &&
         allocatorGapBytes > 0;
     const barSlackFrac = barHasSlack ? allocatorGapBytes / primaryBytes : 0;
     const barOtherFrac = Math.max(0, 1 - barLiveFrac - barSlackFrac);
-    const minNonAllocResidentBytes = barHasSlack ? primaryBytes - allocCommitBytes : null;
+    const approxOtherResidentBytes = barHasSlack ? primaryBytes - allocCommitBytes : null;
     return {
         primaryBytes,
         heapBytes,
@@ -692,41 +743,46 @@ function memoryBreakdown(pm) {
         barLiveFrac,
         barSlackFrac,
         barOtherFrac,
-        minNonAllocResidentBytes,
+        approxOtherResidentBytes,
     };
 }
 
 function formatBreakdownParts(pm, bd) {
     const out = [];
     const gapLabel = pm.kind === "privateWs" ? "Non-heap private" : "Overhead";
+    const gapSources =
+        pm.kind === "rss" ? "alloc, GPU, stacks, shared files" : "alloc, GPU, stacks";
     out.push(`Heap live ${fmtMb(bd.heapBytes, false)} (${bd.heapPct}%)`);
     if (bd.allocCommitBytes !== null) {
         out.push(`${gapLabel} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%)`);
-        const resNote =
-            bd.allocReservedBytes !== null ? `, ${fmtMb(bd.allocReservedBytes, false)} reserved` : "";
-        out.push(
-            `Mimalloc commit ${fmtMb(bd.allocCommitBytes, false)} (${fmtMb(bd.allocatorGapBytes, false)} alloc slack${resNote})`
-        );
-        if (bd.nonAllocCommitBytes !== null) {
-            out.push(`Non-alloc commit ${fmtMb(bd.nonAllocCommitBytes, false)} (GPU, stacks, OS heap)`);
-        }
+        out.push(...formatAllocatorParts(bd));
     } else {
-        out.push(
-            `${gapLabel} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%: alloc + GPU + stacks)`
-        );
-        if (bd.allocReservedBytes !== null) {
-            out.push(`Mimalloc reserved ${fmtMb(bd.allocReservedBytes, false)}`);
-        }
+        out.push(`${gapLabel} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%: ${gapSources})`);
+        out.push(...formatAllocatorParts(bd));
     }
     return out;
+}
+
+function appendHeapOrTrimmedParts(parts, pm, bd) {
+    if (bd) {
+        parts.push(...formatBreakdownParts(pm, bd));
+        return;
+    }
+    if (pm.heapBytes !== null) {
+        parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
+        if (isHeapExceedingPrimary(pm)) {
+            parts.push(HEAP_EXCEEDS_WS_NOTE);
+        }
+    }
+    parts.push(...formatAllocatorParts(allocatorCommitInfo(pm)));
 }
 
 function memorySplitTooltip(pm, bd) {
     const parts = [`${pm.label} ${fmtMb(pm.bytes, false)}`];
     parts.push(...formatBreakdownParts(pm, bd));
-    if (bd.barHasSlack && bd.minNonAllocResidentBytes !== null) {
+    if (bd.barHasSlack && bd.approxOtherResidentBytes !== null) {
         parts.push(
-            `Bar: live ${bd.heapPct}%, alloc slack ≤ ${fmtMb(bd.allocatorGapBytes, false)}, other ≥ ${fmtMb(bd.minNonAllocResidentBytes, false)}`
+            `Bar: live ≈ ${bd.heapPct}%, alloc slack ≈ ${fmtMb(bd.allocatorGapBytes, false)}, other ≈ ${fmtMb(bd.approxOtherResidentBytes, false)}`
         );
     }
     return parts.join(" · ");
@@ -736,7 +792,7 @@ function memorySplitBar(key, dark, pm, bd) {
     if (!bd) return null;
     const trackFill = ui.hex(dark ? "#ffffff1a" : "#00000016");
     const liveFill = ui.hex(dark ? "#e8e8e8a8" : "#161616a8");
-    const slackFill = ui.hex(dark ? "#ffffff4d" : "#00000047");
+    const slackFill = ui.hex(dark ? "#ffffff4d" : "#00000059");
     const segs = [];
     if (bd.barLiveFrac > 0.001) {
         segs.push(ui.box({ key: `${key}-live`, h: 3, grow: bd.barLiveFrac, fill: liveFill }));
@@ -769,11 +825,7 @@ function memoryTooltip(pm, mem, preBreakdown) {
     const parts = [];
     if (pm.kind === "privateWs") {
         parts.push(`Private WS ${fmtMb(pm.bytes, false)} (Task Manager)`);
-        if (bd) {
-            parts.push(...formatBreakdownParts(pm, bd));
-        } else if (pm.heapBytes !== null) {
-            parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
-        }
+        appendHeapOrTrimmedParts(parts, pm, bd);
         if (pm.rssBytes !== null) {
             const shared =
                 pm.sharedBytes !== null ? ` (≈ ${fmtMb(pm.sharedBytes, false)} shared WS)` : "";
@@ -785,21 +837,13 @@ function memoryTooltip(pm, mem, preBreakdown) {
         parts.push(`Footprint ${fmtMb(pm.bytes, false)}`);
         if (pm.peakBytes !== null) parts.push(`Peak ${fmtMb(pm.peakBytes, false)}`);
         if (pm.rssBytes !== null) parts.push(`RSS ${fmtMb(pm.rssBytes, false)}`);
-        if (bd) {
-            parts.push(...formatBreakdownParts(pm, bd));
-        } else if (pm.heapBytes !== null) {
-            parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
-        }
+        appendHeapOrTrimmedParts(parts, pm, bd);
     } else {
         parts.push(`RSS ${fmtMb(pm.bytes, false)}`);
         if (pm.peakBytes !== null) parts.push(`Peak ${fmtMb(pm.peakBytes, false)}`);
         if (pm.commitBytes !== null) parts.push(`Commit ${fmtMb(pm.commitBytes, false)}`);
         if (pm.anonBytes !== null) parts.push(`Anon RSS ${fmtMb(pm.anonBytes, false)}`);
-        if (bd) {
-            parts.push(...formatBreakdownParts(pm, bd));
-        } else if (pm.heapBytes !== null) {
-            parts.push(`Heap live ${fmtMb(pm.heapBytes, false)}`);
-        }
+        appendHeapOrTrimmedParts(parts, pm, bd);
     }
     if (mem.slopeMbS !== null) {
         const prefix = pm.kind === "rss" ? "Slope" : "RSS slope";
@@ -842,34 +886,84 @@ function summarizeMemory(proc) {
 }
 
 // Revision-keyed per-window cache skipping redundant 4 Hz memory decoding between 1 Hz OS samples.
+// Clears on `rev === 0` so a `24 -> 0 -> 24` reset never returns stale data, and checks sample
+// timestamp/counters so distinct seeded presets sharing a revision also invalidate.
 function cachedMemoryState(env, proc) {
     const rev = proc && typeof proc.revision === "number" ? proc.revision : 0;
     const status = proc ? proc.status : null;
+    if (rev <= 0) {
+        if (env) env._memCache = null;
+        const mem = summarizeMemory(proc);
+        const pm =
+            mem.supported && !mem.waiting
+                ? primaryMemory(mem.latest, env.platform)
+                : primaryMemory(null, env.platform);
+        const bd = mem.supported && !mem.waiting ? memoryBreakdown(pm) : null;
+        return { rev, status, platform: env.platform, mem, pm, bd };
+    }
+    const rawLatest =
+        proc && proc.latest && typeof proc.latest === "object"
+            ? proc.latest
+            : proc && Array.isArray(proc.samples) && proc.samples.length > 0
+              ? proc.samples[proc.samples.length - 1]
+              : null;
+    const atMs = rawLatest ? rawLatest.atMs : null;
+    const rss = rawLatest ? rawLatest.residentBytes : null;
+    const anon = rawLatest ? rawLatest.anonymousResidentBytes : null;
+    const heap = rawLatest ? rawLatest.heapLiveBytes : null;
     const cached = env && env._memCache;
-    if (rev > 0 && cached && cached.rev === rev && cached.status === status && cached.platform === env.platform) {
+    if (
+        cached &&
+        cached.rev === rev &&
+        cached.status === status &&
+        cached.platform === env.platform &&
+        cached.atMs === atMs &&
+        cached.rss === rss &&
+        cached.anon === anon &&
+        cached.heap === heap
+    ) {
         return cached;
     }
     const mem = summarizeMemory(proc);
-    const pm = mem.supported && !mem.waiting ? primaryMemory(mem.latest, env.platform) : primaryMemory(null, env.platform);
+    const pm =
+        mem.supported && !mem.waiting
+            ? primaryMemory(mem.latest, env.platform)
+            : primaryMemory(null, env.platform);
     const bd = mem.supported && !mem.waiting ? memoryBreakdown(pm) : null;
-    const entry = { rev, status, platform: env.platform, mem, pm, bd };
-    if (env && rev > 0) {
+    const entry = { rev, status, platform: env.platform, atMs, rss, anon, heap, mem, pm, bd };
+    if (env) {
         env._memCache = entry;
     }
     return entry;
 }
 
 // Revision-keyed per-window cache skipping stage slice allocation/sorting on 1 Hz memory-only ticks.
+// Clears on `rev === 0` and checks frame/spike identity so distinct seeded presets never collide.
 function cachedStageData(env, win, mode) {
     const rev = win && typeof win.revision === "number" ? win.revision : 0;
+    if (rev <= 0) {
+        if (env) env._stageCache = null;
+        return resolveStageData(win, mode);
+    }
     const capture = win ? win.capture : null;
+    const count = win && win.latency ? win.latency.count : null;
+    const elig = win ? win.eligibleStageFrames : null;
+    const worstSeq = win && win.worst ? win.worst.seq : null;
     const cached = env && env._stageCache;
-    if (rev > 0 && cached && cached.rev === rev && cached.mode === mode && cached.capture === capture) {
+    if (
+        cached &&
+        cached.rev === rev &&
+        cached.mode === mode &&
+        cached.capture === capture &&
+        cached.count === count &&
+        cached.elig === elig &&
+        cached.worstSeq === worstSeq
+    ) {
         return cached.data;
     }
     const data = resolveStageData(win, mode);
-    if (env && rev > 0) {
-        env._stageCache = { rev, mode, capture, data };
+    if (env) {
+        env._stageCache = { rev, mode, capture, count, elig, worstSeq, data };
     }
     return data;
 }
@@ -924,17 +1018,22 @@ function buildCopyReport(snap, platform) {
         if (bd) {
             const gapKey = pm.kind === "privateWs" ? "nonHeapPrivate" : "overhead";
             parts.push(`${gapKey} ${fmtMb(bd.nonHeapPrivateBytes, false)} (${bd.overheadPct}%)`);
-            if (bd.allocCommitBytes !== null) {
-                parts.push(
-                    `allocCommit ${fmtMb(bd.allocCommitBytes, false)}`,
-                    `allocSlack ${fmtMb(bd.allocatorGapBytes, false)}`
-                );
-                if (bd.nonAllocCommitBytes !== null) {
-                    parts.push(`nonAllocCommit ${fmtMb(bd.nonAllocCommitBytes, false)}`);
+        } else if (isHeapExceedingPrimary(pm)) {
+            parts.push("heapExceedsResident true");
+        }
+        const alloc = bd || allocatorCommitInfo(pm);
+        if (alloc) {
+            if (alloc.allocCommitBytes !== null) {
+                parts.push(`allocCommit ${fmtMb(alloc.allocCommitBytes, false)}`);
+                if (alloc.allocatorGapBytes !== null) {
+                    parts.push(`allocSlack ~${fmtMb(alloc.allocatorGapBytes, false)}`);
+                }
+                if (alloc.nonAllocCommitBytes !== null) {
+                    parts.push(`nonAllocCommit ${fmtMb(alloc.nonAllocCommitBytes, false)}`);
                 }
             }
-            if (bd.allocReservedBytes !== null) {
-                parts.push(`allocReserved ${fmtMb(bd.allocReservedBytes, false)}`);
+            if (alloc.allocReservedBytes !== null) {
+                parts.push(`allocReserved ${fmtMb(alloc.allocReservedBytes, false)}`);
             }
         }
         parts.push(`${nonRssPrimary ? "rssSlope" : "slope"} ${slope}`);
@@ -1629,12 +1728,15 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
     const hasActions = !!trailingActions;
     const showRestInline = mem.restDropMb !== null && (!hasActions || sparkW >= 340);
     const showSlopeInline = !hasActions || sparkW >= (nonRssPrimary ? 275 : 255);
-    const rowBudgetTier = sparkH >= 72 ? 4 : sparkH >= 56 ? 3 : 2;
+    // Preserve `chartTray` `minH: 48` by only showing the 3 pt split bar + 3 pt gap when `sparkH >= 54`.
+    const showSplitBar = !!bd && sparkH >= 54;
+    const effSparkH = showSplitBar ? sparkH - 6 : sparkH;
+    const rowBudgetTier = effSparkH >= 72 ? 4 : effSparkH >= 56 ? 3 : 2;
     // Keep "RSS peak" explicit beside Private WS; omit from hero (still in tooltip) when too narrow.
     const showHeroPeak = !(pm && pm.kind === "privateWs" && sparkW < 224);
     const memoKey =
         `${p ? p.revision : "n"}:${p ? p.status : "n"}:${themeId}:${themeTag}:${restKey}:` +
-        `${pm ? pm.kind : ""}:${actionsKey || (hasActions ? "1" : "0")}:${showRestInline ? 1 : 0}${showSlopeInline ? 1 : 0}:${rowBudgetTier}:${showHeroPeak ? 1 : 0}`;
+        `${pm ? pm.kind : ""}:${actionsKey || (hasActions ? "1" : "0")}:${showRestInline ? 1 : 0}${showSlopeInline ? 1 : 0}${showSplitBar ? 1 : 0}:${rowBudgetTier}:${showHeroPeak ? 1 : 0}`;
 
     return memo(v, `${keyPrefix}-memory`, memoKey, () => {
         const climbing = mem.slopeMbS !== null && mem.slopeMbS >= 0.25;
@@ -1717,10 +1819,14 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
               ? "Physical footprint (solid), peak (dashed), and live heap (dashed)."
               : "RSS working set (solid), peak (dashed), and live heap (dashed).";
 
+        const heapTrimmed = isHeapExceedingPrimary(pm);
+        const alloc = bd || allocatorCommitInfo(pm);
         const heapSub = bd ? `${bd.heapPct}%` : null;
         const heapHelp = bd
             ? `Counted allocator live heap bytes (${bd.heapPct}% of ${pm.label}; ${fmtMb(bd.nonHeapPrivateBytes, false)} / ${bd.overheadPct}% ${isPrivateWs ? "non-heap private" : "overhead"})`
-            : "Counted allocator live heap bytes";
+            : heapTrimmed
+              ? `Counted allocator live heap bytes · ${HEAP_EXCEEDS_WS_NOTE}`
+              : "Counted allocator live heap bytes";
 
         const metricDefs = [];
         if (isPrivateWs) {
@@ -1743,16 +1849,19 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             }
             if (rowBudgetTier >= 3) {
                 let commitHelp = "Private committed virtual memory (PrivateUsage)";
-                if (bd && bd.allocCommitBytes !== null) {
+                if (alloc && alloc.allocCommitBytes !== null) {
                     const resNote =
-                        bd.allocReservedBytes !== null
-                            ? `, ${fmtMb(bd.allocReservedBytes, false)} reserved`
+                        alloc.allocReservedBytes !== null
+                            ? `, ${fmtMb(alloc.allocReservedBytes, false)} reserved`
                             : "";
                     const otherNote =
-                        bd.nonAllocCommitBytes !== null
-                            ? ` + Non-alloc ${fmtMb(bd.nonAllocCommitBytes, false)} (GPU, stacks, OS heap)`
+                        alloc.nonAllocCommitBytes !== null
+                            ? ` + Non-alloc ${fmtMb(alloc.nonAllocCommitBytes, false)} (GPU, stacks, OS heap)`
                             : "";
-                    commitHelp = `${commitHelp}: Heap live ${fmtMb(bd.heapBytes, false)} + Mimalloc slack ${fmtMb(bd.allocatorGapBytes, false)} (commit ${fmtMb(bd.allocCommitBytes, false)}${resNote})${otherNote}`;
+                    commitHelp =
+                        alloc.allocatorGapBytes !== null && pm.heapBytes !== null
+                            ? `${commitHelp}: Heap live ${fmtMb(pm.heapBytes, false)} + Mimalloc slack ≈ ${fmtMb(alloc.allocatorGapBytes, false)} (commit ${fmtMb(alloc.allocCommitBytes, false)}${resNote})${otherNote}`
+                            : `${commitHelp}: Mimalloc commit ${fmtMb(alloc.allocCommitBytes, false)}${resNote}${otherNote}`;
                 }
                 metricDefs.push({
                     key: `${keyPrefix}-commit`,
@@ -1809,15 +1918,21 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             return ui.row(rowProps, [leftNode, rightCell(valW, ui.text(d.value, valueStyle))]);
         });
 
+        const trimmedHeroHelp = heapTrimmed
+            ? `${pm.label} ${fmtMb(pm.bytes, false)} · Heap live ${fmtMb(pm.heapBytes, false)} · ${HEAP_EXCEEDS_WS_NOTE}`
+            : null;
         const baseHeroPriHelp = bd
             ? `${memorySplitTooltip(pm, bd)} · Task Manager Memory`
-            : "Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory).";
+            : trimmedHeroHelp
+              ? `${trimmedHeroHelp} · Task Manager Memory`
+              : "Private WS = Task Manager Memory; RSS adds shareable working set (DLLs, mapped files, and shared memory).";
         const heroPriHelp =
             !showHeroPeak && pm.peakBytes !== null
                 ? `${baseHeroPriHelp} · RSS peak ${fmtMb(pm.peakBytes, false)}`
                 : baseHeroPriHelp;
+        const nonPrivateHeroHelp = bd ? memorySplitTooltip(pm, bd) : trimmedHeroHelp;
         const heroItems =
-            isPrivateWs || bd
+            isPrivateWs || nonPrivateHeroHelp
                 ? [
                       ui.row(
                           {
@@ -1825,7 +1940,7 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
                               gap: 5,
                               align: "center",
                               shrink: false,
-                              help: isPrivateWs ? heroPriHelp : memorySplitTooltip(pm, bd),
+                              help: isPrivateWs ? heroPriHelp : nonPrivateHeroHelp,
                               helpSide: "top",
                           },
                           [ui.text(fmtMb(pm.bytes, false), KPI_HERO), ui.text(pm.label, MICRO)]
@@ -1860,12 +1975,12 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
             }
         }
 
-        const splitBar = memorySplitBar(`${keyPrefix}-split`, dark, pm, bd);
+        const splitBar = showSplitBar ? memorySplitBar(`${keyPrefix}-split`, dark, pm, bd) : null;
         const visualBlock = splitBar
-            ? ui.col({ key: `${keyPrefix}-vis`, w: "full", grow: 1, minH: 46, gap: 3 }, [
+            ? ui.col({ key: `${keyPrefix}-vis`, w: "full", grow: 1, minH: 54, gap: 3 }, [
                   chartTray(
                       `${keyPrefix}-tray`,
-                      { w: "full", grow: 1, minH: 40, radius: 6, pad: 3, help: sparkHelp, helpSide: "top" },
+                      { w: "full", grow: 1, minH: 48, radius: 6, pad: 3, help: sparkHelp, helpSide: "top" },
                       sparkImg
                   ),
                   splitBar,
