@@ -141,6 +141,18 @@ pub(crate) enum Expect<'a> {
     Command,
 }
 
+/// How long a prompt's admission may take before its reply counts as lost. A plain prompt gets
+/// 15 s. Inline images ride in the body as `data:` URLs, and the server decodes and resizes each
+/// one before it answers, so a body of several MB gets a second more for every 256 KiB: enough
+/// for a slow link to a remote server and a slow machine's resizing. A fixed 15 s cut such a
+/// prompt off every time, the server dropped the half-admitted request, and the outbox sent
+/// the whole body again, forever.
+pub(crate) fn admission_timeout(body_bytes: usize) -> Duration {
+    const BASE: Duration = Duration::from_secs(15);
+    const BYTES_PER_SECOND: u64 = 256 << 10;
+    BASE + Duration::from_secs(body_bytes as u64 / BYTES_PER_SECOND)
+}
+
 /// A prompt's request, made before it's sent ([`Server::prepare`]).
 pub enum Prepared {
     Prompt(Vec<u8>),
@@ -356,8 +368,8 @@ impl Server {
     pub(crate) fn write_bytes(&self, path: &str, body: Vec<u8>, expect: Expect) -> Result<Value, WireError> {
         rune::marks::mark("net.sending");
         // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
-        // only prompt admission carries the 15 s cap.
-        let timeout = matches!(expect, Expect::Prompt(_)).then_some(Duration::from_secs(15));
+        // only prompt admission carries a cap.
+        let timeout = matches!(expect, Expect::Prompt(_)).then(|| admission_timeout(body.len()));
         let answer = self.exchange("POST", path, Some(&body), timeout, &[])?;
         let status = answer.status;
         let (v, _, _) = answer.json("POST", path)?;
@@ -647,5 +659,23 @@ impl Server {
         let mut out = self.pending_permissions(session).unwrap_or_default();
         out.extend(self.pending_forms(session).unwrap_or_default());
         out
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_prompt_keeps_fifteen_seconds() {
+        assert_eq!(admission_timeout(0), Duration::from_secs(15));
+        assert_eq!(admission_timeout(200 << 10), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn inline_images_get_time_for_their_bytes() {
+        // A 5.6 MB and a 2 MB image as base64 data URLs: about 10 MB of body.
+        let body = (5_600_000 + 2_000_000) * 4 / 3;
+        assert_eq!(admission_timeout(body), Duration::from_secs(15 + 38));
     }
 }
