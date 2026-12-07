@@ -89,7 +89,7 @@ const ESTIMATE_MAX_BYTES: usize = 16_384;
 // code `CODE` 20.0 (+24 pad omitted), table header 34.0 / body 36.0, bubble `BUBBLE` 21.0 (+16 pad).
 const PROSE_LINE_H: f32 = 18.0;
 const CODE_LINE_H: f32 = 18.0;
-const TABLE_ROW_H: f32 = 24.0;
+const TABLE_ROW_H: f32 = 18.0;
 const USER_LINE_H: f32 = 19.0;
 const USER_PAD_Y: f32 = 12.0;
 /// Strictly below the real folded user-bubble height (`8 * 21 + 26 toggle + 16 pad = 210 pt`).
@@ -318,12 +318,15 @@ pub(super) fn estimates_version<S: TimelineHost>(s: &S, session: &str, specs: &s
 }
 
 /// First `User` message index of the active settling turn (if any), computed once per timeline
-/// view under `Paused` so `estimate` skips settling rows in O(1) without subscribing to working
-/// ticks or repeating backward scans over `t.messages`.
+/// view under `Paused` so `estimate` skips settling rows in O(1). `last_activity` clears on
+/// `Idle`/`Settled` and persists across `Handoff::Settling` (`working.rs:482-486`).
 pub(super) fn settling_from<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usize> {
     let _paused = rune::tracked::Paused::new();
-    let (w, mut saw_body) = (s.working_state(), false);
-    for (i, m) in t.messages.iter().enumerate().rev() {
+    let w = s.working_state();
+    if w.settling_activity(&t.session).is_none() || s.is_session_live(&t.session) { return None; }
+    let vis = &t.messages[..t.visible_len(s.session_revert(&t.session))];
+    let mut saw_body = false;
+    for (i, m) in vis.iter().enumerate().rev() {
         match m {
             Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => if saw_body { break; },
             Message::User { id, .. } => { saw_body = true; if w.is_settling(&t.session, id) { return Some(i); } }
@@ -333,8 +336,8 @@ pub(super) fn settling_from<S: TimelineHost>(s: &S, t: &Transcript) -> Option<us
     None
 }
 
-/// Power-of-two direct-mapped cache for settled `TurnText` cold estimates keyed by
-/// `(part_gen, col_w_tenths, effective_wrap)` — O(1) lookup/eviction with zero re-scans on append.
+/// Direct-mapped cache for settled `TurnText` cold estimates keyed by `(part_gen, col_w_tenths,
+/// effective_wrap)` — O(1) lookup/eviction with zero re-scans on append.
 const EST_CACHE_SLOTS: usize = 2048;
 #[derive(Clone, Copy, Default)]
 struct EstSlot { part_gen: u64, cfg: u32, height: f32 }
@@ -362,8 +365,8 @@ fn has_unwrap_override<S: TimelineHost>(s: &S, row_key: &str) -> bool {
 }
 
 /// Conservative unmeasured-only lower-bound row height estimate for `El::virtual_row_estimates`.
-/// Only estimates `User` prompts and settled `TurnText` rows; every collapsible or media row
-/// (`Turn`, `UserImages`, `ToolImages`, footers, notices, etc.) returns `None`.
+/// Only estimates `User` prompts and settled `TurnText` rows; collapsible/media rows return `None`.
+/// Caller (`timeline/mod.rs`) holds `rune::tracked::Paused` around this call.
 pub(super) fn estimate<S: TimelineHost>(
     s: &S, t: &Transcript, r: &RowSpec, col_w: f32, fold_user: bool, wrap_code: bool, settling_from: Option<usize>,
 ) -> Option<f32> {
@@ -377,14 +380,10 @@ pub(super) fn estimate<S: TimelineHost>(
             if r.streaming || settling_from.is_some_and(|from| *message > from) { return None; }
             let Message::Assistant(a) = t.messages.get(*message)? else { return None };
             let Part::Text { text: body } = a.parts.get(*part)? else { return None };
-            if body.is_empty() { return None; }
-            let effective_wrap = {
-                let _paused = rune::tracked::Paused::new();
-                if crate::disclosure::is_shutting(s, &r.key) { return None; }
-                let hold = s.line_hold();
-                if !hold.is_empty() && hold.paced(&t.session, &a.id, *part).is_some() { return None; }
-                wrap_code && !has_unwrap_override(s, &r.key)
-            };
+            if body.is_empty() || crate::disclosure::is_shutting(s, &r.key) { return None; }
+            let hold = s.line_hold();
+            if !hold.is_empty() && hold.paced(&t.session, &a.id, *part).is_some() { return None; }
+            let effective_wrap = wrap_code && !has_unwrap_override(s, &r.key);
             let col_w_tenths = (col_w * 10.0).ceil() as usize;
             (col_w_tenths > 0).then(|| cached_markdown_estimate(a.part_gen(*part), body, col_w_tenths, effective_wrap)).flatten()
         }
@@ -408,22 +407,23 @@ fn wrapped_lines(tenths: usize, width_tenths: usize) -> usize {
     if tenths == 0 || width_tenths == 0 { 1 } else { 1usize.saturating_add(tenths.saturating_sub(1) / width_tenths) }
 }
 
-/// Lower-bound advance width in tenths of a point (0 for control, combining, ZWJ, format, and
-/// unknown symbols so 2–4 byte UTF-8, Zalgo text, and ZWJ emoji never inflate wrap counts).
-/// Non-ASCII base ranges contain zero non-spacing combining marks (`ì`/`ι`/`і`/`י`/`ا` >= 2.8 pt).
+/// Lower-bound advance width in tenths of a point (0 for control, combining marks including kana
+/// `U+3099..=U+309A`, Arabic tatweel `U+0640`, ZWJ, format, and unknown symbols). Hebrew and
+/// Arabic stay at `25` tenths even in mono blocks to match proportional fallback widths.
 #[inline]
 fn glyph_min_tenths(c: char, mono: bool) -> usize {
     match c as u32 {
         0x20 => if mono { 0 } else { 25 },
         0x21..=0x7E if mono => 60, // 13 pt IBM Plex Mono real advance ~7.8 pt
         0x21..=0x7E => match c {
-            // Thin glyphs (`fold.rs`: every visible 14 pt sans ASCII glyph > 2.5 pt).
             'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '|'
             | '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' | '^' => 25,
-            _ => 50, // Remaining printable ASCII (`c`/`s`/`z`/`1` >= ~6.4 pt at 14 px Inter).
+            _ => 50,
         },
+        0x3099..=0x309A | 0x0640 => 0,
         0x3040..=0x30FF | 0x3400..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF01..=0xFF60 => 100,
-        0x00C0..=0x024F | 0x0386..=0x03CE | 0x0400..=0x0481 | 0x048A..=0x052F | 0x05D0..=0x05EA | 0x0621..=0x064A | 0x0660..=0x0669 => if mono { 50 } else { 25 },
+        0x00C0..=0x024F | 0x0386..=0x03CE | 0x0400..=0x0481 | 0x048A..=0x052F | 0x0660..=0x0669 => if mono { 50 } else { 25 },
+        0x05D0..=0x05EA | 0x0621..=0x064A => 25,
         _ => 0,
     }
 }
@@ -431,12 +431,8 @@ fn glyph_min_tenths(c: char, mono: bool) -> usize {
 fn plain_visible_tenths(line: &str) -> usize {
     let (mut tenths, mut prev_space) = (0usize, true);
     for c in line.trim_end().chars() {
-        if c.is_ascii_whitespace() {
-            if !prev_space { tenths = tenths.saturating_add(25); prev_space = true; }
-        } else {
-            prev_space = false;
-            tenths = tenths.saturating_add(glyph_min_tenths(c, false));
-        }
+        if matches!(c, ' ' | '\t') { if !prev_space { tenths = tenths.saturating_add(25); prev_space = true; } }
+        else { prev_space = false; tenths = tenths.saturating_add(glyph_min_tenths(c, false)); }
     }
     tenths
 }
@@ -444,7 +440,9 @@ fn plain_visible_tenths(line: &str) -> usize {
 fn estimate_user(id: &str, text: &str, col_w: f32, fold_user: bool) -> Option<f32> {
     if text.is_empty() { return None; }
     let slice = cap_utf8(text, ESTIMATE_MAX_BYTES).trim_end();
-    if slice.is_empty() || slice.contains("ses_") || !opencode_kit::mention::user_mentions(id).is_empty() { return None; }
+    // Narrow comment-card bubbles use a fixed 342 pt width (`parts.rs`, > `col_w * 0.82` when `col_w < 417.1`).
+    if slice.is_empty() || slice.contains("ses_") || !opencode_kit::mention::user_mentions(id).is_empty()
+        || (col_w * 0.82 < 342.0 && !opencode_kit::model::user_comments(id).is_empty()) { return None; }
     let bubble_w = (col_w * 0.82).min(crate::style::bubble_max()) - 24.0;
     if !bubble_w.is_finite() || bubble_w <= 0.0 { return None; }
     let bubble_w_tenths = (bubble_w * 10.0).ceil() as usize;
@@ -457,20 +455,22 @@ fn estimate_user(id: &str, text: &str, col_w: f32, fold_user: bool) -> Option<f3
     finalize_estimate(((lines as f32) * USER_LINE_H + USER_PAD_Y).min(cap))
 }
 
-/// Explicit inline scanner mode stripping link targets `](...)`, reference labels `][...]`, image
-/// alt text `![...]`, inline HTML tags `<...>`, entities `&...;`, and syntax punctuation.
+/// Explicit inline scanner mode carried across soft-joined prose lines, stripping link targets
+/// `](...)`, reference labels `][...]`, image alt text `![...]`, inline HTML tags `<...>`,
+/// entities `&...;` (0 tenths for `&zwj;`/`&#8203;`/`&shy;`), `ses_[A-Za-z0-9]+` chips, and syntax.
 enum InlineMode { Text { prev_space: bool }, LinkDest { depth: usize }, BracketSkip { depth: usize }, HtmlTag }
+impl Default for InlineMode { fn default() -> Self { Self::Text { prev_space: true } } }
 
-fn prose_visible_tenths(line: &str, link_depth: &mut usize) -> usize {
+fn prose_visible_tenths(line: &str, mode: &mut InlineMode) -> usize {
     let trimmed = line.trim();
-    let mut mode = if *link_depth > 0 { InlineMode::LinkDest { depth: *link_depth } } else { InlineMode::Text { prev_space: true } };
+    if let InlineMode::Text { prev_space } = mode { *prev_space = true; }
     let (mut tenths, mut chars) = (0usize, trimmed.char_indices().peekable());
     while let Some((idx, c)) = chars.next() {
-        match &mut mode {
+        match mode {
             InlineMode::LinkDest { depth } => match c {
                 '\\' => { let _ = chars.next(); }
                 '(' => *depth = depth.saturating_add(1),
-                ')' => { *depth = depth.saturating_sub(1); if *depth == 0 { mode = InlineMode::Text { prev_space: false }; } }
+                ')' => { *depth = depth.saturating_sub(1); if *depth == 0 { *mode = InlineMode::Text { prev_space: false }; } }
                 _ => {}
             },
             InlineMode::BracketSkip { depth } => match c {
@@ -479,56 +479,68 @@ fn prose_visible_tenths(line: &str, link_depth: &mut usize) -> usize {
                 ']' => {
                     *depth = depth.saturating_sub(1);
                     if *depth == 0 {
-                        mode = if chars.peek().is_some_and(|&(_, n)| n == '(') { let _ = chars.next(); InlineMode::LinkDest { depth: 1 } }
-                            else { InlineMode::Text { prev_space: false } };
+                        *mode = match chars.peek().map(|&(_, n)| n) {
+                            Some('(') => { let _ = chars.next(); InlineMode::LinkDest { depth: 1 } }
+                            Some('[') => { let _ = chars.next(); InlineMode::BracketSkip { depth: 1 } }
+                            _ => InlineMode::Text { prev_space: false },
+                        };
                     }
                 }
                 _ => {}
             },
-            InlineMode::HtmlTag => if c == '>' { mode = InlineMode::Text { prev_space: false }; },
+            InlineMode::HtmlTag => if c == '>' { *mode = InlineMode::Text { prev_space: false }; },
             InlineMode::Text { prev_space } => match c {
-                '!' | ']' if chars.peek().is_some_and(|&(_, n)| n == '[') => { let _ = chars.next(); mode = InlineMode::BracketSkip { depth: 1 }; }
-                ']' if chars.peek().is_some_and(|&(_, n)| n == '(') => { let _ = chars.next(); mode = InlineMode::LinkDest { depth: 1 }; }
-                '<' if chars.peek().is_some_and(|&(_, n)| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')) => mode = InlineMode::HtmlTag,
+                '!' | ']' if chars.peek().is_some_and(|&(_, n)| n == '[') => { let _ = chars.next(); *mode = InlineMode::BracketSkip { depth: 1 }; }
+                ']' if chars.peek().is_some_and(|&(_, n)| n == '(') => { let _ = chars.next(); *mode = InlineMode::LinkDest { depth: 1 }; }
+                '<' if chars.peek().is_some_and(|&(_, n)| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')) => *mode = InlineMode::HtmlTag,
                 '&' => {
                     let rest = &trimmed[idx + 1..];
-                    *prev_space = false;
                     if let Some(semi) = rest.bytes().take(32).position(|b| b == b';')
                         && semi > 0 && rest[..semi].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
                     {
                         while chars.peek().is_some_and(|&(j, _)| j <= idx + 1 + semi) { let _ = chars.next(); }
-                        tenths = tenths.saturating_add(25);
-                    } else { tenths = tenths.saturating_add(50); }
+                    } else { *prev_space = false; tenths = tenths.saturating_add(50); }
+                }
+                's' if trimmed[idx..].starts_with("ses_") && trimmed.as_bytes().get(idx + 4).is_some_and(u8::is_ascii_alphanumeric) => {
+                    let end = idx + 4 + trimmed.as_bytes()[idx + 4..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+                    while chars.peek().is_some_and(|&(j, _)| j < end) { let _ = chars.next(); }
                 }
                 '*' | '_' | '~' | '`' | '\\' | '[' | ']' => {}
-                _ if c.is_ascii_whitespace() => if !*prev_space { tenths = tenths.saturating_add(25); *prev_space = true; },
+                ' ' | '\t' => if !*prev_space { tenths = tenths.saturating_add(25); *prev_space = true; },
+                _ if c.is_ascii_whitespace() => {}
                 _ => { *prev_space = false; tenths = tenths.saturating_add(glyph_min_tenths(c, false)); }
             },
         }
     }
-    *link_depth = match mode { InlineMode::LinkDest { depth } => depth, _ => 0 };
     tenths
+}
+
+fn leading_indent(line: &str) -> (usize, usize) {
+    let (bytes, mut i, mut indent) = (line.as_bytes(), 0usize, 0usize);
+    while let Some(&b) = bytes.get(i) {
+        match b { b' ' => indent = indent.saturating_add(1), b'\t' => indent = indent.saturating_add(4), _ => break }
+        i += 1;
+    }
+    (i, indent)
 }
 
 enum FenceOpen { None, Bail, Code { marker: u8, len: usize, wrappable: bool } }
 
 fn parse_fence_open(line: &str) -> FenceOpen {
     let bytes = line.as_bytes();
-    let (mut i, mut indent) = (0usize, 0usize);
-    while let Some(&b) = bytes.get(i) {
-        match b { b' ' => indent = indent.saturating_add(1), b'\t' => indent = indent.saturating_add(4), _ => break }
-        i += 1;
-    }
+    let (mut i, indent) = leading_indent(line);
     let Some(&marker) = bytes.get(i).filter(|&&b| b == b'`' || b == b'~') else { return FenceOpen::None };
     let start = i;
     while bytes.get(i) == Some(&marker) { i += 1; }
-    let len = i - start;
-    let info = &line[i..];
+    let (len, info) = (i - start, &line[i..]);
     if len < 3 || (marker == b'`' && info.contains('`')) { return FenceOpen::None; }
-    let word = info.trim_start_matches([' ', '\t']).split([' ', '\t', ',', ';', '{', ':']).next().unwrap_or("");
-    // `ui` and `mermaid` fences collapse source into a compact card/diagram (bail at any indent).
-    if word.eq_ignore_ascii_case("ui") || word.eq_ignore_ascii_case("mermaid") { return FenceOpen::Bail; }
-    if indent <= 3 { FenceOpen::Code { marker, len, wrappable: !(word.eq_ignore_ascii_case("diff") || word.eq_ignore_ascii_case("patch")) } }
+    // Bail on HTML entities/escapes in info strings (e.g. `merm&#97;id`) and compact card/math langs.
+    if info.contains(['&', '\\']) { return FenceOpen::Bail; }
+    let w = info.trim_start_matches([' ', '\t']).split([' ', '\t', ',', ';', '{', ':']).next().unwrap_or("");
+    if w.eq_ignore_ascii_case("ui") || w.eq_ignore_ascii_case("mermaid") || w.eq_ignore_ascii_case("math") || w.eq_ignore_ascii_case("latex") {
+        return FenceOpen::Bail;
+    }
+    if indent <= 3 { FenceOpen::Code { marker, len, wrappable: !(w.eq_ignore_ascii_case("diff") || w.eq_ignore_ascii_case("patch")) } }
     else { FenceOpen::None }
 }
 
@@ -540,13 +552,21 @@ fn is_fence_close(line: &str, marker: u8, open_len: usize) -> bool {
     i - start >= open_len && bytes[i..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-fn strip_blockquote(mut line: &str) -> (usize, &str) {
+fn strip_blockquote_max(mut line: &str, max: usize) -> (usize, &str) {
     let mut depth = 0usize;
-    while let Some(rest) = Some(line.trim_start_matches(' ')).filter(|t| line.len() - t.len() <= 3).and_then(|t| t.strip_prefix('>')) {
+    while depth < max && let Some(rest) = Some(line.trim_start_matches(' ')).filter(|t| line.len() - t.len() <= 3).and_then(|t| t.strip_prefix('>')) {
         depth = depth.saturating_add(1);
         line = rest.strip_prefix(' ').unwrap_or(rest);
     }
     (depth, line)
+}
+
+/// CommonMark Type 1 (`style`/`script`/`pre`/`textarea`), 3 (`<?`), 4 (`<!A`), 5 (`<![`) raw HTML.
+fn is_unbounded_html_open(trimmed: &str) -> bool {
+    let Some(a) = trimmed.strip_prefix('<') else { return false };
+    if a.starts_with('?') || a.starts_with("![") || a.strip_prefix('!').and_then(|s| s.as_bytes().first()).is_some_and(u8::is_ascii_alphabetic) { return true; }
+    let t = a.split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/')).next().unwrap_or("");
+    t.eq_ignore_ascii_case("style") || t.eq_ignore_ascii_case("script") || t.eq_ignore_ascii_case("pre") || t.eq_ignore_ascii_case("textarea")
 }
 
 fn is_thematic_break(trimmed: &str) -> bool {
@@ -614,8 +634,7 @@ fn table_separator_cells(trimmed: &str) -> usize {
 }
 
 #[derive(Default)]
-struct ProseAcc { prev_tenths: usize, last_tenths: usize, last_table_cells: usize, link_depth: usize, in_list: bool, quote_depth: usize }
-
+struct ProseAcc { prev_tenths: usize, last_tenths: usize, last_table_cells: usize, inline: InlineMode, in_list: bool, quote_depth: usize }
 impl ProseAcc {
     #[inline]
     fn join(a: usize, b: usize) -> usize { if a > 0 && b > 0 { a.saturating_add(25).saturating_add(b) } else { a.saturating_add(b) } }
@@ -626,16 +645,7 @@ impl ProseAcc {
 }
 
 /// Explicit block-level state machine for [`estimate_markdown`].
-enum ScanMode {
-    Idle,
-    Prose(ProseAcc),
-    Fence { marker: u8, len: usize, wrappable: bool, quote_depth: usize },
-    Table,
-    HtmlBlock,
-    HtmlComment,
-    MathBlock,
-}
-
+enum ScanMode { Idle, Prose(ProseAcc), Fence { marker: u8, len: usize, wrappable: bool, quote_depth: usize }, Table, HtmlBlock, HtmlComment, MathBlock }
 #[derive(Default)]
 struct ScanTotals { prose_lines: usize, code_lines: usize, table_rows: usize }
 enum ScanEffect { Continue, Bail }
@@ -648,26 +658,30 @@ fn flush_mode(mode: &mut ScanMode, totals: &mut ScanTotals, col_w_tenths: usize)
 
 fn step_markdown_line(mode: &mut ScanMode, totals: &mut ScanTotals, raw: &str, col_w_tenths: usize, wrap_code: bool) -> ScanEffect {
     let line = raw.strip_suffix('\r').unwrap_or(raw);
-    let (quote_depth, rest) = strip_blockquote(line);
-    match mode {
-        ScanMode::Fence { marker, len, wrappable, quote_depth: qd } => {
-            if quote_depth < *qd { *mode = ScanMode::Idle; }
-            else if is_fence_close(rest, *marker, *len) { *mode = ScanMode::Idle; return ScanEffect::Continue; }
-            else {
-                let n = if wrap_code && *wrappable {
-                    wrapped_lines(rest.trim_end().chars().fold(0usize, |a, c| a.saturating_add(glyph_min_tenths(c, true))), col_w_tenths)
-                } else { 1 };
-                totals.code_lines = totals.code_lines.saturating_add(n);
-                return ScanEffect::Continue;
-            }
+    // Inside a fence, strip AT MOST the fence's own `quote_depth` so literal `> ``` ` cannot close it.
+    if let ScanMode::Fence { marker, len, wrappable, quote_depth: qd } = *mode {
+        let (depth, body) = strip_blockquote_max(line, qd);
+        if depth < qd { *mode = ScanMode::Idle; }
+        else if is_fence_close(body, marker, len) { *mode = ScanMode::Idle; return ScanEffect::Continue; }
+        else {
+            let n = if wrap_code && wrappable { wrapped_lines(body.trim_end().chars().fold(0usize, |a, c| a.saturating_add(glyph_min_tenths(c, true))), col_w_tenths) } else { 1 };
+            totals.code_lines = totals.code_lines.saturating_add(n);
+            return ScanEffect::Continue;
         }
-        ScanMode::HtmlComment => { if line.contains("-->") { *mode = ScanMode::Idle; } return ScanEffect::Continue; }
-        ScanMode::MathBlock => { if rest.contains("$$") { *mode = ScanMode::Idle; } return ScanEffect::Continue; }
-        ScanMode::HtmlBlock => { if rest.trim().is_empty() { *mode = ScanMode::Idle; } return ScanEffect::Continue; }
-        ScanMode::Idle | ScanMode::Prose(_) | ScanMode::Table => {}
+    }
+    let (quote_depth, rest) = strip_blockquote_max(line, usize::MAX);
+    // Bail on any fence marker inside skip modes to prevent fence desync.
+    match mode {
+        ScanMode::HtmlComment => { if rest.contains("```") || rest.contains("~~~") { return ScanEffect::Bail; } else if line.contains("-->") { *mode = ScanMode::Idle; } return ScanEffect::Continue; }
+        ScanMode::MathBlock => { if rest.contains("```") || rest.contains("~~~") { return ScanEffect::Bail; } else if rest.contains("$$") { *mode = ScanMode::Idle; } return ScanEffect::Continue; }
+        ScanMode::HtmlBlock => { if rest.trim().is_empty() { *mode = ScanMode::Idle; } else if rest.contains("```") || rest.contains("~~~") { return ScanEffect::Bail; } return ScanEffect::Continue; }
+        ScanMode::Idle | ScanMode::Prose(_) | ScanMode::Table | ScanMode::Fence { .. } => {}
     }
     let trimmed = rest.trim();
     if trimmed.is_empty() { flush_mode(mode, totals, col_w_tenths); return ScanEffect::Continue; }
+    let (_, indent) = leading_indent(rest);
+    // Bail on 4-space/tab indented blocks when `Idle` (indented code vs loose-list continuation).
+    if matches!(mode, ScanMode::Idle) && indent >= 4 { return ScanEffect::Bail; }
     match parse_fence_open(rest) {
         FenceOpen::Bail => return ScanEffect::Bail,
         FenceOpen::Code { marker, len, wrappable } => {
@@ -677,17 +691,22 @@ fn step_markdown_line(mode: &mut ScanMode, totals: &mut ScanTotals, raw: &str, c
         }
         FenceOpen::None => {}
     }
-    if let Some(pos) = trimmed.find("<!--") && !trimmed[pos + 4..].contains("-->") {
+    // Bail on list-indented fence openers (`indent >= 4` inside a list continuation).
+    if indent >= 4 && matches!(mode, ScanMode::Prose(acc) if acc.in_list) && !matches!(parse_fence_open(trimmed), FenceOpen::None) {
+        return ScanEffect::Bail;
+    }
+    if let Some(pos) = trimmed.rfind("<!--") && !trimmed[pos + 4..].contains("-->") {
         flush_mode(mode, totals, col_w_tenths); *mode = ScanMode::HtmlComment; return ScanEffect::Continue;
     }
+    if is_unbounded_html_open(trimmed) { return ScanEffect::Bail; }
     if trimmed.starts_with('<') && trimmed.as_bytes().get(1).is_some_and(|&b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?')) {
         flush_mode(mode, totals, col_w_tenths); *mode = ScanMode::HtmlBlock; return ScanEffect::Continue;
     }
+    if trimmed == "$" || trimmed.starts_with("\\[") { return ScanEffect::Bail; }
     if let Some(after) = trimmed.strip_prefix("$$") {
         flush_mode(mode, totals, col_w_tenths); if !after.contains("$$") { *mode = ScanMode::MathBlock; } return ScanEffect::Continue;
     }
-    // GFM pipe-table separator confirming a preceding single-line header.
-    if quote_depth == 0 && let ScanMode::Prose(acc) = mode && acc.last_table_cells > 0 && table_separator_cells(trimmed) == acc.last_table_cells {
+    if quote_depth == 0 && indent <= 3 && let ScanMode::Prose(acc) = mode && acc.last_table_cells > 0 && table_separator_cells(trimmed) == acc.last_table_cells {
         if acc.prev_tenths > 0 { totals.prose_lines = totals.prose_lines.saturating_add(wrapped_lines(acc.prev_tenths, col_w_tenths)); }
         totals.table_rows = totals.table_rows.saturating_add(1);
         *mode = ScanMode::Table;
@@ -698,16 +717,14 @@ fn step_markdown_line(mode: &mut ScanMode, totals: &mut ScanTotals, raw: &str, c
     }
     if let Some(heading) = parse_atx_heading(trimmed) {
         flush_mode(mode, totals, col_w_tenths);
-        let tenths = prose_visible_tenths(heading, &mut 0);
+        let tenths = prose_visible_tenths(heading, &mut InlineMode::default());
         if tenths > 0 { totals.prose_lines = totals.prose_lines.saturating_add(wrapped_lines(tenths, col_w_tenths)); }
         return ScanEffect::Continue;
     }
-    if trimmed.starts_with('[') && !trimmed.starts_with("![") && trimmed.contains("]:") {
-        flush_mode(mode, totals, col_w_tenths); return ScanEffect::Continue;
-    }
-    // Wide tables scroll horizontally (`scroll_wide = true`): max 1 line per row, never wrapped.
+    // Bail on link reference definitions (`[id]: url` can hide multi-line invisible titles).
+    if trimmed.starts_with('[') && !trimmed.starts_with("![") && trimmed.contains("]:") { return ScanEffect::Bail; }
     if matches!(mode, ScanMode::Table) {
-        if quote_depth == 0 && trimmed.contains('|') {
+        if quote_depth == 0 && trimmed.contains('|') && parse_list_item(trimmed, true).is_none() {
             if table_separator_cells(trimmed) == 0 { totals.table_rows = totals.table_rows.saturating_add(1); }
             return ScanEffect::Continue;
         }
@@ -715,32 +732,30 @@ fn step_markdown_line(mode: &mut ScanMode, totals: &mut ScanTotals, raw: &str, c
     }
     let can_interrupt_ordered = match mode { ScanMode::Prose(acc) => acc.in_list, _ => true };
     if let Some(item) = parse_list_item(trimmed, can_interrupt_ordered) {
-        if matches!(parse_fence_open(item), FenceOpen::Bail) { return ScanEffect::Bail; }
+        if !matches!(parse_fence_open(item), FenceOpen::None) { return ScanEffect::Bail; }
         flush_mode(mode, totals, col_w_tenths);
-        let mut link_depth = 0usize;
-        let last_tenths = prose_visible_tenths(item, &mut link_depth);
-        *mode = ScanMode::Prose(ProseAcc { last_tenths, link_depth, in_list: true, quote_depth, ..ProseAcc::default() });
+        let mut inline = InlineMode::default();
+        let last_tenths = prose_visible_tenths(item, &mut inline);
+        *mode = ScanMode::Prose(ProseAcc { last_tenths, inline, in_list: true, quote_depth, ..ProseAcc::default() });
         return ScanEffect::Continue;
     }
-    // Soft-wrapped prose (`hard_breaks = false`): consecutive lines join with a single space.
     if let ScanMode::Prose(acc) = mode && quote_depth <= acc.quote_depth {
-        let tenths = prose_visible_tenths(trimmed, &mut acc.link_depth);
+        let tenths = prose_visible_tenths(trimmed, &mut acc.inline);
         acc.prev_tenths = ProseAcc::join(acc.prev_tenths, acc.last_tenths);
         acc.last_tenths = tenths;
-        acc.last_table_cells = if quote_depth == 0 && acc.link_depth == 0 { table_cell_count(trimmed) } else { 0 };
+        acc.last_table_cells = if quote_depth == 0 && indent <= 3 && matches!(acc.inline, InlineMode::Text { .. }) { table_cell_count(trimmed) } else { 0 };
         acc.quote_depth = quote_depth;
         return ScanEffect::Continue;
     }
     flush_mode(mode, totals, col_w_tenths);
-    let mut link_depth = 0usize;
-    let last_tenths = prose_visible_tenths(trimmed, &mut link_depth);
-    let last_table_cells = if quote_depth == 0 && link_depth == 0 { table_cell_count(trimmed) } else { 0 };
-    *mode = ScanMode::Prose(ProseAcc { last_tenths, last_table_cells, link_depth, quote_depth, ..ProseAcc::default() });
+    let mut inline = InlineMode::default();
+    let last_tenths = prose_visible_tenths(trimmed, &mut inline);
+    let last_table_cells = if quote_depth == 0 && indent <= 3 && matches!(inline, InlineMode::Text { .. }) { table_cell_count(trimmed) } else { 0 };
+    *mode = ScanMode::Prose(ProseAcc { last_tenths, last_table_cells, inline, quote_depth, ..ProseAcc::default() });
     ScanEffect::Continue
 }
 
 fn estimate_markdown(body: &str, col_w_tenths: usize, wrap_code: bool) -> Option<f32> {
-    // Cap bytes BEFORE any trimming or line splitting so multi-MB blobs are strictly O(1).
     let (mut mode, mut totals) = (ScanMode::Idle, ScanTotals::default());
     for raw in cap_utf8(body, ESTIMATE_MAX_BYTES).split('\n') {
         if matches!(step_markdown_line(&mut mode, &mut totals, raw, col_w_tenths, wrap_code), ScanEffect::Bail) { return None; }
