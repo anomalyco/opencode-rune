@@ -145,6 +145,10 @@ fn laid_out_lines(text: &str, width: f32, icon: bool) -> usize {
     if hard > CLAMP {
         return hard;
     }
+    let lead = if icon { ICON + ICON_GAP + 8.0 } else { 0.0 };
+    if hard == 1 && text.is_ascii() && (text.len() as f32) * 14.5 + lead <= width {
+        return 1;
+    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     icon.hash(&mut hasher);
