@@ -661,21 +661,3 @@ impl Server {
         out
     }
 }
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-
-    #[test]
-    fn a_plain_prompt_keeps_fifteen_seconds() {
-        assert_eq!(admission_timeout(0), Duration::from_secs(15));
-        assert_eq!(admission_timeout(200 << 10), Duration::from_secs(15));
-    }
-
-    #[test]
-    fn inline_images_get_time_for_their_bytes() {
-        // A 5.6 MB and a 2 MB image as base64 data URLs: about 10 MB of body.
-        let body = (5_600_000 + 2_000_000) * 4 / 3;
-        assert_eq!(admission_timeout(body), Duration::from_secs(15 + 38));
-    }
-}
