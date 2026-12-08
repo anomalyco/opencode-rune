@@ -15,10 +15,11 @@ pub(crate) fn markdown_tinted(p: &Pal, src: &str, fade: f32, streaming: bool, co
     session_view::style::markdown_tinted::<App>(p, src, fade, streaming, color, width)
 }
 
-fn running_shells_stamp(s: &App) -> u64 {
+fn running_shells_stamp(s: &App) -> (bool, u64) {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    if !s.settings.timeline_tiles() {
-        return 0;
+    let on = s.settings.timeline_tiles();
+    if !on {
+        return (false, 0);
     }
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
     let mut sum = 0u64;
@@ -36,7 +37,7 @@ fn running_shells_stamp(s: &App) -> u64 {
             }
         }
     }
-    sum
+    (true, sum)
 }
 
 // ---------------------------------------------------------------------------------------------

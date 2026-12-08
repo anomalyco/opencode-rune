@@ -30,7 +30,8 @@ pub const KEYS: &[Trigger] = &[
     Trigger {
         key: 't',
         label: "Toggle icon tiles",
-        run: |s, _| {
+        run: |s, tx| {
+            tx.instant();
             let next = !s.settings.timeline_tiles();
             s.settings.timeline_tiles = Some(next);
         },

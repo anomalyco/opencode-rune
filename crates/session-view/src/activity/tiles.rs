@@ -7,12 +7,15 @@
 
 use std::cell::Cell;
 
-use rune::{Color, El, Icon, LoopSpec, TextStyle, el, icon, row, text};
+use rune::{Color, El, Icon, LoopSpec, TextStyle, Transition, el, icon, row, text};
 use rune_knobs::Knobs;
 
 use crate::palette::Pal;
 use crate::style::UI;
 use crate::subagent_card;
+
+pub const ROW_H: f32 = 28.0;
+pub const CODE_LINE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(16.0).tracking(-0.04);
 
 const SIZE: f32 = 22.0;
 const GLYPH: f32 = 14.0;
@@ -71,10 +74,10 @@ pub static ANTENNA_TWIN_O_14: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.333A2.333 2.333 0 0 1 4.833 4L9.167 4A2.333 2.333 0 0 1 11.5 6.333L11.5 9.167A2.333 2.333 0 0 1 9.167 11.5L4.833 11.5A2.333 2.333 0 0 1 2.5 9.167Z"/><path d="M5 4L4 1.5"/><path d="M9 4L10 1.5"/><path d="M5.5 6.5L5.5 8.5"/><path d="M8.5 6.5L8.5 8.5"/><path d="M5.339 3.5L5.79 3.5L5.691 3.493L5.594 3.471L5.502 3.435L5.416 3.385L5.338 3.324L5.271 3.252L5.214 3.17L5.171 3.081Z" fill="currentColor" stroke="none"/><path d="M8.661 3.5L8.21 3.5L8.309 3.493L8.406 3.471L8.498 3.435L8.584 3.385L8.662 3.324L8.729 3.252L8.786 3.17L8.829 3.081Z" fill="currentColor" stroke="none"/></g>"#,
 };
 
-pub static BOLT_SF_O_14: Icon = Icon {
-    name: "tiles-bolt-sf-14",
+pub static BOLT_SF_F_14: Icon = Icon {
+    name: "tiles-bolt-sf-filled-14",
     view: 14.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M7.472 1.735L3.345 7.562Q3.319 7.6 3.263 7.661Q2.959 8 3.593 8L5.882 8Q6.708 8 6.606 8.986L6.211 12.142Q6.125 12.833 6.528 12.265L10.655 6.438Q10.681 6.4 10.737 6.339Q11.041 6 10.407 6L8.118 6Q7.292 6 7.394 5.014L7.789 1.859Q7.875 1.167 7.472 1.735Z"/></g>"#,
+    body: r#"<defs><clipPath id="rnvledfn-c0"><path clip-rule="evenodd" d="M-4 -4H18V18H-4ZM7.067 1.442L2.939 7.271L2.937 7.273L2.936 7.274L2.935 7.276L2.933 7.279L2.93 7.283L2.926 7.287L2.922 7.292L2.917 7.298L2.911 7.304L2.905 7.311L2.899 7.319L2.883 7.336L2.813 7.422L2.741 7.535L2.682 7.681L2.658 7.873L2.706 8.088L2.827 8.264L2.97 8.373L3.105 8.434L3.229 8.468L3.348 8.487L3.468 8.497L3.587 8.5L5.869 8.5L5.958 8.505L6.011 8.514L6.044 8.524L6.06 8.533L6.066 8.538L6.072 8.544L6.081 8.559L6.093 8.59L6.106 8.642L6.115 8.718L6.116 8.816L6.108 8.938L5.715 12.085L5.702 12.211L5.696 12.334L5.7 12.461L5.726 12.609L5.815 12.81L6.057 13.009L6.37 13.025L6.571 12.937L6.69 12.845L6.778 12.755L6.858 12.66L6.933 12.558L11.061 6.729L11.063 6.727L11.064 6.726L11.065 6.724L11.067 6.721L11.07 6.717L11.074 6.713L11.078 6.708L11.083 6.702L11.089 6.696L11.095 6.689L11.101 6.681L11.117 6.664L11.187 6.578L11.259 6.465L11.318 6.319L11.342 6.127L11.294 5.912L11.173 5.736L11.03 5.627L10.895 5.566L10.771 5.532L10.652 5.513L10.532 5.503L10.413 5.5L8.131 5.5L8.042 5.495L7.989 5.486L7.956 5.476L7.94 5.467L7.934 5.462L7.928 5.456L7.919 5.441L7.907 5.41L7.894 5.358L7.885 5.282L7.884 5.184L7.892 5.062L8.285 1.915L8.298 1.789L8.304 1.666L8.3 1.539L8.274 1.391L8.185 1.19L7.943 0.991L7.63 0.975L7.429 1.063L7.31 1.155L7.222 1.245L7.142 1.34Z"/></clipPath></defs><g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M7.472 1.735L3.345 7.562Q3.319 7.6 3.263 7.661Q2.959 8 3.593 8L5.882 8Q6.708 8 6.606 8.986L6.211 12.142Q6.125 12.833 6.528 12.265L10.655 6.438Q10.681 6.4 10.737 6.339Q11.041 6 10.407 6L8.118 6Q7.292 6 7.394 5.014L7.789 1.859Q7.875 1.167 7.472 1.735Z" fill="currentColor"/></g>"#,
 };
 
 pub static PROMPT_O_14: Icon = Icon {
@@ -112,7 +115,7 @@ pub fn tint_ink(p: &Pal) -> Color {
 fn glyph_of(kind: TileKind) -> &'static Icon {
     match kind {
         TileKind::Subagent => &ANTENNA_TWIN_O_14,
-        TileKind::Script => &BOLT_SF_O_14,
+        TileKind::Script => &BOLT_SF_F_14,
         TileKind::Shell => &PROMPT_O_14,
         TileKind::Rule => &SHIELD_CHECK_O_14,
     }
@@ -158,6 +161,7 @@ pub fn slot(p: &Pal, frame: TileFrame, kind: TileKind, state: TileState, slot_h:
     let r = PIP / 2.0 + HALO;
     el().key("slot")
         .size(SIZE + 3.0, slot_h)
+        .transition(Transition::none())
         .child(el().pin(Some(0.0), Some(top), None, None).child(face(p, frame, kind, state)))
         .children(pip(p, state, reduced_motion).map(|d| {
             el().key("pip")
@@ -224,7 +228,7 @@ pub fn right_meta(
     if word.is_none() && agent.is_none() && time.is_none() {
         return None;
     }
-    let mut r = row().key("right").gap(6.0).center_y();
+    let mut r = row().key("right").gap(6.0).center_y().transition(Transition::none());
     if let Some((w, ink)) = word {
         let mut t = text(w.to_owned()).key("word").font(UI).color(ink);
         if agent.is_some() || time.is_some() {
@@ -246,7 +250,15 @@ pub fn right_meta(
 
 /// Full-width standalone event tile row (`slot` + `left` + flexible spacer + optional `right`).
 pub fn row_line(key: &'static str, row_h: f32, slot_el: El, left: El, right: Option<El>) -> El {
-    let mut r = row().key(key).h(row_h).w_full().gap(10.0).center_y().child(slot_el).child(left);
+    let mut r = row()
+        .key(key)
+        .h(row_h)
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .transition(Transition::none())
+        .child(slot_el)
+        .child(left.transition(Transition::none()));
     if let Some(right) = right {
         r = r.child(el().grow(1.0)).child(right);
     }

@@ -324,8 +324,8 @@ fn notice_tile<S: TimelineHost>(
     let frame = tiles::frame_of(s.knobs());
     let rm = s.reduced_motion();
     let rule_row = |st: TileState, left: El, right: Option<El>, said: String| {
-        let slot_el = tiles::slot(p, frame, TileKind::Rule, st, 22.0, rm);
-        tiles::row_line("notice", 22.0, slot_el, left, right).role("status").label(said)
+        let slot_el = tiles::slot(p, frame, TileKind::Rule, st, tiles::ROW_H, rm);
+        tiles::row_line("notice-tile", tiles::ROW_H, slot_el, left, right).role("status").label(said)
     };
     match &n.kind {
         NoticeKind::Agent { .. } | NoticeKind::Model { .. } => unreachable!(),
@@ -391,7 +391,7 @@ fn notice_tile<S: TimelineHost>(
             let command = script_line(s, id);
             let words = command.as_ref().map_or_else(|| full_label.clone(), |c| format!("{full_label} {c}"));
             let left = if let Some(c) = command {
-                let code_font = crate::style::TOOL_CODE;
+                let code_font = tiles::CODE_LINE;
                 let line = text(c).key("command").dir(rune::Direction::Ltr).font(code_font).color(p.text).truncate_fade();
                 crate::style::align_baseline(readable(p, line).shrink().min_w(0.0), UI, code_font)
             } else {
@@ -402,9 +402,9 @@ fn notice_tile<S: TimelineHost>(
                 };
                 text(fallback).key("label").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0)
             };
-            let slot_el = tiles::slot(p, frame, TileKind::Script, st, 22.0, rm);
+            let slot_el = tiles::slot(p, frame, TileKind::Script, st, tiles::ROW_H, rm);
             let right = tiles::right_meta(p, word, None, None);
-            tiles::row_line("notice", 22.0, slot_el, left, right).role("status").label(words)
+            tiles::row_line("notice-tile", tiles::ROW_H, slot_el, left, right).role("status").label(words)
         }
         NoticeKind::Job { description: t, script: None, required, .. } => {
             let (st, word, ink) = if *required {
@@ -447,7 +447,7 @@ fn notice_classic<S: TimelineHost>(
     // its words stay its name.
     let line = |m: crate::activity::event_row::Mark, words: &str, kids: Vec<El>| {
         // `min-h-4` (`timeline-next/row.tsx:1098`, `opencode#67760`): 16 pt line height with 0 overhang.
-        row().key("notice").w_full().gap(8.0).center_y().min_h(16.0).role("status").label(words.to_owned())
+        row().key("notice").w_full().gap(8.0).center_y().min_h(16.0).transition(rune::Transition::none()).role("status").label(words.to_owned())
             .child(crate::activity::event_row::mark(p, m, words)).children(kids)
     };
     use crate::activity::event_row::Mark;
@@ -509,7 +509,7 @@ fn notice_classic<S: TimelineHost>(
             // The label keeps its width; a long command gives way, cut by its fade.
             let mut kids = vec![text(label).key("label").font(UI_MED).color(ink)];
             if let Some(c) = command {
-                let code_font = crate::style::TOOL_CODE;
+                let code_font = crate::activity::tiles::CODE_LINE;
                 let c = text(c).key("command").dir(rune::Direction::Ltr).font(code_font).color(p.text).truncate_fade();
                 kids.push(crate::style::align_baseline(readable(p, c).shrink().min_w(0.0), UI_MED, code_font));
             }
