@@ -142,9 +142,10 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
             .build();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let connector = net_trust::connector_for(&config);
             ureq::Agent::with_parts(
                 config,
-                ureq::unversioned::transport::DefaultConnector::default(),
+                connector,
                 PublicOnlyResolver(ureq::unversioned::resolver::DefaultResolver::default()),
             )
         }

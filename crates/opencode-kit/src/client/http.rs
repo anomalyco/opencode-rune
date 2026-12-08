@@ -67,7 +67,7 @@ pub(crate) fn loopback(base: &str) -> bool {
 pub(crate) fn agent_for(base: &str) -> ureq::Agent {
     let config = net_trust::agent_config_for(base).http_status_as_error(false).max_redirects(0).max_idle_age(IDLE_REUSE);
     let config = if loopback(base) { config.proxy(None) } else { config };
-    config.build().into()
+    net_trust::build_agent(config.build())
 }
 
 impl Server {

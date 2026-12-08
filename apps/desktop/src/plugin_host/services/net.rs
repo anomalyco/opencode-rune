@@ -490,7 +490,7 @@ fn send(
     }
     .timeout_global(Some(timeout))
     .http_status_as_error(false);
-    let agent: ureq::Agent = config.build().into();
+    let agent = net_trust::build_agent(config.build());
     let method = r.method.map_or("GET", |m| m.as_str());
     let mut req = ureq::http::Request::builder().method(method).uri(r.url.as_str());
     for (k, v) in r.headers.iter().flatten() {
