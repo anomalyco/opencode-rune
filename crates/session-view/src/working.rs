@@ -476,8 +476,15 @@ fn step_steady<S: TimelineHost>(s: &mut S, clock: f64) -> bool {
     let sr: &S = s;
     let live = sr.active_session_id().filter(|id| sr.is_session_live(id));
     let seen = live.and_then(|id| crate::run_state::derive_raw(sr, id).activity().map(|a| (id, a)));
-    let separate = sr.timeline_detail().placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
-    let Some(next) = sr.working_state().steady.step(seen, clock, Timing::of(sr.knobs()), separate) else { return false };
+    let detail = sr.timeline_detail();
+    let placement = detail.placement(crate::detail::Category::Thinking);
+    let separate = placement == crate::detail::Placement::Separate;
+    // The heading only shows where thoughts group into the status line (`tail::turn_tail`).
+    let heading = seen.filter(|(_, a)| *a == LiveActivity::Thinking && placement == crate::detail::Placement::Grouped).and_then(|(id, _)| {
+        let revert = sr.session_revert(id);
+        sr.with_transcript(id, |t| live_thoughts(&t.messages[..t.visible_len(revert)], &detail).and_then(|lt| lt.heading)).flatten()
+    });
+    let Some(next) = sr.working_state().steady.step(seen, heading, clock, Timing::of(sr.knobs()), separate) else { return false };
     s.working_state_mut().steady = next;
     true
 }

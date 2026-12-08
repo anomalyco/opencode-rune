@@ -280,7 +280,12 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         .as_ref()
         .filter(|_| !thought_open)
         .and_then(|lt| lt.heading.as_ref())
-        .map(|h| (format!("status-thought-{session}"), h.clone()));
+        .map(|h| (format!("status-thought-{session}"), h.clone()))
+        // Thinking held by the status line's dwell after its thought ended keeps that heading.
+        .or_else(|| {
+            let held = s.working_state().steady.heading(session).filter(|_| is_thinking && live_thought.is_none());
+            held.map(|h| (format!("status-thought-{session}"), h.to_owned()))
+        });
     let thought_hold = format!("{row_key}/lane");
     // Collapse-only fallback for `sweeps_end`: skip walking reasoning text while shut or closing.
     let thought_hint = live_thought.as_ref().filter(|_| thought_open).map_or(0.0, |lt| crate::style::thought_height_hint(&lt.parts));

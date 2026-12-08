@@ -25,6 +25,9 @@ struct Track {
     since: f64,
     /// The activity the run reads as now, and since when, while it waits to show.
     next: Option<(LiveActivity, f64)>,
+    /// The heading of the thought a shown Thinking is about, kept while the dwell holds Thinking
+    /// after the thought ended, so a short titled thought reads "Thinking <heading>" throughout.
+    heading: Option<String>,
 }
 
 /// How long a new activity waits, and how long a shown one stays, in seconds.
@@ -59,27 +62,39 @@ impl Steady {
     }
 
     /// The line after seeing the active session's run read as `seen` at `now` (`None`: no live
-    /// run), or `None` when nothing changes. `separate`: thoughts stand apart as their own row.
-    pub fn step(&self, seen: Option<(&str, LiveActivity)>, now: f64, timing: Timing, separate: bool) -> Option<Steady> {
+    /// run), with `heading` the heading of the thought it ends in, or `None` when nothing
+    /// changes. `separate`: thoughts stand apart as their own row.
+    pub fn step(&self, seen: Option<(&str, LiveActivity)>, heading: Option<String>, now: f64, timing: Timing, separate: bool) -> Option<Steady> {
         let Some((session, raw)) = seen else { return self.0.is_some().then(Steady::default) };
-        let fresh = |shown| Some(Steady(Some(Track { session: session.to_owned(), shown, since: now, next: None })));
-        let Some(t) = self.0.as_ref().filter(|t| t.session == session) else { return fresh(raw) };
-        if same(t.shown, raw) {
-            let next = Track { shown: raw, next: None, ..t.clone() };
-            return (next != *t).then_some(Steady(Some(next)));
-        }
-        if urgent(raw, separate) || urgent(t.shown, separate) {
-            return fresh(raw);
-        }
-        let first = match t.next {
-            Some((n, at)) if same(n, raw) => at,
-            _ => now,
+        let old = self.0.as_ref().filter(|t| t.session == session);
+        let fresh = |shown| Track { session: session.to_owned(), shown, since: now, next: None, heading: None };
+        let mut next = match old {
+            None => fresh(raw),
+            Some(t) if same(t.shown, raw) => Track { shown: raw, next: None, ..t.clone() },
+            Some(t) if urgent(raw, separate) || urgent(t.shown, separate) => fresh(raw),
+            Some(t) => {
+                let first = match t.next {
+                    Some((n, at)) if same(n, raw) => at,
+                    _ => now,
+                };
+                if now + 1e-6 >= due(t.since, first, timing) { fresh(raw) } else { Track { next: Some((raw, first)), ..t.clone() } }
+            }
         };
-        if now + 1e-6 >= due(t.since, first, timing) {
-            return fresh(raw);
+        // Thinking keeps the latest heading its thought had; anything else shows none.
+        if next.shown != LiveActivity::Thinking {
+            next.heading = None;
+        } else if raw == LiveActivity::Thinking && heading.is_some() {
+            next.heading = heading;
+        } else if next.heading.is_none() {
+            next.heading = old.filter(|t| t.shown == LiveActivity::Thinking).and_then(|t| t.heading.clone());
         }
-        let next = Track { next: Some((raw, first)), ..t.clone() };
-        (next != *t).then_some(Steady(Some(next)))
+        (old != Some(&next)).then(|| Steady(Some(next)))
+    }
+
+    /// The heading a shown Thinking keeps for `session`, while its thought has ended and the
+    /// dwell still holds it.
+    pub fn heading(&self, session: &str) -> Option<&str> {
+        self.0.as_ref().filter(|t| t.session == session && t.shown == LiveActivity::Thinking).and_then(|t| t.heading.as_deref())
     }
 
     /// When the activity waiting to show may, on the app clock.
