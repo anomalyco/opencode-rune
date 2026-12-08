@@ -129,7 +129,8 @@ impl EngineManager {
             Some(TransportEffect::ReadBackTabs) => {
                 for (&tab_id, t) in &self.tabs {
                     let Some(ring) = &t.frames else { continue };
-                    self.run_frames(tab_id, ring.lock().unwrap().step(Event::ReadBack));
+                    let effects = ring.lock().unwrap().step(Event::ReadBack);
+                    self.run_frames(tab_id, effects);
                 }
             }
             Some(TransportEffect::ReopenTabs) => {
