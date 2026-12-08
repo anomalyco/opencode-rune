@@ -1,13 +1,19 @@
 //! Per-folder `rune` client MCP lifecycle, multi-window connection sharing, and session routing.
 //!
-//! OpenCode (Rune) attaches one WebSocket per open folder (`name=rune`) on the connected server.
-//! Multiple windows open on the same folder share one [`ClientMcp`] connection through
-//! [`RuneMcpHub`], and every incoming `tools/call` is routed by `_meta["ai.opencode/sessionID"]`
-//! (and its parent chain) to the window and session tab showing it.
+//! OpenCode (Rune) attaches one WebSocket per folder that has the active routed session/draft or
+//! an actively busy open tab on the connected server (`name=rune`). Unopened sidebar projects and
+//! idle background tabs are intentionally excluded because holding a client MCP WebSocket for a
+//! directory boots its server location (plugins, file watchers, and configured stdio MCP servers)
+//! and its reconnect loop re-boots evicted idle locations. Multiple windows open on the same
+//! folder share one [`ClientMcp`] connection through [`RuneMcpHub`], and every incoming
+//! `tools/call` is routed by `_meta["ai.opencode/sessionID"]` (and its parent chain) to the
+//! window and session tab showing it.
 
+mod parents;
 pub mod tools;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +26,7 @@ use opencode_kit::client_mcp::{
     ClientMcp, ClientMcpOptions, McpCall, McpResult, RECONNECT_MAX, RECONNECT_MIN,
     UNSUPPORTED_RETRY,
 };
-use opencode_kit::model::{Project, SessionInfo};
+use opencode_kit::model::SessionInfo;
 use opencode_kit::path;
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
@@ -40,12 +46,20 @@ pub fn is_browser_tool(name: &str) -> bool {
     name.starts_with("browser_")
 }
 
-/// Announces whether `window_id` currently suppresses local `browser_*` tools on `server`
-/// (because `experimental.browser` v4 is attached or in sticky transient reconnect), updating
-/// `ClientMcp::set_tools` (`notifications/tools/list_changed`) in place without affecting other
-/// windows attached to the same endpoint.
-pub fn set_browser_rpc_attached(window_id: u64, server: &Server, suppressed: Option<bool>) {
-    global_hub().set_browser_rpc_attached(window_id, server, suppressed);
+/// Updates the set of session IDs on `server` for which `window_id` currently suppresses legacy
+/// local `browser_*` MCP calls (because those sessions are attached to `experimental.browser` v4
+/// or in short transient reconnect).
+///
+/// Local servers keep `browser_*` listed in `tools/list` so unattached sessions (unopened tabs,
+/// subagents, or sessions whose attach failed) can fall back to legacy tools, while attached
+/// sessions are refused per session at call time. Remote servers still drop `browser_*` from
+/// `tools/list` and refuse every call unconditionally.
+pub fn set_browser_rpc_attached_sessions(
+    window_id: u64,
+    server: &Server,
+    sessions: BTreeSet<String>,
+) {
+    global_hub().set_browser_rpc_attached_sessions(window_id, server, sessions);
 }
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -62,6 +76,17 @@ fn clean_dir(raw: &str) -> String {
     path::trim(raw.trim()).to_owned()
 }
 
+/// Normalized deduplication key for a folder path: on Windows drive/UNC paths, normalizes
+/// separators and folds case so tabs referencing the same folder with different casing
+/// share one `ClientMcp` WebSocket instead of booting duplicate server locations.
+fn folder_key(dir: &str) -> String {
+    if path::windows(dir) {
+        dir.replace('\\', "/").to_lowercase()
+    } else {
+        dir.to_owned()
+    }
+}
+
 /// Borrowed view of the active window route for MCP folder attachment and routing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum McpRoute<'a> {
@@ -76,6 +101,8 @@ pub struct McpTab<'a> {
     pub id: &'a str,
     pub directory: &'a str,
     pub server: &'a ServerKey,
+    /// True while this tab's session family is actively running, queued, or awaiting permission.
+    pub busy: bool,
 }
 
 /// Object-safe host boundary for per-window `rune` client MCP registration, polling, and tool dispatch.
@@ -92,9 +119,6 @@ pub trait RuneMcpHost: opencode_kernel::AppEnv {
 
     fn route(&self) -> McpRoute<'_>;
     fn draft_dir(&self) -> &str;
-    fn used_project_ids(&self) -> &[String];
-    fn projects(&self) -> &[Project];
-    fn used_projects(&self) -> Vec<&Project>;
     fn tab_count(&self) -> usize;
     fn tab_at(&self, index: usize) -> Option<McpTab<'_>>;
     fn sessions(&self) -> &[SessionInfo];
@@ -125,11 +149,12 @@ struct WindowEntry {
     /// The server as the window's runtime names it (its tabs' `server`).
     runtime: ServerKey,
     server: Option<Server>,
-    folders: BTreeSet<String>,
+    /// Maps normalized [`folder_key`] to the cleaned directory path sent to the server.
+    folders: BTreeMap<String, String>,
     routed_exact: Option<String>,
     routed_root: Option<String>,
     open_roots: HashSet<String>,
-    known_parents: HashMap<String, Option<String>>,
+    known_parents: parents::KnownParents,
     tx: Sender<RoutedCall>,
     waker: Waker,
 }
@@ -140,11 +165,9 @@ struct HubInner {
     /// Open connections and whether `browser_*` tools were suppressed in the last pushed catalog.
     connections: HashMap<FolderKey, (ClientMcp, bool)>,
     routers: HashMap<EndpointKey, Sender<McpCall>>,
-    /// `(window_id, EndpointKey)` pairs actively suppressing legacy `browser_*` tools.
-    browser_rpc_attached: HashSet<(u64, EndpointKey)>,
-    /// `(window_id, EndpointKey)` pairs where `experimental.browser` was explicitly proven
-    /// `Unsupported` or `Unavailable` (legacy `browser_*` fails closed until present here).
-    legacy_browser_allowed: HashSet<(u64, EndpointKey)>,
+    /// Per `(window_id, EndpointKey)` set of session IDs actively suppressing legacy `browser_*`
+    /// calls because `experimental.browser` v4 is attached (or in short transient reconnect).
+    browser_rpc_attached: HashMap<(u64, EndpointKey), BTreeSet<String>>,
     /// The plugin tools generation the open connections listed (`tools::generation`).
     tools_generation: u64,
     reconnect_min: Duration,
@@ -168,8 +191,7 @@ impl RuneMcpHub {
                 windows: HashMap::new(),
                 connections: HashMap::new(),
                 routers: HashMap::new(),
-                browser_rpc_attached: HashSet::new(),
-                legacy_browser_allowed: HashSet::new(),
+                browser_rpc_attached: HashMap::new(),
                 tools_generation: tools::generation(),
                 reconnect_min,
                 reconnect_max,
@@ -178,39 +200,24 @@ impl RuneMcpHub {
         })
     }
 
-    /// Updates `(window_id, server)` suppression vote: `Some(true)` suppresses legacy `browser_*`,
-    /// `Some(false)` marks `server` proven `Unsupported`/`Unavailable`, and `None` clears the
-    /// window's vote (reverting to fail-closed if no other window proved legacy fallback).
-    pub fn set_browser_rpc_attached(self: &Arc<Self>, window_id: u64, server: &Server, suppressed: Option<bool>) {
+    /// Updates `(window_id, server)`'s per-session `experimental.browser` v4 suppression set.
+    /// An empty set clears the window's entry for `server`.
+    pub fn set_browser_rpc_attached_sessions(
+        self: &Arc<Self>,
+        window_id: u64,
+        server: &Server,
+        sessions: BTreeSet<String>,
+    ) {
         let ep = server.endpoint_key();
-        let to_drop = {
-            let mut inner = lock(&self.inner);
-            let changed = match suppressed {
-                Some(true) => {
-                    let a = inner.browser_rpc_attached.insert((window_id, ep.clone()));
-                    let b = inner.legacy_browser_allowed.remove(&(window_id, ep));
-                    a || b
-                }
-                Some(false) => {
-                    let a = inner.browser_rpc_attached.remove(&(window_id, ep.clone()));
-                    let b = inner.legacy_browser_allowed.insert((window_id, ep));
-                    a || b
-                }
-                None => {
-                    let a = inner.browser_rpc_attached.remove(&(window_id, ep.clone()));
-                    let b = inner.legacy_browser_allowed.remove(&(window_id, ep));
-                    a || b
-                }
-            };
-            if !changed {
-                return;
-            }
-            Self::reconcile_locked(self, &mut inner)
-        };
-        close_later(to_drop);
+        let mut inner = lock(&self.inner);
+        if sessions.is_empty() {
+            inner.browser_rpc_attached.remove(&(window_id, ep));
+        } else {
+            inner.browser_rpc_attached.insert((window_id, ep), sessions);
+        }
     }
 
-    fn browser_tools_refusal(&self, server: &Server) -> Option<&'static str> {
+    fn browser_tools_refusal(&self, server: &Server, session_id: Option<&str>) -> Option<&'static str> {
         if !server.is_local() {
             return Some(REMOTE_BROWSER_MCP_ERROR);
         }
@@ -223,53 +230,76 @@ impl RuneMcpHub {
         if any_remote {
             return Some(REMOTE_BROWSER_MCP_ERROR);
         }
-        let suppressed = inner.browser_rpc_attached.iter().any(|(_, k)| *k == ep)
-            || !inner.legacy_browser_allowed.iter().any(|(_, k)| *k == ep);
-        suppressed.then_some(RPC_ATTACHED_BROWSER_MCP_ERROR)
+        let sid = session_id.filter(|s| !s.is_empty())?;
+        let attached = inner
+            .browser_rpc_attached
+            .iter()
+            .any(|((_, k), sessions)| *k == ep && sessions.contains(sid));
+        attached.then_some(RPC_ATTACHED_BROWSER_MCP_ERROR)
     }
 
     /// The window shows `entry`'s server now. Its entries for the other servers it still has tabs on
     /// (`keep`) stay, routing nothing, so a tab switch between servers keeps every server's
     /// connections open (Desktop's TUI holds its one connection until what it serves changes); an
     /// entry for a server the window no longer has tabs on goes, and its connections with it.
-    fn update_window(self: &Arc<Self>, window_id: u64, entry: WindowEntry, keep: &HashSet<ServerKey>) {
-        let to_drop = {
+    fn update_window(self: &Arc<Self>, window_id: u64, entry: WindowEntry, keep: &HashSet<ServerKey>, retired: Vec<parents::ParentsMap>) {
+        let (to_drop, old_entry, dropped) = {
             let mut inner = lock(&self.inner);
-            let Some(key) = entry.server.as_ref().map(Server::endpoint_key) else { return };
-            inner.windows.retain(|(w, _), win| *w != window_id || keep.contains(&win.runtime));
+            let Some(key) = entry.server.as_ref().map(Server::endpoint_key) else {
+                drop(inner);
+                return close_later(Vec::new(), [entry], retired);
+            };
+            let dropped = take_windows(&mut inner.windows, |w, win| w == window_id && !keep.contains(&win.runtime));
             for win in inner.windows.iter_mut().filter_map(|((w, k), win)| (*w == window_id && *k != key).then_some(win)) {
                 win.routed_exact = None;
                 win.routed_root = None;
                 win.open_roots.clear();
             }
-            inner.windows.insert((window_id, key), entry);
-            Self::reconcile_locked(self, &mut inner)
+            let needs_reconcile = !dropped.is_empty()
+                || inner.tools_generation != tools::generation()
+                || inner.windows.get(&(window_id, key.clone())).is_none_or(|prev| {
+                    prev.runtime.is_sidecar() != entry.runtime.is_sidecar()
+                        || prev.server.as_ref().map(Server::is_local) != entry.server.as_ref().map(Server::is_local)
+                        || prev.folders != entry.folders
+                });
+            let old_entry = inner.windows.insert((window_id, key), entry);
+            let to_drop = if needs_reconcile { Self::reconcile_locked(self, &mut inner) } else { Vec::new() };
+            (to_drop, old_entry, dropped)
         };
-        close_later(to_drop);
+        close_later(to_drop, old_entry.into_iter().chain(dropped), retired);
     }
 
-    fn remove_window(self: &Arc<Self>, window_id: u64) {
-        let to_drop = {
+    fn update_parents(&self, window_id: u64, endpoint: &EndpointKey, next: parents::KnownParents, mut retired: Vec<parents::ParentsMap>) -> bool {
+        let old = {
             let mut inner = lock(&self.inner);
-            let before_w = inner.windows.len();
-            let before_s = inner.browser_rpc_attached.len();
-            let before_l = inner.legacy_browser_allowed.len();
-            inner.windows.retain(|(w, _), _| *w != window_id);
-            inner.browser_rpc_attached.retain(|(w, _)| *w != window_id);
-            inner.legacy_browser_allowed.retain(|(w, _)| *w != window_id);
-            if inner.windows.len() == before_w
-                && inner.browser_rpc_attached.len() == before_s
-                && inner.legacy_browser_allowed.len() == before_l
-            {
-                return;
-            }
-            Self::reconcile_locked(self, &mut inner)
+            let Some(win) = inner.windows.get_mut(&(window_id, endpoint.clone())) else {
+                drop(inner);
+                close_later(Vec::new(), std::iter::empty(), retired);
+                return false;
+            };
+            std::mem::replace(&mut win.known_parents, next)
         };
-        close_later(to_drop);
+        parents::collect_retirable(old, &mut retired);
+        close_later(Vec::new(), std::iter::empty(), retired);
+        true
+    }
+
+    fn remove_window(self: &Arc<Self>, window_id: u64, retired: Vec<parents::ParentsMap>) {
+        let (to_drop, dropped) = {
+            let mut inner = lock(&self.inner);
+            inner.browser_rpc_attached.retain(|(w, _), _| *w != window_id);
+            let dropped = take_windows(&mut inner.windows, |w, _| w == window_id);
+            if dropped.is_empty() {
+                drop(inner);
+                return close_later(Vec::new(), dropped, retired);
+            }
+            (Self::reconcile_locked(self, &mut inner), dropped)
+        };
+        close_later(to_drop, dropped, retired);
     }
 
     fn reconcile_locked(hub: &Arc<Self>, inner: &mut HubInner) -> Vec<ClientMcp> {
-        let mut wanted: HashMap<FolderKey, Server> = HashMap::new();
+        let mut wanted: HashMap<FolderKey, (Server, String)> = HashMap::new();
         let mut remote_endpoints: HashSet<EndpointKey> = HashSet::new();
         for win in inner.windows.values() {
             let Some(srv) = &win.server else { continue };
@@ -277,9 +307,11 @@ impl RuneMcpHub {
             if !win.runtime.is_sidecar() || !srv.is_local() {
                 remote_endpoints.insert(ep.clone());
             }
-            for dir in &win.folders {
+            for (norm_key, dir) in &win.folders {
                 if !dir.is_empty() {
-                    wanted.entry((ep.clone(), dir.clone())).or_insert_with(|| srv.clone());
+                    wanted
+                        .entry((ep.clone(), norm_key.clone()))
+                        .or_insert_with(|| (srv.clone(), dir.clone()));
                 }
             }
         }
@@ -287,17 +319,12 @@ impl RuneMcpHub {
         let mut removed = Vec::new();
         let generation = tools::generation();
         let retool = std::mem::replace(&mut inner.tools_generation, generation) != generation;
-        let all_tools = tools::catalog();
-        let filtered_tools: Vec<_> = all_tools
-            .iter()
-            .filter(|t| !is_browser_tool(&t.name))
-            .cloned()
-            .collect();
-        let suppress_for = |ep: &EndpointKey| -> bool {
-            remote_endpoints.contains(ep)
-                || inner.browser_rpc_attached.iter().any(|(_, k)| k == ep)
-                || !inner.legacy_browser_allowed.iter().any(|(_, k)| k == ep)
-        };
+        let mut catalog = tools::LazyCatalog::default();
+        // Drop legacy `browser_*` from `tools/list` on remote servers (security boundary: no local
+        // network access without tunnel confinement). Keep them listed on local servers so
+        // unattached sessions (unopened tabs, subagents, failed attaches) can fall back to them,
+        // while attached sessions are refused per session at call time.
+        let suppress_for = |ep: &EndpointKey| -> bool { remote_endpoints.contains(ep) };
 
         // OpenCode's attached MCP client refreshes on `notifications/tools/list_changed`
         // (`packages/core/src/mcp/index.ts` `attach`), so open connections announce the new list
@@ -310,12 +337,7 @@ impl RuneMcpHub {
             }
             let want_suppressed = suppress_for(&k.0);
             if retool || *was_suppressed != want_suppressed {
-                let next_tools = if want_suppressed {
-                    filtered_tools.clone()
-                } else {
-                    all_tools.clone()
-                };
-                if conn.set_tools(next_tools) {
+                if conn.set_tools(catalog.get(want_suppressed)) {
                     *was_suppressed = want_suppressed;
                 } else {
                     stale.push(k.clone());
@@ -332,7 +354,7 @@ impl RuneMcpHub {
             .routers
             .retain(|srv_key, _| wanted.keys().any(|(ep, _)| ep == srv_key));
 
-        for (key, srv) in wanted {
+        for (key, (srv, dir)) in wanted {
             if inner.connections.contains_key(&key) {
                 continue;
             }
@@ -352,9 +374,7 @@ impl RuneMcpHub {
             };
 
             let suppress = suppress_for(&key.0);
-            let dir = key.1.clone();
-            let catalog = if suppress { filtered_tools.clone() } else { all_tools.clone() };
-            let mut opts = ClientMcpOptions::new(MCP_NAME, dir, catalog).with_instructions(MCP_INSTRUCTIONS);
+            let mut opts = ClientMcpOptions::new(MCP_NAME, dir, catalog.get(suppress)).with_instructions(MCP_INSTRUCTIONS);
             opts.reconnect_min = inner.reconnect_min;
             opts.reconnect_max = inner.reconnect_max;
             opts.unsupported_retry = inner.unsupported_retry;
@@ -391,9 +411,10 @@ fn route(weak_hub: &Weak<RuneMcpHub>, server: &Server, parent_cache: &mut HashMa
         return ControlFlow::Break(());
     };
     // Hard enforcement at execution time (not merely hiding from `tools/list`): refuse `browser_*`
-    // and raw `browser_cdp` on remote servers and on servers attached via `experimental.browser` v4.
+    // and raw `browser_cdp` unconditionally on remote servers, and per session on local servers
+    // when that session is attached via `experimental.browser` v4.
     if is_browser_tool(&call.name)
-        && let Some(reason) = hub.browser_tools_refusal(server)
+        && let Some(reason) = hub.browser_tools_refusal(server, call.session_id.as_deref())
     {
         call.respond(McpResult::error(reason));
         return ControlFlow::Continue(());
@@ -413,7 +434,7 @@ fn route(weak_hub: &Weak<RuneMcpHub>, server: &Server, parent_cache: &mut HashMa
     // Subagent sessions may call a `rune` tool milliseconds before their `SessionInfo` arrives on
     // SSE. Walk `/api/session/<id>` off-thread to discover ancestors if any window has open tabs.
     if should_probe_ancestors(&hub, server, &sid, parent_cache) {
-        fetch_parent_chain(server, &sid, parent_cache);
+        parents::fetch_chain(server, &sid, parent_cache);
         if let Some((tx, waker, target_session)) = match_window(&hub, server, &sid, parent_cache) {
             if tx.send(RoutedCall { target_session, call }).is_ok() {
                 waker();
@@ -441,13 +462,13 @@ fn match_window(
     }
     for win in inner.windows.values() {
         if win.server.as_ref().is_some_and(|s| s.same_target(server)) {
-            for (k, v) in &win.known_parents {
-                merged_parents.insert(k.as_str(), v.as_deref());
-            }
+            win.known_parents.for_each(|k, v| {
+                merged_parents.insert(k, v);
+            });
         }
     }
 
-    let root = resolve_root(sid, &merged_parents);
+    let root = parents::resolve_root(sid, &merged_parents);
     let mut best: Option<(u8, u64, Sender<RoutedCall>, Waker, String)> = None;
 
     for (&(wid, _), win) in &inner.windows {
@@ -471,7 +492,7 @@ fn match_window(
         let target = if win.routed_exact.as_deref() == Some(sid) || win.open_roots.contains(sid) {
             sid.to_owned()
         } else if let Some(routed) = &win.routed_exact
-            && resolve_root(routed, &merged_parents) == root
+            && parents::resolve_root(routed, &merged_parents) == root
         {
             routed.clone()
         } else {
@@ -489,69 +510,18 @@ fn match_window(
     best.map(|(_, _, tx, waker, target)| (tx, waker, target))
 }
 
-fn resolve_root<'a>(sid: &'a str, parents: &HashMap<&'a str, Option<&'a str>>) -> &'a str {
-    let mut cur = sid;
-    for _ in 0..32 {
-        match parents.get(cur).copied().flatten() {
-            Some(p) if !p.is_empty() && p != cur => cur = p,
-            _ => break,
-        }
-    }
-    cur
-}
-
-fn should_probe_ancestors(
-    hub: &RuneMcpHub,
-    server: &Server,
-    sid: &str,
-    cache: &HashMap<(String, String), Option<String>>,
-) -> bool {
+fn should_probe_ancestors(hub: &RuneMcpHub, server: &Server, sid: &str, cache: &HashMap<(String, String), Option<String>>) -> bool {
     if cache.contains_key(&(server.base.clone(), sid.to_owned())) {
         return false;
     }
     let inner = lock(&hub.inner);
     let mut has_open = false;
     for win in inner.windows.values() {
-        if !win.server.as_ref().is_some_and(|s| s.same_target(server)) {
-            continue;
-        }
-        if win.known_parents.contains_key(sid) {
-            return false;
-        }
-        if !win.open_roots.is_empty() {
-            has_open = true;
-        }
+        if !win.server.as_ref().is_some_and(|s| s.same_target(server)) { continue; }
+        if win.known_parents.contains_key(sid) { return false; }
+        if !win.open_roots.is_empty() { has_open = true; }
     }
     has_open
-}
-
-fn fetch_parent_chain(server: &Server, sid: &str, cache: &mut HashMap<(String, String), Option<String>>) {
-    if cache.len() > 512 {
-        cache.clear();
-    }
-    let mut cur = sid.to_owned();
-    for _ in 0..8 {
-        let key = (server.base.clone(), cur.clone());
-        if let Some(cached) = cache.get(&key) {
-            match cached {
-                Some(next) => {
-                    cur = next.clone();
-                    continue;
-                }
-                None => break,
-            }
-        }
-        let Ok(v) = server.get_timeout(&format!("/api/session/{cur}"), Duration::from_millis(750)) else {
-            break;
-        };
-        let data = v.get("data").unwrap_or(&v);
-        let parent = data["parentID"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        cache.insert(key, parent.clone());
-        match parent {
-            Some(next) if next != cur => cur = next,
-            _ => break,
-        }
-    }
 }
 
 /// Per-window client MCP state stored on the window host.
@@ -561,21 +531,20 @@ pub struct WindowMcp {
     waker: Waker,
     tx: Sender<RoutedCall>,
     rx: Receiver<RoutedCall>,
-    registration: Registration,
+    /// Internal sync state in interior-mutable cells so poll skips no-op `Tracked` slot bumps.
+    registration: Cell<Registration>,
+    parents: RefCell<parents::ParentsCache>,
     force_enabled: bool,
 }
 
 impl WindowMcp {
-    pub fn window_id(&self) -> u64 {
-        self.window_id
-    }
-
-    pub fn force_enabled(&self) -> bool {
-        self.force_enabled
-    }
-
-    pub fn set_force_enabled(&mut self, enabled: bool) {
-        self.force_enabled = enabled;
+    pub fn window_id(&self) -> u64 { self.window_id }
+    pub fn force_enabled(&self) -> bool { self.force_enabled }
+    pub fn set_force_enabled(&mut self, enabled: bool) { self.force_enabled = enabled; }
+    fn remove_from_hub(&self) {
+        let mut retired = Vec::new();
+        self.parents.borrow_mut().clear(&mut retired);
+        self.hub.remove_window(self.window_id, retired);
     }
 }
 
@@ -588,30 +557,34 @@ impl Default for WindowMcp {
             waker: Arc::new(|| {}),
             tx,
             rx,
-            registration: Registration::Absent,
+            registration: Cell::new(Registration::Absent),
+            parents: RefCell::new(parents::ParentsCache::default()),
             force_enabled: false,
         }
     }
 }
 
 impl Drop for WindowMcp {
-    fn drop(&mut self) {
-        self.hub.remove_window(self.window_id);
-    }
+    fn drop(&mut self) { self.remove_from_hub(); }
 }
 
-#[derive(Default)]
-enum Registration { #[default] Absent, Published(u64) }
+/// Explicit window-registration sync state machine (`Absent <-> Published`).
+#[derive(Clone, Copy, Default)]
+enum Registration { #[default] Absent, Published { routing: u64, sessions: (u32, u64) } }
 
-enum Publish { Keep, Remove, Update }
+enum Publish { Keep, CheckParents, Remove, Update }
 
 impl Registration {
-    fn step(&mut self, stamp: Option<u64>) -> Publish {
-        match (&*self, stamp) {
+    fn step(&mut self, next: Option<(u64, (u32, u64))>) -> Publish {
+        match (*self, next) {
             (Self::Absent, None) => Publish::Keep,
-            (Self::Published(was), Some(now)) if *was == now => Publish::Keep,
+            (Self::Published { routing: wr, sessions: ws }, Some((nr, ns))) if wr == nr && ws == ns => Publish::Keep,
+            (Self::Published { routing: wr, .. }, Some((nr, ns))) if wr == nr => {
+                *self = Self::Published { routing: nr, sessions: ns };
+                Publish::CheckParents
+            }
             (_, None) => { *self = Self::Absent; Publish::Remove }
-            (_, Some(now)) => { *self = Self::Published(now); Publish::Update }
+            (_, Some((routing, sessions))) => { *self = Self::Published { routing, sessions }; Publish::Update }
         }
     }
 }
@@ -623,23 +596,24 @@ pub fn setup_rune_mcp(host: &mut dyn RuneMcpHost, waker: Waker) {
 }
 
 pub fn close_rune_mcp(host: &mut dyn RuneMcpHost) {
-    let mcp = host.rune_mcp_mut();
-    mcp.hub.remove_window(mcp.window_id);
-    mcp.registration = Registration::Absent;
+    let mcp = host.rune_mcp();
+    mcp.remove_from_hub();
+    mcp.registration.set(Registration::Absent);
 }
 
 pub fn poll(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
     sync_window(host);
+    poll_calls_only(host, tx)
+}
+
+/// Drains incoming routed MCP calls and expires timed-out plugin calls without re-running `sync_window`.
+pub fn poll_calls_only(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
     let mut changed = false;
-    loop {
-        let Ok(routed) = host.rune_mcp().rx.try_recv() else { break };
+    while let Ok(routed) = host.rune_mcp().rx.try_recv() {
         tools::execute(host, &routed.target_session, routed.call, tx);
         changed = true;
     }
-    if host.expire_plugin_calls(tx) {
-        changed = true;
-    }
-    changed
+    changed | host.expire_plugin_calls(tx)
 }
 
 fn mcp_active(host: &dyn RuneMcpHost) -> Option<&Server> {
@@ -657,74 +631,95 @@ fn mcp_active(host: &dyn RuneMcpHost) -> Option<&Server> {
     allow_send.then_some(server)
 }
 
-fn sync_stamp(host: &dyn RuneMcpHost, server: &Server) -> u64 {
+fn routing_stamp(host: &dyn RuneMcpHost, server: &Server) -> u64 {
     let mut h = DefaultHasher::new();
-    server.endpoint_key().hash(&mut h);
-    tools::generation().hash(&mut h);
-    host.route().hash(&mut h);
-    host.draft_dir().hash(&mut h);
-    host.used_project_ids().hash(&mut h);
-    let projects = host.projects();
-    projects.len().hash(&mut h);
-    for p in projects {
-        p.id.hash(&mut h);
-        p.directory.hash(&mut h);
+    let active = host.active_server();
+    (server.endpoint_key(), server.is_local(), active, tools::generation()).hash(&mut h);
+    let route = host.route();
+    route.hash(&mut h);
+    match route {
+        McpRoute::Draft(_) => host.draft_dir().hash(&mut h),
+        McpRoute::Session { server: route_srv, id: sid } if route_srv == active => {
+            (host.session(sid).map(|i| i.directory.as_str()), host.root_of(sid)).hash(&mut h);
+        }
+        McpRoute::Session { .. } | McpRoute::Home => {}
     }
     let tab_count = host.tab_count();
     tab_count.hash(&mut h);
     for i in 0..tab_count {
         if let Some(t) = host.tab_at(i) {
-            t.id.hash(&mut h);
-            t.directory.hash(&mut h);
+            (t.id, t.directory, t.server, t.busy).hash(&mut h);
+            if t.server == active && t.busy {
+                host.session(t.id).map(|i| i.directory.as_str()).hash(&mut h);
+            }
         }
     }
-    host.sessions_version().hash(&mut h);
     h.finish()
 }
 
-fn sync_window(host: &mut dyn RuneMcpHost) {
-    let active_srv = mcp_active(host).cloned();
-    let stamp = active_srv.as_ref().map(|server| sync_stamp(host, server));
-    match host.rune_mcp_mut().registration.step(stamp) {
+pub fn sync_window(host: &dyn RuneMcpHost) {
+    let active_srv = mcp_active(host);
+    let next = active_srv.map(|server| (routing_stamp(host, server), host.sessions_version()));
+    let mcp = host.rune_mcp();
+    let mut reg = mcp.registration.get();
+    let action = reg.step(next);
+    mcp.registration.set(reg);
+    match action {
         Publish::Keep => return,
-        Publish::Remove => {
-            let mcp = host.rune_mcp();
-            mcp.hub.remove_window(mcp.window_id);
-            return;
+        Publish::Remove => { mcp.remove_from_hub(); return; }
+        Publish::CheckParents => {
+            let Some(server) = active_srv else { return };
+            let ep = server.endpoint_key();
+            let mut retired = Vec::new();
+            let (known_parents, changed) = parents::resolve(host, host.active_server(), ep.clone(), None, &mut retired);
+            if !changed {
+                close_later(Vec::new(), std::iter::empty(), retired);
+                return;
+            }
+            if mcp.hub.update_parents(mcp.window_id, &ep, known_parents, retired) {
+                return;
+            }
         }
         Publish::Update => (),
     }
-    let Some(server) = active_srv else { return };
+    let Some(server) = active_srv.cloned() else { return };
 
-    let mut folders = BTreeSet::new();
+    let active = host.active_server().clone();
+    let mut folders: BTreeMap<String, String> = BTreeMap::new();
     let mut add = |raw: &str| {
         let d = clean_dir(raw);
         if !d.is_empty() {
-            folders.insert(d);
+            folders.entry(folder_key(&d)).or_insert(d);
         }
     };
-    for p in host.used_projects() {
-        add(&p.directory);
-    }
-    let tab_count = host.tab_count();
-    for i in 0..tab_count {
-        if let Some(t) = host.tab_at(i) {
-            add(host.session(t.id).map_or(t.directory, |info| info.directory.as_str()));
-        }
-    }
     match host.route() {
-        McpRoute::Session { id: sid, .. } => {
+        McpRoute::Session { server: route_srv, id: sid } if route_srv == &active => {
             if let Some(info) = host.session(sid) {
                 add(&info.directory);
             }
         }
         McpRoute::Draft(_) => add(host.draft_dir()),
-        McpRoute::Home => {}
+        McpRoute::Session { .. } | McpRoute::Home => {}
+    }
+    let tab_count = host.tab_count();
+    // Attach only to actively busy background tabs (in addition to the routed session/draft
+    // above): idle background tabs do not invoke MCP tools, and holding a persistent WebSocket
+    // per idle tab boots every restored tab's server location (and its stdio MCP servers) at
+    // launch and re-boots evicted locations on reconnect.
+    for i in 0..tab_count {
+        if let Some(t) = host.tab_at(i)
+            && t.server == &active
+            && t.busy
+        {
+            add(host.session(t.id).map_or(t.directory, |info| info.directory.as_str()));
+        }
     }
 
-    let mut open_roots: HashSet<String> = (0..tab_count).filter_map(|i| host.tab_at(i).map(|t| t.id.to_owned())).collect();
+    let mut open_roots: HashSet<String> = (0..tab_count)
+        .filter_map(|i| host.tab_at(i).filter(|t| t.server == &active).map(|t| t.id.to_owned()))
+        .collect();
     let (routed_exact, routed_root) = match host.route() {
-        McpRoute::Session { id: sid, .. } => {
+        McpRoute::Session { server: route_srv, id: sid } if route_srv == &active => {
             let root = host.root_of(sid).to_owned();
             open_roots.insert(sid.to_owned());
             open_roots.insert(root.clone());
@@ -733,14 +728,11 @@ fn sync_window(host: &mut dyn RuneMcpHost) {
         _ => (None, None),
     };
 
-    let known_parents: HashMap<String, Option<String>> =
-        host.sessions().iter().map(|i| (i.id.clone(), i.parent.clone())).collect();
-
-    let active = host.active_server().clone();
     // The servers the window has tabs on keep their entries (and connections) while it shows another.
     let mut keep: HashSet<ServerKey> = (0..tab_count).filter_map(|i| host.tab_at(i).map(|t| t.server.clone())).collect();
     keep.insert(active.clone());
-    let mcp = host.rune_mcp();
+    let mut retired = Vec::new();
+    let (known_parents, _) = parents::resolve(host, &active, server.endpoint_key(), Some(&keep), &mut retired);
     let entry = WindowEntry {
         runtime: active,
         server: Some(server),
@@ -752,20 +744,27 @@ fn sync_window(host: &mut dyn RuneMcpHost) {
         tx: mcp.tx.clone(),
         waker: mcp.waker.clone(),
     };
-    mcp.hub.update_window(mcp.window_id, entry, &keep);
+    mcp.hub.update_window(mcp.window_id, entry, &keep, retired);
 }
 
-/// Closes connections a window no longer wants on a thread of their own: a close joins the
-/// connection's thread after its WebSocket close, which took 330-820 ms on the UI thread for every
-/// tab switch to another server (the window's folders move to that server's connections).
-fn close_later(conns: Vec<ClientMcp>) {
-    if conns.is_empty() {
+/// Closes connections and frees retired large parent maps off the UI thread so WebSocket joins
+/// (330-820 ms on cross-server tab switch) and bulk string frees do not stall interactive frames.
+fn close_later(conns: Vec<ClientMcp>, entries: impl IntoIterator<Item = WindowEntry>, mut retired: Vec<parents::ParentsMap>) {
+    for e in entries {
+        parents::collect_retirable(e.known_parents, &mut retired);
+    }
+    if conns.is_empty() && retired.is_empty() {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    drop(std::thread::Builder::new().name("desktop-rune-mcp-close".into()).spawn(move || drop(conns)));
+    drop(std::thread::Builder::new().name("desktop-rune-mcp-close".into()).spawn(move || drop((conns, retired))));
     #[cfg(target_arch = "wasm32")]
-    drop(conns);
+    drop((conns, retired));
+}
+
+fn take_windows(windows: &mut HashMap<(u64, EndpointKey), WindowEntry>, mut pred: impl FnMut(u64, &WindowEntry) -> bool) -> Vec<WindowEntry> {
+    let keys: Vec<_> = windows.iter().filter(|((w, _), win)| pred(*w, win)).map(|(k, _)| k.clone()).collect();
+    keys.into_iter().filter_map(|k| windows.remove(&k)).collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

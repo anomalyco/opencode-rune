@@ -21,8 +21,8 @@ const ROW: f32 = 24.0;
 const TAB: &str = "  ";
 
 /// Above this many rows a change draws its lines as virtual rows: a patch of thousands of lines
-/// builds, highlights and lays out the ones in view, not all of them.
-const VIRTUAL: usize = 120;
+/// builds, highlights and lays out the ones in view, not all of them (64 × 24 pt = 1,536 pt).
+const VIRTUAL: usize = 64;
 
 /// What every line of a change draws with.
 #[derive(Clone)]
@@ -32,29 +32,33 @@ struct Look {
     font: rune::TextStyle,
     ch: f32,
     numbers: f32,
+    /// Newly created file (`[data-slot="accordion-item"][data-type="add"]`, `timeline-next.css:89-96`):
+    /// renders plain syntax-highlighted code on neutral `code_bg` without green addition fills or bars.
+    plain_add: bool,
 }
 
 impl Look {
-    fn new(p: &Pal, fd: &FileDiff) -> Look {
+    fn new(p: &Pal, fd: &FileDiff, plain_add: bool) -> Look {
         let font = CODE.lh(ROW);
         let ch = rune::text::measure("0", &[], font, None).0;
         let most = fd.hunks.iter().map(|h| (h.old_start + h.old_count).max(h.new_start + h.new_count)).max().unwrap_or(1);
         // Numbers sit 2ch in (room for the bar), right-aligned in at least 3ch; code starts 2ch on.
         let numbers = ch * (2.0 + most.to_string().len().max(3) as f32);
-        Look { p: *p, theme: syntax(p), font, ch, numbers }
+        Look { p: *p, theme: syntax(p), font, ch, numbers, plain_add }
     }
 
     /// Line `li` of hunk `hi`, `highlights` its syntax colours from its line's start.
     fn line(&self, l: &Line, hi: usize, li: usize, highlights: &[Highlight]) -> El {
         let p = &self.p;
         let (fill, ink, bar, number) = match l.kind {
+            LineKind::Added if self.plain_add => (None, p.faint, None, l.new),
             LineKind::Added => (Some(p.diff.add_line), p.diff.add_bar, Some(p.diff.add_bar), l.new),
             LineKind::Removed => (Some(p.diff.del_line), p.diff.del_bar, Some(p.diff.del_bar), l.old),
             _ => (None, p.faint, None, l.new),
         };
         let mut spans = self.theme.spans(highlights, 0);
         if let Some(word) = match l.kind {
-            LineKind::Added => Some((p.diff.add_word, p.diff.add_word_text)),
+            LineKind::Added if !self.plain_add => Some((p.diff.add_word, p.diff.add_word_text)),
             LineKind::Removed => Some((p.diff.del_word, p.diff.del_word_text)),
             _ => None,
         } {
@@ -90,9 +94,10 @@ impl Look {
     }
 }
 
-/// `fd`'s hunks, each line on its own row.
-pub fn view<S: 'static>(p: &Pal, fd: FileDiff) -> El {
-    let look = Look::new(p, &fd);
+/// `fd`'s hunks, each line on its own row; pass `plain_add = true` for newly created files
+/// (`timeline-next.css:89-96`) so code reads plain without green addition washes.
+pub fn view<S: 'static>(p: &Pal, fd: FileDiff, plain_add: bool) -> El {
+    let look = Look::new(p, &fd, plain_add);
     let lang = language(&fd);
     // Code reads left to right in any window: numbers and bars at the left.
     let out = col().key("diff").dir(rune::Direction::Ltr).w_full().fill(p.code_bg);
@@ -150,11 +155,12 @@ fn virtual_view<S: 'static>(look: Look, lang: Option<String>, fd: FileDiff, out:
             }
         })
         .virtual_rows_version(version)
+        .virtual_overscan(0.5, 0.25)
 }
 
 /// The theme a file's code colours by: Desktop's `syntax-*` tokens in every theme, as Pierre's
 /// `OpenCodeTheme` paints them.
-fn syntax(p: &Pal) -> SyntaxTheme {
+pub(super) fn syntax(p: &Pal) -> SyntaxTheme {
     p.syntax.syntax(SyntaxTheme::from_kit(crate::palette::kit(p)), p.diff_add, p.diff_del)
 }
 
@@ -165,14 +171,21 @@ fn language(fd: &FileDiff) -> Option<String> {
 }
 
 /// One side of a hunk coloured as a whole: its highlights over the side's lines joined by `\n`.
-struct Side(Rc<[Highlight]>);
+#[derive(Clone)]
+pub(super) struct Side(pub(super) Rc<[Highlight]>);
 
 impl Side {
     /// The highlights inside `range` of the joined side, moved to start at 0.
-    fn within(&self, range: Range<usize>) -> Vec<Highlight> {
-        self.0
+    /// Built-in `rune_kit::syntax::highlight` emits strictly forward, non-overlapping ranges
+    /// ordered by `start`/`end`, so binary search locates the slice in `O(log H + k)`.
+    pub(super) fn within(&self, range: Range<usize>) -> Vec<Highlight> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let start = self.0.partition_point(|(r, _)| r.end <= range.start);
+        self.0[start..]
             .iter()
-            .filter(|(r, _)| r.end > range.start && r.start < range.end)
+            .take_while(|(r, _)| r.start < range.end)
             .map(|(r, paint)| (r.start.max(range.start) - range.start..r.end.min(range.end) - range.start, *paint))
             .collect()
     }
@@ -228,7 +241,7 @@ impl HunkPaint {
 }
 
 /// `line` with each tab two spaces wide, and `spans` moved to match.
-fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
+pub(super) fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
     if !line.contains('\t') {
         return (line.to_owned(), spans);
     }
@@ -236,30 +249,4 @@ fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
     let shift = |at: u32| at + (TAB.len() as u32 - 1) * tabs.iter().filter(|&&t| (t as u32) < at).count() as u32;
     let spans = spans.into_iter().map(|s| Span { start: shift(s.start), end: shift(s.end), ..s }).collect();
     (line.replace('\t', TAB), spans)
-}
-
-/// `content`'s lines numbered, coloured as `lang`, as Pierre's file view shows a text in a dialog:
-/// numbers 12 pt in, right-aligned in `digits` characters, with 4 pt above and below. `ink`
-/// colours every line's text in place of the syntax colours (`--opencode-diffs-fg`, as a host
-/// tints plain lines such as error output). A line doesn't light under the pointer
-/// (`lineHoverHighlight="disabled"`, opencode#66295).
-pub fn code(p: &Pal, content: &str, lang: Option<&str>, digits: usize, ink: Option<rune::Color>) -> El {
-    let theme = syntax(p);
-    let font = CODE.lh(ROW);
-    let ch = rune::text::measure("0", &[], font, None).0;
-    let numbers = 12.0 + ch * digits.max(1) as f32;
-    let paint = Side(rune_kit::syntax::highlight(lang, content));
-    let mut out = col().key("code").dir(rune::Direction::Ltr).w_full().py(4.0).fill(p.code_bg);
-    let mut at = 0;
-    for (n, l) in content.split('\n').enumerate() {
-        let spans = if ink.is_some() { Vec::new() } else { theme.spans(&paint.within(at..at + l.len()), 0) };
-        at += l.len() + 1;
-        let (shown, spans) = expand_tabs(l, spans);
-        out = out.child(
-            row().key(format!("l-{n}")).w_full().min_h(ROW).items_start()
-                .child(row().key("n").w(numbers).h(ROW).justify_end().center_y().child(text((n + 1).to_string()).font(font).color(p.faint)))
-                .child(readable(p, text(shown).font(font).color(ink.unwrap_or(p.syntax.parameter)).spans(spans).wrap_anywhere()).grow(1.0).min_w(0.0).pl(2.0 * ch).pr(ch)),
-        );
-    }
-    out
 }

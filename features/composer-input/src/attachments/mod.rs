@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use opencode_kit::client::{PathAttachment, Server, UploadError};
-use opencode_kit::model::Attachment;
-use rune::Tx;
+use opencode_kit::model::{Attachment, Transcript};
 use rune::machine::{Attempt, Effects, Seq};
+use rune::{Tracked, Tx, Waker};
 
 pub use opencode_runtime::ContextFile;
 pub use reply_image::add_reply_image;
@@ -48,12 +48,8 @@ impl Default for UploadRunner {
     }
 }
 
-/// Composer attachment queue, remote upload runner, file dropzone state, optimistic prompt echoes,
-/// and shared [`MediaStore`].
-///
-/// Defaults `C` to the canonical [`ContextFile`] (`opencode_runtime::ContextFile`) shared with
-/// `opencode-feature-restore`.
-pub struct Attach<C = ContextFile> {
+/// Window-scoped composer attachment queue, remote upload runner, dropzone, and prompt echoes.
+pub struct AttachQueue<C = ContextFile> {
     /// Waiting in the composer for the next send, inline.
     pub files: Vec<Attachment>,
     /// Waiting in the composer for the next send, by path on the server.
@@ -67,13 +63,11 @@ pub struct Attach<C = ContextFile> {
     pub drop: crate::dropzone::Dropzone,
     /// Prompts shown before the server's copy: (session, local id, text).
     pub echoes: Vec<(String, String, String)>,
-    /// Shared image cache, `media:` ref fetcher, and active viewer state.
-    pub store: MediaStore,
 }
 
-impl<C> Default for Attach<C> {
+impl<C> Default for AttachQueue<C> {
     fn default() -> Self {
-        Attach {
+        AttachQueue {
             files: Vec::new(),
             paths: Vec::new(),
             context: Vec::new(),
@@ -81,21 +75,39 @@ impl<C> Default for Attach<C> {
             runner: UploadRunner::default(),
             drop: Default::default(),
             echoes: Vec::new(),
-            store: MediaStore::default(),
         }
     }
 }
 
+/// Composer attachment queue and per-server [`MediaStore`], split into two [`Tracked`] cells so
+/// per-server checkout swaps trade [`Self::store`] with `std::mem::swap` without bumping queue state.
+///
+/// Defaults `C` to the canonical [`ContextFile`] (`opencode_runtime::ContextFile`) shared with
+/// `opencode-feature-restore`.
+pub struct Attach<C = ContextFile> {
+    state: Tracked<AttachQueue<C>>,
+    /// Shared image cache, `media:` ref fetcher, and active viewer state.
+    pub store: Tracked<MediaStore>,
+}
+
+impl<C> Default for Attach<C> {
+    fn default() -> Self {
+        Attach { state: Tracked::new(AttachQueue::default()), store: Tracked::default() }
+    }
+}
+
 impl<C> Deref for Attach<C> {
-    type Target = MediaStore;
+    type Target = AttachQueue<C>;
+    #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.store
+        &self.state
     }
 }
 
 impl<C> DerefMut for Attach<C> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.store
+        &mut self.state
     }
 }
 
@@ -152,28 +164,66 @@ impl<C> Attach<C> {
         push_unique(&mut self.files, a)
     }
 
+    /// Underlying reactive cell for the window-scoped composer queue fields.
+    #[inline]
+    pub fn queue_tracked(&self) -> &Tracked<AttachQueue<C>> {
+        &self.state
+    }
+
+    /// Forwards [`MediaStore::set_waker`] to [`Self::store`].
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.store.set_waker(waker);
+    }
+
+    /// Forwards [`MediaStore::set_fetch`] to [`Self::store`].
+    pub fn set_fetch(&mut self, fetch: session_view::images::Fetch) {
+        self.store.set_fetch(fetch);
+    }
+
+    /// Forwards [`MediaStore::poll`] to [`Self::store`].
+    pub fn poll(&self) -> bool {
+        self.store.poll()
+    }
+
+    /// Forwards [`MediaStore::fixture_media`] to [`Self::store`].
+    pub fn fixture_media(&self, hash: &str, bytes: Option<Vec<u8>>) {
+        self.store.fixture_media(hash, bytes);
+    }
+
+    /// Forwards [`MediaStore::transcript_ready`] to [`Self::store`].
+    pub fn transcript_ready(&self, t: &Transcript) -> bool {
+        self.store.transcript_ready(t)
+    }
+
+    /// Forwards [`MediaStore::adopt`] to [`Self::store`].
+    pub fn adopt(&self, prepared: &[PreparedImage]) {
+        self.store.adopt(prepared);
+    }
+
     /// Read-only non-generic projection for [`AttachmentsHost::attach_ref`].
     pub fn as_ref_parts(&self) -> AttachRef<'_> {
+        let q = &*self.state;
         AttachRef {
-            files: &self.files,
-            paths: &self.paths,
-            uploads: &self.uploads,
-            drop: self.drop,
+            files: &q.files,
+            paths: &q.paths,
+            uploads: &q.uploads,
+            drop: q.drop,
             store: &self.store,
-            runner: &self.runner,
+            runner: &q.runner,
         }
     }
 
     /// Mutable non-generic projection for [`AttachmentsHost::attach_mut`].
     pub fn as_mut_parts(&mut self) -> AttachMut<'_> {
+        let q = &mut *self.state;
         AttachMut {
-            files: &mut self.files,
-            paths: &mut self.paths,
-            uploads: &mut self.uploads,
-            drop: &mut self.drop,
-            echoes: &mut self.echoes,
+            files: &mut q.files,
+            paths: &mut q.paths,
+            uploads: &mut q.uploads,
+            drop: &mut q.drop,
+            echoes: &mut q.echoes,
             store: &mut self.store,
-            runner: &mut self.runner,
+            runner: &mut q.runner,
         }
     }
 }
@@ -236,20 +286,21 @@ pub trait AttachmentsHost: opencode_kernel::AppFeedback {
     fn focus_composer(&mut self) {}
 }
 
-/// Attaches a file from disk: inline when the model reads it natively and it fits, else by
-/// path, uploading a copy first when the server is on another machine.
+fn push_path_attachment(host: &mut dyn AttachmentsHost, attachment: PathAttachment) {
+    if !host.attach_mut().add_path(attachment) {
+        host.toast_say(opencode_i18n::t!("prompt.toast.attachmentDuplicate.title").into(), String::new());
+    }
+}
+
+/// Attaches a file or directory from disk: directories attach by path on local servers
+/// (`application/x-directory`, `opencode#68426`) and are rejected on remote servers that require
+/// file uploads; files go inline when the model reads them natively and they fit, else by path,
+/// uploading a copy first when the server is on another machine.
 pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
     host.on_draft_edited();
     let name = name_of(path);
-    let size = match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => m.len() as usize,
-        Ok(_) => {
-            host.toast_say(
-                opencode_i18n::t!("rune.attach.failed").into(),
-                opencode_i18n::t!("rune.attach.folder", name = name),
-            );
-            return;
-        }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
         Err(e) => {
             host.toast_fail(
                 opencode_i18n::t!("rune.attach.failed").into(),
@@ -258,6 +309,41 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
             return;
         }
     };
+    if meta.is_dir() {
+        // Collapse trailing/duplicate separators so `/dir` and `/dir/` deduplicate cleanly
+        // without resolving symlinks or stripping root prefixes (`/` or `C:\`).
+        let normalized: PathBuf = path.components().collect();
+        let path_str = normalized.to_string_lossy().into_owned();
+        let dir_name = normalized
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.clone());
+        if host.live_server().is_some_and(|s| !s.is_local()) {
+            host.toast_say(
+                opencode_i18n::t!("rune.attach.failed").into(),
+                opencode_i18n::t!("rune.attach.folder", name = dir_name),
+            );
+            return;
+        }
+        push_path_attachment(
+            host,
+            PathAttachment {
+                name: dir_name,
+                mime: opencode_kit::prompt::DIRECTORY_MIME.to_owned(),
+                path: path_str,
+                mentions: Vec::new(),
+            },
+        );
+        return;
+    }
+    if !meta.is_file() {
+        host.toast_fail(
+            opencode_i18n::t!("rune.attach.failed").into(),
+            format!("{name}: {}", opencode_i18n::t!("common.requestFailed")),
+        );
+        return;
+    }
+    let size = meta.len() as usize;
     if native_mime_for(path, host.attachment_input()).is_some() && size <= MAX_BYTES {
         match from_path(path) {
             Ok(a) => {
@@ -277,13 +363,15 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
         }
     };
     let Some(server) = host.live_server().filter(|s| !s.is_local()) else {
-        if !host.attach_mut().add_path(PathAttachment {
-            name,
-            mime,
-            path: path.to_string_lossy().into_owned(),
-        }) {
-            host.toast_say(opencode_i18n::t!("prompt.toast.attachmentDuplicate.title").into(), String::new());
-        }
+        push_path_attachment(
+            host,
+            PathAttachment {
+                name,
+                mime,
+                path: path.to_string_lossy().into_owned(),
+                mentions: Vec::new(),
+            },
+        );
         return;
     };
     // Each upload is its own (`attachments.ts:132`, a fresh id), so the same file twice
@@ -338,7 +426,7 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
             .map_err(|e| UploadError::Failed(format!("{name}: {e}")))
             .and_then(|mut file| server.upload(&directory, &name, &mut file, size, &mut sent));
         let done = match copied {
-            Ok(at) => Ok(PathAttachment { name, mime, path: at }),
+            Ok(at) => Ok(PathAttachment { name, mime, path: at, mentions: Vec::new() }),
             Err(UploadError::Aborted) => Err(None),
             Err(UploadError::Failed(error)) => Err(Some(Failed { error })),
         };
@@ -393,6 +481,9 @@ pub fn poll_uploads(host: &mut dyn AttachmentsHost, tx: &mut Tx) -> bool {
         };
         changed |= !effects.is_empty();
         upload_effects(host, effects, None, tx);
+    }
+    if changed {
+        tx.follow_edge();
     }
     changed
 }
@@ -465,6 +556,7 @@ pub fn handle_picked_attachment(host: &mut dyn AttachmentsHost, result: Result<O
     match result {
         Ok(Some(path)) => {
             tx.instant();
+            tx.follow_edge();
             attach_path(host, &path);
             if host.auto_focus_composer(tx) {
                 host.focus_composer();

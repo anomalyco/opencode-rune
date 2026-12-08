@@ -90,6 +90,7 @@ pub(crate) enum EnginePhase {
 /// Shared connection generation and phase guarded by one mutex across UI and sidecar threads.
 pub(crate) struct SharedEngine {
     pub(crate) generation: u64,
+    status_seq: u64,
     pub(crate) phase: EnginePhase,
     /// Whether the host currently holds at least one backing engine tab.
     #[cfg(feature = "engine")]
@@ -175,6 +176,7 @@ impl SharedEngine {
     pub(crate) fn new(initial: EngineStatus) -> Self {
         Self {
             generation: 0,
+            status_seq: 0,
             phase: EnginePhase::Disconnected(initial),
             #[cfg(feature = "engine")]
             has_tabs: false,
@@ -199,6 +201,8 @@ impl SharedEngine {
             EnginePhase::Captured { status, .. } => status.clone(),
         }
     }
+
+    pub(crate) fn status_seq(&self) -> u64 { self.status_seq }
 
     pub(crate) fn is_connected(&self) -> bool {
         match &self.phase {
@@ -243,6 +247,7 @@ impl SharedEngine {
     }
 
     pub(crate) fn step(&mut self, event: EngineEvent) -> EngineEffect {
+        self.status_seq = self.status_seq.wrapping_add(1);
         match event {
             EngineEvent::MockStatus(next) => {
                 // Accepted difference from the old separate `status`/`outbox` locks, which only
@@ -662,6 +667,7 @@ pub(crate) enum EngineCaps {
         tab_hibernation: bool,
         host_clipboard: bool,
         x11_clipboard: bool,
+        retain_hidden_frame: bool,
     },
 }
 
@@ -750,6 +756,10 @@ impl EngineCaps {
     #[cfg(target_os = "linux")]
     pub(crate) fn x11_clipboard(self) -> bool {
         matches!(self, Self::Known { x11_clipboard: true, .. })
+    }
+
+    pub(crate) fn retain_hidden_frame(self) -> bool {
+        matches!(self, Self::Known { retain_hidden_frame: true, .. })
     }
 }
 

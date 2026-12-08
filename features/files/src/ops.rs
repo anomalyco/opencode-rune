@@ -4,15 +4,15 @@
 use opencode_code_view::prepared::Prior;
 use opencode_kit::client::Server;
 use rune::Tx;
-use serde_json::Value;
+use rune::time::Instant;
 
 use crate::data::{
     fetch_live_dir, fetch_live_find, file_tab_key, load_fixture_workspace, parse_path_and_line,
-    rank_file_query, try_fetch_live_dir,
+    rank_file_query,
 };
 use crate::{
-    FilesHost, FilesJob, FilesReply, TreeLoadEffect, TreeLoadEvent, code_paths, delimited, html,
-    narrow, video, watch,
+    DirBatch, FilesHost, FilesJob, FilesReply, TreeLoadEffect, TreeLoadEvent, TreeRefreshEffect,
+    TreeRefreshEvent, code_paths, delimited, html, narrow, video, watch,
 };
 
 /// Executes a [`FilesJob`] off the UI thread against the live [`Server`].
@@ -41,26 +41,60 @@ pub fn apply_reply(host: &mut dyn FilesHost, reply: FilesReply, tx: &mut Tx) {
     }
 }
 
+/// Spawns one background task that lists `dirs` in `directory` and delivers a [`DirBatch`].
+pub(crate) fn spawn_dir_batch(
+    host: &dyn FilesHost,
+    server: Server,
+    session_id: String,
+    directory: String,
+    dirs: Vec<String>,
+    is_refresh: bool,
+) {
+    let dir_key = Some(crate::path_index::DirKey::live(&server.base, &directory));
+    let (sender, waker) = (host.files().dir_results.0.clone(), host.files().waker.clone());
+    drop(rune::task::spawn("file-dir-list", move || {
+        let mut results = Vec::with_capacity(dirs.len());
+        for rel in dirs {
+            let entries = fetch_live_dir(&server, &directory, &rel);
+            results.push((rel, entries));
+        }
+        if sender.send(DirBatch { session_id, dir_key, is_refresh, results }).is_ok()
+            && let Some(w) = waker
+        {
+            w();
+        }
+    }));
+}
+
 pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
     if host.files().sessions.get(session_id).is_some_and(|w| w.tree_load.is_ready()) {
         return;
     }
     let Some(srv) = host.live_server().cloned() else {
-        let empty = Value::Null;
-        let fixture = host.fixture_root().unwrap_or(&empty);
+        // Only populate from fixture when a real fixture/demo workspace is configured;
+        // if the live server simply has not connected yet, remain Idle so we fetch once live.
+        let Some(fixture) = host.fixture_root().filter(|v| !v.is_null()) else {
+            return;
+        };
         let (files, contents) = load_fixture_workspace(fixture);
+        let fixture_dir = host.session_directory(session_id).unwrap_or("").to_owned();
         let pane = host.files_mut();
         let wrap = pane.wrap;
-        let waker = pane.waker.clone();
+        pane.bind_session_dir(session_id, crate::path_index::DirKey::fixture(&fixture_dir));
+        pane.replace_known_files(session_id, files);
         let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-        ws.known_files = files;
-        ws.reindex(waker.as_ref());
         ws.expanded_dirs.insert("src".into());
         ws.expanded_dirs.insert("src/net".into());
         for (path, text) in contents {
-            ws.docs
-                .entry(path.clone())
-                .or_insert_with(|| wrap.doc(&path, &text));
+            if !ws.docs.contains_key(&path) {
+                if let Some(table) = delimited::Table::parse(&path, &text) {
+                    ws.tables.insert(path.clone(), table.into());
+                }
+                if let Some(page) = html::Page::parse(&path, &text) {
+                    ws.html.insert(path.clone(), page);
+                }
+                ws.docs.insert(path.clone(), wrap.doc(&path, &text));
+            }
         }
         ws.tree_load.step(TreeLoadEvent::Loaded);
         ws.rebuild_tree();
@@ -75,22 +109,110 @@ pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
     else {
         return;
     };
+    let now = Instant::now();
     if host
         .files()
         .sessions
         .get(session_id)
-        .is_some_and(|w| !w.tree_load.is_idle())
+        .is_some_and(|w| !w.tree_load.can_request_live(now))
     {
         return;
     }
-    let pane = host.files_mut();
-    let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-    if ws.tree_load.step(TreeLoadEvent::RequestLive) == TreeLoadEffect::FetchRoot {
-        let sid = session_id.to_owned();
-        pane.dir_fetch.request((sid, directory), move |(sid, dir)| {
-            let entries = fetch_live_dir(&srv, &dir, "");
-            (sid, String::new(), entries)
-        });
+    let dir_key = crate::path_index::DirKey::live(&srv.base, &directory);
+    let effect = {
+        let pane = host.files_mut();
+        if pane.bind_session_dir(session_id, dir_key) {
+            // Another open tab in the same workspace directory already listed the root: reuse its
+            // shared `Arc<BTreeSet<String>>` and `Arc<PathIndex>` without a duplicate RPC.
+            let ws = pane.sessions.entry(session_id.to_owned()).or_default();
+            ws.tree_load.step(TreeLoadEvent::Loaded);
+            ws.rebuild_tree();
+            return;
+        }
+        let ws = pane.sessions.entry(session_id.to_owned()).or_default();
+        ws.tree_load.step(TreeLoadEvent::RequestLive(now))
+    };
+    if effect == TreeLoadEffect::FetchRoot {
+        spawn_dir_batch(host, srv, session_id.to_owned(), directory, vec![String::new()], false);
+    }
+}
+
+/// Immediately retries a root directory listing if it is `Idle`, waiting on retry backoff, or
+/// `Failed` (e.g. when the server stream connects or the user reopens the Files panel).
+pub fn retry_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
+    let Some(srv) = host.live_server().cloned() else {
+        ensure_workspace_files(host, session_id);
+        return;
+    };
+    let Some(directory) = host
+        .session_directory(session_id)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let effect = {
+        let ws = host.files_mut().sessions.entry(session_id.to_owned()).or_default();
+        ws.tree_load.step(TreeLoadEvent::RetryNow)
+    };
+    if effect == TreeLoadEffect::FetchRoot {
+        spawn_dir_batch(host, srv, session_id.to_owned(), directory, vec![String::new()], false);
+    }
+}
+
+/// Refreshes the workspace root and all currently expanded folders for `session_id` (throttled
+/// unless `force` is true), preserving expanded folders and tree selection.
+pub fn refresh_workspace_tree(host: &mut dyn FilesHost, session_id: &str, force: bool) {
+    let Some(srv) = host.live_server().cloned() else {
+        return;
+    };
+    let Some(directory) = host
+        .session_directory(session_id)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let ready = host
+        .files()
+        .sessions
+        .get(session_id)
+        .is_some_and(|w| w.tree_load.is_ready());
+    if !ready {
+        if force {
+            retry_workspace_files(host, session_id);
+        } else {
+            ensure_workspace_files(host, session_id);
+        }
+        return;
+    }
+    let now = Instant::now();
+    let event = if force { TreeRefreshEvent::Force(now) } else { TreeRefreshEvent::Request(now) };
+    let dirs = {
+        let Some(ws) = host.files_mut().sessions.get_mut(session_id) else { return };
+        if ws.tree_refresh.step(event) != TreeRefreshEffect::Run {
+            return;
+        }
+        collect_refresh_dirs(&ws.expanded_dirs)
+    };
+    spawn_dir_batch(host, srv, session_id.to_owned(), directory, dirs, true);
+}
+
+/// Collects root `""` followed by all currently expanded folders in sorted (parent-first) order.
+pub(crate) fn collect_refresh_dirs(expanded: &std::collections::BTreeSet<String>) -> Vec<String> {
+    let mut dirs = Vec::with_capacity(1 + expanded.len());
+    dirs.push(String::new());
+    dirs.extend(expanded.iter().cloned());
+    dirs
+}
+
+/// Called when the Files tree becomes visible for `session_id`: retries an unloaded/failed root
+/// immediately, or triggers a throttled refresh of root + expanded folders when already ready.
+pub fn on_tree_shown(host: &mut dyn FilesHost, session_id: &str) {
+    if host.files().sessions.get(session_id).is_some_and(|w| w.tree_load.is_ready()) {
+        refresh_workspace_tree(host, session_id, false);
+    } else {
+        retry_workspace_files(host, session_id);
     }
 }
 
@@ -110,32 +232,28 @@ pub fn toggle_workspace_dir(host: &mut dyn FilesHost, dir_path: &str) {
         }
     };
     if need_fetch && let Some(srv) = host.live_server().cloned() {
-        let directory = host.session_directory(&sid).unwrap_or_default().to_owned();
-        let rel = dir_path.to_owned();
-        host.files_mut()
-            .dir_fetch
-            .request((sid, directory, rel), move |(sid, dir, rel)| {
-                let entries = fetch_live_dir(&srv, &dir, &rel);
-                (sid, rel, entries)
-            });
+        let Some(directory) = host
+            .session_directory(&sid)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        spawn_dir_batch(host, srv, sid, directory, vec![dir_path.to_owned()], false);
     }
 }
 
-/// Lists `sid`'s folder `dir` again (a file in it went), on a worker of its own, so it never
-/// takes the place of a folder the person just opened.
+/// Lists `sid`'s folder `dir` again on a background worker.
 pub fn relist_workspace_dir(host: &mut dyn FilesHost, sid: &str, dir: &str) {
     let Some(server) = host.live_server().cloned() else { return };
-    let (sid, rel) = (sid.to_owned(), dir.to_owned());
-    let directory = host.session_directory(&sid).unwrap_or_default().to_owned();
-    let (sender, waker) = (host.files().relists.0.clone(), host.files().waker.clone());
-    drop(rune::task::spawn("file-relist", move || {
-        let Some(entries) = try_fetch_live_dir(&server, &directory, &rel) else { return };
-        if sender.send((sid, rel, entries)).is_ok()
-            && let Some(w) = waker
-        {
-            w();
-        }
-    }));
+    let Some(directory) = host
+        .session_directory(sid)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    spawn_dir_batch(host, server, sid.to_owned(), directory, vec![dir.to_owned()], false);
 }
 
 pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str) {
@@ -153,17 +271,17 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
         return;
     }
     let Some(server) = host.live_server().cloned() else {
-        let empty = Value::Null;
-        let fixture = host.fixture_root().unwrap_or(&empty);
+        let Some(fixture) = host.fixture_root().filter(|v| !v.is_null()) else {
+            return;
+        };
         let (_, contents) = load_fixture_workspace(fixture);
         let pane = host.files_mut();
         let wrap = pane.wrap;
-        let waker = pane.waker.clone();
-        let ws = pane.sessions.entry(session_id.to_owned()).or_default();
         // A file outside the folder, and a skill's virtual file, is no row of the tree.
-        if !crate::data::is_outside(path) && ws.known_files.insert(path.to_owned()) {
-            ws.reindex(waker.as_ref());
+        if !crate::data::is_outside(path) {
+            pane.insert_known_file(session_id, path.to_owned());
         }
+        let ws = pane.sessions.entry(session_id.to_owned()).or_default();
         let mut doc = wrap.doc(path, "");
         ws.invalidate_document(path);
         if let Some(txt) = contents.get(path) {
@@ -204,7 +322,13 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
     // can't play is read as any other file, and shows as the binary file it is. When a stale
     // reload arrives (e.g. a file changed while its session was off-screen), discard any prior
     // failed player or auth failure so a repaired/completed video retries cleanly.
-    if video::is_video(path) && host.files().reads.stale(session_id, path) {
+    let ticket_expired = host
+        .files()
+        .sessions
+        .get(session_id)
+        .and_then(|w| w.videos.get(path))
+        .is_some_and(video::FileVideo::ticket_expired);
+    if video::is_video(path) && (host.files().reads.stale(session_id, path) || ticket_expired) {
         let pane = host.files_mut();
         pane.forget_video_auth(session_id, path);
         if let Some(ws) = pane.sessions.get_mut(session_id) {
@@ -252,7 +376,7 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
         // On wasm32, `video::source` returns `None` for any authenticated server (local or remote),
         // which intentionally falls through to `read_file` below.
         #[cfg(not(target_arch = "wasm32"))]
-        if server.is_local() {
+        if server.is_local() && !crate::data::is_machine_file(path) {
             let pane = host.files_mut();
             pane.reads.clear(session_id, path);
             let wrap = pane.wrap;
@@ -284,6 +408,7 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
         let pane = host.files_mut();
         let wrap = pane.wrap;
         let ws = pane.sessions.entry(session_id.to_owned()).or_default();
+        ws.evicted_docs.remove(path);
         if !ws.docs.get(path).is_some_and(|d| !matches!(d.content(), opencode_code_view::Content::Loading | opencode_code_view::Content::Failed { .. })) {
             ws.docs.insert(path.to_owned(), wrap.doc(path, ""));
         }
@@ -318,15 +443,21 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
         host.files_mut().reads.abandon(sid, path);
         return;
     };
-    let (find, prior) = {
-        let doc = host.files().sessions.get(sid).and_then(|w| w.docs.get(path));
+    let (find, prior, need_image_cache) = {
+        let ws = host.files().sessions.get(sid);
+        let doc = ws.and_then(|w| w.docs.get(path));
         let find = doc.and_then(|d| d.find_query());
         let prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
-        (find, prior)
+        let forced_source = ws
+            .and_then(|w| w.md.get(path))
+            .is_some_and(|v| v.mode.is_forced_source());
+        let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
+        (find, prior, need_cache)
     };
-    host.files_mut()
-        .reads
-        .start(&server, &directory, sid, path, attempt, find, prior);
+    let pane = host.files_mut();
+    let image_cache = need_image_cache.then(|| pane.image_cache());
+    pane.reads
+        .start(&server, &directory, sid, path, attempt, find, prior, image_cache);
 }
 
 /// Opens workspace-relative `path` (local or remote) as an isolated `oc-preview://` tab.
@@ -377,12 +508,62 @@ pub fn open_workspace_file_for_session(
     steal_focus: bool,
     tx: &mut Tx,
 ) {
-    // A skill's virtual file is no file of the folder the browser pane can show.
-    if lines.is_none() && !crate::data::is_virtual_skill(path) && host.opens_as_page(path) {
+    // A skill's or a machine's file is no file of the folder the browser pane can show.
+    if lines.is_none() && !crate::data::is_virtual(path) && host.opens_as_page(path) {
         host.open_workspace_preview(sid, path, tx);
         return;
     }
     open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, false, tx);
+}
+
+/// Opens `path` directly in the Files viewer (preserving Markdown/image/SVG/video/CSV/Office
+/// previews, while never bouncing to an isolated browser `oc-preview://` tab). Used for agent
+/// non-HTML `preview` requests so a normalized path can never mint a user-driven HTML preview.
+pub fn open_workspace_file_viewer(
+    host: &mut dyn FilesHost,
+    sid: &str,
+    path: &str,
+    preview: bool,
+    lines: Option<(u32, u32)>,
+    steal_focus: bool,
+    tx: &mut Tx,
+) {
+    open_workspace_file_in_viewer(host, sid, path, preview, lines, steal_focus, false, tx);
+}
+
+/// Prepares `path` in `sid` for a fresh agent preview open, mirroring `watch::reload` for videos
+/// and `file/renderer.tsx:666` (`files.sync(..., { force: true })`) for other files.
+/// Returns `true` when the caller should follow up with `read_file(host, sid, path, true)`
+/// after opening the tab (never `true` for videos or placeholder `Loading` docs with no read
+/// running yet).
+pub fn prepare_preview_reload(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
+    if video::is_video(path) {
+        let pane = host.files_mut();
+        pane.reads.clear(sid, path);
+        pane.forget_video_auth(sid, path);
+        if let Some(ws) = pane.sessions.get_mut(sid) {
+            ws.videos.remove(path);
+            ws.docs.remove(path);
+        }
+        return false;
+    }
+    let pane = host.files_mut();
+    let running = pane.reads.running(sid, path);
+    let Some(ws) = pane.sessions.get_mut(sid) else {
+        return running;
+    };
+    // Do not include `evicted_docs`: `ensure_file_loaded` already kicks off read attempt #1
+    // when `ws.docs` lacks `path`, so returning `true` here would force a duplicate download.
+    let has_content = ws.docs.get(path).is_some_and(|d| d.content().has_content())
+        || ws.evicted_images.contains_key(path);
+    if ws
+        .docs
+        .get(path)
+        .is_some_and(|d| d.content().is_missing() || d.content().is_failed())
+    {
+        ws.invalidate_document(path);
+    }
+    has_content || running
 }
 
 /// Opens `path` directly in the Files code viewer in forced source mode (never bouncing back to
@@ -410,6 +591,26 @@ fn open_workspace_file_in_viewer(
     force_source: bool,
     tx: &mut Tx,
 ) {
+    // Snapshot existing concrete `file:` tabs (including restored-on-launch preview tabs) before
+    // `open_side_tab` can overwrite the preview slot, so `prune_closed_tabs` only reclaims files
+    // opened as `file:` tabs and never evicts third-party `Workspace.OpenDocument` handles.
+    let prior_tabs: Vec<String> = host
+        .session_open_file_tabs(sid)
+        .0
+        .iter()
+        .filter_map(|id| crate::data::file_tab_path(id))
+        .collect();
+    {
+        let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
+        ws.tab_opened.extend(prior_tabs);
+        ws.tab_opened.insert(path.to_owned());
+        // Apply forced source mode *before* `ensure_file_loaded` so `start_read` sees
+        // `is_forced_source()` and skips eager 2x SVG rasterization.
+        if force_source {
+            ws.close_preview(path);
+            ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
+        }
+    }
     ensure_file_loaded(host, sid, path);
     // A file outside the session's folder (`links::open_outside_file`), and a skill's virtual
     // file, is not in its tree and is not watched.
@@ -418,10 +619,6 @@ fn open_workspace_file_in_viewer(
         watch::watch(host, sid, path);
     }
     let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
-    if force_source {
-        ws.close_preview(path);
-        ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
-    }
     ws.narrow = ws.narrow.step(narrow::NarrowFilesEvent::Opened);
     ws.push_recent(path);
     // Ensure parent folders in the tree are expanded so the active file highlights in context.
@@ -446,6 +643,60 @@ fn open_workspace_file_in_viewer(
     // `SIDE_SPRING` (`show_pane_tab`). Removes the transient `file:open` tab once a concrete
     // file is picked (`file/renderer.tsx:128`).
     host.open_side_tab(sid, &file_tab_key(path), preview, steal_focus, true, tx);
+    // Preview-tab replacement in `features/panels` overwrites the slot without firing
+    // `on_side_tab_closing`, so drop displaced file buffers and server watches immediately.
+    prune_closed_tabs(host, sid, Some(path));
+}
+
+/// Drops cached documents, decoded images, videos, derived HTML/table projections, and server
+/// watches for `tab_opened` files in `sid` that are no longer present in its open side-panel strip
+/// (for example when single-clicking through files replaces the transient preview tab). Never
+/// removes documents opened solely by plugins via `Workspace.OpenDocument`, and skips fixture mode
+/// and parked-server sessions.
+pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: Option<&str>) {
+    if !host.is_live() || host.session_directory(sid).is_none() {
+        return;
+    }
+    if host.files().sessions.get(sid).is_none_or(|ws| ws.tab_opened.is_empty()) {
+        return;
+    }
+    let (opened, _) = host.session_open_file_tabs(sid);
+    let open_paths: std::collections::HashSet<String> = opened
+        .iter()
+        .filter_map(|id| crate::data::file_tab_path(id))
+        .collect();
+    let stale: Vec<String> = {
+        let Some(ws) = host.files().sessions.get(sid) else { return };
+        ws.tab_opened
+            .iter()
+            .filter(|p| {
+                keep_path != Some(p.as_str())
+                    && !open_paths.contains(p.as_str())
+                    && !ws.link_opens.contains_key(p.as_str())
+            })
+            .cloned()
+            .collect()
+    };
+    if stale.is_empty() {
+        return;
+    }
+    {
+        let pane = host.files_mut();
+        for path in &stale {
+            pane.reads.clear(sid, path);
+            pane.forget_video_auth(sid, path);
+            pane.mounted_image_pins.retain(|(s, p)| !(s == sid && p == path));
+        }
+        if let Some(ws) = pane.sessions.get_mut(sid) {
+            for path in &stale {
+                ws.close_file(path);
+            }
+        }
+        pane.maybe_drop_image_cache();
+    }
+    for path in &stale {
+        watch::unwatch(host, sid, path);
+    }
 }
 
 pub fn filtered_sidebar_files(host: &dyn FilesHost, session_id: &str) -> Vec<String> {

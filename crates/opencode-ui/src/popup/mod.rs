@@ -43,8 +43,8 @@ pub const PRESS_ON_DOWN: bool = true;
 /// The tallest a drawn menu gets before its rows scroll: eleven rows and most of the twelfth.
 pub(super) const MAX_H: f32 = 2.0 * MENU.inset + 11.5 * MENU.row_h;
 
-/// A drawn menu's narrowest, as Desktop's: a dropdown's, and a right-click menu's.
-pub(super) const MIN_W: f32 = 96.0;
+/// A drawn menu's narrowest, matching Desktop's `menu-v2-content` (`packages/ui/src/navigation/menu/menu.css:12`).
+pub(super) const MIN_W: f32 = 160.0;
 
 /// The location card's rows (`session-identity-header.css`): 2 apart, 8 in on both sides.
 pub(super) const CARD: popover::Look = popover::Look { row_gap: 2.0, pad_l: 8.0, pad_r: 8.0, ..MENU };
@@ -85,6 +85,12 @@ pub trait PopupHost: Sized {
     /// Current frame clock in seconds, used to expire native AppKit repost-suppression windows.
     fn clock(&self) -> f64;
 
+    /// Whether [`open`] presents native OS pop-up menus (`Tx::popup_menu`, macOS `NSMenu`) rather
+    /// than in-window drawn `menu-v2` surfaces. Defaults to [`NATIVE`] (`cfg!(target_os = "macos")`).
+    fn native_menus(&self) -> bool {
+        NATIVE
+    }
+
     /// Called when a drawn popup takes keyboard focus (either its search field or its menu
     /// surface), allowing the host to blur active text editors such as the session composer.
     fn on_focus_taken(&mut self) {}
@@ -124,6 +130,12 @@ pub trait PopupHost: Sized {
     /// intact.
     fn over_modal(&self) -> bool {
         false
+    }
+
+    /// Custom rows appended beneath a drawn root menu's items (for example plugin
+    /// `session.message.menu` slots). Returns empty by default.
+    fn menu_footer(&self, _p: &Pal, _menu: &Menu) -> Vec<El> {
+        Vec::new()
     }
 }
 
@@ -239,7 +251,8 @@ pub struct Popup<S> {
     /// Kept out of the view's state: a move alone redraws nothing.
     pub(super) pointer: std::cell::Cell<[[f32; 2]; 2]>,
     /// Whether an open submenu outlives the pointer crossing its menu ([submenu]).
-    pub(super) submenu: submenu::State,
+    /// Kept out of the view's state: pointer aims and row leaves alone redraw nothing.
+    pub(super) submenu: std::cell::Cell<submenu::State>,
 }
 
 impl<S> Default for Popup<S> {
@@ -259,12 +272,17 @@ impl<S> Popup<S> {
             rows: RefCell::new(Vec::new()),
             targets: RefCell::new(Vec::new()),
             pointer: std::cell::Cell::new([[0.0; 2]; 2]),
-            submenu: submenu::State::Steady,
+            submenu: std::cell::Cell::new(submenu::State::Steady),
         }
     }
 
     pub fn is_open(&self) -> bool {
         self.shown.is_some()
+    }
+
+    /// The opaque tag attached to the currently open menu (`Menu::tag`), if any.
+    pub fn tag_str(&self) -> Option<&str> {
+        self.shown.as_ref().and_then(|s| s.menu.tag_str())
     }
 
     /// A menu showing now holds the keyboard (Kobalte's focus their items, outside every pane).

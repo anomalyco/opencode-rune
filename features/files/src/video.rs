@@ -23,16 +23,42 @@ use crate::FilesHost;
 
 pub use opencode_kit::path::is_video;
 
+/// Open-codec web video containers (`.webm`, `.ogv`) that the embedded Chromium browser can
+/// decode natively (VP8/VP9/AV1, Opus/Vorbis/Theora) even when the OS native player cannot.
+pub fn is_open_web_video(path: &str) -> bool {
+    opencode_kit::path::basename(path)
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| {
+            !stem.is_empty() && (ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("ogv"))
+        })
+}
+
 /// Builds the `/api/fs/read/...` path and lowercase file extension for downloading remote media
 /// via `Authorization` HTTP headers (never `auth_token` query parameters).
 pub fn remote_read_request(directory: &str, path: &str) -> (String, String) {
     use opencode_search::query::{encode_fs_path, percent_encode};
+    // A machine's file streams over the server's machine route, wherever the server is.
+    if let Some(p) = opencode_kit::machine_path::parse(path) {
+        let ext = opencode_kit::path::basename(p.path).rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        return (opencode_kit::client::machine_file_route(path), ext);
+    }
+    // Outside-workspace absolute paths are read with their own parent folder as the Location
+    // (`packages/app/src/workspaces/files/model.tsx:169-175`, `features/files/src/data.rs:97-102`).
+    let (directory, rel) = if let Some(rel) = opencode_kit::path::strip_dir(path, directory) {
+        (directory, rel)
+    } else if opencode_kit::path::is_absolute(path) {
+        let folder = opencode_kit::path::parent(path);
+        (if folder.is_empty() { "/" } else { folder }, opencode_kit::path::basename(path))
+    } else {
+        (directory, path)
+    };
+    let normalized = rel.replace('\\', "/");
     let req = format!(
         "/api/fs/read/{}?location%5Bdirectory%5D={}",
-        encode_fs_path(path),
+        encode_fs_path(&normalized),
         percent_encode(directory)
     );
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let ext = opencode_kit::path::basename(rel).rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     (req, ext)
 }
 
@@ -48,6 +74,10 @@ pub fn source(server: Option<&opencode_kit::client::Server>, directory: &str, pa
         let (req, _) = remote_read_request(directory, path);
         s.stream_url(&req)
     };
+    // A machine's file is on no disk here, local server or not.
+    if crate::data::is_machine_file(path) {
+        return server.and_then(stream_url);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         return server.and_then(stream_url);
@@ -62,8 +92,20 @@ pub fn source(server: Option<&opencode_kit::client::Server>, directory: &str, pa
     }
 }
 
+/// Mark a ticketed machine-file stream URL stale one minute before expiry so reloads near the
+/// deadline fetch a working ticket (`packages/app/src/workspaces/files/model.tsx:239,254`, `opencode#68279`).
+const TICKET_REFRESH_MARGIN_MS: u64 = 60_000;
+
+/// Resolved media source for an authenticated remote video: either a signed ticket stream URL
+/// (for paired-machine files, `opencode#68279`) or an authenticated `TempMediaFile` download.
 #[cfg(not(target_arch = "wasm32"))]
-type AuthVideoDone = (String, String, u64, Result<opencode_kit::client::TempMediaFile, String>);
+pub(crate) enum AuthVideoSource {
+    Stream { url: String, expires_in: Option<std::time::Duration> },
+    Temp(opencode_kit::client::TempMediaFile),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type AuthVideoDone = (String, String, u64, Result<AuthVideoSource, String>);
 
 /// Lifecycle of one authenticated remote video download.
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,11 +217,31 @@ impl AuthVideoDownloads {
         let (req, ext) = remote_read_request(directory, path);
         let sid_owned = sid.to_owned();
         let path_owned = path.to_owned();
+        let is_machine = crate::data::is_machine_file(path);
         let tx = self.tx.clone();
         if std::thread::Builder::new()
             .name("opencode-auth-video".into())
             .spawn(move || {
-                let res = srv.download_media_temp(&req, &ext);
+                // Paired-machine videos on password-protected servers stream via signed ticket URLs
+                // when supported, falling back to full authenticated download on failure (`opencode#68279`).
+                let res = if is_machine
+                    && let Ok(ticket) = srv.machine_file_ticket(&path_owned)
+                    && let Some(server_now_ms) = srv.head_ticket(&ticket.url)
+                {
+                    let expires_in = ticket.expires.map(|ms| {
+                        let margin_ms = ms.saturating_sub(TICKET_REFRESH_MARGIN_MS);
+                        let now_ms = server_now_ms.unwrap_or_else(|| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map_or(0, |d| d.as_millis() as u64)
+                        });
+                        std::time::Duration::from_millis(margin_ms.saturating_sub(now_ms))
+                    });
+                    Ok(AuthVideoSource::Stream { url: ticket.url, expires_in })
+                } else {
+                    srv.download_media_temp(&req, &ext).map(AuthVideoSource::Temp)
+                };
                 let _ = tx.send((sid_owned, path_owned, attempt, res));
                 if let Some(w) = waker {
                     w();
@@ -271,15 +333,6 @@ fn step_time_update(state: &mut TimeUpdate, event: TimeUpdateEvent) -> TimeUpdat
     }
 }
 
-/// Decode-failure fallback lifecycle for an open video clip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DecodeFallback {
-    #[default]
-    Active,
-    /// Decoding failed and the file has been handed off to ordinary file reading.
-    ReadingAsFile,
-}
-
 /// Snapshot of visible video presentation state used to detect discrete updates (end-of-stream,
 /// late metadata, mute/scrub/tick changes) without hashing idle deadlines or hidden timestamps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -307,9 +360,13 @@ pub struct FileVideo {
     /// Last presentation snapshot reported to the Files panel.
     reported: Cell<Option<Presentation>>,
     /// The timeline under a drag: the clip time it points at.
-    pub scrub: Scrub,
-    /// Decode-failure handoff state (`poll`).
-    fallback: DecodeFallback,
+    scrub: Cell<Scrub>,
+    /// Monotonic deadline when a signed read URL becomes stale (1 minute before expiry, anchored
+    /// to the server `Date` header when exposed to avoid clock skew), so the next plain load
+    /// fetches a fresh URL while keeping an already-open player visible (`opencode#68279`,
+    /// `opencode#68381`).
+    #[cfg(not(target_arch = "wasm32"))]
+    ticket_expires_at: Option<std::time::Instant>,
     /// Keeps an authenticated remote download alive on disk until this player drops.
     #[cfg(not(target_arch = "wasm32"))]
     _temp_file: Option<opencode_kit::client::TempMediaFile>,
@@ -329,11 +386,20 @@ impl FileVideo {
             overlay: Cell::default(),
             time_update: Cell::default(),
             reported: Cell::default(),
-            scrub: Scrub::Idle,
-            fallback: DecodeFallback::Active,
+            scrub: Cell::new(Scrub::Idle),
+            #[cfg(not(target_arch = "wasm32"))]
+            ticket_expires_at: None,
             #[cfg(not(target_arch = "wasm32"))]
             _temp_file: None,
         }
+    }
+
+    /// A streamed clip authorized by a signed machine-file URL that goes stale after `expires_in`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_ticket(url: &str, expires_in: Option<std::time::Duration>, waker: Option<rune::Waker>) -> FileVideo {
+        let mut clip = Self::new(url, waker);
+        clip.ticket_expires_at = expires_in.and_then(|d| std::time::Instant::now().checked_add(d));
+        clip
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -342,6 +408,19 @@ impl FileVideo {
         let mut clip = Self::new(&path, waker);
         clip._temp_file = Some(temp);
         Some(clip)
+    }
+
+    /// Whether this clip's signed read URL has reached its refresh margin and should be re-issued
+    /// on the next plain load (`content.expired`, `opencode#68279`, `opencode#68381`).
+    pub fn ticket_expired(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ticket_expires_at.is_some_and(|at| std::time::Instant::now() >= at)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// It can't play (Desktop's `decode.failed`).
@@ -353,17 +432,21 @@ impl FileVideo {
         self.overlay.get() == Overlay::Loading
     }
 
+    pub fn scrub(&self) -> Scrub {
+        self.scrub.get()
+    }
+
     /// Chromium's controls show (and so does Desktop's expand button).
     pub fn controls_shown(&self) -> bool {
-        self.overlay.get().shown() || self.scrub != Scrub::Idle
+        self.overlay.get().shown() || self.scrub.get() != Scrub::Idle
     }
 
     fn presentation(&self) -> Presentation {
         let p = &self.player;
         let shown = self.controls_shown();
-        let scrub_bits = match self.scrub {
+        let scrub_bits = match self.scrub.get() {
             Scrub::Idle => None,
-            Scrub::Dragging { at, .. } => Some(at.to_bits()),
+            Scrub::Dragging { preview, .. } => Some(preview.at().to_bits()),
         };
         Presentation {
             state: std::mem::discriminant(&p.state()),
@@ -415,6 +498,31 @@ impl FileVideo {
         }
         eff.redraw
     }
+
+    fn flush_pending_seek(&self) {
+        let mut scrub = self.scrub.get();
+        if matches!(scrub, Scrub::Dragging { preview: PreviewSeek::Pending(_), .. }) {
+            let effects = step_scrub(&mut scrub, ScrubEvent::Frame);
+            self.scrub.set(scrub);
+            if let Some(to) = effects.seek {
+                self.player.seek(to);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PreviewSeek {
+    Sent(f64),
+    Pending(f64),
+}
+
+impl PreviewSeek {
+    pub fn at(self) -> f64 {
+        match self {
+            Self::Sent(t) | Self::Pending(t) => t,
+        }
+    }
 }
 
 /// The timeline's drag (Chromium's range input): where it points, where it started (for cancel),
@@ -423,45 +531,47 @@ impl FileVideo {
 pub enum Scrub {
     #[default]
     Idle,
-    Dragging { at: f64, origin: f64, resume: bool },
+    Dragging { preview: PreviewSeek, origin: f64, resume: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
 enum ScrubEvent {
     Down { at: f64, origin: f64, playing: bool },
     Move { at: f64 },
+    Frame,
     Up { at: f64, cancelled: bool },
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SeekKind {
-    Fast(f64),
-    Exact(f64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ScrubEffects {
     pause: bool,
     play: bool,
-    seek: Option<SeekKind>,
+    seek: Option<f64>,
 }
 
 fn step_scrub(state: &mut Scrub, event: ScrubEvent) -> ScrubEffects {
     match (*state, event) {
         (Scrub::Idle, ScrubEvent::Down { at, origin, playing }) => {
-            *state = Scrub::Dragging { at, origin, resume: playing };
-            ScrubEffects { pause: playing, play: false, seek: Some(SeekKind::Fast(at)) }
+            *state = Scrub::Dragging { preview: PreviewSeek::Sent(at), origin, resume: playing };
+            ScrubEffects { pause: playing, play: false, seek: Some(at) }
         }
-        (Scrub::Dragging { origin, resume, .. }, ScrubEvent::Down { at, .. } | ScrubEvent::Move { at }) => {
-            *state = Scrub::Dragging { at, origin, resume };
-            ScrubEffects { pause: false, play: false, seek: Some(SeekKind::Fast(at)) }
+        (Scrub::Dragging { preview, origin, resume }, ScrubEvent::Down { at, .. } | ScrubEvent::Move { at }) => {
+            if at != preview.at() {
+                *state = Scrub::Dragging { preview: PreviewSeek::Pending(at), origin, resume };
+            }
+            ScrubEffects::default()
         }
-        (Scrub::Dragging { origin, resume, .. }, ScrubEvent::Up { at, cancelled }) => {
+        (Scrub::Dragging { preview: PreviewSeek::Pending(at), origin, resume }, ScrubEvent::Frame) => {
+            *state = Scrub::Dragging { preview: PreviewSeek::Sent(at), origin, resume };
+            ScrubEffects { pause: false, play: false, seek: Some(at) }
+        }
+        (Scrub::Dragging { preview, origin, resume }, ScrubEvent::Up { at, cancelled }) => {
             let target = if cancelled { origin } else { at };
             *state = Scrub::Idle;
-            ScrubEffects { pause: false, play: resume, seek: Some(SeekKind::Exact(target)) }
+            let already_sent = matches!(preview, PreviewSeek::Sent(t) if t == target);
+            ScrubEffects { pause: false, play: resume, seek: (!already_sent).then_some(target) }
         }
-        (Scrub::Idle, ScrubEvent::Move { .. } | ScrubEvent::Up { .. }) => ScrubEffects::default(),
+        _ => ScrubEffects::default(),
     }
 }
 
@@ -475,11 +585,14 @@ fn video_mut<'a>(host: &'a mut dyn FilesHost, sid: &str, path: &str) -> Option<&
 
 /// Folds each open video's playback into its overlay, and moves a playing one's time on.
 pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
-    let mut instant_changed = false;
+    let mut loaded_changed = false;
     #[cfg(not(target_arch = "wasm32"))]
     while let Some((sid, path, attempt, res)) = host.files().auth_videos.take() {
         let waker = host.files().waker.clone();
-        let clip = res.ok().and_then(|temp| FileVideo::with_temp(temp, waker));
+        let clip = res.ok().and_then(|src| match src {
+            AuthVideoSource::Stream { url, expires_in } => Some(FileVideo::with_ticket(&url, expires_in, waker)),
+            AuthVideoSource::Temp(temp) => FileVideo::with_temp(temp, waker),
+        });
         let effect = host.files_mut().auth_videos.land(&sid, &path, attempt, clip.is_some());
         if !host.files().sessions.contains_key(&sid) {
             continue;
@@ -494,7 +607,7 @@ pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
                     doc.set_binary(0);
                     ws.docs.insert(path.clone(), doc);
                     ws.videos.insert(path, clip);
-                    instant_changed = true;
+                    loaded_changed = true;
                 }
             }
             AuthVideoEffect::FallbackRead => {
@@ -502,26 +615,23 @@ pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
                     ws.docs.insert(path.clone(), wrap.doc(&path, ""));
                 }
                 crate::ops::read_file(host, &sid, &path, true);
-                instant_changed = true;
+                loaded_changed = true;
             }
             AuthVideoEffect::None | AuthVideoEffect::Spawn { .. } => {}
         }
     }
     if host.files().sessions.values().all(|ws| ws.videos.is_empty()) {
-        if instant_changed {
-            tx.instant();
+        if loaded_changed {
+            tx.animated();
         }
-        return instant_changed;
+        return loaded_changed;
     }
     let now = tx.clock();
     let mut overlay_changed = false;
     let mut state_changed = false;
-    let mut read = Vec::new();
-    for (sid, ws) in host.files().sessions.iter() {
-        for (path, v) in ws.videos.iter() {
-            if v.failed() && v.fallback == DecodeFallback::Active {
-                read.push((sid.clone(), path.clone()));
-            }
+    for ws in host.files().sessions.values() {
+        for v in ws.videos.values() {
+            v.flush_pending_seek();
             let paused = !v.player.is_playing();
             let event = match (v.overlay.get(), v.player.state()) {
                 (Overlay::Loading, PlayerState::Loading) => None,
@@ -536,26 +646,15 @@ pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             state_changed |= v.presentation_changed();
         }
     }
-    // A clip that can't play is read as the file it is, as Desktop shows a failed decode.
-    for (sid, path) in read {
-        if let Some(ws) = host.files_mut().sessions.get_mut(&sid) {
-            if let Some(v) = ws.videos.get_mut(&path) {
-                v.fallback = DecodeFallback::ReadingAsFile;
-            }
-            ws.docs.remove(&path);
-        }
-        crate::ops::ensure_file_loaded(host, &sid, &path);
-        instant_changed = true;
-    }
     if overlay_changed || state_changed {
         host.touch_files();
     }
-    if overlay_changed {
+    if overlay_changed || state_changed || loaded_changed {
+        // Playback ticks must not snap another feature's motion in the same frame.
+        // The time and scrubber keep their immediate updates in the controls subtree.
         tx.animated();
-    } else if state_changed || instant_changed {
-        tx.instant();
     }
-    overlay_changed || state_changed || instant_changed
+    overlay_changed || state_changed || loaded_changed
 }
 
 /// Toggles play/pause for the video at `(sid, path)`; returns `true` if a live video was toggled.
@@ -648,19 +747,22 @@ pub(super) fn on_timeline_drag(host: &mut dyn FilesHost, sid: &str, path: &str, 
         Phase::Move => ScrubEvent::Move { at },
         Phase::Up => ScrubEvent::Up { at, cancelled: d.cancelled() },
     };
-    let effects = step_scrub(&mut v.scrub, event);
+    let mut scrub = v.scrub.get();
+    let effects = step_scrub(&mut scrub, event);
+    v.scrub.set(scrub);
     if effects.pause {
         v.player.pause();
     }
-    match effects.seek {
-        Some(SeekKind::Fast(to)) => v.player.seek_fast(to),
-        Some(SeekKind::Exact(to)) => v.player.seek(to),
-        None => {}
+    if let Some(to) = effects.seek {
+        v.player.seek(to);
     }
     if effects.play {
         v.player.play();
     }
     let now = tx.clock();
+    if d.phase == Phase::Move {
+        tx.wake_at(now);
+    }
     if d.phase == Phase::Up {
         let paused = !v.player.is_playing();
         v.step_overlay(Event::Playback { paused, now }, tx);

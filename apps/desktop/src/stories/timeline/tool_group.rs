@@ -3,7 +3,7 @@
 //! end held as Desktop's pinned timeline keeps it; S scrolls into the open group so its header sticks to the top;
 //! R replays open, scroll, then shut from the stuck header.
 
-use opencode_kit::model::{Assistant, Message, Part, ToolStatus};
+use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus};
 use rune::{Play, Tx};
 
 use crate::App;
@@ -12,18 +12,26 @@ use crate::stories::{Trigger, replay, sid};
 pub const KEYS: &[Trigger] = &[
     replay(open),
     Trigger { key: 'o', label: "Open or shut the group", run: |s, tx| flip(s, tx) },
+    Trigger { key: 'a', label: "Add live action", run: |s, _| add_next_step(s) },
     Trigger { key: 's', label: "Scroll into the group", run: |s, tx| scroll(s, tx) },
 ];
 
 /// The group's row key (`turns::fold` keys a group by its first tool's id).
 pub const GROUP: &str = "c-call_fold_00";
 const TOOLS: usize = 40;
+const LIVE_TOOLS: usize = 50;
+
+const GROUP_VARIANTS: &[(&str, usize)] = &[
+    ("Settled (40 tools)", 0),
+    ("In progress (50 actions)", 1),
+    ("Interactive (50 in progress)", 2),
+];
 
 /// Ends session `session` with a prompt, a turn that used [`TOOLS`] tools, and its answer.
 pub fn add_long_group(s: &mut App, session: &str) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
     let names = ["read", "grep", "shell", "glob", "read", "execute", "skill"];
-    let parts = (0..TOOLS)
+    let parts: Vec<Part> = (0..TOOLS)
         .map(|k| {
             let name = names[k % names.len()];
             Part::Tool {
@@ -31,30 +39,85 @@ pub fn add_long_group(s: &mut App, session: &str) {
                 name: name.into(),
                 status: ToolStatus::Completed,
                 title: format!("src/net/stream_{k:02}.rs"),
-                input: serde_json::Value::Null,
                 files: vec![],
-                metadata: serde_json::Value::Null,
+                payload: ToolPayload::new(name, serde_json::Value::Null, serde_json::Value::Null),
             }
         })
         .collect();
     t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Look through the reconnect code again before you merge.".into() });
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: Some(1), parts, ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: Some(1), parts: parts.into(), ..Default::default() }));
     let answer = vec![Part::Text { text: "Read it all again: the watchdog and the backoff hold up.".into() }];
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold2".into(), completed: Some(2), parts: answer, ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold2".into(), completed: Some(2), parts: answer.into(), ..Default::default() }));
+}
+
+fn live_tool_part(k: usize, status: ToolStatus) -> Part {
+    let (name, title, input) = match k % 6 {
+        0 => ("shell", String::new(), serde_json::json!({ "command": format!("cargo check -p crate_{k:02} --all-targets") })),
+        1 => ("read", String::new(), serde_json::json!({ "filePath": format!("crates/session-view/src/module_{k:02}.rs") })),
+        2 => ("grep", String::new(), serde_json::json!({ "pattern": format!("scroll_to_bottom_{k:02}") })),
+        3 => ("glob", String::new(), serde_json::json!({ "pattern": format!("crates/**/step_{k:02}*.rs") })),
+        4 => ("execute", format!("Inspect layout pass {k:02}"), serde_json::json!({ "code": format!("await tools.read({{ path: \"src/step_{k:02}.rs\" }});") })),
+        _ => ("skill", String::new(), serde_json::json!({ "name": format!("check-{k:02}") })),
+    };
+    let payload = ToolPayload::new(name, input, serde_json::Value::Null);
+    Part::Tool { id: format!("call_fold_{k:02}"), name: name.into(), status, title, files: vec![], payload }
+}
+
+/// Ends session `session` with an in-progress turn that has already run [`LIVE_TOOLS`] actions
+/// and is still actively executing the last one.
+fn add_live_long_group(s: &mut App, session: &str) {
+    let Some(t) = s.transcripts.get_mut(session) else { return };
+    let parts: Vec<Part> = (0..LIVE_TOOLS)
+        .map(|k| live_tool_part(k, if k + 1 == LIVE_TOOLS { ToolStatus::Running } else { ToolStatus::Completed }))
+        .collect();
+    t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Audit every scroll anchor and fold transition across the timeline crates.".into() });
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: None, parts: parts.into(), ..Default::default() }));
+    s.running.insert(session.to_owned());
+}
+
+fn push_live_step(s: &mut App, session: &str) {
+    let Some(t) = s.transcripts.get_mut(session) else { return };
+    let Some(Message::Assistant(a)) = t.messages.last_mut() else { return };
+    let mut parts = a.parts.to_vec();
+    if let Some(Part::Tool { status, .. }) = parts.last_mut() {
+        *status = ToolStatus::Completed;
+    }
+    let next = parts.len();
+    parts.push(live_tool_part(next, ToolStatus::Running));
+    a.parts = parts.into();
+}
+
+fn add_next_step(s: &mut App) {
+    let id = sid(s);
+    push_live_step(s, &id);
 }
 
 fn open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
     let id = sid(s);
-    add_long_group(s, &id);
-    tx.after(0.6, |s, tx| flip(s, tx));
-    tx.after(1.6, |s, tx| scroll(s, tx));
-    tx.after(2.8, |s, tx| flip(s, tx));
+    match *s.fixture_run.variant {
+        1 => {
+            add_live_long_group(s, &id);
+            let id1 = id.clone();
+            tx.after(0.8, |s, tx| flip(s, tx));
+            tx.after(2.2, move |s, _| push_live_step(s, &id1));
+            tx.after(3.0, |s, tx| flip(s, tx));
+            tx.after(3.9, |s, tx| flip(s, tx));
+        }
+        2 => add_live_long_group(s, &id),
+        _ => {
+            add_long_group(s, &id);
+            tx.after(0.6, |s, tx| flip(s, tx));
+            tx.after(1.6, |s, tx| scroll(s, tx));
+            tx.after(2.8, |s, tx| flip(s, tx));
+        }
+    }
 }
 
 /// Opens or shuts the group, as a press on its header does.
 fn flip(s: &mut App, tx: &mut Tx) {
-    crate::disclosure::toggle_group(GROUP.into())(s, tx);
+    let count = if *s.fixture_run.variant >= 1 { LIVE_TOOLS } else { TOOLS };
+    crate::disclosure::toggle_group_rows(GROUP.into(), count as f32 * 32.0, count)(s, tx);
 }
 
 /// Scrolls the open group's twentieth step to the middle of the timeline, under its stuck header.
@@ -64,11 +127,23 @@ fn scroll(s: &mut App, tx: &mut Tx) {
     }
 }
 
-const KNOBS: &[rune_knobs::Group] = &[rune_knobs::Group::new("Tool group", "stage", &[crate::disclosure::FOLD_SPEED, crate::disclosure::FOLD_FEATHER])];
+const KNOBS: &[rune_knobs::Group] = &[rune_knobs::Group::new("Tool group", "stage", &[crate::disclosure::FOLD_SPEED, crate::knobs::ROW_GROWTH, crate::disclosure::FOLD_FEATHER])];
+
+const EXEC_SHEET_VARIANTS: &[(&str, usize)] = &[
+    ("JSON output", 0),
+    ("Short scalar (200)", 1),
+    ("Long line (x-scroll)", 2),
+    ("Long independent scroll", 3),
+    ("Failed error", 4),
+    ("Running", 5),
+];
+
+const EXEC_SHEET_KEYS: &[Trigger] = &[replay(|s, _| execute_sheet_variant(s, *s.fixture_run.variant))];
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
-    crate::stories::Story::session("Timeline/Long tool group", KEYS).knobs(KNOBS),
+    crate::stories::Story::session("Timeline/Long tool group", KEYS).knobs(KNOBS).variants(GROUP_VARIANTS),
     crate::stories::Story::session("Timeline/Tool row fold", ROW_KEYS).knobs(ROW_KNOBS),
+    crate::stories::Story::session("Dialogs/Execute", EXEC_SHEET_KEYS).variants(EXEC_SHEET_VARIANTS),
 ]);
 
 // Timeline › Tool row fold (t1484): the tour's shell group open, its Shell and Execute rows
@@ -127,16 +202,15 @@ fn tour_running(s: &mut App) {
         name: name.into(),
         status,
         title: String::new(),
-        input,
         files: vec![],
-        metadata,
+        payload: ToolPayload::new(name, input, metadata),
     };
     let parts = vec![
         tool("call_live_shell", "shell", ToolStatus::Running, serde_json::json!({ "command": "kiln test --all" }), serde_json::json!({ "output": "running 126 tests\ntest cache::tests::evicts_oldest ... ok\ntest graph::tests::cycles_are_errors ... ok\n" })),
         tool("call_live_search", "websearch", ToolStatus::Running, serde_json::json!({ "query": "kiln doctor exit codes" }), serde_json::Value::Null),
         tool("call_live_edit", "edit", ToolStatus::Pending, serde_json::Value::Null, serde_json::Value::Null),
     ];
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zztourlive".into(), parts, ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zztourlive".into(), parts: parts.into(), ..Default::default() }));
     s.running.insert(crate::stories::fixture_ids::TOUR.into());
     s.timeline_fx.expanded.extend(["c-call_live_shell".to_owned(), "tool:call_live_shell".to_owned()]);
 }
@@ -148,13 +222,17 @@ fn long_command(s: &mut App) {
     let command = "D=/tmp/kiln-shots; perl -e 'alarm 60; exec @ARGV' \"/Applications/Browser.app/Contents/MacOS/Browser\" --headless=new --disable-gpu --no-first-run --user-data-dir=$(mktemp -d) --hide-scrollbars --force-device-scale-factor=1 --window-size=1600,3400 --screenshot=$D/full.png \"file://$D/index.html\" 2>&1 | tail -3; ls -la $D";
     for m in &mut t.messages {
         let Message::Assistant(a) = m else { continue };
-        for part in &mut a.parts {
-            if let Part::Tool { id, input, .. } = part
+        a.parts.update_each(|_, part| {
+            if let Part::Tool { id, name, payload, .. } = part
                 && id == "call_shell_tour"
             {
+                let mut input = payload.input();
                 input["command"] = command.into();
+                *payload = ToolPayload::new(name, input, payload.metadata());
+                return true;
             }
-        }
+            false
+        });
     }
 }
 
@@ -168,11 +246,10 @@ fn shell_link(s: &mut App) {
         name: "shell".into(),
         status: ToolStatus::Running,
         title: String::new(),
-        input: serde_json::json!({ "command": "kiln publish --notes" }),
         files: vec![],
-        metadata: serde_json::json!({ "output": "https://kiln.example.com/releases/2026.1.0\npublished kiln 2026.1.0, the notes are at the address above\n" }),
+        payload: ToolPayload::new("shell", serde_json::json!({ "command": "kiln publish --notes" }), serde_json::json!({ "output": "https://kiln.example.com/releases/2026.1.0\npublished kiln 2026.1.0, the notes are at the address above\n" })),
     };
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zztourlink".into(), parts: vec![part], ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zztourlink".into(), parts: vec![part].into(), ..Default::default() }));
     s.running.insert(crate::stories::fixture_ids::TOUR.into());
     s.timeline_fx.expanded.extend(["c-call_link_shell".to_owned(), "tool:call_link_shell".to_owned()]);
 }
@@ -194,23 +271,26 @@ fn codemode_scene(s: &mut App, full_codemode: bool, separate: bool) {
         name: "execute".into(),
         status: ToolStatus::Completed,
         title: String::new(),
-        input: serde_json::json!({ "code": "await tools.read({ path: \"src/main.rs\" });\nreturn \"ok\";" }),
         files: vec![],
-        metadata: serde_json::json!({
-            "toolCalls": [
-                { "tool": "read", "status": "completed", "input": { "path": "src/main.rs" } },
-                { "tool": "edit", "status": "completed", "input": { "path": "src/main.rs" } }
-            ],
-            "files": [
-                { "file": "src/main.rs", "status": "modified", "additions": 1, "deletions": 0, "patch": patch }
-            ],
-            "output": "updated src/main.rs\ndone"
-        }),
+        payload: ToolPayload::new(
+            "execute",
+            serde_json::json!({ "code": "await tools.read({ path: \"src/main.rs\" });\nreturn \"ok\";" }),
+            serde_json::json!({
+                "toolCalls": [
+                    { "tool": "read", "status": "completed", "input": { "path": "src/main.rs" } },
+                    { "tool": "edit", "status": "completed", "input": { "path": "src/main.rs" } }
+                ],
+                "files": [
+                    { "file": "src/main.rs", "status": "modified", "additions": 1, "deletions": 0, "patch": patch }
+                ],
+                "output": "updated src/main.rs\ndone"
+            }),
+        ),
     };
     let reply = Assistant {
         id: "msg_zzcodemode".into(),
         completed: Some(1),
-        parts: vec![call],
+        parts: vec![call].into(),
         ..Default::default()
     };
     if let Some(t) = s.transcripts.get_mut(&session)
@@ -236,21 +316,24 @@ fn codemode_bun_scene(s: &mut App) {
         name: "execute".into(),
         status: ToolStatus::Completed,
         title: String::new(),
-        input: serde_json::json!({ "code": "await Bun.file(\"Cargo.toml\").text();" }),
         files: vec![],
-        metadata: serde_json::json!({
-            "toolCalls": [
-                { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "Cargo.toml" } },
-                { "tool": "Bun", "status": "completed", "input": { "method": "sleep" } },
-                { "tool": "grep", "status": "completed", "input": { "pattern": "session-view" } }
-            ],
-            "output": "done"
-        }),
+        payload: ToolPayload::new(
+            "execute",
+            serde_json::json!({ "code": "await Bun.file(\"Cargo.toml\").text();" }),
+            serde_json::json!({
+                "toolCalls": [
+                    { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "Cargo.toml" } },
+                    { "tool": "Bun", "status": "completed", "input": { "method": "sleep" } },
+                    { "tool": "grep", "status": "completed", "input": { "pattern": "session-view" } }
+                ],
+                "output": "done"
+            }),
+        ),
     };
     let reply = Assistant {
         id: "msg_zzcodemode_bun".into(),
         completed: Some(1),
-        parts: vec![call],
+        parts: vec![call].into(),
         ..Default::default()
     };
     if let Some(t) = s.transcripts.get_mut(&session)
@@ -273,18 +356,16 @@ fn long_summary_scene(s: &mut App) {
         name: "edit".into(),
         status: ToolStatus::Completed,
         title: String::new(),
-        input: serde_json::json!({ "filePath": path }),
         files: vec![],
-        metadata: serde_json::Value::Null,
+        payload: ToolPayload::new("edit", serde_json::json!({ "filePath": path }), serde_json::Value::Null),
     };
     let tool_part = |id: &str, name: &str| Part::Tool {
         id: id.into(),
         name: name.into(),
         status: ToolStatus::Completed,
         title: String::new(),
-        input: serde_json::Value::Null,
         files: vec![],
-        metadata: serde_json::Value::Null,
+        payload: ToolPayload::new(name, serde_json::Value::Null, serde_json::Value::Null),
     };
     let mut short_parts: Vec<Part> = (0..3).map(|i| edit_part(&format!("call_ls_a_{i}"), &format!("src/a_{i}.rs"))).collect();
     short_parts.extend((0..2).map(|i| tool_part(&format!("call_ls_ac_{i}"), "shell")));
@@ -305,14 +386,14 @@ fn long_summary_scene(s: &mut App) {
 
     t.messages = vec![
         Message::User { id: "msg_ls_u1".into(), text: "Check collapsed summary headers.".into() },
-        Message::Assistant(Assistant { id: "msg_ls_a1".into(), completed: Some(1), parts: short_parts, ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_ls_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Short header baseline above.".into() }], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a1".into(), completed: Some(1), parts: short_parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Short header baseline above.".into() }].into(), ..Default::default() }),
         Message::User { id: "msg_ls_u2".into(), text: "Run the full browser verification pass.".into() },
-        Message::Assistant(Assistant { id: "msg_ls_a3".into(), completed: Some(3), parts: overflow_parts, ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_ls_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Overflowing secondary tool list above.".into() }], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a3".into(), completed: Some(3), parts: overflow_parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Overflowing secondary tool list above.".into() }].into(), ..Default::default() }),
         Message::User { id: "msg_ls_u3".into(), text: "Update the long filenames too.".into() },
-        Message::Assistant(Assistant { id: "msg_ls_a5".into(), completed: Some(5), parts: long_main_parts, ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_ls_a6".into(), completed: Some(6), parts: vec![Part::Text { text: "Long main filenames plus secondary tools above.".into() }], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a5".into(), completed: Some(5), parts: long_main_parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_ls_a6".into(), completed: Some(6), parts: vec![Part::Text { text: "Long main filenames plus secondary tools above.".into() }].into(), ..Default::default() }),
     ];
 }
 
@@ -327,10 +408,12 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
     ("tools-patch", |s| tour(s, Some("c-call_edit_tour"), &["tool:call_edit_tour/file:ci/build.yml", "tool:call_edit_tour/file:docs/toolchain.md"])),
     ("tools-shell", |s| tour(s, Some("c-call_shell_tour"), &["tool:call_shell_tour"])),
     ("tools-execute", |s| tour(s, Some("c-call_shell_tour"), &["tool:call_execute_tour", "tool:call_execute_tour/output"])),
-    ("tools-execute-code", |s| {
-        let open = format!("execute-details:{}:call_execute_tour", crate::stories::fixture_ids::TOUR);
-        tour(s, Some("c-call_shell_tour"), &[&open]);
-    }),
+    ("tools-execute-code", |s| execute_sheet_variant(s, 0)),
+    ("tools-execute-code-short", |s| execute_sheet_variant(s, 1)),
+    ("tools-execute-code-wrapped", |s| execute_sheet_variant(s, 2)),
+    ("tools-execute-code-long", |s| execute_sheet_variant(s, 3)),
+    ("tools-execute-code-error", |s| execute_sheet_variant(s, 4)),
+    ("tools-execute-code-running", |s| execute_sheet_variant(s, 5)),
     ("tools-shell-long", |s| {
         tour(s, Some("c-call_shell_tour"), &["tool:call_shell_tour"]);
         long_command(s);
@@ -343,4 +426,319 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
     ("tools-running", tour_running),
     ("tools-shell-link", shell_link),
     ("tools-long-summary", long_summary_scene),
+    ("codemode-flattened", codemode_flattened_scene),
+    ("codemode-script-cards", codemode_script_cards_scene),
+    ("codemode-waiting-shell", codemode_waiting_shell_scene),
+    ("codemode-flattened-experiment", codemode_flattened_experiment_scene),
 ]);
+
+fn codemode_flattened_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let flat_exec = Part::Tool {
+        id: "call_cm_flat".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Error,
+        files: vec![],
+        payload: ToolPayload::new(
+            "execute",
+            json!({ "code": "await search({ namespace: \"figma\" }); await tools.figma.get_frame({ id: \"1:2\" });" }),
+            json!({
+                "opencode-kit.error": "ReferenceError: frame is not defined",
+                "toolCalls": [
+                    { "tool": "search", "status": "completed", "input": { "namespace": "figma" } },
+                    {
+                        "tool": "figma.export_assets",
+                        "status": "completed",
+                        "input": {
+                            "id": "12:34",
+                            "configuration_options": "high-dpi",
+                            "tags": ["hero", "dark", "v2"],
+                            "payload": { "format": "png", "scale": 2, "transparent": true }
+                        }
+                    },
+                    {
+                        "tool": "browse.wait_for",
+                        "status": "completed",
+                        "input": { "tab": 905677, "selector": "form.usertext.cloneable", "timeout": 10000 }
+                    },
+                    { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                    { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                    { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                    { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                    { "tool": "llm", "status": "completed", "input": { "label": "Summarize frame layout" } }
+                ]
+            }),
+        ),
+    };
+    let fanout_calls: Vec<_> = (1..=12)
+        .map(|i| json!({ "tool": "read", "status": "completed", "input": { "path": format!("src/file_{i}.rs") } }))
+        .collect();
+    let fanout_exec = Part::Tool {
+        id: "call_cm_fanout".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        files: vec![],
+        payload: ToolPayload::new("execute", json!({ "code": "for (const f of files) await tools.read({ path: f })" }), json!({ "toolCalls": fanout_calls })),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cm_u1".into(), text: "Inspect Figma frame and scan 12 files.".into() },
+        Message::Assistant(Assistant { id: "msg_cm_a1".into(), completed: Some(1), parts: vec![flat_exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Flattened Code Mode calls above.".into() }].into(), ..Default::default() }),
+        Message::User { id: "msg_cm_u2".into(), text: "Scan all 12 files in a fan-out loop.".into() },
+        Message::Assistant(Assistant { id: "msg_cm_a3".into(), completed: Some(3), parts: vec![fanout_exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Unflattened fan-out Script row above.".into() }].into(), ..Default::default() }),
+    ];
+    s.timeline_fx.expanded.insert("c-call_cm_flat:call:0".into());
+    s.timeline_fx.expanded.insert("tool:call_cm_flat:call:1".into());
+    s.timeline_fx.expanded.insert("c-call_cm_fanout".into());
+}
+
+/// Headless verification scene for Code Mode timeline parity: expanded MCP params grid with
+/// aligned keys/pills/nested JSON, separate rounded script diff cards + consecutive 32 pt
+/// bordered counts cards (16 pt gap between every card), and open shell console (10x12 padding).
+fn codemode_script_cards_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let dir = s.session(sid).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let patch_a = "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,3 @@\n export const timeout = 5000;\n+export const retries = 3;\n export const host = \"api\";\n";
+    let patch_b = "--- a/src/client.ts\n+++ b/src/client.ts\n@@ -1,2 +1,2 @@\n-export const mode = \"old\";\n+export const mode = \"next\";\n export const ready = true;\n";
+    let patch_add = "--- /dev/null\n+++ b/src/helper.ts\n@@ -0,0 +1,2 @@\n+export const version = 2;\n+export const ok = true;\n";
+    let exec = Part::Tool {
+        id: "call_cm_cards".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        files: vec![],
+        payload: ToolPayload::new(
+            "execute",
+            json!({ "code": "await tools.figma.export_assets(...); await updateFiles();" }),
+            json!({
+                "toolCalls": [
+                    {
+                        "tool": "figma.export_assets",
+                        "status": "completed",
+                        "input": {
+                            "id": "12:34",
+                            "configuration_options": "high-dpi",
+                            "tags": ["hero", "dark", "v2"],
+                            "payload": { "format": "png", "scale": 2, "transparent": true }
+                        }
+                    },
+                    {
+                        "tool": "browse.wait_for",
+                        "status": "completed",
+                        "input": {
+                            "tab": 905677,
+                            "selector": "form.usertext.cloneable",
+                            "timeout": 10000
+                        }
+                    },
+                    {
+                        "tool": "shell",
+                        "status": "completed",
+                        "input": { "command": "bun test packages/session-ui" }
+                    }
+                ],
+                "opencode-kit.output": "{\"updated\":5,\"ok\":true}",
+                "files": [
+                    { "file": "src/config.ts", "status": "modified", "additions": 1, "deletions": 0, "patch": patch_a },
+                    { "file": "src/client.ts", "status": "modified", "additions": 1, "deletions": 1, "patch": patch_b },
+                    { "file": "src/helper.ts", "status": "added", "additions": 2, "deletions": 0, "patch": patch_add },
+                    { "file": "assets/banner.png", "status": "added", "additions": 0, "deletions": 0 },
+                    { "file": "dist/bundle.min.js", "status": "modified", "additions": 420, "deletions": 18 }
+                ]
+            }),
+        ),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cmsc_u1".into(), text: "Export assets and update config, client, banner, and bundle.".into() },
+        Message::Assistant(Assistant { id: "msg_cmsc_a1".into(), completed: Some(1), parts: vec![exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmsc_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated all four files.".into() }].into(), ..Default::default() }),
+    ];
+    s.timeline_fx.expanded.insert("c-call_cm_cards".into());
+}
+
+fn codemode_waiting_shell_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let exec = Part::Tool {
+        id: "call_cm_wait_shell".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Running,
+        files: vec![],
+        payload: ToolPayload::new("execute", json!({ "code": "await tools.shell({ command: \"bun test\" })" }), json!({
+            "toolCalls": [
+                { "tool": "read", "status": "completed", "input": { "path": "src/a.ts" } },
+                { "tool": "shell", "status": "running", "input": { "command": "bun test" } }
+            ]
+        })),
+    };
+    let trailing_read = Part::Tool {
+        id: "call_cm_read_done".into(),
+        name: "read".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        files: vec![],
+        payload: ToolPayload::new("read", json!({ "path": "src/c.ts" }), json!({})),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cmws_u1".into(), text: "Run the test suite via Code Mode.".into() },
+        Message::Assistant(Assistant { id: "msg_cmws_a1".into(), completed: None, parts: vec![exec, trailing_read].into(), ..Default::default() }),
+    ];
+    s.running.insert(sid.into());
+    s.timeline_fx.expanded.insert("c-call_cm_wait_shell:call:0".into());
+}
+
+/// Headless verification scene for `opencode#67515`: `full_codemode = true` + Experimental
+/// `New Code Mode timeline` enabled, flattening an `execute` script into native rows (`Read`,
+/// `Grep`, MCP `Called`, deduplicated `edit` -> separate file diff card) with hover `</>`
+/// `ExecuteDetails` action buttons and 12 pt group spacing.
+fn codemode_flattened_experiment_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let dir = s.session(sid).map(|i| i.directory.clone());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    s.settings.new_code_mode_timeline = Some(true);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let exec = Part::Tool {
+        id: "call_cm_exp".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        files: vec![],
+        payload: ToolPayload::new(
+            "execute",
+            json!({
+                "code": "const cfg = await tools.read({ path: \"src/config.ts\" });\nawait tools.grep({ pattern: \"newCodeModeTimeline\" });\nawait tools.edit({ path: \"src/config.ts\", oldString: \"false\", newString: \"true\" });\nawait tools.linear.get_issue({ id: \"ENG-42\" });"
+            }),
+            json!({
+                "output": "ok",
+                "toolCalls": [
+                    { "tool": "read", "status": "completed", "input": { "path": "src/config.ts" } },
+                    { "tool": "grep", "status": "completed", "input": { "pattern": "newCodeModeTimeline" }, "metadata": { "matches": 3 } },
+                    { "tool": "edit", "status": "completed", "input": { "path": "src/config.ts" } },
+                    { "tool": "linear_get_issue", "status": "completed", "input": { "id": "ENG-42" } }
+                ],
+                "files": [
+                    {
+                        "file": "src/config.ts",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 1,
+                        "patch": "@@ -1,3 +1,3 @@\n-export const flatten = false\n+export const flatten = true"
+                    }
+                ]
+            }),
+        ),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cmexp_u1".into(), text: "Enable the Code Mode timeline flag and check ENG-42.".into() },
+        Message::Assistant(Assistant { id: "msg_cmexp_a1".into(), completed: Some(1), parts: vec![exec].into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmexp_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated src/config.ts and fetched ENG-42.".into() }].into(), ..Default::default() }),
+    ];
+    s.timeline_fx.expanded.insert("c-call_cm_exp:call:0".into());
+}
+fn execute_sheet_variant(s: &mut App, variant: usize) {
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    let open = format!("execute-details:{sid}:call_execute_tour");
+    tour(s, Some("c-call_shell_tour"), &[&open]);
+    if variant == 0 {
+        return;
+    }
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    for m in &mut t.messages {
+        let Message::Assistant(a) = m else { continue };
+        a.parts.update_each(|_, part| {
+            let Part::Tool { id, name, status, payload, .. } = part else { return false };
+            if id != "call_execute_tour" {
+                return false;
+            }
+            let (next_status, input, metadata) = match variant {
+                1 => (
+                    ToolStatus::Completed,
+                    json!({ "code": "const res = await fetch(\"https://kiln.example.com/health\");\nreturn res.status;" }),
+                    json!({ "output": "200" }),
+                ),
+                2 => (
+                    ToolStatus::Completed,
+                    json!({
+                        "code": "const r = await tools.shell({ workdir: \"/workspace/kiln\", command: `curl -s -o /dev/null -w \"%{http_code}\\\\n\" https://kiln.example.com/health; curl -s -o /dev/null -w \"%{http_code}\\\\n\" https://kiln.example.com/v1/artifacts/latest` });\nreturn r.output;"
+                    }),
+                    json!({ "output": "200\n200" }),
+                ),
+                3 => {
+                    let mut code_lines = vec![
+                        "const env = await tools.read({ path: \"ci/toolchain.env\" });".to_owned(),
+                        "const crates = await tools.read({ path: \"crates\" });".to_owned(),
+                        "const targets = [".to_owned(),
+                    ];
+                    for target in [
+                        "aarch64-apple-darwin",
+                        "x86_64-apple-darwin",
+                        "x86_64-unknown-linux-gnu",
+                        "aarch64-unknown-linux-gnu",
+                        "x86_64-pc-windows-msvc",
+                        "aarch64-pc-windows-msvc",
+                        "wasm32-unknown-unknown",
+                        "wasm32-wasip2",
+                    ] {
+                        code_lines.push(format!("  \"{target}\","));
+                    }
+                    code_lines.extend([
+                        "];".to_owned(),
+                        "const report = targets.map((triple, idx) => ({".to_owned(),
+                        "  triple,".to_owned(),
+                        "  tier: idx < 5 ? 1 : 2,".to_owned(),
+                        "  cached: true,".to_owned(),
+                        "}));".to_owned(),
+                        "return { toolchain: \"2026.1\", crates: crates.entries, report };".to_owned(),
+                    ]);
+                    let out = serde_json::to_string_pretty(&json!({
+                        "toolchain": "2026.1",
+                        "ok": true,
+                        "crates": [
+                            "kiln-core", "kiln-graph", "kiln-cache", "kiln-cli", "kiln-plugin-rust",
+                            "kiln-plugin-go", "kiln-plugin-swift", "kiln-plugin-node", "kiln-plugin-python", "kiln-plugin-zig"
+                        ],
+                        "checks": { "arch": "ok", "dialogSize": "ok", "cursorAllow": "ok", "locales": 62 }
+                    }))
+                    .unwrap_or_default();
+                    (ToolStatus::Completed, json!({ "code": code_lines.join("\n") }), json!({ "output": out }))
+                }
+                4 => (
+                    ToolStatus::Error,
+                    json!({ "code": "const manifest = JSON.parse(await Bun.file(\"ci/release-manifest.json\").text());\nreturn manifest.artifacts.map((a) => a.sha256);" }),
+                    json!({
+                        "error": true,
+                        "output": "Error: ENOENT: no such file or directory, open 'ci/release-manifest.json'\n    at async <anonymous> (codemode.js:1:29)"
+                    }),
+                ),
+                _ => (
+                    ToolStatus::Running,
+                    json!({ "code": "const check = await tools.shell({ command: \"./scripts/release.sh --verify-signatures\" });\nreturn { exitCode: check.exitCode, seconds: check.wallTimeSeconds };" }),
+                    json!({}),
+                ),
+            };
+            *status = next_status;
+            *payload = ToolPayload::new(name, input, metadata);
+            true
+        });
+    }
+}

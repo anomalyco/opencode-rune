@@ -11,7 +11,7 @@ use opencode_ui::palette::{Pal, kit, pal, token};
 use opencode_ui::{keymap, odometer, widgets};
 use rune::{Chord, Color, Direction, El, Icon, Shadow, Spring, TextStyle, col, el, icon as rune_icon, row, text};
 use rune_kit::{ButtonVariant, Loader};
-use rune_luau::{Data, HostNode, NodeArgs};
+use rune_psychoscript::{Data, HostNode, NodeArgs};
 
 use crate::icons;
 
@@ -119,7 +119,7 @@ pub fn dir(a: &NodeArgs) -> Option<Direction> {
 
 /// A layout container whose border takes room in layout (`El::border_layout`), snapped to whole
 /// device pixels at every scale the way CSS `box-sizing: border-box` does. Standard `UiBoxProps`
-/// apply automatically via `rune-luau`'s host-node prop pass.
+/// apply automatically via `rune-psychoscript`'s host-node prop pass.
 fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
     let mut out = match a.string("direction") {
         Some("row") => row(),
@@ -143,6 +143,18 @@ fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
         out = out.disabled(true);
     } else {
         out = a.on_press(out, "onPress");
+        if let Some(ctx_menu) = a.press_later("onContextMenu") {
+            out = out.on_secondary_press(move |s: &mut S, at: rune::PointerPress, tx: &mut rune::Tx| {
+                ctx_menu.run(
+                    s,
+                    tx,
+                    vec![
+                        ("x", Data::Number(f64::from(at.x))),
+                        ("y", Data::Number(f64::from(at.y))),
+                    ],
+                );
+            });
+        }
     }
     out = a.on_hover(out, "onHover");
     if a.flag("focusGroup") {
@@ -153,7 +165,7 @@ fn frame<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
 }
 
 /// `ui.listbox` (contract 1.12): a [`frame`] with `role("listbox")` set directly in Rust so
-/// `rune-luau`'s prop parser never rejects the role (`site-chooser.tsx:570`).
+/// `rune-psychoscript`'s prop parser never rejects the role (`site-chooser.tsx:570`).
 fn listbox<S: 'static>(a: &mut NodeArgs) -> Result<El, String> {
     Ok(frame::<S>(a)?.role("listbox"))
 }
@@ -178,40 +190,29 @@ fn focus(a: &NodeArgs, el: El) -> El {
     }
 }
 
-/// `keys` and `onKey`: a key `keys` names, pressed with no modifier while focus is on the frame or
-/// inside it (not in a text field, whose keys stay its own), runs `onKey` with its name in
-/// `event.keyName` instead of doing what it does there: Return in a list that imports rather than
-/// ticks the focused row.
+/// `keys` and `onKey`: a key or modifier chord `keys` names (unmodified keys like `Enter` or
+/// `ArrowUp`, or modified chords like `alt+ArrowUp`, `shift+ArrowLeft`, `mod+Enter`), pressed
+/// while focus is on the frame or inside it (not in a text field, whose keys stay its own), runs
+/// `onKey` with the matched entry string in `event.keyName`.
 fn key_handler<S: 'static>(a: &NodeArgs, el: El) -> El {
     let Some(press) = a.press_later("onKey") else { return el };
     let Some(Data::List(names)) = a.data("keys") else { return el };
-    let keys: Vec<(rune::Key, &'static str)> = names
+    let keys: Vec<(Chord, String)> = names
         .iter()
-        .filter_map(|name| match name.as_str()? {
-            "Enter" => Some((rune::Key::Enter, "Enter")),
-            "Escape" => Some((rune::Key::Escape, "Escape")),
-            "ArrowUp" => Some((rune::Key::Up, "ArrowUp")),
-            "ArrowDown" => Some((rune::Key::Down, "ArrowDown")),
-            "ArrowLeft" => Some((rune::Key::Left, "ArrowLeft")),
-            "ArrowRight" => Some((rune::Key::Right, "ArrowRight")),
-            "Home" => Some((rune::Key::Home, "Home")),
-            "End" => Some((rune::Key::End, "End")),
-            "PageUp" => Some((rune::Key::PageUp, "PageUp")),
-            "PageDown" => Some((rune::Key::PageDown, "PageDown")),
-            "Delete" => Some((rune::Key::Delete, "Delete")),
-            "Backspace" => Some((rune::Key::Backspace, "Backspace")),
-            _ => None,
+        .filter_map(|name| {
+            let raw = name.as_str()?;
+            let chord = Chord::parse(raw).ok()?;
+            Some((chord, raw.to_owned()))
         })
         .collect();
     if keys.is_empty() {
         return el;
     }
     el.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
-        if ev.mods != rune::Mods::default() {
+        let Some((_, name)) = keys.iter().find(|(chord, _)| chord.matches_tx(ev, tx)) else {
             return false;
-        }
-        let Some(&(_, name)) = keys.iter().find(|(key, _)| ev.key == *key) else { return false };
-        press.run(s, tx, vec![("keyName", Data::String(name.to_owned()))]);
+        };
+        press.run(s, tx, vec![("keyName", Data::String(name.clone()))]);
         true
     })
 }
@@ -251,7 +252,7 @@ fn metric(a: &mut NodeArgs) -> Result<El, String> {
         return Ok(text(words).font(font).color(color));
     }
     let key = a.string("key").unwrap_or("metric").to_owned();
-    Ok(odometer::odometer_end(format!("luau:{key}"), words, value, font, color))
+    Ok(odometer::odometer_end(format!("js:{key}"), words, value, font, color))
 }
 
 fn keybind(a: &mut NodeArgs, catalog_chord: fn(&str) -> Option<Chord>) -> Result<El, String> {
@@ -279,7 +280,7 @@ fn keybind(a: &mut NodeArgs, catalog_chord: fn(&str) -> Option<Chord>) -> Result
 fn variant(name: Option<&str>) -> ButtonVariant {
     match name {
         Some("contrast") => ButtonVariant::Contrast,
-        Some("primary") => ButtonVariant::Submit,
+        Some("primary" | "submit") => ButtonVariant::Submit,
         Some("ghost") => ButtonVariant::Ghost,
         Some("ghost-muted") => ButtonVariant::GhostMuted,
         Some("outline") => ButtonVariant::Outline,
@@ -657,8 +658,8 @@ fn ring_icons(view: f32, stroke: f32, percent: u32) -> (u32, Option<u32>) {
             Some(format!(r#"<path d="M{c} {top}A{r} {r} 0 {large} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="{stroke}"/>"#, top = c - r, large = u8::from(percent > 50)))
         }
     };
-    let track = icons::intern_icon("luau", &format!("ring-track-{view}-{stroke}"), &circle, view);
-    let arc = arc.map(|a| icons::intern_icon("luau", &format!("ring-arc-{view}-{stroke}-{percent}"), &a, view));
+    let track = icons::intern_icon("js", &format!("ring-track-{view}-{stroke}"), &circle, view);
+    let arc = arc.map(|a| icons::intern_icon("js", &format!("ring-arc-{view}-{stroke}-{percent}"), &a, view));
     RINGS.with_borrow_mut(|r| r.insert(key, (track, arc)));
     (track, arc)
 }

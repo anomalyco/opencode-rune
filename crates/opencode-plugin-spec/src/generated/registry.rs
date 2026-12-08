@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.13";
+pub const CONTRACT: &str = "1.19";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 13;
+pub const CONTRACT_MINOR: u16 = 19;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -41,12 +41,14 @@ string_enum! {
         FileViewer = "fileViewer",
         /// Adds a source of servers. Add it in the app half so every window shares one list.
         ServerSource = "serverSource",
-        /// Adds a modal dialog, opened with `Dialog:Open`.
+        /// Adds a modal dialog, opened with `Dialog.Open`.
         Dialog = "dialog",
-        /// Adds popover content, opened with `Popover:Open` or `ui.flyoutRow`.
+        /// Adds popover content, opened with `Popover.Open` or `ui.flyoutRow`.
         Popover = "popover",
         /// Adds a tool to the app's client MCP server.
         McpTool = "mcpTool",
+        /// Adds a floating or auxiliary Rune window, opened and managed through the `Windows` service.
+        Window = "window",
     }
 }
 
@@ -72,6 +74,7 @@ impl ContributionKind {
             Self::Dialog => "AddDialog",
             Self::Popover => "AddPopover",
             Self::McpTool => "AddMcpTool",
+            Self::Window => "AddWindow",
         }
     }
 
@@ -96,6 +99,7 @@ impl ContributionKind {
             Self::Dialog => "DialogSpec",
             Self::Popover => "PopoverSpec",
             Self::McpTool => "McpToolSpec",
+            Self::Window => "WindowSpec",
         }
     }
 
@@ -120,12 +124,13 @@ impl ContributionKind {
             Self::Dialog => &[Half::Window],
             Self::Popover => &[Half::Window],
             Self::McpTool => &[Half::Window, Half::App],
+            Self::Window => &[Half::Window],
         }
     }
 }
 
 string_enum! {
-    /// A host service, by the name `ctx:GetService` takes.
+    /// A host service, by the name `ctx.GetService` takes.
     pub enum ServiceName {
         /// The sessions the app holds.
         Sessions = "Sessions",
@@ -143,14 +148,16 @@ string_enum! {
         Store = "Store",
         /// Typed values plugins share. A plugin may provide only ids under its own id.
         Contracts = "Contracts",
-        /// The Studio console. `print` and `warn` write here too.
+        /// The plugin console. `console.log`, `console.info`, `console.debug`, `console.warn`, and `console.error` write here too.
         Console = "Console",
         /// Short messages in a corner of the window. From the app half, in the focused window.
         Toast = "Toast",
         /// This plugin's popovers. The host places them, moves focus and closes them.
         Popover = "Popover",
-        /// This plugin's modal dialogs.
+        /// This plugin's modal dialogs and host prompt helpers.
         Dialog = "Dialog",
+        /// This window's open session and draft tabs across all connected servers.
+        Tabs = "Tabs",
         /// The app's own menus.
         Menu = "Menu",
         /// Panels, settings and drafts in this window.
@@ -169,7 +176,7 @@ string_enum! {
         Notifications = "Notifications",
         /// Files in the workspace and the apps that open them.
         Workspace = "Workspace",
-        /// Session changes for `ui.diffView`.
+        /// Session changes for `ui.diffView` and read-only workspace change summaries.
         Diff = "Diff",
         /// Terminal sessions on the server, for `ui.terminalSurface`.
         Terminal = "Terminal",
@@ -181,7 +188,7 @@ string_enum! {
         Office = "Office",
         /// The app's own updates (Desktop's `Updater` IPC). The host checks, downloads and verifies on its own schedule; a plugin draws where it stands and asks for a check or the install.
         Updater = "Updater",
-        /// Developer diagnostics. Local and beta builds only, except `Get` of an experiment and `HeapSnapshotAsync`; elsewhere the rest return nil.
+        /// Process and developer diagnostics. Perf and PerfControl are available on every build channel; they target a window half only. Memory and Metrics remain local/beta tools. Existing methods retain their individual availability.
         Diagnostics = "Diagnostics",
         /// Display sleep.
         Power = "Power",
@@ -191,8 +198,26 @@ string_enum! {
         Askpass = "Askpass",
         /// Images for `ui.image`: loaded from a source or handed over, decoded off the UI thread by the window's image cache (PNG and APNG, JPEG, GIF, WebP, BMP, ICO, AVIF, ICNS and SVG).
         Images = "Images",
+        /// Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads.
+        Video = "Video",
+        /// Bidirectional audio: clip and in-memory buffer playback, cross-platform system TTS, and supervised microphone capture.
+        Audio = "Audio",
         /// The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.
         I18n = "I18n",
+        /// Client WebSocket connections off the UI thread.
+        WebSocket = "WebSocket",
+        /// Server plugin inventory and package update administration.
+        Plugins = "Plugins",
+        /// Isolated live web surfaces owned by this plugin (parity with Desktop's `ctx.embeds.View`). Each embed runs in a private context with no access to user cookies, history, extensions or workspace files, and is closed automatically on plugin dispose or reload.
+        Embeds = "Embeds",
+        /// Floating and auxiliary Rune windows contributed by this plugin through `ctx.AddWindow`.
+        Windows = "Windows",
+        /// Read-only session timeline turns, visible message anchor tracking, and programmatic scroll navigation.
+        Timeline = "Timeline",
+        /// Inline draft line comments unified with the host's code and diff comment store.
+        Comments = "Comments",
+        /// OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes.
+        Secrets = "Secrets",
     }
 }
 
@@ -212,6 +237,7 @@ impl ServiceName {
             Self::Toast => &[Half::Window, Half::App],
             Self::Popover => &[Half::Window],
             Self::Dialog => &[Half::Window],
+            Self::Tabs => &[Half::Window],
             Self::Menu => &[Half::Window],
             Self::Layout => &[Half::Window],
             Self::Links => &[Half::Window],
@@ -232,46 +258,65 @@ impl ServiceName {
             Self::Qr => &[Half::Window, Half::App],
             Self::Askpass => &[Half::App],
             Self::Images => &[Half::Window],
+            Self::Video => &[Half::Window],
+            Self::Audio => &[Half::Window],
             Self::I18n => &[Half::Window, Half::App],
+            Self::WebSocket => &[Half::Window, Half::App],
+            Self::Plugins => &[Half::Window, Half::App],
+            Self::Embeds => &[Half::Window],
+            Self::Windows => &[Half::Window],
+            Self::Timeline => &[Half::Window],
+            Self::Comments => &[Half::Window],
+            Self::Secrets => &[Half::Window, Half::App],
         }
     }
 
     /// Its methods, signals and fields, by name.
     pub fn members(self) -> &'static [&'static str] {
         match self {
-            Self::Sessions => &["Get", "Routed", "Open", "Changed", "RoutedChanged"],
-            Self::Models => &["Get", "List", "SetBadges", "Changed"],
-            Self::Server => &["RequestAsync", "Resource", "Invalidate", "OnEvent", "EncodeUri", "Version", "IsLocal", "IsLive", "CanWrite", "Connected"],
-            Self::Servers => &["List", "Current", "Health", "Connect", "Changed"],
+            Self::Sessions => &["Get", "List", "Routed", "Open", "Changed", "RoutedChanged"],
+            Self::Models => &["Get", "List", "SetBadges", "SetGoUsage", "Changed"],
+            Self::Server => &["RequestAsync", "Resource", "Invalidate", "OnEvent", "EncodeUri", "Version", "IsLocal", "IsLive", "CanWrite", "PairAsync", "RpcAsync", "Connected"],
+            Self::Servers => &["List", "Current", "Health", "Connect", "Endpoint", "Changed"],
             Self::Http => &["FetchAsync"],
             Self::Process => &["Spawn", "RunAsync"],
-            Self::Store => &["Value", "SessionValue"],
+            Self::Store => &["Value", "SessionValue", "Memory"],
             Self::Contracts => &["Provide", "Use", "Summary"],
             Self::Console => &["Log", "Warn", "Error", "Lines", "Clear", "Eval"],
             Self::Toast => &["Show", "Info", "Success", "Error"],
             Self::Popover => &["Open", "Toggle", "Close", "IsOpen"],
-            Self::Dialog => &["Open", "Close", "IsOpen"],
+            Self::Dialog => &["Open", "Close", "IsOpen", "AnyOpen", "ConfirmAsync", "AlertAsync", "PromptAsync", "SelectAsync"],
+            Self::Tabs => &["List", "Open", "Focus", "Close", "Move", "Changed"],
             Self::Menu => &["OpenAsync"],
-            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "PanelState", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
+            Self::Layout => &["OpenPanel", "TogglePanel", "ClosePanel", "HidePanel", "PanelState", "SideWidth", "ResizeSide", "SetPanelCompact", "StoredPanels", "ScrollGet", "ScrollSet", "OpenSettings", "NewDraft", "OpenDraft", "OpenProject", "Narrow", "PanelSidebar", "TogglePanelSidebar", "MovePanelSidebar", "OpenDrawerView", "RegionOpen", "RegionFocused", "Focus"],
             Self::Links => &["Open", "Exists"],
             Self::Commands => &["Run", "Keybind"],
             Self::Theme => &["Current", "IsDark", "Resolve", "Font", "Changed"],
-            Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "LocaleChanged"],
-            Self::System => &["CopyText", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId"],
+            Self::App => &["Version", "Channel", "Platform", "Commit", "BetaNotes", "Locale", "Arg", "LogsDir", "DownloadsDir", "ReducedMotion", "Announce", "LocaleChanged", "ReducedMotionChanged", "CliCommand", "HostWindowCount", "PluginOptions", "PluginDataDir", "TempDir", "SetBadge", "BeforeQuit", "HostWindowClosed", "VisibilityChanged"],
+            Self::System => &["CopyText", "ClipboardImageAsync", "OpenExternal", "Reveal", "Now", "UtcOffset", "FreePort", "RandomId", "OpenPath"],
             Self::Notifications => &["Notify"],
-            Self::Workspace => &["ReadFileAsync", "SaveDownloadAsync", "OpenDocument", "OpenTree", "OpenInApps", "OpenIn", "Relative", "OpenFile", "FileChanged"],
-            Self::Diff => &["Open", "Mode", "SetMode"],
+            Self::Workspace => &["ReadFileAsync", "SaveDownloadAsync", "OpenDocument", "OpenTree", "OpenInApps", "OpenIn", "Relative", "OpenFile", "WriteFileAsync", "ListDirAsync", "StatAsync", "SearchFilesAsync", "PickFileAsync", "PickDirectoryAsync", "WatchPath", "CreateDirAsync", "DeleteFileAsync", "RenameFileAsync", "ReadBytesAsync", "SaveFileAsAsync", "FileChanged", "Removed"],
+            Self::Diff => &["Open", "Mode", "SetMode", "Summary", "Files", "FromFiles", "FromPatch", "Changed"],
             Self::Terminal => &["Create", "Attach", "List", "Available", "New", "Toggle", "Select", "OpenAsync"],
             Self::Browser => &["OpenAsync", "Tabs", "Get", "List", "Active", "Selected", "Focused", "Available", "Engine", "NormalizeUrl", "Prepare", "Changed", "Picked"],
-            Self::Composer => &["InsertPill", "Active", "Directory", "Model", "Picker", "PickerChanged"],
+            Self::Composer => &["InsertPill", "Active", "Directory", "Model", "Picker", "PickerChanged", "Text", "SetText", "InsertText", "Focus", "SetModel", "Quotable", "AttachQuote", "TextChanged", "SetGhostText", "ClearGhostText", "Focused", "Composing", "FocusChanged", "SetVariant", "Delivery", "AttachFile", "AttachNote", "UpdateAttachment", "DetachAttachment", "SendAttachment"],
             Self::Office => &["OpenAsync", "Version", "SetSheet", "Sheet", "Close"],
             Self::Updater => &["State", "CheckAsync", "InstallAsync", "StateChanged"],
-            Self::Diagnostics => &["Memory", "Metrics", "Plugins", "Get", "Set", "HeapSnapshotAsync"],
+            Self::Diagnostics => &["Memory", "Metrics", "Plugins", "Get", "Set", "HeapSnapshotAsync", "Perf", "PerfControl", "PerfSummary", "PerfExportAsync"],
             Self::Power => &["KeepAwake"],
             Self::Qr => &["Encode"],
             Self::Askpass => &["Listen"],
-            Self::Images => &["Load", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "Release"],
+            Self::Images => &["Load", "LoadWorkspace", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
+            Self::Video => &["Open", "Play", "Pause", "Seek", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
+            Self::Audio => &["SpeakAsync", "StopSpeaking", "VoicesAsync", "PlayFileAsync", "PlayBytesAsync", "Pause", "Resume", "Stop", "ListInputDevicesAsync", "StartCaptureAsync"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
+            Self::WebSocket => &["Connect"],
+            Self::Plugins => &["ListAsync", "CheckUpdatesAsync", "UpdateAsync"],
+            Self::Embeds => &["Available", "CreateAsync", "Navigate", "Reload", "Back", "Forward", "Close", "State", "EvalAsync", "InsertCss", "RemoveCss", "PostMessage", "CaptureAsync", "Changed", "Message"],
+            Self::Windows => &["Open", "Close", "IsOpen", "SetTitle", "SetAlwaysOnTop", "Focus", "List", "Changed"],
+            Self::Timeline => &["Turns", "ActiveMessage", "ScrollToMessage", "Changed", "ActiveMessageChanged"],
+            Self::Comments => &["List", "Add", "Update", "Remove", "Focused", "SetFocused", "Changed"],
+            Self::Secrets => &["Available", "GetAsync", "SetAsync", "DeleteAsync"],
         }
     }
 }
@@ -279,7 +324,7 @@ impl ServiceName {
 string_enum! {
     /// A signal on a plugin context.
     pub enum ContextEvent {
-        /// Fires as the half goes away: the plugin turns off, reloads, or its window closes. The host disconnects every connection afterwards.
+        /// Fires as the half goes away with the reason (`"quit"`, `"reload"`, `"disable"`, or `"window-close"`). Existing 0-argument listeners ignore the argument. The host disconnects every connection afterwards.
         Disposing = "Disposing",
         /// Fires as the window gains or loses focus.
         FocusChanged = "FocusChanged",

@@ -147,16 +147,12 @@ fn start_tabs_open(
         crate::browser::preview::PreviewTarget::NotPreview => None,
     };
     let open = |app: &mut App| match preview {
-        Some((display_url, spec)) => Some(app.open_resolved_preview_tab(
-            Some(&sid),
-            &display_url,
-            spec,
-            None,
-            focus,
-            Some(browser_pane::TabDriver::Agent),
-        )),
+        Some((display_url, spec)) => {
+            Some(app.open_resolved_preview_tab(Some(&sid), &display_url, spec, None, focus, Some(browser_pane::TabDriver::Agent)))
+        }
         None => Some(app.open_new_agent_browser_tab_for_session(Some(&sid), &target_url, None, focus)),
     };
+    let was = crate::panels::panes_shown(app);
     let opened = if !focus {
         open_in_background(app, &sid, open)
     } else if shows_on_request(app, &sid) {
@@ -164,6 +160,9 @@ fn start_tabs_open(
     } else {
         open_in_background(app, &sid, |app| app.keeping_keyboard(open))
     };
+    if crate::panels::panes_shown(app) != was {
+        crate::panels::state::flight::note_moved(app);
+    }
     let Some(host_id) = opened else {
         return StepOutcome::Done(Outcome::fail(
             failure_code::NAVIGATION_FAILED,
@@ -471,11 +470,8 @@ fn start_preview(
     let Some(path) = cmd.action.get("path").and_then(Value::as_str) else {
         return StepOutcome::Done(Outcome::fail(failure_code::PREVIEW_UNAVAILABLE, "Missing path."));
     };
-    if !is_html_path(path) {
-        if app.active_session_id() == Some(att.session_id.as_str()) {
-            app.open_workspace_file(path, false, None, tx);
-        }
-        return StepOutcome::Done(Outcome::ok(json!({ "path": path }), Vec::new()));
+    if !super::super::pending_previews::is_html_preview_request(att, app, path) {
+        return StepOutcome::Done(super::super::pending_previews::request(att, app, path, tx));
     }
     let (display_url, spec) = match resolve_workspace_preview(att, app, path) {
         Ok(v) => v,
@@ -497,14 +493,27 @@ fn start_preview(
         app.reopen_resolved_preview_tab(hid, Some(&att.session_id), &display_url, spec);
         (hid, wid, false, fresh)
     } else {
-        let hid = app.open_resolved_preview_tab(
-            Some(&att.session_id),
-            &display_url,
-            spec,
-            None,
-            true,
-            Some(browser_pane::TabDriver::Agent),
-        );
+        let sid = att.session_id.clone();
+        let open = |app: &mut App| {
+            Some(app.open_resolved_preview_tab(
+                Some(&sid),
+                &display_url,
+                spec,
+                None,
+                false,
+                Some(browser_pane::TabDriver::Agent),
+            ))
+        };
+        let Some(hid) = (if shows_on_request(app, &sid) {
+            open(app)
+        } else {
+            open_in_background(app, &sid, open)
+        }) else {
+            return StepOutcome::Done(Outcome::fail(
+                failure_code::PREVIEW_UNAVAILABLE,
+                "Preview tab could not be opened.",
+            ));
+        };
         super::super::hold::acquire_now(att, app, hid);
         att.ensure_tab_cdp(app, hid);
         let _ = att.sync_tabs(app);
@@ -731,12 +740,6 @@ pub(super) fn step_wait_load(
     }
 }
 
-fn is_html_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
-}
-
 fn preview_refusal_message(code: &str) -> String {
     match code {
         "browser.address.home" => browser_pane::policy::Refusal::HomeWorkspace.agent_message(false).to_owned(),
@@ -755,22 +758,26 @@ fn resolve_workspace_preview(
         return Err("Previews require an updated browser engine.".into());
     }
     let sid = att.session_id.as_str();
-    let rel = if raw_path.trim().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
-        let local = local_file_path(raw_path).ok_or_else(|| "Invalid workspace file URL.".to_owned())?;
+    let trimmed = raw_path.trim();
+    let rel = if trimmed.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        let local = local_file_path(trimmed).ok_or_else(|| "Invalid workspace file URL.".to_owned())?;
         let roots = app.browser_file_roots(Some(sid));
         roots.iter().find_map(|r| relative_to_root(&local, r)).ok_or_else(|| {
             app.broad_workspace_refusal_for_path(Some(sid), &local)
                 .map_or_else(|| preview_refusal_message("browser.address.workspace"), |r| r.agent_message(false).to_owned())
         })?
-    } else if Path::new(raw_path).is_absolute() {
-        let roots = app.browser_file_roots(Some(sid));
-        let norm = raw_path.replace('\\', "/");
-        roots.iter().find_map(|r| relative_to_root(&norm, r)).ok_or_else(|| {
-            app.broad_workspace_refusal_for_path(Some(sid), &norm)
-                .map_or_else(|| preview_refusal_message("browser.address.workspace"), |r| r.agent_message(false).to_owned())
-        })?
     } else {
-        raw_path.to_owned()
+        let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if opencode_kit::path::is_absolute(clean) {
+            let roots = app.browser_file_roots(Some(sid));
+            let norm = clean.replace('\\', "/");
+            roots.iter().find_map(|r| relative_to_root(&norm, r)).ok_or_else(|| {
+                app.broad_workspace_refusal_for_path(Some(sid), &norm)
+                    .map_or_else(|| preview_refusal_message("browser.address.workspace"), |r| r.agent_message(false).to_owned())
+            })?
+        } else {
+            clean.to_owned()
+        }
     };
     // Agent previews strictly refuse hidden/dotfile and secret entry documents (`agent = true`).
     match app.resolve_workspace_file_target(sid, &rel, true) {

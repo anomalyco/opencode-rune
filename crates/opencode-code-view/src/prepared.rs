@@ -15,12 +15,32 @@ use crate::{CHUNK_LINES, ChunkMap, ExpandMode, HighlightChunk, RowHeights, Sourc
 
 pub const BAND_LINES: u32 = 18;
 const MAX_INTERNED_BANDS: usize = 65_536;
+/// Baseline band-key table retained across window rest (4,608 lines, ~10 KiB).
+const REST_INTERNED_BANDS: usize = 256;
 
 static NEXT_LINE_ID: AtomicU64 = AtomicU64::new(1);
 static BAND_KEYS: OnceLock<RwLock<Arc<[Box<str>]>>> = OnceLock::new();
 
 fn key_store() -> &'static RwLock<Arc<[Box<str>]>> {
     BAND_KEYS.get_or_init(|| RwLock::new(Arc::from([])))
+}
+
+fn rest_band_keys() {
+    let Some(store) = BAND_KEYS.get() else { return };
+    let Ok(mut guard) = store.try_write() else { return };
+    // Reset the global table regardless of existing clones: open large docs keep their own `Arc`
+    // snapshot until closed, while newly opened small files stop pinning the oversized table.
+    if guard.len() > REST_INTERNED_BANDS {
+        *guard = Arc::from(&guard[..REST_INTERNED_BANDS]);
+    }
+}
+
+/// Registers [`rest_band_keys`] on the calling (UI) thread when a document adopts an oversized
+/// band-key table (must not rely on `Prepared::new`, which runs on a background worker thread).
+pub(crate) fn register_band_keys_rest(len: usize) {
+    if len > REST_INTERNED_BANDS {
+        rune::register_thread_rest_hook(rest_band_keys);
+    }
 }
 
 /// Grows the shared `"cb0"..` band-key table up to `bands` (capped at [`MAX_INTERNED_BANDS`]), so
@@ -34,7 +54,12 @@ pub fn ensure_band_keys(bands: usize) {
     if guard.len() >= want {
         return;
     }
-    let cap = want.next_power_of_two().min(MAX_INTERNED_BANDS);
+    let cap = if want <= REST_INTERNED_BANDS {
+        want.next_power_of_two()
+    } else {
+        want.next_multiple_of(REST_INTERNED_BANDS)
+    }
+    .min(MAX_INTERNED_BANDS);
     let mut vec: Vec<Box<str>> = Vec::with_capacity(cap);
     vec.extend(guard.iter().cloned());
     for b in guard.len()..cap {
@@ -162,8 +187,11 @@ impl Prepared {
             for (i, (line, range)) in matches.iter().enumerate() {
                 by_line.entry(*line).or_default().push((range.clone(), i == 0));
             }
+            crate::shrink_vec_slack(&mut matches, 32);
+            crate::shrink_map_slack(&mut by_line, 16);
             PreparedFind { query, slab, matches, by_line }
         });
+        crate::shrink_vec_slack(&mut chunks, 4);
 
         Self {
             source,
@@ -296,7 +324,8 @@ fn build_band_keys(
 /// `Send` representation of [`rune_kit::diff::FileDiff`] after [`DiffDocState`]
 /// has extracted `full_texts`, so a [`PreparedDiffDoc`] built on a worker crosses to the UI
 /// thread without copying hunks.
-pub(crate) struct SentFileDiff {
+#[derive(Clone, PartialEq)]
+pub struct SentFileDiff {
     old_path: Option<String>,
     new_path: Option<String>,
     status: rune_kit::diff::FileStatus,
@@ -324,7 +353,7 @@ impl SentFileDiff {
         }
     }
 
-    fn into_diff(self) -> (rune_kit::diff::FileDiff, Option<rune_kit::diff::Side>) {
+    pub fn into_diff(self) -> (rune_kit::diff::FileDiff, Option<rune_kit::diff::Side>) {
         let mut f = rune_kit::diff::FileDiff::between(self.old_path, self.new_path, "", "");
         f.status = self.status;
         f.similarity = self.similarity;
@@ -333,6 +362,17 @@ impl SentFileDiff {
         f.binary = self.binary;
         f.hunks = self.hunks;
         (f, self.sole)
+    }
+
+    fn matches_diff(&self, other: &rune_kit::diff::FileDiff) -> bool {
+        self.old_path == other.old_path
+            && self.new_path == other.new_path
+            && self.status == other.status
+            && self.similarity == other.similarity
+            && self.old_mode == other.old_mode
+            && self.new_mode == other.new_mode
+            && self.binary == other.binary
+            && self.hunks == other.hunks
     }
 }
 
@@ -347,7 +387,7 @@ pub struct PreparedDiffDoc {
     hide_file_headers: bool,
     only: Option<usize>,
     chunks: ChunkMap<(u32, rune_kit::diff::Side, u32)>,
-    side_lines: Vec<Vec<[Vec<u32>; 2]>>,
+    side_lines: Vec<Vec<[Box<[u32]>; 2]>>,
     gaps: Vec<Vec<GapSpan>>,
     digits: Vec<u32>,
     columns: u32,
@@ -363,6 +403,32 @@ pub struct PreparedDiffDoc {
 }
 
 impl PreparedDiffDoc {
+    pub(crate) fn clone_files(&self) -> Vec<SentFileDiff> {
+        self.files.clone()
+    }
+
+    /// Whether `self` carries the same diff files, sole sides, full texts, and view modes as
+    /// `current`, so an unchanged live refresh can skip swapping state and bumping `stamp`.
+    pub fn matches_state(
+        &self,
+        current: &DiffDocState,
+        diff_mode: rune_kit::diff::DiffMode,
+        expand_mode: ExpandMode,
+    ) -> bool {
+        current.mode == diff_mode
+            && current.expand_mode == expand_mode
+            && self.only == current.only
+            && self.files.len() == current.files.len()
+            && self.files.len() == current.sole_sides.len()
+            && self.files.iter().zip(&current.sole_sides).all(|(a, &sole)| a.sole == sole)
+            && self.files.iter().zip(&current.files).all(|(a, b)| a.matches_diff(b))
+            && self.full_texts.len() == current.full_texts.len()
+            && self
+                .full_texts
+                .iter()
+                .all(|(k, v)| current.full_texts.get(k).is_some_and(|c| c.text() == v.text()))
+    }
+
     pub(crate) fn from_state(mut s: DiffDocState) -> Self {
         let files = std::mem::take(&mut s.files)
             .into_iter()
@@ -427,7 +493,7 @@ impl PreparedDiffDoc {
             rev: self.rev,
             keys_rev: self.keys_rev,
             visible_rows: 0..0,
-            view_w: std::cell::Cell::new(0.0),
+            view_w: std::cell::Cell::new(0.0), scroll: Default::default(),
             heights: RowHeights::default(),
             visible: self.visible,
             reported: None,

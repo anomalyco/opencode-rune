@@ -61,6 +61,18 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn sidebar_shown_w(&self) -> f32 {
         0.0
     }
+    /// Whether the left navigation sidebar's resize handle is actively dragging.
+    fn sidebar_resizing(&self) -> bool {
+        false
+    }
+    /// Whether an active drag affecting `pane` should commit on 32 pt bucket boundaries (either a
+    /// mounted plugin subscribes to `Dep::SideWidth` or `pane` shows a panel tab whose
+    /// `props.width`/`props.height` breakpoints or terminal PTY grid update on 32 pt spans). All
+    /// 31/32 pixels within each bucket remain zero-commit (`Tx::live_only()`).
+    fn needs_drag_bucket_commits(&self, pane: SessionPane) -> bool {
+        let _ = pane;
+        false
+    }
     /// Default pane a new dockable panel (e.g. terminal) opens in (`Settings › Terminal`).
     fn dock_placement(&self) -> DockPlacement {
         DockPlacement::Side
@@ -123,6 +135,10 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn plugin_surfaces_version(&self) -> u64 {
         0
     }
+    /// Scoped version of rich plugin tooltips active inside panels or panel slots.
+    fn plugin_tooltip_version(&self) -> u64 {
+        0
+    }
     /// Stamp of host inputs that can affect stored-tab rekeying or transient tab pruning
     /// (active session, plugin surfaces, side state, native panels, sessions, projects, debug).
     fn panel_tabs_stamp(&self) -> u64 {
@@ -150,19 +166,6 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     /// Lists the `+` / `"New tab"` launcher entries offered by `ctx.plugin`.
     fn panel_launchers(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelLauncherDesc> {
         let _ = ctx;
-        Vec::new()
-    }
-    /// Renders plugin slots on the side panel's New tab view (`session.panel.new`, `session.panel.new.list`).
-    fn panel_new_tab_slots(
-        &self,
-        p: &Pal,
-        slot: &str,
-        session_id: &str,
-        pane: SessionPane,
-        width: f32,
-        focus_token: Option<u64>,
-    ) -> Vec<El> {
-        let _ = (p, slot, session_id, pane, width, focus_token);
         Vec::new()
     }
     /// Runs launcher entry `id` of `plugin` in `pane`.
@@ -249,10 +252,13 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn on_side_tab_selected(&mut self, key: &str) {
         let _ = key;
     }
-    /// Called right before `panel_closed` when `key` is closing (e.g. to release file preview/watch state).
-    fn on_side_tab_closing(&mut self, session_id: &str, key: &str) {
-        let _ = (session_id, key);
+    /// Called right before `panel_closed` when `key` is closing from `pane` (e.g. to release file preview/watch state).
+    fn on_side_tab_closing(&mut self, session_id: &str, key: &str, pane: crate::SessionPane) {
+        let _ = (session_id, key, pane);
     }
+    /// Called after a tab select or close changes which pane tabs are visible, so native surfaces
+    /// can pre-resize and wake on Frame 0 instead of waiting for the next poll.
+    fn on_side_visibility_changed(&mut self) {}
     /// External URL of browser panel tab `id`, for the tab context menu's Open/Copy actions.
     fn browser_tab_external_url(&self, id: u64) -> Option<String> {
         let _ = id;

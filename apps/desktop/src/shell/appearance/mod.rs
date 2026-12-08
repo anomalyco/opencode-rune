@@ -18,6 +18,14 @@ use crate::popup::{self, Menu};
 
 pub use opencode_feature_settings::{CODE_FONTS, ReduceMotion, UI_FONTS, families, font_index};
 
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Process-wide mirror of the active window's effective reduced-motion preference,
+/// used by plugin `app` halves where no `&App` is on the stack.
+pub(crate) fn reduced_motion_global() -> bool {
+    REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) || crate::flag("--reduced-motion")
+}
+
 /// Where `App::reduced_motion` comes from: `--reduced-motion`, the setting and macOS's
 /// Reduce motion, which only the view can read (`note_system`).
 #[derive(Debug, Default)]
@@ -61,6 +69,24 @@ pub fn launch_families() -> (&'static str, &'static str) {
     (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()))
 }
 
+/// The native window color scheme a window opens with: saved settings (or the default `System`
+/// for fixture, demo, and non-live headless runs), with `--scheme` applied as [`apply_args`]
+/// applies it.
+pub fn launch_color_scheme() -> rune::ColorScheme {
+    crate::init_features();
+    let scheme = if let Some(name) = crate::arg("--scheme") {
+        crate::settings::Scheme::parse(&name)
+    } else if crate::arg("--fixture").is_some()
+        || crate::demo::requested()
+        || (crate::headless() && !crate::flag("--live") && !crate::launch::deferred())
+    {
+        crate::settings::Scheme::default()
+    } else {
+        crate::settings::load().scheme
+    };
+    scheme.color_scheme()
+}
+
 /// `--ui-font <name>` and `--code-font <name>` pick a row's font by name ("SF Pro").
 fn apply_font_args(settings: &mut crate::settings::Settings) {
     if let Some(name) = crate::arg("--ui-font") {
@@ -73,7 +99,8 @@ fn apply_font_args(settings: &mut crate::settings::Settings) {
 
 /// `--color-theme <id>` paints a run in one of Desktop's themes (`themes::all`), `--scheme
 /// light|dark|system` in one of its modes; `--ui-font` and `--code-font` pick its fonts;
-/// `--text-renderer <name>` sets Text rendering (`text_rendering::TextRenderer::name`).
+/// `--text-renderer <name>` sets Text rendering (`text_rendering::TextRenderer::name`);
+/// `--table-look v2|legacy|flat` sets the Markdown table look.
 pub fn apply_args(app: &mut App) {
     let args = rune::extra_args();
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
@@ -85,6 +112,9 @@ pub fn apply_args(app: &mut App) {
     }
     if let Some(name) = value("--text-renderer") {
         app.settings.text_renderer = crate::text_rendering::TextRenderer::parse(Some(name));
+    }
+    if let Some(name) = value("--table-look") {
+        crate::knobs::apply_table_look(app, name);
     }
     apply_font_args(&mut app.settings);
 }
@@ -166,6 +196,7 @@ impl App {
                 ReduceMotion::On => true,
                 ReduceMotion::Off => false,
             };
+        REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
         let changed = on != *self.appearance_state.reduced_motion;
         *self.appearance_state.reduced_motion = on;
         changed

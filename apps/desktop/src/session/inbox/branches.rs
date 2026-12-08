@@ -1,4 +1,5 @@
 //! Per-directory Git branch lookups for Inbox, Home, and draft pickers (`InboxBranchEntry`).
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -92,15 +93,56 @@ type BranchResult = (ServerKey, String, Result<Option<String>, ()>);
 /// The rows' branches by `(server, folder)`: passive local Inbox/Home rows read `.git/HEAD`
 /// off-thread without booting server project locations (preserving Home project recency order),
 /// explicit draft/picker choices load from `/api/vcs`, and `vcs.branch.updated` keeps all rows live.
-#[derive(Default)]
+/// Explicit timer-arming state for branch placeholder/retry deadlines so each deadline is armed once.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum BranchWake {
+    #[default]
+    Idle,
+    Armed(f64),
+}
+
+thread_local! {
+    static NEXT_BRANCHES_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_branches_id() -> u64 {
+    NEXT_BRANCHES_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    })
+}
+
 pub struct Branches {
+    id: u64,
+    version: u64,
     by_dir: HashMap<BranchKey, Branch>,
     queue: Vec<(BranchKey, String)>,
     local_observed: Vec<(BranchKey, String)>,
     landed: Arc<Mutex<Vec<BranchResult>>>,
+    wake: BranchWake,
+}
+
+impl Default for Branches {
+    fn default() -> Self {
+        Self {
+            id: next_branches_id(),
+            version: 0,
+            by_dir: HashMap::new(),
+            queue: Vec::new(),
+            local_observed: Vec::new(),
+            landed: Arc::default(),
+            wake: BranchWake::default(),
+        }
+    }
 }
 
 impl Branches {
+    /// Monotonic `(instance_id, version)` bumped whenever a resolved `Branch::Ok(_)` entry changes.
+    pub(crate) fn version(&self) -> (u64, u64) {
+        (self.id, self.version)
+    }
+
     pub fn get(&self, server: &ServerKey, dir: &str) -> Option<&str> {
         match self.by_dir.get(&branch_key(server, dir)) {
             Some(Branch::Ok(b)) => b.as_deref(),
@@ -119,6 +161,61 @@ impl Branches {
             self.by_dir.get(&branch_key(server, dir)),
             Some(Branch::Queued { skeleton: true, .. } | Branch::Loading { skeleton: true, .. } | Branch::Retrying { skeleton: true, .. })
         )
+    }
+
+    /// Read-only check matching [`Self::observe`]: `true` when `dir` is non-empty and not yet tracked.
+    pub(super) fn needs_observe(&self, server: &ServerKey, dir: &str) -> bool {
+        !dir.is_empty() && !self.by_dir.contains_key(&branch_key(server, dir))
+    }
+
+    /// Read-only check matching [`Self::enqueue_draft`]: `true` when `dir` would be queued.
+    pub(super) fn needs_draft(&self, server: &ServerKey, dir: Option<&str>) -> bool {
+        let Some(dir) = dir.filter(|d| !d.is_empty()) else { return false };
+        matches!(self.by_dir.get(&branch_key(server, dir)), None | Some(Branch::Observed | Branch::LocalReading))
+    }
+
+    /// Read-only check matching [`Self::poll`]: `true` when calling `poll` would mutate nothing,
+    /// arm no timer, spawn no worker, and return `false`.
+    pub(super) fn is_quiet(&self, server_key: &ServerKey, s: &Source, now: f64) -> bool {
+        if !self.landed.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return false;
+        }
+        let mut next_due = None::<f64>;
+        let mut note_due = |due: f64| next_due = Some(next_due.map_or(due, |d| d.min(due)));
+        for b in self.by_dir.values() {
+            match b {
+                Branch::Queued { since: None, .. } => return false,
+                Branch::Queued { since: Some(t), skeleton: false, .. } => {
+                    if now - *t >= CHECKOUT_PLACEHOLDER_DELAY { return false; }
+                    note_due(*t + CHECKOUT_PLACEHOLDER_DELAY);
+                }
+                Branch::Loading { since, skeleton: false, .. } => {
+                    if now - *since >= CHECKOUT_PLACEHOLDER_DELAY { return false; }
+                    note_due(*since + CHECKOUT_PLACEHOLDER_DELAY);
+                }
+                Branch::Retrying { due, since, skeleton, .. } => {
+                    if !*skeleton {
+                        if now - *since >= CHECKOUT_PLACEHOLDER_DELAY { return false; }
+                        note_due(*since + CHECKOUT_PLACEHOLDER_DELAY);
+                    }
+                    if *due <= now + 1e-9 { return false; }
+                    note_due(*due);
+                }
+                _ => {}
+            }
+        }
+        match (self.wake, next_due) {
+            (BranchWake::Idle, None) => {}
+            (BranchWake::Armed(prev), Some(due)) if prev > now + 1e-9 && prev <= due + 1e-9 => {}
+            _ => return false,
+        }
+        if !matches!(s, Source::Live { .. }) {
+            return self.queue.is_empty() && self.local_observed.is_empty();
+        }
+        if self.local_observed.iter().any(|((srv, _), _)| srv == server_key) {
+            return false;
+        }
+        !(self.loading() < BRANCH_BATCH && self.queue.iter().any(|((srv, _), _)| srv == server_key))
     }
 
     /// Merely showing a row must not boot its server location: booting advances project recency.
@@ -167,7 +264,12 @@ impl Branches {
     /// store unconditionally scoped by `server` so events received before a draft opens are never dropped.
     pub fn updated(&mut self, server: &ServerKey, dir: &str, branch: Option<String>) {
         if !dir.is_empty() {
-            self.by_dir.insert(branch_key(server, dir), Branch::Ok(branch));
+            let k = branch_key(server, dir);
+            let next = Branch::Ok(branch);
+            if self.by_dir.get(&k) != Some(&next) {
+                self.by_dir.insert(k, next);
+                self.version = self.version.wrapping_add(1);
+            }
         }
     }
 
@@ -194,11 +296,15 @@ impl Branches {
                 Some(Branch::LocalReading) => {
                     if let Ok(branch) = result {
                         self.by_dir.insert(k, Branch::Ok(branch));
+                        self.version = self.version.wrapping_add(1);
                     }
                 }
                 Some(Branch::Loading { failures, since, skeleton }) => {
                     let next = match result {
-                        Ok(branch) => Branch::Ok(branch),
+                        Ok(branch) => {
+                            self.version = self.version.wrapping_add(1);
+                            Branch::Ok(branch)
+                        }
                         Err(()) if failures >= BRANCH_RETRY_LIMIT => Branch::Failed,
                         Err(()) => {
                             let delay = (BRANCH_RETRY_DELAY * f64::from(1u32 << failures)).min(BRANCH_RETRY_MAX_DELAY);
@@ -253,13 +359,19 @@ impl Branches {
                 _ => {}
             }
         }
-        if let Some(due) = next_due {
-            tx.wake_after(Duration::from_secs_f64((due - now).max(0.0)));
+        match (self.wake, next_due) {
+            (_, None) => self.wake = BranchWake::Idle,
+            (BranchWake::Armed(prev), Some(due)) if prev > now + 1e-9 && prev <= due + 1e-9 => {}
+            (_, Some(due)) => {
+                self.wake = BranchWake::Armed(due);
+                tx.wake_at(due);
+            }
         }
         let Source::Live { server, .. } = s else {
             // A fixture has no git: its rows show none.
             for (k, _) in self.queue.drain(..) {
                 self.by_dir.insert(k, Branch::Ok(None));
+                self.version = self.version.wrapping_add(1);
                 changed = true;
             }
             self.local_observed.clear();

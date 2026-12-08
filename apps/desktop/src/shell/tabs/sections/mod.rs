@@ -35,6 +35,8 @@ pub struct SectionsState {
     pub drag: drag::DragState,
     /// The tabs open when last looked (`Tab::uid`): one gone leaves its section.
     seen: Vec<String>,
+    /// `Tracked::version(&s.tabs)` when `seen` was last synced (skips `Vec<String>` alloc on idle frames).
+    seen_tabs_ver: Cell<Option<u64>>,
 }
 
 pub static SECTIONS: Slot<SectionsState> = Slot::new();
@@ -80,7 +82,7 @@ impl Feature<App> for SidebarSectionsFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&SECTIONS);
         builder.register_slot(&LIVE);
-        builder.schedule(crate::tick::stage::REACT_SHELL, "sidebar-sections.poll", |s, _, tx| poll(s, tx));
+        builder.schedule(crate::tick::stage::REACT_SHELL, "sidebar-sections.poll", poll);
         // ⌘G gathers the selection before Find reads it as Find next (Find closed); no layer
         // draws here, so it takes the last band (`with_key_in`).
         builder.register_overlay(OverlayRegistration::<App>::new(OVERLAY_ID).with_key_in(crate::overlays::key_band::LOW, key));
@@ -137,7 +139,7 @@ pub fn on(s: &App) -> bool {
 
 /// The tabs the list shows (a pinned one is in the pinned area): index and uid.
 pub fn shown(s: &App) -> Vec<(usize, String)> {
-    s.tabs.iter().enumerate().filter(|(_, t)| !crate::tabs::pins::holds(s, t)).map(|(i, t)| (i, t.uid())).collect()
+    s.tabs.iter().enumerate().filter(|(_, t)| s.tab_in_strip(t) && !crate::tabs::pins::holds(s, t)).map(|(i, t)| (i, t.uid())).collect()
 }
 
 pub fn laid(s: &App) -> Laid {
@@ -155,7 +157,8 @@ pub fn visible_uids(s: &App) -> Option<Vec<String>> {
 /// Next visible tab UID when closing `uid` while sidebar sections are active, keeping collapsed
 /// sections closed instead of stepping into a hidden member tab.
 pub fn next_visible_after_closing(s: &App, uid: &str) -> Option<String> {
-    let visible = visible_uids(s)?;
+    let mut visible = visible_uids(s)?;
+    visible.retain(|u| u == uid || !crate::tabs::strip_motion::closing_uid(s, u));
     let at = visible.iter().position(|u| u == uid)?;
     visible.get(at + 1).or_else(|| at.checked_sub(1).and_then(|p| visible.get(p))).cloned()
 }
@@ -182,9 +185,11 @@ pub fn restore(s: &mut App) {
         arrange_tabs(s, &order, false);
     }
     let seen = s.tabs.iter().map(Tab::uid).collect();
+    let tabs_ver = rune::Tracked::version(&s.tabs);
     let st = state_mut(s);
     st.doc = doc;
     st.seen = seen;
+    st.seen_tabs_ver.set(Some(tabs_ver));
 }
 
 /// The window's tabs in `order` (uids); saved when `save` and anything moved.
@@ -218,18 +223,22 @@ pub fn modifiers(s: &App, mods: rune::Mods) {
     live.shift.set(mods.shift);
 }
 
-/// Resets held modifier flags and cancels any in-flight drag when the window loses focus.
+/// Resets held modifier flags and clears any non-idle drag or tear-out state when the window loses focus.
 pub fn window_left(s: &mut App, tx: &mut Tx) {
     let live = s.kernel.slots.untracked(&LIVE);
     live.cmd.set(false);
     live.shift.set(false);
-    if s.kernel.slots.untracked(&SECTIONS).drag.is_gesture() {
+    crate::tabs::groups::cancel_tab_tear(s);
+    if !s.kernel.slots.untracked(&SECTIONS).drag.is_idle() {
+        let was_gesture = s.kernel.slots.untracked(&SECTIONS).drag.is_gesture();
         state_mut(s).drag = drag::DragState::Idle;
-        tx.animated();
+        if was_gesture {
+            tx.animated();
+        }
     }
 }
 
-fn poll(s: &mut App, tx: &mut Tx) -> bool {
+fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let active = on(s);
     let mut changed = false;
     if !active {
@@ -254,19 +263,32 @@ fn poll(s: &mut App, tx: &mut Tx) -> bool {
         }
     }
     if matches!(s.kernel.slots.untracked(&SECTIONS).drag, drag::DragState::Dropped { .. }) {
-        drag::step(&mut state_mut(s).drag, drag::Event::Press);
+        drag::step(&mut state_mut(s).drag, drag::Event::Press(None));
         changed = true;
     }
-    let uids: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
-    if uids != s.kernel.slots.untracked(&SECTIONS).seen {
-        let gone: Vec<String> = s.kernel.slots.untracked(&SECTIONS).seen.iter().filter(|u| !uids.contains(u)).cloned().collect();
-        if !gone.is_empty() && state(s).doc.sections.iter().any(|sec| sec.members.iter().any(|m| gone.contains(m))) {
-            update(s, |d| d.pull(&gone));
+    if let Some(until) = s.kernel.slots.untracked(&SECTIONS).drag.land_due() {
+        if now >= until {
+            if drag::step(&mut state_mut(s).drag, drag::Event::Tick { now }) == drag::Effect::Redraw {
+                changed = true;
+            }
+        } else {
+            tx.wake_at(until);
         }
-        let st = state_mut(s);
-        st.selection.step(select::Event::Retain(&uids));
-        st.seen = uids;
-        changed = true;
+    }
+    let tabs_ver = rune::Tracked::version(&s.tabs);
+    if s.kernel.slots.untracked(&SECTIONS).seen_tabs_ver.get() != Some(tabs_ver) {
+        let uids: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
+        if uids != s.kernel.slots.untracked(&SECTIONS).seen {
+            let gone: Vec<String> = s.kernel.slots.untracked(&SECTIONS).seen.iter().filter(|u| !uids.contains(u)).cloned().collect();
+            if !gone.is_empty() && state(s).doc.sections.iter().any(|sec| sec.members.iter().any(|m| gone.contains(m))) {
+                update(s, |d| d.pull(&gone));
+            }
+            let st = state_mut(s);
+            st.selection.step(select::Event::Retain(&uids));
+            st.seen = uids;
+            changed = true;
+        }
+        s.kernel.slots.untracked(&SECTIONS).seen_tabs_ver.set(Some(tabs_ver));
     }
     if active && let Some(focused) = s.kernel.slots.untracked(&SECTIONS).naming.focused() {
         let arming = matches!(s.kernel.slots.untracked(&SECTIONS).naming, naming::Naming::Arming { .. });

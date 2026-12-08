@@ -46,8 +46,15 @@ impl App {
                 return;
             }
             if q.editing().is_some() {
-                tx.instant();
-                return self.confirm_queue_edit(alternate);
+                self.confirm_queue_edit(alternate);
+                if session_view::TimelineHost::smooth_timeline(self) {
+                    tx.animated();
+                    tx.motion(opencode_ui::roll::SLIDE);
+                    tx.follow_edge();
+                } else {
+                    tx.instant();
+                }
+                return;
             }
         }
         // With no draft to send, Mod+Enter in a normal-mode composer promotes and steers the next
@@ -70,12 +77,15 @@ impl App {
                 // The row `steer_first` will steer, from the key it shows under: none while a change
                 // is on its way or the first row is pending, so no flight launches for nothing.
                 if session_view::TimelineHost::smooth_timeline(self)
+                    && self.timeline_fx.ends.at_end(&id)
                     && let Some(first) = crate::queue::first_steerable(self, &id)
                 {
                     let from = crate::queue::row_key(self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id), &first);
+                    tx.motion(opencode_ui::roll::SLIDE);
                     tx.follow_edge();
                     tx.unclipped_flights();
-                    tx.launch(from, format!("u-{}/bubble", first.id));
+                    let gate = session_view::TimelineHost::working_state(self).fades.launch(&first.id);
+                    tx.launch_gated(from, format!("u-{}/bubble", first.id), gate);
                 } else {
                     tx.instant();
                 }
@@ -101,7 +111,18 @@ impl App {
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             return self.submit_shell(alternate, tx);
         }
-        if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() { return; }
+        if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() {
+            if session_view::TimelineHost::smooth_timeline(self) {
+                tx.animated();
+                tx.motion(opencode_ui::roll::SLIDE);
+                if mode != SubmitMode::InPlace && self.settings.scroll_to_bottom_on_submit {
+                    tx.follow_edge();
+                }
+            } else {
+                tx.instant();
+            }
+            return;
+        }
         let wire = self.mention_wire();
         if wire.text.is_empty() && !self.composer_ext.attach.any() && !self.kernel.slots.get(&crate::quote::QUOTE).any() {
             return;
@@ -111,12 +132,31 @@ impl App {
             return;
         }
         self.suggest(crate::suggestions::machine::Event::Close, tx);
+        let trimmed = wire.text.trim();
+        let has_slash_args = trimmed.contains(char::is_whitespace);
+        let is_cd = matches!(trimmed.split_whitespace().next(), Some("/cd"));
         if self.run_slash(&wire.text, tx) {
+            if has_slash_args
+                && !is_cd
+                && self.composer.text.is_empty()
+                && session_view::TimelineHost::smooth_timeline(self)
+            {
+                tx.animated();
+                tx.motion(opencode_ui::roll::SLIDE);
+                tx.follow_edge();
+            }
             return;
         }
         let command = self.slash_command(&wire.text);
         // Commands take no path attachments or quotes; they wait in the composer for the next prompt.
-        let refs = if command.is_none() { std::mem::take(&mut self.composer_ext.attach.paths) } else { Vec::new() };
+        let mut refs = if command.is_none() { std::mem::take(&mut self.composer_ext.attach.paths) } else { Vec::new() };
+        for r in &mut refs {
+            r.mentions = wire
+                .attachment_mentions
+                .get(&opencode_kit::prompt::path_attachment_key(&r.path))
+                .cloned()
+                .unwrap_or_default();
+        }
         let quotes = if command.is_none() { self.kernel.slots.get(&crate::quote::QUOTE).quotes() } else { Vec::new() };
         // A file comment attaches its lines (`request.ts:186-207`), before the file context.
         let directory = self.composer_directory();
@@ -139,7 +179,15 @@ impl App {
         let prompt = Prompt {
             id: Some(opencode_kit::client::message_id()),
             text: text.clone(),
-            files: wire.files.into_iter().chain(context).chain(attachments::inputs(&self.composer_ext.attach.files)).collect(),
+            files: wire
+                .files
+                .into_iter()
+                .chain(context)
+                .chain(opencode_kit::prompt::attachment_inputs_with_mentions(
+                    &self.composer_ext.attach.files,
+                    &wire.attachment_mentions,
+                ))
+                .collect(),
             agents: wire.agents,
             skills: wire.skills,
             display_text: Some(wire.display.clone()),
@@ -160,6 +208,7 @@ impl App {
             return self.send_command(prompt, alternate, tx);
         }
         let quotes = prompt.comments.clone();
+        let stay_in_place = mode == SubmitMode::InPlace || !self.settings.scroll_to_bottom_on_submit;
         if let Route::Session { id, .. } = (*self.route).clone()
             && (self.busy(&id) || self.steers_waiting(&id))
         {
@@ -177,13 +226,15 @@ impl App {
             self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
             if queue {
                 // Sent in place, the reader stays where they are.
-                if session_view::TimelineHost::smooth_timeline(self) && mode != SubmitMode::InPlace {
-                    tx.follow_edge();
+                if session_view::TimelineHost::smooth_timeline(self) {
+                    tx.animated();
+                    if !stay_in_place {
+                        tx.follow_edge();
+                    }
                 }
-                if crate::view::shows_whole_prompt() {
-                    tx.launch(from.as_str(), format!("queued-{local}"));
-                }
-            } else if mode == SubmitMode::InPlace {
+                tx.motion(opencode_ui::roll::SLIDE);
+                tx.launch(from.as_str(), format!("queued-{local}"));
+            } else if stay_in_place {
                 session_view::composer::land_in_place(self, &id, &local, &from, tx);
             } else {
                 session_view::composer::land(self, &id, &local, &from, tx);
@@ -247,8 +298,12 @@ impl App {
                 }
                 self.commit_staged_revert(&id);
                 let selection = self.selection();
-                *self.queue.sends += 1;
-                let reply = format!("msg_zzzzreply{:04}", *self.queue.sends);
+                let send_no = {
+                    let slot = self.kernel.slots.get_mut(&crate::app::FIXTURE_SENDS);
+                    *slot += 1;
+                    *slot
+                };
+                let reply = format!("msg_zzzzreply{send_no:04}");
                 let at = *self.clock;
                 self.serve_choice(&id, &prompt, at);
                 for e in self.fixture_run.fixture["reply"].as_array().cloned().unwrap_or_default() {
@@ -256,7 +311,7 @@ impl App {
                     d["sessionID"] = id.clone().into();
                     d["assistantMessageID"] = reply.clone().into();
                     if let Some(call) = d["id"].as_str() {
-                        d["id"] = format!("{call}-{:04}", *self.queue.sends).into();
+                        d["id"] = format!("{call}-{send_no:04}").into();
                     }
                     if e["type"] == "session.step.started" {
                         d["agent"] = selection.agent.clone().into();
@@ -264,7 +319,7 @@ impl App {
                     }
                     self.schedule(at + e["t"].as_f64().unwrap_or(0.0), e["type"].as_str().unwrap_or(""), d);
                 }
-                let sent = format!("msg_zzzzsent{:04}", *self.queue.sends);
+                let sent = format!("msg_zzzzsent{send_no:04}");
                 // A server admits every prompt to its inbox as a steer, then delivers it once
                 // the run takes it up, as a live one does.
                 let item = serde_json::json!({ "type": "user", "delivery": "steer", "payload": { "text": text, "metadata": { "displayText": wire.display } } });
@@ -284,7 +339,7 @@ impl App {
         self.kernel.slots.get_mut(&crate::quote::QUOTE).take();
         // Like the TUI, sent comments go with the prompt (`submit.ts:413-417`).
         self.clear_line_comments(&id);
-        if mode == SubmitMode::InPlace {
+        if stay_in_place {
             session_view::composer::land_in_place(self, &id, &local, &from, tx);
         } else {
             session_view::composer::land(self, &id, &local, &from, tx);
@@ -293,6 +348,7 @@ impl App {
         // As the server's copy will read, so a session mention's badge stays put when it lands.
         t.messages.push(Message::User { id: local, text: wire.text });
         self.composer.clear();
+        crate::plugin_host::services::composer_state::on_composer_edit(self);
         rune::marks::mark("send.landed");
     }
 

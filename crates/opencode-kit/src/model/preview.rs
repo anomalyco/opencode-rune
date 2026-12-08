@@ -2,26 +2,23 @@
 //! session opens, as the app parsed them, with what its user messages keep beside them (files,
 //! path cards, comments, mentions, when each was sent). The app's database keeps one per open
 //! session and hands the shown one to the first frame, so a restored session paints its
-//! messages before any server answers, with no JSON to parse: decoding is a walk over
-//! length-prefixed fields.
+//! messages before any server answers, with no `serde_json::Value` trees built on boot.
 //!
 //! The layout is private to this module and versioned ([`VERSION`]): bytes of another version
 //! decode as none, and the session waits for the server as it would without a preview.
 
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
-
-use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolStatus};
+use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
 
 /// Bumped with every change to the layout.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 6;
 /// An inline file larger than this keeps its name and kind but not its bytes (the server's
 /// copy fills it in once it answers): a preview stays a few pages of the database.
-const INLINE_MAX: usize = 32 * 1024;
+const INLINE_MAX: usize = 4 * 1024;
 
 fn varint_len(mut v: usize) -> usize {
     let mut n = 1;
@@ -50,11 +47,12 @@ pub fn encode_suffix_within(messages: &[Message], max_bytes: usize) -> Vec<u8> {
     if messages.is_empty() {
         return encode(&[]);
     }
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut body_len = 0usize;
+    let mut scratch = W(Vec::with_capacity(4096.min(max_bytes)));
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for m in messages.iter().rev() {
-        let next_count = chunks.len() + 1;
-        if !chunks.is_empty()
+        let next_count = ranges.len() + 1;
+        let body_len = scratch.0.len();
+        if !ranges.is_empty()
             && 1usize
                 .saturating_add(varint_len(next_count))
                 .saturating_add(body_len)
@@ -62,23 +60,23 @@ pub fn encode_suffix_within(messages: &[Message], max_bytes: usize) -> Vec<u8> {
         {
             break;
         }
-        let mut one = W(Vec::new());
-        message(&mut one, m);
+        let start = body_len;
+        message(&mut scratch, m);
+        let end = scratch.0.len();
         let next_total = 1usize
             .saturating_add(varint_len(next_count))
-            .saturating_add(body_len)
-            .saturating_add(one.0.len());
-        if !chunks.is_empty() && next_total > max_bytes {
+            .saturating_add(end);
+        if !ranges.is_empty() && next_total > max_bytes {
+            scratch.0.truncate(start);
             break;
         }
-        body_len += one.0.len();
-        chunks.push(one.0);
+        ranges.push((start, end));
     }
-    let mut w = W(Vec::with_capacity(1 + varint_len(chunks.len()) + body_len));
+    let mut w = W(Vec::with_capacity(1 + varint_len(ranges.len()) + scratch.0.len()));
     w.0.push(VERSION);
-    w.n(chunks.len());
-    for chunk in chunks.iter().rev() {
-        w.0.extend_from_slice(chunk);
+    w.n(ranges.len());
+    for &(start, end) in ranges.iter().rev() {
+        w.0.extend_from_slice(&scratch.0[start..end]);
     }
     w.0
 }
@@ -160,7 +158,7 @@ fn read(bytes: &[u8], extras: Extras) -> Option<Vec<Message>> {
     (r.at == bytes.len()).then_some(out)
 }
 
-struct W(Vec<u8>);
+pub(super) struct W(Vec<u8>);
 
 impl W {
     fn n(&mut self, mut v: usize) {
@@ -183,20 +181,20 @@ impl W {
     fn f(&mut self, v: f64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn s(&mut self, v: &str) {
+    pub(super) fn s(&mut self, v: &str) {
         self.bytes(v.as_bytes());
     }
     fn bytes(&mut self, v: &[u8]) {
         self.n(v.len());
         self.0.extend_from_slice(v);
     }
-    fn os(&mut self, v: Option<&str>) {
+    pub(super) fn os(&mut self, v: Option<&str>) {
         self.b(v.is_some());
         if let Some(v) = v {
             self.s(v);
         }
     }
-    fn oi(&mut self, v: Option<i64>) {
+    pub(super) fn oi(&mut self, v: Option<i64>) {
         self.b(v.is_some());
         if let Some(v) = v {
             self.i(v);
@@ -244,8 +242,11 @@ impl<'a> R<'a> {
         self.at += n;
         Some(v)
     }
+    fn str_slice(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.raw()?).ok()
+    }
     fn s(&mut self) -> Option<String> {
-        std::str::from_utf8(self.raw()?).ok().map(str::to_owned)
+        self.str_slice().map(str::to_owned)
     }
     fn os(&mut self) -> Option<Option<String>> {
         if self.b()? { self.s().map(Some) } else { Some(None) }
@@ -351,6 +352,7 @@ fn user_extras(w: &mut W, id: &str) {
             MentionKind::File => 2,
             MentionKind::Directory => 3,
             MentionKind::Session => 4,
+            MentionKind::Image => 5,
         });
     }
     w.oi(super::user_created(id));
@@ -370,7 +372,7 @@ fn read_user_extras(r: &mut R<'_>, id: &str) -> Option<()> {
     if !files.is_empty() {
         super::set_user_files(id, files);
     }
-    let paths = (0..r.n()?).map(|_| Some(PathAttachment { name: r.s()?, mime: r.s()?, path: r.s()? })).collect::<Option<Vec<_>>>()?;
+    let paths = (0..r.n()?).map(|_| Some(PathAttachment { name: r.s()?, mime: r.s()?, path: r.s()?, mentions: Vec::new() })).collect::<Option<Vec<_>>>()?;
     if !paths.is_empty() {
         crate::mention::set_user_path_attachments(id, paths);
     }
@@ -387,7 +389,9 @@ fn read_user_extras(r: &mut R<'_>, id: &str) -> Option<()> {
                 1 => MentionKind::Skill,
                 2 => MentionKind::File,
                 3 => MentionKind::Directory,
-                _ => MentionKind::Session,
+                4 => MentionKind::Session,
+                5 => MentionKind::Image,
+                _ => MentionKind::File,
             };
             Some(UserMention { range, kind })
         })
@@ -496,7 +500,7 @@ fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
         None
     };
     let retry = if r.b()? { Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? }) } else { None };
-    Some(Assistant { id, completed, parts, text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
+    Some(Assistant { id, completed, parts: parts.into(), text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
 }
 
 fn part(w: &mut W, p: &Part) {
@@ -511,7 +515,7 @@ fn part(w: &mut W, p: &Part) {
             w.i(*started);
             w.oi(*completed);
         }
-        Part::Tool { id, name, status, title, input, files: f, metadata } => {
+        Part::Tool { id, name, status, title, files: f, payload } => {
             w.0.push(2);
             w.s(id);
             w.s(name);
@@ -522,9 +526,8 @@ fn part(w: &mut W, p: &Part) {
                 ToolStatus::Error => 3,
             });
             w.s(title);
-            value(w, input);
             files(w, f);
-            value(w, metadata);
+            payload.write_preview(w);
         }
     }
 }
@@ -533,20 +536,26 @@ fn read_part(r: &mut R<'_>) -> Option<Part> {
     Some(match r.u8()? {
         0 => Part::Text { text: r.s()? },
         1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: r.oi()? },
-        2 => Part::Tool {
-            id: r.s()?,
-            name: r.s()?,
-            status: match r.u8()? {
+        2 => {
+            let id = r.s()?;
+            let name = r.s()?;
+            let status = match r.u8()? {
                 0 => ToolStatus::Pending,
                 1 => ToolStatus::Running,
                 2 => ToolStatus::Completed,
                 _ => ToolStatus::Error,
-            },
-            title: r.s()?,
-            input: read_value(r, 0)?,
-            files: read_files(r)?,
-            metadata: read_value(r, 0)?,
-        },
+            };
+            let title = r.s()?;
+            let files = read_files(r)?;
+            let in_raw = r.str_slice()?;
+            let meta_raw = r.str_slice()?;
+            let content_out = r.os()?.map(String::into_boxed_str);
+            let meta_out = r.os()?.map(String::into_boxed_str);
+            let err = r.os()?.map(String::into_boxed_str);
+            let ran = r.oi()?;
+            let (_, payload) = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
+            Part::Tool { id, name, status, title, files, payload }
+        }
         _ => return None,
     })
 }
@@ -564,9 +573,14 @@ fn notice(w: &mut W, n: &Notice) {
             model(w, Some(m));
             model(w, previous.as_ref());
         }
-        NoticeKind::Moved { directory } => {
+        NoticeKind::Moved { directory, previous: None } => {
             w.0.push(2);
             w.s(directory);
+        }
+        NoticeKind::Moved { directory, previous: Some(prev) } => {
+            w.0.push(11);
+            w.s(directory);
+            w.s(prev);
         }
         NoticeKind::Instructions { sources } => {
             w.0.push(3);
@@ -623,7 +637,8 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
     let kind = match r.u8()? {
         0 => NoticeKind::Agent { agent: r.s()?, previous: r.os()? },
         1 => NoticeKind::Model { model: read_model(r)??, previous: read_model(r)? },
-        2 => NoticeKind::Moved { directory: r.s()? },
+        2 => NoticeKind::Moved { directory: r.s()?, previous: None },
+        11 => NoticeKind::Moved { directory: r.s()?, previous: Some(r.s()?) },
         3 => NoticeKind::Instructions { sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? },
         4 => NoticeKind::Restart,
         5 => NoticeKind::Finished(Finished {
@@ -656,67 +671,4 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
         _ => return None,
     };
     Some(Notice { id, kind })
-}
-
-/// A tool's input or state as a tagged tree (no text to parse back).
-fn value(w: &mut W, v: &Value) {
-    match v {
-        Value::Null => w.0.push(0),
-        Value::Bool(b) => w.0.push(if *b { 2 } else { 1 }),
-        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => {
-                w.0.push(3);
-                w.i(i);
-            }
-            (None, Some(f)) => {
-                w.0.push(4);
-                w.f(f);
-            }
-            _ => w.0.push(0),
-        },
-        Value::String(s) => {
-            w.0.push(5);
-            w.s(s);
-        }
-        Value::Array(a) => {
-            w.0.push(6);
-            w.n(a.len());
-            for x in a {
-                value(w, x);
-            }
-        }
-        Value::Object(o) => {
-            w.0.push(7);
-            w.n(o.len());
-            for (k, x) in o {
-                w.s(k);
-                value(w, x);
-            }
-        }
-    }
-}
-
-fn read_value(r: &mut R<'_>, depth: usize) -> Option<Value> {
-    if depth > 128 {
-        return None;
-    }
-    Some(match r.u8()? {
-        0 => Value::Null,
-        1 => Value::Bool(false),
-        2 => Value::Bool(true),
-        3 => Value::from(r.i()?),
-        4 => serde_json::Number::from_f64(r.f()?).map_or(Value::Null, Value::Number),
-        5 => Value::String(r.s()?),
-        6 => Value::Array((0..r.n()?).map(|_| read_value(r, depth + 1)).collect::<Option<Vec<_>>>()?),
-        7 => {
-            let n = r.n()?;
-            let mut m = Map::new();
-            for _ in 0..n {
-                let k = r.s()?;
-                m.insert(k, read_value(r, depth + 1)?);
-            }
-            Value::Object(m)
-        }
-        _ => return None,
-    })
 }

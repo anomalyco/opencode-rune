@@ -1,153 +1,118 @@
 //! The changes a script made to files (`session-ui/src/tools/tool-renderer.tsx`'s
-//! `ScriptChanges`, `ScriptChangeGroup`, `anomalyco/opencode#65002`, `#65247`, `#66751`):
-//! consecutive changes with a diff from the same script share one stacked patch group
-//! ([`super::files::stacked_group`]), one row per path, merging repeated changes to the same path
-//! under its single row and keying disclosure by the id of its first change. A change without a
-//! diff (past the size cap, a binary file, counts alone) stands alone as a counts row
-//! ([`super::files::counts_row`]).
+//! `ScriptChanges`, `ScriptChangeGroup`, `opencode#66751`):
+//! consecutive file changes (both diff-bearing accordions via [`super::files::stacked_script_changes`]
+//! and non-diff 32 pt rows via [`super::files::counts_row_summary`]) share one stacked bordered
+//! card with shared outer corners and 1 pt overlapped dividers. Repeated diff-bearing changes to
+//! the same path merge under one row keyed by the id of its first change.
 
-use opencode_kit::model::ToolStatus;
+use opencode_kit::model::{ToolFileSummary, ToolPayload, ToolStatus};
 use rune::{El, col};
-use serde_json::{Value, json};
 
 use super::{Call, Ctx};
 use crate::TimelineHost;
 use crate::palette::Pal;
 
 /// The id of the change at offset `index` of script `script` in assistant message `msg`: its
-/// card's call and disclosure key. Providers can reuse a call id across messages, so the message
-/// is part of it. A key holds no `/`, so the path stays out of it.
+/// card's call and disclosure key.
 pub fn change_id(msg: &str, script: &str, index: usize) -> String {
     format!("{msg}-{script}-file-{index}")
 }
 
-/// Whether change `file` draws as a card rather than a row of counts, as `changedFileDiff`
-/// reads it: a patch with lines in it.
-pub fn is_card(file: &Value) -> bool {
-    use crate::activity::rules::count;
-    file["patch"].is_string() && (count(&file["additions"]) > 0 || count(&file["deletions"]) > 0)
-}
-
-/// The one-file patch call's metadata change `file` draws through, built only when its card does.
-fn payload(file: &Value) -> Value {
-    use crate::activity::rules::count;
-    let status = file["status"].as_str().unwrap_or("modified");
-    json!({ "files": [{ "file": file["file"], "patch": file["patch"], "additions": count(&file["additions"]), "deletions": count(&file["deletions"]), "status": status }] })
-}
-
-/// Between a patch group and whatever is beside it, and between a script's changes and the files
-/// edited beside them: `--timeline-gap-s` (`timeline-next.css`).
+/// Between a patch group and whatever is beside it (`--timeline-gap-s`, `timeline-next.css`).
 pub const CARD_GAP: f32 = 16.0;
 
-/// Where each script's Output row goes under `full_codemode` (`scriptOutputLayout`,
-/// `packages/session-ui/src/timeline/script-output.ts`): after its last change when its changes
-/// draw right after it, else under its steps.
+/// Where each script's Output row goes under `full_codemode` (`scriptOutputLayout`).
 #[derive(Default)]
 pub struct OutputPlacement<'a> {
-    /// Script part IDs whose Output row moves after their changes.
     pub after_changes: std::collections::HashSet<&'a str>,
-    /// Keyed by `change_id(msg, script, index)`: the script ID and trimmed output text to draw
-    /// right after that change.
     pub output_after: std::collections::HashMap<String, (&'a str, String)>,
 }
 
-/// One run inside [`changes`] (`ScriptChangeRun`, `tool-renderer.tsx:1155-1170`, `opencode#66751`):
-/// consecutive diff-bearing changes of the same script share one stacked patch group; each
-/// non-diff change stands alone as a counts row.
-enum Run {
-    Patch(std::ops::Range<usize>),
-    Counts(usize),
-}
-
-fn runs(
-    list: &[(&str, &str, usize, &Value)],
+/// Splits `list` into stacked card blocks, breaking only after a change that places a non-empty
+/// script `Output` row below it.
+fn blocks(
+    list: &[(&str, &str, usize, &ToolFileSummary, &ToolPayload)],
     output_after: &std::collections::HashMap<String, (&str, String)>,
-) -> Vec<Run> {
-    let mut out: Vec<Run> = Vec::new();
-    let mut i = 0;
-    while i < list.len() {
-        let (msg, script, index, file) = list[i];
-        if !is_card(file) {
-            out.push(Run::Counts(i));
-            i += 1;
-            continue;
+) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0;
+    for (i, &(msg, script, index, _, _)) in list.iter().enumerate() {
+        let id = change_id(msg, script, index);
+        if output_after.get(&id).is_some_and(|(_, t)| !t.is_empty()) {
+            out.push(start..i + 1);
+            start = i + 1;
         }
-        let start = i;
-        i += 1;
-        // Keep grouping consecutive diff-bearing changes of the same script, stopping after any
-        // change that places the script's Output row directly below it.
-        let mut prev_id = change_id(msg, script, index);
-        while i < list.len() && !output_after.contains_key(&prev_id) {
-            let (m, s, idx, f) = list[i];
-            if m != msg || s != script || !is_card(f) {
-                break;
-            }
-            prev_id = change_id(m, s, idx);
-            i += 1;
-        }
-        out.push(Run::Patch(start..i));
+    }
+    if start < list.len() {
+        out.push(start..list.len());
     }
     out
 }
 
-/// A script's changes, `(msg, script, index, file)` in order (`ScriptChanges`,
-/// `tool-renderer.tsx:1178-1292`, `opencode#66751`). Consecutive diff-bearing changes from the
-/// same script share one stacked patch group; non-diff changes render as flush counts rows;
-/// a patch group stands [`CARD_GAP`] from whatever is beside it. When `output_after` names a
-/// script whose last change ends a run, its flat `Output` row follows `CARD_GAP` below it.
+/// A script's changes, `(msg, script, index, file_summary, script_payload)` in order
+/// (`ScriptChanges`, `tool-renderer.tsx:1178-1292`, `opencode#66751`). Consecutive changes share
+/// one stacked card, with diff-bearing accordions first (merging repeated edits to the same path
+/// and extracting `script_payload.file_patch(raw_index)` only when a file row opens or chains) and non-diff
+/// counts rows sorted to the bottom directly from [`ToolFileSummary`]; a non-empty script `Output`
+/// row splits blocks and sits `M - 2` below its block.
 pub fn changes<S: TimelineHost>(
     s: &S,
     p: &Pal,
     cx: Ctx,
-    list: &[(&str, &str, usize, &Value)],
+    list: &[(&str, &str, usize, &ToolFileSummary, &ToolPayload)],
     output_after: &std::collections::HashMap<String, (&str, String)>,
 ) -> El {
     let mut out = col().key("script-changes").w_full();
-    // Whether the item above drew a card/patch group; `None` above the first.
-    let mut above: Option<bool> = None;
-    for run in runs(list, output_after) {
-        let (card, item, last_id) = match run {
-            Run::Patch(range) => {
-                let slice = &list[range];
-                let ids: Vec<String> = slice.iter().map(|&(m, sc, idx, _)| change_id(m, sc, idx)).collect();
-                let probes: Vec<Call> = slice
+    let mut has_above = false;
+    for block in blocks(list, output_after) {
+        let first_change = list[block.start];
+        let last_change = list[block.end - 1];
+        let block_key = change_id(first_change.0, first_change.1, first_change.2);
+        let last_id = change_id(last_change.0, last_change.1, last_change.2);
+        let (diffs, counts): (Vec<usize>, Vec<usize>) = block.partition(|&i| list[i].3.is_card());
+        let has_diffs = !diffs.is_empty();
+        let mut card = col().key(format!("change-{block_key}")).w_full();
+        if has_diffs {
+            let ids: Vec<String> = diffs
+                .iter()
+                .map(|&i| {
+                    let (m, sc, idx, _, _) = list[i];
+                    change_id(m, sc, idx)
+                })
+                .collect();
+            let probes: Vec<Call> = diffs
+                .iter()
+                .zip(&ids)
+                .map(|(&i, id)| Call::from_payload(id, "patch", &ToolStatus::Completed, list[i].4))
+                .collect();
+            let last_in_card = counts.is_empty();
+            let tag = u8::from(last_in_card);
+            let drawn = super::cached_tag(s, p, cx, &probes, tag, || {
+                let items: Vec<(Call, &ToolFileSummary)> = diffs
                     .iter()
-                    .zip(&ids)
-                    .map(|(&(_, _, _, file), id)| Call {
-                        id,
-                        name: "patch",
-                        status: &ToolStatus::Completed,
-                        input: &Value::Null,
-                        metadata: file,
-                    })
+                    .zip(&probes)
+                    .map(|(&i, probe)| (*probe, list[i].3))
                     .collect();
-                let drawn = super::cached(s, p, cx, &probes, || {
-                    let payloads: Vec<Value> = slice.iter().map(|&(_, _, _, file)| payload(file)).collect();
-                    let calls: Vec<Call> = probes
-                        .iter()
-                        .zip(&payloads)
-                        .map(|(probe, metadata)| Call { metadata, ..*probe })
-                        .collect();
-                    super::files::stacked_group(s, p, cx, &calls)
-                });
-                let first_id = ids[0].clone();
-                let last_id = ids.last().cloned().unwrap_or_default();
-                (true, col().key(format!("change-{first_id}")).w_full().child(drawn), last_id)
-            }
-            Run::Counts(at) => {
-                let (msg, script, index, file) = list[at];
-                let id = change_id(msg, script, index);
-                let row = super::files::counts_row(s, p, cx, format!("change-{id}"), file);
-                (false, row, id)
-            }
-        };
-        // Only two rows of counts in a row sit flush.
-        let gap = above.is_some_and(|a| a || card);
-        out = out.child(if gap { item.mt(CARD_GAP) } else { item });
-        above = Some(card);
+                super::files::stacked_script_changes(s, p, cx, &items, (true, last_in_card))
+            });
+            card = card.child(col().key(format!("patch-{}", ids[0])).w_full().child(drawn));
+        }
+        let count_len = counts.len();
+        for (ci, at) in counts.into_iter().enumerate() {
+            let (msg, script, index, file, _) = list[at];
+            let id = change_id(msg, script, index);
+            let shape = super::files::RowShape {
+                first: !has_diffs && ci == 0,
+                last: ci + 1 == count_len,
+                overlap: has_diffs || ci > 0,
+            };
+            card = card.child(super::files::counts_row_summary(s, p, cx, format!("change-{id}"), file, shape));
+        }
+        out = out.child(if has_above { card.mt(CARD_GAP) } else { card });
+        has_above = true;
         if let Some((script_id, text)) = output_after.get(&last_id).filter(|(_, t)| !t.is_empty()) {
-            out = out.child(super::execute::output_row(s, p, cx.session, script_id, text, true).mt(CARD_GAP));
-            above = Some(true);
+            // `margin-top: calc(var(--timeline-gap-m) - var(--execute-line-trim))` (20 - 2 = 18 pt, `timeline-next.css:80`, `opencode#67434`).
+            out = out.child(super::execute::output_row(s, p, cx.session, script_id, text, true).mt(crate::timeline::rhythm::M - 2.0));
         }
     }
     out

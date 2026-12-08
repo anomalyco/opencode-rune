@@ -19,6 +19,14 @@ impl AppEnv for App {
         *self.now_ms
     }
 
+    fn now_minute_ms(&self) -> i64 {
+        App::now_minute_ms(self)
+    }
+
+    fn now_second_ms(&self) -> i64 {
+        App::now_second_ms(self)
+    }
+
     fn zoom(&self) -> f32 {
         *self.zoom
     }
@@ -137,7 +145,11 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::tips::TipsFeature);
     b.with_feature(&crate::new_worktree::WorkspaceToolsFeature);
     b.with_feature(&crate::tabs::groups::TabGroupsFeature);
+    b.with_feature(&crate::tabs::navigation::NavigationFeature);
     b.with_feature(&crate::tabs::sections::SidebarSectionsFeature);
+    b.with_feature(&crate::tabs::snooze::SnoozeFeature);
+    b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
+    b.with_feature(&crate::shell::navigation::NewNavigationFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.pickers")
@@ -154,7 +166,8 @@ pub fn build() -> Kernel<App> {
                 crate::diagram::view(s, p, cx)
             })
             .above("overlay.attachments.viewer")
-            .with_key(crate::diagram::key),
+            .with_key(crate::diagram::key)
+            .after_key("overlay.tool_details"),
     );
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.tool_details")
@@ -162,7 +175,8 @@ pub fn build() -> Kernel<App> {
                 let p = crate::palette::pal(s.dark(cx));
                 session_view::tools::details_overlay(s, p, cx)
             })
-            .above("overlay.diagram"),
+            .above("overlay.diagram")
+            .with_key(session_view::tools::details_key),
     );
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.tab_preview")
@@ -262,18 +276,34 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::app::OUTPUT_ERRORS)
         .register_slot(&crate::app::CODE_WRAP)
         .register_slot(&crate::app::MATH)
+        .register_slot(&crate::app::FRAMED)
+        .register_slot(&crate::app::FIXTURE_SENDS)
+        .register_slot(&crate::app::AGENT_HOVER)
+        .register_slot(&crate::open_story::OPEN_DEMO)
         .register_slot(&crate::session_catalog::CATALOG)
         .register_slot(&crate::session::meta::flags::FLAGS)
+        .register_slot(&crate::shell::view::sidebar::SIDEBAR_LIVE)
         .register_slot(&crate::shell::view::sidebar::recent::HOVERED_HEADER)
         .register_slot(&crate::events::TAIL_CHANGE)
         .register_slot(&crate::events::STREAM_GAPS)
         .register_slot(&crate::speech::SPEECH)
         .register_slot(&crate::crash_notice::CRASH_NOTICE)
+        .register_slot(&crate::deep_links::LOOKUPS)
         .register_slot(&crate::export_logs::EXPORT_LOGS)
         .register_slot(&crate::key_sequence::SEQUENCE)
         .register_slot(&crate::servers::dialog::DIALOG)
         .register_slot(&crate::shell::memory_reclaim::SWEEP)
-        .register_slot(&crate::servers::health::HEALTH_WAKE);
+        .register_slot(&crate::shell::tab_hibernate::HIBERNATE)
+        .register_slot(&crate::servers::health::HEALTH_WAKE)
+        .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
+        .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
+        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST)
+        .register_slot(&crate::popup::FALLBACK_SEQ)
+        .register_slot(&crate::tick::NOW_MINUTE)
+        .register_slot(&crate::tick::NOW_SECOND)
+        .register_slot(&crate::knobs::SAVED_KNOBS);
+    #[cfg(feature = "stories")]
+    b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
     crate::shortcuts::validate(&kernel.commands);
     kernel
@@ -292,6 +322,15 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
+    b.register_slot(&crate::shell::perf::PERF);
+    b.add_visibility("perf.visibility", |s, shown, _tx| {
+        if !shown {
+            crate::shell::perf::on_visibility_hidden(s);
+        }
+    });
+    b.add_close("perf.closing", |s| {
+        crate::shell::perf::on_close(s);
+    });
     b.add_visibility("status_toast.visibility", |s, shown, tx| {
         crate::status_toast::visibility(s, shown, tx);
     });
@@ -311,8 +350,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         false
     });
     b.schedule(stage::INGEST_HYDRATE, "popup.poll", |s, _, tx| {
-        crate::popup::poll(s, tx);
-        false
+        crate::popup::poll(s, tx)
     });
 
     // The servers the window isn't checked out on: their launches, replies and streams.
@@ -400,11 +438,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("panels.sync_composer");
 
-    b.schedule(stage::INGEST_SESSION_PRE, "turn_errors.poll", |s, _, tx| {
+    b.schedule(stage::DERIVE_TIMELINE, "turn_errors.poll", |s, _, tx| {
         crate::turn_errors::poll(s, tx)
     });
-    b.schedule(stage::INGEST_SESSION_PRE, "flags.poll", |s, _, _| {
-        crate::session::meta::flags::poll(s)
+    b.schedule(stage::INGEST_SESSION_PRE, "flags.poll", |s, _, tx| {
+        crate::session::meta::flags::poll(s, tx)
     });
 
     b.schedule(stage::INGEST_PAGES, "session_pages.poll", |s, _, tx| {
@@ -472,9 +510,14 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
     b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| {
-        crate::working::sync(s, tx)
+        let changed = crate::working::sync(s, tx);
+        if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
+            s.tail_moves(&sid);
+        }
+        changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
+        session_view::dock::permission::sync(s);
         let asked = s.take_asked_dock_face();
         if s.dock_face() != asked {
             s.morph(tx);
@@ -490,7 +533,14 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("disclosure.poll");
     b.schedule(stage::DERIVE_TIMELINE, "line_reveal.poll", |s, now, tx| {
-        crate::line_reveal::poll(s, now, tx)
+        let changed = crate::line_reveal::poll(s, now, tx);
+        if changed && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned) {
+            s.tail_moves(&sid);
+            if session_view::TimelineHost::smooth_timeline(s) {
+                tx.animated();
+            }
+        }
+        changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);
@@ -587,17 +637,22 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         }
         crate::windows::reopen::poll(s);
         crate::windows::reopen::poll_asked(s);
-        s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
+        if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
+            s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
+        }
+        crate::knobs::persist(s);
         s.poll_window();
         s.poll_taskbar();
         crate::jump_list::poll(s);
         // A window with its own id saves its frame itself (`windows`), as AppKit's one autosave
         // name can't tell windows apart.
         #[cfg(not(target_arch = "wasm32"))]
-        if !*s.appearance_state.framed && s.window.id.is_empty() {
-            *s.appearance_state.framed = rune_mac::remember_frame("OpenCodeRuneMain");
+        if !*s.kernel.slots.untracked(&crate::app::FRAMED) && s.window.id.is_empty() {
+            *s.kernel.slots.get_mut(&crate::app::FRAMED) = rune_mac::remember_frame("OpenCodeRuneMain");
         }
         false
     })
     .after("restore.persist");
+    b.schedule(stage::PERSIST_FLUSH, "tab_hibernate.poll", crate::shell::tab_hibernate::poll)
+        .after("windows.persist");
 }

@@ -33,6 +33,8 @@ pub struct Command {
     pub title: &'static str,
     pub description: &'static str,
     pub slash: Option<&'static str>,
+    /// What its `/slash` argument completes as in the composer (`/cd` lists directories).
+    pub complete: Option<opencode_kernel::SlashComplete>,
     pub keys: Option<Bind>,
     /// A command's default chord when it has no static keymap entry (for example a plugin or
     /// `.keybind(...)` feature command).
@@ -116,6 +118,7 @@ impl App {
                         title: c.title_for(self),
                         description: c.description_text().unwrap_or(""),
                         slash: c.slash,
+                        complete: c.complete,
                         keys,
                         chord: if keys.is_some() { None } else { chord },
                         section: c.section.and_then(parse_section),
@@ -150,6 +153,7 @@ impl App {
         self.close_picker(false);
         self.search.focused = false;
         self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+        crate::panels::blur_side_focus(self);
         self.composer.focused = true;
         // ^L from the keys shows the prompt's ring; from the palette's pointer it doesn't.
         tx.focus("prompt", tx.by_keys());
@@ -236,8 +240,16 @@ fn reload(s: &mut App, _: &mut Tx) {
 }
 
 fn compact(s: &mut App, _: &mut Tx) {
-    let Some(id) = s.open_root_session() else { return };
-    s.write(Write::Compact(id));
+    let Some(session) = s.open_root_session() else { return };
+    // `packages/app/src/session/commands/use-session-commands.tsx:256-261`,
+    // `packages/client/src/solid/data.ts:1948-1972`: switch to the composer's selected model
+    // before compacting, and mint a client message id for the request.
+    let (_, model) = crate::pickers::PickerHost::picked_choice(s);
+    if let Some(m) = model.clone() {
+        s.composer_ext.pickers.note_switched(&session, m);
+    }
+    let id = opencode_kit::client::message_id();
+    s.write(Write::Compact { session, id, model });
 }
 
 fn toggle_sidebar(s: &mut App, tx: &mut Tx) {

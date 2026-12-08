@@ -17,6 +17,7 @@ pub enum DialogSize {
     Tall,
     Large,
     XLarge,
+    Fullscreen,
 }
 
 impl DialogSize {
@@ -26,6 +27,7 @@ impl DialogSize {
             DialogSize::Normal | DialogSize::Tall => 480.0,
             DialogSize::Large => 680.0,
             DialogSize::XLarge => 880.0,
+            DialogSize::Fullscreen => return (win_w - 32.0).max(0.0),
         };
         (win_w - 32.0).min(w).max(0.0)
     }
@@ -36,6 +38,7 @@ impl DialogSize {
             DialogSize::Normal => (win_h - 32.0).min(368.0),
             DialogSize::Tall | DialogSize::Large => (win_h - 96.0).min(600.0),
             DialogSize::XLarge => (win_h - 96.0).min(680.0),
+            DialogSize::Fullscreen => win_h - 32.0,
         }
         .max(0.0)
     }
@@ -51,3 +54,17 @@ impl DialogSize {
         ((win_h - self.height(win_h)) / 2.0).max(0.0)
     }
 }
+
+/// Dialog presence: a small centred scale with its scrim. Rune reduces this to a short
+/// opacity fade when Reduce Motion is enabled (no travel or scale).
+pub fn transition() -> rune::Transition {
+    rune::Transition::scale(0.96).springs(rune::SpringPair::new(rune::Spring::new(0.2, 0.0), rune::Spring::new(0.15, 0.0)))
+}
+
+/// The backdrop uses the card's timing without scaling the window-sized scrim.
+pub fn scrim_transition() -> rune::Transition {
+    rune::Transition::opacity().springs(transition().springs)
+}
+
+/// Shared dialog heading: the calibrated medium Inter face.
+pub const TITLE: rune::TextStyle = rune::TextStyle::new(15.0, 530.0).lh(20.0).tracking(-0.13);

@@ -256,8 +256,15 @@ pub fn deferred() -> bool {
 }
 
 /// What [`First::fetch`] reads; the projects' answer says whether the server is OpenCode's.
-const FIRST_READS: [&str; 7] =
-    ["/api/project", "/api/session?limit=120", "/api/model", "/api/agent", "/api/provider", "/api/session/active", "/api/config"];
+const FIRST_READS: [&str; 7] = [
+    "/api/project",
+    opencode_kit::client::SESSION_INDEX_PATH,
+    "/api/model",
+    "/api/agent",
+    "/api/provider",
+    "/api/session/active",
+    "/api/config",
+];
 
 /// The page, as it starts: the browser asks for the first reads while the module starts and
 /// draws its first frame, and `on_ready`'s reads take up the answers.
@@ -591,8 +598,12 @@ impl App {
         let files = server.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let home = (!self.home.is_empty()).then(|| (*self.home).clone());
-        self.composer_ext.attach.markdown.set_fetch(
+        self.composer_ext.attach.store.markdown.set_fetch(
             std::sync::Arc::new(move |directory: &str, path: &str| {
+                // A machine's file is on no disk here, local server or not.
+                if opencode_kit::machine_path::is_machine_path(path) {
+                    return files.machine_file(path).map_err(|e| e.kind.to_string());
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if files.is_local() {
                     let root = opencode_feature_open_in::pinned_local_root(directory, home.as_deref())
@@ -646,14 +657,8 @@ impl App {
             Source::Fixture => None,
         };
         self.init_used_projects(saved_projects);
-        if let Route::Session { id, server } = &*self.route
-            && server == crate::servers::runtime::active(self)
-            && !self.tabs.iter().any(|t| t.id == *id)
-            && !self.sessions.iter().any(|s| s.id == *id)
-        {
-            self.launch.cold_transcript = None;
-            *self.route = Route::Home;
-        }
+        // Keep a restored Route::Session until `connect` verifies it via `Request::Lookup`
+        // (it may be a subagent, archived Inbox session, or older than 500 roots).
         self.sort_projects();
     }
 }
@@ -665,6 +670,18 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
     let mut missing: Vec<String> = s.running.iter().filter_map(|id| s.missing_ancestor(id)).collect();
     missing.sort();
     missing.dedup();
+    // Restored subagent, archived Inbox, or older routed session outside the active-root index:
+    // verify via `Lookup` so valid sessions load metadata/ancestors and 404s fall back to Home.
+    let routed_lookup = match &*s.route {
+        Route::Session { id, server }
+            if server == crate::servers::runtime::active(s)
+                && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == *id)
+                && !s.sessions.iter().any(|x| x.id == *id) =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    };
     s.set_media_fetch();
     if let (Source::Live { server, requests, writes, .. }, Some(waker)) = (&mut *s.source, (*s.waker).clone()) {
         s.pages.set(session_pages::Pages::live(server.clone(), waker.clone(), s.launch.early_page.take(), s.composer_ext.attach.store.image_cache()));
@@ -674,6 +691,9 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         // Tabs for sessions past the listed page: their info, so marks and avatars resolve.
         for t in s.tabs.iter().filter(|t| !t.is_draft() && !s.sessions.iter().any(|x| x.id == t.id)) {
             r.send(Request::Info(t.id.clone())).ok();
+        }
+        if let Some(id) = routed_lookup {
+            r.send(Request::Lookup(id)).ok();
         }
         for id in missing {
             r.send(Request::Info(id)).ok();
@@ -685,10 +705,12 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         crate::windows::peer::set_waker(s, inbox_wake);
         // Home's provider tip waits for the default location's integrations (`home::tip`), which
         // are otherwise read only when Connect or Settings opens: with only the free models, read them now.
-        if !s.composer_ext.pickers.models.iter().any(|m| m.provider != "opencode") {
+        if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider != "opencode") {
             s.sync_catalogs(None);
         }
         super::onboarding::first_launch(s, tx);
+        #[cfg(not(target_arch = "wasm32"))]
+        super::drive::connected(s, tx);
         // The session open at last quit (see `restore`) subscribes like a click on its tab.
         if let Route::Session { id, server } = (*s.route).clone()
             && server == *crate::servers::runtime::active(s)
@@ -713,6 +735,11 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
             .map(|x| x.id.clone());
         if let Some(id) = found {
             s.open(&id, tx);
+        } else if let Some(id) = crate::switcher::parse_session_id(&raw).map(str::to_owned) {
+            if let Source::Live { requests: Some(r), .. } = &*s.source {
+                r.send(Request::Lookup(id.clone())).ok();
+            }
+            s.open(&id, tx);
         }
     }
     // Every Git project's worktrees, one read each on the connection's one fetch thread, which
@@ -721,6 +748,9 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
     // those back from 111 to 214 ms after the process started (a real server, each read 1-2 ms),
     // so a session waiting on a permission showed its dock that late.
     s.list_unlisted_worktrees();
+    if let Route::Session { id, server } = (*s.route).clone() && server == *crate::servers::runtime::active(s) {
+        s.ensure_session_worktrees(&id, false);
+    }
     // What the server lists now is kept for the next launch's first frame, after this frame
     // and the next ones have drawn it (`launch::saved_write`).
     s.launch.saved_write = super::SavedWrite::Owed { at: *s.clock + super::SAVED_WRITE_AFTER.as_secs_f64() };
@@ -741,9 +771,9 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         && let (Route::Session { id, server: on }, Source::Live { server, .. }) = (&*s.route, &*s.source)
         && on == crate::servers::runtime::active(s)
         && !s.transcripts.contains_key(id)
-        && let Ok(v) = server.read(&format!("/api/session/{id}/message?limit={}&order=desc", session_pages::LATEST))
+        && let Ok((page, _)) = server.read_message_page(&format!("/api/session/{id}/message?limit={}&order=desc", session_pages::LATEST), true, false)
     {
-        s.transcripts.insert(id.clone(), Transcript { session: id.clone(), messages: opencode_kit::model::parse_messages(&v) });
+        s.transcripts.insert(id.clone(), Transcript { session: id.clone(), messages: page.messages });
     }
     // And what waits in its inbox: steers, and shells and subagents that came back.
     if inline

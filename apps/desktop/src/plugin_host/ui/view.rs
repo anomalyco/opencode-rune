@@ -9,6 +9,65 @@ use crate::plugin_host::icons::intern;
 use crate::plugin_host::{Life, Plugin, dormant, reload, toggle};
 use crate::view::UI_MED;
 
+/// Scoped plugin surface version for the inline Settings `rune::region_with` boundary.
+/// Tracks plugin lifecycle, settings pages/rows/tooltips, server auth actions on `Page::Servers`,
+/// and rounded VM memory / console counts only while `Page::Extensions` is open.
+pub(crate) fn settings_surfaces_version(app: &App) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use crate::settings::pages::Page;
+
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let page = &app.kernel.slots.untracked(&crate::settings::SETTINGS_PAGES).page;
+    let on_extensions = matches!(page, Page::Extensions);
+    let on_servers = matches!(page, Page::Servers);
+    let mut h = std::hash::DefaultHasher::new();
+    (
+        crate::plugin_host::epoch(),
+        *app.appearance_state.reduced_motion,
+        rune::Tracked::version(&app.plugins),
+        super::tooltip::slot_version_any(app, &["page:", "page-actions:", "setting:", "server:"]),
+        crate::plugin_host::server_sources::version(),
+        on_extensions.then(crate::plugin_host::console::version),
+    )
+        .hash(&mut h);
+    for pl in &plugins.list {
+        let c = pl.half.contribs.borrow();
+        let has_settings = !c.settings_pages.is_empty() || !c.settings.is_empty() || !c.menu_items.is_empty();
+        drop(c);
+        (pl.half.id.as_ref(), pl.life.listed(), pl.running(), pl.life.label(), pl.life.why()).hash(&mut h);
+        if on_extensions {
+            pl.memory_bytes_split().hash(&mut h);
+        }
+        if has_settings || on_extensions || on_servers {
+            pl.half.surface_version(pl.script()).hash(&mut h);
+            for (key, deps) in pl.half.reads.borrow().iter() {
+                if key.starts_with("page:")
+                    || key.starts_with("page-actions:")
+                    || key.starts_with("setting:")
+                    || key.starts_with("server:")
+                {
+                    key.hash(&mut h);
+                    for dep in deps {
+                        super::surfaces::hash_dep_scoped(app, plugins, dep, &mut h);
+                    }
+                }
+            }
+        }
+    }
+    if on_servers {
+        for c in crate::plugin_host::contributed_servers(app) {
+            (
+                c.key.as_str(),
+                c.rec.state.as_str(),
+                crate::plugin_host::servers::authenticating(c.key.as_str()),
+                crate::plugin_host::servers::can_authenticate(c.key.as_str()),
+            )
+                .hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 /// Settings › Plugins. Nothing when no plugin is installed.
 pub fn settings_section(s: &App, p: &Pal) -> Option<El> {
     let plugins = &s.plugins.list;
@@ -23,11 +82,26 @@ pub fn settings_section(s: &App, p: &Pal) -> Option<El> {
 }
 
 fn status(lp: &Plugin) -> String {
-    let mut parts = vec![format!("{} · Luau {} · {}", lp.tier.label(), lp.manifest.contract, lp.life.label())];
+    let mut meta = format!("{} · JS {} · {}", lp.tier.label(), lp.manifest.contract, lp.life.label());
+    let mem = lp.memory_bytes();
+    if mem > 0 {
+        meta.push_str(" · ");
+        meta.push_str(&format_memory(mem));
+    }
+    let mut parts = vec![meta];
     parts.extend(lp.manifest.description.clone().filter(|d| !d.is_empty()));
     parts.extend(lp.life.why().map(str::to_owned));
     parts.push(lp.origin.describe());
     parts.join("\n")
+}
+
+fn format_memory(bytes: usize) -> String {
+    let kb = (bytes as f64 / 1024.0).round() as u64;
+    if kb >= 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", kb.max(1))
+    }
 }
 
 fn controls(p: &Pal, lp: &Plugin) -> El {
@@ -37,11 +111,31 @@ fn controls(p: &Pal, lp: &Plugin) -> El {
         let id = id.clone();
         crate::settings::switch(p, &format!("plugin-switch-{id}"), lp.life.listed()).on_press_tx(move |app: &mut App, tx: &mut Tx| toggle(app, &id, tx))
     });
+    let inspect = {
+        let id = id.clone();
+        let label = opencode_i18n::t!("rune.plugins.inspect");
+        row()
+            .key(format!("plugin-inspect-{id}"))
+            .role("button")
+            .label(label)
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(6.0)
+            .border(0.5, p.border)
+            .hover(p.hover)
+            .press(p.pressed)
+            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                super::inspector::open(app, id.clone(), tx);
+            })
+            .child(text(label).font(UI_MED).color(p.text))
+    };
     let reload = matches!(lp.life, Life::Running(_) | Life::Errored { .. } | Life::Dormant).then(|| {
+        let label = opencode_i18n::t!("rune.plugins.reload");
         row()
             .key(format!("plugin-reload-{id}"))
             .role("button")
-            .label("Reload")
+            .label(label)
             .h(28.0)
             .px(10.0)
             .center()
@@ -59,9 +153,9 @@ fn controls(p: &Pal, lp: &Plugin) -> El {
                     reload(app, i, None);
                 }
             })
-            .child(text("Reload").font(UI_MED).color(p.text))
+            .child(text(label).font(UI_MED).color(p.text))
     });
-    row().gap(12.0).center_y().children(reload).children(toggle)
+    row().gap(8.0).center_y().child(inspect).children(reload).children(toggle)
 }
 
 /// The settings rows plugin `i` registered, under its name.

@@ -75,10 +75,9 @@ fn setup(s: &mut App) {
             name: "screenshot".into(),
             status: ToolStatus::Completed,
             title: "Launcher".into(),
-            input,
             files: pictures().to_vec(),
-            metadata: json!({}),
-        }],
+            payload: opencode_kit::model::ToolPayload::new("screenshot", input, json!({})),
+        }].into(),
         ..Default::default()
     };
     let session = sid(s);
@@ -138,10 +137,9 @@ fn setup_tool_result_images(s: &mut App) {
             name: "screenshot".into(),
             status: ToolStatus::Completed,
             title: "Launcher".into(),
-            input: json!({ "app": "Launcher" }),
             files,
-            metadata: json!({}),
-        }],
+            payload: opencode_kit::model::ToolPayload::new("screenshot", json!({ "app": "Launcher" }), json!({})),
+        }].into(),
         ..Default::default()
     };
     let session = sid(s);

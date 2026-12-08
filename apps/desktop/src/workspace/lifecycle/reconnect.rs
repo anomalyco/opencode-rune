@@ -11,11 +11,12 @@
 //! the other calls, the launch, the health probe and the OS say steps it; the header reads it.
 //! Desktop shows nothing while a server is away; the header label is Kit's (`motion_gate` ALLOW).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use opencode_kit::client::Request;
-use opencode_kit::model::{self, Message, Part, ToolStatus};
+use opencode_kit::model::{Message, Part, ToolStatus};
 use opencode_kit::servers::link::{Event, Link};
 use rune::Tx;
 
@@ -95,13 +96,16 @@ impl ActiveSync {
         delay
     }
 
-    fn take_due(&mut self, now: f64) -> Option<f64> {
-        let due = self.retry_at?;
-        if due <= now + 1e-9 {
+    fn is_due(&self, now: f64) -> bool {
+        self.retry_at.is_some_and(|due| due <= now + 1e-9)
+    }
+
+    fn take_due(&mut self, now: f64) -> bool {
+        if self.is_due(now) {
             self.retry_at = None;
-            Some(0.0)
+            true
         } else {
-            Some(due - now)
+            false
         }
     }
 }
@@ -148,6 +152,8 @@ pub struct Links {
     catch_up: HashMap<ServerId, CatchUp>,
     /// Subagents whose pages were asked for again after a reconnect, by server.
     refreshing: HashMap<ServerId, HashSet<String>>,
+    /// Cached `(health_ver, runtime_ver, checkout_ver, launch_ver, links_ver)` for `probed()`.
+    probe_stamp: Cell<Option<(u64, u64, u64, u64, u64)>>,
 }
 
 impl Links {
@@ -176,9 +182,13 @@ pub fn step_link(s: &mut App, server: &str, event: opencode_kit::servers::link::
     use opencode_kit::servers::link::Effect;
     let mut state = s.services.server_links.state(server);
     let was = state.dropped();
+    let was_signed_out = matches!(state, Link::SignedOut);
     let opened = matches!(event, Event::StreamUp);
+    let stream_down = matches!(event, Event::StreamDown { .. });
     let effects = state.step(event);
     let dropped = state.dropped();
+    let signed_out = matches!(state, Link::SignedOut);
+    let up = !dropped && !matches!(state, Link::SignedOut | Link::Incompatible);
     if state == Link::Online {
         s.services.server_links.states.remove(server);
     } else {
@@ -186,9 +196,15 @@ pub fn step_link(s: &mut App, server: &str, event: opencode_kit::servers::link::
     }
     // The stream opening says the server's alive for as long as it stays up (its heartbeat), so
     // the health poll leaves it be; its dropping is the first word that the server went, and the
-    // poll asks at once and again every 10 s.
+    // poll asks at once and again every 10 s. A 401/403 on the event stream nudges health right
+    // away too, so a managed sidecar re-reads service.json / reconnects and remote servers update
+    // their auth state immediately.
+    let key = opencode_kit::servers::ServerKey::new(server);
     if opened || was != dropped {
-        crate::servers::health::streaming(s, &opencode_kit::servers::ServerKey::new(server), !dropped, tx);
+        crate::servers::health::streaming(s, &key, up, tx);
+    }
+    if stream_down && signed_out && !was_signed_out {
+        crate::servers::health::nudge(s, &key, tx);
     }
     let mut changed = false;
     for effect in effects {
@@ -214,6 +230,7 @@ pub fn link_of(s: &App, server: &str) -> Link {
 
 /// The event stream dropped or failed to open (`Incoming::StreamDown`), with its typed error.
 pub fn stream_down(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut Tx) {
+    s.stream_lost();
     let Some(server) = server_of(s) else { return };
     let now = *s.clock;
     // What was mid-text when it dropped grows again only from whole text (the barrier).
@@ -230,6 +247,7 @@ pub fn stream_down(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut
 /// After a network change or a wake, the server didn't answer a check (`client::streams`):
 /// offline now, said at once.
 pub fn unanswered(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut Tx) {
+    s.stream_lost();
     let Some(server) = server_of(s) else { return };
     let now = *s.clock;
     *s.diag.status = e.to_string();
@@ -253,10 +271,10 @@ pub fn back(s: &mut App) {
     step_link(s, &server, Event::StreamUp, &mut Tx::default());
 }
 
-/// The server answered something: a suspect link is fine. True when the header changed.
+/// The server answered something: a suspect or slow link is fine. True when the header changed.
 pub fn heard(s: &mut App) -> bool {
     let Some(server) = server_of(s) else { return false };
-    if !matches!(s.services.server_links.state(&server), Link::Suspect { .. }) {
+    if !matches!(s.services.server_links.state(&server), Link::Suspect { .. } | Link::Slow { .. }) {
         return false;
     }
     step_link(s, &server, Event::Heard, &mut Tx::default())
@@ -278,16 +296,10 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         changed |= step_link(s, &server, Event::Tick { now }, tx);
     }
     // A `&mut` borrow of `stops` is a write that rebuilds every region reading it (the composer
-    // dock): borrow it only when a retry is set, not on every poll.
-    if rune::Tracked::untracked(&s.stops).active_sync.retry_at.is_some()
-        && let Some(remaining) = s.stops.active_sync.take_due(now)
-    {
-        if remaining <= 0.0 {
-            request_active(s, false);
-            crate::windows::peer::touch(s);
-        } else {
-            tx.wake_after(Duration::from_secs_f64(remaining));
-        }
+    // dock): borrow it only when the retry armed by `active_failed` is actually due.
+    if rune::Tracked::untracked(&s.stops).active_sync.is_due(now) && s.stops.active_sync.take_due(now) {
+        request_active(s, false);
+        crate::windows::peer::touch(s);
     }
     changed
 }
@@ -306,6 +318,15 @@ enum Probe {
 /// change. A probe that finds nothing doesn't outvote a stream that's up.
 fn probed(s: &mut App, tx: &mut Tx) -> bool {
     use crate::view::server_unavailable::{self as unavailable, Cover};
+    let health_ver = crate::servers::health::version();
+    let runtime_ver = crate::servers::runtime::version();
+    let checkout_ver = s.checkout.version();
+    let launch_ver = rune::Tracked::version(&s.launch);
+    let links_ver = rune::Tracked::version(&s.services.server_links);
+    let stamp = (health_ver, runtime_ver, checkout_ver, launch_ver, links_ver);
+    if rune::Tracked::untracked(&s.services.server_links).probe_stamp.get() == Some(stamp) {
+        return false;
+    }
     let now = *s.clock;
     let mut changed = false;
     let active_key = crate::servers::runtime::active(s).clone();
@@ -342,6 +363,14 @@ fn probed(s: &mut App, tx: &mut Tx) -> bool {
         s.services.server_links.heard.insert(server.clone(), probe);
         changed |= step_link(s, &server, event, tx);
     }
+    let after = (
+        crate::servers::health::version(),
+        crate::servers::runtime::version(),
+        s.checkout.version(),
+        rune::Tracked::version(&s.launch),
+        rune::Tracked::version(&s.services.server_links),
+    );
+    rune::Tracked::untracked(&s.services.server_links).probe_stamp.set(Some(after));
     changed
 }
 
@@ -378,9 +407,9 @@ pub fn catch_up(s: &mut App) {
         for m in s.transcripts.get(id).map_or(&[][..], |t| &t.messages[..]) {
             let Message::Assistant(a) = m else { continue };
             for p in &a.parts {
-                if let Part::Tool { name, status: ToolStatus::Running | ToolStatus::Pending, input, metadata, .. } = p
+                if let Part::Tool { name, status: ToolStatus::Running | ToolStatus::Pending, payload, .. } = p
                     && matches!(name.as_str(), "task" | "subagent")
-                    && let Some(child) = model::subagent_session(input, metadata)
+                    && let Some(child) = payload.summary().subagent_session()
                 {
                     kids.push(child.to_owned());
                 }

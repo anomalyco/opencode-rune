@@ -1,4 +1,4 @@
-//! Data the host and plugins pass each other.
+//! Data the host and plugins pass each other (part 1).
 //! Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit.
 
 #![allow(unused_imports)]
@@ -30,7 +30,7 @@ pub struct UiEvent {
     pub path: Option<String>,
     /// A `change` event of `ui.segmented`: the picked item's id.
     pub value: Option<String>,
-    /// A `visible-rows` event: the first visible row, from 1.
+    /// A `visible-rows` event: the first visible row (0-based).
     pub first: Option<i64>,
     /// A `visible-rows` event: the last visible row.
     pub last: Option<i64>,
@@ -40,8 +40,60 @@ pub struct UiEvent {
     pub alt: Option<bool>,
     /// The platform's command key was held: Ctrl, or Cmd on macOS.
     pub r#mod: Option<bool>,
+    /// Surface pointer/scroll x in logical element points.
+    pub x: Option<f64>,
+    /// Surface pointer/scroll y in logical element points.
+    pub y: Option<f64>,
+    /// Normalized horizontal surface coordinate in `[0, 1]`.
+    pub nx: Option<f64>,
+    /// Normalized vertical surface coordinate in `[0, 1]`.
+    pub ny: Option<f64>,
+    /// Surface width in logical points.
+    pub width: Option<f64>,
+    /// Surface height in logical points.
+    pub height: Option<f64>,
+    /// Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`).
+    pub button: Option<String>,
+    /// Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other).
+    pub buttons: Option<i64>,
+    /// True when the surface pointer/scroll point falls inside the fitted image content rect.
+    pub inside: Option<bool>,
+    /// Control key was held.
+    pub ctrl: Option<bool>,
+    /// Meta (Command on macOS, Super/Win elsewhere) was held.
+    pub meta: Option<bool>,
+    /// Horizontal scroll delta in logical points.
+    pub dx: Option<f64>,
+    /// Vertical scroll delta in logical points.
+    pub dy: Option<f64>,
+    /// True for trackpad/pixel-precise scroll deltas.
+    pub precise: Option<bool>,
+    /// Matched key or chord name for `ui.frame` `onKey`.
+    pub key_name: Option<String>,
+    /// Drag-and-drop payload string for `ui.dragItem` and `ui.dropZone`.
+    pub data: Option<String>,
+    /// Drag-and-drop group name for `ui.dragItem` and `ui.dropZone`.
+    pub group: Option<String>,
+    /// Drop placement (`before`, `inside`, or `after`) for `ui.dropZone`.
+    pub placement: Option<DropPlacement>,
+    /// Updated first-pane size in logical points for `ui.splitPane` `onResize`.
+    pub size: Option<f64>,
+    /// True when a drag gesture ended via cancellation (Escape or focus loss).
+    pub cancelled: Option<bool>,
+    /// Link target for an `onLink` event from `ui.rich`.
+    pub href: Option<String>,
+    /// Drag gesture phase (`down`, `move`, or `up`) for `onDrag`.
+    pub phase: Option<DragPhase>,
+    /// Maximum horizontal scroll offset in logical points for `onScroll`.
+    pub max_x: Option<f64>,
+    /// Maximum vertical scroll offset in logical points for `onScroll`.
+    pub max_y: Option<f64>,
+    /// Normalized horizontal drag fraction in `[0, 1]` for `onDrag`.
+    pub fx: Option<f64>,
+    /// Normalized vertical fraction in `[0, 1]` for `onScroll` and `onDrag`.
+    pub fy: Option<f64>,
 }
-impl_record!(UiEvent, ["kind", "key", "entered", "text", "checked", "path", "value", "first", "last", "shift", "alt", "mod"], [], []);
+impl_record!(UiEvent, ["kind", "key", "entered", "text", "checked", "path", "value", "first", "last", "shift", "alt", "mod", "x", "y", "nx", "ny", "width", "height", "button", "buttons", "inside", "ctrl", "meta", "dx", "dy", "precise", "keyName", "data", "group", "placement", "size", "cancelled", "href", "phase", "maxX", "maxY", "fx", "fy"], [], []);
 
 /// Offsets from the parent's edges for an out-of-flow node. Give one or two per axis.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -117,7 +169,7 @@ pub struct LocaleInfo {
 }
 impl_record!(LocaleInfo, ["id", "tag", "name", "direction"], [], []);
 
-/// How `I18n:Number` writes a number.
+/// How `I18n.Number` writes a number.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -168,11 +220,11 @@ pub struct Session {
     pub title: String,
     /// The parent session of a subagent's session.
     pub parent_id: Option<String>,
-    /// The project it belongs to. Nil for a folder outside any project.
+    /// The project it belongs to. `null | undefined` for a folder outside any project.
     pub project_id: Option<String>,
     /// The agent it runs with, such as `build`.
     pub agent: Option<String>,
-    /// The model variant it runs with, such as `high`. Nil for the model's default.
+    /// The model variant it runs with, such as `high`. `null | undefined` for the model's default.
     pub variant: Option<String>,
     /// A turn is running.
     pub busy: bool,
@@ -190,7 +242,7 @@ pub struct Session {
     pub usage_model_id: Option<String>,
     /// The id of the message `usage` came from: the last step with tokens after the last finished compaction and before a staged revert.
     pub usage_message_id: Option<String>,
-    /// The oldest message Desktop's timeline would hold: its first read on opening the session, a page of 20 per approach of the top since, and every message after. `usage` and the Context tab's counts come from these messages, as Desktop's do. Empty while that is not known yet; nil before this window opened the session (every message counts).
+    /// The oldest message Desktop's timeline would hold: its first read on opening the session, a page of 20 per approach of the top since, and every message after. `usage` and the Context tab's counts come from these messages, as Desktop's do. Empty while that is not known yet; `null | undefined` before this window opened the session (every message counts).
     pub window_start: Option<String>,
     /// When the message `usage` came from was created, in milliseconds since the Unix epoch.
     pub usage_created: Option<f64>,
@@ -202,21 +254,23 @@ pub struct Session {
     pub created: Option<f64>,
     /// When it last changed, in milliseconds since the Unix epoch.
     pub updated: Option<f64>,
-    /// How many messages the app holds for it. Nil before it has read them.
+    /// How many messages the app holds for it. `null | undefined` before it has read them.
     pub messages: Option<i64>,
     /// The HTTP status code of the session's last assistant message failure, when it failed with one (such as 402 or 429).
     pub last_error_status: Option<i64>,
+    /// Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`.
+    pub status: Option<SessionStatus>,
 }
-impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus"], [], []);
+impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "projectId", "agent", "variant", "busy", "version", "messagesVersion", "cost", "usage", "usageProviderId", "usageModelId", "usageMessageId", "windowStart", "usageCreated", "providerId", "modelId", "created", "updated", "messages", "lastErrorStatus", "status"], [], []);
 
 /// A model as the server's catalog names it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ModelInfo {
-    /// The provider's name. Nil when the catalog does not list the provider.
+    /// The provider's name. `null | undefined` when the catalog does not list the provider.
     pub provider_name: Option<String>,
-    /// The model's name. Nil when the catalog does not list it.
+    /// The model's name. `null | undefined` when the catalog does not list it.
     pub model_name: Option<String>,
     /// Its context window in tokens.
     pub context_limit: Option<i64>,
@@ -227,7 +281,7 @@ pub struct ModelInfo {
 }
 impl_record!(ModelInfo, ["providerName", "modelName", "contextLimit", "outputLimit", "paid"], [], []);
 
-/// An entry in the host's model catalog (`Models:List`).
+/// An entry in the host's model catalog (`Models.List`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -249,7 +303,7 @@ pub struct ModelEntry {
 }
 impl_record!(ModelEntry, ["providerId", "modelId", "name", "providerName", "integration", "free", "paid"], [], []);
 
-/// A short inline annotation a plugin attaches to a model row in the model picker (`Models:SetBadges`).
+/// A short inline annotation a plugin attaches to a model row in the model picker (`Models.SetBadges`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -262,8 +316,38 @@ pub struct ModelBadge {
     pub label: String,
     /// Emphasizes the annotation in danger ink (for example, a reached limit or blocked model).
     pub critical: Option<bool>,
+    /// Remaining budget in US dollars when the annotation represents a spending cap; used by the composer model trigger when low.
+    pub left: Option<f64>,
 }
-impl_record!(ModelBadge, ["providerId", "modelId", "label", "critical"], [], []);
+impl_record!(ModelBadge, ["providerId", "modelId", "label", "critical", "left"], [], []);
+
+/// One OpenCode Go allowance window (`rolling`, `weekly`, or `monthly`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct GoUsageWindow {
+    /// Percentage of the window used (0..100).
+    pub percent: f64,
+    /// Whether requests are currently rate-limited by this window.
+    pub limited: bool,
+    /// Unix timestamp in milliseconds when the window resets.
+    pub resets_at: i64,
+}
+impl_record!(GoUsageWindow, ["percent", "limited", "resetsAt"], [], []);
+
+/// OpenCode Go allowance windows published to the model picker header (`Models.SetGoUsage`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct GoUsage {
+    /// The 5-hour rolling window.
+    pub rolling: GoUsageWindow,
+    /// The weekly window.
+    pub weekly: GoUsageWindow,
+    /// The monthly window.
+    pub monthly: GoUsageWindow,
+}
+impl_record!(GoUsage, ["rolling", "weekly", "monthly"], [], []);
 
 /// The model selected in the composer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -276,8 +360,10 @@ pub struct ComposerModel {
     pub model_id: String,
     /// Its display name.
     pub name: String,
+    /// The selected model variant, such as `high`, or `null | undefined` for the model's default.
+    pub variant: Option<String>,
 }
-impl_record!(ComposerModel, ["providerId", "modelId", "name"], [], []);
+impl_record!(ComposerModel, ["providerId", "modelId", "name", "variant"], [], []);
 
 /// A cached server read.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -453,8 +539,10 @@ pub struct HttpRequest {
     pub basic_auth: Option<BasicAuth>,
     /// Seconds before it gives up. Defaults to 30.
     pub timeout: Option<f64>,
+    /// How to decode the response body: `"text"` (default) or `"bytes"` (returns `bytes` `Uint8Array`, up to 64 MiB).
+    pub response_type: Option<HttpResponseType>,
 }
-impl_record!(HttpRequest, ["url", "method", "headers", "body", "json", "basicAuth", "timeout"], [], []);
+impl_record!(HttpRequest, ["url", "method", "headers", "body", "json", "basicAuth", "timeout", "responseType"], [], ["bytes"]);
 
 /// An HTTP answer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -474,7 +562,7 @@ pub struct HttpResponse {
     /// Why it failed.
     pub error: Option<String>,
 }
-impl_record!(HttpResponse, ["ok", "status", "headers", "text", "json", "error"], [], []);
+impl_record!(HttpResponse, ["ok", "status", "headers", "text", "json", "error"], [], ["bytes"]);
 
 /// A process to start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -500,8 +588,10 @@ pub struct ProcessSpec {
     pub encoding: Option<TextEncoding>,
     /// Sends stderr to a file rather than a pipe, read back as one `stderr` chunk as it exits: for programs that never exit after writing to a stderr pipe, as Windows' OpenSSH does after a failure.
     pub stderr_file: Option<bool>,
+    /// When true, the child process is detached and is not killed when the plugin disposes or the app quits.
+    pub detached: Option<bool>,
 }
-impl_record!(ProcessSpec, ["program", "args", "env", "cwd", "stdin", "keepStdin", "timeout", "encoding", "stderrFile"], [], []);
+impl_record!(ProcessSpec, ["program", "args", "env", "cwd", "stdin", "keepStdin", "timeout", "encoding", "stderrFile", "detached"], [], []);
 
 /// How a process ended.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -583,7 +673,7 @@ impl_record!(ToastSpec, ["title", "description", "variant", "icon", "duration", 
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct PopoverOpenSpec {
-    /// The popover's id, from `ctx:AddPopover`.
+    /// The popover's id, from `ctx.AddPopover`.
     pub id: String,
     /// The `key` of the element it opens beside.
     pub anchor_key: String,
@@ -627,16 +717,23 @@ pub struct MenuEntry {
     pub danger: Option<bool>,
     /// Shows a check mark.
     pub checked: Option<bool>,
+    /// Nested submenu entries opened beside this row.
+    #[serde(default, deserialize_with = "crate::lenient::opt_seq")]
+    pub children: Option<Vec<MenuEntry>>,
 }
-impl_record!(MenuEntry, ["kind", "id", "title", "icon", "detail", "keybind", "keys", "enabled", "danger", "checked"], [], []);
+impl_record!(MenuEntry, ["kind", "id", "title", "icon", "detail", "keybind", "keys", "enabled", "danger", "checked", "children"], [], []);
 
-/// A menu to open beside an element.
+/// A menu to open beside an element or at window coordinates.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct MenuOpenSpec {
-    /// The `key` of the element it opens beside.
-    pub anchor_key: String,
+    /// The `key` of the element it opens beside (optional when `x` and `y` are provided).
+    pub anchor_key: Option<String>,
+    /// Window X coordinate in logical points when opening at a point.
+    pub x: Option<f64>,
+    /// Window Y coordinate in logical points when opening at a point.
+    pub y: Option<f64>,
     /// Its entries.
     #[serde(deserialize_with = "crate::lenient::seq")]
     pub items: Vec<MenuEntry>,
@@ -651,9 +748,9 @@ pub struct MenuOpenSpec {
     /// Its width in points.
     pub width: Option<f64>,
 }
-impl_record!(MenuOpenSpec, ["anchorKey", "items", "label", "side", "align", "minWidth", "width"], [], []);
+impl_record!(MenuOpenSpec, ["anchorKey", "x", "y", "items", "label", "side", "align", "minWidth", "width"], [], []);
 
-/// A new session's draft, opened with `Layout:OpenDraft`.
+/// A new session's draft, opened with `Layout.OpenDraft`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -680,8 +777,12 @@ pub struct OpenPanelOptions {
     pub background: Option<bool>,
     /// How the side region opens.
     pub transition: Option<Transition>,
+    /// How to place or activate the panel tab (`open`, `preview`, `append`, or `select`).
+    pub mode: Option<OpenPanelMode>,
+    /// Optional physical pane preference when opening a closed panel tab (`side`, `split`, or `bottom`).
+    pub pane: Option<ResolvedPanelPane>,
 }
-impl_record!(OpenPanelOptions, ["sessionId", "instance", "background", "transition"], [], []);
+impl_record!(OpenPanelOptions, ["sessionId", "instance", "background", "transition", "mode", "pane"], [], []);
 
 /// A local link the app routes to a link handler.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -708,16 +809,22 @@ impl_record!(Link, ["href", "origin", "exact", "background", "base", "sessionId"
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct NotificationSpec {
+    /// Optional deduplication key. Reusing an id deduplicates repeats and cross-window alerts.
+    pub id: Option<String>,
     /// The title.
     pub title: String,
     /// The text under it.
     pub body: Option<String>,
     /// Clicking it opens this session.
     pub session_id: Option<String>,
+    /// Optional server key paired with `sessionId` when clicking the notification.
+    pub server: Option<String>,
+    /// Follows the user's Agent (`default`) or Errors (`error`) notification preference.
+    pub variant: Option<NotificationVariant>,
     /// Plays the user's notification sound.
     pub sound: Option<bool>,
 }
-impl_record!(NotificationSpec, ["title", "body", "sessionId", "sound"], [], []);
+impl_record!(NotificationSpec, ["id", "title", "body", "sessionId", "server", "variant", "sound"], ["onClick"], []);
 
 /// The window's theme.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -762,7 +869,7 @@ impl_record!(ReadResult, ["text", "error"], [], []);
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct OpenInApp {
-    /// Its id, for `Workspace:OpenIn`.
+    /// Its id, for `Workspace.OpenIn`.
     pub id: String,
     /// Its display name.
     pub name: String,
@@ -782,360 +889,3 @@ pub struct DiffTotals {
     pub removed: i64,
 }
 impl_record!(DiffTotals, ["files", "added", "removed"], [], []);
-
-/// One changed file.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct DiffFile {
-    /// Its path.
-    pub path: String,
-    /// `added`, `modified`, `deleted` or `renamed`.
-    pub status: String,
-    /// Added lines.
-    pub added: i64,
-    /// Removed lines.
-    pub removed: i64,
-}
-impl_record!(DiffFile, ["path", "status", "added", "removed"], [], []);
-
-/// Which changes to open.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct DiffOpenSpec {
-    /// The session.
-    pub session_id: String,
-    /// What to compare.
-    pub source: DiffSource,
-    /// A `turn` source's user message.
-    pub message_id: Option<String>,
-}
-impl_record!(DiffOpenSpec, ["sessionId", "source", "messageId"], [], []);
-
-/// A terminal session to start on the server.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TerminalSpec {
-    /// The workspace folder.
-    pub directory: String,
-    /// The shell's working folder. Defaults to `directory`.
-    pub cwd: Option<String>,
-    /// Its initial title.
-    pub title: Option<String>,
-    /// A program to run instead of the user's shell.
-    pub command: Option<String>,
-    /// Its arguments.
-    #[serde(default, deserialize_with = "crate::lenient::opt_seq")]
-    pub args: Option<Vec<String>>,
-}
-impl_record!(TerminalSpec, ["directory", "cwd", "title", "command", "args"], [], []);
-
-/// One terminal of a session, as its tab lists it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TerminalInfo {
-    /// The server's id for it.
-    pub id: String,
-    /// Its title, as the shell or a rename set it. Empty before the server names it.
-    pub title: String,
-    /// Its place among the session's terminals, from 1: what a default title says.
-    pub number: i64,
-    /// Listed only to hold a restored tab until the server lists the session's terminals.
-    pub hidden: bool,
-}
-impl_record!(TerminalInfo, ["id", "title", "number", "hidden"], [], []);
-
-/// How `Workspace:OpenFile` opens a file.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct OpenFileOptions {
-    /// Opens it in the preview tab, which the next preview replaces, instead of a kept one.
-    pub preview: Option<bool>,
-    /// The first line to select and scroll into view, from 1.
-    pub start_line: Option<i64>,
-    /// The last line to select. Defaults to `startLine`.
-    pub end_line: Option<i64>,
-}
-impl_record!(OpenFileOptions, ["preview", "startLine", "endLine"], [], []);
-
-/// The terminal tab `Terminal:OpenAsync` showed.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TerminalOpened {
-    /// The terminal's id; nil when the session has none and can't start one.
-    pub id: Option<String>,
-    /// Where a session's first terminal opens (Settings > Terminal): `side` or `bottom`.
-    pub placement: String,
-}
-impl_record!(TerminalOpened, ["id", "placement"], [], []);
-
-/// A page to open.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserOpenSpec {
-    /// The URL, or a local `:port`. Defaults to `about:blank`.
-    pub url: String,
-    /// The session whose side region gets the page's tab. Defaults to the routed session.
-    pub session_id: Option<String>,
-    /// Opens the tab without moving the keyboard: focus stays where it is.
-    pub background: Option<bool>,
-    /// The side-region pane (`side`, `split`, or `bottom`) to open the page's tab in.
-    pub pane: Option<String>,
-}
-impl_record!(BrowserOpenSpec, ["url", "sessionId", "background", "pane"], [], []);
-
-/// Where to show a page's tab.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserShowOptions {
-    /// The session whose side region shows it. Defaults to the routed session.
-    pub session_id: Option<String>,
-    /// Selects the tab without moving the keyboard.
-    pub background: Option<bool>,
-}
-impl_record!(BrowserShowOptions, ["sessionId", "background"], [], []);
-
-/// One page of a session, as its tab lists it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserTabInfo {
-    /// The host's id for it.
-    pub id: String,
-    /// Its address; empty for a blank page.
-    pub url: String,
-    /// Its title; empty before the page names itself.
-    pub title: String,
-    /// The page exists. A stored tab the engine never opened in this run is listed, not open.
-    pub open: bool,
-}
-impl_record!(BrowserTabInfo, ["id", "url", "title", "open"], [], []);
-
-/// Where the browser engine stands.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserEngine {
-    /// Its state.
-    pub state: BrowserEngineState,
-    /// Why it failed, for `failed`.
-    pub message: Option<String>,
-    /// The engine that runs (or last ran) keeps a page's downloads for `BrowserTab:Files`; false before one has run, and for an engine from before downloads.
-    pub downloads: bool,
-    /// The engine that runs (or last ran) confines frame and sub-resource requests to the page's URL policy; false before one has run, and for an engine from before URL policy.
-    pub policy: bool,
-}
-impl_record!(BrowserEngine, ["state", "message", "downloads", "policy"], [], []);
-
-/// An element the user picked in a page with the element picker.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct BrowserPick {
-    /// The page.
-    pub tab_id: String,
-    /// The element's `@eN` reference.
-    pub r#ref: String,
-    /// A CSS selector for it.
-    pub selector: String,
-}
-impl_record!(BrowserPick, ["tabId", "ref", "selector"], [], []);
-
-/// Where the app updater stands.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct UpdaterState {
-    /// The phase.
-    pub phase: UpdaterPhase,
-    /// The available version.
-    pub version: Option<String>,
-    /// Download progress, 0 to 1.
-    pub progress: Option<f64>,
-    /// The release notes, as Markdown.
-    pub notes: Option<String>,
-    /// Why it failed.
-    pub error: Option<String>,
-}
-impl_record!(UpdaterState, ["phase", "version", "progress", "notes", "error"], [], []);
-
-/// A QR code's module matrix.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct QrCode {
-    /// Modules per side.
-    pub size: i64,
-    /// `size * size` modules, row by row: true is dark.
-    #[serde(deserialize_with = "crate::lenient::seq")]
-    pub modules: Vec<bool>,
-    /// Its dark modules inside a 4-module quiet zone, as an icon `ui.icon` draws crisp at any size in its color.
-    pub icon: String,
-}
-impl_record!(QrCode, ["size", "modules", "icon"], [], []);
-
-/// One line of the Studio console.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct ConsoleLine {
-    /// The plugin that wrote it.
-    pub plugin: String,
-    /// How serious it is.
-    pub level: ConsoleLevel,
-    /// What it says. An error's traceback follows its first line.
-    pub message: String,
-    /// The `.luau` file the message names, such as `init.luau`.
-    pub file: Option<String>,
-    /// The line in `file`.
-    pub line: Option<i64>,
-    /// A `file://` link to that line, when the plugin runs from a folder.
-    pub href: Option<String>,
-    /// How many times it was written in a row.
-    pub count: i64,
-}
-impl_record!(ConsoleLine, ["plugin", "level", "message", "file", "line", "href", "count"], [], []);
-
-/// What `Console:Eval` gave back.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct ConsoleEvalResult {
-    /// It ran without an error.
-    pub ok: bool,
-    /// Its value as text.
-    pub value: Option<String>,
-    /// The error it raised.
-    pub error: Option<String>,
-}
-impl_record!(ConsoleEvalResult, ["ok", "value", "error"], [], []);
-
-/// A plugin's live costs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct PluginMetrics {
-    /// Luau heap in KB.
-    pub memory_kb: f64,
-    /// The last render's cost in microseconds.
-    pub render_us: f64,
-    /// Share of memo lookups that reused their subtree, 0 to 1.
-    pub memo_hit_rate: f64,
-}
-impl_record!(PluginMetrics, ["memoryKb", "renderUs", "memoHitRate"], [], []);
-
-/// One tab an instance panel lists.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct PanelTab {
-    /// The instance id.
-    pub instance: String,
-    /// The accessible name, and the label without a `label` render.
-    pub title: String,
-    /// Listed before every other tab, never closed or dragged.
-    pub pinned: Option<bool>,
-    /// Struck through, such as a deleted file.
-    pub missing: Option<bool>,
-    /// The workspace file the tab shows.
-    pub file: Option<String>,
-    /// Its icon, instead of the panel's. A tab showing `file` defaults to the file's type icon.
-    pub icon: Option<String>,
-    /// A launcher tab: the next preview replaces it, and closing it keeps nothing in Recently closed.
-    pub transient: Option<bool>,
-    /// Drags between panes. Defaults to true.
-    pub draggable: Option<bool>,
-    /// Selected when the selected tab closes.
-    pub fallback: Option<bool>,
-    /// Listed but not drawn in the strip: it holds a restored selection until the panel can show it.
-    pub hidden: Option<bool>,
-}
-impl_record!(PanelTab, ["instance", "title", "pinned", "missing", "file", "icon", "transient", "draggable", "fallback", "hidden"], [], []);
-
-/// What a titlebar item shows.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct TitlebarItemView {
-    /// The visible label.
-    pub label: String,
-    /// The accessible name, when it differs from the label.
-    pub title: Option<String>,
-    /// Its icon. Defaults to a download arrow.
-    pub icon: Option<String>,
-    /// Shows a spinner and disables it.
-    pub busy: Option<bool>,
-    /// Shows it pressed.
-    pub pressed: Option<bool>,
-}
-impl_record!(TitlebarItemView, ["label", "title", "icon", "busy", "pressed"], [], []);
-
-/// One row of the menu a composer pill opens.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct ComposerPillRow {
-    /// Its id within the pill.
-    pub id: String,
-    /// Its text.
-    pub label: String,
-    /// Its icon.
-    pub icon: Option<String>,
-    /// Colors its icon.
-    pub tone: Option<Tone>,
-    /// Muted text at its end.
-    pub detail: Option<String>,
-}
-impl_record!(ComposerPillRow, ["id", "label", "icon", "tone", "detail"], ["run"], []);
-
-/// What a composer pill shows above one session's composer.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct ComposerPillView {
-    /// The capsule's text.
-    pub label: String,
-    /// The capsule's icon.
-    pub icon: Option<String>,
-    /// Colors the icon.
-    pub tone: Option<Tone>,
-    /// The accessible name, when it differs from `label`. It names the popover `renderMenu` fills, which has no heading of the host's.
-    pub title: Option<String>,
-    /// The menu it opens, when the pill has no `renderMenu`.
-    #[serde(default, deserialize_with = "crate::lenient::opt_seq")]
-    pub rows: Option<Vec<ComposerPillRow>>,
-}
-impl_record!(ComposerPillView, ["label", "icon", "tone", "title", "rows"], [], []);
-
-/// An MCP tool result with an image: a text part and the image.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct McpImage {
-    /// The text part, such as JSON metadata.
-    pub text: String,
-    /// The image, base64-encoded.
-    pub image: String,
-    /// Its type, such as `image/png`.
-    pub mime_type: String,
-}
-impl_record!(McpImage, ["text", "image", "mimeType"], [], []);
-
-/// Where an MCP tool call comes from.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct McpCallContext {
-    /// The session whose agent called it.
-    pub session_id: String,
-    /// That session's workspace folder.
-    pub directory: String,
-}
-impl_record!(McpCallContext, ["sessionId", "directory"], [], []);

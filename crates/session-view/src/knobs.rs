@@ -3,7 +3,6 @@
 use rune::{Curve, Easing, Spring};
 use rune_knobs::{Group, Knob, Knobs};
 
-use crate::line_reveal::{LINE_GROW, NEW_LINE_REVEAL, SMOOTH_LINE_GROW, SMOOTH_SOFT_EDGE, SOFT_EDGE};
 
 /// Its corner radius in points: 12 is Desktop's; 14 makes a full pill.
 pub const CAPSULE_RADIUS: Knob = Knob::new("Capsule radius", 0.0, 14.0, 8.0).step(1.0).about("Corner radius of the subagent capsule");
@@ -33,7 +32,7 @@ pub const JUMP_IN: Knob = Knob::new("Jump in", 0.05, 0.5, 0.15).about("Seconds J
 pub const JUMP_OUT: Knob = Knob::new("Jump out", 0.05, 0.5, 0.11).about("Seconds Jump to latest takes to hide");
 pub const JUMP_RISE: Knob = Knob::new("Jump rise", 0.0, 12.0, 4.0).step(1.0).about("Points Jump to latest rises on enter");
 /// An image flying out of its thumbnail into the viewer and back, as a spring.
-pub const IMAGE_FLIGHT: Knob = Knob::new("Image flight", 0.1, 0.8, 0.25).about("Spring duration for opening image viewer");
+pub const IMAGE_FLIGHT: Knob = Knob::new("Image flight", 0.1, 0.8, 0.20).about("Spring duration for opening image viewer");
 
 /// Desktop's Sources experiment (`sources/experiment.ts`, Knobs › Experiments › Sources): a
 /// "N sources" chip under a reply that searched the web, opening the turn's searches in a tab.
@@ -46,20 +45,96 @@ pub const SOURCES_ICONS: Knob = Knob::choice("Site icons", &["Letters", "Site ic
 pub const EXPERIMENTS: Group = Group::new("Experiments", "sources-chip", &[SOURCES_ENABLED, SOURCES_ICONS]);
 
 pub const TIMELINE: &[Knob] = &[
-    GLOW_LENGTH, GLOW_RISE, GLOW_DECAY, GLOW_TAIL, GLOW_FADE, ROW_GROWTH, NEW_LINE_REVEAL,
-    LINE_GROW, SOFT_EDGE, SMOOTH_LINE_GROW, SMOOTH_SOFT_EDGE, ACTIONS_TAIL, JUMP_IN, JUMP_OUT, JUMP_RISE, IMAGE_FLIGHT,
+    GLOW_LENGTH, GLOW_RISE, GLOW_DECAY, GLOW_TAIL, GLOW_FADE, ROW_GROWTH,
+    ACTIONS_TAIL, JUMP_IN, JUMP_OUT, JUMP_RISE, IMAGE_FLIGHT,
 ];
 
 pub const TIMELINE_GROUP: Group = Group::new("Timeline", "timeline", TIMELINE);
 
+/// Markdown table card surface in assistant replies (`opencode_ui::style::markdown_style`).
+/// Defaults to `Console Tray v2` (`1`), matching current `dev` (`#2695`).
+pub const TABLE_SURFACE: Knob = Knob::choice(
+    "Surface",
+    &["Flat card", "Console Tray v2", "Tonal tray", "Hairline"],
+    1,
+)
+.about("Card chrome around reply Markdown tables")
+.hints(&[
+    "Single bordered card with tinted header",
+    "Tinted bezel with one inner wall",
+    "Pure tonal bezel with zero strokes",
+    "Floating horizontal rules with no card",
+]);
+
+/// Horizontal breakout width for top-level reply Markdown tables.
+pub const TABLE_WIDTH: Knob = Knob::choice(
+    "Width",
+    &["In column", "Bleed right", "Bleed symmetric"],
+    0,
+)
+.about("How wide reply tables expand horizontally")
+.hints(&[
+    "Stay inside the reply prose column",
+    "Extend from column into right gutter",
+    "Break out evenly on both sides",
+]);
+
+/// Whether narrow Markdown tables hug their content width instead of stretching across the column.
+pub const TABLE_HUG: Knob = Knob::choice("Hug short tables", &["Off", "On"], 1)
+    .about("Shrink narrow tables to fit content")
+    .hints(&[
+        "Stretch every table across the column",
+        "Size narrow tables to their columns",
+    ]);
+
+/// Horizontal scroll edge-fade width on overflowing Markdown tables.
+pub const TABLE_FADE: Knob = Knob::choice("Edge fade", &["16 pt", "36 pt", "56 pt"], 2)
+    .about("Soft fade width on scrolling edges")
+    .hints(&[
+        "Tight 16 pt horizontal scroll fade",
+        "Medium 36 pt horizontal scroll fade",
+        "Wide 56 pt horizontal scroll fade",
+    ]);
+
+pub const TABLES: Group = Group::new(
+    "Tables",
+    "timeline",
+    &[TABLE_SURFACE, TABLE_WIDTH, TABLE_HUG, TABLE_FADE],
+)
+.under("Timeline");
+
+/// Pushes the 4 `Tables` knobs into [`opencode_ui::readability`] for this frame's Markdown builds
+/// and row memo stamps.
+pub fn sync_tables(k: &Knobs) {
+    use opencode_ui::readability::{TableFade, TableLook, TableWidth, sync_table_knobs};
+    let look = match k.get(&TABLE_SURFACE).round() as usize {
+        0 => TableLook::Flat,
+        2 => TableLook::TonalTray,
+        3 => TableLook::Hairline,
+        _ => TableLook::ConsoleV2,
+    };
+    let width = match k.get(&TABLE_WIDTH).round() as usize {
+        1 => TableWidth::BleedRight,
+        2 => TableWidth::BleedSymmetric,
+        _ => TableWidth::Column,
+    };
+    let hug = k.get(&TABLE_HUG) > 0.5;
+    let fade = match k.get(&TABLE_FADE).round() as usize {
+        0 => TableFade::Pt16,
+        1 => TableFade::Pt36,
+        _ => TableFade::Pt56,
+    };
+    sync_table_knobs(look, width, hug, fade);
+}
+
 /// The Working row's sweep (`working.rs`): a wide soft band at a steady speed.
 /// Seconds per pass in "Fixed period".
-pub const WORKING_PERIOD: Knob = Knob::new("Period", 0.4, 4.0, 1.2).step(0.05).about("Seconds per sweep in fixed-period mode");
+pub const WORKING_PERIOD: Knob = Knob::new("Period", 0.4, 4.0, 0.9).step(0.05).about("Seconds per sweep in fixed-period mode");
 /// One pass per period whatever the label's width, or a steady speed.
 pub const WORKING_PACE: Knob = Knob::choice("Pace", &["Fixed period", "pt/s"], 1)
     .about("Whether Working sweeps by period or speed")
     .hints(&["Same pass time for any width", "Constant speed in points per second"]);
-pub const WORKING_SPEED: Knob = Knob::new("Speed (pt/s)", 20.0, 400.0, 90.0).step(5.0).about("Sweep speed in points per second");
+pub const WORKING_SPEED: Knob = Knob::new("Speed (pt/s)", 20.0, 400.0, 145.0).step(5.0).about("Sweep speed in points per second");
 /// The band's width, in points or as a percentage of the label's.
 pub const WORKING_BAND: Knob = Knob::new("Band width", 8.0, 240.0, 140.0).step(1.0).about("Width of the moving highlight band");
 pub const WORKING_UNIT: Knob = Knob::choice("Band unit", &["pt", "% of label"], 0)
@@ -80,6 +155,21 @@ pub const WORKING: Group = Group::new(
     "working",
     &[WORKING_PACE, WORKING_SPEED, WORKING_PERIOD, WORKING_BAND, WORKING_UNIT, WORKING_INTENSITY, WORKING_SOFTNESS, WORKING_DIRECTION, WORKING_PAUSE],
 );
+
+/// Bit-exact stamp of all 9 `WORKING_*` shimmer knobs for `TurnTail` memo invalidation.
+pub fn working_knobs_stamp(k: &Knobs) -> [u64; 9] {
+    [
+        u64::from(k.get(&WORKING_PACE).to_bits()),
+        u64::from(k.get(&WORKING_SPEED).to_bits()),
+        secs(k, &WORKING_PERIOD).to_bits(),
+        u64::from(k.get(&WORKING_BAND).to_bits()),
+        u64::from(k.get(&WORKING_UNIT).to_bits()),
+        u64::from(k.get(&WORKING_INTENSITY).to_bits()),
+        u64::from(k.get(&WORKING_SOFTNESS).to_bits()),
+        u64::from(k.get(&WORKING_DIRECTION).to_bits()),
+        secs(k, &WORKING_PAUSE).to_bits(),
+    ]
+}
 
 /// A knob in seconds as an `f64`, to the microsecond: the decimal it was written as, not its
 /// nearest `f32`.

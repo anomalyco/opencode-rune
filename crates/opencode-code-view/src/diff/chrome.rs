@@ -12,7 +12,7 @@ use super::state::DiffDocState;
 use super::view::{CellData, Inner, gutter_w, tints, view_w};
 use crate::fold::{FoldEffect, Reveal};
 use crate::notes::hand_off;
-use crate::{BAR_W, CodeLook, GAP_H, HEADER_H, LINE_H, NOTE_H, expand_tabs};
+use crate::{BAR_W, CodeLook, GAP_H, LINE_H, NOTE_H, expand_tabs};
 
 // Pierre's separator glyphs (`diffs-icon-expand`, `diffs-icon-expand-all`). Its "up" button
 // shows the chevron as drawn, pointing down into the lines it opens; its "down" button flips it
@@ -215,7 +215,8 @@ fn gap_words_base(p: &Pal, count: &str) -> El {
         )
 }
 
-fn gap_row_expandable(look: &CodeLook, st: &DiffDocState, fill: Color, count: String, w: f32, buttons: Vec<El>, words: El) -> El {
+#[allow(clippy::too_many_arguments)]
+fn gap_row_expandable(look: &CodeLook, st: &DiffDocState, sticky_x: bool, fill: Color, count: String, w: f32, buttons: Vec<El>, words: El) -> El {
     // The diff's background shows 2 px right of the buttons and between two of them.
     let inner = row()
         .key("inner")
@@ -233,10 +234,10 @@ fn gap_row_expandable(look: &CodeLook, st: &DiffDocState, fill: Color, count: St
                 .hover_motion(INSTANT, INSTANT)
                 .child(words),
         );
-    gap_row_finish(st, fill, count, inner)
+    gap_row_finish(st, sticky_x, fill, count, inner)
 }
 
-fn gap_row_static(p: &Pal, st: &DiffDocState, fill: Color, count: String) -> El {
+fn gap_row_static(p: &Pal, st: &DiffDocState, sticky_x: bool, fill: Color, count: String) -> El {
     // With no way to open the range, the count starts 1ch into the gutter.
     let ch = rune::text::measure("0", &[], SEPARATOR_TEXT, None).0;
     let inner = row()
@@ -244,17 +245,17 @@ fn gap_row_static(p: &Pal, st: &DiffDocState, fill: Color, count: String) -> El 
         .h(GAP_H)
         .min_w(0.0)
         .child(row().key("content").h(GAP_H).px(ch).center_y().child(text(count.clone()).key("count").font(SEPARATOR_TEXT).color(p.faint)));
-    gap_row_finish(st, fill, count, inner)
+    gap_row_finish(st, sticky_x, fill, count, inner)
 }
 
-fn gap_row_finish(st: &DiffDocState, fill: Color, count: String, mut inner: El) -> El {
-    if let Some(w) = view_w(st) {
-        inner = inner.max_w(w).sticky_left(0.0);
+fn gap_row_finish(st: &DiffDocState, sticky_x: bool, fill: Color, count: String, mut inner: El) -> El {
+    if sticky_x && let Some(w) = view_w(st) {
+        inner = inner.w(w).live_width(&st.scroll.live_view_w).clip_soft(0.0).sticky_left(0.0);
     }
     row().w_full().h(GAP_H).fill(fill).role("group").label(count).child(inner)
 }
 
-pub(super) fn note_row(l: &CodeLook, st: &DiffDocState, f: usize) -> El {
+pub(super) fn note_row(l: &CodeLook, st: &DiffDocState, f: usize, sticky_x: bool) -> El {
     let file = &st.files()[f];
     let msg = if file.binary {
         opencode_i18n::t!("rune.diff.binary")
@@ -273,14 +274,14 @@ pub(super) fn note_row(l: &CodeLook, st: &DiffDocState, f: usize) -> El {
         .center_y()
         .pl(gutter_w(l, st, f) + l.adv)
         .child(text(msg).font(l.mono_small).color(l.muted));
-    if let Some(w) = view_w(st) {
-        inner = inner.max_w(w).sticky_left(0.0);
+    if sticky_x && let Some(w) = view_w(st) {
+        inner = inner.w(w).live_width(&st.scroll.live_view_w).clip_soft(0.0).sticky_left(0.0);
     }
     row().w_full().h(NOTE_H).fill(l.bg).role("note").label(msg).child(inner)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn file_header_wrap(pal: &Pal, st: &DiffDocState, f: usize, sticky: bool, full_path: &str, adds: usize, dels: usize, inner: El) -> El {
+fn file_header_wrap(pal: &Pal, st: &DiffDocState, f: usize, sticky: bool, sticky_x: bool, full_path: &str, adds: usize, dels: usize, inner: El) -> El {
     // Hug `inner`'s device-snapped border height (33 pt at 1x, 49 px = 32.67 pt at 1.5x) rather
     // than forcing `HEADER_H` (33 pt = 49.5 px), which leaves a 1-device-px gap below the border
     // and shifts every diff line down 1 px at 1.5x (`session-review-v2.css:372, 374`).
@@ -289,7 +290,10 @@ fn file_header_wrap(pal: &Pal, st: &DiffDocState, f: usize, sticky: bool, full_p
         .role("heading")
         .label(format!("{full_path}, {adds} added, {dels} removed"));
     if let (false, Some(w)) = (sticky, view_w(st)) {
-        h = h.w(w).sticky_left(0.0);
+        h = h.w(w).live_width(&st.scroll.live_view_w);
+        if sticky_x {
+            h = h.sticky_left(0.0);
+        }
     }
     h = h.child(inner);
     // Stacked under a rendered file before it (never on the first rendered file, including
@@ -361,8 +365,8 @@ impl<S: 'static> Inner<S> {
                 }
             };
             let after = st.selection();
-            let path = st.files()[f].path().to_owned();
-            if let Some(notes) = &notes {
+            let path = notes.as_ref().and_then(|_| st.files().get(f).map(|file| file.path().to_owned()));
+            if let (Some(notes), Some(path)) = (&notes, path) {
                 hand_off(notes.as_ref(), s, &path, before, after, ended.then_some(unselect), tx);
             }
         })
@@ -411,7 +415,9 @@ impl<S: 'static> Inner<S> {
                 let before = st.selection();
                 st.click_code(f, at);
                 let after = st.selection();
-                let path = st.files()[f].path().to_owned();
+                let Some(path) = st.files().get(f).map(|file| file.path().to_owned()) else {
+                    return;
+                };
                 hand_off(notes.as_ref(), s, &path, before, after, Some(None), tx);
             });
         }
@@ -434,7 +440,7 @@ impl<S: 'static> Inner<S> {
         // Pierre's text, which Desktop's review shows untranslated.
         let count = if hidden == 1 { "1 unmodified line".to_owned() } else { format!("{hidden} unmodified lines") };
         if !can_expand {
-            return gap_row_static(p, st, fill, count);
+            return gap_row_static(p, st, self.sticky_x, fill, count);
         }
         let open = {
             let (get_mut, fetch) = (self.d.get_mut.clone(), self.d.on_fetch_text.clone());
@@ -463,7 +469,7 @@ impl<S: 'static> Inner<S> {
             tx.instant();
             open(s, Reveal::Around);
         });
-        gap_row_expandable(&self.look, st, fill, count, w, buttons, words)
+        gap_row_expandable(&self.look, st, self.sticky_x, fill, count, w, buttons, words)
     }
 
     /// A file's header (custom via [`DiffViewer::file_header`] or [`default_file_header`]);
@@ -498,7 +504,7 @@ impl<S: 'static> Inner<S> {
         // The header drags the file's changes out as a `.patch` (a chat, an issue, `git apply`).
         let get = self.d.get.clone();
         inner = inner.drag_out(move |s: &S| get(s).files().get(f).and_then(patch_drag));
-        file_header_wrap(&self.pal, st, f, sticky, full_path, adds, dels, inner)
+        file_header_wrap(&self.pal, st, f, sticky, self.sticky_x, full_path, adds, dels, inner)
     }
 }
 

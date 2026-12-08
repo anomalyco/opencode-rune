@@ -50,41 +50,91 @@ impl Held {
     pub(super) fn awaits(&self, cursor: &str) -> bool {
         matches!(&self.bridge, Bridge::Reading { cursor: awaited, .. } if awaited == cursor)
     }
+
+    pub(super) fn user_ids(&self) -> Vec<String> {
+        self.messages.iter().filter_map(|m| match m { Message::User { id, .. } => Some(id.clone()), _ => None }).collect()
+    }
+}
+
+impl super::State {
+    pub(super) fn insert_bridge(&mut self, id: String, held: Held) {
+        let uids = held.user_ids();
+        self.bridges.insert(id.clone(), held);
+        if let Some(pool) = &self.pool { pool.set_bridge_users(id, uids); }
+    }
+    pub(super) fn remove_bridge(&mut self, id: &str) -> Option<Held> {
+        let removed = self.bridges.remove(id);
+        if removed.is_some() && let Some(pool) = &self.pool { pool.remove_bridge_users(id); }
+        removed
+    }
 }
 
 /// How many loaded messages that were still running are read again after one read.
 const REFRESH: usize = 16;
 
 impl App {
+    /// Shows an owned `Arc<Page>`, moving `page.messages` without cloning when uniquely held
+    /// (all history/single-message reads and any evicted/superseded newest page).
+    pub(super) fn show_page_arc(&mut self, page: std::sync::Arc<Page>, tx: &mut rune::Tx) {
+        if let Some(pool) = &self.pages.pool {
+            pool.adopt(&page);
+        }
+        match std::sync::Arc::try_unwrap(page) {
+            Ok(mut p) => {
+                let msgs = std::mem::take(&mut p.messages);
+                self.show_page_with(&p, Some(msgs), tx);
+            }
+            Err(p) => self.show_page_with(&p, None, tx),
+        }
+    }
+
     /// A page landed: into the transcript, unless it has to wait for the pages between it and
     /// the loaded messages.
-    pub(super) fn merge_page(&mut self, page: &Page, tx: &mut rune::Tx) {
+    pub(super) fn merge_page(&mut self, page: &Page, owned: Option<Vec<Message>>, tx: &mut rune::Tx) {
         let id = page.key.id.clone();
         match &page.read_of {
             ReadOf::One => {
-                if let Some(t) = self.transcripts.get_mut(&id) {
-                    t.merge(page.messages.clone());
-                }
+                let messages = owned.unwrap_or_else(|| page.messages.clone());
+                self.transcript_edits.edit(&mut self.transcripts, &id, |t| {
+                    let from = t.merge_from(messages);
+                    ((from != usize::MAX).then_some(from), ())
+                });
             }
             ReadOf::Before(cursor) if self.pages.bridges.get(&id).is_some_and(|h| h.awaits(cursor)) => {
-                let Some(held) = self.pages.bridges.remove(&id) else { return };
-                let mut messages = page.messages.clone();
+                let Some(held) = self.pages.remove_bridge(&id) else { return };
+                let mut messages = owned.unwrap_or_else(|| page.messages.clone());
                 messages.extend(held.messages);
                 let meets = self.transcripts.get(&id).is_none_or(|t| !apart(t, &messages));
                 self.step_bridge(Some(&held.bridge), held.newest, messages, BridgeEvent::Landed { meets, cursor: page.cursor.clone() }, tx);
             }
-            ReadOf::Before(cursor) if self.pages.awaits_history(&id, cursor) => self.merge_joined(page, tx),
+            ReadOf::Before(cursor) if self.pages.awaits_history(&id, cursor) => self.merge_joined(page, owned, tx),
             ReadOf::Before(_) => {}
             ReadOf::Newest => {
                 // A newer read takes the place of one still on its way to the loaded messages.
-                self.pages.bridges.remove(&id);
+                self.pages.remove_bridge(&id);
                 let cold = self.launch.cold_transcript.as_ref().is_some_and(|c| c.id == id);
                 let stale = self.page_key(&id).updated > page.key.updated;
-                if !cold && !stale && self.transcripts.get(&id).is_some_and(|t| apart(t, &page.messages)) {
-                    return self.step_bridge(None, page.clone(), page.messages.clone(), BridgeEvent::Apart { cursor: page.cursor.clone() }, tx);
+                let slice = owned.as_deref().unwrap_or(&page.messages);
+                if !cold && !stale && self.transcripts.get(&id).is_some_and(|t| apart(t, slice)) {
+                    let messages = owned.unwrap_or_else(|| page.messages.clone());
+                    let meta = Page {
+                        explicit_open: page.explicit_open,
+                        key: page.key.clone(),
+                        messages: Vec::new(),
+                        cursor: page.cursor.clone(),
+                        stubs: page.stubs.clone(),
+                        asked: page.asked,
+                        history: page.history,
+                        read_of: page.read_of.clone(),
+                        images: page.images.clone(),
+                        bytes: page.bytes,
+                        read: page.read.clone(),
+                    };
+                    return self.step_bridge(None, meta, messages, BridgeEvent::Apart { cursor: page.cursor.clone() }, tx);
                 }
-                self.merge_joined(page, tx);
-                self.read_unsettled(page);
+                let first_id = slice.first().map(|m| m.id().to_owned());
+                self.merge_joined(page, owned, tx);
+                self.read_unsettled(&page.key, first_id.as_deref());
             }
         }
     }
@@ -109,7 +159,7 @@ impl App {
         }
         match (next, landed) {
             (Some(bridge), _) => {
-                self.pages.bridges.insert(id, Held { bridge, newest, messages });
+                self.pages.insert_bridge(id, Held { bridge, newest, messages });
             }
             (None, Some(replace)) => {
                 // What is newer than everything read stays (a live delta, a prompt just sent); the
@@ -117,25 +167,25 @@ impl App {
                 if replace && let (Some(t), Some(last)) = (self.transcripts.get_mut(&id), messages.last()) {
                     t.messages.retain(|m| m.id() > last.id());
                 }
-                let page = Page { messages, ..newest };
-                self.merge_joined(&page, tx);
+                let first_id = messages.first().map(|m| m.id().to_owned());
+                self.merge_joined(&newest, Some(messages), tx);
                 if replace {
                     // Older pages continue above the last one read; the timeline is at its end.
                     self.step_history(&id, HistoryEvent::Replaced { cursor: above }, tx);
-                    session_view::jump::settle(self, tx);
+                    if self.route == crate::Route::here(id.clone()) { session_view::jump::settle(self, tx); }
                 }
-                self.read_unsettled(&page);
+                self.read_unsettled(&newest.key, first_id.as_deref());
             }
             (None, None) => {}
         }
     }
 
-    /// The loaded messages before `page`'s that were still running: events that changed them may
+    /// The loaded messages before `first_id` that were still running: events that changed them may
     /// have been missed, so each is read again (`data.ts` `unsettled`).
-    fn read_unsettled(&self, page: &Page) {
-        let (Some(pool), Some(t), Some(first)) = (&self.pages.pool, self.transcripts.get(&page.key.id), page.messages.first()) else { return };
-        for m in t.messages.iter().filter(|m| m.id() < first.id() && unsettled(m)).take(REFRESH) {
-            pool.enqueue(Job { key: page.key.clone(), cursor: Some(m.id().to_owned()), limit: 1, foreground: false, one: true });
+    fn read_unsettled(&self, key: &super::Key, first_id: Option<&str>) {
+        let (Some(pool), Some(t), Some(first)) = (&self.pages.pool, self.transcripts.get(&key.id), first_id) else { return };
+        for m in t.messages.iter().filter(|m| m.id() < first && unsettled(m)).take(REFRESH) {
+            pool.enqueue(Job { epoch: 0, key: key.clone(), cursor: Some(m.id().to_owned()), limit: 1, foreground: false, one: true });
         }
     }
 }

@@ -77,19 +77,146 @@ pub fn from_path(path: &Path) -> Result<Attachment, String> {
 
 pub use opencode_kit::prompt::{attachment_inputs as inputs, path_lines};
 
-/// Pastes files or an image from the clipboard into the host's composer attachments.
-pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, _: &mut Tx) -> bool {
+/// Whether the clipboard carries rich text (plain text plus RTF), as Word, Excel and other Office
+/// apps put beside a rendered image. Browsers' "Copy image" can put plain text and HTML beside
+/// the image, but never RTF (`shouldHandlePasteAsAttachment`, `opencode#68197`).
+pub fn is_rich_text_paste(content: &ClipboardContent) -> bool {
+    !content.text().is_empty()
+        && (content.rtf().is_some()
+            || content
+                .offered_types()
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("text/rtf") || t.eq_ignore_ascii_case("application/rtf")))
+}
+
+/// Plain/HTML clipboard text kept as a fallback while an async image format read runs.
+pub struct FallbackText {
+    pub text: String,
+    pub html: Option<String>,
+    pub own_pills: bool,
+}
+
+impl FallbackText {
+    /// Captures text and optional HTML when `content` carries non-empty plain text.
+    pub fn from_content(content: &ClipboardContent) -> Option<Self> {
+        (!content.text().is_empty()).then(|| Self {
+            text: content.text().to_owned(),
+            html: content.html().map(str::to_owned),
+            own_pills: content.has_own_pills(),
+        })
+    }
+
+    /// Inserts the saved text (or rich HTML, preserving Rune mention pills) at the caret.
+    pub fn apply<S: ComposerHost>(self, s: &mut S, tx: &mut Tx) {
+        let edit = s.composer_edit_mut();
+        match self.html.as_deref().filter(|_| edit.is_rich() && !edit.is_secure()) {
+            Some(html) if self.own_pills => {
+                edit.paste_html_with_pills(html, &self.text);
+            }
+            Some(html) => {
+                edit.paste_html(html, &self.text);
+            }
+            None => {
+                edit.paste(&self.text);
+            }
+        }
+        edit.mark_edited();
+        tx.instant();
+        s.composer_on_change(tx);
+    }
+}
+
+/// Supported inline image clipboard format names across Linux (MIME), macOS (UTI), and Windows
+/// (registered names), ordered from lossless/preferred to fallback.
+const IMAGE_FORMATS: &[(&[&str], &str, &str)] = &[
+    (&["image/png", "public.png", "png"], "image/png", "png"),
+    (&["image/webp", "org.webmproject.webp", "webp"], "image/webp", "webp"),
+    (&["image/jpeg", "image/jpg", "public.jpeg", "jfif"], "image/jpeg", "jpg"),
+    (&["image/gif", "com.compuserve.gif", "gif"], "image/gif", "gif"),
+];
+
+/// Picks the highest-priority natively attachable image format advertised in `offered`, returning
+/// `(raw_offered_name, canonical_mime, extension)`.
+pub fn clipboard_image_format(offered: &[String]) -> Option<(String, &'static str, &'static str)> {
+    for &(aliases, mime, ext) in IMAGE_FORMATS {
+        if let Some(found) = offered.iter().find(|entry| {
+            let ty = entry.split(';').next().unwrap_or_default().trim();
+            aliases.iter().any(|alias| ty.eq_ignore_ascii_case(alias))
+        }) {
+            return Some((found.clone(), mime, ext));
+        }
+    }
+    None
+}
+
+/// Validates size (`1..=MAX_BYTES`) and magic header bytes for raw clipboard image payloads.
+pub fn valid_image_bytes(mime: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return false;
+    }
+    match mime {
+        "image/png" => bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR",
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+/// Attaches decoded or raw clipboard image bytes as `pasted-image-N.<ext>`.
+pub fn attach_pasted_image<S: ComposerHost>(
+    s: &mut S,
+    mime: &str,
+    ext: &str,
+    bytes: impl Into<std::sync::Arc<[u8]>>,
+) -> bool {
+    let n = s.composer_attachments().len() + 1;
+    s.composer_paste_attachment(Attachment {
+        mime: mime.into(),
+        name: format!("pasted-image-{n}.{ext}"),
+        bytes: bytes.into(),
+        media: None,
+    })
+}
+
+/// Synchronously attaches files or a pre-decoded PNG image from `content`.
+pub fn paste_immediate<S: ComposerHost>(s: &mut S, content: &ClipboardContent) -> bool {
     if !content.files().is_empty() && s.composer_paste_files(content.files()) {
         return true;
     }
     let Some(img) = content.image() else { return false };
-    let n = s.composer_attachments().len() + 1;
-    s.composer_paste_attachment(Attachment {
-        mime: "image/png".into(),
-        name: format!("pasted-image-{n}.png"),
-        bytes: img.png().into(),
-        media: None,
-    })
+    attach_pasted_image(s, "image/png", "png", img.png())
+}
+
+/// Pastes files or an image from the clipboard into the host's composer attachments.
+pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, tx: &mut Tx) -> bool {
+    // Word, Excel and other Office apps add RTF and a rendered image beside the text; let the
+    // text field paste the text instead of attaching the rendered image (`opencode#68197`).
+    if is_rich_text_paste(content) {
+        return false;
+    }
+    if paste_immediate(s, content) {
+        tx.follow_edge();
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((raw_fmt, mime, ext)) = clipboard_image_format(content.offered_types()) {
+        let fallback = FallbackText::from_content(content);
+        tx.read_clipboard_format(raw_fmt, move |s: &mut S, data, tx| {
+            if let Some(bytes) = data.filter(|b| valid_image_bytes(mime, b)) {
+                if attach_pasted_image(s, mime, ext, bytes) {
+                    tx.instant();
+                    tx.follow_edge();
+                }
+            } else if let Some(fb) = fallback {
+                fb.apply(s, tx);
+            }
+        });
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = tx;
+    false
 }
 
 /// Deduplicating push helper for a host's `Vec<Attachment>`; returns `true` if inserted.
@@ -134,19 +261,26 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     if quotes.is_empty() && files.is_empty() && paths.is_empty() && uploading.is_empty() {
         return None;
     }
+    let active_att = s.composer_active_attachment();
+    let alt_held = s.composer_alt_held();
+    let focus_ring = rune::Shadow { spread: 2.0, color: p.v2.border_focus, ..rune::Shadow::default() };
     let mut r = row().key("attachments-strip").px(8.0).pt(8.0).pb(4.0).gap(8.0).children(quotes);
     for f in files {
         let id = identity(f);
+        let att_key = opencode_kit::prompt::inline_attachment_key(f);
+        let active = active_att.as_deref() == Some(att_key.as_str());
+        let dimmed = active_att.is_some() && !active;
         let store = s.media_store();
         let (w, body) = match store.image_sized(f, 160.0).filter(|img| img.error().is_none()) {
             Some(img) => {
-                let thumb = el()
+                let mut thumb = el()
                     .key("attachment-thumb")
                     .size(THUMB.0, THUMB.1)
                     .radius(6.0)
                     .fill(p.layer2)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
-                    .child(
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill);
+                if !active {
+                    thumb = thumb.child(
                         el()
                             .key("thumb-ring")
                             .absolute(0.0, 0.0)
@@ -154,28 +288,75 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
                             .radius(6.0)
                             .box_shadow(Pal::ring_in(p.border)),
                     );
-                let held = el().key("held").size(THUMB.0, THUMB.1);
-                (THUMB.0, opens(s, thumb, held, Strip::new(format!("composer:{id}"), std::sync::Arc::from([f.clone()]), 0), img, None))
+                }
+                if alt_held {
+                    let mk = att_key.clone();
+                    (
+                        THUMB.0,
+                        thumb.preserve_focus_on_press(true).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.composer_mention_attachment(&mk, tx);
+                        }),
+                    )
+                } else {
+                    let held = el().key("held").size(THUMB.0, THUMB.1);
+                    (THUMB.0, opens(s, thumb, held, Strip::new(format!("composer:{id}"), std::sync::Arc::from([f.clone()]), 0), img, None))
+                }
             }
             None if f.is_image() && store.fetched(f) == Some(Fetched::Loading) => (THUMB.0, el().size(THUMB.0, THUMB.1)),
-            None => (160.0, card(p, &f.name, type_label(&f.name)).help(f.name.clone()).help_above()),
+            None => {
+                let mut c = card(p, &f.name, type_label(&f.name)).help(f.name.clone()).help_above();
+                if alt_held {
+                    let mk = att_key.clone();
+                    c = c.preserve_focus_on_press(true).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.composer_mention_attachment(&mk, tx);
+                    });
+                }
+                (160.0, c)
+            }
         };
         let gone = id.clone();
         let remove = remove_button(p, &f.name, w, move |s: &mut S| s.composer_remove_attachment(&gone));
-        r = r.child(el().key(format!("chip-{id}")).self_start().hover_group_focus().hover_motion(crate::style::INSTANT, crate::style::INSTANT).child(body).child(remove));
+        let mut chip = el()
+            .key(format!("chip-{id}"))
+            .self_start()
+            .radius(6.0)
+            .hover_group_focus()
+            .hover_motion(crate::style::INSTANT, crate::style::INSTANT);
+        if active {
+            chip = chip.box_shadow(focus_ring);
+        }
+        if dimmed {
+            chip = chip.opacity(0.55);
+        }
+        r = r.child(chip.child(body).child(remove));
     }
     for f in paths {
         let gone = f.path.clone();
+        let att_key = opencode_kit::prompt::path_attachment_key(&f.path);
+        let active = active_att.as_deref() == Some(att_key.as_str());
+        let dimmed = active_att.is_some() && !active;
         let remove = remove_button(p, &f.name, 160.0, move |s: &mut S| s.composer_remove_path_attachment(&gone));
-        r = r.child(
-            el()
-                .key(format!("path-{}", f.path))
-                .hover_group_focus()
-                .hover_motion(crate::style::INSTANT, crate::style::INSTANT)
-                // Official wraps composer file cards in `<Tooltip value={file.path} placement="top">` (`editor.tsx:848`).
-                .child(card(p, &f.name, type_label(&f.name)).help(f.path.clone()).help_above())
-                .child(remove),
-        );
+        // Official wraps composer file cards in `<Tooltip value={file.path} placement="top">` (`editor.tsx:848`).
+        let mut body = path_card(p, f).help(f.path.clone()).help_above();
+        if alt_held {
+            let mk = att_key.clone();
+            body = body.preserve_focus_on_press(true).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.composer_mention_attachment(&mk, tx);
+            });
+        }
+        let mut chip = el()
+            .key(format!("path-{}", f.path))
+            .self_start()
+            .radius(6.0)
+            .hover_group_focus()
+            .hover_motion(crate::style::INSTANT, crate::style::INSTANT);
+        if active {
+            chip = chip.box_shadow(focus_ring);
+        }
+        if dimmed {
+            chip = chip.opacity(0.55);
+        }
+        r = r.child(chip.child(body).child(remove));
     }
     // An upload's card and its cancel (`editor.tsx:880-899`).
     for (id, name, percent) in uploading {
@@ -243,9 +424,43 @@ pub fn remove_button<S: 'static>(
         .group_opacity(if crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
+            tx.follow_edge();
             on(s);
         })
         .child(icon(&ic::XMARK_SMALL, 12.0).color(p.icon_contrast))
+}
+
+/// Card for a path-referenced attachment: directories (`application/x-directory`) render a
+/// folder glyph beside the localized `Folder` subtitle; files use [`card`] with [`type_label`].
+pub fn path_card(p: &Pal, r: &opencode_kit::prompt::PathAttachment) -> El {
+    if r.mime != opencode_kit::prompt::DIRECTORY_MIME {
+        return card(p, &r.name, type_label(&r.name));
+    }
+    let subtitle = row()
+        .key("subtitle")
+        .w_full()
+        .min_h(16.0)
+        .gap(4.0)
+        .center_y()
+        .child(icon(&ic::FOLDER, 12.0).color(p.muted))
+        .child(
+            text(opencode_i18n::t!("deepLink.open.folder").to_owned())
+                .font(CARD_SUBTITLE)
+                .color(p.muted)
+                .truncate_fade()
+                .shrink()
+                .min_w(0.0),
+        );
+    col()
+        .key("card")
+        .w(160.0)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(p.hover)
+        .box_shadow(Pal::ring_in(p.border))
+        .child(text(r.name.clone()).font(CARD_TITLE).color(p.text).truncate_fade().w_full())
+        .child(subtitle)
 }
 
 /// `AttachmentCard` (`attachment-card.css`): 160 wide, 8 in, its title over its subtitle 6

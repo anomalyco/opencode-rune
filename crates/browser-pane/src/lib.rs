@@ -20,6 +20,8 @@
 pub mod address;
 #[cfg(feature = "engine")]
 mod background;
+#[cfg(feature = "engine")]
+mod cef_runtime;
 mod client;
 pub mod cookies;
 pub mod device;
@@ -69,6 +71,7 @@ mod unpack;
 
 pub use address::{bare_url, host_of, resolve_address};
 pub use client::{BrowserHost, BrowserTab, CdpEvent};
+pub use surface::EmbedKeyOutcome;
 pub use extensions::{
     ExtensionLifecycleEvent, ExtensionOpenRequest, FILTER_READY_DEADLINE, FilterGateState,
     OpenExtensionPopup, POPUP_MAX_H, POPUP_MAX_W, POPUP_MIN_H, POPUP_MIN_W, PopupAnchor,

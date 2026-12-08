@@ -5,7 +5,7 @@ use rune::{Color, El, Tx, col, el, row, text};
 
 use super::plain::one_line;
 use super::log::{self, Excerpt};
-use super::{Call, Ctx, Display, Phase, Press, Trigger, body, disclosure, field, output, trigger};
+use super::{Call, Ctx, Display, Phase, Press, Trigger, body, disclosure, output, trigger};
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -18,7 +18,8 @@ pub const MAX_H: f32 = 240.0;
 /// runs, its output streaming in.
 pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, true);
-    let command = field(c.input, "command").or_else(|| field(c.metadata, "command")).unwrap_or("");
+    let sum = c.summary();
+    let command = sum.command().unwrap_or("");
     let out = current_output(s, c);
     // While open the command shows in the console, so the trigger drops it.
     let writing = command.is_empty() && d.phase == Phase::Pending;
@@ -31,7 +32,8 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     if let Excerpt::Ends {first, last, bytes} = Excerpt::new(out) {
         // Size and the recovery action are useful even while shut. Opening this card changes
         // only its two actual excerpts, never mounts another scrolling console or its chrome.
-        let partial = c.metadata["truncated"].as_bool()==Some(true) || d.phase!=Phase::Completed;
+        let truncated = sum.truncated;
+        let partial = truncated || d.phase != Phase::Completed;
         let measure = format!("{}{} B", if partial { "≥ " } else { "" }, opencode_i18n::integer(bytes as i64));
         let label = opencode_i18n::t!("rune.scale.tooLarge", size = measure);
         let save = if partial {format!("{} · {}",opencode_i18n::t!("ui.message.copy"),opencode_i18n::t!("plugin.file.view.preview"))} else {opencode_i18n::t!("rune.scale.save").into()};
@@ -40,14 +42,16 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
             .on_press_tx(move |s:&mut S,tx| if partial {if let Some(value)=super::raw_output(s,&session,&id){tx.copy(value);}} else {s.save_tool_output(&session,&id,tx)})
             .child(text(save).font(crate::style::UI_MED).color(p.text));
         let summary = row().key("size").w_full().gap(8.0).center_y().child(text(label).font(crate::style::UI).color(p.muted).wrap()).child(action);
-        let mut card=col().key("large-output").w_full().padding(12.0).gap(4.0).fill(p.bg_base).child(summary);
-        if d.open() {
+        let mut card=col().key("large-output").w_full().padding(12.0).fill(p.bg_base).child(summary);
+        if d.mounted() {
             let head=super::plain::clean(first);
             let tail=super::plain::clean(last);
-            let excerpt = readable(p,text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full();
-            card=card.child(crate::disclosure::reveal(s.knobs(),excerpt));
+            let excerpt = readable(p,text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
+            // The size and its action stay; only the excerpt folds away, with top padding inside
+            // the slot so a zero-height closing wrapper leaves no flex gap behind.
+            card=card.child(crate::disclosure::body_slot(crate::disclosure::reveal(s.knobs(),excerpt), d.shutting));
         }
-        return col().w_full().child(trigger(s,p,cx,c,d,t,Press::Toggle(super::key(c.id)),None)).child(card);
+        return col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(trigger(s,p,cx,c,d,t,Press::Toggle(super::key(c.id)),None)).child(card);
     }
     // Open, the console starts the small gap under the trigger's line, which ends 6 above the
     // trigger's foot (`timeline-next.css:395-402`, `:486-494`).
@@ -59,14 +63,19 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// How a command ended, where it did not succeed (`shellOutcome`): stopped, timed out, or the
 /// exit code.
 fn outcome(c: &Call) -> Option<(String, bool)> {
-    let m = c.metadata;
-    if m["interrupted"] == true || m["status"] == "killed" || crate::activity::rules::stopped(c.status, m) {
+    if c.is_stopped() {
         return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
     }
-    if m["timeout"] == true || m["status"] == "timeout" {
+    let sum = c.summary();
+    if sum.interrupted || sum.meta_status.as_deref() == Some("killed") {
+        return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
+    }
+    if sum.timeout || sum.meta_status.as_deref() == Some("timeout") {
         return Some((opencode_i18n::t!("ui.timeline.shell.timedOut").to_owned(), true));
     }
-    m["exit"].as_i64().filter(|e| *e != 0).map(|e| (opencode_i18n::t!("ui.timeline.shell.exit", code = e), true))
+    sum.exit
+        .filter(|e| *e != 0)
+        .map(|e| (opencode_i18n::t!("ui.timeline.shell.exit", code = e), true))
 }
 
 /// The shell a shell call's console reads its output from, and whether it reads it again each
@@ -75,8 +84,9 @@ fn outcome(c: &Call) -> Option<(String, bool)> {
 /// nothing; one running, or whose shell the server still lists as running (`running`), polls;
 /// any other reads once. None for a call with no shell.
 pub fn follow<'a>(c: &Call<'a>, running: impl Fn(&str) -> bool) -> Option<(&'a str, bool)> {
-    let id = field(c.metadata, "shellID")?;
-    let saved = c.metadata["status"].as_str().is_some_and(|s| matches!(s, "completed" | "exited" | "timeout" | "killed"));
+    let sum = c.summary();
+    let (id, st) = (sum.shell_id.as_deref().filter(|s| !s.is_empty())?, sum.meta_status.as_deref());
+    let saved = st.is_some_and(|s| matches!(s, "completed" | "exited" | "timeout" | "killed"));
     if saved || *c.status == opencode_kit::model::ToolStatus::Pending {
         return None;
     }
@@ -89,8 +99,9 @@ pub fn console_open<S: TimelineHost>(s: &S, c: &Call) -> bool {
     crate::disclosure::is_open(s, &super::key(c.id), super::default_open(s, c))
 }
 
-/// The inset of a section's text, kept while it scrolls.
-const PAD: f32 = 12.0;
+/// Shell output inset (`timeline-next.css:745`, `opencode#67341`): `padding: 10px 12px`.
+const PAD_X: f32 = 12.0;
+const PAD_Y: f32 = 10.0;
 const RADIUS: f32 = 6.0;
 /// The ring's width in CSS px (`message-part.css:806`): it lays out on whole device pixels and the
 /// sections sit inside it, rounded concentrically.
@@ -115,7 +126,6 @@ pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command
         .border_layout()
         .fill(p.bg_base)
         .hover_group_focus()
-        // Its Copy fades in and out over 0.15 s ease (`message-part.css:796-800`'s `bash-copy`).
         .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE);
     let inner = (RADIUS - ring).max(0.0);
     let result = !out.is_empty();
@@ -157,8 +167,8 @@ pub fn with_call<S: TimelineHost, R>(s: &S, session: &str, id: &str, f: impl FnO
         for m in &t.messages {
             let a = match m { Message::Assistant(a) => a, Message::Note { step, .. } => step, _ => continue };
             for part in &a.parts {
-                if let Part::Tool { id: key, name, status, input, metadata, .. } = part && key == id {
-                    return Some(f(Call { id: key, name, status, input, metadata }));
+                if let Part::Tool { id: key, name, status, payload, .. } = part && key == id {
+                    return Some(f(Call::from_payload(key, name, status, payload)));
                 }
             }
         }
@@ -227,6 +237,7 @@ fn section<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, part: Part,
         .role("button")
         .label(if done { opencode_i18n::t!("ui.message.copied") } else { label })
         .help(if done { opencode_i18n::t!("ui.message.copied") } else { label })
+        .help_above()
         .help_open(done)
         .size(24.0, 24.0)
         .center()
@@ -239,7 +250,7 @@ fn section<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, part: Part,
             let copy_key = copy_key.clone();
             move |s: &mut S, tx: &mut Tx| {
                 let copied = with_call(s, &session, &id, |c| match field_name {
-                    "command" => field(c.input, "command").or_else(|| field(c.metadata, "command")).unwrap_or("").to_owned(),
+                    "command" => c.summary().command().unwrap_or("").to_owned(),
                     _ => super::plain::clean(current_output(s, &c)).into_owned(),
                 });
                 if let Some(copied) = copied { tx.copy(copied); crate::copied::mark_copied(s, copy_key.clone(), tx); }
@@ -250,8 +261,8 @@ fn section<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, part: Part,
     let backdrop = el().key("backdrop").absolute(-24.0, -4.0).size(52.0, 36.0).clip_fade_linear(24.0, 8.0, 0.0, 8.0).child(el().w_full().h_full().fill(fill));
     let holder = crate::style::hover_reveal(el().key("copy-holder").size(24.0, 24.0).pin(None, Some(4.0 + rule_h), Some(4.0), None)).child(backdrop).child(button);
     // `border-block-start: 0.5px` (`message-part.css:901`) takes one snapped device pixel above
-    // `bash-pre`'s 12 pt padding (`message-part.css:837`).
-    let inset = col().key("text").w_full().pt(PAD + rule_h).px(PAD).pb(PAD).child(readable(p, words).w_full());
+    // `bash-pre`'s 10×12 pt padding (`timeline-next.css:745`, `opencode#67341`).
+    let inset = col().key("text").w_full().pt(PAD_Y + rule_h).px(PAD_X).pb(PAD_Y).child(readable(p, words).w_full());
     let mut sec = col().key(part.name).w_full().fill(fill).child(inset).child(holder);
     // `border-block-start: 0.5px solid border-base` (`message-part.css:901`): one whole device
     // pixel, drawn after the copy button's backdrop, which stops below it.

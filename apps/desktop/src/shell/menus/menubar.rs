@@ -54,44 +54,149 @@ fn fixed(item: MenuItem<App>, keys: &str) -> MenuItem<App> {
     }
 }
 
-fn items() -> Vec<MenuItem<App>> {
-    [app(), file(), edit(), crate::find::menu_items(), view(), crate::history::menu_items(), go(), help()].into_iter().flatten().collect()
-}
-
-/// The app menu after About: the items Luau plugins add there ([`plugin_items`]: the Updater's
-/// Check for Updates, Desktop's `MenubarItem { menu: "app", after: "about" }`); then Settings,
-/// Reload Webview (Rune's Reload, which reads the server again), Restart (Desktop's
-/// `app.relaunch`: the app quits, saving every window, and starts again) and Export Logs.
-/// Install CLI isn't here: Desktop's installs the CLI it bundles (`desktop-cli.ts`), and Rune bundles none; it attaches to the CLI's service.
-fn app() -> Vec<MenuItem<App>> {
-    plugin_items().into_iter().chain([
-        keyed(MenuItem::new(t!("desktop.menu.settings"), |s: &mut App, tx: &mut Tx| run(s, Act::Settings, tx)).id("App/Settings"), Bind::Settings).keys_first(),
-        MenuItem::new(t!("desktop.menu.reloadWebview"), |s: &mut App, tx: &mut Tx| run(s, Act::Reload, tx)).id("App/ReloadWebview"),
-        MenuItem::new(t!("desktop.menu.restart"), |_: &mut App, tx: &mut Tx| {
-            crate::background_notice::mark_relaunch();
-            tx.relaunch();
-        })
-        .id("App/Restart"),
-        MenuItem::new(t!("desktop.menu.exportLogs"), |s: &mut App, tx: &mut Tx| run(s, Act::ExportLogs, tx)).id("App/ExportLogs"),
-    ])
+fn items_in(app: Option<&App>) -> Vec<MenuItem<App>> {
+    let all_plugins = crate::plugin_host::menubar_items_in(app);
+    let (app_plugins, other_plugins): (Vec<_>, Vec<_>) =
+        all_plugins.iter().partition(|e| e.menu == "app");
+    [
+        self::app(&app_plugins, &all_plugins),
+        file(),
+        edit(),
+        crate::find::menu_items(),
+        view(),
+        crate::history::menu_items(),
+        go(),
+        help(),
+        other_plugins
+            .iter()
+            .map(|e| build_plugin_native_item(e, &all_plugins))
+            .collect(),
+    ]
+    .into_iter()
+    .flatten()
     .collect()
 }
 
-/// The app menu's items Luau plugins add (`MenubarItem { menu: "app" }`). Plugins load after
-/// the menu is first built, so the first frame's [`refresh`] puts them there. A native item runs
-/// a plain `fn`, so each slot runs the plugin item at its place in the list.
-fn plugin_items() -> Vec<MenuItem<App>> {
-    const SLOTS: [fn(&mut App, &mut Tx); 8] = [plugin_slot::<0>, plugin_slot::<1>, plugin_slot::<2>, plugin_slot::<3>, plugin_slot::<4>, plugin_slot::<5>, plugin_slot::<6>, plugin_slot::<7>];
-    app_items().into_iter().zip(SLOTS).map(|((key, label, enabled), slot)| MenuItem::new(label, slot).id(format!("App/{key}")).enabled(enabled)).collect()
+/// The app menu after About: plugin items with `after` omitted or `"about"` (the Updater's Check
+/// for Updates, Desktop's `MenubarItem { menu: "app", after: "about" }`), then Settings, Reload
+/// Webview, Restart, and Export Logs, followed by any remaining app-menu plugin items whose
+/// `after` targets one of those built-in items.
+fn app(
+    app_plugins: &[&crate::plugin_host::contrib::MenubarEntry],
+    all_plugins: &[crate::plugin_host::contrib::MenubarEntry],
+) -> Vec<MenuItem<App>> {
+    let (before_settings, after_builtin): (Vec<_>, Vec<_>) = app_plugins.iter().copied().partition(|e| {
+        e.after
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .is_none_or(|a| a.eq_ignore_ascii_case("about"))
+    });
+    before_settings
+        .into_iter()
+        .map(|e| build_plugin_native_item(e, all_plugins))
+        .chain([
+            keyed(MenuItem::new(t!("desktop.menu.settings"), |s: &mut App, tx: &mut Tx| run(s, Act::Settings, tx)).id("App/Settings"), Bind::Settings).keys_first(),
+            MenuItem::new(t!("desktop.menu.reloadWebview"), |s: &mut App, tx: &mut Tx| run(s, Act::Reload, tx)).id("App/ReloadWebview"),
+            MenuItem::new(t!("desktop.menu.restart"), |_: &mut App, tx: &mut Tx| {
+                crate::background_notice::mark_relaunch();
+                tx.relaunch();
+            })
+            .id("App/Restart"),
+            MenuItem::new(t!("desktop.menu.exportLogs"), |s: &mut App, tx: &mut Tx| run(s, Act::ExportLogs, tx)).id("App/ExportLogs"),
+        ])
+        .chain(after_builtin.into_iter().map(|e| build_plugin_native_item(e, all_plugins)))
+        .collect()
 }
 
-fn app_items() -> Vec<(&'static str, String, bool)> {
-    crate::plugin_host::commands::menubar_items().into_iter().filter(|(_, menu, _, _, _)| menu == "app").map(|(key, _, label, _, enabled)| (key, label, enabled)).collect()
-}
-
-fn plugin_slot<const I: usize>(s: &mut App, tx: &mut Tx) {
-    if let Some((key, _, true)) = app_items().get(I) {
+fn build_plugin_native_item(
+    entry: &crate::plugin_host::contrib::MenubarEntry,
+    all_plugins: &[crate::plugin_host::contrib::MenubarEntry],
+) -> MenuItem<App> {
+    let key = entry.key;
+    let mut item = MenuItem::with_action(entry.title.clone(), move |s: &mut App, tx: &mut Tx| {
         crate::plugin_host::run_menubar(s, key, tx);
+    })
+    .id(format!("Plugin/{key}"))
+    .enabled(entry.enabled);
+    if let Some(menu) = native_submenu_title(entry.menu) {
+        item = item.menu(menu);
+    }
+    if let Some(after) = entry.after.as_deref().filter(|a| !a.is_empty())
+        && let Some(native_target) = resolve_native_after(entry.menu, after, all_plugins)
+    {
+        item = item.after(native_target);
+    }
+    if let Some(bind) = entry.bind.as_deref()
+        && let Ok(keys) = bind.parse()
+    {
+        item = item.key_equivalent(keys).keys_first();
+    }
+    item
+}
+
+fn resolve_native_after(
+    menu: &str,
+    after: &str,
+    all_plugins: &[crate::plugin_host::contrib::MenubarEntry],
+) -> Option<String> {
+    let lower = after.to_ascii_lowercase();
+    if menu == "app" && lower == "about" {
+        return None;
+    }
+    if let Some(sib) = all_plugins.iter().find(|p| {
+        p.menu == menu
+            && (p.key.eq_ignore_ascii_case(after)
+                || p.key.rsplit_once('.').is_some_and(|(_, short)| short.eq_ignore_ascii_case(after)))
+    }) {
+        return Some(format!("Plugin/{}", sib.key));
+    }
+    let mapped = match (menu, lower.as_str()) {
+        ("app", "settings") => "App/Settings",
+        ("app", "reload-webview" | "reload") => "App/ReloadWebview",
+        ("app", "restart") => "App/Restart",
+        ("app", "export-logs") => "App/ExportLogs",
+        ("file", "new-session") => "File/NewSession",
+        ("file", "new-window") => "File/NewWindow",
+        ("file", "close-tab") => "File/CloseTab",
+        ("file", "close-window") => "File/CloseWindow",
+        ("file", "close-all") => "File/CloseAll",
+        ("edit", "undo") => "undo:",
+        ("edit", "redo") => "redo:",
+        ("edit", "cut") => "cut:",
+        ("edit", "copy") => "copy:",
+        ("edit", "paste") => "paste:",
+        ("edit", "delete") => "Edit/Delete",
+        ("edit", "select-all") => "selectAll:",
+        ("view", "toggle-sidebar") => "View/ToggleSidebar",
+        ("view", "toggle-terminal") => "View/ToggleTerminal",
+        ("view", "reload") => "View/Reload",
+        ("view", "toggle-developer-tools") => "View/ToggleDeveloperTools",
+        ("view", "actual-size") => "View/ActualSize",
+        ("view", "zoom-in") => "View/ZoomIn",
+        ("view", "zoom-out") => "View/ZoomOut",
+        ("view", "toggle-full-screen") => "View/ToggleFullScreen",
+        ("go", "previous-session") => "Go/PreviousSession",
+        ("go", "next-session") => "Go/NextSession",
+        ("help", "documentation") => "Help/Documentation",
+        ("help", "support-forum") => "Help/SupportForum",
+        ("help", "export-logs") => "Help/ExportLogs",
+        ("help", "share-feedback") => "Help/ShareFeedback",
+        ("help", "report-bug") => "Help/ReportBug",
+        _ => after,
+    };
+    Some(mapped.to_owned())
+}
+
+fn native_submenu_title(menu: &str) -> Option<&'static str> {
+    match menu {
+        "file" => Some("File"),
+        "edit" => Some("Edit"),
+        "view" => Some("View"),
+        "go" => Some("Go"),
+        "window" => Some("Window"),
+        "help" => Some("Help"),
+        _ => None,
     }
 }
 
@@ -163,17 +268,22 @@ fn help() -> Vec<MenuItem<App>> {
 /// Every window is an App with these items; the key window's are on the menu bar (Rune), and
 /// they act in that window.
 pub fn install(app: rune::App<App>) -> rune::App<App> {
-    let app = items().into_iter().fold(app, |a, i| a.menu_item(i));
+    let app = items_in(None).into_iter().fold(app, |a, i| a.menu_item(i));
     HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push(app.handle());
     app
 }
 
-/// Puts the commands' current keys and the language's words in every window's items, so the
-/// next window to take focus brings them too; a closed window's App answers `NotRunning` and
-/// keeps nothing. Off macOS, where the menu is drawn in the window from the keymap each time
-/// it opens, Rune has no native menu and this does nothing.
-pub fn refresh() {
+/// Puts the commands' current keys, the language's words, and live plugin `enabled` state in
+/// every window's items, so the next window to take focus brings them too; a closed window's App
+/// answers `NotRunning` and keeps nothing. Off macOS, where the menu is drawn in the window from
+/// the keymap each time it opens, Rune has no native menu and this does nothing.
+pub fn refresh_in(app: Option<&App>) {
     for handle in HANDLES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        handle.set_menu(items()).ok();
+        handle.set_menu(items_in(app)).ok();
     }
+}
+
+/// Same as [`refresh_in`] without an active `&App` (using cached dynamic plugin `enabled` state).
+pub fn refresh() {
+    refresh_in(None);
 }

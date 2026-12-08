@@ -3,7 +3,7 @@
 #[cfg(target_os = "macos")]
 use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use crate::output::{Output, Paint};
+use crate::output::Output;
 use std::sync::{Arc, Mutex};
 
 use cef::rc::Rc as _;
@@ -170,8 +170,9 @@ pub type FrameRing = Option<Arc<Mutex<crate::d3d_frames::TabFrames>>>;
 /// Linux: the tab's dmabufs; None when frames come as BGRA paints.
 #[cfg(target_os = "linux")]
 pub type FrameRing = Option<Arc<Mutex<crate::dmabuf_frames::TabFrames>>>;
+/// macOS: fallback repaint tracker for skipped transient resize `IOSurface`s.
 #[cfg(target_os = "macos")]
-pub type FrameRing = ();
+pub type FrameRing = Arc<Mutex<crate::frame_crop::RepaintNeed>>;
 
 /// Linux: where a tab reports frames that can't come the way they do.
 #[cfg(target_os = "linux")]
@@ -203,6 +204,7 @@ wrap_render_handler! {
         frame_seq: Arc<AtomicU64>,
         awake: Arc<AtomicBool>,
         frames: FrameRing,
+        cpu_popup: Arc<Mutex<crate::popup_paint::CpuPopupState>>,
         failures: Failures,
     }
 
@@ -234,6 +236,21 @@ wrap_render_handler! {
             1
         }
 
+        fn on_popup_show(&self, browser: Option<&mut Browser>, show: ::std::os::raw::c_int) {
+            let awake = self.awake.load(Ordering::Acquire);
+            crate::popup_paint::on_popup_show(
+                self.tab_id, browser, show != 0, awake, &self.frames, &self.cpu_popup, &self.frame_seq, &self.out_tx,
+            );
+        }
+
+        fn on_popup_size(&self, browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            let scale = self.view_state.lock().unwrap().scale;
+            let awake = self.awake.load(Ordering::Acquire);
+            crate::popup_paint::on_popup_size(
+                self.tab_id, browser, rect, scale, awake, &self.frames, &self.cpu_popup, &self.frame_seq, &self.out_tx,
+            );
+        }
+
         fn on_accelerated_paint(
             &self,
             _browser: Option<&mut Browser>,
@@ -241,39 +258,61 @@ wrap_render_handler! {
             _dirty: Option<&[Rect]>,
             info: Option<&AcceleratedPaintInfo>,
         ) {
-            if type_ != PaintElementType::default() || !self.awake.load(Ordering::Acquire) {
+            if !self.awake.load(Ordering::Acquire) {
                 return;
             }
             let Some(info) = info else { return };
+            if type_ == PaintElementType::POPUP {
+                #[cfg(windows)]
+                if let Some(ring) = &self.frames {
+                    let scale = self.view_state.lock().unwrap().scale;
+                    crate::popup_paint::on_d3d_popup_paint(
+                        self.tab_id, _browser, ring, info, scale, &self.frame_seq, &self.out_tx,
+                    );
+                }
+                return;
+            }
+            if type_ != PaintElementType::VIEW {
+                return;
+            }
             let id = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
             #[cfg(target_os = "macos")]
             {
-                let port = self.mach_port.load(Ordering::Relaxed);
-                unsafe {
-                    let _ = mach_tx::send_surface(
-                        port,
-                        self.tab_id,
-                        id,
-                        info.extra.coded_size.width as u32,
-                        info.extra.coded_size.height as u32,
-                        info.shared_texture_io_surface,
+                let tex_w = info.extra.coded_size.width.max(0) as u32;
+                let tex_h = info.extra.coded_size.height.max(0) as u32;
+                let kind = crate::frame_crop::classify(info, tex_w, tex_h);
+                if crate::frame_crop::trace_enabled() && kind != crate::frame_crop::PaintFrame::Full {
+                    eprintln!(
+                        "browser-frame tab={} id={} kind={kind:?} coded={}x{} content=({},{},{}x{})",
+                        self.tab_id, id, tex_w, tex_h,
+                        info.extra.content_rect.x, info.extra.content_rect.y,
+                        info.extra.content_rect.width, info.extra.content_rect.height,
                     );
+                }
+                let present = if kind == crate::frame_crop::PaintFrame::Full {
+                    crate::frame_crop::step_repaint(&mut self.frames.lock().unwrap(), crate::frame_crop::RepaintEvent::Delivered);
+                    true
+                } else {
+                    // macOS forwards IOSurfaces zero-copy without a crop pass: skip transient
+                    // padded/scaled frames until Chromium reallocates, failing open after retries.
+                    crate::frame_crop::step_repaint(
+                        &mut self.frames.lock().unwrap(),
+                        crate::frame_crop::RepaintEvent::SkippedTransient { now: std::time::Instant::now() },
+                    ) == crate::frame_crop::RepaintEffect::PresentFallback
+                };
+                if present {
+                    let port = self.mach_port.load(Ordering::Relaxed);
+                    unsafe {
+                        let _ = mach_tx::send_surface(
+                            port, self.tab_id, id, tex_w, tex_h, info.shared_texture_io_surface,
+                        );
+                    }
                 }
             }
             #[cfg(windows)]
             if let Some(ring) = &self.frames {
-                let handle = windows::Win32::Foundation::HANDLE(info.shared_texture_handle);
-                let copied = ring.lock().unwrap().copy(handle, id);
-                if let Some(f) = copied {
-                    let _ = self.out_tx.send(EngineMsg::SharedFrame {
-                        tab_id: self.tab_id,
-                        frame_id: id,
-                        width: f.width,
-                        height: f.height,
-                        texture: f.texture,
-                        release_fence: f.release_fence,
-                    });
-                }
+                let scale = self.view_state.lock().unwrap().scale;
+                crate::popup_paint::on_d3d_view_paint(self.tab_id, id, ring, info, scale, &self.out_tx);
             }
             #[cfg(target_os = "linux")]
             if let Some(ring) = &self.frames {
@@ -290,34 +329,14 @@ wrap_render_handler! {
             let _ = &self.mach_port;
         }
 
-        fn on_paint(
-            &self,
-            _browser: Option<&mut Browser>,
-            type_: PaintElementType,
-            _dirty: Option<&[Rect]>,
-            buffer: *const u8,
-            width: i32,
-            height: i32,
-        ) {
-            if type_ != PaintElementType::default()
-                || !self.awake.load(Ordering::Acquire)
-                || buffer.is_null()
-                || width <= 0
-                || height <= 0
-            {
+        fn on_paint(&self, browser: Option<&mut Browser>, type_: PaintElementType, _dirty: Option<&[Rect]>, buffer: *const u8, width: i32, height: i32) {
+            if !self.awake.load(Ordering::Acquire) || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
-            let id = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let len = (width as usize) * (height as usize) * 4;
-            let slice = unsafe { std::slice::from_raw_parts(buffer, len) };
-            // OnPaint owns the full buffer only for this call. A replacement must contain all
-            // pixels: the app may never have seen the paints preceding this dirty rectangle.
-            self.out_tx.paint(self.tab_id, Paint {
-                frame_id: id,
-                width: width as u32,
-                height: height as u32,
-                bgra: slice.to_vec(),
-            });
+            let (w, h) = (width as u32, height as u32);
+            let slice = unsafe { std::slice::from_raw_parts(buffer, (w as usize) * (h as usize) * 4) };
+            let scale = self.view_state.lock().unwrap().scale;
+            crate::popup_paint::on_cpu_paint(self.tab_id, browser, type_, slice, w, h, scale, &self.cpu_popup, &self.frame_seq, &self.out_tx);
         }
     }
 }

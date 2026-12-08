@@ -120,9 +120,8 @@ pub fn delegate(s: &mut App, tx: &mut Tx) {
         name: "subagent".into(),
         status: ToolStatus::Pending,
         title: String::new(),
-        input: json!({}),
         files: Vec::new(),
-        metadata: json!({}),
+        payload: opencode_kit::model::ToolPayload::new("subagent", json!({}), json!({})),
     };
     if let Some(a) = last_answer(s, &parent) {
         a.parts.push(call);
@@ -167,13 +166,13 @@ fn spawn_as(s: &mut App, tx: &mut Tx, titled: bool) {
         name: "subagent".into(),
         status: ToolStatus::Completed,
         title: title.into(),
-        input: json!({ "agent": agent, "description": title, "background": true }),
         files: Vec::new(),
-        metadata: json!({ "sessionID": id, "status": "running" }),
+        payload: opencode_kit::model::ToolPayload::new("subagent", json!({ "agent": agent, "description": title, "background": true }), json!({ "sessionID": id, "status": "running" })),
     };
     if let Some(a) = last_answer(s, &parent) {
-        match a.parts.iter_mut().find(|p| matches!(p, Part::Tool { id, .. } if *id == call_id)) {
-            Some(written) => *written = call,
+        let pos = a.parts.iter().position(|p| matches!(p, Part::Tool { id, .. } if *id == call_id));
+        match pos {
+            Some(idx) => a.parts.set(idx, call),
             None => a.parts.push(call),
         }
     }
@@ -203,7 +202,7 @@ pub fn finish_oldest(s: &mut App, tx: &mut Tx) {
         let answer = Assistant {
             id: format!("msg_story_answer_{k:02}"),
             completed: Some(*s.now_ms),
-            parts: vec![Part::Text { text: ANSWERS[k % ANSWERS.len()].into() }],
+            parts: vec![Part::Text { text: ANSWERS[k % ANSWERS.len()].into() }].into(),
             ..Default::default()
         };
         s.transcripts.entry(id.clone()).or_insert_with(|| Transcript { session: id.clone(), messages: Vec::new() }).messages.push(Message::Assistant(answer));
@@ -243,9 +242,8 @@ pub fn follow_up(s: &mut App, tx: &mut Tx) {
         name: "subagent".into(),
         status: ToolStatus::Completed,
         title: "Also cover the jitter cap".into(),
-        input: json!({ "agent": agent, "description": "Also cover the jitter cap", "sessionID": all[k] }),
         files: Vec::new(),
-        metadata: json!({ "sessionID": all[k], "status": "running" }),
+        payload: opencode_kit::model::ToolPayload::new("subagent", json!({ "agent": agent, "description": "Also cover the jitter cap", "sessionID": all[k] }), json!({ "sessionID": all[k], "status": "running" })),
     };
     if let Some(a) = last_answer(s, &parent) {
         a.parts.push(call);

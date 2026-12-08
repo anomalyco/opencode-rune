@@ -73,14 +73,222 @@ pub(crate) mod stage {
     ];
 }
 
+/// Maximum interval (seconds) between full background system polls while a pane or sidebar
+/// resize handle is actively dragged so long drags never starve deferred polls.
+const DRAG_BG_INTERVAL_SECS: f64 = 0.10;
+/// Trailing single-shot flush delay (seconds) armed only when a same-clock follow-up poll
+/// (`now.to_bits() == prev.to_bits()`) defers background work, guaranteeing deferred systems run
+/// promptly if the window goes idle after that frame without spinning at the same clock.
+const SAME_FRAME_FLUSH_DELAY_SECS: f64 = 0.016;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollMode {
+    Full,
+    Drag,
+    SameFrame,
+}
+
 /// Per-frame tick handoff slot carrying the pre-stream `dock_face` snapshot from `tick.stream`
-/// into Derive's `timeline.dock_morph`.
+/// into Derive's `timeline.dock_morph` and untracked `Cell`s for drag / same-frame poll throttling.
 #[derive(Default)]
 struct TickFrame {
     asked_dock_face: Option<String>,
+    last_bg_at: std::cell::Cell<Option<f64>>,
+    last_drag_bg_at: std::cell::Cell<Option<f64>>,
+    was_dragging: std::cell::Cell<bool>,
+    last_bg_srv_at: std::cell::Cell<Option<f64>>,
+    bg_srv_was_dragging: std::cell::Cell<bool>,
 }
 
 static TICK_FRAME: opencode_kernel::Slot<TickFrame> = opencode_kernel::Slot::new();
+
+/// True while any side/split/bottom pane divider or the left sidebar resize handle is actively dragging.
+#[inline]
+pub(crate) fn is_resize_dragging(s: &App) -> bool {
+    s.kernel.slots.untracked(&crate::panels::SIDE).is_resizing()
+        || matches!(
+            rune::Tracked::untracked(&s.gestures.sidebar_drag),
+            crate::view::sidebar::Resize::Dragging(_)
+        )
+}
+
+#[inline]
+fn can_throttle(s: &App) -> bool {
+    s.live() && !headless() && s.fixture_run.stage.is_none()
+}
+
+fn ensure_tick_frame(s: &mut App) -> &TickFrame {
+    if s.kernel.slots.try_untracked(&TICK_FRAME).is_none() {
+        let _ = s.kernel.slots.get_or_default(&TICK_FRAME);
+    }
+    s.kernel.slots.untracked(&TICK_FRAME)
+}
+
+/// Decides whether parked background server halves (`poll.bg_servers`) should swap in and poll
+/// on this tick. Throttles to `DRAG_BG_INTERVAL_SECS` during active resize drags and coalesces
+/// back-to-back same-frame `pollCount: 2` re-polls, flushing immediately when a drag ends and
+/// always arming `tx.wake_at` so no deferred server update is ever dropped.
+pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let dragging = is_resize_dragging(s);
+    if !can_throttle(s) {
+        let tf = ensure_tick_frame(s);
+        tf.last_bg_srv_at.set(Some(now));
+        tf.bg_srv_was_dragging.set(dragging);
+        return true;
+    }
+    let tf = ensure_tick_frame(s);
+    let was_dragging = tf.bg_srv_was_dragging.replace(dragging);
+    let last = tf.last_bg_srv_at.get();
+    if was_dragging && !dragging {
+        tf.last_bg_srv_at.set(Some(now));
+        return true;
+    }
+    if dragging {
+        if let Some(prev) = last && now >= prev && (now - prev) + 1e-4 < DRAG_BG_INTERVAL_SECS {
+            tx.wake_at(prev + DRAG_BG_INTERVAL_SECS);
+            return false;
+        }
+    } else if last.is_some_and(|prev| prev.to_bits() == now.to_bits()) {
+        tx.wake_at(now + SAME_FRAME_FLUSH_DELAY_SECS);
+        return false;
+    }
+    tf.last_bg_srv_at.set(Some(now));
+    true
+}
+
+fn select_poll_mode(s: &mut App, now: f64, tx: &mut Tx) -> PollMode {
+    let dragging = is_resize_dragging(s);
+    if !can_throttle(s) {
+        let tf = ensure_tick_frame(s);
+        tf.last_bg_at.set(Some(now));
+        tf.last_drag_bg_at.set(Some(now));
+        tf.was_dragging.set(dragging);
+        return PollMode::Full;
+    }
+    let tf = ensure_tick_frame(s);
+    let was_dragging = tf.was_dragging.replace(dragging);
+    if was_dragging && !dragging {
+        tf.last_bg_at.set(Some(now));
+        tf.last_drag_bg_at.set(Some(now));
+        return PollMode::Full;
+    }
+    if dragging {
+        if let Some(prev) = tf.last_drag_bg_at.get() && now >= prev && (now - prev) + 1e-4 < DRAG_BG_INTERVAL_SECS {
+            tx.wake_at(prev + DRAG_BG_INTERVAL_SECS);
+            return PollMode::Drag;
+        }
+        tf.last_bg_at.set(Some(now));
+        tf.last_drag_bg_at.set(Some(now));
+        return PollMode::Full;
+    }
+    if tf.last_bg_at.get().is_some_and(|prev| prev.to_bits() == now.to_bits()) {
+        tx.wake_at(now + SAME_FRAME_FLUSH_DELAY_SECS);
+        return PollMode::SameFrame;
+    }
+    tf.last_bg_at.set(Some(now));
+    tf.last_drag_bg_at.set(Some(now));
+    PollMode::Full
+}
+
+/// Purely periodic/background systems safe to skip on same-clock follow-up polls
+/// (`PollMode::SameFrame`) and active resize drags (`PollMode::Drag`).
+/// `tab-groups.poll` stays always-live (O(1) via `AutoGroupStamp`) so input-to-commit tab
+/// reconciliation/expansion never flickers; `restore.persist` stays live on `SameFrame` so
+/// immediate composer draft journaling never lags a poll (deferred only in `Drag`).
+#[inline]
+fn is_always_deferrable_bg(name: &'static str, settings_open: bool) -> bool {
+    matches!(
+        name,
+        "windows.persist"
+            | "tab_hibernate.poll"
+            | "annotations.poll_saved"
+            | "updater.poll_owed"
+            | "windows.peer.behind"
+            | "reconnect.audit"
+            | "free_limit.poll"
+            | "servers.health"
+            | "projects.home"
+            | "project_switcher.poll"
+            | "launch.trace"
+            | "appearance.poll"
+            | "text_rendering.poll"
+            | "language.poll"
+            | "export_logs.poll"
+            | "updater.poll"
+            | "egg.poll"
+            | "office.poll"
+            | "glitch.poll"
+            | "open_in.poll"
+            | "tips.poll"
+            | "automations.poll"
+            | "auto_tab_groups.poll"
+            | "snooze-tabs.poll"
+            | "workspace_tools.rune_mcp"
+    ) || (!settings_open
+        && matches!(
+            name,
+            "settings.search"
+                | "settings.servers_unavailable"
+                | "settings.worktrees"
+                | "settings.project"
+                | "settings.about"
+                | "settings.theme_picker"
+                | "settings.projects"
+        ))
+}
+
+#[inline]
+fn should_run_system(mode: PollMode, settings_open: bool, name: &'static str) -> bool {
+    match mode {
+        PollMode::Full => true,
+        PollMode::SameFrame => !is_always_deferrable_bg(name, settings_open),
+        PollMode::Drag => {
+            !is_always_deferrable_bg(name, settings_open)
+                && !matches!(
+                    name,
+                    "restore.persist"
+                        | "session_menu.unread"
+                        | "session_menu.preferences"
+                        | "restore.places"
+                        | "restore.undo"
+                        | "dictation.poll"
+                        | "appearance.icons"
+                        | "speech.poll"
+                        | "notifications.poll"
+                        | "deep_links.drain"
+                        | "flags.poll"
+                        | "quote.poll"
+                        | "line_comments.poll"
+                        | "history.message_nav"
+                        | "files.reply_links"
+                        | "turn_errors.poll"
+                        | "copied.poll"
+                        | "diagram.poll"
+                        | "model_picker.hover"
+                        | "background.poll"
+                        | "find.poll"
+                        | "workspace_tools.home_search"
+                        | "switcher.poll"
+                        | "location_missing.poll"
+                        | "mentions.poll"
+                        | "session_menu.poll_rename"
+                        | "session_menu.poll_delete"
+                        | "workspace_tools.branch_picker"
+                        | "browser_rpc.poll"
+                        | "turn_diffs.poll"
+                        | "review.poll"
+                        | "files.poll"
+                        | "plugin_host.inspector.poll"
+                        | "tab_hints.poll"
+                        | "tab_preview.poll"
+                        | "sidebar-sections.poll"
+                        | "new_navigation.poll"
+                        | "inbox_model.poll"
+                        | "session_status.poll"
+                )
+        }
+    }
+}
 
 impl App {
     pub(crate) fn take_asked_dock_face(&mut self) -> Option<String> {
@@ -138,28 +346,91 @@ pub(crate) fn poll_stream(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
 /// Arms queue/start timers and runs `submit::poll` right after rewind/fork/jump polls.
 pub(crate) fn poll_submit(s: &mut App, tx: &mut Tx) -> bool {
-    s.queue_timers(tx);
+    let changed = s.queue_timers(tx);
     s.start_timers(tx);
-    submit::poll(s, tx)
+    changed | submit::poll(s, tx)
+}
+
+pub(crate) static NOW_MINUTE: opencode_kernel::Slot<Option<i64>> = opencode_kernel::Slot::new();
+pub(crate) static NOW_SECOND: opencode_kernel::Slot<Option<i64>> = opencode_kernel::Slot::new();
+
+impl App {
+    /// Wall clock floored to the current minute (epoch ms), tracked on `NOW_MINUTE` so relative-age
+    /// labels in `"sidebar-contents"` and `"timeline-fade"` rebuild once a minute instead of 60 Hz.
+    pub(crate) fn now_minute_ms(&self) -> i64 {
+        match *self.kernel.slots.get(&NOW_MINUTE) {
+            Some(min) => min * 60_000,
+            None => self.now_ms.div_euclid(60_000) * 60_000,
+        }
+    }
+
+    /// Wall clock floored to the current second (epoch ms), tracked on `NOW_SECOND` for 1 Hz
+    /// countdowns and elapsed labels. This read schedules no wakes.
+    pub(crate) fn now_second_ms(&self) -> i64 {
+        match *self.kernel.slots.get(&NOW_SECOND) {
+            Some(sec) => sec * 1_000,
+            None => self.now_ms.div_euclid(1_000) * 1_000,
+        }
+    }
 }
 
 pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    #[cfg(feature = "frame-profile")]
+    let _profile = crate::tab_profile::scope("poll");
     session_view::scroller::set_device_scale(windows::view_scale(s));
+    // Raw snapshots: a timer/worker wake alone must not invalidate every clock reader.
     *s.clock = now;
     s.sync_history();
-    *s.now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
+    let now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
+    *s.now_ms = now_ms;
+    // Only advance on a new wall second during an existing poll. Visible-run subscribers
+    // own their 1 Hz wake; this clock never creates an idle timer.
+    let sec = now_ms.div_euclid(1_000);
+    if *s.kernel.slots.untracked(&NOW_SECOND) != Some(sec) {
+        *s.kernel.slots.get_mut(&NOW_SECOND) = Some(sec);
+    }
+    let min = now_ms.div_euclid(60_000);
+    if *s.kernel.slots.untracked(&NOW_MINUTE) != Some(min) {
+        *s.kernel.slots.get_mut(&NOW_MINUTE) = Some(min);
+    }
     demo::poll(s);
     // The morph loop is for watching: the composer it lands on doesn't take the keys.
     if s.fixture_run.stage.is_some_and(|st| st.watch()) {
         s.composer.focused = false;
     }
+    let mode = select_poll_mode(s, now, tx);
+    let settings_open = s.settings_open();
     let scheduler = s.kernel.scheduler.clone();
+    let perf_spans = crate::shell::perf::active_span_handle(s);
     crate::panels::state::flight::begin_poll(s);
-    let changed = scheduler.run_all(s, now, tx);
-    crate::shell::memory_reclaim::poll(s, tx, changed);
-    s.finish_tail_change(tx);
-    crate::panels::state::flight::end_poll(s, tx);
-    changed
+    let app_changed = if let Some(ref spans) = perf_spans {
+        spans.note_poll_pass();
+        scheduler.run_all_timed(s, now, tx, &mut |stage, name, s, now, tx, run| {
+            if !should_run_system(mode, settings_open, name) {
+                return false;
+            }
+            crate::shell::perf::spans::run_scheduled(spans, stage, name, || run(s, now, tx))
+        })
+    } else if mode != PollMode::Full {
+        scheduler.run_all_timed(s, now, tx, &mut |_, name, s, now, tx, run| {
+            should_run_system(mode, settings_open, name) && run(s, now, tx)
+        })
+    } else {
+        scheduler.run_all(s, now, tx)
+    };
+    let perf_changed = crate::shell::perf::spans::record_opt(
+        perf_spans.as_ref(),
+        crate::shell::perf::spans::POLL_PERSIST_TAIL,
+        None,
+        || {
+            crate::shell::memory_reclaim::poll(s, tx, app_changed);
+            let pc = crate::shell::perf::poll(s, app_changed, tx);
+            s.finish_tail_change(tx);
+            crate::panels::state::flight::end_poll(s, tx);
+            pc
+        },
+    );
+    app_changed || perf_changed
 }
 
 pub(crate) fn setup(s: &mut App, waker: Waker) {
@@ -191,7 +462,9 @@ pub(crate) fn visibility(s: &mut App, shown: bool, tx: &mut Tx) {
     let scheduler = s.kernel.scheduler.clone();
     scheduler.run_visibility(s, shown, tx);
     if !shown && s.persists() {
-        s.poll_restore();
+        let _ = s.show_draft();
+        let _ = s.hydrate_restore();
+        s.poll_restore(true);
         s.poll_preview(true);
         launch::saved_list::save(s);
         launch::saved_catalog::save(s);

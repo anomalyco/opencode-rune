@@ -9,11 +9,11 @@
 //!   headers that stick for the whole list; 28 pt rows with the check before the name, and on
 //!   the lit row its effort, "Default ›", whose flyout ([`super::flyout`]) opens beside it.
 
-use opencode_kit::model::capitalize;
+use opencode_kit::model::{effort_label, is_default_effort};
 use rune::{El, Icon, Span, Spring, Transition, Tx, col, el, icon, rich, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::{FAVORITES, Item, Kind, ModelAction, PickerHost, flyout, hover};
+use super::{FAVORITES, FREE, Item, Kind, ModelAction, PickerHost, WorkspaceRole, flyout, hover, workspace};
 use crate::palette::{Elevate as _, Pal};
 use crate::popover::{self as pop, LIST};
 use crate::style::UI;
@@ -61,12 +61,17 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         // flyout's watch (`hover::watch`) and the flyout drawn after it.
         .modal_tx(true, |s: &mut S, tx: &mut Tx| {
             tx.instant();
-            s.close_picker(true);
+            if s.pickers().header_menu.is_open() {
+                workspace::dispatch_header_menu(s, workspace::HeaderMenuEvent::Close, tx);
+            } else {
+                s.close_picker(true);
+            }
         })
         // The size's box holds the fitting dialog at its top; the room under it is the scrim's.
         .child(col().key("picker-model-box").w_full().max_w(SIZE.width(f32::INFINITY)).h(SIZE.height(f32::INFINITY)).shrink().min_h(0.0).child(dialog(s, p)));
     let mut out = vec![hover::watch::<S>(scrim)];
     out.extend(flyout::view(s, p));
+    out.extend(workspace::header_menu_layer(s, p));
     out
 }
 
@@ -97,6 +102,7 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .instant_changes()
         // Presses on its own space stay in it, off the scrim.
         .on_press(|_: &mut S| {})
+        .on_key(|s: &mut S, ev, tx| workspace::header_menu_key(s, ev, tx))
         .child(pop::search_row(p, "picker-search-row", field, trailing))
         .child(list(s, p))
 }
@@ -108,11 +114,21 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     let active = s.picker_active();
     let selected = s.picker_current(Kind::Model);
     let mut list = pop::List::new("picker-options", LIST).stuck_headers(p);
+    let ws_header = s.picker_workspace_header();
     let mut group = "";
     for item in &items {
         if item.group != group {
             let heading = if item.heading.is_empty() { item.group.as_str() } else { item.heading.as_str() };
-            list.header(p, format!("group-{}", item.group), heading);
+            let key = format!("group-{}", item.group);
+            if item.workspace == Some(WorkspaceRole::Lead)
+                && let Some(info) = ws_header.as_ref()
+            {
+                let first_row_key = Some(format!("option-{}", item.key));
+                let h = workspace::lead_header_height(item);
+                list.custom_header(p, key, workspace::lead_header(s, p, info, item, first_row_key), h);
+            } else {
+                list.header(p, key, heading);
+            }
             group = &item.group;
         }
         let lit = active.as_deref() == Some(item.key.as_str());
@@ -137,18 +153,20 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         None => text(item.label.clone()),
     };
     let starred = item.group != FAVORITES && s.pickers().prefs.is_favorite(&key);
+    // The Free group's header already says so (`select-dialog.tsx:1136`).
+    let show_free_badge = item.free && item.group != FREE;
     let words = row().key("name").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
         .child(name.key("label").font(UI).color(p.text).shrink().truncate())
         .children(starred.then(|| favorite_star(p)))
         .children((!item.note.is_empty()).then(|| text(item.note.clone()).key("note").font(UI).color(p.faint).shrink().truncate()))
-        .children(item.free.then(|| pop::badge(p, opencode_i18n::t!("model.tag.free"))))
+        .children(show_free_badge.then(|| pop::badge(p, opencode_i18n::t!("model.tag.free"))))
         .children(item.latest.then(|| pop::badge(p, opencode_i18n::t!("model.tag.latest"))));
     let budget = s.model_budget(&key);
-    let effort_label = lit.then(|| {
-        let effort = s.model_effort(&key).unwrap_or_default();
-        if effort.is_empty() { opencode_i18n::t!("common.default").to_owned() } else { capitalize(&effort) }
+    let effort = lit.then(|| {
+        let raw = s.model_effort(&key).unwrap_or_default();
+        if is_default_effort(&raw) { opencode_i18n::t!("common.default").to_owned() } else { effort_label(&raw) }
     });
-    let variant = effort_label.as_ref().map(|label| {
+    let variant = effort.as_ref().map(|label| {
         row().key("variant").shrink().min_w(0.0).max_w(VARIANT_W).center_y()
             .child(text(label.clone()).font(UI).color(p.muted).shrink().truncate())
             .child(icon(&ic::CHEVRON_RIGHT, pop::SLOT).mirror_in_rtl().color(p.icon_muted).offset(0.0, 0.5))
@@ -162,13 +180,13 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
     if !item.note.is_empty() {
         desc_parts.push(&item.note);
     }
-    if item.free {
+    if show_free_badge {
         desc_parts.push(opencode_i18n::t!("model.tag.free"));
     }
     if item.latest {
         desc_parts.push(opencode_i18n::t!("model.tag.latest"));
     }
-    if let Some(label) = effort_label.as_deref() {
+    if let Some(label) = effort.as_deref() {
         desc_parts.push(label);
     }
     if let Some((label, _)) = budget.as_ref() {

@@ -3,15 +3,15 @@
 
 use std::ops::Range;
 
-use rune::{Anim, Color, Curve, Easing, El, Icon, LocalTime, TextHighlight, TextStyle, col, el, icon};
+use rune::{Anim, Color, El, Icon, LocalTime, TextHighlight, TextStyle, col, el, icon};
 use rune_kit::MarkdownStyle;
 use rune_theme_opencode::icons as ic;
 
 use crate::palette::Pal;
 
 pub const INSTANT: Anim = Anim::INSTANT;
-/// Desktop's `transition: opacity 0.15s ease` on a hover-revealed control.
-pub const HOVER_FADE: Anim = Anim::new(Curve::tween(0.15, Easing::EASE));
+/// Hover-revealed controls appear and hide immediately rather than fading opacity on pointer hover.
+pub const HOVER_FADE: Anim = Anim::INSTANT;
 
 // Type: Inter variable (weights 440/530/670 are real instances) and IBM Plex Mono.
 pub const UI: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
@@ -29,10 +29,103 @@ pub const MD_H: [TextStyle; 4] = [
     TextStyle::new(14.0, 670.0).lh(21.0),
     TextStyle::new(14.0, 530.0).lh(21.0),
 ];
+
+/// Prose body font for the current readability mode.
+pub fn md_font(dark: bool) -> TextStyle {
+    if !crate::readability::active() {
+        return MD;
+    }
+    let weight = match (dark, crate::readability::dilated()) {
+        (true, true) => 410.0,
+        (true, false) => 430.0,
+        (false, _) => 440.0,
+    };
+    TextStyle::new(14.5, weight)
+        .lh(23.5)
+        .tracking(0.07)
+        .features("'cv05' 1")
+}
+
+/// Monotonic reply heading scale for the current readability mode.
+pub fn md_headings() -> [TextStyle; 4] {
+    if !crate::readability::active() {
+        return MD_H;
+    }
+    [
+        TextStyle::new(18.0, 630.0).lh(25.2).features("'cv05' 1"),
+        TextStyle::new(16.0, 610.0).lh(23.2).features("'cv05' 1"),
+        TextStyle::new(14.5, 600.0).lh(21.8).features("'cv05' 1"),
+        TextStyle::new(14.5, 550.0).lh(21.8).features("'cv05' 1"),
+    ]
+}
+
+/// User prompt bubble font for the current readability mode.
+pub fn bubble_font(dark: bool) -> TextStyle {
+    if !crate::readability::active() {
+        return BUBBLE;
+    }
+    let weight = match (dark, crate::readability::dilated()) {
+        (true, true) => 410.0,
+        (true, false) => 430.0,
+        (false, _) => 440.0,
+    };
+    TextStyle::new(14.5, weight).lh(22.5).tracking(0.05).features("'cv05' 1")
+}
+
+/// Maximum user prompt bubble width (520 pt in readability mode to keep ~70 CPL).
+pub fn bubble_max() -> f32 {
+    if crate::readability::active() { 520.0 } else { BUBBLE_MAX }
+}
 pub const CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0);
 /// A tool's code (`--v2-font-family-code` at 440, tracking -0.04): a console's text, a shell's
 /// command, Execute's calls.
 pub const TOOL_CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
+
+/// Cached primary-font `(ascent, descent)` per em, reset when Rune's font epoch changes so
+/// per-frame callers (live tools, notices, event rows) avoid repeated fontique queries.
+fn cached_extents(s: TextStyle) -> (f32, f32) {
+    type Key = (rune::Family, u32, bool);
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, std::collections::HashMap<Key, (f32, f32)>)> =
+            std::cell::RefCell::new((0, std::collections::HashMap::new()));
+    }
+    let epoch = rune::text::font_epoch();
+    let key = (s.family, s.weight.to_bits(), s.italic);
+    CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != epoch {
+            guard.0 = epoch;
+            guard.1.clear();
+        }
+        *guard.1.entry(key).or_insert_with(|| rune::text::primary_extents(s).unwrap_or((0.8, 0.2)))
+    })
+}
+
+/// Vertical offset in points that places single-line `font` onto `reference`'s baseline inside a
+/// `center_y()` row, matching CSS `align-items: baseline`
+/// (`packages/session-ui/src/components/basic-tool.css:79`, `shell-submessage.css:5`).
+///
+/// Mirrors Parley's quantized `BoxMetrics::from_font` (`rune-text/src/layout/inline_fit.rs`):
+/// ascent and descent are rounded at the effective display scale and top half-leading is floored.
+pub fn baseline_shift(reference: TextStyle, font: TextStyle) -> f32 {
+    let scale = crate::scroller::device_scale().max(1e-3);
+    let from_center = |s: TextStyle| {
+        let (a, d) = cached_extents(s);
+        let asc = (a * s.size * scale).round();
+        let desc = (d.abs() * s.size * scale).round();
+        let line = s.line_px() * scale;
+        let over = asc + ((line - asc - desc) * 0.5).floor();
+        over - line * 0.5
+    };
+    (from_center(reference) - from_center(font)) / scale
+}
+
+/// Shifts a single-line text element in `font` vertically onto `reference`'s baseline within a
+/// `center_y()` row without changing the row's layout height.
+pub fn align_baseline(el: El, reference: TextStyle, font: TextStyle) -> El {
+    let dy = baseline_shift(reference, font);
+    if dy.abs() < 0.01 { el } else { el.mt(dy).mb(-dy) }
+}
 
 /// `--container-session`: 744 including 24 px padding on each side.
 pub const CONTENT_W: f32 = 696.0;
@@ -318,23 +411,24 @@ fn hit_bg(p: &Pal) -> Color {
 ///
 /// Every value is Desktop's `markdown.css`: links with no underline until hovered, inline code
 /// at the text's size in the medium weight, code blocks on `background-stronger` coloured by
-/// the theme's `syntax-*` (shell commands plain on `layer-02`), invisible rules, outside list
+/// the theme's `syntax-*` (shell commands plain on `layer-02`), a hairline rule, outside list
 /// markers, the browser's disabled checkboxes, the Console's data table, and quotes in muted text
 /// 8 pt past a hairline rule (`markdown.css:258-265`).
 /// Selected text, and a quote's source while its comment is written, takes the timeline's
 /// selection colour (`quote-highlight.css`).
 pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
     let k = crate::palette::kit(p);
-    let [h1, h2, h3, h4] = MD_H;
-    MarkdownStyle::from_kit(k)
+    let readable = p.readable;
+    let [h1, h2, h3, h4] = md_headings();
+    let md = MarkdownStyle::from_kit(k)
         .text(color)
         .muted(p.muted)
         .link(p.accent)
         .link_underline(Color::TRANSPARENT)
         .link_hover(p.accent_hover)
         .inline_code_bg(p.inline_code_bg)
-        .inline_code_font(1.0, 530.0)
-        .inline_code_pad(4.0)
+        .inline_code_font(if readable { 0.92 } else { 1.0 }, if readable { 400.0 } else { 530.0 })
+        .inline_code_pad(if readable { 3.5 } else { 4.0 })
         .code_block(p.code_bg, p.border)
         // Kit's default code margins are Desktop's: 12 over a block, 24 under it, so two blocks in a
         // row stand 24 apart (`markdown.css:486-488`, `pre { margin: 12px 0 24px }`).
@@ -345,25 +439,26 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
         .shell_code(p.code_bg, p.border_muted, p.text)
         // `border-inline-start: 0.5px solid border-base`, `padding-inline-start: 0.5rem`, `text-muted`.
         .quote(p.border, 0.5, 8.0, p.muted)
-        .rule(Color::TRANSPARENT)
-        .body_font(MD)
+        // A `---` divider: a 0.5 pt hairline in the subtlest border, 20 pt either side, so a
+        // heading after it keeps its own top margin (collapsed to the larger of the two).
+        .rule(p.border_muted)
+        .rule_margin(20.0, 20.0)
+        .body_font(md_font(p.dark))
         .heading_font(1, h1)
         .heading_font(2, h2)
         .heading_font(3, h3)
-        .heading_font(4, h4)
+        .heading_font(4, h4);
+    let md = md
         .list(32.0, 8.0)
         .list_markers_outside(true)
         .list_nested_indent(16.0, 28.0)
         .task_checkbox(13.0, 2.0, 12.0, Some(4.0), checkbox(p, true), checkbox_mark(p), checkbox(p, false), checkbox_border(p))
-        .table_card(k)
-        .table_header_text(p.muted)
-        .table_header_weight(530.0)
-        .table_column_align(false)
         // Wide tables and code scroll sideways (`overflow: auto`): code at a hard edge with
-        // its bar hidden, a table with `scrollbar.css`'s thumb in a strip under its rows.
+        // its bar hidden, a table with `scrollbar.css`'s 4 pt transparent-track overlay thumb.
         .text_width(width)
         .wide_fade(0.0)
-        .table_scroll_bar(p.border_muted, p.q.border_strong)
+        .table_scroll_bar(p.border_muted, p.q.border_strong);
+    let md = apply_table_look(md, p, k)
         .link_icons(14.0, 4.0)
         .code_block_font(CODE)
         .selection(p.timeline_selection)
@@ -372,7 +467,135 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
         // 8.5 pt); wider than that it scrolls sideways in the column (session-view's
         // `diagram::frame`), and it still opens full size to be read whole.
         .diagram_min_scale(DIAGRAM_MIN_SCALE)
-        .syntax_theme(p.syntax.syntax(rune_kit::syntax::SyntaxTheme::from_kit(k), p.diff_add, p.diff_del))
+        .syntax_theme(p.syntax.syntax(rune_kit::syntax::SyntaxTheme::from_kit(k), p.diff_add, p.diff_del));
+    if readable {
+        let table_w = match (p.dark, crate::readability::dilated()) {
+            (true, true) => 410.0,
+            (true, false) => 430.0,
+            (false, _) => 440.0,
+        };
+        md.strong_weight(600.0)
+            .prose_width(width.min(560.0))
+            .table_font(TextStyle::new(13.5, table_w).lh(20.5).tracking(0.03).features("'cv05' 1"))
+    } else {
+        md
+    }
+}
+
+/// Configures Markdown tables for the active [`crate::readability::TableLook`].
+///
+/// The default (`ConsoleV2`) keeps OpenCode's tactile `layer_01` Console tray
+/// (`packages/session-ui/src/components/markdown.css`) while removing the double parallel outer
+/// border (fill contrast defines the 3 pt bezel; one crisp 0.5 pt inner ring frames the concentric
+/// `bg_base` body card), keeping 18 pt wrapped leading, shrinking widest columns first, letting
+/// narrow tables hug their content, respecting column alignment, fading scrolling edges softly
+/// (`56 pt`), and leaving row hover off for read-only text.
+fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownStyle {
+    let body_font = TextStyle { weight: 440.0, tracking: -0.04, ..k.ty.ui_compact }.lh(18.0);
+    let hug = crate::readability::table_hug();
+    let fade = crate::readability::table_fade().points();
+    match crate::readability::table_look() {
+        crate::readability::TableLook::ConsoleV2 => {
+            // Under forced-colors (`p.forced`), `layer_01` and `bg_base` share the same window
+            // fill, so keep solid theme `border` rings to preserve contrast.
+            let (outer_ring, inner_ring, inner_drop) = if p.forced {
+                (p.border, p.border, Color::TRANSPARENT)
+            } else {
+                (
+                    if p.dark { Color::TRANSPARENT } else { p.text.alpha(0.04) },
+                    p.text.alpha(if p.dark { 0.13 } else { 0.11 }),
+                    Color::BLACK.alpha(if p.dark { 0.34 } else { 0.06 }),
+                )
+            };
+            let shadows = [
+                rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: inner_drop, inset: false },
+                rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: inner_ring, inset: false },
+            ];
+            md.table_frame(p.layer1, outer_ring, 3.0)
+                // Concentric inside rune-kit's 6 pt frame radius (`6.0 - 3.0 = 3.0`).
+                .table_body(p.bg_base, 3.0, &shadows)
+                .table_rules(p.border_muted)
+                .table_header_text(p.muted)
+                .table_header_weight(520.0)
+                .table_header_pad(12.0, 7.0)
+                .table_cell_padding(12.0, 9.0)
+                .table_font(body_font)
+                .table_tabular_figures(true)
+                .table_shrink(rune_kit::TableShrink::WidestFirst)
+                .table_full_width(!hug)
+                .table_column_align(true)
+                .table_margin(16.0, 16.0)
+                .table_fade(fade)
+                .table_row_hover(None)
+        }
+        crate::readability::TableLook::TonalTray => {
+            let (tray, card) = if p.dark {
+                (crate::palette::over(p.bg_base, p.text, 0.06), crate::palette::over(p.bg_base, Color::BLACK, 0.22))
+            } else {
+                (crate::palette::over(p.bg_base, p.text, 0.05), p.bg_base)
+            };
+            let forced_ring = [Pal::ring_out(p.border)];
+            let (outer_ring, shadows): (Color, &[rune::Shadow]) = if p.forced {
+                (p.border, &forced_ring)
+            } else {
+                (Color::TRANSPARENT, &[])
+            };
+            md.table_frame(tray, outer_ring, 3.0)
+                .table_body(card, 3.0, shadows)
+                .table_rules(p.border_muted)
+                .table_header_text(p.muted)
+                .table_header_weight(520.0)
+                .table_header_pad(12.0, 7.0)
+                .table_cell_padding(12.0, 9.0)
+                .table_font(body_font)
+                .table_tabular_figures(true)
+                .table_shrink(rune_kit::TableShrink::WidestFirst)
+                .table_full_width(!hug)
+                .table_column_align(true)
+                .table_margin(16.0, 16.0)
+                .table_fade(fade)
+                .table_row_hover(None)
+        }
+        crate::readability::TableLook::Hairline => md
+            .table_outline(None)
+            .table_header_fill(Color::TRANSPARENT)
+            .table_header_rule(p.border)
+            .table_rules(p.border_muted)
+            .table_flush_left(true)
+            .table_header_text(p.muted)
+            .table_header_weight(520.0)
+            .table_header_pad(12.0, 8.0)
+            .table_cell_padding(12.0, 9.0)
+            .table_font(body_font)
+            .table_tabular_figures(true)
+            .table_shrink(rune_kit::TableShrink::WidestFirst)
+            .table_full_width(!hug)
+            .table_column_align(true)
+            .table_margin(16.0, 16.0)
+            .table_fade(fade)
+            .table_row_hover(None),
+        crate::readability::TableLook::LegacyTray => md
+            .table_card(k)
+            .table_header_text(p.muted)
+            .table_header_weight(530.0)
+            .table_column_align(false)
+            .table_fade(0.0),
+        crate::readability::TableLook::Flat => md
+            .table_frame(p.bg_base, p.border_muted, 0.5)
+            .table_rules(p.border_muted)
+            .table_header_fill(p.text.alpha(if p.dark { 0.03 } else { 0.02 }))
+            .table_header_pad(12.0, 8.0)
+            .table_cell_padding(12.0, 9.0)
+            .table_font(body_font)
+            .table_tabular_figures(true)
+            // Keep `Flat` full-width until upstream `anomalyco/rune#4488` shrinks ringed outline frames.
+            .table_full_width(true)
+            .table_margin(16.0, 16.0)
+            .table_header_text(p.muted)
+            .table_header_weight(530.0)
+            .table_column_align(false)
+            .table_fade(fade),
+    }
 }
 
 /// The least a diagram in a reply shrinks to fit the column: below it labels get too small to
@@ -428,6 +651,40 @@ pub fn busy_ink(k: &rune_kit::Kit) -> Color {
     k.c.icon_muted
 }
 
+/// A session state a navigation row marks with a dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    Unread,
+    /// A permission or question waits.
+    Attention,
+    Failed,
+}
+
+/// A status dot in a row's 20 pt status slot, as Rune's tab strip draws it (`tab.rs` `DOT`).
+pub const DOT: f32 = 7.0;
+/// A status dot laid over an avatar's corner (`tab.rs` `BADGE`).
+pub const DOT_BADGE: f32 = 6.0;
+
+/// A dot's ink, the tab strip's (`tab.rs` `dot_color`): accent for unread, warning for
+/// attention, danger for a failed turn.
+pub fn dot_color(p: &Pal, dot: Dot) -> Color {
+    match dot {
+        Dot::Unread => p.bg_accent,
+        Dot::Attention => p.warning,
+        Dot::Failed => p.danger,
+    }
+}
+
+/// A `size` pt status dot ([`DOT`] in a slot, [`DOT_BADGE`] over an avatar), keyed by its state.
+pub fn status_dot(p: &Pal, dot: Dot, size: f32) -> El {
+    let key = match dot {
+        Dot::Unread => "unread",
+        Dot::Attention => "attention",
+        Dot::Failed => "failed",
+    };
+    el().key(key).size(size, size).radius(size / 2.0).fill(dot_color(p, dot)).a11y_hidden()
+}
+
 /// Desktop's eased fade into clear (`index.css:224-243`, `select-dialog.css:131-148`): `bg` at
 /// full strength through its sixteen stops, as CSS writes an eased curve as a stop list.
 pub fn eased_fade(bg: Color) -> [(f32, Color); 16] {
@@ -442,4 +699,43 @@ pub fn eased_fade(bg: Color) -> [(f32, Color); 16] {
 /// `t` as the locale's date formats read it.
 pub fn moment(t: LocalTime) -> opencode_i18n::date::Moment {
     opencode_i18n::date::Moment { year: t.year, month: t.month, day: t.day, hour: t.hour, minute: t.minute, offset: t.offset }
+}
+
+/// Line-break characters that split a text run onto multiple lines in Parley / Unicode UAX #14.
+pub fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Collapses runs of whitespace (tabs, line breaks, repeated spaces) into single spaces.
+pub fn collapse_inline_whitespace(s: &str) -> String {
+    if !s.contains(|c: char| is_line_break(c) || (c.is_whitespace() && c != ' ')) && !s.contains("  ") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for ch in s.chars() {
+        if is_line_break(ch) || ch.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(ch);
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// Normalizes a display title onto a single line: trims outer whitespace, collapses any embedded
+/// line breaks or non-space whitespace to single spaces, and falls back to `fallback` when blank.
+pub fn single_line_title<'a>(raw: &'a str, fallback: &'a str) -> std::borrow::Cow<'a, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        std::borrow::Cow::Borrowed(fallback)
+    } else if trimmed.contains(|c: char| is_line_break(c) || (c.is_whitespace() && c != ' ')) {
+        std::borrow::Cow::Owned(collapse_inline_whitespace(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
 }

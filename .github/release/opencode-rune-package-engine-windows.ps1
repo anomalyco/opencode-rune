@@ -1,20 +1,19 @@
 # opencode-rune-package-engine-windows.ps1: release-boundary unpack and deterministic archive
-# helper for the Windows browser engine (runs inside sign-engine-windows in the release
+# helper for the Windows browser engine and CEF runtime (runs inside sign-*-windows in the release
 # environment, where only /.github/release/ is checked out).
 #
-#   -Mode Unpack  -Arch x64|arm64 -WorkDir <dir> -InputTar <unsigned.tar>
-#       Validates tar entries before extraction (no traversal, no absolute paths, no links,
-#       rooted strictly under "OpenCode Browser Engine/"), extracts into <WorkDir>\windows-<arch>,
-#       refuses any reparse points, and enforces the exact 5-file PE allowlist before signing.
-#
-#   -Mode Archive -Arch x64|arm64 -WorkDir <dir> -OutDir <dir> -Version <X.Y.Z.R>
-#       Re-checks the exact 5-file PE allowlist and reparse points on the signed folder, then
-#       writes <OutDir>\OpenCode-Browser-Engine-<Version>-windows-<arch>.tar.zst (ustar, zstd -19,
-#       biggest-first order matching apps/browser-engine/scripts/package-windows.ps1).
+#   -Component Combined (default): 5-file PE allowlist -> OpenCode-Browser-Engine-<Version>-windows-<Arch>.tar.zst
+#   -Component Cef:                2-file PE allowlist (libcef.dll, dxcompiler.dll) + resources/locales
+#                                  -> OpenCode-Browser-CEF-<Version>-windows-<Arch>.tar.zst
+#   -Component Wrapper:            3-file PE allowlist (opencode-browser-engine.exe [>=8 MiB stack],
+#                                  chrome_elf.dll, opencode-browser-engine.dll) signed with the same
+#                                  leaf certificate for CEF CheckDllCodeSigning
+#                                  -> OpenCode-Browser-Engine-Wrapper-<Version>-windows-<Arch>.tar.zst
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][ValidateSet('Unpack', 'Archive')][string]$Mode,
   [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch,
+  [ValidateSet('Combined', 'Cef', 'Wrapper')][string]$Component = 'Combined',
   [Parameter(Mandatory)][string]$WorkDir,
   [string]$InputTar = '',
   [string]$OutDir = '',
@@ -23,36 +22,29 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $Bundle = 'OpenCode Browser Engine'
-$ExpectedPE = @(
-  'chrome_elf.dll',
-  'dxcompiler.dll',
-  'libcef.dll',
-  'opencode-browser-engine.dll',
-  'opencode-browser-engine.exe'
-)
-$AllowedNonPE = @(
-  'CREDITS.html',
-  'LICENSE.txt',
-  'chrome_100_percent.pak',
-  'chrome_200_percent.pak',
-  'icudtl.dat',
-  'resources.pak',
-  'v8_context_snapshot.bin'
-)
-$ArchiveOrder = @(
-  'libcef.dll',
-  'dxcompiler.dll',
-  'resources.pak',
-  'icudtl.dat',
-  'chrome_elf.dll',
-  'chrome_200_percent.pak',
-  'v8_context_snapshot.bin',
-  'chrome_100_percent.pak',
-  'CREDITS.html',
-  'LICENSE.txt',
-  'opencode-browser-engine.exe',
-  'opencode-browser-engine.dll'
-)
+$ExpectedPE = switch ($Component) {
+  'Combined' { @('chrome_elf.dll', 'dxcompiler.dll', 'libcef.dll', 'opencode-browser-engine.dll', 'opencode-browser-engine.exe') }
+  'Cef'      { @('dxcompiler.dll', 'libcef.dll') }
+  'Wrapper'  { @('chrome_elf.dll', 'opencode-browser-engine.dll', 'opencode-browser-engine.exe') }
+}
+$AllowedNonPE = if ($Component -eq 'Wrapper') {
+  @()
+} else {
+  @(
+    'CREDITS.html',
+    'LICENSE.txt',
+    'chrome_100_percent.pak',
+    'chrome_200_percent.pak',
+    'icudtl.dat',
+    'resources.pak',
+    'v8_context_snapshot.bin'
+  )
+}
+$ArchiveOrder = switch ($Component) {
+  'Combined' { @('libcef.dll', 'dxcompiler.dll', 'resources.pak', 'icudtl.dat', 'chrome_elf.dll', 'chrome_200_percent.pak', 'v8_context_snapshot.bin', 'chrome_100_percent.pak', 'CREDITS.html', 'LICENSE.txt', 'opencode-browser-engine.exe', 'opencode-browser-engine.dll') }
+  'Cef'      { @('libcef.dll', 'dxcompiler.dll', 'resources.pak', 'icudtl.dat', 'chrome_200_percent.pak', 'v8_context_snapshot.bin', 'chrome_100_percent.pak', 'CREDITS.html', 'LICENSE.txt') }
+  'Wrapper'  { @('opencode-browser-engine.exe', 'chrome_elf.dll', 'opencode-browser-engine.dll') }
+}
 
 function Assert-CleanBundle([string]$StageRoot) {
   $top = @(Get-ChildItem -LiteralPath $StageRoot -Force)
@@ -79,27 +71,29 @@ function Assert-CleanBundle([string]$StageRoot) {
       $peFiles += $rel
     } elseif ($AllowedNonPE -contains $rel) {
       continue
-    } elseif ($rel -match '^locales/[A-Za-z0-9_-]+\.pak$') {
+    } elseif ($Component -ne 'Wrapper' -and $rel -match '^locales/[A-Za-z0-9_-]+\.pak$') {
       continue
     } else {
-      throw "Unexpected file in Windows engine bundle: $rel"
+      throw "Unexpected file in Windows $Component bundle: $rel"
     }
   }
   $sortedPE = @($peFiles | Sort-Object)
   $expectedSorted = @($ExpectedPE | Sort-Object)
   if (($sortedPE -join "`n") -ne ($expectedSorted -join "`n")) {
-    throw "PE allowlist mismatch in ${app}. Expected: [$($expectedSorted -join ', ')]. Found: [$($sortedPE -join ', ')]."
+    throw "PE allowlist mismatch in ${app} ($Component). Expected: [$($expectedSorted -join ', ')]. Found: [$($sortedPE -join ', ')]."
   }
-  $exePath = Join-Path $app 'opencode-browser-engine.exe'
-  $peBytes = [IO.File]::ReadAllBytes($exePath)
-  $peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
-  $optMagic = [BitConverter]::ToUInt16($peBytes, $peOff + 24)
-  if ($optMagic -ne 0x20B) {
-    throw "Unexpected PE optional header magic 0x$($optMagic.ToString('x')) in $exePath."
-  }
-  $stackReserve = [BitConverter]::ToUInt64($peBytes, $peOff + 24 + 72)
-  if ($stackReserve -lt 8388608) {
-    throw "$exePath has SizeOfStackReserve=$stackReserve (< 8 MiB required for MV3 workers, #582)."
+  if ($Component -ne 'Cef') {
+    $exePath = Join-Path $app 'opencode-browser-engine.exe'
+    $peBytes = [IO.File]::ReadAllBytes($exePath)
+    $peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+    $optMagic = [BitConverter]::ToUInt16($peBytes, $peOff + 24)
+    if ($optMagic -ne 0x20B) {
+      throw "Unexpected PE optional header magic 0x$($optMagic.ToString('x')) in $exePath."
+    }
+    $stackReserve = [BitConverter]::ToUInt64($peBytes, $peOff + 24 + 72)
+    if ($stackReserve -lt 8388608) {
+      throw "$exePath has SizeOfStackReserve=$stackReserve (< 8 MiB required for MV3 workers, #582)."
+    }
   }
   return $app
 }
@@ -141,26 +135,35 @@ if ($Mode -eq 'Unpack') {
   & $tarExe -xf $InputTar -C $stage
   if ($LASTEXITCODE -ne 0) { throw "Failed to unpack $InputTar." }
   $app = Assert-CleanBundle $stage
-  $localeCount = @(Get-ChildItem -LiteralPath (Join-Path $app 'locales') -Filter '*.pak').Count
-  Write-Output "ok - unpacked windows-$Arch ($($ExpectedPE.Count) PE files verified, $localeCount locales)"
+  $localeCount = if ($Component -ne 'Wrapper' -and (Test-Path (Join-Path $app 'locales'))) {
+    @(Get-ChildItem -LiteralPath (Join-Path $app 'locales') -Filter '*.pak').Count
+  } else { 0 }
+  Write-Output "ok - unpacked windows-$Arch $Component ($($ExpectedPE.Count) PE files verified, $localeCount locales)"
   return
 }
 
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$') {
-  throw "Invalid -Version '$Version' (expected X.Y.Z.R)."
+$expectedPattern = if ($Component -eq 'Cef') { '^[0-9]+\.[0-9]+\.[0-9]+$' } else { '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' }
+if ($Version -notmatch $expectedPattern) {
+  throw "Invalid -Version '$Version' for $Component."
 }
 if (-not $OutDir) { throw 'Missing -OutDir.' }
 $app = Assert-CleanBundle $stage
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$locales = @(Get-ChildItem -LiteralPath (Join-Path $app 'locales') -Filter '*.pak' | Sort-Object Name)
+$locales = if ($Component -ne 'Wrapper' -and (Test-Path (Join-Path $app 'locales'))) {
+  @(Get-ChildItem -LiteralPath (Join-Path $app 'locales') -Filter '*.pak' | Sort-Object Name)
+} else { @() }
 $archiveEntries = @(
   $ArchiveOrder | Where-Object { Test-Path -LiteralPath (Join-Path $app $_) }
 ) + @(
   $locales | ForEach-Object { "locales/$($_.Name)" }
 ) | ForEach-Object { "$Bundle/$_" }
 
-$name = "OpenCode-Browser-Engine-$Version-windows-$Arch.tar.zst"
+$name = switch ($Component) {
+  'Combined' { "OpenCode-Browser-Engine-$Version-windows-$Arch.tar.zst" }
+  'Cef'      { "OpenCode-Browser-CEF-$Version-windows-$Arch.tar.zst" }
+  'Wrapper'  { "OpenCode-Browser-Engine-Wrapper-$Version-windows-$Arch.tar.zst" }
+}
 $zst = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $zst) { Remove-Item -Force -LiteralPath $zst }
 & $tarExe --format ustar --zstd --options 'zstd:compression-level=19' -cf $zst -C $stage @archiveEntries

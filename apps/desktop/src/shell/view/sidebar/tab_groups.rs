@@ -152,7 +152,6 @@ fn open_grouping_menu(s: &mut App, tx: &mut Tx) {
     if tg::effective_mode(s) == Mode::None {
         menu = menu.separator().item(Item::new("new", t!("tabs.groups.new")).icon(&ic::PLUS));
     }
-    tx.instant();
     popup::open_drawn(s, menu, MENU_TRIGGER.to_owned(), tx, |s: &mut App, picked, tx| {
         tx.instant();
         match picked {
@@ -173,20 +172,9 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
     let Some(groups) = tg::groups(s, &items) else {
         return crate::view::tab_strip::tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None);
     };
-    // Only the first 9 visible tabs show 1..=9 shortcut badges; derive them directly from the
-    // groups already built above instead of calling `s.nav_order()`, which recomputes `metas` and
-    // `groups` a second time.
-    let mut shortcuts = Vec::with_capacity(9);
-    'collect: for g in &groups {
-        for &idx in &g.visible {
-            if let Some(t) = s.tabs.get(idx) {
-                shortcuts.push(t.uid());
-                if shortcuts.len() == 9 {
-                    break 'collect;
-                }
-            }
-        }
-    }
+    // Share the exact visible-order helper with `App::nav_order()` without recomputing `metas`
+    // and `groups` a second time.
+    let shortcuts = tg::visible_uids_from(s, &groups);
     let show_hints = crate::tab_hints::shown(s);
     let st = tg::state(s);
     let mut sections = col()
@@ -311,7 +299,7 @@ fn header(s: &App, p: &Pal, g: &Group) -> El {
     let chip = row().key("chip").h(20.0).px(7.5).radius(5.0).fill(ink.bg).border(1.0, ink.border).center_y().shrink().min_w(0.0).child(label_el);
     let count = g.all.len();
     let collapsed = g.collapsed;
-    let chevron = icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(p.icon_muted).rotate(if collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl();
+    let chevron = icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(p.icon_muted).icon_rotation(if collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl();
     let (press_key, drag_key, layout_key) = (g.key.clone(), g.key.clone(), format!("header:{}", g.key));
     let a11y_label = if collapsed && count > 0 { format!("{} ({count})", g.name) } else { g.name.clone() };
     let mut toggle = row()
@@ -375,55 +363,79 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let active = !s.settings_open() && s.current_tab().as_deref() == Some(uid.as_str());
     let mark = crate::view::tab_strip::status(s, t);
-    let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&i| i < 9).map(|i| i + 1);
+    let shortcut = nav_order.iter().take(9).position(|u| u == &uid).map(|i| i + 1);
     let avatar = match (draft, shortcut) {
         (true, Some(n)) => crate::view::tab_strip::draft_avatar(p, active, n, show_hints),
         (true, None) => icon(&crate::view::tab_strip::DRAFT_PENCIL, 16.0).color(if active { p.icon } else { p.icon_muted }),
         (false, _) => crate::icons::tab_badge(s, p, face.project, &project_or_dir(face.project, face.dir), shortcut, show_hints),
     };
-    let title_el = match crate::session_menu_view::field(s, p, &target, UI_MED) {
-        Some(field) => field,
-        None => text(face.title.clone()).font(UI).color(if active || mark.is_some() { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate_fade().dir(rune::Direction::Auto),
-    };
     let status_el = match mark {
-        Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0)),
-        Some(TabItemStatus::Attention) => Some(el().key("attention").size(7.0, 7.0).radius(3.5).fill(p.warning).a11y_hidden()),
-        Some(TabItemStatus::Unread) if !active => Some(el().key("unread").size(7.0, 7.0).radius(3.5).fill(p.accent).a11y_hidden()),
-        Some(TabItemStatus::Failed) if !active => Some(el().key("failed").size(7.0, 7.0).radius(3.5).fill(p.danger).a11y_hidden()),
+        Some(m @ (TabItemStatus::Busy | TabItemStatus::Attention)) => Some(super::sections::status_mark(p, m)),
+        Some(m @ (TabItemStatus::Unread | TabItemStatus::Failed)) if !active => Some(super::sections::status_mark(p, m)),
         _ => None,
     };
-    let close_uid = uid.clone();
-    let close_btn = row()
-        .key(format!("tg-close-{uid}"))
-        .role("button")
-        .label_static(t!("common.closeTab"))
-        .focusable(true)
-        .absolute(0.0, 0.0)
-        .size(20.0, 20.0)
-        .center()
-        .radius(4.0)
-        .focus_inset(p)
-        .hover(p.hover)
-        .press(p.pressed)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.close_tab(&close_uid, tx))
-        .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
-    // Status mark and close button share the same 20×20 slot (`tab-nav.css:1-8, 40-50`),
-    // both positioned at (0, 0) so the hover close button never pushes the spinner aside.
-    let mark_el = status_el.map(|m| {
-        row()
-            .key("mark")
+    let editing = crate::session_menu_view::field(s, p, &target, UI_MED);
+    let is_editing = editing.is_some();
+    let ink = if active || mark.is_some() { p.text } else { p.muted };
+    let make_title = || text(face.title.clone()).font(UI).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+    let title_el = match editing {
+        Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).child(field),
+        None if status_el.is_some() || session_view::style::hover_none() => row()
+            .key("title")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(28.0)
+            .center_y()
+            .mr(24.0)
+            .clip_fade_linear(0.0, 0.0, 16.0, 0.0)
+            .child(make_title().truncate_fade_width(0.0).mr(-24.0)),
+        None => {
+            let rest = row().key("rest").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center_y().child(make_title().truncate_fade_width(16.0 / UI.size)).group_opacity(1.0, 0.0);
+            let hov = row()
+                .key("emph")
+                .pin(Some(0.0), Some(0.0), Some(24.0), Some(0.0))
+                .center_y()
+                .clip_fade_linear(0.0, 0.0, 16.0, 0.0)
+                .child(make_title().truncate_fade_width(0.0).mr(-24.0))
+                .group_opacity(0.0, 1.0);
+            el().key("title").grow(1.0).shrink().min_w(0.0).h(28.0).child(rest).child(hov)
+        }
+    };
+    let tail = (!is_editing).then(|| {
+        let close_uid = uid.clone();
+        let close_btn = row()
+            .key(format!("tg-close-{uid}"))
+            .role("button")
+            .label_static(t!("common.closeTab"))
+            .focusable(true)
             .absolute(0.0, 0.0)
             .size(20.0, 20.0)
             .center()
-            .a11y_hidden()
-            .group_opacity(1.0, 0.0)
-            .child(m)
+            .radius(4.0)
+            .focus_inset(p)
+            .hover(p.hover)
+            .press(p.pressed)
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| s.close_tab(&close_uid, tx))
+            .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
+        // Status mark and close button share the same out-of-flow 20×20 slot pinned 4 pt from
+        // the row's end (matching `sections/row.rs`) so idle titles lose zero width.
+        let mark_el = status_el.map(|m| {
+            row()
+                .key("mark")
+                .absolute(0.0, 0.0)
+                .size(20.0, 20.0)
+                .center()
+                .a11y_hidden()
+                .group_opacity(1.0, 0.0)
+                .child(m)
+        });
+        el().key("tail")
+            .pin(None, Some(4.0), Some(4.0), None)
+            .size(20.0, 20.0)
+            .children(mark_el)
+            .child(session_view::style::hover_reveal(close_btn))
     });
-    let tail = el()
-        .key("tail")
-        .size(20.0, 20.0)
-        .children(mark_el)
-        .child(session_view::style::hover_reveal(close_btn));
 
     let press_uid = uid.clone();
     let middle_uid = uid.clone();
@@ -448,8 +460,7 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         .focus_selected(active)
         .w_full()
         .h(28.0)
-        .pl(8.0)
-        .pr(4.0)
+        .px(8.0)
         .gap(8.0)
         .center_y()
         .radius(6.0)
@@ -480,7 +491,7 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         })
         .child(el().size(16.0, 16.0).center().child(avatar))
         .child(title_el)
-        .child(tail);
+        .children(tail);
 
     if let Some((color, _)) = combine {
         let c = tint(color, p.dark);
@@ -497,6 +508,9 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         let shift = drag_st.tab_shift(&tkey);
         if shift != 0.0 {
             slot = slot.offset(0.0, shift);
+        }
+        if show_hints && shortcut.is_none() && !is_editing {
+            slot = slot.layer_opacity(0.38);
         }
     }
     crate::session_menu::on(slot, target)
@@ -543,6 +557,27 @@ fn open_group_menu(s: &mut App, key: &str, at: rune::PopupAnchor, tx: &mut Tx) {
     });
 }
 
+/// Builds a `drag::Event::Move` in the list's zoomed view-point coordinate space
+/// (`packages/app/src/shell/titlebar/tab-groups-ui.tsx`: `moveEvent.clientY - listRect.top`).
+/// `d.start_y` is element-local (`0..h`), whereas `on_layout_tx` rects and `d.window_point()`
+/// share zoomed view points; `drag::step` computes `content_y = y - list_top` and compensates
+/// `offset_y` for pre-slop and mid-drag scrolls via `press_top - list_top`.
+fn drag_move(s: &App, d: &Drag, now: f64) -> drag::Event {
+    let pt = d.window_point();
+    let (geometry, list_top) = if tg::state(s).drag.needs_geometry(d.dx, d.dy) {
+        let geom = measure_geometry(s);
+        let top = geom.as_ref().map(|g| g.list_top);
+        (geom, top)
+    } else {
+        (None, current_list_top(s))
+    };
+    drag::Event::Move { x: pt[0], y: pt[1], dx: d.dx, dy: d.dy, list_top, geometry, now }
+}
+
+fn current_list_top(s: &App) -> Option<f32> {
+    s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow().get("list").map(|r| r[1])
+}
+
 fn header_drag(s: &mut App, key: &str, d: &mut Drag, tx: &mut Tx) {
     if !tg::state(s).filter.text.trim().is_empty() {
         return;
@@ -552,13 +587,9 @@ fn header_drag(s: &mut App, key: &str, d: &mut Drag, tx: &mut Tx) {
         Phase::Down => drag::Event::Down {
             source: drag::Source::Group { group_key: key.to_owned() },
             touch: session_view::style::touch_controls(),
+            list_top: current_list_top(s),
         },
-        Phase::Move => {
-            let pending = matches!(tg::state(s).drag, drag::State::Pending { .. });
-            let (geom, top) = if pending { measure_geometry(s) } else { (None, 0.0) };
-            let grab = if pending { d.start_y - top } else { 0.0 };
-            drag::Event::Move { x: d.window_point()[0], dx: d.dx, dy: d.dy, grab, geometry: geom, now }
-        }
+        Phase::Move => drag_move(s, d, now),
         Phase::Up if d.cancelled() => drag::Event::Cancel,
         Phase::Up => drag::Event::Up,
     };
@@ -591,28 +622,21 @@ fn tab_drag(
         Phase::Down => drag::Event::Down {
             source: drag::Source::Tab { tab_key: tkey.to_owned(), group_key, manual_id },
             touch: session_view::style::touch_controls(),
+            list_top: current_list_top(s),
         },
-        Phase::Move => {
-            let pending = matches!(tg::state(s).drag, drag::State::Pending { .. });
-            let (geom, top) = if pending { measure_geometry(s) } else { (None, 0.0) };
-            let grab = if pending { d.start_y - top } else { 0.0 };
-            drag::Event::Move { x: d.window_point()[0], dx: d.dx, dy: d.dy, grab, geometry: geom, now }
-        }
+        Phase::Move => drag_move(s, d, now),
         Phase::Up if d.cancelled() => drag::Event::Cancel,
         Phase::Up => drag::Event::Up,
     };
     tg::drag_step(s, event, tx);
 }
 
-fn measure_geometry(s: &App) -> (Option<drag::Geometry>, f32) {
+fn measure_geometry(s: &App) -> Option<drag::Geometry> {
     let items = tg::metas(s);
-    let Some(groups) = tg::groups(s, &items) else { return (None, 0.0) };
+    let Some(groups) = tg::groups(s, &items) else { return None };
     let rects = s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow();
-    let list_rect = rects.get("list").copied().unwrap_or([0.0; 4]);
-    let top = groups
-        .first()
-        .and_then(|g| rects.get(&format!("section:{}", g.key)))
-        .map_or(list_rect[1], |r| r[1]);
+    let list_rect = rects.get("list").copied()?;
+    let top = list_rect[1];
     let mut blocks = Vec::new();
     let mut rows = Vec::new();
     for g in &groups {
@@ -667,14 +691,14 @@ fn measure_geometry(s: &App) -> (Option<drag::Geometry>, f32) {
         }
     }
     let next_color = tg::model::next_manual_color(&tg::state(s).doc.manual_groups);
-    let geom = drag::Geometry {
+    Some(drag::Geometry {
         list_left: list_rect[0],
+        list_top: top,
         freeform: tg::effective_mode(s) == Mode::None,
         next_color: Some(next_color),
         blocks,
         rows,
-    };
-    (Some(geom), top)
+    })
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [

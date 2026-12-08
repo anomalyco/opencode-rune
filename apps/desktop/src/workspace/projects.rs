@@ -206,31 +206,42 @@ impl ProjectsHost for App {
         crate::plugin_host::server_sources::pending_sources().is_empty()
     }
 
+    fn home_topology_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        use rune::Tracked;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            crate::servers::version(),
+            crate::servers::runtime::version(),
+            crate::servers::runtime::sidecar_stamp(),
+            crate::plugin_host::server_sources::version(),
+            crate::servers::health::version(),
+            Tracked::untracked(&self.launch).connected_stamp(),
+            matches!(Tracked::untracked(&self.source), Source::Live { .. }),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
     fn home_sync_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         use rune::Tracked;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        crate::servers::version().hash(&mut h);
-        crate::servers::runtime::version().hash(&mut h);
-        crate::servers::runtime::sidecar_stamp().hash(&mut h);
-        crate::plugin_host::server_sources::version().hash(&mut h);
-        crate::servers::health::version().hash(&mut h);
+        self.home_topology_stamp().hash(&mut h);
         opencode_i18n::I18N.locale().hash(&mut h);
-        match Tracked::untracked(&self.source) {
-            Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),
-            Source::Fixture => (false, "").hash(&mut h),
+        if let Source::Live { server, .. } = Tracked::untracked(&self.source) {
+            server.base.as_str().hash(&mut h);
         }
         (
             (Tracked::id(&self.projects), Tracked::version(&self.projects)),
             (Tracked::id(&self.sessions), Tracked::version(&self.sessions)),
             (Tracked::id(&self.recent_page), Tracked::version(&self.recent_page)),
-            Tracked::untracked(&self.project_state).home_sync_stamp(),
-            Tracked::untracked(&self.launch).connected_stamp(),
+            self.project_state.home_sync_stamp(),
             (
                 self.kernel.slots.cell_id(&crate::new_worktree::NEW_WORKTREE),
                 self.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
             ),
-            Tracked::untracked(&self.checkout).home_data_stamp(),
+            self.checkout.home_data_stamp(),
         )
             .hash(&mut h);
         h.finish()
@@ -323,6 +334,7 @@ impl ProjectsHost for App {
         self.kernel.slots.get_mut(&crate::session_menu::MENUS).on = None;
         crate::subagents::shells::set_open(self, false);
         *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+        self.composer.focused = false;
         restore_composer
     }
 
@@ -420,8 +432,56 @@ impl App {
         other_projects(self)
     }
 
+    pub fn is_project_closed(&self, id: &str) -> bool {
+        is_project_closed(self, id)
+    }
+
     pub fn hide_project(&mut self, id: &str, tx: &mut Tx) {
+        let removed_dir = self.project(id).map(|p| p.directory.clone());
+        let server = crate::plugin_host::services::session::server_id(crate::servers::runtime::active(self));
         hide_project(self, id, tx);
+        rune::Tracked::touch(&self.projects);
+        if let Some(dir) = removed_dir {
+            crate::plugin_host::workspace_removed(&server, &dir);
+        }
+    }
+
+    /// Closes every open tab belonging to project `id` on `server` and hides the project from this
+    /// client until it is used again (`closeProject`, `project-sessions.ts`, `opencode#69108`).
+    pub fn close_project(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let Some(proj_dir) = crate::servers::runtime::with_server(self, server, |s| s.project(id).map(|p| p.directory.clone())).flatten() else {
+            return;
+        };
+        let target_key = opencode_servers::home::same_directory_key(&proj_dir);
+        let matching_uids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.server == *server)
+            .filter(|t| {
+                let face = crate::view::tab_strip::face(self, t);
+                face.project.is_some_and(|p| p.id == id || opencode_servers::home::same_directory_key(&p.directory) == target_key)
+                    || opencode_servers::home::same_directory_key(&t.directory) == target_key
+            })
+            .map(|t| t.uid())
+            .collect();
+        for uid in matching_uids {
+            self.close_tab(&uid, tx);
+        }
+        crate::servers::runtime::with_server(self, server, |s| s.hide_project(id, tx));
+    }
+
+    /// Opens Settings directly to project `id` on `server` (`opencode#69108`).
+    pub fn open_project_settings(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let Some(dir) = crate::servers::runtime::with_server(self, server, |s| s.project(id).map(|p| p.directory.clone())).flatten() else {
+            return;
+        };
+        if *server != *crate::servers::runtime::active(self) {
+            crate::servers::runtime::switch(self, server);
+        }
+        self.open_settings_page(
+            crate::settings::pages::Page::Project(dir, crate::settings::pages::project::Tab::General),
+            tx,
+        );
     }
 
     pub fn toggle_home_project(&mut self, id: &str, tx: &mut Tx) {

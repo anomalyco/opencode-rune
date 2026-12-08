@@ -1,6 +1,6 @@
 //! Toast notifications at the window's bottom-right, matching OpenCode Desktop's `Toast.Region`
-//! (`packages/ui/src/feedback/toast/toast.tsx`, `toast.css`), with instant entrance and exit
-//! (`docs/kit-design.md`).
+//! (`packages/ui/src/feedback/toast/toast.tsx`, `toast.css`), with an upward entrance and a
+//! downward fade on expiry or explicit close-button dismissal. Rune respects Reduce Motion.
 //!
 //! Toasts stack as Sonner stacks them (`rune_kit::ToastStack`): the newest in front, up to two
 //! more peeking behind it; hovering the stack spreads them out, and while hovered or while the
@@ -23,8 +23,8 @@ mod state;
 mod view;
 
 pub use state::{
-    dismiss, dismiss_id, fail, fail_details, from_server, hotkey, key, noted, plain, poll, say,
-    show, succeed, uploads_shown, visibility, waiting, write_title,
+    dismiss, dismiss_id, fail, fail_details, from_server, hotkey, key, noted, plain, poll, retitle,
+    say, show, succeed, uploads_shown, visibility, waiting, write_title,
 };
 pub use view::{neutral_lift, view};
 

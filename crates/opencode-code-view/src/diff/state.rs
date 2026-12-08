@@ -98,7 +98,7 @@ pub struct DiffDocState {
     pub(crate) lines: LineSelection<DiffLine>,
     pub(crate) copy_side: Side,
     pub(crate) chunks: RefCell<ChunkMap<(u32, Side, u32)>>,
-    pub(crate) side_lines: Vec<Vec<[Vec<u32>; 2]>>,
+    pub(crate) side_lines: Vec<Vec<[Box<[u32]>; 2]>>,
     pub(crate) gaps: Vec<Vec<GapSpan>>,
     pub(crate) digits: Vec<u32>,
     pub(crate) columns: u32,
@@ -111,6 +111,7 @@ pub struct DiffDocState {
     pub(crate) keys_rev: u64,
     pub(crate) visible_rows: Range<usize>,
     pub(crate) view_w: Cell<f32>,
+    pub(crate) scroll: crate::ScrollMetrics,
     /// The rows' laid-out heights by key: a drag down the numbers walks them.
     pub(crate) heights: RowHeights,
     pub(crate) visible: usize,
@@ -168,7 +169,7 @@ impl DiffDocState {
             rev: 0,
             keys_rev: 0,
             visible_rows: 0..0,
-            view_w: Cell::new(0.0),
+            view_w: Cell::new(0.0), scroll: Default::default(),
             heights: RowHeights::default(),
             visible: 0,
             reported: None,
@@ -227,7 +228,7 @@ impl DiffDocState {
             rev: 0,
             keys_rev: 0,
             visible_rows: 0..0,
-            view_w: Cell::new(0.0),
+            view_w: Cell::new(0.0), scroll: Default::default(),
             heights: RowHeights::default(),
             visible: 0,
             reported: None,
@@ -293,16 +294,15 @@ impl DiffDocState {
                 f.hunks
                     .iter()
                     .map(|h| {
-                        let on = |side: Side| {
-                            (0..h.lines.len() as u32)
-                                .filter(|&i| h.lines[i as usize].number(side).is_some())
-                                .collect()
-                        };
+                        let on = |side: Side| (0..h.lines.len() as u32).filter(|&i| h.lines[i as usize].number(side).is_some()).collect::<Box<[_]>>();
                         [on(Side::Old), on(Side::New)]
                     })
                     .collect()
             })
             .collect();
+        if !self.full_texts.is_empty() {
+            self.full_texts.retain(|p, _| files.iter().any(|f| f.path() == p));
+        }
         // A folded full-context diff carries its whole new text, so its unchanged ranges expand
         // without a fetch, and a stale text from an earlier load gives way to it.
         for f in &files {
@@ -310,6 +310,7 @@ impl DiffDocState {
                 self.full_texts.insert(f.path().to_owned(), SourceLines::new(text));
             }
         }
+        crate::shrink_map_slack(&mut self.full_texts, 4);
         self.sole_sides = files.iter().map(FileDiff::sole_side).collect();
         self.files = files;
         self.only = active_path.and_then(|p| self.file_index(p));
@@ -323,7 +324,7 @@ impl DiffDocState {
             self.step_file_folds(None, event);
         }
         self.set_selection(None);
-        self.chunks.borrow_mut().clear();
+        crate::clear_shrink_map(&mut self.chunks.borrow_mut(), 16);
         self.heights.clear();
         self.visible = self.only.unwrap_or(0);
         self.reported = None;
@@ -415,7 +416,7 @@ impl DiffDocState {
         let src = SourceLines::new(text);
         self.full_texts.insert(path.to_owned(), src);
         self.recompute_metrics();
-        self.chunks.borrow_mut().clear();
+        crate::clear_shrink_map(&mut self.chunks.borrow_mut(), 16);
         let of_path: Vec<usize> = (0..self.files.len()).filter(|&f| self.files[f].path() == path).collect();
         for f in of_path {
             self.step_file_folds(Some(f), FoldEvent::TextArrived);
@@ -444,6 +445,14 @@ impl DiffDocState {
 
     pub fn files(&self) -> &[FileDiff] {
         &self.files
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn keys_rev(&self) -> u64 {
+        self.keys_rev
     }
 
     /// The rows' height one under another, unwrapped: a diff shown whole inside another scroll.
@@ -555,21 +564,21 @@ impl DiffDocState {
         self.columns
     }
 
-    pub fn set_viewport(&self, r: [f32; 4]) {
-        self.view_w.set(r[2]);
-    }
-
-    pub fn view_width(&self) -> f32 {
-        self.view_w.get()
-    }
+    pub fn set_viewport(&self, r: [f32; 4]) { let w = if r[2].is_finite() && r[2] > 0.0 { r[2] } else { 0.0 }; self.view_w.set(w); self.scroll.seed_view_w(w); }
+    pub fn view_width(&self) -> f32 { let sw = self.scroll.view_w(); if sw > 0.0 { sw } else { self.view_w.get() } }
+    /// Preserves measured scroll metrics (and shared `live_view_w` handle) across an in-place swap.
+    pub fn carry_scroll_from(&mut self, prev: &Self) { self.view_w.set(prev.view_width()); self.scroll = prev.scroll.clone(); }
+    pub(crate) fn bump_rev(&mut self) { self.rev = self.rev.wrapping_add(1); }
 
     pub(crate) fn set_visible_rows(&mut self, rows: Range<usize>) -> (Option<usize>, bool) {
         let before_sticky = self.sticky();
-        self.visible_rows = rows;
+        let len = self.rows.len();
+        self.visible_rows = rows.start.min(len)..rows.end.min(len);
         if let Some(n) = self.nav
             && self.visible_rows.contains(&(n as usize))
+            && let Some(&r) = self.rows.get(n as usize)
         {
-            self.visible = self.rows[n as usize].file();
+            self.visible = r.file();
         } else {
             self.nav = None;
             if let Some(&r) = self.rows.get(self.visible_rows.start) {
@@ -605,8 +614,11 @@ impl DiffDocState {
             return None;
         }
         let f = self.visible;
+        if self.collapsed(f) || self.only.is_some_and(|o| o != f) {
+            return None;
+        }
         let header = *self.file_rows.get(f)? as usize;
-        (self.visible_rows.start > header).then_some(f)
+        (self.visible_rows.start > header && self.visible_rows.start < self.rows.len()).then_some(f)
     }
 
     /// Row `r`'s height: as laid out, else its kind's (a wrapped line, or one with comments
@@ -647,11 +659,7 @@ impl DiffDocState {
         let first_n = c * CHUNK_LINES + 1;
         let last_n = (c + 1) * CHUNK_LINES;
         let built = HighlightChunk::lines(Some(lang), first_n, last_n, |m| self.side_line(f, side, m).unwrap_or(""));
-        let mut cache = self.chunks.borrow_mut();
-        if cache.len() > 512 {
-            cache.clear();
-        }
-        cache.insert(key, built.clone());
+        crate::insert_chunk(&mut self.chunks.borrow_mut(), key, built.clone(), |&(kf, _, kc)| kf == f as u32 && kc.abs_diff(c) <= crate::KEEP_CHUNK_RADIUS);
         Some(built)
     }
 
@@ -746,7 +754,12 @@ impl DiffDocState {
                 }
             }
         }
+        crate::shrink_vec_slack(&mut rows, 32);
+        crate::shrink_vec_slack(&mut self.file_rows, 16); crate::shrink_vec_slack(&mut self.hunk_rows, 16);
+        crate::shrink_map_slack(&mut self.row_of, 32);
+        let len = rows.len();
         self.rows = rows;
+        self.visible_rows = self.visible_rows.start.min(len)..self.visible_rows.end.min(len);
         self.refind();
     }
 

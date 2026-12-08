@@ -1,11 +1,14 @@
 //! Non-generic frame polling, background read landing, and keyboard dispatch for the Files panel.
 
-use std::collections::BTreeSet;
-
 use opencode_ui::keymap::Bind;
+use rune::time::Instant;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::{FilesHost, FilesKeyMatch, code_paths, content, image, links, markdown, ops, trace, video, watch};
+use crate::{
+    FilesHost, FilesKeyMatch, TreeLoad, TreeLoadEffect, TreeLoadEvent, TreeRefresh,
+    TreeRefreshEffect, TreeRefreshEvent, cache_budget, code_paths, content, image, links, markdown,
+    ops, path_index, trace, video, watch,
+};
 
 /// Landing a positive path check changes a visible reply's plain code to a link.
 pub fn poll_reply_links(host: &dyn FilesHost, tx: &mut Tx) -> bool {
@@ -20,65 +23,27 @@ pub fn poll_reply_links(host: &dyn FilesHost, tx: &mut Tx) -> bool {
 /// Lands the folder listings, file loads and finds the panel asked for.
 pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     let mut changed = false;
-    if host.files().sessions.values().any(|ws| ws.paths.is_building()) {
-        for ws in host.files_mut().sessions.values_mut() {
-            changed |= ws.paths.poll();
-        }
+    if host.files().any_paths_building() {
+        changed |= host.files_mut().poll_paths();
     }
-    if let Some((session_id, rel_dir, entries)) = host.files().dir_fetch.take() {
-        tx.instant();
-        let pane = host.files_mut();
-        let waker = pane.waker.clone();
-        let ws = pane.sessions.entry(session_id).or_default();
-        ws.listed_dirs.insert(rel_dir);
-        let mut added = false;
-        for (path, is_dir) in entries {
-            if is_dir {
-                ws.known_dirs.insert(path);
-            } else {
-                added |= ws.known_files.insert(path);
-            }
-        }
-        if added {
-            ws.reindex(waker.as_ref());
-        }
-        ws.tree_load.step(crate::TreeLoadEvent::Loaded);
-        ws.rebuild_tree();
-        changed = true;
+    while let Ok(batch) = host.files().dir_results.1.try_recv() {
+        changed |= path_index::apply_dir_batch(host, batch, tx);
     }
-    // A folder listed again after one of its open files went: what's gone leaves the tree.
-    while let Ok((session_id, rel_dir, entries)) = host.files().relists.1.try_recv() {
-        tx.instant();
-        let pane = host.files_mut();
-        let waker = pane.waker.clone();
-        let Some(ws) = pane.sessions.get_mut(&session_id) else { continue };
-        let parent = |p: &str| p.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        let listed: BTreeSet<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
-        let before = ws.known_files.len();
-        ws.known_files.retain(|f| parent(f) != rel_dir || listed.contains(f.as_str()));
-        ws.known_dirs.retain(|d| parent(d) != rel_dir || listed.contains(d.as_str()));
-        let mut moved = ws.known_files.len() != before;
-        for (path, is_dir) in entries {
-            if is_dir {
-                ws.known_dirs.insert(path);
-            } else {
-                moved |= ws.known_files.insert(path);
-            }
-        }
-        if moved {
-            ws.reindex(waker.as_ref());
-        }
-        ws.rebuild_tree();
-        changed = true;
-    }
+    poll_tree_timers(host, tx);
+    let mut should_trim_images = false;
+    let mut should_trim_caches = false;
     while let Some(landed) = host.files().reads.take() {
-        changed |= land_read(host, landed, tx);
+        let was_img = matches!(landed.body, content::Body::Image { .. } | content::Body::Svg { image: Some(_), .. });
+        if land_read(host, landed, tx) {
+            changed = true;
+            should_trim_images |= was_img;
+            should_trim_caches = true;
+        }
     }
     if let Some((session_id, query, found)) = host.files().find_fetch.take()
         && let Some(ws) = host.files_mut().sessions.get_mut(&session_id)
         && ws.search.answered(&query, found)
     {
-        tx.instant();
         changed = true;
     }
     // A picture's size is known once it decodes: its stage lays out again.
@@ -86,29 +51,158 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         for ws in host.files_mut().sessions.values_mut() {
             changed |= ws.images.values_mut().fold(false, |any, i| i.landed() | any);
         }
+        should_trim_images = true;
     }
     changed |= video::poll(host, tx);
     // A session that comes on screen reads what changed while it was off.
-    let session = host.active_session_id().map(str::to_owned);
-    if session != host.files().shown_session {
-        host.files_mut().shown_session = session.clone();
+    if host.active_session_id() != host.files().shown_session.as_deref() {
+        let session = host.active_session_id().map(str::to_owned);
+        let pane = host.files_mut();
+        pane.shown_session = session.clone();
+        pane.mounted_image_pins.clear();
+        for (sid, ws) in pane.sessions.iter_mut() {
+            if session.as_deref() != Some(sid.as_str()) && ws.diagram.has_any() {
+                ws.diagram.clear_all();
+                ws.diagram_find = Default::default();
+            }
+        }
         if let Some(sid) = session {
+            ops::prune_closed_tabs(host, &sid, None);
             watch::shown(host, &sid);
         }
+        should_trim_images = true;
+        should_trim_caches = true;
     }
-    // A file tab that comes to show arms its watch again (Desktop's tab `focus` syncs it).
-    let shown = host.active_file_tab().and_then(|(sid, path)| Some((sid, path?)));
-    // It counts as shown once its watch could be asked (its session's folder may come later).
-    if shown != host.files().shown {
-        let armed = shown
-            .as_ref()
-            .is_none_or(|(sid, path)| watch::watch(host, sid, path) || !host.is_live());
+    // When the Files tree becomes visible again (panel opened, switched back, sidebar opened,
+    // narrow tree opened, or session changed), retry failed loads or run a throttled refresh.
+    // While `side_open()` is true the window is wide (`!narrow`), so `files_tree_shown_session`
+    // depends solely on `active_file_tab` (plus `panel_sidebar.is_opened` for concrete files).
+    // `ops::on_tree_shown` only spawns dir listings and never changes the active tab.
+    let (tree_shown, active_tab) = if host.side_open() {
+        let active_tab = host.active_file_tab();
+        let tree_shown = match &active_tab {
+            None => None,
+            Some((sid, None)) => Some(sid.clone()),
+            Some((_, Some(_))) => host.files_tree_shown_session(),
+        };
+        (tree_shown, active_tab)
+    } else {
+        (host.files_tree_shown_session(), host.active_file_tab())
+    };
+    if tree_shown != host.files().shown_tree {
+        let armed = tree_shown.as_ref().is_none_or(|sid| {
+            if host.live_server().is_some() {
+                host.session_directory(sid).is_some_and(|d| !d.is_empty())
+            } else {
+                host.fixture_root().is_some_and(|v| !v.is_null())
+            }
+        });
         if armed {
-            host.files_mut().shown = shown;
+            host.files_mut().shown_tree = tree_shown.clone();
+            if let Some(sid) = tree_shown {
+                ops::on_tree_shown(host, &sid);
+            }
         }
     }
+    // Collapsing the side panel while a non-file tab (Review, Terminal, Browser) is active still
+    // must clear non-tab pins and evict cached background images.
+    let side_open = host.side_open();
+    if side_open != host.files().shown_side_open {
+        let pane = host.files_mut();
+        pane.shown_side_open = side_open;
+        if !side_open {
+            pane.mounted_image_pins.clear();
+        }
+        should_trim_images = true;
+        should_trim_caches = true;
+    }
+    let active_file = active_tab.and_then(|(sid, path)| Some((sid, path?)));
+    // Settle `shown` unconditionally on the first tick after `active_file` changes (separate from
+    // `shown_watched`) so unwatched outside/skill/machine paths and unloaded dirs never spin.
+    if active_file != host.files().shown {
+        let prev_shown = host.files().shown.clone();
+        host.files_mut().shown = active_file.clone();
+        if let Some((prev_sid, _)) = prev_shown {
+            let keep = active_file
+                .as_ref()
+                .filter(|(s, _)| *s == prev_sid)
+                .map(|(_, p)| p.as_str());
+            ops::prune_closed_tabs(host, &prev_sid, keep);
+        }
+        if let Some((sid, path)) = active_file.as_ref() {
+            if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
+                && let Some(ws) = host.files_mut().sessions.get_mut(sid)
+            {
+                ws.tab_opened.insert(path.clone());
+            }
+            changed |= cache_budget::touch_or_restore_doc(host, sid, path);
+            changed |= touch_or_restore_image(host, sid, path);
+        }
+        should_trim_images = true;
+        should_trim_caches = true;
+    }
+    // A workspace file tab that comes to show arms its watch once its folder is known.
+    if active_file != host.files().shown_watched {
+        let settled = match active_file.as_ref() {
+            None => true,
+            Some((_, path)) if !host.is_live() || crate::data::is_outside(path) => true,
+            Some((sid, path)) => {
+                host.session_directory(sid).is_some_and(|d| !d.is_empty())
+                    && watch::watch(host, sid, path)
+            }
+        };
+        if settled {
+            host.files_mut().shown_watched = active_file.clone();
+        }
+    }
+    let track_visible = host.files().has_tracked_files();
+    let visible_files = if track_visible { host.visible_file_tabs() } else { Vec::new() };
+    if track_visible && visible_files != host.files().shown_visible {
+        {
+            let pane = host.files_mut();
+            pane.shown_visible = visible_files.clone();
+            // Drop stale fallback pins for any path that is a tab-opened file or now invisible.
+            pane.mounted_image_pins.retain(|(s, p)| {
+                side_open && pane.sessions.get(s).is_some_and(|ws| !ws.tab_opened.contains(p))
+            });
+        }
+        for (sid, path) in &visible_files {
+            if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
+                && let Some(ws) = host.files_mut().sessions.get_mut(sid)
+            {
+                ws.tab_opened.insert(path.clone());
+            }
+            changed |= cache_budget::touch_or_restore_doc(host, sid, path);
+            changed |= touch_or_restore_image(host, sid, path);
+        }
+        should_trim_images = true;
+        should_trim_caches = true;
+    }
+    if !host.files().pending_mounted_images.borrow().is_empty() {
+        let reqs: Vec<(String, String)> = host.files().pending_mounted_images.borrow_mut().drain(..).collect();
+        for (sid, path) in reqs {
+            if host.session_directory(&sid).is_none_or(str::is_empty) {
+                continue;
+            }
+            let is_vis = visible_files.iter().any(|(s, p)| s == &sid && p == &path);
+            let is_tab = host.files().sessions.get(&sid).is_some_and(|w| w.tab_opened.contains(&path));
+            if !is_vis && (!side_open || is_tab) {
+                continue;
+            }
+            if !is_vis {
+                host.files_mut().pin_mounted_image(&sid, &path);
+            }
+            changed |= restore_evicted_image(host, &sid, &path);
+        }
+    }
+    if should_trim_images && host.is_live() {
+        changed |= evict_background_images(host, &visible_files);
+    }
+    if should_trim_caches {
+        changed |= cache_budget::trim_hidden_caches(host, &visible_files);
+    }
     // Sync active file's live find query if open.
-    if let Some((sid, Some(path))) = host.active_file_tab()
+    if let Some((sid, path)) = active_file
         && host
             .files()
             .sessions
@@ -125,6 +219,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
                 Some(
                     (!ws.html.contains_key(&path)
                         && !ws.tables.contains_key(&path)
+                        && !ws.evicted_previews.contains_key(&path)
                         && ws.diagram.current(doc).is_none())
                         || ws.md.get(&path).is_some_and(|v| v.mode.is_forced_source()),
                 )
@@ -169,6 +264,74 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Fires due scheduled trailing refreshes and automatic root-load retries without mutating
+/// tracked state or requesting wakes while idle.
+fn poll_tree_timers(host: &mut dyn FilesHost, tx: &mut Tx) {
+    let has_timer = host.files().sessions.values().any(|ws| {
+        matches!(ws.tree_refresh, TreeRefresh::Scheduled { .. })
+            || matches!(ws.tree_load, TreeLoad::RetryWait { .. })
+    });
+    if !has_timer {
+        return;
+    }
+    let now = Instant::now();
+    let mut due_refreshes = Vec::new();
+    let mut due_retry = None;
+    let mut shown_tree: Option<Option<String>> = None;
+    for (sid, ws) in host.files().sessions.iter() {
+        if let TreeRefresh::Scheduled { due } = ws.tree_refresh {
+            if now < due {
+                tx.wake_after(due - now);
+            } else {
+                due_refreshes.push(sid.clone());
+            }
+        }
+        if let TreeLoad::RetryWait { retry_at, .. } = ws.tree_load {
+            let shown = shown_tree.get_or_insert_with(|| host.files_tree_shown_session());
+            if shown.as_deref() == Some(sid.as_str()) {
+                if now < retry_at {
+                    tx.wake_after(retry_at - now);
+                } else {
+                    due_retry = Some(sid.clone());
+                }
+            }
+        }
+    }
+    for sid in due_refreshes {
+        let Some(srv) = host.live_server().cloned() else { break };
+        let Some(directory) = host
+            .session_directory(&sid)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let dirs = {
+            let Some(ws) = host.files_mut().sessions.get_mut(&sid) else { continue };
+            if ws.tree_refresh.step(TreeRefreshEvent::Poll(now)) != TreeRefreshEffect::Run {
+                continue;
+            }
+            ops::collect_refresh_dirs(&ws.expanded_dirs)
+        };
+        ops::spawn_dir_batch(host, srv, sid, directory, dirs, true);
+    }
+    if let Some(sid) = due_retry
+        && let Some(srv) = host.live_server().cloned()
+        && let Some(directory) = host
+            .session_directory(&sid)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+    {
+        let effect = {
+            let Some(ws) = host.files_mut().sessions.get_mut(&sid) else { return };
+            ws.tree_load.step(TreeLoadEvent::Poll(now))
+        };
+        if effect == TreeLoadEffect::FetchRoot {
+            ops::spawn_dir_batch(host, srv, sid, directory, vec![String::new()], false);
+        }
+    }
+}
+
 /// A read that came back (`content`): shown in place of what showed, keeping where the view is,
 /// unless a newer read superseded it. A refresh that fails keeps the text that shows, with no
 /// error, and reads again on the next ask (Desktop's `stale`); a failure or a missing file that
@@ -178,18 +341,21 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
     let again = match host.files_mut().reads.land(&landed) {
         content::ReadEffect::Show => None,
         content::ReadEffect::ShowThenStart { attempt } => Some(attempt),
-        _ => return false,
+        _ => {
+            opencode_code_view::drop_off_ui(landed);
+            return false;
+        }
     };
     if let Some(attempt) = again {
         ops::start_read(host, &sid, &path, attempt);
     }
     let body = landed.body;
-    let shows_content = host
-        .files()
-        .sessions
-        .get(&sid)
-        .and_then(|w| w.docs.get(&path))
-        .is_some_and(|d| d.content().has_content());
+    // An evicted *raster* only keeps a `Binary` stub doc, so a failed reload must show the error
+    // instead of hanging on the spinner; an evicted/deferred SVG keeps readable `doc.text()`.
+    let shows_content = host.files().sessions.get(&sid).is_some_and(|w| {
+        !w.evicted_images.get(&path).is_some_and(|ev| !ev.svg)
+            && w.docs.get(&path).is_some_and(|d| d.content().has_content())
+    });
     if !body.content() && (again.is_some() || (shows_content && matches!(body, content::Body::Failed(_)))) {
         if again.is_none() {
             host.files_mut().reads.outdate(&sid, &path);
@@ -206,7 +372,6 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
         );
         return false;
     }
-    tx.instant();
     let swap = rune::time::Instant::now();
     let failed_msg = match &body {
         content::Body::Failed(wire) => {
@@ -219,37 +384,50 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
     let link = {
         let pane = host.files_mut();
         let wrap = pane.wrap;
-        let (picture, body) = match body {
-            content::Body::Image(bytes) => {
-                let len = bytes.len();
-                (Some(pane.picture(bytes, false)), content::Body::Binary(len))
-            }
-            content::Body::Svg(text, bytes) => (Some(pane.picture(bytes, true)), content::Body::Text(text)),
-            other => (None, other),
+        let seq = pane.next_image_seq();
+        let dseq = pane.next_doc_seq();
+        let (picture, svg_deferred, body) = match body {
+            content::Body::Image { len, image } => (
+                image.map(|h| image::FileImage::from_handle(h, len as u64, false, seq)),
+                None,
+                content::Body::Binary(len),
+            ),
+            content::Body::Svg { text, len, image } => match image {
+                Some(h) => (
+                    Some(image::FileImage::from_handle(h, len as u64, true, seq)),
+                    None,
+                    content::Body::Text(text),
+                ),
+                None => (None, Some(len as u64), content::Body::Text(text)),
+            },
+            other => (None, None, other),
         };
         let ws = pane.sessions.entry(sid.clone()).or_default();
-        match picture {
+        match (picture, svg_deferred) {
             // A picture read again keeps its zoom and its decoded pixels while the new ones decode.
-            Some(mut p) => {
-                if let Some(old) = ws.images.remove(&path) {
-                    p.carry_from(old);
-                }
-                ws.images.insert(path.clone(), p);
-            }
-            None => {
-                ws.images.remove(&path);
-            }
+            (Some(p), _) => ws.install_image(path.clone(), p),
+            (None, Some(len)) => ws.defer_svg_image(path.clone(), len),
+            (None, None) => ws.remove_image(&path),
         }
-        ws.md.remove(&path);
+        if matches!(body, content::Body::Missing) {
+            ws.md.remove(&path);
+        } else if let Some(view) = ws.md.get_mut(&path) {
+            view.clear_find();
+        }
         if let Some(previous) = ws.tables.remove(&path) {
             ws.table_find.forget(&previous);
+            opencode_code_view::drop_off_ui(previous);
         }
         if let Some(previous) = ws.html.remove(&path) {
             ws.html_find.forget(&previous);
+            opencode_code_view::drop_off_ui(previous);
         }
+        ws.evicted_previews.remove(&path);
+        ws.evicted_docs.remove(&path);
+        ws.doc_last_used.insert(path.clone(), dseq);
         let doc = ws.docs.entry(path.clone()).or_insert_with(|| wrap.doc(&path, ""));
         match body {
-            content::Body::Text(text) | content::Body::Svg(text, _) => doc.refresh(text),
+            content::Body::Text(text) | content::Body::Svg { text, .. } => doc.refresh(text),
             content::Body::Html(text, document) => {
                 doc.refresh(text);
                 ws.html.insert(path.clone(), document);
@@ -258,8 +436,7 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
                 doc.refresh(text);
                 ws.tables.insert(path.clone(), document);
             }
-            content::Body::Binary(sz) => doc.set_binary(sz),
-            content::Body::Image(bytes) => doc.set_binary(bytes.len()),
+            content::Body::Binary(sz) | content::Body::Image { len: sz, .. } => doc.set_binary(sz),
             content::Body::Missing => doc.set_missing(),
             content::Body::Failed(_) => {
                 if let Some((what, words)) = failed_msg {
@@ -271,7 +448,9 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
             let scroll_key = format!("file-code-{sid}-{path}-scroll");
             doc.scroll_to_lines(&scroll_key, start, end, tx);
         }
-        ws.link_opens.remove(&path)
+        let link = ws.link_opens.remove(&path);
+        pane.maybe_drop_image_cache();
+        link
     };
     if let Some(link) = link {
         links::finish_file_link(host, &sid, &path, link, tx);
@@ -290,6 +469,12 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
 
 /// Keys for the open file while a Files tab shows: its find, selection and copy.
 pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if host.is_composer_focused() || !host.is_side_focused() {
+        if host.files().filter.focused {
+            host.files_mut().filter.focused = false;
+        }
+        return false;
+    }
     let Some((sid, active_path)) = host.active_file_tab() else {
         return false;
     };
@@ -338,10 +523,6 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    if host.is_composer_focused() || !host.is_side_focused() {
-        return false;
-    }
-
     if let Some(path) = active_path {
         let scroll_key = format!("file-code-{sid}-{path}-scroll");
         let rendered_find_enter = host
@@ -373,4 +554,138 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     false
+}
+
+/// Updates MRU order for a visible loaded image (skipping `files_mut()` when already newest), or
+/// restores it if evicted.
+fn touch_or_restore_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
+    let cur_seq = host.files().current_image_seq();
+    if let Some(used) = host
+        .files()
+        .sessions
+        .get(sid)
+        .and_then(|w| w.images.get(path))
+        .map(image::FileImage::last_used)
+    {
+        if used != cur_seq {
+            let pane = host.files_mut();
+            let seq = pane.next_image_seq();
+            if let Some(img) = pane.sessions.get_mut(sid).and_then(|w| w.images.get_mut(path)) {
+                img.touch(seq);
+            }
+        }
+        false
+    } else {
+        restore_evicted_image(host, sid, path)
+    }
+}
+
+/// Restores an evicted picture tab when it becomes visible again: SVGs re-rasterize directly from
+/// their loaded `CodeDocState` text (zero HTTP request); rasters reload asynchronously via `reads`.
+fn restore_evicted_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
+    let Some(svg_bytes) = host.files().sessions.get(sid).and_then(|ws| {
+        let ev = ws.evicted_images.get(path)?;
+        if ev.svg {
+            if ws.md.get(path).is_some_and(|m| m.mode.is_forced_source()) {
+                return None;
+            }
+            if let Some(doc) = ws.docs.get(path).filter(|d| d.content().is_text()) {
+                if !markdown::shows_rendered(ws, path) {
+                    return None;
+                }
+                Some(Some(std::sync::Arc::<[u8]>::from(doc.text().as_bytes())))
+            } else if ws.evicted_docs.contains(path) {
+                // Monster SVG whose source text was also evicted above `HIDDEN_DOC_BUDGET`:
+                // reload asynchronously via `reads`.
+                Some(None)
+            } else {
+                None
+            }
+        } else {
+            Some(None)
+        }
+    }) else {
+        return false;
+    };
+    if let Some(bytes) = svg_bytes {
+        let len = bytes.len() as u64;
+        let pane = host.files_mut();
+        let cache = pane.image_cache();
+        let seq = pane.next_image_seq();
+        let img = image::FileImage::from_handle(cache.load(bytes), len, true, seq);
+        if let Some(ws) = pane.sessions.get_mut(sid) {
+            ws.install_image(path.to_owned(), img);
+            return true;
+        }
+        return false;
+    }
+    if host.files().reads.running(sid, path)
+        || host.session_directory(sid).is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    ops::read_file(host, sid, path, true);
+    false
+}
+
+/// Enforces `image::BG_IMAGE_PIXEL_BUDGET` across hidden open picture tabs: drops all decoded
+/// pictures in non-active sessions and when the side panel is collapsed (protecting every visible
+/// `Side`/`Split`/`Bottom`/narrow file tab plus active non-tab plugin mounts), cancels abandoned
+/// hidden decodes, and evicts oldest landed hidden pictures in the active session above budget.
+/// Never writes `files_mut()` when within budget.
+fn evict_background_images(host: &mut dyn FilesHost, visible: &[(String, String)]) -> bool {
+    let active_sid = host.active_session_id();
+    let side_open = host.side_open();
+    let mut victims: Vec<(String, String)> = Vec::new();
+    {
+        let pane = host.files();
+        if pane.sessions.values().all(|ws| ws.images.is_empty()) {
+            return false;
+        }
+        let is_pinned = |sid: &str, path: &str| {
+            visible.iter().any(|(s, p)| s == sid && p == path)
+                || (side_open && pane.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path))
+        };
+        let mut active_bg: Vec<(String, u64, usize)> = Vec::new();
+        let mut active_bg_bytes: usize = 0;
+        for (sid, ws) in &pane.sessions {
+            let in_active = active_sid == Some(sid.as_str());
+            for (path, img) in &ws.images {
+                if img.has_error() || is_pinned(sid, path) {
+                    continue;
+                }
+                if !in_active || !side_open || img.is_pending() {
+                    victims.push((sid.clone(), path.clone()));
+                } else {
+                    let bytes = img.decoded_bytes();
+                    active_bg_bytes = active_bg_bytes.saturating_add(bytes);
+                    active_bg.push((path.clone(), img.last_used(), bytes));
+                }
+            }
+        }
+        if active_bg_bytes > image::BG_IMAGE_PIXEL_BUDGET
+            && let Some(sid) = active_sid
+        {
+            active_bg.sort_unstable_by_key(|(_, used, _)| *used);
+            for (path, _, bytes) in active_bg {
+                if active_bg_bytes <= image::BG_IMAGE_PIXEL_BUDGET {
+                    break;
+                }
+                active_bg_bytes = active_bg_bytes.saturating_sub(bytes);
+                victims.push((sid.to_owned(), path));
+            }
+        }
+    }
+    if victims.is_empty() {
+        return false;
+    }
+    let pane = host.files_mut();
+    let mut evicted = false;
+    for (sid, path) in victims {
+        if let Some(ws) = pane.sessions.get_mut(&sid) {
+            evicted |= ws.evict_image(&path);
+        }
+    }
+    pane.maybe_drop_image_cache();
+    evicted
 }

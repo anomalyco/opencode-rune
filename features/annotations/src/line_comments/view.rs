@@ -16,6 +16,7 @@
 
 use std::rc::Rc;
 
+use opencode_ui::focus::{self, FocusExt};
 use opencode_ui::popup::{Item, Menu, PopupHost, menu_button as ui_menu_button, open as ui_popup_open};
 use rune::{Color, Cursor, Drag, El, Icon, KeyEvent, Phase, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use session_view::dock::{Variant, button};
@@ -28,6 +29,8 @@ use crate::quote::comment::{self as field, FieldEvent, FieldKey};
 
 /// `line-comment-v2-textarea` and `-text`: 13 at 440 on `--line-height-compact`.
 const V2_TEXT: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+/// The v2 field's height: four 16 pt lines (`rows={4}`, `packages/ui/src/data-display/line-comment/line-comment.tsx:311`).
+const V2_FIELD_H: f32 = 4.0 * 16.0;
 /// `line-comment-text` (v1): `--font-size-base` on `--line-height-x-large`.
 const V1_TEXT: TextStyle = TextStyle::new(14.0, 440.0).lh(25.2);
 /// `line-comment-label`, `-editor-label`, `-action` and `-textarea` (v1): 13 on 19.5.
@@ -65,12 +68,7 @@ static OVERFLOW: Icon = Icon {
     body: r#"<path d="M2.5 7.5H3.5V8.5H2.5V7.5Z" stroke="currentColor"/><path d="M7.5 7.5H8.5V8.5H7.5V7.5Z" stroke="currentColor"/><path d="M12.5 7.5H13.5V8.5H12.5V7.5Z" stroke="currentColor"/>"#,
 };
 
-/// `dot-grid` (`additional-icons.ts`).
-static DOT_GRID: Icon = Icon {
-    name: "dot-grid",
-    view: 20.0,
-    body: r#"<path d="M2.08398 9.16602H3.75065V10.8327H2.08398V9.16602Z" fill="currentColor"/><path d="M10.834 9.16602H9.16732V10.8327H10.834V9.16602Z" fill="currentColor"/><path d="M16.2507 9.16602H17.9173V10.8327H16.2507V9.16602Z" fill="currentColor"/><path d="M2.08398 9.16602H3.75065V10.8327H2.08398V9.16602Z" stroke="currentColor"/><path d="M10.834 9.16602H9.16732V10.8327H10.834V9.16602Z" stroke="currentColor"/><path d="M16.2507 9.16602H17.9173V10.8327H16.2507V9.16602Z" stroke="currentColor"/>"#,
-};
+
 
 /// Standard [`LineCommentsHost::wrap_comment_menu_button`] implementation for hosts that also
 /// implement [`PopupHost`].
@@ -263,7 +261,10 @@ fn small_button<H: 'static>(p: &Pal, key: &str, label: &str, variant: Variant, l
 
 /// `LineCommentEditor`, default layout.
 fn editor_v2<H: LineCommentsHost + 'static>(s: &H, p: &Pal, spot: &Spot, draft: &Draft, submit: &str, editing: Option<&str>) -> El {
-    let input = field_input::<H>(s, p, spot, draft, V2_TEXT, opencode_i18n::t!("ui.lineComment.contextPlaceholder")).h(64.0);
+    // Scrollable four-line textarea (`packages/ui/src/data-display/line-comment/line-comment.tsx:311`,
+    // `line-comment.css:131-147`): clips and scrolls inside 64 pt so long drafts never cover the footer.
+    let field = field_input::<H>(s, p, spot, draft, V2_TEXT, opencode_i18n::t!("ui.lineComment.contextPlaceholder")).min_h(V2_FIELD_H);
+    let input = session_view::scroller::scroller("line-comment-v2-scroll").build::<H>(p, col().w_full().h(V2_FIELD_H), field);
     let can = !draft.text.text.trim().is_empty();
     let alt = draft.field.alternate;
     let can_send = s.can_send_comment();
@@ -323,6 +324,7 @@ fn card_v2_shell(host: &dyn LineCommentsHost, p: &Pal, spot: &Spot, c: &LineComm
         .radius(6.0)
         .fill(p.layer1)
         .elevate(p.raised)
+        .focus_default(p)
         .hover(p.hover)
         .hover_motion(INSTANT, INSTANT)
         .child(
@@ -356,13 +358,15 @@ fn menu_button(host: &dyn LineCommentsHost, p: &Pal, spot: &Spot, c: &LineCommen
     let b = if v1 {
         // A ghost small IconButton whose glyph `[data-slot=icon-svg] { color: var(--white) }`
         // whitens (`line-comment-styles.ts:39-41`).
-        el().key(anchor.clone()).size(24.0, 24.0).radius(6.0).center().child(icon(&DOT_GRID, 16.0).color(Color::WHITE))
+        // `ReviewCommentMenu` switched from `dot-grid` to `outline-dots` (`packages/session-ui/src/components/session-review.tsx:145`, `opencode#67967`).
+        el().key(anchor.clone()).size(24.0, 24.0).radius(6.0).center().child(icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 16.0).color(Color::WHITE))
     } else {
         el().key(anchor.clone()).size(20.0, 20.0).padding(2.0).radius(4.0).center().child(icon(&OVERFLOW, 16.0).color(p.icon_muted))
     };
     let trigger = b
         .role("button")
         .label(label)
+        .focus_default(p)
         .hover(p.hover)
         .press(p.pressed)
         .hover_motion(INSTANT, INSTANT);
@@ -394,12 +398,17 @@ fn card_v1_shell(host: &dyn LineCommentsHost, p: &Pal, spot: &Spot, c: &LineComm
     );
     col()
         .key(format!("line-comment-{}", c.id))
+        .role("button")
+        .label(c.comment.clone())
         .w_full()
         .padding(12.0)
         .gap(6.0)
         .radius(8.0)
         .fill(face)
         .box_shadow(Pal::ring_out(ring))
+        .focus_default(p)
+        .hover(p.hover)
+        .hover_motion(INSTANT, INSTANT)
         .child(
             row()
                 .key("head")
@@ -435,7 +444,16 @@ fn v1_action_shell(p: &Pal, border: Color, key: &str, label: &str, primary: bool
         .fill(fill)
         .box_shadow(Pal::ring_in(edge))
         .child(text(label.to_owned()).font(V1_ACTION).color(fg));
-    if live { b } else { b.opacity(0.5) }
+    if live {
+        let (hover_fill, press_fill) = if primary {
+            (p.v2.contrast_hover, p.v2.contrast_pressed)
+        } else {
+            (p.hover, p.pressed)
+        };
+        b.focus_default(p).hover(hover_fill).press(press_fill).hover_motion(INSTANT, INSTANT)
+    } else {
+        b.opacity(0.5).disabled(true).focusable(false)
+    }
 }
 
 /// The inline `LineCommentEditor`: a bordered field on `surface-base`, ringed in the focus blue
@@ -455,6 +473,12 @@ fn editor_v1<H: LineCommentsHost + 'static>(
     let field_bg = if p.dark { hex("#1c1c1c") } else { hex("#f8f8f8") };
     let border = if p.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.1) };
     let height = draft.height.unwrap_or(V1_FIELD_H);
+    // Scrollable textarea inside `field-box` (`packages/session-ui/src/components/line-comment.tsx:287`,
+    // `line-comment-styles.ts:154-166`): clips and scrolls within the resizable box above the actions row.
+    let inner_h = (height - 16.0).max(0.0);
+    let field = field_input::<H>(s, p, spot, draft, V1_FIELD, opencode_i18n::t!("ui.lineComment.placeholder")).min_h(inner_h);
+    let scroll = session_view::scroller::scroller("line-comment-v1-scroll")
+        .build::<H>(p, col().w_full().grow(1.0).shrink().min_h(0.0), field);
     let mut input = col()
         .key("field-box")
         .w_full()
@@ -462,13 +486,15 @@ fn editor_v1<H: LineCommentsHost + 'static>(
         .padding(8.0)
         .radius(6.0)
         .fill(field_bg)
-        // Focused, the border turns `border-focus` with a 1 px outline of it just outside: an
-        // outline, not a shadow, still marks focus in a contrast theme (opencode#65100).
-        .box_shadow(rune::Shadow { spread: 1.0, color: if focused { p.v2.border_focus } else { border }, inset: true, ..rune::Shadow::default() })
-        .child(field_input::<H>(s, p, spot, draft, V1_FIELD, opencode_i18n::t!("ui.lineComment.placeholder")).h_full())
+        // Focused, the border turns `focus::color(p)` with a forced-color-aware outer focus ring.
+        .box_shadow(rune::Shadow { spread: 1.0, color: if focused { focus::color(p) } else { border }, inset: true, ..rune::Shadow::default() })
+        .child(scroll)
         .child(grip::<H>(p, spot, height));
     if focused {
-        input = input.outline(1.0, 0.0, p.v2.border_focus);
+        input = match opencode_ui::palette::kit(p).forced {
+            Some(highlight) => input.outline(focus::WIDTH, focus::OFFSET, highlight),
+            None => input.box_shadow(Pal::ring_out(focus::color(p))),
+        };
     }
     let can = !draft.text.text.trim().is_empty();
     let alt = draft.field.alternate;

@@ -64,7 +64,8 @@ impl RewindHost for App {
     }
 
     fn resolve_skill_id(&self, name_or_id: &str) -> Option<&str> {
-        self.kernel.slots.get(&crate::mentions::MENTIONS).skills.iter().find(|sk| sk.id == name_or_id || sk.name == name_or_id).map(|sk| sk.id.as_str())
+        let server = crate::servers::runtime::active(self);
+        self.kernel.slots.get(&crate::mentions::MENTIONS).skills(server).iter().find(|sk| sk.id == name_or_id || sk.name == name_or_id).map(|sk| sk.id.as_str())
     }
 
     fn stop_running_family(&mut self, session: &str) -> Vec<String> {
@@ -131,9 +132,26 @@ impl RewindHost for App {
     }
 
     fn open_message_popup(&mut self, menu: Menu, anchor: String, session: String, message_id: String, tx: &mut Tx) {
-        crate::popup::open(self, menu, anchor, tx, move |s: &mut App, picked, tx| {
+        let menu = crate::popup::context::append_plugin_message_items(self, &session, &message_id, menu);
+        let has_slot = crate::plugin_host::has_slot(self, opencode_plugin_spec::SlotName::SessionMessageMenu);
+        if has_slot {
+            crate::popup::context::snapshot_message_menu(self, &session, &message_id);
+        }
+        let on_pick = move |s: &mut App, picked: Option<&str>, tx: &mut Tx| {
+            crate::popup::context::clear_message_menu_snapshot(s);
+            if let Some(id) = picked
+                && crate::popup::context::run_plugin_message_item(s, &session, &message_id, id, tx)
+            {
+                close_message_menu(s);
+                return;
+            }
             on_message_menu_picked(s, &session, &message_id, picked, tx);
-        });
+        };
+        if has_slot {
+            crate::popup::open_drawn(self, menu, anchor, tx, on_pick);
+        } else {
+            crate::popup::open(self, menu, anchor, tx, on_pick);
+        }
     }
 
     fn queue_pending(&mut self, session: &str, message_id: &str) {
@@ -152,6 +170,9 @@ impl RewindHost for App {
 impl App {
     /// Captures `session`'s current composer draft, attachments and quotes.
     pub fn capture_draft(&self, session: &str) -> SavedDraft {
+        if let Some((stash, _, _)) = self.active_queue_edit_stash(session) {
+            return SavedDraft { entry: Entry { text: stash.entry.text, pills: stash.entry.pills }, caret: stash.caret, files: stash.files, paths: stash.paths, quotes: stash.quotes };
+        }
         if self.composer_holds(session) {
             return SavedDraft {
                 entry: Entry::of(&self.composer),

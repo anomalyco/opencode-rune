@@ -16,6 +16,8 @@ pub mod scenes;
 #[cfg(feature = "stories")]
 pub mod shell;
 #[cfg(feature = "stories")]
+pub mod prototypes;
+#[cfg(feature = "stories")]
 pub mod timeline;
 pub mod usage;
 
@@ -132,7 +134,7 @@ const SUBAGENT_KEYS: &[Trigger] = &[replay(subagent_open), Trigger { key: 's', l
 const IMAGE_KEYS: &[Trigger] = &[
     replay(images_open),
     Trigger { key: 'o', label: "Open the first image", run: view_image },
-    Trigger { key: 'z', label: "Zoom in", run: |s, tx| s.composer_ext.attach.zoom.zoom_in(tx) },
+    Trigger { key: 'z', label: "Zoom in", run: |s, tx| s.composer_ext.attach.store.zoom.zoom_in(tx) },
     Trigger { key: 'e', label: "Escape", run: |_, tx| tx.press(rune::Key::Escape) },
 ];
 const JUMP_KEYS: &[Trigger] = &[
@@ -287,6 +289,7 @@ fn fresh(real: &App) -> App {
     w.settings.theme = real.settings.theme.clone();
     (w.settings.ui_font, w.settings.code_font) = (real.settings.ui_font, real.settings.code_font);
     w.settings.text_renderer = real.settings.text_renderer;
+    w.settings.readability = real.settings.readability;
     *w.clock = *real.clock;
     // Relative times read as the fixture has them, however long the app has run.
     *w.fixture_run.base_ms -= (*real.clock * 1000.0) as i64;
@@ -457,9 +460,10 @@ fn arrival_open(s: &mut App, tx: &mut Play<App>) {
 }
 
 fn arrive(s: &mut App, tx: &mut Play<App>) {
-    *s.queue.sends += 1;
+    let sends = s.kernel.slots.get_mut(&crate::app::FIXTURE_SENDS);
+    *sends += 1;
+    let n = *sends as usize;
     let text = ["Sent from my phone: does this cover the laptop waking on battery too?", "And on a flaky hotel network?", "One more: what about a VPN dropping?"];
-    let n = *s.queue.sends as usize;
     emit(s, "session.prompted", json!({ "messageID": format!("{ARRIVED}{n}"), "text": text[(n - 1) % text.len()] }), tx);
 }
 
@@ -625,7 +629,7 @@ fn pictures() -> &'static [Attachment] {
 
 /// A reply's markdown picture reads from the storybook, never a server or the web.
 pub(crate) fn serve_pictures(w: &App) {
-    w.composer_ext.attach.markdown.set_fetch(
+    w.composer_ext.attach.store.markdown.set_fetch(
         Arc::new(|_: &str, path: &str| if path == REPLY_PICTURE { Ok(reply_picture().to_vec()) } else { Err("not in the storybook".into()) }),
         Arc::new(|_: &str| Err("offline".into())),
     );
@@ -634,7 +638,7 @@ pub(crate) fn serve_pictures(w: &App) {
 /// A finished reply that shows the storybook's picture inline, at the end of the open session.
 pub(crate) fn add_picture_reply(s: &mut App) {
     let text = format!("Fixed: the first heartbeat after a wake now waits for the socket. Here it is after the fix:\n\n![The sidebar after the fix](/story/{REPLY_PICTURE})\n");
-    let reply = opencode_kit::model::Assistant { id: format!("{ARRIVED}imgreply"), completed: Some(1), parts: vec![opencode_kit::model::Part::Text { text }], ..Default::default() };
+    let reply = opencode_kit::model::Assistant { id: format!("{ARRIVED}imgreply"), completed: Some(1), parts: vec![opencode_kit::model::Part::Text { text }].into(), ..Default::default() };
     let session = sid(s);
     if let Some(t) = s.transcripts.get_mut(&session) { t.messages.push(Message::Assistant(reply)); }
 }
@@ -675,7 +679,7 @@ fn images_open(s: &mut App, tx: &mut Play<App>) {
         tx.animated();
     });
     tx.after(1.6, view_image);
-    tx.after(2.6, |s, tx| s.composer_ext.attach.zoom.zoom_in(tx));
+    tx.after(2.6, |s, tx| s.composer_ext.attach.store.zoom.zoom_in(tx));
     tx.after(3.6, |_, tx| tx.press(rune::Key::Escape));
     tx.after(3.8, |_, tx| tx.press(rune::Key::Escape));
 }

@@ -14,6 +14,7 @@
 pub mod copies;
 pub mod doc;
 pub mod draft_doc;
+mod draft_stamp;
 pub mod host;
 pub mod parked;
 pub mod persist;
@@ -43,16 +44,16 @@ pub use parked::{
     ContextFile, Parked, composer_holds, composer_parked, draft_has_content, draft_parked, drop_shown_draft,
     land_upload, park_draft, park_shown_draft,
 };
-pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore};
+pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced, poll_restore_now};
 pub use places::{Kept as KeptPlaces, land_place, poll_places, restore_places};
 pub use preview::{Previews, encode as encode_preview, poll_preview, preview_place, stamp as preview_stamp};
 pub use state::{
-    Hydration, InboxUi, OrganizeState, Restore, RestoreRoute, RestoreTab, StorageNotice, WorkingPlacement, draft_key, organize_json,
-    parse_organize,
+    Hydration, InboxUi, OrganizeState, Restore, RestoreRoute, RestoreTab, RestoreVersions, StorageNotice, WorkingPlacement, draft_key,
+    organize_json, parse_organize,
 };
 pub use undo::{Kept as KeptUndo, poll_undo, undo_document};
 
-use persist::{closed_json, note_written, restore_stamp};
+use persist::{closed_json, hot_side_hash, note_written, restore_stamp};
 use state::Written;
 
 /// The app-wide keys Desktop keeps the sidebar's and the inbox's state in.
@@ -118,6 +119,7 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
     let recent_v = host.storage_json(GLOBAL, "sidebar.recent").unwrap_or(Value::Null);
     let layout_v = host.storage_json(GLOBAL, "layout").unwrap_or(Value::Null);
     host.restore_mut().inbox = InboxUi::from_json(&inbox_v);
+    host.restore_mut().inbox_server_cutoffs = state::parse_inbox_server_cutoffs(&inbox_v);
     host.apply_organize(parse_organize(&organize_v));
     host.restore_sidebar_view(&view_v);
     host.restore_sidebar_recent(&recent_v);
@@ -179,7 +181,10 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
     if let Some(open) = sidebar["opened"].as_bool() {
         host.set_sidebar_open(open);
     }
-    if let Some(w) = sidebar["width"].as_f64() {
+    // The vertical tabs sidebar's width lives in `layout.tabsSidebarWidth`, kept apart from
+    // legacy `layout.sidebar.width` so stale values from the old sidebar are not reused
+    // (`packages/app/src/shell/state/layout.tsx`, `opencode#68275`).
+    if let Some(w) = layout_v["tabsSidebarWidth"].as_f64().filter(|w| w.is_finite()) {
         host.set_sidebar_width((w as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX));
     }
     host.restore_side_json(doc.side.as_ref().unwrap_or(&Value::Null));
@@ -195,12 +200,19 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
     if let Some(side) = &doc.side {
         host.restore_mut().written.keys.insert("side", side.clone());
     }
-    let stamp = restore_stamp(host);
-    host.restore_mut().stamp = Some(stamp);
+    let initial_hot = hot_side_hash(&host.tabs(), &host.route());
+    if let Some(versions) = host.restore_versions() {
+        let r = host.restore();
+        r.versions.set(Some(versions));
+        r.hot_side_hash.set(Some(initial_hot));
+    } else {
+        let stamp = restore_stamp(host);
+        host.restore_mut().stamp = Some(stamp);
+    }
     if skipped_session {
         let r = host.restore_mut();
         r.written.keys.remove("lastActiveUrl");
-        r.stamp = None;
+        r.invalidate_stamp();
     }
     if host.storage_is_ready() {
         hydrate_restore(host);
@@ -304,7 +316,7 @@ pub fn hydrate_restore(host: &mut dyn RestoreHost) -> bool {
         r.written.keys.insert("rune.closedDrafts", closed_drafts);
         r.written.keys.insert("side.rest", raw["side.rest"].clone());
         // The next poll compares every row with what's stored (writes only what differs).
-        r.stamp = None;
+        r.invalidate_stamp();
     }
     let (ready, pending) = doc::window_drafts(host);
     take_drafts(host, &ready);
@@ -356,7 +368,10 @@ pub fn save_on_close(host: &mut dyn RestoreHost) {
     // A delete waiting on this window's toast goes now: the toast goes with the window.
     host.commit_pending_undos();
     if host.persists() {
-        poll_restore(host);
+        host.leave_queue_edits();
+        let _ = show_draft(host);
+        hydrate_restore(host);
+        poll_restore_now(host);
         preview::poll_preview(host, true);
         host.flush_persisted_terminals();
     }
@@ -371,7 +386,10 @@ pub fn save_on_quit(host: &mut dyn RestoreHost) {
     // A delete waiting on this window's toast goes now.
     host.commit_pending_undos();
     if host.persists() {
-        poll_restore(host);
+        host.leave_queue_edits();
+        let _ = show_draft(host);
+        hydrate_restore(host);
+        poll_restore_now(host);
         preview::poll_preview(host, true);
         host.flush_persisted_terminals();
     }
@@ -396,20 +414,25 @@ pub fn show_draft(host: &mut dyn RestoreHost) -> bool {
         host.restore_mut().shown = key;
         return false;
     }
-    host.leave_queue_edits();
     let old_shown = host.restore().shown.clone();
+    if let Some(old) = old_shown.as_deref() {
+        host.park_queue_edit(old);
+    }
     host.swap_composer_mode_draft(old_shown.as_deref(), key.as_deref());
-    // The field itself (its undo history) waits for the draft to show again.
-    let edit = host.composer().clone();
+    // The field itself (its undo history) waits for the draft to show again when non-empty.
+    let edit = parked::snapshot_edit(host.composer());
     let (text, parked) = parked::take_composer_draft(host);
     let old = host.restore_mut().shown.take();
     if let Some(old) = old {
-        host.restore_mut().edits.insert(old.clone(), edit);
-        parked::park_draft(host, old, text, parked);
+        parked::park_draft(host, old.clone(), text, parked);
+        parked::keep_edit(host, old, edit);
     }
     // Another draft replaces this one: no list or recalled prompt applies to it (`history.reset`).
     host.suggest_drop();
     parked::put_composer_draft(host, key.as_deref());
-    host.restore_mut().shown = key;
+    host.restore_mut().shown = key.clone();
+    if let Some(next) = key.as_deref() {
+        host.resume_queue_edit(next);
+    }
     true
 }

@@ -95,15 +95,21 @@ pub fn unfold_if_hidden(s: &mut dyn FindHost, sid: &str, row_key: &str, end_byte
     };
     let shown = s.bubble_text(id, &body);
     let quotes = !opencode_kit::model::user_comments(id).is_empty() && !body.trim().is_empty();
-    let wrap_w = session_view::fold::text_width(session_view::fold::viewport_width(), quotes);
+    let vp = s
+        .timeline_view_rect()
+        .map_or_else(session_view::fold::viewport_width, |[_, _, w, _]| {
+            w.clamp(0.0, session_view::fold::default_viewport())
+        });
+    let wrap_w = session_view::fold::text_width(vp, quotes);
     if session_view::fold::lines(&shown, wrap_w) <= session_view::fold::OVER {
         return false;
     }
     let end = shown.ceil_char_boundary(end_byte.min(shown.len()));
     let prefix = &shown[..end];
     let (_, measured_h) = session_view::fold::measure(prefix, wrap_w);
-    let hard_h = prefix.split('\n').count() as f32 * session_view::style::BUBBLE.line_px();
-    let clear = session_view::fold::SHOW as f32 * session_view::style::BUBBLE.line_px() - 40.0;
+    let bubble_lh = session_view::style::bubble_font(true).line_px();
+    let hard_h = prefix.split('\n').count() as f32 * bubble_lh;
+    let clear = session_view::fold::SHOW as f32 * bubble_lh - 40.0;
     if measured_h.max(hard_h) <= clear {
         return false;
     }

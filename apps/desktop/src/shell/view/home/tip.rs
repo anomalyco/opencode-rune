@@ -49,7 +49,7 @@ pub fn dismiss(s: &mut App, tx: &mut Tx) {
 /// non-keyless model already confirms a connection), preventing a premature flash for Console/Go
 /// users while integrations are still loading.
 fn any_connection(s: &App) -> Option<bool> {
-    let models = &s.composer_ext.pickers.models;
+    let models = &s.composer_ext.pickers.catalog.models;
     let beyond_free = models.iter().any(|m| m.provider != "opencode");
     if beyond_free {
         return Some(true);
@@ -89,7 +89,7 @@ pub(super) fn tip(s: &App, p: &Pal) -> Vec<El> {
                 .key("chevron")
                 .size(24.0, 24.0)
                 .center()
-                .child(icon(&ic::CHEVRON_DOWN, 16.0).color(p.faint).group_color(p.muted).rotate(-std::f32::consts::FRAC_PI_2).mirror_in_rtl()),
+                .child(icon(&ic::CHEVRON_DOWN, 16.0).color(p.faint).group_color(p.muted).icon_rotation(-std::f32::consts::FRAC_PI_2).mirror_in_rtl()),
         );
     let close = row()
         .key("home-tip-dismiss")
@@ -131,5 +131,5 @@ pub(crate) fn new_session(s: &App, p: &Pal) -> Option<El> {
 /// Nothing connected, and not dismissed in the last 30 days.
 fn visible(s: &App) -> bool {
     let dismissed = s.kernel.slots.get(&PROVIDER_TIP).read();
-    any_connection(s) == Some(false) && *s.now_ms - dismissed >= DISMISSAL_MS
+    any_connection(s) == Some(false) && s.now_minute_ms() - dismissed >= DISMISSAL_MS
 }

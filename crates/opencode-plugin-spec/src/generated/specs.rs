@@ -50,13 +50,13 @@ pub struct CommandSpec {
     pub follows: Option<String>,
     /// Also offers it as a slash command.
     pub slash: Option<CommandSlash>,
-    /// Keeps it out of the palette. The keybind still works. A function makes it reactive: the host calls it as it lists commands, and again only once something it read changes. Keep it cheap, and don't yield.
+    /// Keeps it out of the palette. The keybind still works. A function makes it reactive: the host calls it as it lists commands, and again only once something it read changes. Keep it cheap and synchronous.
     pub hidden: Option<bool>,
     /// Also lists it under Suggested.
     pub suggested: Option<bool>,
     /// Lists it when the palette opens without a query.
     pub featured: Option<bool>,
-    /// False takes it out of the palette and the slash list and turns its keybind off, and `Commands:Run` declines it. Defaults to true. A function makes it reactive, as Desktop's command accessor is: the host calls it as it lists commands or matches a key, and again only once something it read changes (`Layout:Narrow`, the routed session, a store value). Keep it cheap, and don't yield.
+    /// False takes it out of the palette and the slash list and turns its keybind off, and `Commands.Run` declines it. Defaults to true. A function makes it reactive, as Desktop's command accessor is: the host calls it as it lists commands or matches a key, and again only once something it read changes (`Layout.Narrow`, the routed session, a store value). Keep it cheap and synchronous.
     pub enabled: Option<bool>,
     /// The keybind also fires while a text field has focus.
     pub editable: Option<bool>,
@@ -128,7 +128,7 @@ pub struct PanelSpec {
     pub fallback: Option<bool>,
     /// Its view in a narrow window: a switcher tab or a More drawer row. Without one, a narrow window doesn't offer it.
     pub mobile: Option<PanelMobileView>,
-    /// False withdraws the panel: no tab, launcher or narrow view. Defaults to true. A function offers it per session, as Desktop's panel accessor does (`session.project` for Session details): the host calls it with the routed session as it lists panels, and again only once something it read changes. Keep it cheap, and don't yield.
+    /// False withdraws the panel: no tab, launcher or narrow view. Defaults to true. A function offers it per session, as Desktop's panel accessor does (`session.project` for Session details): the host calls it with the routed session as it lists panels, and again only once something it read changes. Keep it cheap and synchronous.
     pub enabled: Option<bool>,
     /// The pane a new tab opens in beside none of the plugin's others. Defaults to `side`.
     pub pane: Option<PanelPane>,
@@ -174,7 +174,7 @@ impl_record!(SettingEntry, ["id", "title", "description", "keywords"], [], []);
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct SettingsPageSpec {
-    /// The page's id, also for `Layout:OpenSettings`.
+    /// The page's id, also for `Layout.OpenSettings`.
     pub id: String,
     /// Its navigation label.
     pub title: String,
@@ -229,12 +229,14 @@ pub struct MenubarItemSpec {
     pub label: String,
     /// Ascending order.
     pub order: Option<i64>,
+    /// Optional sibling item id placement hint within the submenu.
+    pub after: Option<String>,
     /// Its accelerator, such as `"mod+,"`.
     pub bind: Option<String>,
-    /// False shows it disabled.
+    /// False shows it disabled. A function makes it dynamic: the host calls it when refreshing or opening the menu.
     pub enabled: Option<bool>,
 }
-impl_record!(MenubarItemSpec, ["menu", "id", "label", "order", "bind", "enabled"], ["run"], []);
+impl_record!(MenubarItemSpec, ["menu", "id", "label", "order", "after", "bind", "enabled"], ["enabled", "run"], []);
 
 /// Opens local links it matches. The matching handler with the highest priority wins.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -342,17 +344,51 @@ pub struct ThemeSeeds {
 }
 impl_record!(ThemeSeeds, ["neutral", "primary", "success", "warning", "error", "info", "interactive", "diffAdd", "diffDelete"], [], []);
 
+/// Direct v2 palette colors for a theme variant, as `#RRGGBB` or `#RRGGBBAA` strings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ThemePalette {
+    /// Base neutral surface color.
+    pub neutral: String,
+    /// Primary foreground text and icon ink.
+    pub ink: String,
+    /// Primary brand and accent color.
+    pub primary: String,
+    /// Success status color.
+    pub success: String,
+    /// Warning status color.
+    pub warning: String,
+    /// Error and danger status color.
+    pub error: String,
+    /// Informational status color.
+    pub info: String,
+    /// Optional accent override.
+    pub accent: Option<String>,
+    /// Optional interactive/link ink override.
+    pub interactive: Option<String>,
+    /// Optional diff addition color.
+    pub diff_add: Option<String>,
+    /// Optional diff deletion color.
+    pub diff_delete: Option<String>,
+}
+impl_record!(ThemePalette, ["neutral", "ink", "primary", "success", "warning", "error", "info", "accent", "interactive", "diffAdd", "diffDelete"], [], []);
+
 /// One color scheme of a theme.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ThemeVariant {
     /// The seed colors.
-    pub seeds: ThemeSeeds,
+    pub seeds: Option<ThemeSeeds>,
+    /// Direct palette colors (alternative or complement to `seeds`).
+    pub palette: Option<ThemePalette>,
     /// Exact values for single tokens of the app's theme file format.
     pub overrides: Option<BTreeMap<String, String>>,
+    /// Exact values for v2 theme tokens.
+    pub v2_overrides: Option<BTreeMap<String, String>>,
 }
-impl_record!(ThemeVariant, ["seeds", "overrides"], [], []);
+impl_record!(ThemeVariant, ["seeds", "palette", "overrides", "v2Overrides"], [], []);
 
 /// A color theme, listed in Settings › Appearance as `<plugin>:<id>`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -399,7 +435,7 @@ pub struct ServerSourceSpec {
 }
 impl_record!(ServerSourceSpec, ["id", "title", "order"], ["row", "cover", "connect", "reconnect", "remove"], []);
 
-/// A modal dialog, opened with `Dialog:Open`.
+/// A modal dialog, opened with `Dialog.Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -419,7 +455,7 @@ pub struct DialogSpec {
 }
 impl_record!(DialogSpec, ["id", "title", "size", "layer", "radius", "hideScrollbar"], ["render", "onDismiss"], []);
 
-/// Popover content, opened with `Popover:Open` or `ui.flyoutRow`. The host owns placement, focus and dismissal.
+/// Popover content, opened with `Popover.Open` or `ui.flyoutRow`. The host owns placement, focus and dismissal.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -446,3 +482,33 @@ pub struct McpToolSpec {
     pub input_schema: BTreeMap<String, Value>,
 }
 impl_record!(McpToolSpec, ["name", "description", "inputSchema"], ["call"], []);
+
+/// A floating or auxiliary Rune window contributed with `ctx.AddWindow`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WindowSpec {
+    /// Window id within the plugin.
+    pub id: String,
+    /// Initial window title and accessible name.
+    pub title: String,
+    /// Initial logical content width in points.
+    pub width: f64,
+    /// Initial logical content height in points.
+    pub height: f64,
+    /// Minimum logical content width in points.
+    pub min_width: Option<f64>,
+    /// Minimum logical content height in points.
+    pub min_height: Option<f64>,
+    /// Whether the user can resize the window. Defaults to `true`.
+    pub resizable: Option<bool>,
+    /// Keep the window above normal windows. Defaults to `false`.
+    pub always_on_top: Option<bool>,
+    /// Borderless window without OS titlebar chrome. Defaults to `false`.
+    pub frameless: Option<bool>,
+    /// Transparent window background for HUDs and floating islands. Defaults to `false`.
+    pub transparent: Option<bool>,
+    /// Passes pointer events through the window to windows underneath (passive HUD overlays). Defaults to `false`.
+    pub click_through: Option<bool>,
+}
+impl_record!(WindowSpec, ["id", "title", "width", "height", "minWidth", "minHeight", "resizable", "alwaysOnTop", "frameless", "transparent", "clickThrough"], ["render", "onClose"], []);

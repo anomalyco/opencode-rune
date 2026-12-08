@@ -42,8 +42,7 @@ members = [
     "crates/harness-log",
     "crates/hex-client",
     "crates/net-trust",
-    "crates/office-library",
-    "crates/office-preview",
+    "crates/office-protocol",
     "crates/opencode-code-view",
     "crates/opencode-i18n",
     "crates/opencode-kernel",
@@ -58,13 +57,16 @@ members = [
     "crates/opencode-ui",
     "crates/otlp-lite",
     "crates/project-icon",
+    "crates/rune-drive",
     "crates/rune-parts",
     "crates/session-view",
+    "crates/tar-zst",
     "crates/terminal",
+    "crates/update-delta",
     "crates/ureq-web",
     "crates/win-install",
 ]
-exclude = ["apps/browser-engine"]
+exclude = ["apps/browser-engine", "apps/office-engine", "crates/office-preview"]
 
 [workspace.package]
 edition = "2024"
@@ -74,29 +76,27 @@ license = "MIT"
 # Rune's default features less two the app doesn't use: `embedded-fonts` (the app registers its own
 # faces, so Rune's bundled Inter was 1.25 MB nobody drew with) and `ogg-audio` (Ogg and Opus audio
 # for macOS video, which apps/desktop turns on for macOS alone).
-rune = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42", default-features = false, features = ["accessibility", "dbus", "metal-backend", "svg"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-luau = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-procwatch = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-mac = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-perf = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-rune-register = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4", default-features = false, features = ["accessibility", "dbus", "hunspell", "metal-backend", "svg", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-mac = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-perf-monitor = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-register = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 base64 = "0.22"
-mlua = { git = "https://github.com/mlua-rs/mlua", rev = "a0ad4535fc72ba89967a931c5be57b162b5f0f3f", features = ["luau"] }
 polling = "3.11"
 # Objects keep their keys in the order they arrive, as JavaScript's do: a tool's arguments list as
 # Desktop lists them.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 ureq = { version = "3.4", default-features = false }
 url = "2"
 
-# BetterOffice's Word engine builds against its own yrs fork, as its workspace patches it.
 [patch.crates-io]
 # mimalloc with small pages committed on demand too and Linux THP disabled per-VMA via MADV_NOHUGEPAGE
 # (`vendor/libmimalloc-sys.patch`): ~11 MB less on Windows Home, ~46 MB less anon RSS on Linux THP=always
@@ -106,32 +106,31 @@ libmimalloc-sys = { path = "vendor/libmimalloc-sys" }
 # Rune's wgpu-hal (wgpu-hal as published plus `dx12::Instance::expose_adapter`, partial presents, and
 # removed-device fence handling, `vendor/wgpu-hal` in the Rune repo), at the Rune rev pinned above.
 # Keep the rev equal to the `rune` rev.
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's winit (winit 0.30 as published plus `vendor/winit.patch`: a new Windows window isn't added again
 # to the taskbar it's already on, which cost CoInitializeEx and a TaskbarList COM object on the UI
 # thread before the first frame, and Wayland `content_corner_radius`). Keep the rev equal to the `rune` rev.
-winit = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's sctk-adwaita (as published plus `vendor/sctk-adwaita.patch`: rounded bottom corners on Wayland
 # client-side frames and `AdwaitaFrame::content_corner_radius`). Keep the rev equal to the `rune` rev.
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's accesskit_windows (0.35.2 as published plus `vendor/accesskit_windows.patch`: headings and
 # landmarks reach UI Automation; a field past 64 KiB keeps its text pattern). At the same rev as `rune`.
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's accesskit_macos (0.27.2 as published plus `vendor/accesskit_macos.patch`: headings reach
 # VoiceOver as AppKit's AXHeading with their level; a field past 64 KiB keeps its line ranges). At the same
 # rev as `rune`.
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's parley_engine (0.12.0 as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 at a
 # paragraph's end, so Unicode's BidiTest.txt passes whole; segmenters and font metrics made once,
 # not for every text and run). Keep the rev equal to the `rune` rev.
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's naga (30.0.1 as published plus `vendor/naga.patch`: constant-folding an expression to an earlier
 # handle neither stretches nor inverts an `Emit` range, gfx-rs/wgpu#7793; rune#1815). Keep the rev equal to the `rune` rev.
-naga = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 # Rune's accesskit_atspi_common (0.21.1 as published plus `vendor/accesskit_atspi_common.patch`: item roles read their
 # own `size_of_set`; rune#1819). Keep the rev equal to the `rune` rev.
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4a9acd2df67cb27d2aa65d49a61cf83332885f42" }
-yrs = { git = "https://github.com/openooxml/y-crdt.git", rev = "e785c00611ebce79ece115defa25295982cac165" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "9a5d05d872a9ee3e07b7fb8f8a37e54f40a2e6d4" }
 
 # Keep dependencies lean in dev (opt-level = 1 cuts cold build time, RAM, and target/ size
 # across Windows/macOS/Linux), while keeping full -O3 on the small set of CPU-hot crates
@@ -170,67 +169,6 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 
-# The office viewer (BetterOffice's engines: 19 MiB of the macOS exe's 92 MiB of code at opt-level 3) is built for
-# size: no launch runs it, and every MiB of the exe is 5.7 ms of the first launch after an install on an M4
-# (macOS reads a new exe whole) and Defender's read on Windows. Profiles that inherit `release` take it too.
-[profile.release.package.betteroffice-base-latin]
-opt-level = "s"
-[profile.release.package.betteroffice-docx-edit]
-opt-level = "s"
-[profile.release.package.betteroffice-docx-layout]
-opt-level = "s"
-[profile.release.package.betteroffice-docx-parse]
-opt-level = "s"
-[profile.release.package.betteroffice-docx-raster]
-opt-level = "s"
-[profile.release.package.betteroffice-drawingml]
-opt-level = "s"
-[profile.release.package.betteroffice-fonts]
-opt-level = "s"
-[profile.release.package.betteroffice-fonts-intl]
-opt-level = "s"
-[profile.release.package.betteroffice-fonts-latin]
-opt-level = "s"
-[profile.release.package.betteroffice-metafile]
-opt-level = "s"
-[profile.release.package.betteroffice-ooxml-diff]
-opt-level = "s"
-[profile.release.package.betteroffice-ooxml-raster]
-opt-level = "s"
-[profile.release.package.betteroffice-ooxml-text]
-opt-level = "s"
-[profile.release.package.betteroffice-opc]
-opt-level = "s"
-[profile.release.package.betteroffice-pptx]
-opt-level = "s"
-[profile.release.package.betteroffice-pptx-edit]
-opt-level = "s"
-[profile.release.package.betteroffice-pptx-parse]
-opt-level = "s"
-[profile.release.package.betteroffice-pptx-raster]
-opt-level = "s"
-[profile.release.package.betteroffice-pptx-render]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx-calc]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx-model]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx-ops]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx-parse]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx-raster]
-opt-level = "s"
-[profile.release.package.betteroffice-xlsx-render]
-opt-level = "s"
-[profile.release.package.office-library]
-opt-level = "s"
-[profile.release.package.office-preview]
-opt-level = "s"
-[profile.release.package.opencode-feature-office]
-opt-level = "s"
 
 # A release build in minutes, for iterating on something you then time with `release`: 16 codegen units,
 # no cross-crate LTO. Not incremental: an optimised build's incremental state outlived a Rune bump and

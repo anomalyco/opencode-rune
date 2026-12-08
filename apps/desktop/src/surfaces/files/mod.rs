@@ -7,7 +7,7 @@ mod link_tip_stories;
 mod markdown_stories;
 mod stories;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
@@ -103,7 +103,9 @@ impl FilesHost for App {
     }
 
     fn fixture_root(&self) -> Option<&Value> {
-        Some(&self.fixture_run.fixture)
+        matches!(*self.source, Source::Fixture)
+            .then_some(&*self.fixture_run.fixture)
+            .filter(|v| !v.is_null())
     }
 
     fn server_label(&self) -> String {
@@ -213,6 +215,108 @@ impl FilesHost for App {
         App::active_file_tab(self)
     }
 
+    fn visible_file_tabs(&self) -> Vec<(String, String)> {
+        let Some(view_sid) = self.active_session_id() else {
+            return Vec::new();
+        };
+        let panel_sid = self.panel_root(view_sid);
+        let side = self.kernel.slots.get(&crate::panels::SIDE);
+        let Some(st) = side.sessions.get(panel_sid) else {
+            return Vec::new();
+        };
+        let tabs = &st.tab_state.tabs;
+        let is_concrete_file = |k: &str| k.strip_prefix("file:").and_then(data::file_tab_path);
+        if !tabs.all.iter().any(|k| is_concrete_file(k).is_some()) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let push_key = |out: &mut Vec<(String, String)>, key: &str| {
+            if let Some(path) = is_concrete_file(key)
+                && !out.iter().any(|(_, p)| p == &path)
+            {
+                out.push((view_sid.to_owned(), path));
+            }
+        };
+        if self.narrow() {
+            if self.narrow_view().starts_with("file") {
+                let browsing = self
+                    .kernel
+                    .slots
+                    .get(&FILES)
+                    .sessions
+                    .get(view_sid)
+                    .is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse);
+                if !browsing {
+                    let selected = tabs
+                        .active
+                        .as_deref()
+                        .filter(|k| is_concrete_file(k).is_some() && tabs.all.iter().any(|t| t == k))
+                        .or_else(|| tabs.all.iter().map(String::as_str).find(|k| is_concrete_file(k).is_some()));
+                    if let Some(key) = selected {
+                        push_key(&mut out, key);
+                    }
+                }
+            }
+            return out;
+        }
+        let pane_tab = |pane: SessionPane| {
+            crate::panels::tabs::session_pane_tab(tabs, pane)
+                .filter(|k| tabs.all.iter().any(|t| t == k))
+                .or_else(|| {
+                    (pane != SessionPane::Side).then(|| {
+                        tabs.all
+                            .iter()
+                            .map(String::as_str)
+                            .find(|k| crate::panels::tabs::session_tab_pane(tabs, k) == pane)
+                    })?
+                })
+        };
+        if self.side_open() || self.fixture_run.stage.is_some() {
+            if let Some((sid, Some(path))) = self.active_file_tab() {
+                out.push((sid, path));
+            }
+            for pane in [SessionPane::Side, SessionPane::Split] {
+                if let Some(key) = pane_tab(pane) {
+                    push_key(&mut out, key);
+                }
+            }
+        }
+        if self.bottom_open()
+            && let Some(key) = pane_tab(SessionPane::Bottom)
+        {
+            push_key(&mut out, key);
+        }
+        out
+    }
+
+    fn files_tree_shown_session(&self) -> Option<String> {
+        if self.narrow() {
+            if !self.narrow_view().starts_with("file") {
+                return None;
+            }
+            let sid = self.active_session_id()?;
+            let ws = self.kernel.slots.get(&FILES).sessions.get(sid);
+            let side = self.kernel.slots.get(&crate::panels::SIDE);
+            let has_open_file = side.sessions.get(self.panel_root(sid)).is_some_and(|st| {
+                st.tab_state
+                    .tabs
+                    .all
+                    .iter()
+                    .filter_map(|k| k.strip_prefix("file:"))
+                    .any(|id| id != data::OPEN_TAB_ID)
+            });
+            let browsing = ws.is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse)
+                || !has_open_file;
+            return browsing.then(|| sid.to_owned());
+        }
+        let (sid, path) = self.active_file_tab()?;
+        if path.is_none() {
+            return Some(sid);
+        }
+        let pane_w = crate::plugin_host::native::sidebar::current_panel_width(self);
+        self.workspace_panes.panel_sidebar.is_opened(pane_w).then_some(sid)
+    }
+
     fn session_open_file_tabs(&self, sid: &str) -> (Vec<String>, Option<String>) {
         let side = self.kernel.slots.get(&crate::panels::SIDE);
         // A subagent's file tabs are its root's strip's.
@@ -266,6 +370,12 @@ impl FilesHost for App {
         remove_open_tab: bool,
         tx: &mut Tx,
     ) {
+        if tab_key != data::OPEN_TAB_KEY
+            && self.workspace_panes.panel_sidebar.narrow_pane
+                == crate::plugin_host::native::sidebar::NarrowPane::Sidebar
+        {
+            self.workspace_panes.panel_sidebar.close_narrow();
+        }
         let saved_focus = (self.composer.focused, self.kernel.slots.get(&crate::panels::SIDE).focus.mode());
         let strip = self.panel_root(sid).to_owned();
         if remove_open_tab && let Some(st) = self.kernel.slots.get_mut(&crate::panels::SIDE).sessions.get_mut(&strip) {
@@ -282,6 +392,10 @@ impl FilesHost for App {
 
     fn close_side_tab(&mut self, tab_key: &str, tx: &mut Tx) {
         App::close_side_tab(self, tab_key, tx);
+    }
+
+    fn set_file_filter(&mut self, query: &str, focus: bool) {
+        crate::plugin_host::native::files::sync_picker_filter(self, query, focus);
     }
 
     fn side_quiet_clear(&mut self) {
@@ -316,6 +430,10 @@ impl FilesHost for App {
 
     fn opens_as_page(&self, path: &str) -> bool {
         App::opens_as_page_for_session(self, self.active_session_id(), path)
+    }
+
+    fn can_preview_in_browser(&self, sid: &str) -> bool {
+        App::can_preview_in_browser_for_session(self, Some(sid))
     }
 
     fn open_workspace_preview(&mut self, sid: &str, rel_path: &str, tx: &mut Tx) {
@@ -365,6 +483,54 @@ impl App {
         if !(self.side_open() || self.fixture_run.stage.is_some()) {
             return None;
         }
+        let view_sid = self.active_session_id()?;
+        let plugins = rune::Tracked::untracked(&self.plugins);
+        let (_, fp) = plugins.running().find(|(_, p)| p.manifest.id == "file")?;
+        let (no_panels, all_list, builtin_main_list) = {
+            let c = fp.half.contribs.borrow();
+            let all_list = c.panels.iter().all(|p| p.f("list").is_some());
+            let builtin_main = fp.half.is_builtin("file")
+                && c.panels.len() == 1
+                && c.panels[0].spec.id == "main"
+                && c.panels[0].f("list").is_some()
+                && c.panels[0].f("enabled").is_none()
+                && c.panels[0].spec.enabled != Some(false);
+            (c.panels.is_empty(), all_list, builtin_main)
+        };
+        if no_panels || (all_list && fp.adopted_script().is_none()) {
+            return None;
+        }
+        let panel_sid = self.panel_root(view_sid);
+        let side = self.kernel.slots.get(&crate::panels::SIDE);
+        let stored = side.sessions.get(panel_sid).map(|st| &st.tab_state.tabs);
+        if all_list && stored.is_none_or(|s| !s.all.iter().any(|k| k.starts_with("file:"))) {
+            return None;
+        }
+        if let Some(stored) = stored
+            && let Some(act) = stored.active.as_deref()
+            && stored.all.iter().any(|k| k == act)
+        {
+            if let Some(id) = act.strip_prefix("file:") {
+                if builtin_main_list {
+                    if id == data::OPEN_TAB_ID {
+                        return Some((view_sid.to_owned(), None));
+                    }
+                    if let Some(path) = data::file_tab_path(id) {
+                        return Some((view_sid.to_owned(), Some(path)));
+                    }
+                }
+            } else if let Some((plugin, tab_id)) = act.split_once(':')
+                && let Some((_, other)) = plugins.running().find(|(_, p)| p.manifest.id == plugin)
+                && other.half.contribs.borrow().panels.iter().any(|p| {
+                    p.spec.id == tab_id
+                        && p.f("list").is_none()
+                        && p.f("enabled").is_none()
+                        && p.spec.enabled != Some(false)
+                })
+            {
+                return None;
+            }
+        }
         let reg = self.resolve_side_region()?;
         let act = reg.active.as_deref()?;
         let id = act.strip_prefix("file:")?;
@@ -377,6 +543,10 @@ impl App {
 
     pub fn ensure_workspace_files(&mut self, session_id: &str) {
         ensure_workspace_files(self, session_id);
+    }
+
+    pub fn refresh_workspace_tree(&mut self, session_id: &str, force: bool) {
+        refresh_workspace_tree(self, session_id, force);
     }
 
     pub fn toggle_workspace_dir(&mut self, dir_path: &str) {
@@ -417,6 +587,18 @@ impl App {
         tx: &mut Tx,
     ) {
         open_workspace_file_for_session(self, sid, path, preview, lines, steal_focus, tx);
+    }
+
+    pub fn open_workspace_file_viewer(
+        &mut self,
+        sid: &str,
+        path: &str,
+        preview: bool,
+        lines: Option<(u32, u32)>,
+        steal_focus: bool,
+        tx: &mut Tx,
+    ) {
+        open_workspace_file_viewer(self, sid, path, preview, lines, steal_focus, tx);
     }
 
     pub fn open_workspace_file_source(
@@ -485,7 +667,9 @@ impl App {
         let dir = link_directory(self, &sid);
         let home = FilesHost::home_directory(self).into_owned();
         match crate::files::links::classify(trimmed, "", &dir, &home) {
-            crate::files::links::Link::Inside { path, lines, .. } | crate::files::links::Link::Skill { path, lines } => {
+            crate::files::links::Link::Inside { path, lines, .. }
+            | crate::files::links::Link::Skill { path, lines }
+            | crate::files::links::Link::Machine { path, lines } => {
                 self.open_workspace_file_source(&sid, &path, false, lines, true, tx);
             }
             crate::files::links::Link::Web(url) => {
@@ -516,7 +700,7 @@ impl App {
         open_link(self, sid, from, href, tx);
     }
 
-    pub fn reply_code_links(&self, body: &str, live: bool) -> Option<Rc<HashSet<String>>> {
+    pub fn reply_code_links(&self, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
         reply_code_links(self, body, live)
     }
 

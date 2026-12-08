@@ -1,14 +1,40 @@
 //! Legacy `rune_mcp` `browser_*` suppression and one-shot local RPC capability probing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use opencode_kit::browser_rpc::{AttachState, BlockReason, LocationRef};
 use opencode_kit::client::Server;
+use opencode_kit::model::BrowserGrant;
 use opencode_kit::servers::ServerKey;
 
 use super::{BROWSER_RPC, BrowserRpcState, ServerRpcVerdict, WorkerMsg, live_server_clone};
 use crate::App;
 
+/// Whether legacy local `browser_*` MCP tools must be refused for one specific session on
+/// `server_key`: true while this window's attachment is active / replaced / in short transient
+/// reconnect, or while the server reports `BrowserGrant::Held` (this window or another desktop).
+/// Unattached sessions (unopened tabs, subagents, failed attaches) return `false` so they fall
+/// back to legacy `browser_*` instead of getting zero browser tools.
+pub(super) fn session_suppressed(
+    app: &App,
+    st: &BrowserRpcState,
+    server_key: &ServerKey,
+    session_id: &str,
+) -> bool {
+    if st
+        .sessions
+        .iter()
+        .any(|((k, sid), att)| k == server_key && sid == session_id && att.attach.suppresses_local_mcp())
+    {
+        return true;
+    }
+    if super::reconcile::session_browser_grant_on(app, server_key, session_id) == Some(BrowserGrant::Held) {
+        return true;
+    }
+    false
+}
+
+/// Fail-closed server-level suppression fallback used only for unscoped callers (`session_id == None`).
 pub(super) fn server_suppressed(st: &BrowserRpcState, server_key: &ServerKey) -> bool {
     let mut any_proven_legacy = false;
     for ((k, _), att) in &st.sessions {
@@ -51,15 +77,8 @@ pub(super) fn maybe_start_capability_probe(app: &mut App) {
     if !(active_server.is_sidecar() && server.is_local()) {
         return;
     }
-    let probe_dir = app
-        .projects
-        .first()
-        .map(|p| p.directory.as_str())
-        .filter(|d| !d.is_empty())
-        .unwrap_or(&app.default_dir)
-        .to_owned();
-    let (worker_tx, waker, generation) = {
-        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+    {
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
         let already_have = st
             .server_verdicts
             .get(&active_server)
@@ -74,6 +93,19 @@ pub(super) fn maybe_start_capability_probe(app: &mut App) {
         if any_session_active {
             return;
         }
+    }
+    // Probe the server's already-booted default directory (or active draft directory), never
+    // `app.projects.first()`, so a server-wide capability check never boots an unopened project.
+    let draft = matches!(*app.route, crate::Route::Draft(_))
+        .then(|| app.draft_dir())
+        .filter(|d| !d.is_empty());
+    let probe_dir = crate::start_location::server_directory(app)
+        .filter(|d| !d.is_empty())
+        .or(draft)
+        .unwrap_or(&app.default_dir)
+        .to_owned();
+    let (worker_tx, waker, generation) = {
+        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         st.probe_gen = st.probe_gen.saturating_add(1);
         let generation = st.probe_gen;
         st.server_verdicts
@@ -81,88 +113,128 @@ pub(super) fn maybe_start_capability_probe(app: &mut App) {
         (st.worker_tx.clone(), st.waker.clone(), generation)
     };
     let location = LocationRef::new(probe_dir, None);
-    std::thread::Builder::new()
-        .name("browser-rpc-probe".into())
-        .spawn(move || {
-            let supported = server.browser_rpc_probe(&location);
-            let _ = worker_tx.send(WorkerMsg::ProbeEnded {
-                server_key: active_server,
-                server,
-                generation,
-                supported,
-            });
-            if let Some(w) = waker {
-                w();
-            }
-        })
-        .ok();
+    let tx_err = worker_tx.clone();
+    let wake_err = waker.clone();
+    let key_err = active_server.clone();
+    let srv_err = server.clone();
+    if rune::task::spawn("browser-rpc-probe", move || {
+        let supported = server.browser_rpc_probe(&location);
+        drop(worker_tx.send(WorkerMsg::ProbeEnded {
+            server_key: active_server,
+            server,
+            generation,
+            supported,
+        }));
+        if let Some(w) = waker {
+            w();
+        }
+    })
+    .is_err()
+    {
+        drop(tx_err.send(WorkerMsg::ProbeEnded {
+            server_key: key_err,
+            server: srv_err,
+            generation,
+            supported: None,
+        }));
+        if let Some(w) = wake_err {
+            w();
+        }
+    }
 }
 
 pub(super) fn sync_mcp_suppression(app: &mut App) {
-    let window_id = app.kernel.slots.get(&crate::rune_mcp::RUNE_MCP).window_id();
+    let (verdict_updates, suppressed_updates, next_suppressed) = {
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        let mut session_proofs: BTreeMap<&ServerKey, (&Server, bool)> = BTreeMap::new();
+        let mut suppressed_count = 0usize;
+        for ((k, _), att) in &st.sessions {
+            match att.attach.state {
+                AttachState::Attached { .. }
+                | AttachState::Blocked {
+                    reason: BlockReason::Replaced | BlockReason::Missing,
+                } => {
+                    session_proofs.insert(k, (&att.server, true));
+                }
+                AttachState::Unsupported | AttachState::Unavailable => {
+                    session_proofs.entry(k).or_insert((&att.server, false));
+                }
+                _ => {}
+            }
+            if att.attach.suppresses_local_mcp() {
+                suppressed_count += 1;
+            }
+        }
+        let mut verdict_updates: Vec<(ServerKey, Server, ServerRpcVerdict)> = Vec::new();
+        for (k, (srv, supported)) in session_proofs {
+            let next = if supported { ServerRpcVerdict::Supported } else { ServerRpcVerdict::LegacyAllowed };
+            let needs_update = st
+                .server_verdicts
+                .get(k)
+                .is_none_or(|(prev, _, v)| *v != next || prev.endpoint_key() != srv.endpoint_key());
+            if needs_update {
+                verdict_updates.push((k.clone(), srv.clone(), next));
+            }
+        }
+        let prev_suppressed_count: usize = st.mcp_suppressed.values().map(|(_, s)| s.len()).sum();
+        let suppressed_same = suppressed_count == prev_suppressed_count
+            && st.sessions.iter().all(|((k, sid), att)| {
+                if !att.attach.suppresses_local_mcp() {
+                    return true;
+                }
+                st.mcp_suppressed
+                    .get(k)
+                    .is_some_and(|(prev_srv, prev_s)| {
+                        prev_srv.endpoint_key() == att.server.endpoint_key() && prev_s.contains(sid)
+                    })
+            });
+        if verdict_updates.is_empty() && suppressed_same {
+            return;
+        }
+        let (suppressed_updates, next_suppressed) = if suppressed_same {
+            (Vec::new(), None)
+        } else {
+            let mut current: BTreeMap<ServerKey, (Server, BTreeSet<String>)> = BTreeMap::new();
+            for ((k, sid), att) in &st.sessions {
+                if att.attach.suppresses_local_mcp() {
+                    current
+                        .entry(k.clone())
+                        .or_insert_with(|| (att.server.clone(), BTreeSet::new()))
+                        .1
+                        .insert(sid.clone());
+                }
+            }
+            let mut updates: Vec<(Server, BTreeSet<String>)> = Vec::new();
+            for (k, (srv, sessions)) in &current {
+                match st.mcp_suppressed.get(k) {
+                    Some((prev_srv, _)) if prev_srv.endpoint_key() != srv.endpoint_key() => {
+                        updates.push((prev_srv.clone(), BTreeSet::new()));
+                        updates.push((srv.clone(), sessions.clone()));
+                    }
+                    Some((_, prev_s)) if prev_s == sessions => {}
+                    _ => updates.push((srv.clone(), sessions.clone())),
+                }
+            }
+            for (k, (srv, _)) in &st.mcp_suppressed {
+                if !current.contains_key(k) {
+                    updates.push((srv.clone(), BTreeSet::new()));
+                }
+            }
+            (updates, Some(current))
+        };
+        (verdict_updates, suppressed_updates, next_suppressed)
+    };
+    let window_id = app.kernel.slots.untracked(&crate::rune_mcp::RUNE_MCP).window_id();
     let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-    let mut session_proofs: BTreeMap<ServerKey, (Server, bool)> = BTreeMap::new();
-    for ((k, _), att) in &st.sessions {
-        match att.attach.state {
-            AttachState::Attached { .. }
-            | AttachState::Blocked {
-                reason: BlockReason::Replaced | BlockReason::Missing,
-            } => {
-                session_proofs.insert(k.clone(), (att.server.clone(), true));
-            }
-            AttachState::Unsupported | AttachState::Unavailable => {
-                session_proofs
-                    .entry(k.clone())
-                    .or_insert_with(|| (att.server.clone(), false));
-            }
-            _ => {}
-        }
+    for (k, srv, next) in verdict_updates {
+        st.probe_gen = st.probe_gen.saturating_add(1);
+        let g = st.probe_gen;
+        st.server_verdicts.insert(k, (srv, g, next));
     }
-    for (k, (srv, supported)) in session_proofs {
-        let next = if supported { ServerRpcVerdict::Supported } else { ServerRpcVerdict::LegacyAllowed };
-        let needs_update = st
-            .server_verdicts
-            .get(&k)
-            .is_none_or(|(prev, _, v)| *v != next || prev.endpoint_key() != srv.endpoint_key());
-        if needs_update {
-            st.probe_gen = st.probe_gen.saturating_add(1);
-            let g = st.probe_gen;
-            st.server_verdicts.insert(k, (srv, g, next));
-        }
+    if let Some(current) = next_suppressed {
+        st.mcp_suppressed = current;
     }
-
-    let mut keys: BTreeMap<ServerKey, Server> = BTreeMap::new();
-    for (k, (srv, _, _)) in &st.server_verdicts {
-        keys.insert(k.clone(), srv.clone());
-    }
-    for ((k, _), att) in &st.sessions {
-        keys.entry(k.clone()).or_insert_with(|| att.server.clone());
-    }
-    let mut current: BTreeMap<ServerKey, (Server, bool)> = BTreeMap::new();
-    for (k, srv) in keys {
-        let suppressed = server_suppressed(st, &k);
-        current.insert(k, (srv, suppressed));
-    }
-    let mut updates: Vec<(Server, Option<bool>)> = Vec::new();
-    for (k, (srv, suppressed)) in &current {
-        match st.mcp_suppressed.get(k) {
-            Some((prev_srv, _)) if prev_srv.endpoint_key() != srv.endpoint_key() => {
-                updates.push((prev_srv.clone(), None));
-                updates.push((srv.clone(), Some(*suppressed)));
-            }
-            Some((_, prev_s)) if *prev_s == *suppressed => {}
-            _ => {
-                updates.push((srv.clone(), Some(*suppressed)));
-            }
-        }
-    }
-    for (k, (srv, _)) in &st.mcp_suppressed {
-        if !current.contains_key(k) {
-            updates.push((srv.clone(), None));
-        }
-    }
-    st.mcp_suppressed = current;
-    for (srv, suppressed) in updates {
-        crate::rune_mcp::set_browser_rpc_attached(window_id, &srv, suppressed);
+    for (srv, sessions) in suppressed_updates {
+        crate::rune_mcp::set_browser_rpc_attached_sessions(window_id, &srv, sessions);
     }
 }

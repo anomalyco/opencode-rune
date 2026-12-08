@@ -3,27 +3,74 @@
 use std::sync::PoisonError;
 
 use crate::installer::EngineStatus;
-use crate::machine::{EngineCaps, EngineEffect, EngineEvent};
+#[cfg(feature = "engine")]
+use crate::machine::LiveStage;
+use crate::machine::{EngineCaps, EngineEffect, EngineEvent, EnginePhase, SharedEngine};
+
+fn shared_is_ready(s: &SharedEngine) -> bool {
+    #[cfg(feature = "engine")]
+    if matches!(s.phase, EnginePhase::Connected { stage: LiveStage::Ready, .. }) {
+        return true;
+    }
+    matches!(
+        s.phase,
+        EnginePhase::Disconnected(EngineStatus::Ready)
+            | EnginePhase::Captured { status: EngineStatus::Ready, .. }
+    )
+}
+
+fn shared_status_eq(s: &SharedEngine, other: &EngineStatus) -> bool {
+    match (&s.phase, other) {
+        (EnginePhase::Disconnected(st) | EnginePhase::Captured { status: st, .. }, o) => st == o,
+        #[cfg(feature = "engine")]
+        (EnginePhase::Connected { stage: LiveStage::Ready, .. }, EngineStatus::Ready)
+        | (
+            EnginePhase::RetryFresh
+            | EnginePhase::Connected { stage: LiveStage::Connecting, .. },
+            EngineStatus::Connecting,
+        ) => true,
+        #[cfg(feature = "engine")]
+        _ => s.status() == *other,
+    }
+}
 use crate::protocol::{EngineMsg, HostMsg};
 
-use super::{BrowserHost, CdpEvent, MAX_QUEUED_CDP_EVENTS, MAX_TAB_FILES};
+use super::{BrowserHost, BrowserTab, CdpEvent, MAX_QUEUED_CDP_EVENTS, MAX_TAB_FILES};
+
+/// Bounded host-authoritative hidden-tab snapshot LRU (evictions emit `HostMsg::DropHiddenFrame`).
+const MAX_RETAINED_HIDDEN_SURFACES: usize = 6;
+/// Per-poll sidecar message slice caps when a waker is installed so bursts yield cleanly to render.
+const MAX_MSGS_PER_POLL: usize = 64;
+const POLL_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
+impl BrowserTab {
+    /// Last viewport `(width_pt, height_pt, scale)` sent to the engine when not device-emulated.
+    pub fn laid_viewport(&self) -> Option<(f32, f32, f32)> {
+        self.sent_resize.filter(|_| self.device.is_none())
+    }
+}
 
 impl BrowserHost {
     /// Processes incoming messages from the sidecar; returns `true` only when visible UI metadata changed.
     /// Whether poll would find nothing to do: no message, no download to connect for, the
     /// status as last polled. Reads only, so a caller that polls every frame writes nothing.
     pub fn quiet(&self) -> bool {
+        if !self.held.borrow().is_empty() || !self.pending_opens.is_empty() {
+            return false;
+        }
         if let Ok(msg) = self.inbox_rx.try_recv() {
             self.held.borrow_mut().push_back(msg);
+            return false;
         }
-        #[cfg(feature = "engine")]
-        let needs_fresh = self.shared.lock().unwrap_or_else(PoisonError::into_inner).needs_fresh_spawn();
-        #[cfg(not(feature = "engine"))]
-        let needs_fresh = false;
-        self.held.borrow().is_empty()
-            && self.pending_opens.is_empty()
-            && !needs_fresh
-            && self.status() == self.last_polled_status
+        let shared_quiet = {
+            let s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(feature = "engine")]
+            let needs_fresh = s.needs_fresh_spawn();
+            #[cfg(not(feature = "engine"))]
+            let needs_fresh = false;
+            !needs_fresh && shared_status_eq(&s, &self.last_polled_status)
+        };
+        shared_quiet
             && self
                 .extensions
                 .filter_gate
@@ -31,13 +78,54 @@ impl BrowserHost {
                 .is_none_or(|d| rune::time::Instant::now() < d)
     }
 
+    /// Single-lock poll probe returning `(is_quiet, is_connected, is_ready)` using the caller's `now`.
+    pub fn quiet_snapshot(&self, now: rune::time::Instant) -> (bool, bool, bool) {
+        let mut has_mail = !self.held.borrow().is_empty() || !self.pending_opens.is_empty();
+        if !has_mail && let Ok(msg) = self.inbox_rx.try_recv() {
+            self.held.borrow_mut().push_back(msg);
+            has_mail = true;
+        }
+        let (needs_fresh, status_same, connected, ready) = {
+            let s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(feature = "engine")]
+            let needs_fresh = s.needs_fresh_spawn();
+            #[cfg(not(feature = "engine"))]
+            let needs_fresh = false;
+            (needs_fresh, shared_status_eq(&s, &self.last_polled_status), s.is_connected(), shared_is_ready(&s))
+        };
+        let quiet = !has_mail
+            && !needs_fresh
+            && status_same
+            && self.extensions.filter_gate.deadline().is_none_or(|d| now < d);
+        (quiet, connected, ready)
+    }
+
+    /// Returns `(is_connected, is_ready)` under a single shared-engine lock.
+    pub fn engine_state_flags(&self) -> (bool, bool) {
+        let s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (s.is_connected(), shared_is_ready(&s))
+    }
+
+    /// Monotonic counter bumped on every shared-engine state machine step.
+    pub fn status_seq(&self) -> u64 {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).status_seq()
+    }
+
     pub fn poll(&mut self) -> bool {
-        let (flushed, _) = self.tick_extensions(rune::time::Instant::now());
+        let started = rune::time::Instant::now();
+        let (flushed, _) = self.tick_extensions(started);
         let mut changed = flushed;
         self.flush_pending_opens();
         let mut mail = std::mem::take(&mut *self.held.borrow_mut());
         mail.extend(std::iter::from_fn(|| self.inbox_rx.try_recv().ok()));
-        for msg in mail {
+        let has_waker = self.message_waker.is_some() || self.waker.is_some();
+        let mut processed = 0usize;
+        while let Some(msg) = mail.pop_front() {
+            if has_waker && processed > 0 && (processed >= MAX_MSGS_PER_POLL || started.elapsed() >= POLL_SLICE_BUDGET) {
+                mail.push_front(msg);
+                break;
+            }
+            processed += 1;
             match msg {
                 EngineMsg::Ready {
                     downloads,
@@ -62,6 +150,7 @@ impl BrowserHost {
                     tab_hibernation,
                     host_clipboard,
                     x11_clipboard,
+                    retain_hidden_frame,
                     ..
                 } => {
                     if !matches!(
@@ -74,7 +163,7 @@ impl BrowserHost {
                         downloads, policy, prompts, popups, find, context_menu,
                         partitions, remote_proxy, agent_tools, preview, extensions,
                         permission_sync, frame_authority, cookies, agent_files, passkeys, trace_isolation,
-                        menu_extras, tab_lifecycle, tab_hibernation, host_clipboard, x11_clipboard,
+                        menu_extras, tab_lifecycle, tab_hibernation, host_clipboard, x11_clipboard, retain_hidden_frame,
                     };
                     self.sync_site_permissions();
                     if cookies && self.share_sign_ins {
@@ -84,6 +173,7 @@ impl BrowserHost {
                     // A new engine starts with an empty downloads folder and numbers its files
                     // from 1 again: the last one's files are gone. Held prompts replay if live.
                     self.download_save_requests.clear();
+                    self.retained_hidden.clear();
                     let now = rune::time::Instant::now();
                     for t in &mut self.tabs {
                         t.files.clear();
@@ -91,6 +181,9 @@ impl BrowserHost {
                         t.scroll_cursor = Default::default();
                         t.find.step(crate::find::FindEvent::DocumentChanged);
                         let awake = self.visible_tabs.contains(&t.id) || self.unthrottled_tabs.contains(&t.id);
+                        if !awake {
+                            t.surface.clear();
+                        }
                         crate::residency::step(
                             &mut t.residency,
                             crate::residency::ResidencyEvent::EngineReset {
@@ -232,6 +325,7 @@ impl BrowserHost {
                     self.tab_favicons.remove(&tab_id);
                     self.visible_tabs.retain(|&x| x != tab_id);
                     self.unthrottled_tabs.remove(&tab_id);
+                    self.retained_hidden.retain(|&x| x != tab_id);
                     let fatal_close = if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
                         let removed = self.tabs.remove(pos);
                         removed.surface.clear();
@@ -318,7 +412,7 @@ impl BrowserHost {
                 | EngineMsg::AuthRequest { .. } | EngineMsg::AuthReset { .. } | EngineMsg::AuthAgentRequired { .. }
                 | EngineMsg::PopupOpen { .. } | EngineMsg::PopupBlocked { .. }
                 | EngineMsg::AppLinkBlocked { .. } | EngineMsg::PasskeyRefused { .. }
-                | EngineMsg::FileChooserBlocked { .. } | EngineMsg::CopiedImage { .. }
+                | EngineMsg::FileChooserBlocked { .. } | EngineMsg::CopiedImage { .. } | EngineMsg::CopyImageFailed { .. }
                 | EngineMsg::CopiedText { .. } | EngineMsg::DownloadOnlyTab { .. } => {
                     changed |= self.handle_prompt_msg(msg);
                 }
@@ -400,6 +494,16 @@ impl BrowserHost {
                 other => {
                     changed |= self.handle_extension_msg(other);
                 }
+            }
+        }
+        if !mail.is_empty() {
+            let mut held = self.held.borrow_mut();
+            while let Some(rest) = mail.pop_back() {
+                held.push_front(rest);
+            }
+            drop(held);
+            if let Some(wake) = self.message_waker() {
+                wake();
             }
         }
         #[cfg(feature = "engine")]
@@ -519,9 +623,75 @@ impl BrowserHost {
         }
     }
 
+    /// Host-authoritative hidden-tab snapshot retention & LRU eviction. Only live, confirmed
+    /// engine tabs enter the bounded LRU; eviction clears the desktop surface, forgets the Linux
+    /// dmabuf pool, transitions residency to `HiddenSnapshot::Dropped`, and records the evicted
+    /// tab id in `drops` so the caller emits `HostMsg::DropHiddenFrame` strictly after
+    /// `SetVisibleTabs` / `SetTabUnthrottled` puts the tab into `TabRenderMode::Hidden`.
+    fn release_or_retain_hidden(&mut self, tab_id: u64, drops: &mut Vec<u64>) {
+        let can_retain = self.is_connected()
+            && self.caps.retain_hidden_frame()
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.id == tab_id && t.has_engine_tab && t.engine_confirmed);
+        if can_retain {
+            self.retained_hidden.retain(|&x| x != tab_id);
+            self.retained_hidden.push_back(tab_id);
+            while self.retained_hidden.len() > MAX_RETAINED_HIDDEN_SURFACES {
+                let Some(evicted) = self.retained_hidden.pop_front() else { break };
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == evicted) {
+                    t.surface.clear();
+                    crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::DropHiddenSnapshot);
+                }
+                self.forget_dmabuf_pool(evicted);
+                drops.push(evicted);
+            }
+        } else {
+            self.retained_hidden.retain(|&x| x != tab_id);
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                t.surface.clear();
+                crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::DropHiddenSnapshot);
+            }
+            self.forget_dmabuf_pool(tab_id);
+            drops.push(tab_id);
+        }
+    }
+
+    /// Sends `HostMsg::Resize` ahead of `HostMsg::SetVisibleTabs` for a tab about to become
+    /// visible at `(width_pt, height_pt, scale)` so CEF wakes already sized to the target pane
+    /// instead of painting a stale-width frame first. Skips device-emulated tabs.
+    pub fn pre_resize_tab(&mut self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
+        if !self.is_connected() || width_pt < 1.0 || height_pt < 1.0 || scale <= 0.0 {
+            return;
+        }
+        let scale = scale.max(1.0);
+        let mut should_send = false;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if t.device.is_some() || !t.has_engine_tab {
+                return;
+            }
+            let changed = t.sent_resize.is_none_or(|(pw, ph, ps)| {
+                (pw - width_pt).abs() > 0.5
+                    || (ph - height_pt).abs() > 0.5
+                    || (ps - scale).abs() > 0.01
+            });
+            if changed {
+                t.viewport_pt = (width_pt, height_pt);
+                t.scale = scale;
+                t.sent_resize = Some((width_pt, height_pt, scale));
+                should_send = true;
+            }
+        }
+        if should_send {
+            self.send(HostMsg::Resize { tab_id, width_pt, height_pt, scale });
+        }
+    }
+
     /// Updates the exact set of visible browser pane tabs (deduplicated; no-op if unchanged).
-    /// Clears desktop-side retained surfaces (and Linux dmabuf pools) only when the engine
-    /// supports `Ready.tab_lifecycle` and the hiding tab is not held awake by an RPC hold.
+    /// When `Ready.retain_hidden_frame` is advertised, recently-hidden tabs retain their last
+    /// painted frame up to `MAX_RETAINED_HIDDEN_SURFACES` so switching tabs or closing a tab
+    /// never flashes blank on Frame 0.
     pub fn set_visible_tabs(&mut self, ids: &[u64]) {
         let mut next = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -532,14 +702,19 @@ impl BrowserHost {
         if self.visible_tabs == next {
             return;
         }
+        for &id in &next {
+            self.retained_hidden.retain(|&x| x != id);
+        }
         let can_release = self.caps.tab_lifecycle();
-        for &old_id in &self.visible_tabs {
-            if !next.contains(&old_id) && can_release && !self.unthrottled_tabs.contains(&old_id) {
-                if let Some(t) = self.tabs.iter().find(|t| t.id == old_id) {
-                    t.surface.clear();
-                }
-                self.forget_dmabuf_pool(old_id);
-            }
+        let hiding: Vec<u64> = self
+            .visible_tabs
+            .iter()
+            .copied()
+            .filter(|old_id| !next.contains(old_id) && can_release && !self.unthrottled_tabs.contains(old_id))
+            .collect();
+        let mut drops = Vec::new();
+        for old_id in hiding {
+            self.release_or_retain_hidden(old_id, &mut drops);
         }
         self.visible_tabs = next;
         self.sync_all_residency(rune::time::Instant::now());
@@ -548,6 +723,11 @@ impl BrowserHost {
         }
         if self.caps.tab_lifecycle() {
             self.send(HostMsg::SetVisibleTabs { tab_ids: self.visible_tabs.clone() });
+            if self.caps.retain_hidden_frame() {
+                for tab_id in drops {
+                    self.send(HostMsg::DropHiddenFrame { tab_id });
+                }
+            }
         } else if let Some(&first) = self.visible_tabs.first()
             && self.focused_tab != Some(first)
         {
@@ -556,8 +736,7 @@ impl BrowserHost {
     }
 
     /// Sets or clears the explicit agent RPC unthrottle hold on `tab_id` (deduplicated per tab,
-    /// gated on `Ready.tab_lifecycle`). When a hidden tab releases its hold, clears its retained
-    /// surface and Linux dmabuf pool as well.
+    /// gated on `Ready.tab_lifecycle`).
     pub fn set_tab_unthrottled(&mut self, tab_id: u64, active: bool) {
         let changed = if active {
             self.unthrottled_tabs.insert(tab_id)
@@ -567,15 +746,20 @@ impl BrowserHost {
         if !changed {
             return;
         }
-        self.sync_tab_residency(tab_id, rune::time::Instant::now());
-        if !active && self.caps.tab_lifecycle() && !self.visible_tabs.contains(&tab_id) {
-            if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
-                t.surface.clear();
-            }
-            self.forget_dmabuf_pool(tab_id);
+        let mut drops = Vec::new();
+        if active {
+            self.retained_hidden.retain(|&x| x != tab_id);
+        } else if self.caps.tab_lifecycle() && !self.visible_tabs.contains(&tab_id) {
+            self.release_or_retain_hidden(tab_id, &mut drops);
         }
+        self.sync_tab_residency(tab_id, rune::time::Instant::now());
         if self.is_connected() && self.caps.tab_lifecycle() {
             self.send(HostMsg::SetTabUnthrottled { tab_id, active });
+            if self.caps.retain_hidden_frame() {
+                for dropped_id in drops {
+                    self.send(HostMsg::DropHiddenFrame { tab_id: dropped_id });
+                }
+            }
         }
     }
 }

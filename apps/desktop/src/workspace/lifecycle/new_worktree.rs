@@ -100,13 +100,15 @@ impl NewWorktreeHost for App {
     }
 
     fn last_used_destination(&self, project_id: &str) -> Option<&str> {
-        self.settings.last_used.get(project_id).map(String::as_str)
+        let scope = crate::servers::runtime::active(self).scope().to_string();
+        self.settings.last_used_for(&scope, project_id)
     }
 
     fn set_last_used_destination(&mut self, project_id: String, place: &str) {
+        let scope = crate::servers::runtime::active(self).scope().to_string();
         let place = place.to_owned();
         self.change_settings(|s| {
-            s.last_used.insert(project_id, place);
+            s.set_last_used_for(&scope, &project_id, place);
         });
     }
 
@@ -162,6 +164,10 @@ impl App {
         opencode_feature_workspace_tools::new_worktree::project_worktrees(self, project, root)
     }
 
+    pub(crate) fn project_worktree_at(&self, project: &str, dir: &str) -> Option<String> {
+        opencode_feature_workspace_tools::new_worktree::worktree_at(self, project, dir)
+    }
+
     pub(crate) fn has_worktree_at(&self, project: &Project, dir: &str) -> bool {
         opencode_feature_workspace_tools::new_worktree::has_worktree_at(self, project, dir)
     }
@@ -185,6 +191,57 @@ impl App {
 
     pub(crate) fn worktree_updated(&self, project: &str) {
         opencode_feature_workspace_tools::new_worktree::worktree_updated(self, project);
+    }
+
+    /// Ensures the active session's Git project has its worktree inventory listed and refreshed
+    /// (`packages/app/src/workspaces/location.tsx:81-87`: `worktrees.list(id)` + `worktrees.refresh(id)`),
+    /// discovering linked Git worktrees even when created outside OpenCode.
+    pub(crate) fn ensure_session_worktrees(&mut self, session_id: &str, force: bool) {
+        if !self.live() || self.fixture_run.stage.is_some() {
+            return;
+        }
+        let Some(info) = self.session(session_id) else { return };
+        let dir = self.queue.starts.directory(&info.id).unwrap_or(&info.directory);
+        let Some(project) = self.project_for_session_in(info, dir) else { return };
+        if project.id == "global" || !opencode_kit::model::project_git(&project.id) {
+            return;
+        }
+        let pid = project.id.clone();
+        let root = project.directory.clone();
+        let in_root = opencode_kit::path::same(opencode_kit::path::trim(&root), opencode_kit::path::trim(dir));
+        let known = in_root || crate::view::location::worktree_name(self, Some(project), dir).is_some();
+        if !self.new_worktree().is_listed(&pid) {
+            self.list_worktrees(&pid);
+        }
+        let key = crate::servers::runtime::active(self).clone();
+        let refresh_key = format!("{}:{pid}", key.as_str());
+        let first = self.new_worktree_mut().mark_refreshed(refresh_key);
+        if !first && !(force && !known) {
+            return;
+        }
+        self.job(move |srv| {
+            let body = serde_json::json!({ "projectID": pid });
+            let listed = if srv.write("POST", "/api/worktree/refresh", Some(body)).is_ok() {
+                srv.get(&format!("/api/worktree?projectID={}", crate::switcher::encode(&pid)))
+                    .ok()
+                    .map(|v| (opencode_kit::model::parse_worktrees(&v, &root), opencode_kit::model::parse_managed_worktrees(&v, &root)))
+            } else {
+                None
+            };
+            Box::new(move |s: &mut App, _tx: &mut Tx| {
+                if let Some((directories, managed)) = listed {
+                    crate::servers::runtime::with_server(s, &key, |s| {
+                        s.worktrees_listed(pid, directories, managed);
+                    });
+                }
+            }) as crate::jobs::Apply
+        });
+    }
+
+    /// Clears cached per-project worktree refresh markers for the active server on reconnect.
+    pub(crate) fn forget_refreshed_worktrees(&mut self) {
+        let prefix = format!("{}:", crate::servers::runtime::active(self).as_str());
+        self.new_worktree_mut().forget_refreshed(&prefix);
     }
 
     pub(crate) fn branches_listed(&mut self, directory: &str, search: &str, branches: Option<Vec<String>>) -> bool {
@@ -242,7 +299,8 @@ impl Feature<App> for WorkspaceToolsFeature {
             .register_slot(&crate::start_location::SERVER_DIRECTORIES)
             .register_slot(&crate::fulltext::FULLTEXT)
             .register_slot(&crate::home_search::HOME_SEARCH)
-            .register_slot(&crate::rune_mcp::RUNE_MCP);
+            .register_slot(&crate::rune_mcp::RUNE_MCP)
+            .register_slot(&crate::rune_mcp::RUNE_MCP_STAMP);
         builder.add_command(
             CommandEntry::<App>::from_key(
                 "session.location.select",

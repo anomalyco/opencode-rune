@@ -18,12 +18,54 @@ use crate::tabs::Tab;
 
 pub static TAB_GROUPS: Slot<TabGroupsState> = Slot::new();
 
+type CellVer = (u32, u64);
+
+#[inline]
+fn cell_ver<T>(t: &rune::Tracked<T>) -> CellVer {
+    (rune::Tracked::id(t), rune::Tracked::version(t))
+}
+
+#[inline]
+fn slot_ver<T: 'static>(s: &App, id: &'static Slot<T>) -> CellVer {
+    (s.kernel.slots.cell_id(id), s.kernel.slots.version(id))
+}
+
+/// Untracked stamp covering every source that can change `servers::registry::visible(s)` count.
+/// Swapped `Tracked` cells key on `(id, version)` so `peer::join` / `Half::swap` cannot collide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ServerStamp {
+    servers: u64,
+    plugin_sources: u64,
+    sidecar: u64,
+    source: CellVer,
+    hidden: u64,
+}
+
+/// Untracked stamp covering every input that can create or change an auto group while `on(s)` is true.
+/// Paired with the active `ServerKey` in `GroupLayout::seen_auto` to guard `Half::swap` switches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AutoStamp {
+    tabs: CellVer,
+    sessions: CellVer,
+    projects: CellVer,
+    checkout: CellVer,
+    tab_groups: CellVer,
+    strip_motion: CellVer,
+    new_worktree: CellVer,
+    project_sandboxes: u64,
+    servers: ServerStamp,
+}
+
 /// Transient layout geometry and active horizontal tear-out state, kept outside tracked view state
 /// so layout callbacks never dirty or trigger view rebuilds (`ours.md` §3.2).
 #[derive(Default)]
 pub struct GroupLayout {
     pub rects: RefCell<HashMap<String, [f32; 4]>>,
     pub tearing: Cell<bool>,
+    seen_tabs_ver: Cell<Option<u64>>,
+    seen_current_ver: Cell<Option<(u64, u64, u64, u64)>>,
+    seen_auto: RefCell<Option<(AutoStamp, opencode_kit::servers::ServerKey)>>,
+    visible_servers: Cell<Option<(ServerStamp, usize)>>,
 }
 
 pub static LAYOUT: Slot<GroupLayout> = Slot::new();
@@ -58,15 +100,81 @@ pub fn torn_out(s: &App) -> bool {
     s.kernel.slots.untracked(&LAYOUT).tearing.get()
 }
 
+/// Clears any stale horizontal tear-out flag (and restores a torn-out preview window) when a
+/// fresh press begins or the window loses focus.
+pub fn cancel_tab_tear(s: &mut App) {
+    if torn_out(s) {
+        s.kernel.slots.untracked(&LAYOUT).tearing.set(false);
+        s.tear_back();
+    }
+}
+
 /// Whether grouped side tabs are active (`isGroupedSidebarList`, `titlebar.tsx:638`).
 pub fn on(s: &App) -> bool {
-    s.settings.tab_groups()
+    !s.narrow()
+        && s.settings.tab_groups()
         && s.tab_layout() == crate::layout_state::TabLayout::Vertical
         && s.settings.sidebar_organize.effective() == crate::settings::Organize::List
 }
 
+fn server_stamp(s: &App) -> ServerStamp {
+    ServerStamp {
+        servers: crate::servers::version(),
+        plugin_sources: crate::plugin_host::server_sources::version(),
+        sidecar: crate::servers::runtime::sidecar_stamp(),
+        source: cell_ver(&s.source),
+        hidden: crate::projects::home::store_version(),
+    }
+}
+
+fn auto_stamp(s: &App) -> AutoStamp {
+    AutoStamp {
+        tabs: cell_ver(&s.tabs),
+        sessions: cell_ver(&s.sessions),
+        projects: cell_ver(&s.projects),
+        checkout: cell_ver(s.checkout.tracked()),
+        tab_groups: slot_ver(s, &TAB_GROUPS),
+        strip_motion: slot_ver(s, &crate::tabs::strip_motion::STRIP_MOTION),
+        new_worktree: slot_ver(s, &crate::new_worktree::NEW_WORKTREE),
+        project_sandboxes: opencode_kit::model::project_sandboxes_version(),
+        servers: server_stamp(s),
+    }
+}
+
+fn store_auto_stamp(s: &App, stamp: AutoStamp) {
+    let active = crate::servers::runtime::active(s);
+    let mut slot = s.kernel.slots.untracked(&LAYOUT).seen_auto.borrow_mut();
+    match slot.as_mut() {
+        Some((prev, prev_active)) => {
+            *prev = stamp;
+            if prev_active != active {
+                *prev_active = active.clone();
+            }
+        }
+        None => *slot = Some((stamp, active.clone())),
+    }
+}
+
+/// Visible server count without `registry::visible`'s extra `Vec<Entry>` clone, cached against
+/// `ServerStamp` in the untracked `LAYOUT` slot.
 pub fn servers(s: &App) -> usize {
-    crate::servers::registry::list(s).len()
+    let stamp = server_stamp(s);
+    let cache = &s.kernel.slots.untracked(&LAYOUT).visible_servers;
+    if let Some((seen, count)) = cache.get()
+        && seen == stamp
+    {
+        return count;
+    }
+    let all = crate::servers::registry::list(s);
+    let count = if all.is_empty() {
+        0
+    } else {
+        let hidden = crate::projects::home::hidden();
+        let shown = all.iter().filter(|e| !hidden.contains(&e.key())).count();
+        if shown > 0 { shown } else { 1 }
+    };
+    cache.set(Some((stamp, count)));
+    count
 }
 
 pub fn effective_mode(s: &App) -> Mode {
@@ -79,10 +187,17 @@ pub fn restore(s: &mut App) {
     let doc = crate::storage::json(&ns, ROW).map(|v| Doc::from_json(&v)).unwrap_or_default();
     let keys: Vec<String> = s.tabs.iter().map(tab_key).collect();
     let cur = s.current_tab();
+    let tabs_ver = rune::Tracked::version(&s.tabs);
+    let cur_ver = (rune::Tracked::version(&s.route), tabs_ver, rune::Tracked::version(&s.sessions), s.checkout.version());
     let st = state_mut(s);
     st.doc = doc;
     st.seen_tabs = keys;
     st.seen_current = cur;
+    let layout = s.kernel.slots.untracked(&LAYOUT);
+    layout.seen_tabs_ver.set(Some(tabs_ver));
+    layout.seen_current_ver.set(Some(cur_ver));
+    *layout.seen_auto.borrow_mut() = None;
+    layout.visible_servers.set(None);
 }
 
 fn save(s: &App) {
@@ -132,9 +247,28 @@ fn folder_name(dir: &str) -> String {
 }
 
 pub fn groups(s: &App, items: &[Meta]) -> Option<Vec<Group>> {
-    let known: Vec<String> = crate::servers::registry::list(s).iter().map(|e| e.key().as_str().to_owned()).collect();
+    let known: Vec<String> = crate::servers::registry::visible(s).iter().map(|e| e.key().as_str().to_owned()).collect();
     let st = state(s);
-    model::build(items, &st.doc, known.len(), &known, &st.filter.text, opencode_i18n::t!("sidebar.view.other"))
+    let mut built = model::build(items, &st.doc, known.len(), &known, &st.filter.text, opencode_i18n::t!("sidebar.view.other"))?;
+    for g in &mut built {
+        g.all.retain(|&i| s.tabs.get(i).is_some_and(|t| s.tab_in_strip(t)));
+        g.visible.retain(|&i| s.tabs.get(i).is_some_and(|t| s.tab_in_strip(t)));
+    }
+    built.retain(|g| !g.all.is_empty());
+    Some(built)
+}
+
+/// Visible tab UIDs from already-computed `list` in exact visual grouped order.
+pub fn visible_uids_from(s: &App, list: &[Group]) -> Vec<String> {
+    let mut out = Vec::new();
+    for g in list {
+        for &idx in &g.visible {
+            if let Some(t) = s.tabs.get(idx) {
+                out.push(t.uid());
+            }
+        }
+    }
+    out
 }
 
 /// Visible tab UIDs in exact visual grouped order (for `nav_order()`, ⌘1–9, and `#63089` hints).
@@ -144,22 +278,15 @@ pub fn visible_uids(s: &App) -> Option<Vec<String>> {
     }
     let items = metas(s);
     let list = groups(s, &items)?;
-    let mut out = Vec::new();
-    for g in list {
-        for &idx in &g.visible {
-            if let Some(t) = s.tabs.get(idx) {
-                out.push(t.uid());
-            }
-        }
-    }
-    Some(out)
+    Some(visible_uids_from(s, &list))
 }
 
 /// Next visible tab UID when closing `uid` while grouped side tabs are active (`closeTab`,
 /// `tab-groups-ui.tsx:396-415`, #65165). Keeps collapsed groups closed instead of stepping into a
 /// hidden tab-order neighbour and auto-expanding its group.
 pub fn next_visible_after_closing(s: &App, uid: &str) -> Option<String> {
-    let visible = visible_uids(s)?;
+    let mut visible = visible_uids(s)?;
+    visible.retain(|u| u == uid || !crate::tabs::strip_motion::closing_uid(s, u));
     let at = visible.iter().position(|u| u == uid)?;
     visible.get(at + 1).or_else(|| at.checked_sub(1).and_then(|p| visible.get(p))).cloned()
 }
@@ -188,26 +315,52 @@ fn has_unremembered_auto_group(s: &App) -> bool {
         st.doc.group_order.iter().any(|k| k.strip_prefix(prefix) == Some(seed))
             && st.doc.colors.keys().any(|k| k.strip_prefix(prefix) == Some(seed))
     };
+    if mode == Mode::None {
+        return false;
+    }
+    let hidden = crate::projects::home::hidden();
+    let visible = |t: &Tab| hidden.is_empty() || !hidden.contains(&t.server) || s.tab_visible(t);
     match mode {
         Mode::None => false,
-        Mode::Server => s.tabs.iter().any(|t| !known("server:", t.server.as_str())),
-        Mode::Project => s.tabs.iter().any(|t| !known("project:", project_seed(s, t))),
+        Mode::Server => s.tabs.iter().any(|t| visible(t) && !known("server:", t.server.as_str())),
+        Mode::Project => s.tabs.iter().any(|t| visible(t) && !known("project:", project_seed(s, t))),
     }
 }
 
 /// Records the position and default color of any newly visible automatic group (`rememberAutoGroups`,
-/// #65165), using an allocation-free fast check so steady-state frames do no work.
+/// #65165), gated behind an untracked version stamp so steady-state frames allocate nothing.
 pub fn remember_auto(s: &mut App) -> bool {
-    if !on(s) || !has_unremembered_auto_group(s) {
+    if !on(s) {
+        return false;
+    }
+    let stamp = auto_stamp(s);
+    let active = crate::servers::runtime::active(s);
+    if s.kernel
+        .slots
+        .untracked(&LAYOUT)
+        .seen_auto
+        .borrow()
+        .as_ref()
+        .is_some_and(|(seen, seen_active)| *seen == stamp && seen_active == active)
+    {
+        return false;
+    }
+    if !has_unremembered_auto_group(s) {
+        store_auto_stamp(s, stamp);
         return false;
     }
     let items = metas(s);
     let remembered = groups(s, &items).and_then(|gs| model::remember_auto_groups(&gs, &s.kernel.slots.untracked(&TAB_GROUPS).doc));
-    let Some((group_order, colors)) = remembered else { return false };
+    let Some((group_order, colors)) = remembered else {
+        store_auto_stamp(s, stamp);
+        return false;
+    };
     update(s, |d| {
         d.group_order = group_order;
         d.colors = colors;
     });
+    let after = auto_stamp(s);
+    store_auto_stamp(s, after);
     true
 }
 
@@ -255,21 +408,26 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    let keys: Vec<String> = s.tabs.iter().map(tab_key).collect();
-    let st = s.kernel.slots.untracked(&TAB_GROUPS);
-    if keys != st.seen_tabs {
-        let reconciled = model::reconcile(&st.seen_tabs, &keys, &st.doc.manual_assignments);
-        state_mut(s).seen_tabs = keys.clone();
-        changed = true;
-        if let Some(assignments) = reconciled {
-            update(s, |d| {
-                d.manual_groups = model::prune_empty(&d.manual_groups, &assignments);
-                d.manual_assignments = assignments;
-            });
+    let tabs_ver = rune::Tracked::version(&s.tabs);
+    if s.kernel.slots.untracked(&LAYOUT).seen_tabs_ver.get() != Some(tabs_ver) {
+        let keys: Vec<String> = s.tabs.iter().map(tab_key).collect();
+        let st = s.kernel.slots.untracked(&TAB_GROUPS);
+        if keys != st.seen_tabs {
+            let reconciled = model::reconcile(&st.seen_tabs, &keys, &st.doc.manual_assignments);
+            state_mut(s).seen_tabs = keys.clone();
+            changed = true;
+            if let Some(assignments) = reconciled {
+                update(s, |d| {
+                    d.manual_groups = model::prune_empty(&d.manual_groups, &assignments);
+                    d.manual_assignments = assignments;
+                });
+            }
+            if on(s) {
+                canonicalize_now(s);
+            }
         }
-        if on(s) {
-            canonicalize_now(s);
-        }
+        let after_tabs_ver = rune::Tracked::version(&s.tabs);
+        s.kernel.slots.untracked(&LAYOUT).seen_tabs_ver.set(Some(after_tabs_ver));
     }
 
     let focused = match &s.kernel.slots.untracked(&TAB_GROUPS).rename {
@@ -282,13 +440,22 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    let current = s.current_tab();
-    if s.kernel.slots.untracked(&TAB_GROUPS).seen_current != current {
-        state_mut(s).seen_current = current.clone();
-        if on(s) {
-            expand_current(s, current.as_deref());
+    let cur_ver = (
+        rune::Tracked::version(&s.route),
+        rune::Tracked::version(&s.tabs),
+        rune::Tracked::version(&s.sessions),
+        s.checkout.version(),
+    );
+    if s.kernel.slots.untracked(&LAYOUT).seen_current_ver.get() != Some(cur_ver) {
+        let current = s.current_tab();
+        if s.kernel.slots.untracked(&TAB_GROUPS).seen_current != current {
+            state_mut(s).seen_current = current.clone();
+            if on(s) {
+                expand_current(s, current.as_deref());
+            }
+            changed = true;
         }
-        changed = true;
+        s.kernel.slots.untracked(&LAYOUT).seen_current_ver.set(Some(cur_ver));
     }
     if remember_auto(s) {
         changed = true;
@@ -331,7 +498,7 @@ fn unnamed(n: usize) -> String {
 }
 
 pub fn create(s: &mut App, seed: Option<&str>) {
-    let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.first().map(Tab::uid));
+    let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid));
     let Some(key) = uid.and_then(|uid| s.tab(&uid).map(tab_key)) else { return };
     let id = crate::windows::store::new_id();
     update(s, |d| {
@@ -422,6 +589,10 @@ pub fn handle_tab_tear(s: &mut App, uid: &str, tab_index: usize, d: &rune::Drag,
     let was_tearing = torn_out(s);
     let now_tearing = d.dx.abs() >= TEAR_DX;
     match d.phase {
+        rune::Phase::Down if was_tearing => {
+            cancel_tab_tear(s);
+            false
+        }
         rune::Phase::Move if now_tearing || was_tearing => {
             if now_tearing && !was_tearing {
                 state_mut(s).drag = drag::State::Idle;

@@ -3,6 +3,7 @@
 
 pub mod calls;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -67,6 +68,15 @@ enum LiveEvent {
     PruneExpired { now_ms: i64 },
 }
 
+/// Explicit timer-arming state for the shared 1 Hz run-clock wake so repeated polls within the
+/// same second do not push duplicate deadlines into `wake_deadlines`.
+#[derive(Clone, Copy, Default)]
+enum ClockWake {
+    #[default]
+    Idle,
+    Armed { due_ms: i64, due_clock: f64 },
+}
+
 /// What the event stream says about subagents beyond running or not.
 #[derive(Default)]
 pub struct Live {
@@ -80,8 +90,10 @@ pub struct Live {
     pub(crate) ends: HashMap<String, Vec<(i64, bool)>>,
     /// When each subagent call began, by its tool part, for calls made while we watched.
     pub called: HashMap<String, i64>,
-    /// The last poll's clock, to tell when a second has passed.
-    polled: i64,
+    /// The last poll's clock while a running time is shown (`None` while hidden so idle sessions
+    /// incur zero 1 Hz writes and fallback reads never see a stale timestamp).
+    polled: Option<i64>,
+    wake: Cell<ClockWake>,
 }
 
 impl Live {
@@ -173,8 +185,32 @@ pub fn step_of(name: &str, input: &Value) -> String {
         "skill" => get("name"),
         _ => None,
     };
+    format_step_target(name, target.as_deref())
+}
+
+pub fn step_of_summary(name: &str, sum: &opencode_kit::model::ToolSummary) -> String {
+    let base;
+    let target = match name {
+        "shell" | "bash" => sum.input.description.as_deref().or(sum.input.command.as_deref()),
+        "read" | "write" | "edit" => match sum.input.raw_file_or_path() {
+            Some(p) => {
+                base = opencode_kit::path::basename(p).to_owned();
+                Some(base.as_str())
+            }
+            None => None,
+        },
+        "grep" | "glob" => sum.input.pattern.as_deref(),
+        "task" | "subagent" => sum.input.description.as_deref(),
+        "webfetch" => sum.input.url.as_deref(),
+        "skill" => sum.input.input_name.as_deref(),
+        _ => None,
+    };
+    format_step_target(name, target)
+}
+
+fn format_step_target(name: &str, target: Option<&str>) -> String {
     let verb = session_view::turns::tool_title(name);
-    match target.map(|t| t.lines().next().unwrap_or("").trim().to_owned()).filter(|t| !t.is_empty()) {
+    match target.map(|t| t.lines().next().unwrap_or("").trim()).filter(|t| !t.is_empty()) {
         Some(t) => format!("{verb} {t}"),
         None => verb.to_owned(),
     }
@@ -296,40 +332,68 @@ pub fn run_started(host: &dyn AgentRowsHost, child: &str, call: Option<i64>) -> 
 /// subagent bar and the capsule's list tick together, exactly a second apart, whenever
 /// each run started.
 pub fn run_clock(host: &dyn AgentRowsHost) -> i64 {
-    host.now_ms().div_euclid(1000) * 1000
+    host.agent_rows().polled.unwrap_or_else(|| host.now_ms()).div_euclid(1000) * 1000
 }
 
 /// Wakes the host once on each whole second of [`run_clock`] while the page shows a running
 /// time; true when one just passed.
 pub fn poll(host: &mut dyn AgentRowsHost, tx: &mut Tx) -> bool {
-    let (now, last) = (host.now_ms(), host.agent_rows().polled);
-    // Only the second matters (below): the rows are written once a second, not every poll.
-    if now.div_euclid(1000) != last.div_euclid(1000) {
-        host.agent_rows_mut().polled = now;
-    }
+    let now = host.now_ms();
     if host.agent_rows().has_expired_ended(now) {
         host.agent_rows_mut().step(LiveEvent::PruneExpired { now_ms: now });
     }
     if host.running_sessions().is_empty() || !run_times_shown(host) {
+        let rows = host.agent_rows();
+        rows.wake.set(ClockWake::Idle);
+        if rows.polled.is_some() {
+            host.agent_rows_mut().polled = None;
+        }
         return false;
     }
     let second = now.div_euclid(1000);
-    let wait_ms = ((second + 1) * 1000 - now).max(0) as u64;
-    tx.wake_after(Duration::from_millis(wait_ms));
-    second != last.div_euclid(1000)
+    let prev_second = host.agent_rows().polled.map(|ms| ms.div_euclid(1000));
+    let ticked = prev_second != Some(second);
+    // Only the second matters: written once a second while a running time is actually visible.
+    if ticked {
+        host.agent_rows_mut().polled = Some(now);
+    }
+    let next_due_ms = (second + 1) * 1000;
+    let now_clock = host.clock();
+    let wake_cell = &host.agent_rows().wake;
+    if !matches!(
+        wake_cell.get(),
+        ClockWake::Armed { due_ms, due_clock }
+            if due_clock > now_clock + 1e-6 && due_clock - now_clock <= 1.5 && due_ms <= next_due_ms
+    ) {
+        let wait_ms = (next_due_ms - now).max(1) as u64;
+        wake_cell.set(ClockWake::Armed { due_ms: next_due_ms, due_clock: now_clock + wait_ms as f64 / 1000.0 });
+        tx.wake_after(Duration::from_millis(wait_ms));
+    }
+    ticked
 }
 
 /// `child`'s latest steps between `from` and `to` (either open), newest last, and how many
 /// came before them; None when we saw none.
 pub(crate) fn steps_in(host: &dyn AgentRowsHost, child: &str, from: Option<i64>, to: Option<i64>) -> Option<(Vec<String>, usize)> {
     let log = host.agent_rows().steps.get(child)?;
-    let mine: Vec<&String> = log.list.iter().filter(|s| from.is_none_or(|f| s.0 >= f) && to.is_none_or(|t| s.0 < t)).map(|s| &s.1).collect();
+    let mut ring: [&str; KEEP] = [""; KEEP];
+    let mut matched = 0usize;
+    for (at, step) in &log.list {
+        if from.is_none_or(|f| *at >= f) && to.is_none_or(|t| *at < t) {
+            ring[matched % KEEP] = step.as_str();
+            matched += 1;
+        }
+    }
     // Steps the log let go of came before every step it kept: count them when the window
     // reaches back past the newest of them.
     let dropped = if log.dropped > 0 && from.is_none_or(|f| f <= log.dropped_at) { log.dropped } else { 0 };
-    let count = mine.len() + if mine.is_empty() { 0 } else { dropped };
-    let shown: Vec<String> = mine[mine.len().saturating_sub(KEEP)..].iter().map(|s| (*s).clone()).collect();
-    let n = shown.len();
+    let count = matched + if matched == 0 { 0 } else { dropped };
+    let n = matched.min(KEEP);
+    let start = matched - n;
+    let mut shown = Vec::with_capacity(n);
+    for i in start..matched {
+        shown.push(ring[i % KEEP].to_owned());
+    }
     Some((shown, count - n))
 }
 
@@ -337,7 +401,7 @@ pub(crate) fn steps_in(host: &dyn AgentRowsHost, child: &str, from: Option<i64>,
 fn last_tool(host: &dyn AgentRowsHost, child: &str, from: Option<i64>) -> Option<String> {
     steps_of(host, child, from, None).find_map(|a| {
         a.parts.iter().rev().find_map(|p| match p {
-            Part::Tool { name, input, .. } => Some(step_of(name, input)),
+            Part::Tool { name, payload, .. } => Some(step_of_summary(name, payload.summary())),
             _ => None,
         })
     })

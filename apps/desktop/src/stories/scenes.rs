@@ -3,6 +3,7 @@ use opencode_kit::model::Message;
 use crate::{App, Route};
 
 pub(crate) fn open_scene(s: &mut App) {
+    opencode_ui::readability::reset_table_look();
     let id = s.fixture_run.fixture["open"].as_str().map(str::to_owned).or_else(|| s.sessions.first().map(|x| x.id.clone()));
     if let Some(id) = id {
         *s.route = Route::here(id.clone());
@@ -82,6 +83,14 @@ rune_register::register!(SCENE_LIST: Scene = [
     }),
     // The open session's turn still running, so Enter steers and ⌘⏎ queues.
     ("busy", busy_scene),
+    // New Navigation with the open session's turn running: its row's radar and the Running shelf.
+    ("new-navigation-busy", |s| {
+        busy_scene(s);
+        side_tabs(s);
+        s.settings.new_navigation.enabled = true;
+        s.settings.new_navigation.mode = crate::settings::new_navigation::NavMode::Sessions;
+        s.settings.new_navigation.running_at_bottom = true;
+    }),
     // Running turn with two active subagents so Working sits above the floating subagents pill.
     ("busy-subagents", |s| {
         busy_scene(s);

@@ -8,7 +8,6 @@ use opencode_kit::client::{DEFAULT_SERVER, Incoming, Request, Server, Write};
 use opencode_kit::model::{Inbox, Pending, Project, SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
 use rune::{KeyEvent, TextEdit, Tx, Waker};
-use serde_json::Value;
 
 use crate::pickers::PickerHost as _;
 use crate::shell::app_state::{
@@ -60,6 +59,13 @@ pub(crate) static CODE_WRAP: opencode_kernel::Slot<std::collections::HashMap<Str
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: opencode_kernel::Slot<rune_kit::math::Client> = opencode_kernel::Slot::new();
+/// Whether AppKit is saving the main window frame yet (`rune_mac::remember_frame`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) static FRAMED: opencode_kernel::Slot<bool> = opencode_kernel::Slot::new();
+/// Monotonic fixture send counter for synthetic reply/prompt IDs.
+pub(crate) static FIXTURE_SENDS: opencode_kernel::Slot<u32> = opencode_kernel::Slot::new();
+/// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
+pub(crate) static AGENT_HOVER: opencode_kernel::Slot<Option<String>> = opencode_kernel::Slot::new();
 
 #[derive(Default)]
 pub struct App {
@@ -88,7 +94,9 @@ pub struct App {
     /// The tab layout's switch and the collapsed sidebar's peek (`layout_state.rs`).
     pub layout: rune::Tracked<layout_state::Shell>,
     /// The Inbox layout's request times, branches and height (`inbox_model.rs`).
-    pub sidebar_inbox: rune::Tracked<inbox_model::SidebarInbox>,
+    pub sidebar_inbox: inbox_model::SidebarInbox,
+    /// Untracked sidebar inbox focus-rescue state machine (`session/inbox/focus.rs`).
+    pub(crate) inbox_focus: crate::session::inbox::focus::FocusRescue,
     /// UI zoom, 1.0 = 100% (see `view::app`).
     pub zoom: rune::Tracked<f32>,
     /// Changed files' diffs (`turn_diffs.rs`).
@@ -118,21 +126,23 @@ pub struct App {
     pub sidebar_w: rune::Tracked<f32>,
     pub composer: rune::Tracked<TextEdit>,
     pub search: rune::Tracked<TextEdit>,
-    pub project_state: rune::Tracked<Box<projects::ProjectsState>>,
+    pub project_state: Box<projects::ProjectsState>,
     pub settings: rune::Tracked<settings::Settings>,
-    /// Server requests on their way back (`jobs`).
-    pub(crate) jobs: rune::Tracked<jobs::Jobs>,
+    /// Server requests on their way back (`jobs`); untracked imperative I/O queues and `picker_reads`.
+    pub(crate) jobs: jobs::Jobs,
     /// Prompts sent and not yet seen back, for rolling a failed one back (`send_failed.rs`).
     pub unsent: rune::Tracked<send_failed::Log>,
-    /// Wall-clock milliseconds for relative times (fixture: its own fixed "now").
-    pub now_ms: rune::Tracked<i64>,
-    pub(crate) clock: rune::Tracked<f64>,
+    /// Raw clocks never subscribe view regions. Visible ages/countdowns use the minute/second
+    /// slots; animation polls invalidate their own state. Boxes preserve the shared deref API.
+    /// Fixture runs keep their deterministic wall clock.
+    pub now_ms: Box<i64>,
+    pub(crate) clock: Box<f64>,
     pub(crate) waker: rune::Tracked<Option<Waker>>,
     pub(crate) launch: rune::Tracked<launch::Launch>,
     /// The plugins: their panels, commands, menus, settings and MCP tools (`plugin_host`).
     pub plugins: rune::Tracked<Box<plugin_host::PluginHost>>,
     /// The server the window works against now and its halves of the others (`servers::runtime`).
-    pub checkout: rune::Tracked<servers::runtime::Checkout>,
+    pub checkout: servers::runtime::Checkout,
     /// The session header's location card: each folder's branch once read.
     pub location: rune::Tracked<view::location::Location>,
     /// Which window this is, and what it keeps of itself (`windows`).
@@ -308,6 +318,9 @@ impl App {
     pub(crate) fn new_window(window: windows::Window) -> App {
         rune::marks::mark("state.load");
         let mut app = telemetry::startup("launch.load", || Self::load(window));
+        if app.persists() {
+            knobs::restore(&mut app);
+        }
         appearance::apply_args(&mut app);
         if let Some(layout) = arg("--tab-layout") {
             app.settings.tab_layout = layout_state::TabLayout::parse(Some(&layout));
@@ -323,25 +336,23 @@ impl App {
         for pair in all.iter().zip(all.iter().skip(1)).filter(|(k, _)| *k == "--knob").map(|(_, v)| v) {
             knobs::apply_arg(&mut app, pair);
         }
+        knobs::mark_synced(&app);
         session_view::scroller::set_device_scale(windows::view_scale(&app));
         rune::marks::mark("state.restored");
         app
     }
 
     pub(crate) fn load_fixture(&mut self, src: &str) {
-        let v: Value = serde_json::from_str(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
+        let (v, transcripts) = opencode_kit::model::parse_fixture_json(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
         self.composer_ext.pickers.load(&v);
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).load(&v);
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.commands = slash::commands(&v["commands"]);
+        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(slash::commands(&v["commands"]));
         *self.fixture_run.base_ms = v["now"].as_i64().unwrap_or(0);
         *self.now_ms = *self.fixture_run.base_ms;
         *self.projects = opencode_kit::model::parse_projects(&v["projects"]);
         *self.sessions = opencode_kit::model::parse_sessions(&v["sessions"]);
-        if let Some(map) = v["messages"].as_object() {
-            for (id, list) in map {
-                let msgs = opencode_kit::model::parse_messages(&serde_json::json!({ "data": list }));
-                self.transcripts.insert(id.clone(), Transcript { session: id.clone(), messages: msgs });
-            }
+        for (id, messages) in transcripts {
+            self.transcripts.insert(id.clone(), Transcript { session: id, messages });
         }
         let ids: Vec<String> = v["tabs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect();
         *self.tabs = ids.iter().map(|id| Tab::session(id.clone(), "", "")).collect();
@@ -389,15 +400,22 @@ impl App {
         };
         // The window starts on the app's own server; its tabs' other servers join as they're listed.
         let server = servers::runtime::bind(self, server);
-        let doc = telemetry::startup("launch.window_doc", || restore::read_window(self));
-        let saved_tabs = doc.tabs.as_ref().map(|list| list.iter().map(|t| Tab::from_doc(t, doc.info(&t.key()))).collect());
-        self.kernel.slots.get_mut(&restore::RESTORE).unread_tabs = doc.unread_tabs.clone();
-        // Desktop's tabs come into a fresh profile's first window only.
-        let beta = self.window.fresh && server.base == DEFAULT_SERVER;
-        match saved_tabs.or_else(|| (beta && !deferred).then(tabs::from_beta).flatten()) {
-            Some(tabs) => *self.tabs = tabs,
-            None if deferred => self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: beta, fallback_fixture }),
-            None => {}
+        let is_settings = self.window.is_settings();
+        let doc = if is_settings {
+            Default::default()
+        } else {
+            telemetry::startup("launch.window_doc", || restore::read_window(self))
+        };
+        if !is_settings {
+            let saved_tabs = doc.tabs.as_ref().map(|list| list.iter().map(|t| Tab::from_doc(t, doc.info(&t.key()))).collect());
+            self.kernel.slots.get_mut(&restore::RESTORE).unread_tabs = doc.unread_tabs.clone();
+            // Desktop's tabs come into a fresh profile's first window only.
+            let beta = self.window.fresh && server.base == DEFAULT_SERVER;
+            match saved_tabs.or_else(|| (beta && !deferred).then(tabs::from_beta).flatten()) {
+                Some(tabs) => *self.tabs = tabs,
+                None if deferred => self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: beta, fallback_fixture }),
+                None => {}
+            }
         }
         if deferred && self.launch.phase(ServerKey::SIDECAR).is_none() {
             self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Waiting { beta_tabs: false, fallback_fixture });
@@ -414,6 +432,8 @@ impl App {
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         *self.layout = layout_state::Shell::at_rest(self.settings.effective_tab_layout());
         tabs::pins::restore(self);
+        tabs::snooze::restore(self);
+        crate::shell::navigation::groups::restore(self);
         tabs::navigation_switch::restore(self);
         view::sidebar::recent_view::restore(self);
         self.load_open_in();
@@ -426,11 +446,13 @@ impl App {
         *self.kernel.slots.get_mut(&prompt_history::PROMPTS) = prompt_history::PromptHistory::load(attended());
         self.composer_ext.pickers.prefs = model_prefs::load();
         crate::pickers::saved::restore(self);
-        telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
-        launch::saved::page_tab::note(self);
-        tabs::groups::restore(self);
-        tabs::auto_groups::restore(self);
-        tabs::sections::restore(self);
+        if !is_settings {
+            telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
+            launch::saved::page_tab::note(self);
+            tabs::groups::restore(self);
+            tabs::auto_groups::restore(self);
+            tabs::sections::restore(self);
+        }
         *self.fixture_run.base_ms = wall_ms();
         *self.now_ms = *self.fixture_run.base_ms;
         let allow_send = !flag("--read-only") && attended();
@@ -444,6 +466,9 @@ impl App {
         }
         // After the saved list: a restored session's folder is its info's.
         crate::location_missing::restore(self);
+        if !is_settings {
+            tabs::navigation_switch::sync(self, &mut Tx::default());
+        }
         *self.diag.status = self.live_status();
         self.resume_settings_page();
         true
@@ -497,7 +522,7 @@ impl App {
             tx.request_paste();
             return true;
         }
-        if let Some(forward) = history::bracket(ev, tx.physical_key()) {
+        if let Some(forward) = history::bracket(ev, tx) {
             self.navigate(forward, tx);
             return true;
         }
@@ -541,13 +566,13 @@ impl App {
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
-        if self.sessions.len() >= 512 {
+        if self.sessions.len() >= session_catalog::THRESHOLD {
             return self
                 .kernel
                 .slots
                 .untracked(&session_catalog::CATALOG)
-                .lookup(&self.sessions, id)
-                .map(|(i, _)| &self.sessions[i]);
+                .lookup_index(&self.sessions, id)
+                .map(|i| &self.sessions[i]);
         }
         self.sessions.iter().find(|s| s.id == id)
     }

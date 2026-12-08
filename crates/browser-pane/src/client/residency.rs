@@ -32,6 +32,9 @@ impl BrowserHost {
         if visit_allowed {
             return true;
         }
+        if !self.site_permissions.has_any_allowed(PermissionKind::Notifications) {
+            return false;
+        }
         let Some(origin) = crate::policy::destination_origin(&t.url) else {
             return false;
         };
@@ -68,7 +71,7 @@ impl BrowserHost {
         if self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id) {
             crate::residency::TabResidency::Active
         } else {
-            crate::residency::TabResidency::Hidden { since: Instant::now() }
+            crate::residency::TabResidency::Hidden { since: Instant::now(), snapshot: crate::residency::HiddenSnapshot::Dropped }
         }
     }
 
@@ -81,7 +84,7 @@ impl BrowserHost {
             let ev = if awake {
                 ResidencyEvent::BecameAwake
             } else {
-                ResidencyEvent::BecameHidden { now }
+                ResidencyEvent::BecameHidden { now, retain_snapshot: self.retained_hidden.contains(&t.id) }
             };
             step(&mut t.residency, ev);
         }
@@ -94,7 +97,7 @@ impl BrowserHost {
             let ev = if awake {
                 ResidencyEvent::BecameAwake
             } else {
-                ResidencyEvent::BecameHidden { now }
+                ResidencyEvent::BecameHidden { now, retain_snapshot: self.retained_hidden.contains(&t.id) }
             };
             step(&mut t.residency, ev);
         }
@@ -116,6 +119,13 @@ impl BrowserHost {
             return false;
         };
         if let Some(f) = send_freeze {
+            if f {
+                self.retained_hidden.retain(|&x| x != tab_id);
+                if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+                    t.surface.clear();
+                }
+                self.forget_dmabuf_pool(tab_id);
+            }
             self.send(HostMsg::FreezeTab { tab_id, frozen: f });
             true
         } else {
@@ -153,6 +163,7 @@ impl BrowserHost {
         t.sent_resize = None;
         t.scroll_cursor = Default::default();
         t.find.step(crate::find::FindEvent::DocumentChanged);
+        self.retained_hidden.retain(|&x| x != tab_id);
         self.forget_dmabuf_pool(tab_id);
         self.pending_opens.retain(|(tid, _)| *tid != tab_id);
         self.cancel_download_save_requests(tab_id);

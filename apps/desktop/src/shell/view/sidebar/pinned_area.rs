@@ -9,6 +9,7 @@ use crate::popup::{self, Item, Menu, MenuButton as _};
 use crate::session_menu::{Spot, Target, preferences};
 use crate::tabs::pins::{self, HiddenMark, PinColor, PinGroup, PinItem, PinRef};
 use opencode_i18n::t;
+use session_view::style::{DOT, DOT_BADGE, Dot, dot_color, status_dot};
 
 /// `sessions-stack` (`packages/ui/src/icons/catalog.ts:393`): Home's glyph in every layout
 /// (`packages/app/src/shell/titlebar/titlebar.tsx:427,438`, `opencode#66594`).
@@ -46,7 +47,7 @@ fn group_colors(c: PinColor, dark: bool) -> (Color, Color, Color) {
 }
 
 /// 10×10 rounded-2 colored square (`[data-slot="pinned-group-rect"]`).
-fn group_square(c: PinColor, dark: bool) -> El {
+pub(crate) fn group_square(c: PinColor, dark: bool) -> El {
     let (bg, border, _) = group_colors(c, dark);
     el().key("group-square")
         .size(10.0, 10.0)
@@ -57,17 +58,13 @@ fn group_square(c: PinColor, dark: bool) -> El {
 }
 
 fn hidden_dot(p: &Pal, mark: HiddenMark, vertical: bool) -> El {
-    let color = match mark {
-        HiddenMark::Attention => p.warning,
-        HiddenMark::Unread => p.accent,
+    let dot = match mark {
+        HiddenMark::Attention => Dot::Attention,
+        HiddenMark::Failed => Dot::Failed,
+        HiddenMark::Unread => Dot::Unread,
     };
     let end = if vertical { 0.0 } else { -3.0 };
-    el().key("group-mark")
-        .pin(None, Some(-3.0), Some(end), None)
-        .size(6.0, 6.0)
-        .radius(3.0)
-        .fill(color)
-        .a11y_hidden()
+    el().key("group-mark").pin(None, Some(-3.0), Some(end), None).child(status_dot(p, dot, DOT_BADGE))
 }
 
 /// Consolidated side tabs: pinned area above, divider, then unpinned open tabs, in their groups
@@ -80,7 +77,7 @@ pub(crate) fn side_tabs(s: &App, p: &Pal) -> El {
     }
     let rest: Vec<usize> = match groups {
         Some(_) => vec![],
-        None => s.tabs.iter().enumerate().filter(|(_, t)| !pins::holds(s, t)).map(|(i, _)| i).collect(),
+        None => s.tabs.iter().enumerate().filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t)).map(|(i, _)| i).collect(),
     };
     let mut content = col().key("consolidated-content").w_full().children(area);
     if let Some(groups) = groups {
@@ -105,11 +102,16 @@ pub(crate) fn side_tabs(s: &App, p: &Pal) -> El {
 
 /// Vertical `PinnedArea` for side tabs (`divider = true`) and Consolidated List (`divider = false`).
 pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
-    let doc = &pins::state(s).doc;
-    if doc.items.is_empty() {
+    let nav_order = s.nav_order();
+    vertical_with_nav(s, p, divider, &nav_order)
+}
+
+/// Vertical `PinnedArea` using a caller-supplied `nav_order` (shared with `recent_consolidated`).
+pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[String]) -> Option<El> {
+    let items = pins::visible_items(s);
+    if items.is_empty() {
         return None;
     }
-    let nav_order = s.nav_order();
     let show_hints = crate::tab_hints::shown(s);
     let mut area = col()
         .key("pinned-area")
@@ -121,13 +123,13 @@ pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
     if !divider {
         area = area.pb(16.0);
     }
-    for item in &doc.items {
+    for item in &items {
         area = match item {
-            PinItem::Session(r) => area.child(vertical_session(s, p, r, &nav_order, show_hints)),
-            PinItem::Group(g) => area.child(vertical_group(s, p, g, &nav_order, show_hints)),
+            PinItem::Session(r) => area.child(vertical_session(s, p, r, nav_order, show_hints)),
+            PinItem::Group(g) => area.child(vertical_group(s, p, g, nav_order, show_hints)),
         };
     }
-    let has_unpinned = s.tabs.iter().any(|t| !pins::holds(s, t));
+    let has_unpinned = s.tabs.iter().any(|t| s.tab_in_strip(t) && !pins::holds(s, t));
     if divider && has_unpinned {
         area = area.child(el().key("pinned-divider").mx(8.0).my(12.0).h(1.0).fill(p.border_muted).a11y_hidden());
     }
@@ -137,11 +139,11 @@ pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
 /// Horizontal `PinnedArea` for top tabs (`pinned-area.tsx`, `orientation="horizontal"`):
 /// leading divider, icon-only pinned sessions and outlined groups, trailing divider.
 pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
-    if !s.settings.navigation_prototype() {
+    if !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
         return None;
     }
-    let doc = &pins::state(s).doc;
-    if doc.items.is_empty() {
+    let items = pins::visible_items(s);
+    if items.is_empty() {
         return None;
     }
     let nav_order = s.nav_order();
@@ -154,7 +156,7 @@ pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
         .gap(4.0)
         .center_y()
         .child(sep("pinned-sep-start"));
-    for item in &doc.items {
+    for item in &items {
         bar = match item {
             PinItem::Session(r) => bar.child(horizontal_session(s, p, r, &nav_order, show_hints)),
             PinItem::Group(g) => bar.child(horizontal_group(s, p, g, &nav_order, show_hints)),
@@ -194,8 +196,7 @@ fn resolve_session<'a>(s: &'a App, r: &PinRef, nav_order: &[String]) -> SessionD
     });
     let muted = preferences::muted(&r.server, &r.session_id);
     let active = pins::is_current(s, r);
-    let uid = r.uid();
-    let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&i| i < 9).map(|i| i + 1);
+    let shortcut = nav_order.iter().take(9).position(|u| crate::tabs::session_uid_eq(&r.server, &r.session_id, u)).map(|i| i + 1);
     SessionDisplay { title, project, status, muted, active, shortcut }
 }
 
@@ -207,12 +208,15 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
     let mark = match d.status {
         Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0)),
         _ if d.muted => Some(super::pins::muted_mark(p)),
-        Some(TabItemStatus::Attention) => Some(el().key("attention").size(7.0, 7.0).radius(3.5).fill(p.warning).a11y_hidden()),
-        Some(TabItemStatus::Unread | TabItemStatus::Failed) if !d.active => Some(el().key("unread").size(7.0, 7.0).radius(3.5).fill(p.accent).a11y_hidden()),
+        Some(TabItemStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
+        Some(TabItemStatus::Unread) if !d.active => Some(status_dot(p, Dot::Unread, DOT)),
+        Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
         _ => None,
     };
     let ink = if d.active || d.status.is_some() { p.text } else { p.muted };
-    let title_el = match crate::session_menu_view::field(s, p, &target, UI_MED) {
+    let editing_field = crate::session_menu_view::field(s, p, &target, UI_MED);
+    let editing = editing_field.is_some();
+    let title_el = match editing_field {
         Some(field) => field,
         None => text(d.title.clone()).font(UI).color(ink).grow(1.0).shrink().min_w(0.0).truncate_fade().dir(rune::Direction::Auto),
     };
@@ -248,6 +252,11 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
         // Matches `TabNavItem` (`pinned-area.tsx:545-565`, `tab-nav.css:1-8`): 20×20 slot 4 pt from end.
         item = item.child(el().key("status").size(20.0, 20.0).center().child(m));
     }
+    let renaming = editing || crate::view::tab_strip::is_renaming_tab(s, &r.server, &r.session_id, false);
+    let dragging = crate::view::tab_strip::is_dragging_tab(s, &r.server, &r.session_id, false);
+    if show_hints && d.shortcut.is_none() && !renaming && !dragging {
+        item = item.layer_opacity(0.38);
+    }
     item
 }
 
@@ -261,13 +270,14 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
         crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints)
     };
     let dot = match d.status {
-        Some(TabItemStatus::Attention) => Some(p.warning),
-        Some(TabItemStatus::Unread | TabItemStatus::Failed) if !d.active && !d.muted => Some(p.accent),
+        Some(TabItemStatus::Attention) => Some(Dot::Attention),
+        Some(TabItemStatus::Unread) if !d.active && !d.muted => Some(Dot::Unread),
+        Some(TabItemStatus::Failed) if !d.active && !d.muted => Some(Dot::Failed),
         _ => None,
     };
     let mut lead = el().size(16.0, 16.0).center().child(avatar);
-    if let Some(color) = dot {
-        lead = lead.child(el().key("dot").pin(None, Some(-2.0), Some(-2.0), None).size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden());
+    if let Some(dot) = dot {
+        lead = lead.child(el().key("dot").pin(None, Some(-2.0), Some(-2.0), None).size(DOT_BADGE, DOT_BADGE).radius(DOT_BADGE / 2.0).fill(dot_color(p, dot)).a11y_hidden());
     }
     let pin_click = r.clone();
     let pin_ctx = r.clone();
@@ -296,26 +306,20 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
     slot
 }
 
-/// A fold header's chevron and its turn (`transition-[transform,opacity]`: 150 ms, Tailwind's
-/// default ease).
-const CHEVRON: Curve = Curve::tween(0.15, Easing::cubic(0.4, 0.0, 0.2, 1.0));
-
-/// A header's chevron that shows with the pointer over the header's row or with the keyboard's
-/// focus on its toggle (the ancestor keyed `toggle`), fading over 150 ms, and always where the
-/// pointer cannot hover (`pinned-area.tsx:376`, `recent-sessions.tsx:1222-1225`: `opacity-0
-/// transition-[transform,opacity] group-hover/row:opacity-100
-/// group-focus-visible/toggle:opacity-100 [@media(hover:none)]:opacity-100`, opencode#66265).
-/// It turns over the same 150 ms.
+/// A header's chevron that shows immediately with the pointer over the header's row or with the
+/// keyboard's focus on its toggle (the ancestor keyed `toggle`), and always where the pointer
+/// cannot hover (`pinned-area.tsx:376`, `recent-sessions.tsx:1222-1225`, opencode#66265).
+/// It rotates over 150 ms when toggled.
 pub(super) fn group_chevron(p: &Pal, open: bool, toggle: &str) -> El {
     let chevron = icon(&ic::FILL_TRIANGLE_DOWN, 14.0)
         .color(p.icon_muted)
-        .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
+        .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
         .mirror_in_rtl()
-        .rotate_motion(CHEVRON);
+        .motion(Spring::new(0.15, 0.0));
     if session_view::style::hover_none() {
         return chevron;
     }
-    chevron.group_opacity(0.0, 1.0).group_focus_within(toggle.to_owned()).group_motion(CHEVRON, CHEVRON)
+    chevron.group_opacity(0.0, 1.0).group_focus_within(toggle.to_owned()).group_motion(INSTANT, INSTANT)
 }
 
 fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
@@ -442,9 +446,11 @@ fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_h
 }
 
 fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx) {
-    // `pinned-area.tsx:546-559` (opencode#66576): Rename, PinMenuItems, Mark read/unread, ---, Copy >, Export….
+    // `pinned-area.tsx:546-562` (opencode#66576, opencode#67499): Rename, PinMenuItems, Mark read/unread, ---, Copy >, Export…, ---, Close tab.
+    crate::session_menu::hydrate(s);
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
     let (server, id) = (r.server.clone(), r.session_id.clone());
+    let pin = r.clone();
     let read = crate::servers::runtime::with_server(s, &server, |s| {
         crate::session_menu::lines(s, &target).into_iter().find(|line| {
             matches!(line, crate::session_menu::Line::Item(i) if matches!(i.id, "read" | "unread"))
@@ -456,7 +462,12 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     })
     .flatten();
     let known = copy_sub.is_some();
-    let mut lines = vec![crate::session_menu::Line::Extra(Item::new("rename", t!("common.rename")))];
+    let regenerating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(&server, &id);
+    let subagent = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.parent.is_some())).unwrap_or(false);
+    let mut lines = vec![
+        crate::session_menu::Line::Extra(Item::new("rename", t!("common.rename")).enabled(!regenerating)),
+        crate::session_menu::Line::Extra(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(known && !subagent && !regenerating)),
+    ];
     lines.extend(pins::menu_lines(s, &server, &id));
     if let Some(read_line) = read {
         lines.push(read_line);
@@ -468,6 +479,8 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     lines.push(crate::session_menu::Line::Extra(
         Item::new("export", format!("{}\u{2026}", t!("common.export"))).enabled(known && !s.exporting(&server, &id)),
     ));
+    lines.push(crate::session_menu::Line::Sep);
+    lines.push(crate::session_menu::Line::Extra(Item::new("close", t!("common.closeTab"))));
     let menu = crate::session_menu::menu(&lines);
     s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = Some(target.clone());
     tx.instant();
@@ -476,7 +489,8 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
         tx.instant();
         match picked {
             Some("rename") => crate::session_menu::rename_dialog::open(s, &target),
-            Some(action @ ("export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
+            Some("close") => pins::close(s, &pin, tx),
+            Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
             Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
             Some(menu_id) => {
                 pins::run_menu(s, &server, &id, menu_id);

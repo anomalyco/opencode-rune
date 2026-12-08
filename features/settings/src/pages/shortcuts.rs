@@ -261,7 +261,11 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         let mut rows: Vec<&Entry> = list
             .iter()
             .filter(|e| e.section == section)
-            .filter(|e| query.is_empty() || opencode_search::model_search::score(&query, &[&e.title, &label(&e.first)]).is_some())
+            .filter(|e| {
+                query.is_empty()
+                    || opencode_search::model_search::score(&query, &[&e.title]).is_some()
+                    || e.chords.iter().any(|c| opencode_search::model_search::score(&query, &[&label(c)]).is_some())
+            })
             .collect();
         if rows.is_empty() {
             continue;
@@ -301,36 +305,45 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
 }
 
 fn controls<H: SettingsHost + 'static>(s: &H, p: &Pal, e: &Entry) -> El {
+    use opencode_ui::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
     let capture = &s.settings_pages().shortcuts.capture;
     let recording = capture.recording() == Some(e.id.as_str());
     let prefix = if recording { label(capture.prefix()) } else { String::new() };
     let keys = label(&e.first);
-    let (words, ink, font) = if recording && !prefix.is_empty() {
-        // The keys the next one adds to (`ShortcutButton`).
-        (format!("{prefix} …"), p.text, KEYS_BUTTON)
+    let (a11y_words, content, compact_pad) = if recording && !prefix.is_empty() {
+        let caps = sequence::caps(capture.prefix());
+        let el = row()
+            .gap(5.0)
+            .center_y()
+            .child(keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Selected))
+            .child(text("…").font(KEYS_BUTTON).color(p.muted));
+        (format!("{prefix} …"), el, true)
     } else if recording {
-        (t!("settings.shortcuts.pressKeys").to_owned(), p.text, KEYS_BUTTON)
+        let w = t!("settings.shortcuts.pressKeys").to_owned();
+        (w.clone(), text(w).font(KEYS_BUTTON).color(p.text), false)
     } else if keys.is_empty() {
-        (t!("settings.shortcuts.unassigned").to_owned(), p.muted, UNASSIGNED)
+        let w = t!("settings.shortcuts.unassigned").to_owned();
+        (w.clone(), text(w).font(UNASSIGNED).color(p.muted), false)
     } else {
-        (keys.clone(), p.text, KEYS_BUTTON)
+        let caps = sequence::caps(&e.first);
+        (keys.clone(), keycap::chord(p, &caps, KeycapSize::Md, KeycapTone::Row), true)
     };
     let id = e.id.clone();
     let button = row()
         .key(format!("shortcut-button-{}", e.id))
         .role("button")
-        .label(format!("{}: {words}", e.title))
+        .label(format!("{}: {a11y_words}", e.title))
         .expanded(recording)
-        .h(24.0)
-        .px(9.0)
+        .h(26.0)
+        .px(if compact_pad { 4.0 } else { 9.0 })
         .center_y()
-        .radius(4.0)
+        .radius(6.0)
         .focus_default(p)
         .fill(if recording { p.pressed } else { rune::Color::TRANSPARENT })
         .hover(if recording { p.pressed } else { p.hover })
         .press(p.pressed)
         .on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_capture(s, &id, tx))
-        .child(text(words).font(font).color(ink));
+        .child(content);
     let id = e.id.clone();
     let unbind = (recording && !keys.is_empty() && prefix.is_empty()).then(|| {
         row()
@@ -431,13 +444,26 @@ fn chord_of(ev: &KeyEvent, tx: &Tx) -> Option<Chord> {
     Some(chord)
 }
 
+/// Captures keys while recording a shortcut before Rune's built-in focus traversal (`Tab`,
+/// `Shift+Tab`, `Option+Tab`, `F6`) and button `Space` activation consume them.
+pub(crate) fn preview_key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.settings_pages().page != super::Page::Shortcuts
+        || s.settings_pages().shortcuts.capture.recording().is_none()
+    {
+        return false;
+    }
+    key(s, ev, tx)
+}
+
 /// The recording's keys (`transitionKeybindCapture`), and typing on the page into its search.
 pub fn key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.settings_pages().page != super::Page::Shortcuts {
         return false;
     }
     // A text field, such as the search box, gets its keys; typing there ends the recording (`keybinds.tsx:377-378`).
-    let editing = s.settings_pages().shortcuts.filter.focused || s.settings_pages().find.query.focused;
+    let editing = s.settings_pages().shortcuts.filter.focused
+        || s.settings_pages().find.query.focused
+        || tx.text_focused();
     if editing {
         if s.settings_pages().shortcuts.capture.recording().is_some() {
             tx.instant();
@@ -446,6 +472,9 @@ pub fn key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(id) = s.settings_pages().shortcuts.capture.recording().map(str::to_owned) else { return type_to_search(s, ev, tx) };
+    if tx.key_repeat() {
+        return true;
+    }
     tx.instant();
     let bare = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift || ev.mods.logo);
     let event = match &ev.key {

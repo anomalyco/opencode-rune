@@ -12,10 +12,9 @@
 //!   Authenticode), stages it beside the install folder, and swaps the folders once the app exits
 //!   (`apply.rs`, the app's own executable as the helper) on Restart to update, or without
 //!   relaunching on quit when the opt-in "Install updates on quit" setting is on (`opencode#66501`).
-//! - **Linux** (`linux.rs`): AppImage, `.deb` and `.rpm` builds update in-app from the release
-//!   feed (downloading and verifying size and SHA-256 into a private `0700` staging directory,
-//!   then atomically replacing the AppImage or elevating `dpkg`/`apt`/`zypper`/`dnf`/`yum`/`rpm`
-//!   via `pkexec` and relaunching). Snap, Flatpak and distro packages disable the updater.
+//! - **Linux** (`linux.rs`): AppImage, `.deb` and `.rpm` builds check the release feed and open
+//!   the direct package download link via `xdg-open`, never staging or replacing packages in-app
+//!   or on quit. Snap, Flatpak, distro packages and bare binaries disable the updater.
 //!
 //! All follow the one channel this app ships on, `dev` (`https://anoma.ly/release/opencode/desktop-rune/dev.json`),
 //! and check ten seconds after launch and every ten minutes, also while an update is staged so a
@@ -26,7 +25,7 @@
 //! check. The Updater plugin
 //! (`plugins/updater`) draws it, as Desktop's updater plugin does: the titlebar's Update pill while
 //! an update is ready, Settings > Updates, the toasts of a check the user asked for, and What's
-//! new. It reaches the service through the `Updater` Luau service, whose state, checks and
+//! new. It reaches the service through the `Updater` plugin service, whose state, checks and
 //! installs this crate answers ([`state_data`], [`check_async`], [`install_async`]).
 
 #[cfg(target_arch = "wasm32")]
@@ -269,6 +268,21 @@ impl Updater {
     }
 }
 
+/// Opt-out preference: check for updates automatically at launch and every 10 minutes while
+/// running (`packages/gui-plugins/src/updater/{contract,machine,main,section}.ts`, `opencode#68277`).
+/// Defaults to `true`. Manual checks always run regardless of this setting.
+static AUTO_CHECK_PREF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Updates whether automatic update checks run at launch and every 10 minutes.
+pub fn set_auto_check(enabled: bool) {
+    AUTO_CHECK_PREF.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether automatic update checks are currently enabled.
+pub fn auto_check_enabled() -> bool {
+    AUTO_CHECK_PREF.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Opt-in preference: install a downloaded update automatically when the app quits
 /// (`packages/gui-plugins/src/updater/{contract,main,platform,section}.ts`, `opencode#66501`).
 /// Defaults to `false`.
@@ -486,7 +500,8 @@ pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
         }
         (false, _) => {}
     }
-    tx.instant();
+    // Worker progress can share a frame with a dock or toast transition.
+    tx.animated();
     true
 }
 

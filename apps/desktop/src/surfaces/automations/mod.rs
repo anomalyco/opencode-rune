@@ -1,7 +1,7 @@
 //! Automations screen (packages/app/src/automations/, opencode#66393 + #66635 + #66899).
 //!
 //! Shows where automations run (folder, project) and which session they wake, with
-//! pause/resume/delete controls, session links, and New automation draft creation.
+//! run now/pause/resume/delete controls, session links, and New automation draft creation.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +17,7 @@ mod story;
 pub mod view;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
@@ -59,9 +60,13 @@ pub struct State {
     pub mutate: MutatePhase,
     pub delete_modal: DeleteModal,
     pub results: Arc<Mutex<Vec<BgResult>>>,
+    /// Lock-free flag set after pushing into `results` so idle polls skip locking the mutex.
+    pub has_results: Arc<AtomicBool>,
     /// Armed refresh timer for background/open polling (interior mutability avoids dirtying the
     /// tracked slot on idle polls).
     pub wake: std::cell::Cell<source::PollWake>,
+    /// Last checked input version stamp gating open and background Automations polling.
+    pub poll_stamp: std::cell::Cell<Option<source::PollStamp>>,
 }
 
 impl Default for State {
@@ -76,24 +81,14 @@ impl Default for State {
             mutate: MutatePhase::Idle,
             delete_modal: DeleteModal::Closed,
             results: Arc::new(Mutex::new(Vec::new())),
+            has_results: Arc::new(AtomicBool::new(false)),
             wake: std::cell::Cell::new(source::PollWake::Idle),
+            poll_stamp: std::cell::Cell::new(None),
         }
     }
 }
 
 pub(crate) static AUTOMATIONS: Slot<State> = Slot::new();
-
-/// Active automation count shown on the sidebar Automations action (source.ts:active).
-pub fn active_count(s: &App) -> usize {
-    s.kernel
-        .slots
-        .get(&AUTOMATIONS)
-        .servers
-        .values()
-        .flat_map(|srv| srv.rows.iter())
-        .filter(|r| r.status == opencode_kit::model::AutomationStatus::Active)
-        .count()
-}
 
 /// Navigates to /automations or back to the prior tab / Home when already there
 /// (shell/tabs/tabs.tsx:872-892).
@@ -101,7 +96,7 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
     s.close_settings();
     if *s.route == Route::Automations {
         if let Some(uid) = s.gestures.home_return_tab.take()
-            && s.tabs.iter().any(|tab| tab.uid() == uid)
+            && s.tabs.iter().any(|tab| tab.uid() == uid && s.tab_visible(tab))
         {
             s.select_tab(&uid, tx);
             return;
@@ -134,19 +129,56 @@ pub fn open_session(s: &mut App, server: &ServerKey, session_id: &str, tx: &mut 
     s.open(session_id, tx);
 }
 
+const MAX_FIX_OUTPUT: usize = 2000;
+
 /// Opens a new draft tab placed in the automation target's server & directory, pre-filled with
-/// prompt (model.ts:openNewAutomation, new-session/workspace/controller.ts:16-30).
-pub fn open_new_automation(s: &mut App, prompt: &str, tx: &mut Tx) {
+/// `/automation <placeholder>` and selecting the placeholder so typing replaces it immediately
+/// (`packages/app/src/automations/model.ts:160-170`, `opencode#67373`).
+pub fn open_new_automation(s: &mut App, prompt: Option<&str>, tx: &mut Tx) {
     let all = source::entries(s);
     let filtered = source::filtered_entries(s, &all);
     let selected = source::selected_entry(s, &filtered);
-    let Some((server, directory)) = source::draft_target(s, selected.as_ref()) else { return };
+    let Some((server, directory)) = source::draft_target(s, selected) else { return };
     if server != *crate::servers::runtime::active(s) {
         crate::servers::runtime::switch(s, &server);
     }
     s.new_session_in(&directory, tx);
     crate::new_worktree::forget_new_worktree(s);
-    s.composer.text = prompt.to_owned();
+    let prefix = "/automation ";
+    let placeholder = prompt.unwrap_or_else(|| opencode_i18n::t!("automations.placeholder"));
+    let text = if placeholder.starts_with(prefix) { placeholder.to_owned() } else { format!("{prefix}{placeholder}") };
+    let start = prefix.len().min(text.len());
+    let end = text.len();
+    s.composer.text = text;
+    s.composer.anchor = start;
+    s.composer.focus = end;
+    s.composer.focused = true;
+    tx.focus("prompt", false);
+}
+
+/// Opens a new draft tab in `entry`'s server & directory pre-filled with a prompt to fix the
+/// failing automation (`packages/app/src/automations/model.ts:171-181`, `opencode#67373`).
+pub fn fix_in_session(s: &mut App, entry: &source::Entry, tx: &mut Tx) {
+    let row = &entry.row;
+    let output = row.last_output.as_deref().map(str::trim).filter(|o| !o.is_empty());
+    let prompt = match output {
+        Some(out) => {
+            let count = out.chars().count();
+            let tail: String = if count > MAX_FIX_OUTPUT {
+                out.chars().skip(count - MAX_FIX_OUTPUT).collect()
+            } else {
+                out.to_owned()
+            };
+            opencode_i18n::t!("automations.fixPromptWithError", name = row.name, id = row.id, error = tail)
+        }
+        None => opencode_i18n::t!("automations.fixPrompt", name = row.name, id = row.id),
+    };
+    if entry.server != *crate::servers::runtime::active(s) {
+        crate::servers::runtime::switch(s, &entry.server);
+    }
+    s.new_session_in(&row.directory, tx);
+    crate::new_worktree::forget_new_worktree(s);
+    s.composer.text = prompt;
     s.composer.anchor = s.composer.text.len();
     s.composer.focus = s.composer.text.len();
     s.composer.focused = true;

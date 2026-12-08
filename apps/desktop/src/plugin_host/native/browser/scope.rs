@@ -1,4 +1,4 @@
-//! Per-session `BrowserTab` ownership enforcement for the Luau `Browser` service and
+//! Per-session `BrowserTab` ownership enforcement for the plugin `Browser` service and
 //! `BrowserTab` methods (`notes/review-browser-policy.md` §4, `notes/for-dax.md` §0).
 //!
 //! - Inside any MCP tool coroutine (`current_tool_scope` reports `Some(caller)`), every read,
@@ -12,10 +12,10 @@
 //! - The side panel on the page is the routed session's family's (`App::panel_shows`): a subagent
 //!   draws on its root's strip, so the person acts there on the root's tabs and its subagents'.
 
-use mlua::Lua;
+use opencode_plugin_runtime::js::HostCtx;
 
-use super::super::super::commands::current_tool_scope;
-use super::super::super::vm::Vmx;
+use super::super::super::commands::{current_tool_caller, current_tool_scope};
+use super::super::vmx_of;
 use crate::App;
 
 #[derive(Clone, Debug)]
@@ -24,20 +24,22 @@ pub(super) struct TabScope {
     pub plugin_id: String,
     pub tool_sid: Option<Option<String>>,
     pub in_flight: Vec<String>,
+    pub tool_caller: Option<Option<String>>,
+    pub in_flight_callers: Vec<String>,
 }
 
 impl TabScope {
-    pub(super) fn capture(lua: &Lua) -> Self {
-        let (is_builtin_browser, plugin_id) = lua
-            .app_data_ref::<std::rc::Rc<Vmx>>()
+    pub(super) fn capture(ctx: &HostCtx<'_>) -> Self {
+        let (is_builtin_browser, plugin_id) = vmx_of(ctx)
             .map(|vmx| (vmx.half.is_builtin("browser"), vmx.half.id.to_string()))
             .unwrap_or((false, String::new()));
-        let (tool_sid, in_flight) = current_tool_scope(lua);
-        Self { is_builtin_browser, plugin_id, tool_sid, in_flight }
+        let (tool_sid, in_flight) = current_tool_scope(ctx);
+        let (tool_caller, in_flight_callers) = current_tool_caller(ctx);
+        Self { is_builtin_browser, plugin_id, tool_sid, in_flight, tool_caller, in_flight_callers }
     }
 
     /// Returns the controlling driver when this caller is an MCP tool (`Agent`) or a third-party
-    /// Luau plugin (`Plugin(display_name)`), or `None` for the bundled built-in browser chrome UI.
+    /// plugin (`Plugin(display_name)`), or `None` for the bundled built-in browser chrome UI.
     pub(super) fn driver(&self, app: &App) -> Option<browser_pane::TabDriver> {
         if self.tool_sid.is_some() {
             return Some(browser_pane::TabDriver::Agent);
@@ -76,7 +78,7 @@ impl TabScope {
         )
     }
 
-    /// Central enforcement for Luau access to `Browser:*` / `BrowserTab:*`:
+    /// Central enforcement for plugin access to `Browser.*` / `BrowserTab.*`:
     /// - Built-in `browser` plugin UI callbacks outside MCP tool calls (`tool_sid.is_none() &&
     ///   in_flight.is_empty()`) are permitted so the browser pane chrome stays functional.
     /// - Every third-party plugin (`!self.is_builtin_browser`) — regardless of whether invoked
@@ -98,7 +100,7 @@ impl TabScope {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let suppressed = match &self.tool_sid {
+            let suppressed = match &self.tool_caller {
                 Some(caller_opt) => crate::surfaces::browser::rpc::is_mcp_browser_suppressed(
                     app,
                     server_key,
@@ -109,7 +111,7 @@ impl TabScope {
                         app,
                         server_key,
                         app.active_session_id(),
-                    ) || self.in_flight.iter().any(|sid| {
+                    ) || self.in_flight_callers.iter().any(|sid| {
                         crate::surfaces::browser::rpc::is_mcp_browser_suppressed(
                             app,
                             server_key,
@@ -128,6 +130,9 @@ impl TabScope {
     /// Whether the caller may access tab `id` (`mutate = true` for actions/CDP/cookies/viewport/
     /// downloads/navigation/close; `false` for passive metadata reads).
     pub(super) fn check_tab(&self, app: &App, id: u64, mutate: bool) -> Result<(), String> {
+        if super::super::embeds::is_embed_tab(app, id) {
+            return Err(format!("Browser tab {id} is not accessible via the Browser service."));
+        }
         self.check_local_mcp_allowed(app)?;
         // Third-party plugins may NEVER script, navigate, or attach DevTools to preview/artifact tabs
         // (`notes/review-rd281.md` PR 2 Blocker #1).

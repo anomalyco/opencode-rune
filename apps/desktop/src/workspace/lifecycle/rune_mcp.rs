@@ -5,7 +5,7 @@ pub use opencode_feature_workspace_tools::rune_mcp::*;
 
 use opencode_kit::client::Server;
 use opencode_kit::client_mcp::McpCall;
-use opencode_kit::model::{Project, SessionInfo};
+use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
 
@@ -20,6 +20,50 @@ pub fn init() {
 }
 
 pub(crate) static RUNE_MCP: opencode_kernel::Slot<WindowMcp> = opencode_kernel::Slot::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SyncInputs {
+    mcp: u64,
+    source: (u32, u64),
+    checkout: u64,
+    tools_gen: u64,
+    route: u64,
+    default_dir: u64,
+    tabs: u64,
+    sessions: (u32, u64),
+    running: (u32, u64),
+    inboxes: (u32, u64),
+    pending: (u32, u64),
+    launch: (u32, u64),
+    force_enabled: bool,
+    stage: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PollStamp(std::cell::Cell<Option<SyncInputs>>);
+
+pub(crate) static RUNE_MCP_STAMP: opencode_kernel::Slot<PollStamp> = opencode_kernel::Slot::new();
+
+fn sync_inputs(s: &App) -> SyncInputs {
+    use rune::Tracked;
+    let slots = &s.kernel.slots;
+    SyncInputs {
+        mcp: slots.version(&RUNE_MCP),
+        source: (Tracked::id(&s.source), Tracked::version(&s.source)),
+        checkout: s.checkout.version(),
+        tools_gen: tools::generation(),
+        route: Tracked::version(&s.route),
+        default_dir: Tracked::version(&s.default_dir),
+        tabs: Tracked::version(&s.tabs),
+        sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+        running: (Tracked::id(&s.running), Tracked::version(&s.running)),
+        inboxes: (Tracked::id(&s.inboxes), Tracked::version(&s.inboxes)),
+        pending: (Tracked::id(&s.pending), Tracked::version(&s.pending)),
+        launch: (Tracked::id(&s.launch), Tracked::version(&s.launch)),
+        force_enabled: slots.untracked(&RUNE_MCP).force_enabled(),
+        stage: s.fixture_run.stage.is_some(),
+    }
+}
 
 impl RuneMcpHost for App {
     fn rune_mcp(&self) -> &WindowMcp {
@@ -61,27 +105,17 @@ impl RuneMcpHost for App {
         App::draft_dir(self)
     }
 
-    fn used_project_ids(&self) -> &[String] {
-        &self.project_state.used
-    }
-
-    fn projects(&self) -> &[Project] {
-        &self.projects
-    }
-
-    fn used_projects(&self) -> Vec<&Project> {
-        App::used_projects(self)
-    }
-
     fn tab_count(&self) -> usize {
         self.tabs.len()
     }
 
     fn tab_at(&self, index: usize) -> Option<McpTab<'_>> {
+        let active = crate::servers::runtime::active(self);
         self.tabs.get(index).map(|t| McpTab {
             id: t.id.as_str(),
             directory: t.directory.as_str(),
             server: &t.server,
+            busy: !t.is_draft() && t.server == *active && self.family_busy(&t.id),
         })
     }
 
@@ -134,16 +168,33 @@ impl RuneMcpHost for App {
 }
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    opencode_feature_workspace_tools::rune_mcp::poll(s, tx)
+    let inputs = sync_inputs(s);
+    if !s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).is_some_and(|c| c.0.get() == Some(inputs)) {
+        opencode_feature_workspace_tools::rune_mcp::sync_window(s);
+        // Capture post-sync inputs strictly before `poll_calls_only` so `sync_window`'s own
+        // normalizations are cached while any state mutation triggered by an executed MCP tool
+        // call (`dormant::wake_owners`, `NewDraft`, `OpenDraft`, `RunCommand`) misses next poll.
+        let after = sync_inputs(s);
+        if let Some(cell) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+            cell.0.set(Some(after));
+        }
+    }
+    opencode_feature_workspace_tools::rune_mcp::poll_calls_only(s, tx)
 }
 
 impl App {
     pub fn setup_rune_mcp(&mut self, waker: Waker) {
         init();
         opencode_feature_workspace_tools::rune_mcp::setup_rune_mcp(self, waker);
+        if let Some(cell) = self.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+            cell.0.set(None);
+        }
     }
 
     pub fn close_rune_mcp(&mut self) {
         opencode_feature_workspace_tools::rune_mcp::close_rune_mcp(self);
+        if let Some(cell) = self.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+            cell.0.set(None);
+        }
     }
 }

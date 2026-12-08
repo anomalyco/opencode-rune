@@ -41,8 +41,41 @@ pub fn esc(host: &mut dyn SubagentsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
 const BAR: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.04).features("\"tnum\"");
 /// The back button's label (`Button size="small"`): 13 on 20 at 530.
 const BACK: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
-/// A keycap's label (`keybind-v2`): 11 at 530, upper case.
-const KEY: TextStyle = TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05);
+/// Trailing linear fade when left metadata overflows a narrow bar (1.5 em at 12 pt `BAR`).
+const SUMMARY_FADE: f32 = 18.0;
+/// Minimum width the model name keeps while truncating so it never collapses to 0 pt and leaves
+/// an orphaned variant label beside `·`.
+const MODEL_MIN_W: f32 = 40.0;
+
+/// How long the latest run took, or has taken so far: from when it started (`time.busy`), not
+/// from when the session was made, so a follow-up that wakes an old worker counts its own
+/// seconds. A running session's `busy` counts only when it's this run's: after its last idle and
+/// not ahead of the unrounded clock (in a run's first partial second it is ahead of the
+/// whole-second `run_clock`, and is still valid). Without one, a running session counts from when
+/// its last run ended (`run_started`) and a finished one from its creation. Never below zero.
+fn run_ms(host: &dyn SubagentsHost, info: &SessionInfo, running: bool) -> i64 {
+    let (end, start) = if running {
+        let now = host.now_ms();
+        let since_idle = info.idle.unwrap_or(info.created);
+        let start = match info.busy {
+            Some(busy) if busy >= info.created && busy >= since_idle && busy <= now => busy,
+            _ => host.run_started(&info.id, None),
+        };
+        (run_clock(host), start)
+    } else {
+        let end = info.idle.unwrap_or(info.updated);
+        let start = match info.busy {
+            Some(busy) if busy >= info.created && busy <= end => busy,
+            _ => info.created,
+        };
+        (end, start)
+    };
+    (end - start).max(0)
+}
+
+fn bar_w(s: &str) -> f32 {
+    if s.is_empty() { 0.0 } else { rune::text::measure(s, &[], BAR, None).0 }
+}
 
 /// Subagent status bar in the composer dock slot (`packages/app/src/session/composer/subagent-bar.tsx`):
 /// status icon, status & duration, agent, provider / model & variant, and `Main session` (`Esc`).
@@ -76,61 +109,95 @@ fn build_back_shell(p: &Pal, show_esc: bool) -> El {
         .hover_motion(INSTANT, INSTANT)
         .child(text(opencode_i18n::t!("session.child.backToParent")).font(BACK).color(p.faint))
         // The key shows only in a window at least 640 wide (`hidden sm:block`, `subagent-bar.tsx:110`).
-        .children(show_esc.then(|| row().key("esc").h(14.0).min_w(14.0).px(4.0).center().radius(2.0).fill(p.layer3).child(text("ESC").font(KEY).color(p.muted))))
+        .children(show_esc.then(|| session_view::keycap::cap(p, opencode_i18n::t!("common.key.esc"), session_view::keycap::Size::Sm, session_view::keycap::Tone::Row).key("esc")))
 }
 
-fn model_view(p: &Pal, m: SubagentModel) -> El {
+fn model_view(p: &Pal, m: SubagentModel) -> (El, f32) {
     let mut span = row().key("subagent-model").shrink().min_w(0.0).center_y();
+    let mut min_w = 0.0f32;
     if let Some(prov) = m.provider.filter(|s| !s.trim().is_empty()) {
+        min_w += bar_w(&prov) + 3.25 + bar_w("/") + 3.16;
         span = span
             .child(text(prov).key("provider").font(BAR).color(p.faint).single_line())
             // `Slash gap={4}` (`subagent-bar.tsx:89`): 4 px each side less glyph side bearings.
             .child(text("/").key("slash").font(BAR).color(p.icon_faint).ml(3.25).mr(3.16));
     }
-    span = span.child(text(m.name).key("model").font(BAR).color(p.faint).truncate().shrink().min_w(0.0));
+    let model_min = bar_w(&m.name).min(MODEL_MIN_W);
+    min_w += model_min;
+    span = span.child(text(m.name).key("model").font(BAR).color(p.faint).truncate().shrink().min_w(model_min));
     // Like message metadata: variant follows the name, dimmer, with no separator (`subagent-bar.tsx:96-101`).
     if let Some(var) = m.variant.filter(|v| !v.trim().is_empty() && v != "default") {
-        span = span.child(text(model::capitalize(&var)).key("variant").font(BAR).color(p.faint).opacity(0.66).ml(4.0).single_line());
+        let label = model::effort_label(&var);
+        min_w += 4.0 + bar_w(&label);
+        span = span.child(text(label).key("variant").font(BAR).color(p.faint).opacity(0.66).ml(4.0).single_line());
     }
-    span
+    (span, min_w)
 }
 
 fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> Option<El> {
     let info = host.session_info(id).filter(|i| i.parent.is_some())?;
     let running = subtree_running(host, id);
-    let (glyph, status) = if running {
-        (None, Some(opencode_i18n::t!("session.child.status.running")))
+    // A clean run stays as quiet as the rest of the bar; a failed one is red and an interrupted
+    // one amber, its mark and word both, as the timeline marks them.
+    let quiet = (p.faint, p.icon_faint);
+    let (glyph, status, (tone, icon_tone)) = if running {
+        (None, Some(opencode_i18n::t!("session.child.status.running")), quiet)
     } else {
         match info.outcome.as_deref() {
-            Some("succeeded") => (Some(&ic::CHECK), Some(opencode_i18n::t!("session.child.status.succeeded"))),
+            Some("succeeded") => (Some(&ic::CHECK), Some(opencode_i18n::t!("session.child.status.succeeded")), quiet),
             // Official `subagent-bar.tsx:53-55` uses `close` for both failed and interrupted runs.
-            Some("failed") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.failed"))),
-            Some("interrupted") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.interrupted"))),
-            _ => (None, None),
+            Some("failed") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.failed")), (p.danger, p.danger)),
+            Some("interrupted") => (Some(&ic::OUTLINE_XMARK), Some(opencode_i18n::t!("session.child.status.interrupted")), (p.warning, p.warning)),
+            _ => (None, None, quiet),
         }
     };
     let words = |t: String| text(t).font(BAR).color(p.faint).single_line();
-    let mut summary = row().key("summary").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y();
+    let mut summary = row().key("summary").grow(1.0).shrink().min_w(0.0).h_full().gap(6.0).center_y();
+    let dot_w = bar_w("\u{b7}");
+    let mut min_w = 0.0f32;
     let mut count = 0usize;
-    let mut sep = |s: El, n: &mut usize| -> El {
-        let out = if *n > 0 { s.child(words("\u{b7}".into()).key(format!("dot-{n}"))) } else { s };
+    let sep = |s: El, n: &mut usize, min_w: &mut f32| -> El {
+        let out = if *n > 0 {
+            *min_w += 6.0 + dot_w + 6.0;
+            s.child(words("\u{b7}".into()).key(format!("dot-{n}")))
+        } else {
+            s
+        };
         *n += 1;
         out
     };
     if let Some(st) = status {
-        let end = if running { run_clock(host) } else { info.idle.unwrap_or(info.updated) };
-        summary = sep(summary, &mut count).child(words(st.to_owned()).key("status"));
-        summary = sep(summary, &mut count).child(run_time(format!("bar-time-{id}"), end - info.created.min(end), BAR, p.faint));
+        let ms = run_ms(host, info, running);
+        summary = sep(summary, &mut count, &mut min_w).child(text(st.to_owned()).font(BAR).color(tone).single_line().key("status"));
+        min_w += bar_w(st);
+        summary = sep(summary, &mut count, &mut min_w).child(run_time(format!("bar-time-{id}"), ms, BAR, p.faint));
+        min_w += bar_w(&crate::elapsed(ms));
     }
-    if !info.agent.trim().is_empty() {
-        summary = sep(summary, &mut count).child(words(model::capitalize(info.agent.trim())).key("agent"));
+    if let Some(name) = session_view::activity::events::agent_name(Some(&info.agent)) {
+        min_w += bar_w(&name);
+        summary = sep(summary, &mut count, &mut min_w).child(words(name).key("agent"));
     }
     if let Some(m) = host.subagent_model(id) {
-        summary = sep(summary, &mut count).child(model_view(p, m));
+        let (model_el, model_min) = model_view(p, m);
+        min_w += model_min;
+        summary = sep(summary, &mut count, &mut min_w).child(model_el);
     }
+    // Official `packages/app/src/session/composer/subagent-bar.tsx:61` uses `flex min-w-0 flex-1`
+    // without `overflow-hidden`, which lets non-shrinking metadata collide with `Main session`
+    // in narrow panes. Clip `summary` to its flex box (with a trailing fade only on overflow) so
+    // the left metadata never touches the 8 pt gap or the back button.
+    let overflow = rune::memo::layout_in_with("subagent-bar", "summary", move |r| min_w > r[2] + 0.5);
+    let fits = overflow == Some(false);
+    let overflows = overflow == Some(true);
+    let summary = if fits {
+        summary
+    } else {
+        summary.clip_fade_linear(0.0, 0.0, if overflows { SUMMARY_FADE } else { 0.0 }, 0.0)
+    };
     let mut line = row()
         .key("subagent-bar")
         .w_full()
+        .min_w(0.0)
         .max_w(session_view::style::dock_w())
         .h(32.0)
         .pl(12.0)
@@ -141,9 +208,9 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
     if status.is_some() {
         let mark = el().key("status-icon").size(16.0, 16.0).center();
         line = line.child(match glyph {
-            Some(g) => mark.child(icon(g, 14.0).color(p.icon_faint)),
+            Some(g) => mark.child(icon(g, 14.0).color(icon_tone)),
             None => mark.child(activity_ring_sized(p, 16.0)),
         });
     }
-    Some(col().key("subagent-status").w_full().center().child(line.child(summary).child(back)))
+    Some(col().key("subagent-status").w_full().min_w(0.0).center().child(line.child(summary).child(back)))
 }

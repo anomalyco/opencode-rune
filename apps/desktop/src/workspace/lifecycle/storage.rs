@@ -513,11 +513,12 @@ pub fn delete(name: &str, key: &str) {
 fn put(name: &str, key: &str, value: Option<Arc<str>>) {
     with(
         |s| {
-            match &value {
+            let before = s.state().revision(name);
+            let after = match &value {
                 Some(v) => s.state().set(name, key, v.clone()),
                 None => s.state().delete(name, key),
             };
-            s.commit_soon();
+            if after != before { s.commit_soon(); }
         },
         |boot, queued| {
             let current = queued.state(name, key).unwrap_or_else(|| boot.state(name, key).map(Arc::from));
@@ -560,8 +561,8 @@ pub fn doc(key: &str) -> Lookup {
 /// Sets or removes a document. An unchanged one writes nothing. A draft goes into the draft
 /// journal first (a memory copy), so a kill keeps it even while the database's commit waits.
 pub fn set_doc(key: &str, value: Option<String>) {
-    let rev = opencode_storage::journal::record(key, value.as_deref());
-    put_doc(key, value, rev);
+    let (rev, journaled) = opencode_storage::journal::record_journaled(key, value.as_deref());
+    put_doc(key, value, rev, !journaled);
 }
 
 /// A draft whose words a prompt takes (`send_failed`): removed without a journal record, since
@@ -569,15 +570,14 @@ pub fn set_doc(key: &str, value: Option<String>) {
 /// settles ([`opencode_storage::OutboxPut::clear_documents`]).
 pub fn hand_off_doc(key: &str) -> u64 {
     let rev = opencode_storage::journal::latest(key);
-    put_doc(key, None, 0);
+    put_doc(key, None, 0, true);
     rev
 }
 
-fn put_doc(key: &str, value: Option<String>, rev: u64) {
+fn put_doc(key: &str, value: Option<String>, rev: u64, commit: bool) {
     with(
         |s| {
-            s.documents().set_rev(key, value.clone(), rev);
-            s.commit_soon();
+            if s.documents().set_rev(key, value.clone(), rev) && commit { s.commit_soon(); }
         },
         |boot, queued| {
             let current = queued.doc(key).unwrap_or_else(|| boot.document(key).map(str::to_owned));
@@ -619,8 +619,7 @@ pub fn frame(id: &str) -> Option<WindowFrame> {
 pub fn set_frame(id: &str, frame: WindowFrame) {
     with(
         |s| {
-            s.windows().set_frame(id, frame);
-            s.commit_soon();
+            if s.windows().set_frame(id, frame) { s.commit_soon(); }
         },
         |boot, queued| {
             if queued.frames.iter().rev().find(|(i, _)| i == id).map(|(_, f)| *f).or_else(|| boot.frame(id)) != Some(frame) {

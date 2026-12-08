@@ -33,7 +33,7 @@ impl Served {
         t.messages[from..].iter().map(|m| match (m, self.log.get(m.id())) {
             (Message::Assistant(a), Some(log)) => {
                 let mut a = a.clone();
-                a.parts = stored(log, &a.parts);
+                a.parts = stored(log, &a.parts).into();
                 Message::Assistant(a)
             }
             (m, _) => m.clone(),
@@ -99,8 +99,9 @@ impl crate::App {
             .parts
             .iter()
             .filter_map(|p| match p {
-                Part::Tool { id, metadata, .. } if parts.contains(id) => {
-                    let mut metadata = if metadata.is_object() { metadata.clone() } else { json!({}) };
+                Part::Tool { id, payload, .. } if parts.contains(id) => {
+                    let mut metadata = payload.metadata();
+                    if !metadata.is_object() { metadata = json!({}); }
                     metadata["background"] = true.into();
                     Some(json!({ "sessionID": sid, "assistantMessageID": a.id, "id": id, "metadata": metadata }))
                 }
@@ -116,7 +117,7 @@ impl crate::App {
     pub(crate) fn show_fixture_page(&mut self, sid: &str, tx: &mut rune::Tx) {
         let Some(t) = self.transcripts.get(sid) else { return };
         let messages = self.fixture_run.served.page(t);
-        let page = crate::session_pages::Page { key: self.page_key(sid), messages, cursor: None, stubs: Vec::new(), asked: 0, history: false, read_of: Default::default(), images: Vec::new(), bytes: 0, read: Default::default() };
+        let page = crate::session_pages::Page { explicit_open: true, key: self.page_key(sid), messages, cursor: None, stubs: Vec::new(), asked: 0, history: false, read_of: Default::default(), images: Vec::new(), bytes: 0, read: Default::default() };
         self.show_page(&page, tx);
     }
 }

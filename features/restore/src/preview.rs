@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use opencode_kit::model::{Message, Transcript, preview};
+use opencode_kit::model::{CompactionStatus, Message, Part, ToolStatus, Transcript, preview};
 use opencode_kit::servers::ServerKey;
 
 use crate::{RestoreHost, RestoreRoute};
@@ -122,6 +122,9 @@ fn write_preview(host: &mut dyn RestoreHost, server: &str, id: &str, msg_stamp: 
     host.restore_mut().previews.0.insert(id.to_owned(), (msg_stamp, turn));
     // Kept for the sessions that have a tab: a closed one's preview goes with it.
     let tabs = host.session_tab_ids();
+    if host.restore().previews.0.len() > 64 {
+        host.restore_mut().previews.0.retain(|session, _| session == id || tabs.contains(session));
+    }
     host.storage_update_json(crate::GLOBAL, OLDER, &mut |map| {
         map.retain(|session, _| session == id || tabs.contains(session));
         if older {
@@ -132,56 +135,100 @@ fn write_preview(host: &mut dyn RestoreHost, server: &str, id: &str, msg_stamp: 
     });
 }
 
+/// Whether session `id` is still actively running (between agent steps, running tools,
+/// streaming, or compacting): skips intermediate preview/copy rewrites until the turn settles.
+fn is_busy(host: &dyn RestoreHost, id: &str, messages: &[Message]) -> bool {
+    if host.is_session_busy(id) {
+        return true;
+    }
+    match messages.last() {
+        Some(Message::Assistant(a)) => {
+            (a.completed.is_none() && a.error.is_none())
+                || a.parts.iter().any(|p| matches!(p, Part::Tool { status: ToolStatus::Pending | ToolStatus::Running, .. }))
+        }
+        Some(Message::Note { step, .. }) => {
+            step.completed.is_none()
+                || step.parts.iter().any(|p| matches!(p, Part::Tool { status: ToolStatus::Pending | ToolStatus::Running, .. }))
+        }
+        Some(Message::Compaction(c)) => c.status == CompactionStatus::Running,
+        _ => false,
+    }
+}
+
 /// The shown session's place moved and held still (`places`): its preview runs from the
-/// place's turn now. Not while streaming, and not while the transcript is still the boot
+/// place's turn now. Not while busy/streaming, and not while the transcript is still the boot
 /// record's.
 pub fn preview_place(host: &mut dyn RestoreHost) {
-    let RestoreRoute::Session { server, id } = host.route() else { return };
     let (msg_stamp, turn) = {
-        let Some(t) = host.transcript(&id) else { return };
-        let streaming = matches!(t.messages.last(), Some(Message::Assistant(a)) if a.completed.is_none());
+        let Some(id) = host.active_session_id() else { return };
+        let Some(t) = host.transcript(id) else { return };
         // Nor while history fills the gap under a place's preview: the transcript has a hole.
-        if streaming || t.messages.is_empty() || host.is_cold_transcript(&id) || host.has_pages_gap(&id) {
+        if is_busy(host, id, &t.messages) || t.messages.is_empty() || host.is_cold_transcript(id) || host.has_pages_gap(id) {
             return;
         }
-        (stamp(&t.messages), place_turn(host, &id, &t.messages))
+        let msg_stamp = stamp(&t.messages);
+        let turn = place_turn(host, id, &t.messages);
+        if host.restore().previews.0.get(id) == Some(&(msg_stamp, turn)) {
+            return;
+        }
+        (msg_stamp, turn)
     };
+    let RestoreRoute::Session { server, id } = host.route() else { return };
     write_preview(host, server.as_str(), &id, msg_stamp, turn);
 }
 
 /// Keeps the shown session's preview current: when it settles, or (`now`) whatever it's doing,
 /// as the window hides, closes or quits.
+enum CopyWork {
+    Sync(Vec<u8>),
+    Async(Vec<Message>),
+}
+
 pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
-    let RestoreRoute::Session { server, id } = host.route() else { return };
-    let (msg_stamp, turn, copy) = {
-        let Some(t) = host.transcript(&id) else { return };
-        let streaming = matches!(t.messages.last(), Some(Message::Assistant(a)) if a.completed.is_none());
+    crate::copies::flush_encoded(host);
+    let (msg_stamp, turn, needs_preview, copy) = {
+        let Some(id) = host.active_session_id() else { return };
+        let Some(t) = host.transcript(id) else { return };
+        let busy = is_busy(host, id, &t.messages);
         // A transcript with a gap under a place's preview keeps the preview and copy it came from.
-        if (streaming && !now) || t.messages.is_empty() || host.has_pages_gap(&id) {
+        if (busy && !now) || t.messages.is_empty() || host.has_pages_gap(id) {
             return;
         }
         let msg_stamp = stamp(&t.messages);
         // The session's copy for reading it later (`copies`), once it has settled.
         // A transcript that's still the boot record's two turns would overwrite a fuller copy.
-        let cold = host.is_cold_transcript(&id);
-        let copy = (!streaming && !cold && crate::copies::copy_due(host, &id, msg_stamp)).then(|| {
-            rune::marks::mark("state.copy.encode");
-            let bytes = crate::copies::encode(&t.messages);
-            rune::marks::mark("state.copy.encoded");
-            bytes
+        let cold = host.is_cold_transcript(id);
+        let copy = (!busy && !cold && crate::copies::copy_due(host, id, msg_stamp, now)).then(|| {
+            if now {
+                rune::marks::mark("state.copy.encode");
+                let bytes = crate::copies::encode(&t.messages);
+                rune::marks::mark("state.copy.encoded");
+                CopyWork::Sync(bytes)
+            } else {
+                CopyWork::Async(crate::copies::encode_slice(&t.messages).to_vec())
+            }
         });
         // The place is read as the messages change and as the window hides, closes or quits; as
         // it moves, `preview_place` keeps up.
-        let kept = host.restore().previews.0.get(&id).copied();
+        let kept = host.restore().previews.0.get(id).copied();
         let turn = if now || kept.is_none_or(|(s, _)| s != msg_stamp) {
-            place_turn(host, &id, &t.messages)
+            place_turn(host, id, &t.messages)
         } else {
             kept.and_then(|(_, turn)| turn)
         };
-        (msg_stamp, turn, copy)
+        let needs_preview = kept != Some((msg_stamp, turn));
+        if !needs_preview && copy.is_none() {
+            return;
+        }
+        (msg_stamp, turn, needs_preview, copy)
     };
-    write_preview(host, server.as_str(), &id, msg_stamp, turn);
-    if let Some(bytes) = copy {
-        crate::copies::store_copy(host, &server, &id, msg_stamp, bytes);
+    let RestoreRoute::Session { server, id } = host.route() else { return };
+    if needs_preview {
+        write_preview(host, server.as_str(), &id, msg_stamp, turn);
+    }
+    match copy {
+        Some(CopyWork::Sync(bytes)) => crate::copies::store_copy(host, &server, &id, msg_stamp, bytes),
+        Some(CopyWork::Async(messages)) => crate::copies::queue_encode(host, server, id, msg_stamp, messages),
+        None => {}
     }
 }

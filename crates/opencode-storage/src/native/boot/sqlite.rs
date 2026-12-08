@@ -18,7 +18,13 @@ use crate::native::writer::OpenJournal;
 use crate::native::{EarlyCache, StorageConfig, journal, sql};
 use crate::WindowFrame;
 
-const MMAP_SIZE: i64 = 64 * 1024 * 1024;
+/// Cap memory-mapped SQLite I/O at 4 MiB so small/fresh profiles stay fully mapped while larger
+/// databases (`opencode.sqlite` > 10–40 MiB) rely on the OS file cache instead of inflating
+/// process RSS with cold preview/FTS5/terminal pages. Hot reads live in the in-memory `Cache`.
+const MMAP_SIZE: i64 = 4 * 1024 * 1024;
+/// SQLite private page cache limit in KiB (negative = KiB): 2 MiB (128 × 16 KiB pages), down from
+/// 8 MiB because hot reads hit the Rust `Cache` rather than SQLite's pager.
+const CACHE_SIZE_KIB: i64 = -2048;
 
 /// How stage B meets another process's lock: wait `busy_timeout`, or answer busy at once.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,6 +230,9 @@ pub(super) fn stage_b(
         if report.journal_written > 0 && owe.journal == OpenJournal::Settled { owe.journal = OpenJournal::Reserved; }
     }
     let mut cache = read(&conn, report)?;
+    // Release transient page buffers faulted during stage B hydration and `offer_early`
+    // (`rune.text.masks` overflow pages) once the in-memory `Cache` holds every boot row.
+    conn.execute_batch("PRAGMA shrink_memory").ok();
     // What was offered is what's stored: putting the same bytes back writes nothing.
     cache.cache_sums.extend(sums);
     cache.complete = report.created && report.import.rows == 0 && report.import.seeded_rows == 0;
@@ -234,17 +243,27 @@ pub(super) fn stage_b(
     Ok((conn, cache, deferred))
 }
 
-/// Reads each early cache row and offers its bytes, here on the open's thread; returns their
-/// sums for the write-behind's unchanged-write check.
+/// Reads each early cache row and borrows its bytes straight from SQLite's statement buffer
+/// (avoiding transient `Vec<u8>` + `Arc::from(bytes)` double copies during launch), here on the
+/// open's thread; returns their sums for the write-behind's unchanged-write check.
 fn offer_early(conn: &Connection, early: &mut Vec<EarlyCache>, report: &mut BootReport, t0: Instant) -> Vec<(String, (i64, u64))> {
     use rusqlite::OptionalExtension;
     let mut sums = Vec::new();
     for e in early.drain(..) {
-        let row: Option<Vec<u8>> = conn.query_row("SELECT data FROM cache WHERE key = ?1 AND version = ?2", rusqlite::params![e.key, e.version], |r| r.get(0)).optional().ok().flatten();
-        let Some(bytes) = row else { continue };
-        report.early_cache_bytes += bytes.len();
-        sums.push((e.key.to_owned(), (e.version, twox_hash::XxHash3_64::oneshot(&bytes))));
-        (e.offer)(Arc::from(bytes));
+        let hit = conn
+            .query_row("SELECT data FROM cache WHERE key = ?1 AND version = ?2", rusqlite::params![e.key, e.version], |r| {
+                let bytes = r.get_ref(0)?.as_blob()?;
+                let len = bytes.len();
+                let hash = twox_hash::XxHash3_64::oneshot(bytes);
+                (e.offer)(bytes);
+                Ok((len, hash))
+            })
+            .optional()
+            .ok()
+            .flatten();
+        let Some((len, hash)) = hit else { continue };
+        report.early_cache_bytes += len;
+        sums.push((e.key.to_owned(), (e.version, hash)));
         report.early_cache_ns = ns(t0);
     }
     sums
@@ -262,7 +281,22 @@ fn connect(path: &Path) -> rusqlite::Result<(Connection, bool)> {
         }
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::CannotOpen => {
             if let Some(dir) = path.parent() {
+                #[cfg(unix)]
+                let existed = dir.exists();
                 std::fs::create_dir_all(dir).ok();
+                #[cfg(unix)]
+                if !existed {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    drop(std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)));
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                for suffix in ["", "-wal", "-shm"] {
+                    let p = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+                    drop(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p));
+                }
             }
             let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_CREATE)?;
             sql::persist_wal(&conn);
@@ -289,7 +323,7 @@ fn connect(path: &Path) -> rusqlite::Result<(Connection, bool)> {
 fn configure(conn: &Connection, wait: bool) -> rusqlite::Result<()> {
     let busy = if wait { "PRAGMA busy_timeout = 5000;" } else { "" };
     conn.execute_batch(&format!(
-        "{busy} PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000; \
+        "{busy} PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = {CACHE_SIZE_KIB}; \
          PRAGMA wal_autocheckpoint = 1000; PRAGMA journal_size_limit = 0; PRAGMA mmap_size = {MMAP_SIZE};"
     ))
 }

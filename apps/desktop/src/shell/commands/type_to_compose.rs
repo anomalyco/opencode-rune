@@ -1,21 +1,77 @@
 //! Typing or pasting on a page with a composer when nothing that takes text has focus goes to the
 //! composer, as Desktop's `session/composer/region.tsx` does: a printable key focuses it and lands
-//! at the end, and ⌘V pastes there (files and images attach). Every other handler sees the key
-//! first, so shortcuts, focused fields and open menus keep theirs.
+//! at the end, and ⌘V / Ctrl+V (or Shift+Insert off macOS) pastes there (files and images attach).
+//! Every other handler sees the key first, so shortcuts, focused fields and open menus keep theirs.
+//!
+//! Native focused-composer and context-menu pastes also enter through [`request_paste_focused`] /
+//! [`request_paste_menu`] so the composer still attaches images when Rune's `Purpose::Paste` would
+//! otherwise drop a `None` read (for example non-PNG formats like `image/jpeg` / `image/webp` /
+//! `image/gif`, Windows Qt `"image/png"`, or packed Windows `CF_DIBV5` / `CF_DIB` screenshots that
+//! fail `arboard` + `image` 0.25.10 decoding; `#2502`).
 
 use rune::{ClipboardContent, Key, KeyEvent, Tx};
 use session_view::composer::ComposerHost;
+use session_view::composer::attachments::{self, FallbackText};
 
 use crate::App;
+
+/// Whether `ev` is a primary paste shortcut: `⌘V` on macOS, `Ctrl+V` or `Shift+Insert` elsewhere.
+pub(crate) fn is_paste_key(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    let primary_v = ev.is_command('v')
+        && !m.alt
+        && !m.shift
+        && if cfg!(target_os = "macos") { !m.ctrl } else { !m.logo };
+    let shift_insert = !cfg!(target_os = "macos")
+        && ev.key == Key::Insert
+        && m.shift
+        && !m.ctrl
+        && !m.cmd
+        && !m.alt
+        && !m.logo;
+    primary_v || shift_insert
+}
+
+/// Restores pointer-style focus (no keyboard focus ring) to the composer when the window regains
+/// focus and no control, text selection, panel, menu, popover, or dialog owns it (`#2518`).
+/// Keeps the composer's existing caret position and selection intact.
+pub(crate) fn restore_focus_on_window_return(s: &mut App, tx: &mut Tx) {
+    if s.composer.focused
+        || tx.focused().is_some()
+        || tx.text_selection().is_some()
+        || tx.virtual_document_selection().is_some()
+        || s.window.is_settings()
+        || s.fixture_run.stage.is_some()
+        || !crate::auto_focus_composer(tx)
+        || !s.takes_stray_keys()
+        || !s.composer_mounted()
+        || s.kernel.slots.get(&crate::add_menu::ADD_MENU).open()
+        || s.kernel.slots.get(&crate::find::FIND).is_open()
+        || s.kernel.slots.get(&crate::suggestions::SUGGEST).state.is_open()
+        || s.kernel.slots.get(&crate::quote::QUOTE).comment.key().is_some()
+        || s.kernel.slots.get(&crate::line_comments::LINE_COMMENTS).active_card.is_some()
+        || !matches!(s.plugins.overlay, crate::plugin_host::Overlay::Closed)
+        || crate::plugin_host::services::ui::any_dialog_open(s)
+        || (s.narrow()
+            && (s.layout.narrow.tabs.is_open()
+                || s.layout.narrow.more.is_open()
+                || s.narrow_view() != crate::narrow::CONVERSATION))
+    {
+        return;
+    }
+    tx.instant();
+    s.composer.focused = true;
+    tx.focus("prompt", false);
+}
 
 /// Runs last in `keys::on_key`; true when the key went to the composer.
 pub(crate) fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.takes_stray_keys() {
         return false;
     }
-    if ev.is_command('v') && !ev.mods.alt && !ev.mods.shift {
+    if is_paste_key(ev) {
         s.focus_for_stray_key(tx);
-        tx.read_clipboard(|s: &mut App, content, tx| paste(s, content, tx));
+        request_paste(s, false, tx);
         return true;
     }
     // Space pages the timeline in Desktop; it never starts a prompt.
@@ -32,22 +88,119 @@ pub(crate) fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The composer's own paste, from outside it: files and images attach, text lands at the caret.
-fn paste(s: &mut App, content: &ClipboardContent, tx: &mut Tx) {
-    if !s.has_composer() || crate::free_limit::replaces_composer(s) || crate::location_missing::replaces_composer(s) {
+/// Reads the system clipboard for a focused native composer keyboard paste (`#2502`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_paste_focused(s: &App, tx: &mut Tx) {
+    request_paste(s, true, tx);
+}
+
+/// Reads the system clipboard for the native composer right-click `Paste` menu item (`#2502`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_paste_menu(s: &App, tx: &mut Tx) {
+    request_paste(s, false, tx);
+}
+
+fn request_paste(s: &App, require_focused: bool, tx: &mut Tx) {
+    let draft = crate::restore::draft_key(&s.route);
+    tx.read_clipboard(move |s: &mut App, content, tx| {
+        paste(s, content, draft, require_focused, tx);
+    });
+}
+
+/// Whether the composer targeted by `draft` is still mounted and eligible to receive an async paste.
+pub(crate) fn can_paste_in(s: &App, draft: &Option<String>, require_focused: bool) -> bool {
+    s.has_composer()
+        && !crate::free_limit::replaces_composer(s)
+        && !crate::location_missing::replaces_composer(s)
+        && crate::restore::draft_key(&s.route) == *draft
+        && (!require_focused || s.composer.focused)
+}
+
+/// The composer's own paste: files and images attach, text lands at the caret.
+fn paste(s: &mut App, content: &ClipboardContent, draft: Option<String>, require_focused: bool, tx: &mut Tx) {
+    if !can_paste_in(s, &draft, require_focused) {
         return;
     }
-    if session_view::composer::attachments::paste(s, content, tx) {
+    if attachments::is_rich_text_paste(content) {
+        if let Some(fb) = FallbackText::from_content(content) {
+            fb.apply(s, tx);
+        }
         return;
     }
-    if content.text().is_empty() {
+    if attachments::paste_immediate(s, content) {
+        tx.instant();
+        tx.follow_edge();
         return;
     }
-    match content.html().filter(|_| s.composer.is_rich()) {
-        Some(html) => s.composer.paste_html(html, content.text()),
-        None => s.composer.paste(content.text()),
-    };
-    edited(s, tx);
+    let fallback = FallbackText::from_content(content);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some((raw_fmt, mime, ext)) = attachments::clipboard_image_format(content.offered_types()) {
+            read_named_image(raw_fmt, mime, ext, draft, require_focused, fallback, tx);
+            return;
+        }
+        // When only an image format that Rune's standard read doesn't decode is on the clipboard,
+        // `read_clipboard` yields an empty `ClipboardContent` with no `offered_types`. Probe the
+        // advertised formats directly (and fall back to Win32 `CF_DIBV5`/`CF_DIB` on Windows).
+        if content.is_empty() {
+            tx.clipboard_formats(move |s: &mut App, formats, tx| {
+                if !can_paste_in(s, &draft, require_focused) {
+                    return;
+                }
+                if let Some((raw_fmt, mime, ext)) = attachments::clipboard_image_format(&formats) {
+                    read_named_image(raw_fmt, mime, ext, draft, require_focused, None, tx);
+                } else {
+                    #[cfg(target_os = "windows")]
+                    if crate::session::composer::win_clipboard::has_dib() {
+                        crate::session::composer::win_clipboard::spawn(s, draft, require_focused, None, tx);
+                    }
+                }
+            });
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if crate::session::composer::win_clipboard::has_dib() {
+            crate::session::composer::win_clipboard::spawn(s, draft, require_focused, fallback, tx);
+            return;
+        }
+    }
+
+    if let Some(fb) = fallback {
+        fb.apply(s, tx);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_named_image(
+    raw_fmt: String,
+    mime: &'static str,
+    ext: &'static str,
+    draft: Option<String>,
+    require_focused: bool,
+    fallback: Option<FallbackText>,
+    tx: &mut Tx,
+) {
+    tx.read_clipboard_format(raw_fmt, move |s: &mut App, data, tx| {
+        if !can_paste_in(s, &draft, require_focused) {
+            return;
+        }
+        if let Some(bytes) = data.filter(|b| attachments::valid_image_bytes(mime, b)) {
+            if attachments::attach_pasted_image(s, mime, ext, bytes) {
+                tx.instant();
+                tx.follow_edge();
+            }
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if crate::session::composer::win_clipboard::has_dib() {
+            crate::session::composer::win_clipboard::spawn(s, draft, require_focused, fallback, tx);
+            return;
+        }
+        if let Some(fb) = fallback {
+            fb.apply(s, tx);
+        }
+    });
 }
 
 fn edited(s: &mut App, tx: &mut Tx) {
@@ -90,6 +243,19 @@ impl App {
             && !self.dock_shown()
     }
 
+    /// Whether the active route renders the composer instead of a server/session cover panel.
+    fn composer_mounted(&self) -> bool {
+        match &*self.route {
+            crate::Route::Draft(id) => self
+                .tab(id)
+                .is_none_or(|t| crate::view::server_unavailable::cover(&t.server).is_none()),
+            crate::Route::Session { id, .. } => {
+                crate::session_state::view(self, id) == crate::session_state::View::Session
+            }
+            crate::Route::Home | crate::Route::Automations => false,
+        }
+    }
+
     /// Focuses the composer with its caret at the end, unless it already has focus (a second
     /// key before the field took it lands after the first).
     fn focus_for_stray_key(&mut self, tx: &mut Tx) {
@@ -100,4 +266,3 @@ impl App {
         self.focus_composer(tx);
     }
 }
-

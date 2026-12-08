@@ -124,9 +124,10 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     fn active_server(&self) -> ServerKey {
         ServerKey::sidecar()
     }
-    /// Whether the server runtime boot phase has settled (`Boot::Ready`).
-    fn boot_ready(&self) -> bool {
-        true
+    /// Whether `opencode.global.dat` is already readable in memory from the boot packet before
+    /// full [`Self::storage_ready`] completes (zero disk I/O). Defaults to [`Self::storage_ready`].
+    fn storage_boot_readable(&self) -> bool {
+        self.storage_ready()
     }
     /// Live server client on the currently checked-out server, or `None` for fixtures.
     fn live_server(&self) -> Option<&Server> {
@@ -200,6 +201,10 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
 
     /// Shows a failure toast.
     fn toast_fail(&mut self, title: &str, description: &str) {
+        let _ = (title, description);
+    }
+    /// Shows a neutral informational toast.
+    fn toast_say(&mut self, title: &str, description: &str) {
         let _ = (title, description);
     }
     /// Shows a success toast.
@@ -306,6 +311,19 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     /// Snapshots the inbox's visible row order before a delete hides or removes sessions
     /// (`packages/app/src/shell/titlebar/inbox.tsx:212-248`, `opencode#66558`).
     fn record_inbox_shown(&mut self) {}
+    /// Prunes locally hidden sessions `ids` on `server` from auxiliary caches (such as Home's
+    /// selected-project cache and search index) while the undoable delete toast is open.
+    fn on_sessions_hidden(&mut self, server: &ServerKey, ids: &[String]) {
+        let _ = (server, ids);
+    }
+    /// Notifies auxiliary caches after an undone or failed delete puts hidden sessions back on `server`.
+    fn on_sessions_unhidden(&mut self, server: &ServerKey) {
+        let _ = server;
+    }
+    /// Updates auxiliary session caches after `id` on `server` is renamed to `title`.
+    fn on_session_renamed(&mut self, server: &ServerKey, id: &str, title: &str) {
+        let _ = (server, id, title);
+    }
     /// Cleans up tabs, navigation history, closed tabs, and active route after `server` confirms
     /// sessions `gone` were deleted (the session list itself has already been pruned).
     fn on_sessions_removed(&mut self, server: &ServerKey, gone: &[String], tx: &mut Tx) {

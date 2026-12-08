@@ -5,9 +5,11 @@
 //! sits on are one preference every panel shares, as Desktop's `PanelSidebar`
 //! (`createPanelSidebar`, `review-panel-v2`), which ⌘\ toggles.
 
+use std::cell::Cell;
+
 use opencode_i18n::t;
 use rune::{Align, Cursor, Drag, El, KeyEvent, Phase, PointerPress, PopupAnchor, Tx, col, el, row};
-use rune_luau::NodeArgs;
+use rune_psychoscript::NodeArgs;
 
 use super::p;
 use crate::App;
@@ -19,6 +21,12 @@ use crate::review::chrome;
 pub const DEFAULT_W: f32 = 240.0;
 pub const MIN_W: f32 = 200.0;
 pub const MAX_W: f32 = 480.0;
+/// Below this panel width (`MIN_W` + a usable main column), `ui.panelSidebar` switches to a
+/// single-pane view instead of squeezing the file sidebar and main pane side by side.
+pub const SINGLE_PANE_W: f32 = 420.0;
+/// Live bucket step while dragging `ui.panelSidebar`'s inner divider; endpoint hits (`min`/`max`)
+/// and pointer release (`Phase::Up`) always commit the exact dragged width.
+const DRAG_STEP_PX: f32 = 4.0;
 
 /// The resize handle's gesture.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,6 +68,15 @@ impl Side {
     }
 }
 
+/// Which single pane shows while `ui.panelSidebar` is narrower than [`SINGLE_PANE_W`], keeping
+/// the user's wide-window [`PanelSidebar::opened`] preference intact across resizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NarrowPane {
+    #[default]
+    Main,
+    Sidebar,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelSidebar {
     pub opened: bool,
@@ -67,11 +84,22 @@ pub struct PanelSidebar {
     pub width: Option<f32>,
     pub side: Side,
     pub resize: Resize,
+    /// Active single pane when the panel is narrower than [`SINGLE_PANE_W`].
+    pub narrow_pane: NarrowPane,
+    /// Exact dragged width deferred within the current `DRAG_STEP_PX` bucket until pointer release.
+    pending_width: Cell<Option<f32>>,
 }
 
 impl Default for PanelSidebar {
     fn default() -> Self {
-        Self { opened: true, width: None, side: Side::Start, resize: Resize::Idle }
+        Self {
+            opened: true,
+            width: None,
+            side: Side::Start,
+            resize: Resize::Idle,
+            narrow_pane: NarrowPane::Main,
+            pending_width: Cell::new(None),
+        }
     }
 }
 
@@ -85,6 +113,8 @@ impl PanelSidebar {
             width: v["sidebarWidth"].as_f64().map(|w| (w as f32).clamp(MIN_W, MAX_W)),
             side: Side::parse(v["sidebarSide"].as_str().unwrap_or_default()),
             resize: Resize::Idle,
+            narrow_pane: NarrowPane::Main,
+            pending_width: Cell::new(None),
         }
     }
 
@@ -96,9 +126,41 @@ impl PanelSidebar {
         }
     }
 
+    /// Whether a panel of width `pane_w` is too narrow to show sidebar and main side by side.
+    pub fn is_single_pane(pane_w: f32) -> bool {
+        pane_w > 0.0 && pane_w < SINGLE_PANE_W
+    }
+
+    /// Whether the sidebar shows for a panel of width `pane_w`.
+    pub fn is_opened(&self, pane_w: f32) -> bool {
+        if Self::is_single_pane(pane_w) {
+            self.narrow_pane == NarrowPane::Sidebar
+        } else {
+            self.opened
+        }
+    }
+
     pub fn toggle(&mut self) {
         self.opened = !self.opened;
         self.save();
+    }
+
+    /// Toggles the sidebar for a panel of width `pane_w`: flips the transient narrow pane below
+    /// [`SINGLE_PANE_W`] without clobbering the persisted wide-window preference.
+    pub fn toggle_for(&mut self, pane_w: f32) {
+        if Self::is_single_pane(pane_w) {
+            self.narrow_pane = match self.narrow_pane {
+                NarrowPane::Main => NarrowPane::Sidebar,
+                NarrowPane::Sidebar => NarrowPane::Main,
+            };
+            return;
+        }
+        self.toggle();
+    }
+
+    /// Returns a narrow single-pane sidebar to its main view after picking a file.
+    pub fn close_narrow(&mut self) {
+        self.narrow_pane = NarrowPane::Main;
     }
 
     /// Puts the sidebar on `side`, for every side panel (`PanelSidebar.move`).
@@ -119,6 +181,7 @@ impl PanelSidebar {
     }
 
     fn step_resize(&mut self, event: ResizeEvent) {
+        self.pending_width.set(None);
         self.resize = match (self.resize, event) {
             (_, ResizeEvent::Down { width }) => Resize::Dragging { from: width, was: self.width },
             (Resize::Dragging { from, was }, ResizeEvent::Move { dx, min, max }) => {
@@ -138,9 +201,29 @@ impl PanelSidebar {
     }
 }
 
+/// The logical width of the active `ui.panelSidebar` panel: the currently rendering panel's
+/// width during render, else the last rendered `panelSidebar` width, else the side region's width.
+pub(crate) fn current_panel_width(app: &App) -> f32 {
+    let active = app.plugins.panel_width.get();
+    if active > 0.0 {
+        return active;
+    }
+    let last = app.plugins.last_sidebar_panel_w.get();
+    if last > 0.0 {
+        return last;
+    }
+    let laid_w = app.kernel.slots.get(&crate::panels::SIDE).laid_w.get();
+    app.side_width(laid_w)
+}
+
 fn toggle(s: &mut App, tx: &mut Tx) {
+    let pane_w = current_panel_width(s);
+    toggle_for_width(s, pane_w, tx);
+}
+
+fn toggle_for_width(s: &mut App, pane_w: f32, tx: &mut Tx) {
     tx.instant();
-    s.workspace_panes.panel_sidebar.toggle();
+    s.workspace_panes.panel_sidebar.toggle_for(pane_w);
     crate::plugin_host::bump();
 }
 
@@ -186,6 +269,7 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// `ui.panelSidebar(props, { sidebar, main })`.
 pub fn view(a: &mut NodeArgs) -> Result<El, String> {
+    crate::plugin_host::cx::read(crate::plugin_host::cx::Dep::Sidebar);
     crate::plugin_host::cx::with_app(|app| {
         let pal = p(a);
         let id = a.string("id").unwrap_or("panel").to_owned();
@@ -195,13 +279,18 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
         let mut children = std::mem::take(&mut a.children).into_iter();
         let (side, main) = (children.next().unwrap_or_else(el), children.next().unwrap_or_else(el));
         let st = &app.workspace_panes.panel_sidebar;
+        let pane_w = current_panel_width(app);
+        app.plugins.last_sidebar_panel_w.set(pane_w);
+        let single_pane = PanelSidebar::is_single_pane(pane_w);
         // Files' Open file launcher keeps the tree open, its toggle disabled.
         let locked = a.flag("locked");
-        let opened = st.opened || locked;
+        let opened = st.is_opened(pane_w) || locked;
         let w = st.width.unwrap_or(default).clamp(min, max);
         let at = st.side;
-        let mut body = row().key(format!("{id}-body")).w_full().grow(1.0).min_h(0.0);
-        let main = col().key(format!("{id}-main")).grow(1.0).min_w(0.0).h_full().child(main);
+        // Official `session-review-v2.css` sets `overflow: hidden` on body, sidebar, and preview
+        // so content never bleeds across panes when the panel narrows.
+        let mut body = row().key(format!("{id}-body")).w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
+        let main = col().key(format!("{id}-main")).grow(1.0).min_w(0.0).h_full().clip_soft(0.0).child(main);
         // `session-review-v2-sidebar`: its width holds its 1 pt `border-base` inner edge, which takes
         // its room from the contents (`border-inline-end`, border-box; `border-inline-start` on the
         // end edge), so the tree ends inside it.
@@ -213,30 +302,37 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
             // Only pointer right-clicks open the sidebar-position menu on the sidebar body;
             // keyboard `Shift+F10` inside the sidebar (such as the filter field) keeps its own menu
             // (`packages/session-ui/src/v2/components/session-file-panel-v2.tsx:35,96`, `opencode#66372`).
-            col()
+            let base = col()
                 .key(format!("{id}-sidebar"))
-                .w(w)
                 .h_full()
                 .fill(pal.bg_base)
-                .border_sides(edge, pal.border)
-                .border_layout()
+                .clip_soft(0.0)
                 .on_secondary_press(|s: &mut App, at: PointerPress, tx: &mut Tx| {
                     if !tx.by_keys() {
                         open_side_menu(s, at, tx);
                     }
-                })
-                .child(side)
+                });
+            // Below `SINGLE_PANE_W`, the sidebar takes the full panel width in place of `main`
+            // instead of splitting two unusable columns side by side.
+            if single_pane {
+                base.w_full().grow(1.0).min_w(0.0).child(side)
+            } else {
+                base.w(w).border_sides(edge, pal.border).border_layout().child(side)
+            }
         });
-        // On the end edge the body is `row-reverse`: tree, toggle, border and handle all swap sides.
-        body = match at {
-            Side::Start => body.children(sidebar).child(main),
-            Side::End => body.child(main).children(sidebar),
-        };
-        // The resize handle lies over the edge, above the content beside it.
-        if opened {
-            let dragging = st.resize != Resize::Idle;
-            let resize_inputs = ((pal.theme, pal.generation, pal.dark), w.to_bits(), min.to_bits(), max.to_bits(), dragging, at);
-            body = body.child(rune::memo(format!("{id}-sidebar-resize"), resize_inputs, || handle(&pal, w, min, max, dragging, at)));
+        if single_pane {
+            body = if let Some(sidebar) = sidebar { body.child(sidebar) } else { body.child(main) };
+        } else {
+            // On the end edge the body is `row-reverse`: tree, toggle, border and handle all swap sides.
+            body = match at {
+                Side::Start => body.children(sidebar).child(main),
+                Side::End => body.child(main).children(sidebar),
+            };
+            // The resize handle lies over the edge, above the content beside it.
+            if opened {
+                let resize_inputs = (w.to_bits(), min.to_bits(), max.to_bits(), at);
+                body = body.child(rune::memo(format!("{id}-sidebar-resize"), resize_inputs, || handle(w, min, max, at)));
+            }
         }
         let toggle_key = crate::plugin_host::icons::intern(&format!("{id}-tree-toggle"));
         col()
@@ -247,7 +343,9 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
             .fill(pal.bg_base)
             .child(body)
             .child(
-                chrome::sidebar_toggle(&pal, toggle_key, opened, locked, at == Side::End, toggle)
+                chrome::sidebar_toggle(&pal, toggle_key, opened, locked, at == Side::End, move |s: &mut App, tx: &mut Tx| {
+                    toggle_for_width(s, pane_w, tx);
+                })
                     // Keyboard `Shift+F10` / Menu key anchors directly to the toggle's start-bottom
                     // corner (`opencode#66372`, `session-file-panel-v2.tsx:96-117`), while pointer
                     // right-click opens at the pointer.
@@ -260,38 +358,63 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     .ok_or_else(|| "ui.panelSidebar draws only in a render".into())
 }
 
-/// Desktop's `ResizeHandle` over the sidebar's inner edge (the one facing away from the panel's
-/// edge it sits on): 8 pt wide, centred on the edge, its 4 × 40 pill (`border-muted`, as the
-/// review sidebar colours it) showing under the pointer and while dragging.
-fn handle(p: &crate::palette::Pal, width: f32, min: f32, max: f32, dragging: bool, at: Side) -> El {
-    let pill = el().key("pill").size(4.0, 40.0).radius(2.0).fill(p.border_muted);
-    let pill = if dragging { pill } else { pill.group_opacity(0.0, 1.0) };
+/// Desktop's `ResizeHandle` over the sidebar's inner edge (`resize-handle.css`,
+/// `session-review-v2.css`, `opencode#67765`): 8 pt wide, centred on the edge, with no hover pill.
+fn handle(width: f32, min: f32, max: f32, at: Side) -> El {
     let pinned = match at {
         Side::Start => el().pin(Some(width - 4.0), Some(0.0), None, Some(0.0)),
         Side::End => el().pin(None, Some(0.0), Some(width - 4.0), Some(0.0)),
     };
     pinned
         .w(8.0)
-        .center()
         .cursor(Cursor::ResizeColumn)
-        .hover_group()
-        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .on_double_press_tx(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.workspace_panes.panel_sidebar.step(ResizeEvent::Reset);
         })
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
-            tx.instant();
             // The pointer's travel towards the panel's middle widens it: left to right from the
             // start edge, and the other way from the end edge or in a right-to-left layout.
             let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
             let dx = if (at == Side::End) != rtl { -d.dx } else { d.dx };
-            let event = match d.phase {
-                Phase::Down => ResizeEvent::Down { width },
-                Phase::Move => ResizeEvent::Move { dx, min, max },
-                Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
-            };
-            s.workspace_panes.panel_sidebar.step(event);
+            match d.phase {
+                Phase::Down => {
+                    tx.instant();
+                    s.workspace_panes.panel_sidebar.step(ResizeEvent::Down { width });
+                }
+                Phase::Move => {
+                    let ps_u = rune::Tracked::untracked(&s.workspace_panes.panel_sidebar);
+                    let Resize::Dragging { from, .. } = ps_u.resize else {
+                        return tx.live_only();
+                    };
+                    let next = (from + dx).clamp(min, max);
+                    let cur = ps_u.width.unwrap_or(from).clamp(min, max);
+                    if !next.is_finite() || (next - cur).abs() < 0.25 {
+                        ps_u.pending_width.set(None);
+                        return tx.live_only();
+                    }
+                    let hit_bound = (next <= min && cur > min) || (next >= max && cur < max);
+                    let crossed = (next / DRAG_STEP_PX).floor() != (cur / DRAG_STEP_PX).floor();
+                    if !hit_bound && !crossed {
+                        ps_u.pending_width.set(Some(next));
+                        return tx.live_only();
+                    }
+                    ps_u.pending_width.set(None);
+                    tx.instant();
+                    s.workspace_panes.panel_sidebar.step(ResizeEvent::Move { dx, min, max });
+                }
+                Phase::Up => {
+                    tx.instant();
+                    let ps = &mut *s.workspace_panes.panel_sidebar;
+                    let pending = ps.pending_width.take();
+                    if !d.cancelled()
+                        && let Some(final_w) = pending
+                        && matches!(ps.resize, Resize::Dragging { .. })
+                    {
+                        ps.width = Some(final_w.clamp(min, max));
+                    }
+                    ps.step(ResizeEvent::Up { cancelled: d.cancelled() });
+                }
+            }
         })
-        .child(pill)
 }

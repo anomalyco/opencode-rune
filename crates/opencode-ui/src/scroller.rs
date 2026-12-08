@@ -131,12 +131,15 @@ pub struct Scroller {
     spec: ScrollSpec,
     bar: Bar,
     stable: bool,
+    always: bool,
+    both_axes: bool,
+    h_track_start: f32,
 }
 
 /// A vertical scroll container keyed `key`, with `scrollbar.css`'s bar unless [`Scroller::bar`]
 /// says otherwise.
 pub fn scroller(key: impl Into<String>) -> Scroller {
-    Scroller { key: Rc::from(key.into()), spec: ScrollSpec { stick_bottom: false }, bar: Bar::Native, stable: false }
+    Scroller { key: Rc::from(key.into()), spec: ScrollSpec { stick_bottom: false }, bar: Bar::Native, stable: false, always: false, both_axes: false, h_track_start: 0.0 }
 }
 
 impl Scroller {
@@ -153,6 +156,28 @@ impl Scroller {
         self
     }
 
+    /// Keeps the scroll bar visible whenever its content overflows, without waiting for hover or
+    /// scrolling ([`ScrollBarStyle::always_visible`]).
+    pub fn always_visible(mut self) -> Self {
+        self.always = true;
+        self
+    }
+
+    /// Scrolls on both axes ([`El::scroll_xy`]) and attaches a matching horizontal scroll bar
+    /// along the bottom edge (leaving the bottom-end corner clear when both axes overflow).
+    pub fn scroll_xy(mut self) -> Self {
+        self.both_axes = true;
+        self
+    }
+
+    /// Starts the horizontal scroll bar's track `start` points past the leading edge (for example
+    /// past a sticky left line-number gutter; trailing corner clearance when both axes overflow is
+    /// resolved automatically by `scroll_bars_xy_styled`).
+    pub fn horizontal_track_offset(mut self, start: f32) -> Self {
+        self.h_track_start = start;
+        self
+    }
+
     /// Desktop's counterpart has `bar`, not `scrollbar.css`'s.
     pub fn bar(mut self, bar: Bar) -> Self {
         self.bar = bar;
@@ -161,7 +186,9 @@ impl Scroller {
 
     /// No bar, as Desktop hides it ([`Bar::Hidden`]), for a view without a palette.
     pub fn hidden(self, viewport: El, content: El) -> El {
-        viewport.key(self.key.to_string()).scroll(self.spec).child(content)
+        let viewport = viewport.key(self.key.to_string()).scroll(self.spec);
+        let viewport = if self.both_axes { viewport.scroll_xy() } else { viewport };
+        viewport.child(content)
     }
 
     /// `viewport` (sized and styled, its fades and handlers set; the key and the scroll are set
@@ -169,12 +196,26 @@ impl Scroller {
     /// place, so set everything on `viewport` first.
     pub fn build<S: 'static>(self, p: &Pal, viewport: El, content: El) -> El {
         let viewport = viewport.key(self.key.to_string()).scroll(self.spec);
+        let viewport = if self.both_axes { viewport.scroll_xy() } else { viewport };
+        let h_start = self.h_track_start;
+        let attach = |el: El, style: ScrollBarStyle| {
+            let style = if self.always { style.always_visible() } else { style };
+            if self.both_axes {
+                let h_style = if h_start != 0.0 { style.horizontal().track_offset(h_start, 0.0) } else { style.horizontal() };
+                el.scroll_bars_xy_styled(style, h_style)
+            } else {
+                el.scroll_bar_styled(style)
+            }
+        };
         match self.bar {
-            Bar::Native => native::<S>(p, self.key, self.stable, viewport, content),
-            Bar::ScrollView => viewport.child(content).scroll_bar_styled(ScrollBarStyle::scroll_view(kit(p))),
-            Bar::MenuScroll => viewport.child(content).scroll_bar_styled(ScrollBarStyle::menu_scroll(p.border_muted, p.q.border_strong)),
-            Bar::Styled(style) => viewport.child(content).scroll_bar_styled(style),
-            Bar::Tree { fg, bg } => viewport.child(col().w_full().pr(TREE_GUTTER).child(content)).scroll_bar_styled(tree_bar(fg, bg)),
+            Bar::Native => {
+                let bar = if self.always { native_bar(p).always_visible() } else { native_bar(p) };
+                native::<S>(bar, h_start, self.key, self.stable, self.both_axes, viewport, content)
+            }
+            Bar::ScrollView => attach(viewport.child(content), ScrollBarStyle::scroll_view(kit(p))),
+            Bar::MenuScroll => attach(viewport.child(content), ScrollBarStyle::menu_scroll(p.border_muted, p.q.border_strong)),
+            Bar::Styled(style) => attach(viewport.child(content), style),
+            Bar::Tree { fg, bg } => attach(viewport.child(col().w_full().pr(TREE_GUTTER).child(content)), tree_bar(fg, bg)),
             Bar::Hidden => viewport.child(content),
         }
     }
@@ -188,16 +229,24 @@ fn tree_bar(fg: Color, bg: Color) -> ScrollBarStyle {
 
 /// `scrollbar.css`'s bar: the content's 8 point gutter while it overflows, measured from both
 /// heights, and the bar in it. Only a change in whether it overflows runs the view again.
-fn native<S: 'static>(p: &Pal, key: Rc<str>, stable: bool, viewport: El, content: El) -> El {
-    let bar = native_bar(p);
+fn native<S: 'static>(bar: ScrollBarStyle, h_start: f32, key: Rc<str>, stable: bool, both_axes: bool, viewport: El, content: El) -> El {
+    let attach = |el: El| {
+        if both_axes {
+            let h_bar = if h_start != 0.0 { bar.horizontal().track_offset(h_start, 0.0) } else { bar.horizontal() };
+            el.scroll_bars_xy_styled(bar, h_bar)
+        } else {
+            el.scroll_bar_styled(bar)
+        }
+    };
     if stable {
-        return viewport.child(col().w_full().pr(GUTTER).child(content)).scroll_bar_styled(bar);
+        return attach(viewport.child(col().w_full().pr(GUTTER).child(content)));
     }
     let overflows = FITS.with_borrow(|f| f.get(&key).is_some_and(|fit| overflowing(*fit)));
-    viewport
-        .on_layout_tx(measure::<S>(key.clone(), 0))
-        .child(col().w_full().pr(if overflows { GUTTER } else { 0.0 }).on_layout_tx(measure::<S>(key, 1)).child(content))
-        .scroll_bar_styled(bar)
+    attach(
+        viewport
+            .on_layout_tx(measure::<S>(key.clone(), 0))
+            .child(col().w_full().pr(if overflows { GUTTER } else { 0.0 }).on_layout_tx(measure::<S>(key, 1)).child(content)),
+    )
 }
 
 /// Notes height `slot` (0 the viewport's, 1 the content's) of container `key`; a layout that

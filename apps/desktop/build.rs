@@ -14,7 +14,10 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(pgo_generate)");
     println!("cargo:rustc-check-cfg=cfg(disk_builtins)");
     // A packaged macOS app carries its fonts and sounds as files in its bundle (`system::bundle`):
-    // `build-app.sh` sets the variable and copies the files.
+    // `build-app.sh` sets the variable and copies the files. On Windows, `OPENCODE_RUNE_BUNDLE_ASSETS=1`
+    // only externalizes non-English locales in `crates/opencode-i18n` (`i18n/` beside the exe); fonts
+    // stay demand-paged inside `opencode-desktop.dll` so Windows neither grows private heap RAM nor
+    // holds open file-mapping locks during updates.
     println!("cargo:rustc-check-cfg=cfg(bundle_assets)");
     println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_BUNDLE_ASSETS");
     if env("OPENCODE_RUNE_BUNDLE_ASSETS").as_deref() == Some("1") && env("CARGO_CFG_TARGET_OS").as_deref() == Some("macos") {
@@ -39,7 +42,7 @@ fn main() {
     let wasm = env("CARGO_CFG_TARGET_ARCH").as_deref() == Some("wasm32");
     let force_embed = env("OPENCODE_RUNE_EMBED_PLUGINS").as_deref() == Some("1");
     if packaged || release_profile || wasm || force_embed {
-        embed_luau_plugins(std::path::Path::new(&manifest_dir), std::path::Path::new(&out_dir));
+        embed_js_plugins(std::path::Path::new(&manifest_dir), std::path::Path::new(&out_dir));
     } else {
         println!("cargo:rustc-cfg=disk_builtins");
         write_disk_builtins_stub(std::path::Path::new(&out_dir));
@@ -84,49 +87,57 @@ fn main() {
     }
 }
 
-/// Empty `luau_builtins.rs` for native local debug builds (`disk_builtins`), which load
-/// built-in plugins directly from `plugins/` on disk without watching or compiling them at
+/// Empty `js_builtins.rs` for native local debug builds (`disk_builtins`), which load
+/// built-in plugins directly from `plugins/` on disk without watching or embedding them at
 /// build time.
 fn write_disk_builtins_stub(out: &std::path::Path) {
     const STUB: &str = "\
+#[allow(dead_code)]
 pub type BuiltinFile = (&'static str, &'static str);
-pub type BuiltinModule = (&'static str, &'static [u8], bool);
-pub static BUILTINS: &[(&str, &[BuiltinFile], &[u8])] = &[];
-pub static MODULES: &[(&str, &[BuiltinModule])] = &[];
+#[allow(dead_code)]
+pub type BuiltinPsbc = (&'static str, &'static [u8]);
+#[allow(dead_code)]
+pub type BuiltinRecord = (&'static str, &'static [BuiltinFile], &'static [BuiltinPsbc], &'static [u8]);
+#[allow(dead_code)]
+pub static BUILTINS: &[BuiltinRecord] = &[];
+#[allow(dead_code)]
 pub static CONTRIBUTIONS: &[(&str, &[&str])] = &[];
+#[allow(dead_code)]
 pub static SIGNALS: &[(&str, &[&str])] = &[];
+#[allow(dead_code)]
 pub static CODE_LANGUAGES: &[(&str, &[&str])] = &[];
+#[allow(dead_code)]
 pub static HASHES: &[(&str, &str)] = &[];
-pub static LUAURC: &str = \"\";
+#[allow(dead_code)]
+pub static TSCONFIG: &str = \"\";
 ";
-    let path = out.join("luau_builtins.rs");
+    let path = out.join("js_builtins.rs");
     if std::fs::read_to_string(&path).ok().as_deref() != Some(STUB) {
         std::fs::write(&path, STUB).ok();
     }
 }
 
-/// The built-in plugins (every `plugins/<id>/` with a `plugin.toml`), embedded file by file as
-/// `luau_builtins.rs`: the fallback when no folder on disk has them. Each `.luau` file's bytecode
-/// replaces its text in the module table, compiled here with Rune's settings,
-/// so a launch doesn't compile them: compiling was most of each plugin's start (about 120,000 µs of
-/// the 175,000 µs plugins took before the first frame on a Windows dev box).
-fn embed_luau_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
+/// The built-in Psychoscript JS plugins (every `plugins/<id>/` with a `plugin.toml`), embedded
+/// as `js_builtins.rs`. Every script module is precompiled to portable `.psbc` bytecode here so
+/// launch decodes bytecode directly; its raw JS/TS source text is omitted from `.rdata` once
+/// compiled (while `HASHES`, `CONTRIBUTIONS`, `SIGNALS`, `CODE_LANGUAGES`, `plugin.toml`,
+/// `icons/*.svg`, and `catalog-*.bin` are preserved).
+fn embed_js_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
     use std::fmt::Write as _;
     let root = manifest_dir.join("../../plugins");
     println!("cargo:rerun-if-changed={}", root.display());
-    let compiler = mlua::chunk::Compiler::new().set_optimization_level(2).set_type_info_level(1).set_debug_level(1);
-    let bytecode = out.join("luau-bytecode");
-    std::fs::create_dir_all(&bytecode).ok();
+    let psbc_root = out.join("plugins_psbc");
     let mut consts = String::new();
-    let mut precompiled = String::from("pub type BuiltinModule = (&'static str, &'static [u8], bool);\npub static MODULES: &[(&str, &[BuiltinModule])] = &[\n");
-    let mut code = String::from("pub type BuiltinFile = (&'static str, &'static str);\npub static BUILTINS: &[(&str, &[BuiltinFile], &[u8])] = &[\n");
-    // What each plugin contributes (`ctx:AddSlot`, `ctx:AddPanel`, ...), read from its source, so the host
+    let mut code = String::from(
+        "pub type BuiltinFile = (&'static str, &'static str);\npub type BuiltinPsbc = (&'static str, &'static [u8]);\npub type BuiltinRecord = (&'static str, &'static [BuiltinFile], &'static [BuiltinPsbc], &'static [u8]);\npub static BUILTINS: &[BuiltinRecord] = &[\n",
+    );
+    // What each plugin contributes (`ctx.AddSlot`, `ctx.AddPanel`, ...), read from its source, so the host
     // knows which plugins a first screen shows before starting any (`plugin_host::first_screen`).
     let mut contributions = String::from("pub static CONTRIBUTIONS: &[(&str, &[&str])] = &[\n");
     // Which watched host signals each built-in connects to (`Composer.PickerChanged`, ...), so
     // deferred built-ins listening for a host trigger can be adopted synchronously on first launch.
     let mut signals = String::from("pub static SIGNALS: &[(&str, &[&str])] = &[\n");
-    // The languages of each built-in's code blocks (`ctx:AddCodeBlock({ languages = { ... } })`), so
+    // The languages of each built-in's code blocks (`ctx.AddCodeBlock({ languages: [...] })`), so
     // a launch starts such a plugin before its first frame only when the saved turns on screen hold
     // a block of one of them (`plugin_host::first_screen`). A plugin whose languages don't read as
     // plain strings has no row, and starts as if every transcript held its blocks.
@@ -136,11 +147,20 @@ fn embed_luau_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
     let mut hashes = String::from("pub static HASHES: &[(&str, &str)] = &[\n");
     let mut dirs: Vec<_> = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).collect();
     dirs.sort();
+
+    struct PluginBundle {
+        id: String,
+        files: Vec<(String, std::path::PathBuf)>,
+        scripts: Vec<(String, String)>,
+        catalog: std::path::PathBuf,
+    }
+    let mut bundles: Vec<PluginBundle> = Vec::new();
     for dir in dirs {
         let toml = dir.join("plugin.toml");
         if !toml.is_file() {
             continue;
         }
+        println!("cargo:rerun-if-changed={}", dir.display());
         let id = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut files = Vec::new();
         walk(&dir, &dir, &mut files);
@@ -149,84 +169,170 @@ fn embed_luau_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
         // matches as long as this plugin's own files are the same.
         let hash = files.iter().flat_map(|(rel, path)| [rel.as_bytes().to_vec(), vec![0], std::fs::read(path).unwrap_or_default(), vec![0]]).flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         writeln!(hashes, "    ({id:?}, {:?}),", format!("{hash:016x}")).ok();
-        writeln!(code, "    ({id:?}, &[").ok();
         // Its `locales/*.json` become one table (`plugin_host::catalogs`), read in place: a start parses
         // no JSON, and only the interface language's and English's strings are ever touched.
         let locales: Vec<(String, std::path::PathBuf)> = files.iter().filter_map(|(rel, path)| Some((rel.strip_prefix("locales/")?.strip_suffix(".json")?.to_owned(), path.clone()))).collect();
         files.retain(|(rel, _)| !(rel.starts_with("locales/") && rel.ends_with(".json")));
         let catalog = out.join(format!("catalog-{id}.bin"));
-        std::fs::write(&catalog, catalog_table(&locales)).ok();
+        write_if_changed(&catalog, &catalog_table(&locales));
         for (_, path) in &locales {
             println!("cargo:rerun-if-changed={}", path.display());
         }
-        let luau_sources: Vec<String> = files
+        let scripts: Vec<(String, String)> = files
             .iter()
-            .filter(|(rel, _)| rel.ends_with(".luau"))
-            .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+            .filter(|(rel, _)| is_script(rel))
+            .map(|(rel, path)| {
+                let src = std::fs::read_to_string(path)
+                    .unwrap_or_else(|e| panic!("read built-in plugin script {id}/{rel}: {e}"));
+                (rel.clone(), src)
+            })
             .collect();
-        let mut kinds: Vec<String> = luau_sources
+        let js_sources: Vec<&str> = scripts.iter().map(|(_, src)| src.as_str()).collect();
+        let mut kinds: Vec<String> = js_sources
             .iter()
-            .flat_map(|src| src.split("ctx:Add").skip(1).filter_map(|rest| rest.split_once('(').map(|(name, _)| name.to_owned())).collect::<Vec<_>>())
+            .flat_map(|src| src.split("ctx.Add").skip(1).filter_map(|rest| rest.split_once('(').map(|(name, _)| name.to_owned())).collect::<Vec<_>>())
             .filter(|name| !name.is_empty() && name.chars().all(char::is_alphanumeric))
             .collect();
         kinds.sort();
         kinds.dedup();
         writeln!(contributions, "    ({id:?}, &{kinds:?}),").ok();
-        let mut sigs: Vec<String> = luau_sources.iter().flat_map(|src| extract_signals(src)).collect();
+        let mut sigs: Vec<String> = js_sources.iter().flat_map(|src| extract_signals(src)).collect();
         sigs.sort();
         sigs.dedup();
         writeln!(signals, "    ({id:?}, &{sigs:?}),").ok();
-        if let Some(langs) = code_languages(&luau_sources) {
+        if let Some(langs) = code_languages(&js_sources) {
             writeln!(languages, "    ({id:?}, &{langs:?}),").ok();
         }
-        writeln!(precompiled, "    ({id:?}, &[").ok();
-        for (index, (rel, path)) in files.into_iter().enumerate() {
+        bundles.push(PluginBundle { id, files, scripts, catalog });
+    }
+
+    // Precompile every built-in script module in parallel across host cores into `.psbc`.
+    let jobs: Vec<(usize, &str, &str, &str)> = bundles
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, b)| b.scripts.iter().map(move |(rel, src)| (idx, b.id.as_str(), rel.as_str(), src.as_str())))
+        .collect();
+    let compiled = precompile_jobs(&jobs);
+    let mut psbc_by_plugin: Vec<Vec<(&str, std::path::PathBuf)>> = vec![Vec::new(); bundles.len()];
+    for ((plugin_idx, id, rel, _), result) in jobs.iter().zip(compiled) {
+        let bytes = result.unwrap_or_else(|msg| panic!("failed to precompile built-in plugin {id}/{rel}: {msg}"));
+        let mut psbc_path = psbc_root.join(id);
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                psbc_path.push(format!("{part}.psbc"));
+            } else {
+                psbc_path.push(part);
+            }
+        }
+        if let Some(parent) = psbc_path.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create {}: {e}", parent.display()));
+        }
+        write_if_changed(&psbc_path, &bytes);
+        psbc_by_plugin[*plugin_idx].push((*rel, psbc_path));
+    }
+
+    for (bundle, psbc_files) in bundles.iter().zip(psbc_by_plugin) {
+        let compiled_paths: std::collections::HashSet<&str> =
+            psbc_files.iter().map(|(rel, _)| *rel).collect();
+        writeln!(code, "    ({:?}, &[", bundle.id).ok();
+        for (rel, path) in &bundle.files {
             println!("cargo:rerun-if-changed={}", path.display());
-            if rel.ends_with(".luau") && !rel.ends_with(".config.luau") {
-                let source = match std::fs::read_to_string(&path) {
-                    Ok(s) => s,
-                    Err(e) => panic!("read built-in Luau module {}: {e}", path.display()),
-                };
-                // Keep source on compile failure: the plugin console should show the original syntax error.
-                if let Ok(compiled) = compiler.compile(&source) {
-                    let native = source.lines().map(str::trim).take_while(|l| l.is_empty() || l.starts_with("--")).any(|l| l.starts_with("--!native"));
-                    let file = bytecode.join(format!("{id}-{index}.luauc"));
-                    if let Err(e) = std::fs::write(&file, compiled) {
-                        panic!("write built-in bytecode {}: {e}", file.display());
-                    }
-                    writeln!(precompiled, "        ({rel:?}, include_bytes!({:?}), {native}),", file.display().to_string()).ok();
-                    continue;
-                }
+            // Omit raw JS/TS source text once precompiled to `.psbc` so embedded builds do not
+            // carry duplicate source strings alongside bytecode in `.rdata`.
+            if compiled_paths.contains(rel.as_str()) {
+                continue;
             }
             let name = format!("FILE_{}", consts.lines().count());
             writeln!(consts, "const {name}: &str = include_str!({:?});", path.display().to_string()).ok();
             writeln!(code, "        ({rel:?}, {name}),").ok();
         }
-        precompiled.push_str("    ]),\n");
-        writeln!(code, "    ], include_bytes!({:?})),", catalog.display().to_string()).ok();
+        code.push_str("    ], &[\n");
+        for (rel, psbc_path) in psbc_files {
+            writeln!(code, "        ({rel:?}, include_bytes!({:?})),", psbc_path.display().to_string()).ok();
+        }
+        writeln!(code, "    ], include_bytes!({:?})),", bundle.catalog.display().to_string()).ok();
     }
     code.push_str("];\n");
-    precompiled.push_str("];\n");
     contributions.push_str("];\n");
     signals.push_str("];\n");
     languages.push_str("];\n");
     hashes.push_str("];\n");
-    code = consts + &code + &precompiled + &contributions + &signals + &languages + &hashes;
-    let luaurc = root.join(".luaurc");
-    println!("cargo:rerun-if-changed={}", luaurc.display());
-    writeln!(code, "pub static LUAURC: &str = include_str!({:?});", luaurc.display().to_string()).ok();
-    std::fs::write(out.join("luau_builtins.rs"), code).ok();
+    code = consts + &code + &contributions + &signals + &languages + &hashes;
+    let tsconfig = root.join("tsconfig.json");
+    println!("cargo:rerun-if-changed={}", tsconfig.display());
+    writeln!(code, "#[allow(dead_code)]\npub static TSCONFIG: &str = include_str!({:?});", tsconfig.display().to_string()).ok();
+    write_if_changed(&out.join("js_builtins.rs"), code.as_bytes());
 
-    /// Every language of the plugin's `ctx:AddCodeBlock` calls; None when one of them doesn't give
-    /// its `languages` as a table of plain strings.
-    fn code_languages(sources: &[String]) -> Option<Vec<String>> {
+    fn write_if_changed(path: &std::path::Path, bytes: &[u8]) {
+        if std::fs::read(path).ok().as_deref() != Some(bytes)
+            && let Err(e) = std::fs::write(path, bytes)
+        {
+            panic!("write {}: {e}", path.display());
+        }
+    }
+
+    fn precompile_jobs(jobs: &[(usize, &str, &str, &str)]) -> Vec<Result<Vec<u8>, String>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        // Always run on 8 MiB worker threads (never the build script's 1 MiB Windows main stack).
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, jobs.len());
+        let next = AtomicUsize::new(0);
+        let run = || -> Vec<(usize, Result<Vec<u8>, String>)> {
+            let mut local = Vec::new();
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= jobs.len() {
+                    break;
+                }
+                let (_, _, rel, src) = jobs[idx];
+                let res = rune_psychoscript::precompile_module(rel, src).map_err(|e| e.message);
+                local.push((idx, res));
+            }
+            local
+        };
+        let mut results: Vec<Option<Result<Vec<u8>, String>>> = (0..jobs.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let h = std::thread::Builder::new()
+                    .name("psbc-precompile".to_owned())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, run)
+                    .unwrap_or_else(|e| panic!("spawn psbc-precompile worker: {e}"));
+                handles.push(h);
+            }
+            for h in handles {
+                let part = h.join().unwrap_or_else(|_| panic!("psbc-precompile worker panicked"));
+                for (idx, res) in part {
+                    results[idx] = Some(res);
+                }
+            }
+        });
+        results
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| panic!("every precompile job must complete")))
+            .collect()
+    }
+
+    /// Every language of the plugin's `ctx.AddCodeBlock` calls; None when one of them doesn't give
+    /// its `languages` as a JS array of plain strings.
+    fn code_languages(sources: &[&str]) -> Option<Vec<String>> {
         let mut out = Vec::new();
         for src in sources {
-            for call in src.split("ctx:AddCodeBlock(").skip(1) {
+            for call in src.split("ctx.AddCodeBlock(").skip(1) {
                 let (_, rest) = call.split_once("languages")?;
-                let (list, _) = rest.trim_start().strip_prefix('=')?.trim_start().strip_prefix('{')?.split_once('}')?;
+                let (list, _) = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('[')?.split_once(']')?;
                 for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-                    let name = item.strip_prefix('"')?.strip_suffix('"')?;
+                    let name = item
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| item.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
                     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_+#.".contains(c)) {
                         return None;
                     }
@@ -241,7 +347,7 @@ fn embed_luau_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
 
     fn extract_signals(src: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for marker in [":Connect(", ":Once("] {
+        for marker in [".Connect(", ".Once("] {
             let mut rest = src;
             while let Some(pos) = rest.find(marker) {
                 let ident = rest[..pos]
@@ -262,6 +368,13 @@ fn embed_luau_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
         out
     }
 
+    fn is_script(path: &str) -> bool {
+        path.ends_with(".js")
+            || path.ends_with(".jsx")
+            || path.ends_with(".tsx")
+            || (path.ends_with(".ts") && !path.ends_with(".d.ts"))
+    }
+
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf)>) {
         for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -272,7 +385,7 @@ fn embed_luau_plugins(manifest_dir: &std::path::Path, out: &std::path::Path) {
                 continue;
             }
             let under = |dir: &str, ext: &str| name.ends_with(ext) && path.parent().is_some_and(|p| p.ends_with(dir));
-            let keep = name.ends_with(".luau") || name == "plugin.toml" || name == ".luaurc" || under("locales", ".json") || under("locales/fill", ".json") || under("icons", ".svg");
+            let keep = is_script(&name) || name == "plugin.toml" || under("locales", ".json") || under("locales/fill", ".json") || under("icons", ".svg");
             if let (true, Ok(rel)) = (keep, path.strip_prefix(root)) {
                 let rel: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                 out.push((rel.join("/"), path));

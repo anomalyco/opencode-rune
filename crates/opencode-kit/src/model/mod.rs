@@ -3,6 +3,8 @@
 //! kept current by the same events `/api/event` streams.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::Value;
@@ -24,10 +26,10 @@ mod tool;
 mod transcript;
 pub mod turn;
 
-pub use attachment::{Attachment, base64_decode, media_hash, parse_attachment, prompt_extras_generation, set_user_files, user_files};
+pub use attachment::{Attachment, base64_decode, has_user_files, media_hash, parse_attachment, parse_user_attachments, prompt_extras_generation, retain_user_files_grace, set_user_files, user_files};
 pub use automation::{AutomationAction, AutomationInfo, AutomationOutcome, AutomationStatus, AutomationTarget, AutomationTime, AutomationTrigger, parse_automation, parse_automations};
 pub use background_result::{BackgroundResult, BackgroundResultKind, parse_background_result};
-pub use catalog::{AttachmentInput, Model, Speed};
+pub use catalog::{AttachmentInput, FREE_GROUP_KEY, FreeSplit, Model, ModelGroup, split_free_models};
 pub(crate) use attachment::extras_changed;
 use attachment::parse_attachments;
 pub use compaction::{Compaction, CompactionStatus, background_compaction};
@@ -35,12 +37,10 @@ pub use console_extensions::{CONSOLE_URL, ConsoleMcp, ConsoleMcpLinks, ConsoleWo
 pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEvent, NoticeState, inbox_payload, parse_inbox_item, step_notice};
 pub use job::{JobInfo, JobKind, JobKindFilter, JobListQuery, JobLoadPhase, JobStatus, JobTime, JobTracker, JobTrackerEffect, JobTrackerEvent, is_job_event, merge_job_list, parse_job, parse_job_updated, parse_jobs};
 pub use notice::{Finished, Notice, NoticeKind, Outcome, Retry, StepError, is_notice_event, parse_inbox_notice};
-pub use parse::{parse_message, parse_messages, parse_projects, parse_session, parse_sessions};
-use parse::tool_title;
+pub use parse::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_message, parse_messages, parse_projects, parse_session, parse_sessions, parse_wire_page};
 pub use pending::{Field, FieldKind, FieldOption, Pending, parse_form, parse_permission};
 pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInfo, parse_plugin, parse_plugins, parse_skill, parse_skills, plugin_labels};
-pub use tool::{shell_message, tool_error, tool_error_metadata, tool_output, tool_ran};
-use tool::{keep_tool_error, keep_tool_output, keep_tool_ran, replace_tool_metadata};
+pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallSummary, CustomInputSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary, ToolFileSummary, ToolPayload, ToolSummary, current_tool_name, is_chainable_patch, normalize_codemode_tool_name, one_line_prefix, split_tool_namespace, tool_error_metadata};
 pub use transcript::{Transcript, UNSEEN};
 pub use crate::project::{LocationInfo, ProjectMeta, add_project_sandbox, parse_location, parse_managed_worktrees, parse_project, parse_worktrees, project_git, project_meta, project_sandboxes, project_sandboxes_version, set_project_sandboxes};
 pub use crate::quote::{CommentOrigin, FileComment, NoteComment, PromptComment, Quote, set_user_comments, user_comments};
@@ -115,10 +115,12 @@ impl Tokens {
             reasoning: n(&v["reasoning"]),
         }
     }
-    /// Tokens in the context window for this step.
+    /// Tokens in the context window for this step (`packages/schema/src/token-usage.ts:16-18`).
     pub fn context(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write + self.output
+        self.input + self.cache_read + self.cache_write + self.output + self.reasoning
     }
+
+
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -171,6 +173,23 @@ impl ModelRef {
 pub fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
+/// Whether a model effort/variant ID represents the default (unset) effort.
+pub fn is_default_effort(s: &str) -> bool {
+    s.is_empty() || s == "default"
+}
+
+/// Display label for a model effort/variant ID (`"xhigh"` -> `"XHigh"`, `"high-reasoning"` -> `"High Reasoning"`).
+pub fn effort_label(s: &str) -> String {
+    if s.eq_ignore_ascii_case("xhigh") {
+        return "XHigh".into();
+    }
+    s.split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -246,7 +265,7 @@ impl SessionInfo {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
     Pending,
     Running,
@@ -259,10 +278,8 @@ pub enum Part {
     Text { text: String },
     Reasoning { text: String, started: i64, completed: Option<i64> },
     /// `files`: what the tool returned besides text, such as the image a `read` loaded.
-    /// `metadata`: the tool's own state (a subagent call's `sessionID`).
-    /// A failed call keeps its error there too: see [`tool_error`]; and when it began running:
-    /// see [`tool_ran`].
-    Tool { id: String, name: String, status: ToolStatus, title: String, input: Value, files: Vec<Attachment>, metadata: Value },
+    /// `payload`: the tool's raw input, metadata, output, error, and pre-extracted [`ToolSummary`].
+    Tool { id: String, name: String, status: ToolStatus, title: String, files: Vec<Attachment>, payload: ToolPayload },
 }
 
 /// The child session a subagent call runs in, once the call names it.
@@ -291,6 +308,9 @@ pub fn retain_user_messages(keep: &dyn Fn(&str) -> bool) {
         let mut created = user_created_store().lock().unwrap_or_else(PoisonError::into_inner);
         let before = created.len();
         created.retain(|id, _| keep(id));
+        if created.capacity() > created.len().saturating_mul(2).saturating_add(64) {
+            created.shrink_to_fit();
+        }
         dropped |= created.len() != before;
     }
     crate::mention::retain_user_messages(keep);
@@ -319,7 +339,7 @@ pub enum Message {
     Assistant(Assistant),
     /// A shell command run from the composer (`!`): `text` reads `$ command`, `failed` when it
     /// timed out or exited non-zero, and `step` holds it as the `shell` call Desktop draws it as
-    /// (`SessionShellMessage`): its command, output and how it ended (see [`shell_message`]).
+    /// (`SessionShellMessage`): its command, output and how it ended (`summary.shell_message`).
     Note { id: String, text: String, failed: bool, step: Box<Assistant> },
     Compaction(Compaction),
     /// A switched agent or model, a move, updated instructions, a restart.
@@ -335,12 +355,173 @@ pub enum TextPhase {
 }
 
 impl TextPhase {
-    pub fn parse(v: &Value) -> Option<Self> {
-        match v.as_str()? {
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
+        match s {
             "commentary" => Some(Self::Commentary),
             "final_answer" => Some(Self::FinalAnswer),
             _ => None,
         }
+    }
+
+    pub fn parse(v: &Value) -> Option<Self> {
+        v.as_str().and_then(Self::from_str)
+    }
+}
+
+pub(super) fn next_part_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Generation-tracked sequence of [`Part`]s on an [`Assistant`] step.
+///
+/// Dereferences to `&[Part]` for zero-overhead slice reads while keeping `items` and `gens`
+/// private so every mutation automatically bumps that slot's `NonZeroU64` generation.
+#[derive(Clone, Debug, Default)]
+pub struct Parts {
+    items: Vec<Part>,
+    gens: Vec<u64>,
+}
+
+impl Parts {
+    pub fn from_vec(mut items: Vec<Part>) -> Self {
+        items.shrink_to_fit();
+        let gens = (0..items.len()).map(|_| next_part_gen()).collect();
+        Self { items, gens }
+    }
+
+    pub fn gen_of(&self, index: usize) -> Option<NonZeroU64> {
+        if self.gens.len() != self.items.len() {
+            return None;
+        }
+        NonZeroU64::new(*self.gens.get(index)?)
+    }
+
+    pub fn restamp(&mut self) {
+        self.gens.clear();
+        self.gens.extend((0..self.items.len()).map(|_| next_part_gen()));
+    }
+
+    pub fn push(&mut self, part: Part) {
+        self.items.push(part);
+        self.gens.push(next_part_gen());
+    }
+
+    pub fn set(&mut self, index: usize, part: Part) {
+        self.items[index] = part;
+        self.gens[index] = next_part_gen();
+    }
+
+    pub fn update<R>(&mut self, index: usize, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        let item = self.items.get_mut(index)?;
+        let out = f(item);
+        if let Some(g) = self.gens.get_mut(index) {
+            *g = next_part_gen();
+        }
+        Some(out)
+    }
+
+    pub fn update_first<R>(&mut self, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        self.update(0, f)
+    }
+
+    pub fn update_last<R>(&mut self, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        let last = self.items.len().checked_sub(1)?;
+        self.update(last, f)
+    }
+
+    /// Visits each part mutably; bumps `part_gen` for every slot where `f` returns `true`.
+    pub fn update_each(&mut self, mut f: impl FnMut(usize, &mut Part) -> bool) -> bool {
+        let mut any = false;
+        for (i, item) in self.items.iter_mut().enumerate() {
+            if f(i, item) {
+                if let Some(g) = self.gens.get_mut(i) {
+                    *g = next_part_gen();
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&Part) -> bool) {
+        let gens = &mut self.gens;
+        let mut read = 0usize;
+        let mut write = 0usize;
+        self.items.retain(|part| {
+            let keep = f(part);
+            if keep {
+                if write != read {
+                    gens[write] = gens[read];
+                }
+                write += 1;
+            }
+            read += 1;
+            keep
+        });
+        gens.truncate(write);
+    }
+
+    /// Trims excess doubling capacity on a settled step's part vectors and streamed text/reasoning
+    /// buffers without bumping `part_gen` (contents are unchanged).
+    pub(super) fn shrink_settled(&mut self) {
+        for part in &mut self.items {
+            match part {
+                Part::Text { text } | Part::Reasoning { text, .. } => shrink_string_slack(text),
+                Part::Tool { files, .. } if files.capacity() > files.len() => files.shrink_to_fit(),
+                Part::Tool { .. } => {}
+            }
+        }
+        if self.items.capacity() > self.items.len() {
+            self.items.shrink_to_fit();
+        }
+        if self.gens.capacity() > self.gens.len() {
+            self.gens.shrink_to_fit();
+        }
+    }
+}
+
+impl std::ops::Deref for Parts {
+    type Target = [Part];
+
+    fn deref(&self) -> &[Part] {
+        &self.items
+    }
+}
+
+impl From<Vec<Part>> for Parts {
+    fn from(items: Vec<Part>) -> Self {
+        Self::from_vec(items)
+    }
+}
+
+impl<const N: usize> From<[Part; N]> for Parts {
+    fn from(items: [Part; N]) -> Self {
+        Self::from_vec(Vec::from(items))
+    }
+}
+
+impl FromIterator<Part> for Parts {
+    fn from_iter<I: IntoIterator<Item = Part>>(iter: I) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a Parts {
+    type Item = &'a Part;
+    type IntoIter = std::slice::Iter<'a, Part>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl IntoIterator for Parts {
+    type Item = Part;
+    type IntoIter = std::vec::IntoIter<Part>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
     }
 }
 
@@ -348,7 +529,7 @@ impl TextPhase {
 pub struct Assistant {
     pub id: String,
     pub completed: Option<i64>,
-    pub parts: Vec<Part>,
+    pub parts: Parts,
     /// Optional provider `native.phase` labels by `parts` index (empty unless the provider sent one).
     pub text_phases: Vec<(usize, TextPhase)>,
     pub cost: f64,
@@ -377,6 +558,28 @@ pub struct Assistant {
 }
 
 impl Assistant {
+    pub fn part_gen(&self, part: usize) -> Option<NonZeroU64> {
+        self.parts.gen_of(part)
+    }
+
+    pub(super) fn restamp_parts(&mut self) {
+        self.parts.restamp();
+    }
+
+    pub(super) fn push_part(&mut self, part: Part) {
+        self.parts.push(part);
+    }
+
+    pub(super) fn shrink_settled(&mut self) {
+        self.parts.shrink_settled();
+        if self.text_phases.capacity() > self.text_phases.len() {
+            self.text_phases.shrink_to_fit();
+        }
+        if self.changed.capacity() > self.changed.len() {
+            self.changed.shrink_to_fit();
+        }
+    }
+
     pub fn text_phase(&self, part: usize) -> Option<TextPhase> {
         self.text_phases.iter().find_map(|&(idx, phase)| (idx == part).then_some(phase))
     }
@@ -405,9 +608,20 @@ pub(super) fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_owned()
 }
 
+/// Shrinks a settled `String` only when excess doubling capacity is significant
+/// (`cap >= len * 2` with `>= 256 B` slack, or `>= 4096 B` slack). Never called while streaming.
+pub(super) fn shrink_string_slack(s: &mut String) {
+    let slack = s.capacity().saturating_sub(s.len());
+    if slack >= 4096 || (slack >= 256 && s.capacity() >= s.len().saturating_mul(2)) {
+        s.shrink_to_fit();
+    }
+}
+
 /// A JSON array's strings.
 pub(super) fn strings(v: &Value) -> Vec<String> {
-    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect()
+    let mut out: Vec<String> = v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect();
+    out.shrink_to_fit();
+    out
 }
 
 pub(super) fn i(v: &Value) -> i64 {

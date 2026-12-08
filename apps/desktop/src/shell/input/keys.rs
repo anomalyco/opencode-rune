@@ -4,7 +4,7 @@ use crate::pickers::PickerHost as _;
 use crate::{App, Route, knobs};
 
 pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    s.sidebar_inbox.focus.note_key(ev);
+    s.inbox_focus.note_key(ev);
     // A key chord in progress, or one this key starts, takes the key before anything else
     // (`createAppKeymap` reads keys on the document, in the capture phase).
     if crate::key_sequence::window_key(s, ev, tx) {
@@ -19,6 +19,10 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.kernel.slots.get_mut(&crate::panels::SIDE).focus.wake_on_key();
     }
     if overlays_and_shortcuts(s, ev, tx, true) || global(s, ev, tx) {
+        return true;
+    }
+    // ⌘Z and ⇧⌘Z that no text field took bring archives back and send them again.
+    if crate::undo::key(s, ev, tx) {
         return true;
     }
     if ev.key == Key::Escape {
@@ -93,7 +97,7 @@ fn overlays_and_shortcuts(s: &mut App, ev: &KeyEvent, tx: &mut Tx, include_panel
         || s.draft_location_key(ev, tx)
         || crate::shortcuts::run_window_accelerators(s, ev, tx)
         || s.shortcut_without_dictation(ev, tx)
-        || s.picker_key(ev, tx)
+        || ((s.pickers().open().is_some() || (!s.settings_open() && s.has_composer())) && s.picker_key(ev, tx))
 }
 
 /// The window's commands that a focused field doesn't keep for itself, as Desktop matches its

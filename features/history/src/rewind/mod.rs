@@ -13,7 +13,7 @@
 pub mod machine;
 pub mod take_back;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -67,12 +67,19 @@ pub struct RewindState {
     sessions: HashMap<String, SessionRevert>,
     /// Each session's prompt on its way back after a Stop (`take_back.rs`).
     taking: HashMap<String, take_back::TakeBack>,
+    /// Failed assistant message IDs whose prompt was already recalled on a limit/Go refusal.
+    recalled: HashSet<String>,
 }
 
 impl RewindState {
     /// A rewind, undo or redo of `session` is on its way: another waits for it.
     pub fn busy(&self, session: &str) -> bool {
         self.sessions.get(session).is_some_and(SessionRevert::running)
+    }
+
+    /// True while a stop-induced prompt take-back is active for `session`.
+    pub fn taking_back(&self, session: &str) -> bool {
+        self.taking.get(session).is_some_and(|tb| !matches!(tb.state, opencode_runtime::machines::take_back::State::Idle))
     }
 
     pub fn menu_is(&self, session: &str, message_id: &str) -> bool {
@@ -728,7 +735,7 @@ fn restore_pills(
                         let sid = resolve_skill_id(val);
                         format!("skill:{}", sid.as_deref().unwrap_or(val))
                     }
-                    MentionKind::File | MentionKind::Directory => format!("file:{val}"),
+                    MentionKind::File | MentionKind::Image | MentionKind::Directory => format!("file:{val}"),
                     MentionKind::Session => format!("session:{val}"),
                 }
             }

@@ -78,16 +78,15 @@ fn name_script(s: &mut App, session: &str, job: &str, code: &str) {
         name: "execute".into(),
         status: ToolStatus::Completed,
         title: String::new(),
-        input: serde_json::json!({ "code": code }),
         files: Vec::new(),
-        metadata: serde_json::json!({ "jobID": job }),
+        payload: opencode_kit::model::ToolPayload::new("execute", serde_json::json!({ "code": code }), serde_json::json!({ "jobID": job })),
     };
     match t.messages.iter_mut().rev().find_map(|m| if let Message::Assistant(a) = m { Some(a) } else { None }) {
         Some(a) => {
             a.parts.retain(|p| !matches!(p, Part::Tool { id, .. } if *id == format!("call_{job}")));
             a.parts.push(call);
         }
-        None => t.messages.push(Message::Assistant(Assistant { id: "msg_story_script".into(), parts: vec![call], ..Default::default() })),
+        None => t.messages.push(Message::Assistant(Assistant { id: "msg_story_script".into(), parts: vec![call].into(), ..Default::default() })),
     }
 }
 

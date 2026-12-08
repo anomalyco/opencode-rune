@@ -8,7 +8,9 @@ pub mod console_link;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
+pub mod go_usage;
 pub mod models;
+pub mod models_title;
 pub mod notifications;
 pub mod plugin_update;
 pub mod project;
@@ -17,6 +19,9 @@ pub mod projects;
 pub mod providers;
 pub mod servers;
 pub mod shortcuts;
+pub mod sidebar_nav;
+pub mod theme_picker;
+
 pub mod timeline;
 pub mod worktrees;
 
@@ -169,6 +174,11 @@ pub struct State {
     pub collapsed: models::Folds,
     /// Pending provider expand/scroll/focus started from Providers' Console list.
     pub models_reveal: models::Reveal,
+    /// Per-server cached global `agents.title.model` (`opencode#67747`).
+    pub title_model: models_title::State,
+    /// Active drag-to-toggle paint state on Settings > Models (`opencode#67754`).
+    pub models_paint: opencode_ui::model_paint::PaintTracker,
+
     /// Whether the OpenCode Console workspace provider list is expanded on Providers.
     pub console_expanded: bool,
     pub tab: ExtensionsTab,
@@ -176,10 +186,14 @@ pub struct State {
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
+    /// Per-server cached OpenCode Go usage allowance and popover state on Providers (`opencode#68413`).
+    pub go_usage: go_usage::State,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
     pub fonts: appearance::Fields,
+    /// Appearance's theme picker popover with swatches and live preview (`opencode#67752`).
+    pub theme_picker: theme_picker::State,
     /// About's wordmark, which scrambles each time the page shows.
     pub wordmark: about::Wordmark,
     /// About's third-party notices dialog state.
@@ -196,6 +210,8 @@ pub struct State {
     pub project: project::State,
     /// Fallback target so provider rename `on_edit` never panics if fired after close.
     scratch_account_rename: TextEdit,
+    /// Fallback target so theme picker `on_edit` never panics if fired after close.
+    scratch_theme_query: TextEdit,
 }
 
 impl State {
@@ -205,6 +221,7 @@ impl State {
         self.accounts.blur();
         self.find.query.focused = false;
         self.fonts.blur();
+        self.theme_picker.blur();
         self.shortcuts.filter.focused = false;
         self.projects.filter.focused = false;
         self.project.name.focused = false;
@@ -214,6 +231,10 @@ impl State {
 
     pub(crate) fn account_rename_field_mut(&mut self) -> &mut TextEdit {
         self.accounts.field_mut().unwrap_or(&mut self.scratch_account_rename)
+    }
+
+    pub(crate) fn theme_picker_query_mut(&mut self) -> &mut TextEdit {
+        self.theme_picker.query_mut().unwrap_or(&mut self.scratch_theme_query)
     }
 }
 
@@ -243,7 +264,14 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.switch_server(&key);
     }
     match &page {
-        Page::Providers | Page::Models => host.sync_catalogs(None),
+        Page::Providers => {
+            host.sync_catalogs(None);
+            go_usage::load(host);
+        }
+        Page::Models => {
+            host.sync_catalogs(None);
+            models_title::load(host);
+        }
         Page::Extensions => {
             extensions::load(host);
         }
@@ -262,8 +290,15 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         }
         _ => {}
     }
+    if host.settings_pages().page == Page::Providers && page != Page::Providers {
+        go_usage::close(host);
+    }
+    if host.settings_pages().page == Page::Appearance && page != Page::Appearance {
+        theme_picker::dispose(host);
+    }
     if host.settings_pages().page == Page::Models && page != Page::Models {
         models::cancel_reveal(host);
+        host.settings_pages_mut().models_paint.reset();
     }
     if host.settings_pages().page == Page::About {
         host.settings_pages_mut().wordmark.activate(false);

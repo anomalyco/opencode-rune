@@ -17,6 +17,7 @@ const VARIANTS: &[(&str, usize)] = &[
     ("Delete confirm", 2),
     ("Long prompt", 3),
     ("Long prompt open", 4),
+    ("Failed", 5),
 ];
 
 const KEYS: &[Trigger] = &[
@@ -59,6 +60,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: Some(now_ms - 10 * 60_000),
             last_outcome: Some(AutomationOutcome::Fired),
             last_output: Some("Deployment status: succeeded".into()),
+            running: false,
             time: AutomationTime { created: now_ms - 86_400_000, updated: now_ms - 60_000 },
         },
         AutomationInfo {
@@ -80,6 +82,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: Some(now_ms - 86_400_000),
             last_outcome: Some(AutomationOutcome::Fired),
             last_output: None,
+            running: false,
             time: AutomationTime { created: now_ms - 172_800_000, updated: now_ms - 120_000 },
         },
         AutomationInfo {
@@ -98,6 +101,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: Some(now_ms - 3_600_000),
             last_outcome: Some(AutomationOutcome::Fired),
             last_output: Some("Exit code: 0\n42 pass, 0 fail".into()),
+            running: false,
             time: AutomationTime { created: now_ms - 259_200_000, updated: now_ms - 180_000 },
         },
         AutomationInfo {
@@ -119,6 +123,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: Some(now_ms - 4 * 3_600_000),
             last_outcome: Some(AutomationOutcome::Fired),
             last_output: None,
+            running: false,
             time: AutomationTime { created: now_ms - 172_800_000, updated: now_ms - 150_000 },
         },
         AutomationInfo {
@@ -137,6 +142,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: Some(now_ms - 30 * 60_000),
             last_outcome: Some(AutomationOutcome::Failed),
             last_output: Some("Exit code: 1".into()),
+            running: false,
             time: AutomationTime { created: now_ms - 259_200_000, updated: now_ms - 200_000 },
         },
         AutomationInfo {
@@ -158,6 +164,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: None,
             last_outcome: None,
             last_output: None,
+            running: false,
             time: AutomationTime { created: now_ms - 345_600_000, updated: now_ms - 240_000 },
         },
         AutomationInfo {
@@ -176,6 +183,7 @@ fn sample_rows(now_ms: i64) -> Vec<AutomationInfo> {
             last_run_at: Some(now_ms - 432_000_000),
             last_outcome: Some(AutomationOutcome::Expired),
             last_output: None,
+            running: false,
             time: AutomationTime { created: now_ms - 518_400_000, updated: now_ms - 432_000_000 },
         },
     ]
@@ -230,6 +238,7 @@ fn open(s: &mut App, _play: &mut rune::Play<'_, App>) {
         }
         3 => setup_long(s),
         4 => setup_long_open(s),
+        5 => setup_failed(s),
         _ => setup_default(s),
     }
 }
@@ -252,4 +261,13 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("automations-empty", setup_empty),
     ("automations-long-prompt", setup_long),
     ("automations-long-prompt-open", setup_long_open),
+    ("automations-failed", setup_failed),
 ]);
+
+/// Selects the paused-after-failure automation to show the failure alert card and Fix in session.
+fn setup_failed(s: &mut App) {
+    setup_default(s);
+    if let Some(entry) = source::entries(s).into_iter().find(|e| e.row.last_outcome == Some(AutomationOutcome::Failed)) {
+        s.kernel.slots.get_mut(&super::AUTOMATIONS).selected = Some(entry.key);
+    }
+}

@@ -28,19 +28,121 @@ fn open_key(id: &str, i: usize) -> String {
     format!("quote-open:{id}:{i}")
 }
 
+const QUOTE_BRACKET_KEPT: usize = 256;
+type QuoteBracketKey = (u64, usize, bool, [u32; 3], u16, u64);
+type QuoteBracket = (u8, Option<f32>, Option<f32>);
+type QuoteBracketCache = crate::timeline::lru::SessionLru<QuoteBracketKey, QuoteBracket, QUOTE_BRACKET_KEPT>;
+
+const LINES_CAP: usize = 512;
+type QuoteLinesCache = crate::timeline::lru::SessionLru<(u64, u32), usize, LINES_CAP>;
+
+thread_local! {
+    static QUOTE_BRACKETS: std::cell::RefCell<QuoteBracketCache> =
+        std::cell::RefCell::new(crate::timeline::lru::SessionLru::new());
+    /// How many lines a quote lays out to, by its text and the width it wraps at.
+    static LINES: std::cell::RefCell<QuoteLinesCache> =
+        std::cell::RefCell::new(crate::timeline::lru::SessionLru::new());
+    static REST_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rest_quote_caches() {
+    QUOTE_BRACKETS.with_borrow_mut(|cache| *cache = crate::timeline::lru::SessionLru::new());
+    LINES.with_borrow_mut(|cache| *cache = crate::timeline::lru::SessionLru::new());
+}
+
+fn ensure_rest_hook() {
+    REST_REGISTERED.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(rest_quote_caches);
+        }
+    });
+}
+
+fn quote_w(viewport: f32) -> f32 {
+    crate::fold::text_width(viewport, false) - BAR - BAR_GAP
+}
+
+fn line_tier(lines: usize) -> u8 {
+    if lines > CLAMP { 2 } else if lines > 1 { 1 } else { 0 }
+}
+
+fn search_crossing(text: &str, icon: bool, mut lo: f32, mut hi: f32, max_lines: usize) -> f32 {
+    for _ in 0..10 {
+        if hi - lo <= 1.0 {
+            break;
+        }
+        let mid = 0.5 * (lo + hi);
+        if laid_out_lines(text, quote_w(mid), icon) > max_lines {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// Resolves a quote's line tier (`0`: `<= 1` line, `1`: `2..=3` lines, `2`: `> 3` lines) via a
+/// cached threshold predicate inside `memo::layout_with` so pane-resize drags trigger at most the
+/// 1-2 exact crossing pixels instead of rebuilding every 1 px.
+fn quote_tier<S: TimelineHost>(s: &S, session: &str, quoted: &str, icon: bool) -> u8 {
+    use std::hash::{Hash, Hasher};
+    let def = crate::fold::default_viewport();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    quoted.hash(&mut h);
+    let geom = [
+        crate::style::content_w().to_bits(),
+        crate::style::sides().to_bits(),
+        crate::style::bubble_max().to_bits(),
+    ];
+    let key = (h.finish(), quoted.len(), icon, geom, opencode_ui::readability::stamp(), rune::text::font_epoch());
+    ensure_rest_hook();
+    let (t_def, clamp_hi, single_hi) = QUOTE_BRACKETS.with_borrow_mut(|cache| {
+        *cache
+            .get_or_insert_with(key, || {
+                let t_def = line_tier(laid_out_lines(quoted, quote_w(def), icon));
+                let lo = 48.0f32.min(def);
+                let t_lo = line_tier(laid_out_lines(quoted, quote_w(lo), icon));
+                if t_def == t_lo {
+                    return (t_def, None, None);
+                }
+                let clamp_hi = (t_lo == 2 && t_def < 2).then(|| search_crossing(quoted, icon, lo, def, CLAMP));
+                let single_hi = (t_lo >= 1 && t_def == 0).then(|| search_crossing(quoted, icon, lo, def, 1));
+                (t_def, clamp_hi, single_hi)
+            })
+            .0
+    });
+    if clamp_hi.is_none() && single_hi.is_none() {
+        return t_def;
+    }
+    let pred = move |r: [f32; 4]| {
+        let vp = r[2].clamp(0.0, def);
+        if clamp_hi.is_some_and(|hi| vp < hi) {
+            2
+        } else if single_hi.is_some_and(|hi| vp < hi) {
+            1
+        } else {
+            t_def
+        }
+    };
+    match s.timeline_frame() {
+        Some(frame) => rune::memo::layout_with(frame, pred),
+        None => rune::memo::layout_with(&format!("scroll-{session}"), pred),
+    }
+    .unwrap_or(t_def)
+}
+
 /// Prompt `id`'s quotes and comments as the bubble holds them, when it has any. `pending`: a
 /// steer the server hasn't delivered, which reads fainter.
-pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, pending: bool) -> Option<El> {
+pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, pending: bool) -> Option<El> {
     let comments = opencode_kit::model::user_comments(id);
     if comments.is_empty() {
         return None;
     }
-    // What a quote's text wraps at: the bubble's words' width, less the bar.
-    let width = crate::fold::text_width(crate::fold::viewport_width(), false) - BAR - BAR_GAP;
     let mut out = col().key("quotes").gap(8.0).min_w(0.0);
     for (i, c) in comments.iter().enumerate() {
         let (quoted, comment) = match c {
-            PromptComment::Quote(q) => (quote::<S>(s, p, id, i, q, pending, width), q.comment().map(str::to_owned)),
+            PromptComment::Quote(q) => (quote::<S>(s, p, session, id, i, q, pending), q.comment().map(str::to_owned)),
             PromptComment::File(f) => (Some(behind_bar(p, pending, file(p, f), true)), Some(f.comment.clone())),
             PromptComment::Note(n) => (Some(behind_bar(p, pending, note(p, n), true)), Some(n.comment.clone())),
         };
@@ -64,19 +166,23 @@ fn behind_bar(p: &Pal, pending: bool, inner: El, single: bool) -> El {
 /// `user-message-quote-text`: the quoted words, muted, clamped to three lines until a press
 /// opens them; only a quote that runs past the clamp is a button. Blank lines around a selection
 /// carry nothing, and a quote of only whitespace shows just its comment.
-fn quote<S: TimelineHost>(s: &S, p: &Pal, id: &str, i: usize, q: &Quote, pending: bool, width: f32) -> Option<El> {
+fn quote<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, i: usize, q: &Quote, pending: bool) -> Option<El> {
     let quoted = q.text.trim();
     if quoted.is_empty() {
         return None;
     }
     let key = open_key(id, i);
+    // Shutting, the words clamp at once: the row's height drops on the press frame so its fold
+    // spring starts then, and the words stay painted under the row's clip.
+    let shutting = crate::disclosure::is_shutting(s, &key);
     let open = s.expanded().contains(&key);
     // A source's icon leads the quote, inline, so wrapped lines return to the bar
     // (`user-message-quotes.tsx:76`, `message-part.css:2058` `user-message-quote-icon`: 14 px in
     // icon-muted, 6 before the words). The clamp counts the lines with the icon's room taken.
     let glyph = crate::user_parts::source_glyph(q);
-    let lines = laid_out_lines(quoted, width, glyph.is_some());
-    let expandable = open || lines > CLAMP;
+    let tier = quote_tier(s, session, quoted, glyph.is_some());
+    // Shutting, it stays a button under the pointer so a press mid-fold springs it back open.
+    let expandable = open || shutting || tier >= 2;
     let ink = if pending { p.faint } else { p.muted };
     let mut words = text(quoted.to_owned()).key("text").font(BUBBLE).color(ink).wrap_anywhere();
     if let Some(glyph) = glyph {
@@ -89,11 +195,12 @@ fn quote<S: TimelineHost>(s: &S, p: &Pal, id: &str, i: usize, q: &Quote, pending
         words = words.inline_icon(0, mark);
     }
     let mut words = readable(p, words).dir_by_paragraph().shrink().min_w(0.0);
-    if !open {
+    let shutting = !open && crate::disclosure::is_shutting(s, &key);
+    if !open && !shutting {
         words = words.max_lines(CLAMP);
     }
     if !expandable {
-        return Some(behind_bar(p, pending, words, lines <= 1));
+        return Some(behind_bar(p, pending, words, tier == 0));
     }
     // `[data-expandable]:hover, :focus-visible`: the words take the base ink.
     let row_key = format!("u-{id}");
@@ -111,16 +218,14 @@ fn quote<S: TimelineHost>(s: &S, p: &Pal, id: &str, i: usize, q: &Quote, pending
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .instant_changes()
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            crate::disclosure::toggle_expanded(s, &key);
-            tx.keep_on_screen(row_key.clone());
+            if crate::disclosure::press_fold(s, tx, &key, &row_key, &row_key, 0.0) {
+                // Opening at the timeline's end holds the prompt's top, so the quote grows
+                // below the line the reader pressed.
+                crate::disclosure::anchor_grow(s, tx, true, &row_key, &row_key);
+            }
         })
         .child(words.group_color(p.text));
     Some(behind_bar(p, pending, button, false))
-}
-
-thread_local! {
-    /// How many lines a quote lays out to, by its text and the width it wraps at.
-    static LINES: std::cell::RefCell<std::collections::HashMap<(u64, u32), usize>> = std::cell::RefCell::default();
 }
 
 /// How many lines the quote `text` lays out to at `width`. Laid out, not `fold::lines`: that
@@ -137,11 +242,15 @@ fn laid_out_lines(text: &str, width: f32, icon: bool) -> usize {
     if hard > CLAMP {
         return hard;
     }
+    let lead = if icon { ICON + ICON_GAP + 8.0 } else { 0.0 };
+    if hard == 1 && text.bytes().all(|b| (0x20..0x7f).contains(&b)) && (text.len() as f32) * 16.0 + lead <= width {
+        return 1;
+    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     icon.hash(&mut hasher);
     let key = (hasher.finish(), width.to_bits());
-    if let Some(lines) = LINES.with_borrow(|kept| kept.get(&key).copied()) {
+    if let Some(lines) = LINES.with_borrow_mut(|kept| kept.get_mut(&key).copied()) {
         return lines;
     }
     let led;
@@ -154,12 +263,9 @@ fn laid_out_lines(text: &str, width: f32, icon: bool) -> usize {
     };
     let (_, height) = crate::fold::measure(text, width);
     let lines = hard.max((height / BUBBLE.line_px()).round() as usize);
+    ensure_rest_hook();
     LINES.with_borrow_mut(|kept| {
-        // A window being resized asks at each width: start over rather than grow without end.
-        if kept.len() >= 1024 {
-            kept.clear();
-        }
-        kept.insert(key, lines);
+        kept.insert_or_evict(key, lines);
     });
     lines
 }
@@ -177,15 +283,14 @@ fn file(p: &Pal, f: &FileComment) -> El {
         .child(text(label).font(BUBBLE).color(p.muted).dir(rune::Direction::Ltr).truncate())
 }
 
-/// `user-message-quote-reference` for a note: its icon, its title (else its label), and its
-/// subtitle, faint.
+/// `user-message-quote-reference` for a note (`user-message-quotes.tsx:96-101`, `opencode#67505`):
+/// its icon and its title (selector) or fallback label, without repeating its subtitle.
 fn note(p: &Pal, n: &NoteComment) -> El {
     let glyph = match n.icon.as_deref() {
         Some("select-element") => &rune_theme_opencode::icons::SELECT_ELEMENT,
         _ => &rune_theme_opencode::icons::GLOBE,
     };
     let title = n.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&n.label);
-    let detail = n.subtitle.as_deref().map(str::trim).filter(|t| !t.is_empty());
     row()
         .key("reference")
         .gap(6.0)
@@ -193,7 +298,6 @@ fn note(p: &Pal, n: &NoteComment) -> El {
         .min_w(0.0)
         .child(icon(glyph, 14.0).color(p.muted))
         .child(text(title.to_owned()).font(BUBBLE).color(p.muted).dir(rune::Direction::Ltr).truncate())
-        .children(detail.map(|d| text(d.to_owned()).key("detail").font(BUBBLE).color(p.faint).single_line()))
 }
 
 /// `user-message-quote-comment`: the comment in the bubble's ink, its `@path` mentions (which

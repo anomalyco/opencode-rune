@@ -19,24 +19,57 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 static SHELL_ENV: OnceLock<Option<BTreeMap<String, String>>> = OnceLock::new();
 
+/// Set by the AppImage runtime for Desktop itself. Tools that inherit them can mistake Desktop's
+/// AppImage for their own (`packages/client/src/service-contender.ts:13-14`, `opencode#67594`).
+const APPIMAGE_ENV: &[&str] = &["APPIMAGE", "APPDIR", "ARGV0", "OWD"];
+
+fn strip_appimage_env(env: &mut BTreeMap<String, String>) {
+    for key in APPIMAGE_ENV {
+        env.remove(*key);
+    }
+}
+
 /// Builds the full environment map for spawning `opencode serve --service`, matching official
-/// Desktop's `preferApplicationEnvironment` + `ensureLoopbackNoProxy`
-/// (`packages/desktop/src/main/lifecycle/environment.ts:49-60,136-147`).
+/// Desktop's `preferApplicationEnvironment` + `ensureLoopbackNoProxy` + AppImage env stripping
+/// (`packages/desktop/src/main/lifecycle/environment.ts:49-60,136-147`,
+/// `packages/client/src/service-contender.ts:13-25`, `opencode#67594`).
 pub(super) fn service_env(isolated: bool) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = std::env::vars().collect();
-
+    strip_appimage_env(&mut env);
     #[cfg(unix)]
     if let Some(shell_env) = SHELL_ENV.get_or_init(load_unix_shell_env) {
-        // Official deletes an inherited XDG_STATE_HOME when the user's shell didn't set one
-        // (`environment.ts:53`), unless this run explicitly rooted dirs via RUNE_DIRS_ROOT.
-        if !shell_env.contains_key("XDG_STATE_HOME") && !crate::dirs::rooted() {
-            env.remove("XDG_STATE_HOME");
-        }
-        for (k, v) in shell_env {
-            env.insert(k.clone(), v.clone());
-        }
+        apply_unix_shell_env(&mut env, shell_env);
     }
+    apply_service_overrides(&mut env, isolated);
+    env
+}
 
+/// Same as [`service_env`], but on Unix only merges the login-shell environment if it has already
+/// been probed so quitting the app never blocks on a shell subprocess.
+pub(super) fn cached_service_env(isolated: bool) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    strip_appimage_env(&mut env);
+    #[cfg(unix)]
+    if let Some(Some(shell_env)) = SHELL_ENV.get() {
+        apply_unix_shell_env(&mut env, shell_env);
+    }
+    apply_service_overrides(&mut env, isolated);
+    env
+}
+
+#[cfg(unix)]
+fn apply_unix_shell_env(env: &mut BTreeMap<String, String>, shell_env: &BTreeMap<String, String>) {
+    // Official deletes an inherited XDG_STATE_HOME when the user's shell didn't set one
+    // (`environment.ts:53`), unless this run explicitly rooted dirs via RUNE_DIRS_ROOT.
+    if !shell_env.contains_key("XDG_STATE_HOME") && !crate::dirs::rooted() {
+        env.remove("XDG_STATE_HOME");
+    }
+    for (k, v) in shell_env {
+        env.insert(k.clone(), v.clone());
+    }
+}
+
+fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
     env.insert("OPENCODE_EXPERIMENTAL_ICON_DISCOVERY".into(), "true".into());
     env.insert("OPENCODE_EXPERIMENTAL_FILEWATCHER".into(), "true".into());
     env.insert("OPENCODE_CLIENT".into(), "desktop".into());
@@ -45,8 +78,27 @@ pub(super) fn service_env(isolated: bool) -> BTreeMap<String, String> {
         env.insert("XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
     }
 
-    apply_loopback_no_proxy(&mut env);
-    env
+    apply_release_flag_overrides(env);
+    apply_loopback_no_proxy(env);
+}
+
+/// Flags the bundled CLI turns on by default but a release must not ship. Releases bundle the `dev`
+/// npm CLI (`scripts/fetch-cli.mjs`), whose channel turns every flag on, including the local-only
+/// ones official keeps off in releases (`packages/schema/src/config/flag.ts` `localOnly`).
+const RELEASE_OFF_FLAGS: &[&str] = &["google_ai_plan"];
+
+/// Appends `-<flag>` for each [`RELEASE_OFF_FLAGS`] to `OPENCODE_FLAGS` in packaged builds. The last
+/// entry for a flag wins (`packages/core/src/flag/resolve.ts`), so this holds over the user's own.
+fn apply_release_flag_overrides(env: &mut BTreeMap<String, String>) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let mut entries: Vec<String> = env
+        .get("OPENCODE_FLAGS")
+        .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    entries.extend(RELEASE_OFF_FLAGS.iter().map(|flag| format!("-{flag}")));
+    env.insert("OPENCODE_FLAGS".into(), entries.join(","));
 }
 
 /// Full user environment merged with the cached Unix login-shell environment, for plugin child
@@ -57,6 +109,7 @@ pub(super) fn login_env() -> Option<BTreeMap<String, String>> {
     {
         let shell_env = SHELL_ENV.get_or_init(load_unix_shell_env).as_ref()?;
         let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        strip_appimage_env(&mut env);
         for (k, v) in shell_env {
             env.insert(k.clone(), v.clone());
         }
@@ -132,7 +185,11 @@ fn probe_shell(shell: &str, mode: &str) -> Probe {
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
 
-    let mut child = match Command::new(shell)
+    let mut cmd = Command::new(shell);
+    for key in APPIMAGE_ENV {
+        cmd.env_remove(key);
+    }
+    let mut child = match cmd
         .args([mode, "-c", "env -0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

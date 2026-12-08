@@ -89,7 +89,7 @@ pub fn call(s: &mut App, tx: &mut Tx) {
     if k > 0 {
         input["sessionID"] = CHILD.into();
     }
-    let part = Part::Tool { id: id.clone(), name: "subagent".into(), status: ToolStatus::Completed, title: title.into(), input, files: Vec::new(), metadata: json!({ "sessionID": CHILD, "status": "running" }) };
+    let part = Part::Tool { id: id.clone(), name: "subagent".into(), status: ToolStatus::Completed, title: title.into(), files: Vec::new(), payload: opencode_kit::model::ToolPayload::new("subagent", input, json!({ "sessionID": CHILD, "status": "running" })) };
     if let Some(a) = last_answer(s, &parent) {
         if !said.is_empty() {
             a.parts.push(Part::Text { text: said.into() });
@@ -130,7 +130,7 @@ pub fn finish(s: &mut App, tx: &mut Tx) {
     if !s.running.contains(CHILD) {
         return;
     }
-    let answer = Assistant { id: format!("msg_story_steered_{}", *s.now_ms), created: *s.now_ms - 400, completed: Some(*s.now_ms), parts: vec![Part::Text { text: ANSWER.into() }], ..Default::default() };
+    let answer = Assistant { id: format!("msg_story_steered_{}", *s.now_ms), created: *s.now_ms - 400, completed: Some(*s.now_ms), parts: vec![Part::Text { text: ANSWER.into() }].into(), ..Default::default() };
     s.transcripts.entry(CHILD.into()).or_insert_with(|| Transcript { session: CHILD.into(), messages: Vec::new() }).messages.push(Message::Assistant(answer));
     emit(s, "session.execution.succeeded", json!({ "sessionID": CHILD }), tx);
 }

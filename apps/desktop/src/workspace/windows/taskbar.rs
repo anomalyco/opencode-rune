@@ -17,7 +17,9 @@
 //!   that ends, never during Focus Assist (Rune), and it stops when the request is answered
 //!   anywhere.
 
-use rune::{TaskbarProgress, WindowHandle};
+use std::cell::Cell;
+
+use rune::{TaskbarProgress, Tracked, WindowHandle};
 
 use crate::{App, TabStatus};
 
@@ -32,6 +34,8 @@ pub struct Summary {
     pub failed: bool,
     /// A tab's session works.
     pub busy: bool,
+    /// Additional badge count set by plugins (`App:SetBadge`), added onto host waiting/unread.
+    pub plugin_badge: u32,
 }
 
 impl Summary {
@@ -49,7 +53,7 @@ impl Summary {
     }
 
     fn count(self) -> u32 {
-        self.waiting + self.unread
+        self.waiting.saturating_add(self.unread).saturating_add(self.plugin_badge)
     }
 
     fn shown(self) -> rune::Taskbar {
@@ -118,13 +122,37 @@ impl Taskbar {
     }
 }
 
+/// Monotonic input stamp covering every value read by `App::taskbar_summary`.
+/// When identical to the last polled stamp, `summary` is unchanged so `Taskbar::step` is a no-op
+/// (`focused`/`announced` only matter when `summary.waiting` increases; focus clearing is handled
+/// by `App::taskbar_focused`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TaskbarStamp {
+    tabs: u64,
+    checkout: u64,
+    sessions: u64,
+    requests: u64,
+    pending: u64,
+    running: u64,
+    inboxes: u64,
+    permission_sent: u64,
+    settings: u64,
+    projects: u64,
+    menus: u64,
+    unread_gen: u64,
+    prefs_gen: u64,
+    plugin_badge: u32,
+}
+
+static TASKBAR_STAMP: opencode_kernel::Slot<Cell<Option<TaskbarStamp>>> = opencode_kernel::Slot::new();
+
 impl App {
     /// Every session tab in the window, on any server, as their avatars mark them: Desktop's
     /// `useWindowTabActivity` (opencode#65317) reads each tab on its own server. A tab on a server
     /// the window isn't checked out on counts as its mark was when the window last read it there.
     fn taskbar_summary(&self) -> Summary {
         let server = crate::servers::runtime::active(self);
-        self.tabs.iter().filter(|t| !t.is_draft()).fold(Summary::default(), |mut sum, t| {
+        let mut sum = self.tabs.iter().filter(|t| !t.is_draft()).fold(Summary::default(), |mut sum, t| {
             let (mut attention, mut unread, busy, failed) = if t.server == *server {
                 let marks = self.marks(&t.id);
                 (marks.attention, marks.unread, marks.busy, self.session(&t.id).is_some_and(|s| s.outcome.as_deref() == Some("failed")))
@@ -147,7 +175,28 @@ impl App {
             sum.failed |= ended && failed;
             sum.busy |= busy;
             sum
-        })
+        });
+        sum.plugin_badge = crate::plugin_host::services::app_meta::plugin_badge_count();
+        sum
+    }
+
+    fn taskbar_stamp(&self) -> TaskbarStamp {
+        TaskbarStamp {
+            tabs: Tracked::version(&self.tabs),
+            checkout: self.checkout.version(),
+            sessions: Tracked::version(&self.sessions),
+            requests: Tracked::version(&self.requests),
+            pending: Tracked::version(&self.pending),
+            running: Tracked::version(&self.running),
+            inboxes: Tracked::version(&self.inboxes),
+            permission_sent: self.kernel.slots.version(&crate::permission::PERMISSION_SENT),
+            settings: Tracked::version(&self.settings),
+            projects: Tracked::version(&self.projects),
+            menus: self.kernel.slots.version(&crate::session_menu::MENUS),
+            unread_gen: crate::session_menu::unread::current_generation(),
+            prefs_gen: crate::session_menu::preferences::current_generation(),
+            plugin_badge: crate::plugin_host::services::app_meta::plugin_badge_count(),
+        }
     }
 
     /// `poll`: steps the window's taskbar machine and shows what it says.
@@ -156,12 +205,21 @@ impl App {
         if !matches!(self.checkout.boot, crate::servers::runtime::Boot::Ready) {
             return;
         }
+        let stamp = self.taskbar_stamp();
+        if self.kernel.slots.try_untracked(&TASKBAR_STAMP).and_then(Cell::get) == Some(stamp) {
+            return;
+        }
         let Some(handle) = super::handle(&self.window.id) else { return };
         let k = self.settings.notify;
         let announced = k.permissions && k.questions && crate::notifications::shows(self);
         let focused = super::app_focused(self);
         let event = Event::Polled { summary: self.taskbar_summary(), focused, announced };
         self.step_taskbar(&handle, event);
+        if let Some(cell) = self.kernel.slots.try_untracked(&TASKBAR_STAMP) {
+            cell.set(Some(stamp));
+        } else {
+            self.kernel.slots.get_or_default(&TASKBAR_STAMP).set(Some(stamp));
+        }
     }
 
     /// The window came to the front.

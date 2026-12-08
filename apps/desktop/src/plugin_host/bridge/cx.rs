@@ -53,18 +53,37 @@ pub fn with_app<R>(f: impl FnOnce(&App) -> R) -> Option<R> {
 
 /// Something a plugin asked the app to do, carried out after the entry returns.
 pub enum Request {
-    OpenPanel { panel: String, instance: Option<String>, instant: bool },
-    TogglePanel { panel: String, session: Option<String>, instant: bool },
-    ClosePanel { panel: String },
-    OpenPopover { id: String, anchor: String, trigger: Option<String>, side: rune::Side, align: rune::Align, gap: f32, data: rune_luau::Data, toggle: bool },
+    OpenPanel {
+        panel: String,
+        session: Option<String>,
+        instance: Option<String>,
+        pane: Option<opencode_plugin_spec::ResolvedPanelPane>,
+        background: bool,
+        mode: Option<opencode_plugin_spec::OpenPanelMode>,
+        instant: bool,
+    },
+    TogglePanel {
+        panel: String,
+        session: Option<String>,
+        instance: Option<String>,
+        pane: Option<opencode_plugin_spec::ResolvedPanelPane>,
+        instant: bool,
+    },
+    SetPanelCompact { panel: String, compact: bool },
+    PerfControl(rune_perf_monitor::Control),
+    ClosePanel { panel: String, instance: Option<String> },
+    HidePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
+    ResizeSide(f32),
+    LayoutScroll { key: String, offset: f64 },
+    OpenPopover { id: String, anchor: String, trigger: Option<String>, side: rune::Side, align: rune::Align, gap: f32, data: rune_psychoscript::Data, toggle: bool },
     ClosePopover,
     /// `Layout:Focus`: the keyboard goes to the element with this key, with its ring.
     Focus(String),
     /// A step of the open popover's row list (`ui.flyoutRow`).
     Flyout(crate::plugin_host::FlyoutEvent),
-    OpenDialog { id: String, data: rune_luau::Data },
+    OpenDialog { id: String, data: rune_psychoscript::Data },
     /// A nested view in the narrow More drawer (`Layout:OpenDrawerView`).
-    DrawerView { title: String, data: rune_luau::Data },
+    DrawerView { title: String, data: rune_psychoscript::Data },
     CloseDialog,
     Toast { variant: String, title: String, description: String, reveal: Option<(String, String)>, persistent: bool, buttons: Vec<crate::status_toast::PluginButton>, handle: u64 },
     /// Closes the toast Toast:Show answered with this handle, when it still shows.
@@ -84,15 +103,71 @@ pub enum Request {
     OpenExternal(String),
     Reveal(String),
     CopyText(String),
-    /// `session`: the notification's session, which a mute silences.
-    Notify { title: String, body: String, session: Option<String> },
-    Menu { anchor: String, menu: crate::popup::Menu, done: rune_luau::Completer },
+    /// Reads an image from the OS/browser clipboard into the plugin's `Images` store (`Audio:ClipboardImageAsync`).
+    ReadClipboardImage { done: rune_psychoscript::Completer },
+    /// Actionable deduplicated OS notification (`Notifications:Notify`).
+    Notify(crate::plugin_host::services::notifications::NotifyRequest),
+    Menu { anchor: crate::popup::PopupAnchor, menu: crate::popup::Menu, done: rune_psychoscript::Completer },
+    /// Native file picker (`Workspace:PickFileAsync`).
+    PickFile { options: rune::FileDialogOptions, multiple: bool, done: rune_psychoscript::Completer },
+    /// Native folder picker (`Workspace:PickDirectoryAsync`).
+    PickDirectory { options: rune::FileDialogOptions, done: rune_psychoscript::Completer },
+    /// Native Save-As file dialog (`Workspace:SaveFileAsAsync`).
+    SaveFileAs { options: rune::FileDialogOptions, bytes: Vec<u8>, done: rune_psychoscript::Completer },
+    /// Programmatic editor mutation (`Insert`, `Undo`, `Redo`) that changed text.
+    EditorChanged(usize),
     /// A developer tool (`Diagnostics:Set`).
-    Dev { name: String, value: rune_luau::Data },
+    Dev { name: String, value: rune_psychoscript::Data },
     /// A server source's list changed: the app checks the health of servers that came up.
     ServersChanged,
     /// Replaces this plugin's inline model-picker badges (`Models:SetBadges`).
-    SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool)> },
+    SetModelBadges { vm: u64, badges: std::collections::HashMap<String, (String, bool, Option<f64>)> },
+    /// Replaces this plugin's OpenCode Go usage meter in the model picker (`Models:SetGoUsage`).
+    SetGoUsage { vm: u64, go: Option<session_view::pickers::GoUsage> },
+    /// Opens or focuses a session or draft tab on any connected server (`Tabs:Open`).
+    OpenTab { server: opencode_kit::servers::ServerKey, session_id: Option<String>, draft_id: Option<String>, directory: Option<String>, focus: bool },
+    /// Focuses a tab by id (`Tabs:Focus`).
+    FocusTab(String),
+    /// Closes a tab by id (`Tabs:Close`).
+    CloseTab(String),
+    /// Moves a tab to 1-based `index` (`Tabs:Move`).
+    MoveTab { tab_id: String, index: i64 },
+    /// Opens a host confirm/alert/prompt/select modal (`Dialog:*Async`).
+    PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest),
+    /// Mutation on a plugin-owned isolated web surface (`Embeds`).
+    Embed(crate::plugin_host::native::embeds::EmbedAction),
+    /// Mutation on a plugin-contributed floating / auxiliary window (`Windows`).
+    Window(crate::plugin_host::aux_windows::WindowAction),
+    /// Scrolls the session timeline to `message_id` (`Timeline:ScrollToMessage`).
+    ScrollToMessage { session_id: String, message_id: String, highlight: bool },
+    /// Announces status text to assistive technology (`App:Announce`).
+    Announce { message: String, assertive: bool },
+    /// Sets or clears a plugin's inline composer ghost text (`Composer:SetGhostText` / `ClearGhostText`).
+    ComposerGhostText { vm: u64, text: Option<String>, kind: opencode_plugin_spec::GhostTextKind },
+    /// Attaches a file/line-range card to the active composer (`Composer:AttachFile`).
+    ComposerAttachFile { id: String, spec: crate::plugin_host::services::composer_state::ComposerFileAttachmentSpec },
+    /// Attaches a structured note card to the active composer (`Composer:AttachNote`).
+    ComposerAttachNote { id: String, spec: crate::plugin_host::services::composer_state::ComposerNoteAttachmentSpec },
+    /// Updates a composer attachment by id (`Composer:UpdateAttachment`).
+    ComposerUpdateAttachment { id: String, patch: crate::plugin_host::services::composer_state::ComposerAttachmentPatch },
+    /// Removes a composer attachment by id (`Composer:DetachAttachment`).
+    ComposerDetachAttachment { id: String },
+    /// Sends a single composer attachment immediately (`Composer:SendAttachment`).
+    ComposerSendAttachment { id: String },
+    /// Adds a draft line comment to the active session (`Comments:Add`).
+    CommentAdd { sid: String, id: String, spec: crate::plugin_host::services::comments::DraftCommentSpec },
+    /// Updates a draft line comment by id (`Comments:Update`).
+    CommentUpdate { sid: String, id: String, comment: String },
+    /// Removes a draft line comment by id (`Comments:Remove`).
+    CommentRemove { sid: String, id: String },
+    /// Focuses or clears focus on a draft line comment (`Comments:SetFocused`).
+    CommentSetFocused { sid: String, id: Option<String> },
+    /// Flushes newly constructed in-memory custom diff documents into `CUSTOM_DIFFS`.
+    CustomDiffFlush,
+    /// Focuses a file path inside a custom diff document (`DiffDocument:Focus`).
+    CustomDiffFocus { id: u64, path: String },
+    /// Releases a custom diff document (`DiffDocument:Close`).
+    CustomDiffClose(u64),
     Redraw,
 }
 
@@ -112,6 +187,36 @@ pub fn take_asked(app: &mut App) -> Vec<(Rc<str>, Request)> {
     std::mem::take(&mut *app.plugins.pending_requests.borrow_mut())
 }
 
+/// Drops queued requests for `plugin` when its VM stops or reloads, resolving any pending
+/// `PromptDialog` completers so coroutines do not hang or open modals after stop/reload.
+pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
+    let emptied = {
+        let mut queue = app.plugins.pending_requests.borrow_mut();
+        if queue.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(&mut *queue);
+        for (owner, req) in drained {
+            let drop_it = owner.as_ref() == plugin
+                && (!only_prompts || matches!(req, Request::PromptDialog(_)));
+            if drop_it {
+                match req {
+                    Request::PromptDialog(dialog_req) => dialog_req.cancel(),
+                    Request::SaveFileAs { done, .. } => done.complete(rune_psychoscript::Data::Bool(false)),
+                    _ => {}
+                }
+            } else {
+                queue.push((owner, req));
+            }
+        }
+        queue.is_empty()
+    };
+    if emptied && !super::requests::is_draining() {
+        crate::plugin_host::services::composer_state::clear_in_flight(app);
+        crate::plugin_host::services::comments::clear_in_flight(app);
+    }
+}
+
 /// Something a render read, whose change means the render must run again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Dep {
@@ -123,15 +228,24 @@ pub enum Dep {
     Models,
     Resource(Rc<str>, String),
     Store(Rc<str>, Rc<str>),
+    /// An ephemeral in-memory store value (`Store:Memory`).
+    MemoryStore(Rc<str>, Rc<str>),
     Editor(Rc<str>, usize),
     Popover(Rc<str>, String),
     /// Which row's list the plugin's open popover shows beside it.
     Flyout(Rc<str>),
     Dialog(Rc<str>, String),
+    AnyDialog,
     Panel(Rc<str>, String),
+    SideWidth,
+    StoredPanels(String),
+    LayoutScroll(Rc<str>, String),
+    SplitPane(String),
     Narrow,
     Locale,
-    Now,
+    ReducedMotion,
+    HostWindowCount,
+    Tooltip(String),
     Server,
     /// The listed servers and their health.
     Servers,
@@ -140,6 +254,8 @@ pub enum Dep {
     Dev(String),
     /// The console's lines.
     Console,
+    /// Per-window live performance monitor snapshot revision (`Diagnostics:Perf`).
+    Perf,
     /// A session's changes (`Diff`).
     Diff(String),
     /// Whether `Diff` draws split or unified (`Diff:Mode`).
@@ -175,12 +291,42 @@ pub enum Dep {
     /// The window's browser: its pages, the sessions they belong to, where the keyboard is
     /// among them, and the engine's state (`Browser`).
     Browser,
+    /// Embed web engine availability/status (decoupled from user browser tabs).
+    EmbedEngine,
+    /// State of one plugin-owned embedded web surface (`Embeds:State`, `ui.embed`).
+    Embed(Rc<str>, String),
+    /// Open/title/focus state of one plugin auxiliary window (`Windows:IsOpen`).
+    AuxWindow(Rc<str>, String),
+    /// Full list of one plugin's contributed auxiliary windows (`Windows:List`).
+    AuxWindows(Rc<str>),
     /// Where a plugin's image stands (`Images:State`, `ui.image`).
     Image(Rc<str>, u32),
-    /// Whether a plugin's video (`ui.video`) can play, by its URL.
+    /// Whether a plugin's inline video (`ui.video` with `src`) can play, by its source string.
     Video(Rc<str>, String),
+    /// A managed plugin video handle's discrete playback state and metadata (`Video:State`, `ui.video`).
+    VideoHandle(Rc<str>, u32),
+    /// A managed plugin video handle's 4 Hz controls time tick (only read by `ui.video({ controls = true })`).
+    VideoControls(Rc<str>, u32),
     /// The active composer's visibility, workspace folder and selected model (`Composer`).
     Composer,
+    /// The active composer's text buffer (`Composer:Text`).
+    ComposerText,
+    /// The window's open tabs list, order, metadata, and active tab (`Tabs`).
+    Tabs,
+    /// Known sessions on a specific non-active connected server (`Sessions:Get`/`List`).
+    PeerSessions(opencode_kit::servers::ServerKey),
+    /// Known sessions across all connected servers (`Sessions:List({ server = "*" })`).
+    AllSessions,
+    /// Ordered turns of session `String` (`Timeline:Turns`).
+    TimelineTurns(String),
+    /// Active visible message anchor on the open session timeline (`Timeline:ActiveMessage`).
+    TimelineActive,
+    /// Active composer keyboard focus and IME composing state (`Composer:Focused` / `Composing`).
+    ComposerFocus,
+    /// Draft line comments and focused comment on session `String` (`Comments:List` / `Focused`).
+    Comments(String),
+    /// In-memory custom diff document `u64` (`Diff:FromFiles` / `Diff:FromPatch`).
+    CustomDiff(u64),
 }
 
 /// Records that the running render read `dep`. Outside a recorded render it does nothing.
@@ -215,14 +361,14 @@ pub(crate) struct Answer {
     asked: (Option<u64>, u64, u64),
     reads: Vec<Dep>,
     read: u64,
-    value: rune_luau::Data,
+    value: rune_psychoscript::Data,
 }
 
 /// A plugin function's answer that the host reads as it lists things (a command's `enabled`, a
 /// panel's `enabled`), from `ask`, which calls into `script`. It is answered from the last call
 /// under `key` while the script hasn't run since and nothing that call read changed, so a list
 /// built every frame enters no VM.
-pub fn answer(app: &App, asked: (Option<u64>, u64, u64), key: String, ask: impl FnOnce() -> rune_luau::Data) -> rune_luau::Data {
+pub fn answer(app: &App, asked: (Option<u64>, u64, u64), key: String, ask: impl FnOnce() -> rune_psychoscript::Data) -> rune_psychoscript::Data {
     let hit = app.plugins.command_answers.borrow().get(&key).filter(|a| a.asked == asked && stamp(app, &a.reads) == a.read).map(|a| a.value.clone());
     if let Some(value) = hit {
         return value;

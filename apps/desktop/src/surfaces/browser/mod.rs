@@ -29,6 +29,7 @@ mod openers;
 pub mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod poll;
+#[cfg(not(target_arch = "wasm32"))] pub(crate) mod poll_fast;
 #[cfg(not(target_arch = "wasm32"))]
 mod preview_pool;
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,6 +92,10 @@ mod web {
             false
         }
 
+        pub fn can_preview_in_browser_for_session(&self, _: Option<&str>) -> bool {
+            false
+        }
+
         pub fn open_workspace_preview_tab(&mut self, _: &str, _: &str, _: Option<SessionPane>, _: bool) -> u64 {
             0
         }
@@ -112,13 +117,10 @@ mod web {
         }
 
         pub fn sync_visible_browser_tabs(&mut self) {}
-
+        pub(crate) fn note_closing_browser_tab_viewport(&self, _: crate::panels::SessionPane, _: u64) {}
         pub fn set_browser_window_minimized(&mut self, _: bool) {}
-
         pub fn close_browser_tabs_for_session(&mut self, _: &str) {}
-
         pub fn hibernate_browser_tabs_for_session(&mut self, _: &str) {}
-
         pub fn hibernate_orphaned_browser_tabs(&mut self) {}
     }
 }
@@ -140,7 +142,7 @@ mod native {
 
     /// One DevTools call in flight for a plugin or MCP tool.
     pub struct PendingDevtools {
-        pub done: rune_luau::Completer,
+        pub done: rune_psychoscript::Completer,
         pub deadline: Instant,
         pub tab_id: u64,
         pub is_dialog: bool,
@@ -157,7 +159,7 @@ mod native {
         pub cookies: super::cookie_import::CookieJobs,
         /// Each other browser's icon and the browsers' list for Settings > Browser, read off the UI thread (`app_icons`).
         pub app_icons: super::app_icons::AppIcons,
-        /// Last observed Luau store version for `plugin.browser/rune.sitePermissions`.
+        /// Last observed plugin store version for `plugin.browser/rune.sitePermissions`.
         pub site_permissions_version: u64,
         /// Async preview proxy errors `(tab_id, binding_generation, code)` (e.g. artifact 404).
         pub preview_errors: Option<(
@@ -349,6 +351,12 @@ mod native {
             self.opens_as_page(path) && self.browser_offers_workspace(sid)
         }
 
+        pub fn can_preview_in_browser_for_session(&self, sid: Option<&str>) -> bool {
+            self.browser_plugin_ready()
+                && self.browser_preview_supported()
+                && self.browser_offers_workspace(sid)
+        }
+
         /// Zero-allocation lookup of the browser tab the page's side panel has selected, whichever
         /// session of the routed session's family owns it (a subagent draws on its root's strip).
         pub fn active_browser_tab_id(&self) -> Option<u64> {
@@ -369,20 +377,20 @@ mod native {
             self.shown_browser_tab_for_session(sid).filter(|&id| self.browser_tab_session(id) == Some(sid))
         }
 
-        /// The browser tab strip `sid` (a panel session) has selected, if one is.
+        /// The live browser tab strip `sid` (a panel session) has selected, if one is.
         fn strip_browser_tab(&self, sid: &str) -> Option<u64> {
             let side = self.kernel.slots.get(&crate::panels::SIDE);
             let st = side.sessions.get(sid)?;
             let act = st.tab_state.tabs.active.as_deref()?;
             let (plugin, tid) = split_panel_key(act)?;
-            if plugin != PLUGIN {
+            if plugin != PLUGIN || !st.tab_state.tabs.all.iter().any(|k| k == act) {
                 return None;
             }
             let pane = crate::panels::tabs::session_tab_pane(&st.tab_state.tabs, act);
             if side.adding.iter().any(|n| n.session_id == sid && n.pane == pane && n.over.as_deref() == Some(act)) {
                 return None;
             }
-            tid.parse::<u64>().ok()
+            tid.parse::<u64>().ok().filter(|&id| self.workspace_panes.browser.host.tab(id).is_some())
         }
 
         /// Best default browser tab for `sid`: its active browser tab, else its most recent live tab,
@@ -390,7 +398,7 @@ mod native {
         pub fn default_browser_tab_for_session(&self, sid: &str) -> Option<u64> {
             self.active_browser_tab_for_session(sid)
                 .or_else(|| self.workspace_panes.browser.session_tabs.get(sid)?.iter().rev().copied().find(|&id| self.workspace_panes.browser.host.tab(id).is_some()))
-                .or_else(|| self.workspace_panes.browser.host.focused_tab_id())
+                .or_else(|| self.workspace_panes.browser.host.focused_tab_id().filter(|&id| !crate::plugin_host::native::embeds::is_embed_tab(self, id)))
         }
 
         /// The pane of the routed session's selected browser tab while the keyboard is in it: its
@@ -787,4 +795,4 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{BrowserPane, PendingDevtools};
+pub use native::{BrowserPane, PendingDevtools, claims_app_shortcut};

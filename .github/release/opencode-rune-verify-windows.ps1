@@ -18,6 +18,14 @@ foreach ($zip in @($roots | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recu
     Expand-Archive -LiteralPath $zip.FullName -DestinationPath $into
     $roots += $into
 }
+$tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+foreach ($zst in @($roots | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Filter *.tar.zst })) {
+    $into = Join-Path ([IO.Path]::GetTempPath()) "verify-$($zst.BaseName)-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Force -Path $into | Out-Null
+    & $tarExe -xf $zst.FullName -C $into
+    if ($LASTEXITCODE -ne 0) { throw "Could not unpack $($zst.FullName)." }
+    $roots += $into
+}
 $files = @($roots | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File | Where-Object Extension -in '.exe', '.dll' })
 if ($files.Count -eq 0) { throw "No programs or libraries in $($Folders -join ', ')." }
 foreach ($file in $files) {

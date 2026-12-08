@@ -3,6 +3,7 @@
 //!
 //! Persisted globally in `opencode.global.dat` under `"navigation.recent-view"` in Desktop's shape.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use opencode_i18n::t;
@@ -324,9 +325,11 @@ pub fn build_groups<T>(
                 order.reverse();
             }
             let specs: Vec<(String, String)> = order.into_iter().map(|d| (d.id().to_owned(), d.label().to_owned())).collect();
+            let today = local_day_cached(now_ms, now_ms);
+            let yesterday = local_day_cached(now_ms.saturating_sub(86_400_000), now_ms);
             let by = |r: &ViewRow<T>| {
                 let ts = if view.sort_by == SortBy::Created { r.created } else { r.updated };
-                date_bucket(now_ms, ts).id().to_owned()
+                date_bucket(now_ms, today, yesterday, ts).id().to_owned()
             };
             fixed_groups(view.group_by, view.empty_groups, &specs, rows, by)
         }
@@ -394,19 +397,50 @@ fn compare_rows<T>(view: &RecentView, a: &ViewRow<T>, b: &ViewRow<T>) -> std::cm
     primary.then_with(|| b.updated.cmp(&a.updated)).then_with(|| a.key.cmp(&b.key))
 }
 
-fn date_bucket(now_ms: i64, ts_ms: i64) -> RecentDate {
-    let day = |ms: i64| {
-        let t = rune::LocalTime::at(ms);
-        (t.year, t.month, t.day)
-    };
-    let d = day(ts_ms);
-    if d == day(now_ms) {
+pub(crate) type LocalDay = (i32, u32, u32);
+
+struct DayCache {
+    now_min: i64,
+    days: HashMap<i64, LocalDay>,
+}
+
+const DAY_CACHE_CAP: usize = 1024;
+
+/// Local calendar date `(year, month, day)` for `ms`, cached per UTC minute `ms.div_euclid(60_000)`
+/// and flushed whenever `now_ms` enters a different minute (or past `DAY_CACHE_CAP` entries).
+///
+/// Keying by each timestamp's own UTC minute preserves DST transitions across historical rows;
+/// flushing on minute rollover picks up midnight and OS timezone changes within 60 s.
+pub(crate) fn local_day_cached(ms: i64, now_ms: i64) -> LocalDay {
+    thread_local! {
+        static DAY_CACHE: RefCell<DayCache> = RefCell::new(DayCache {
+            now_min: i64::MIN,
+            days: HashMap::new(),
+        });
+    }
+    let at_min = ms.div_euclid(60_000);
+    let now_min = now_ms.div_euclid(60_000);
+    DAY_CACHE.with_borrow_mut(|cache| {
+        if cache.now_min != now_min || (cache.days.len() >= DAY_CACHE_CAP && !cache.days.contains_key(&at_min)) {
+            cache.days.clear();
+            cache.now_min = now_min;
+        }
+        *cache.days.entry(at_min).or_insert_with(|| {
+            let t = rune::LocalTime::at(ms);
+            (t.year, t.month, t.day)
+        })
+    })
+}
+
+fn date_bucket(now_ms: i64, today: LocalDay, yesterday: LocalDay, ts_ms: i64) -> RecentDate {
+    let d = local_day_cached(ts_ms, now_ms);
+    if d == today {
         return RecentDate::Today;
     }
-    if d == day(now_ms - 86_400_000) {
+    if d == yesterday {
         return RecentDate::Yesterday;
     }
-    if ts_ms >= now_ms - 7 * 86_400_000 {
+    if ts_ms >= now_ms.saturating_sub(7 * 86_400_000) {
         return RecentDate::Week;
     }
     RecentDate::Older
@@ -436,11 +470,25 @@ pub fn meta_label(view: &RecentView, status: RecentStatus, created: i64, updated
     Some(format!("{}d", secs / 86_400))
 }
 
+/// Effective Recent arrangement: Server grouping with one server reads as no grouping, while
+/// the saved choice returns once a second server is visible (`recent-sessions.tsx:128-133`, `opencode#69105`).
+pub fn effective(s: &App) -> RecentView {
+    let mut view = current(s).clone();
+    if view.group_by == GroupBy::Server && crate::servers::registry::visible(s).len() < 2 {
+        view.group_by = GroupBy::None;
+    }
+    view
+}
+
 /// Opens `RecentViewMenu` anchored to `trigger_key`.
 pub fn open_menu(s: &mut App, trigger_key: String, tx: &mut Tx) {
-    let view = current(s).clone();
+    let multi_server = crate::servers::registry::visible(s).len() > 1;
+    let view = effective(s);
     let mut group_menu = Menu::new(t!("sidebar.recent.view.groupBy")).min_width(160.0);
     for g in GroupBy::GROUPED {
+        if g == GroupBy::Server && !multi_server {
+            continue;
+        }
         group_menu = group_menu.item(Item::new(format!("group:{}", g.name()), g.label()).checked(view.group_by == g));
     }
     group_menu = group_menu
@@ -471,7 +519,6 @@ pub fn open_menu(s: &mut App, trigger_key: String, tx: &mut Tx) {
         .item(Item::new("reset", t!("sidebar.recent.view.reset")).enabled(!view.is_default()))
         .item(Item::new("view-all", t!("sidebar.recent.view.viewAll")));
 
-    tx.instant();
     popup::open_drawn(s, menu, trigger_key, tx, |s: &mut App, picked, tx| {
         tx.instant();
         let Some(id) = picked else { return };

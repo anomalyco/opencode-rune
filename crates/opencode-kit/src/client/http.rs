@@ -22,11 +22,26 @@ pub(crate) struct Answer {
     pub first_byte: Instant,
 }
 
+/// Standard inline body budget for multi-message session pages.
+pub(crate) const MESSAGE_INLINE_LIMIT: u64 = 32 << 20;
+
+/// Elevated inline body budget for an explicitly opened single-message fallback (`limit=1` or
+/// `/message/<id>`) carrying many inline screenshot attachments when media refs aren't used.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SINGLE_MESSAGE_INLINE_LIMIT: u64 = 256 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SINGLE_MESSAGE_INLINE_LIMIT: u64 = 64 << 20;
+
+fn is_message_route(path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    route.starts_with("/api/session/") && route.split('/').nth(4) == Some("message")
+}
+
 /// Inline reads are bounded *before* JSON decoding, including chunked and decompressed bodies.
 fn inline_limit(path: &str) -> u64 {
     let route = path.split('?').next().unwrap_or(path);
     if route.starts_with("/api/fs/read/") { 16 << 20 }
-    else if route.starts_with("/api/session/") && route.split('/').nth(4) == Some("message") { 32 << 20 }
+    else if is_message_route(path) { MESSAGE_INLINE_LIMIT }
     else { 64 << 20 }
 }
 
@@ -37,9 +52,14 @@ const IDLE_REUSE: Duration = Duration::from_secs(4);
 /// Whether `base` names this machine, where no proxy belongs: a `HTTP_PROXY` set for the web
 /// would otherwise send the local server's (and a tunnel's) requests away.
 pub(crate) fn loopback(base: &str) -> bool {
-    let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-    let host = host.rsplit_once(':').map_or(host, |(h, p)| if p.parse::<u16>().is_ok() { h } else { host });
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]") || host.starts_with("127.")
+    let authority = base.trim().split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(authority, |(h, _)| h)
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, p)| if p.parse::<u16>().is_ok() { h } else { authority })
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The agent a server's requests share (connections kept alive between them). A plain `http://`
@@ -69,6 +89,7 @@ impl Server {
         let a = self.agent();
         let sent = match (method, body) {
             ("GET", _) => self.dress(a.get(url), headers, timeout).call(),
+            ("HEAD", _) => self.dress(a.head(url), headers, timeout).call(),
             ("DELETE", None) => self.dress(a.delete(url), headers, timeout).call(),
             ("DELETE", Some(b)) => self.dress(a.delete(url).force_send_body(), headers, timeout).header("Content-Type", "application/json").send(b),
             ("PATCH", b) => self.dress(a.patch(url), headers, timeout).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
@@ -81,22 +102,24 @@ impl Server {
         let (status, content_type, location) = (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"));
         // An error's body is only its explanation: a little of it is enough.
         let length = header("content-length").and_then(|s| s.parse::<u64>().ok());
-        let body = if status >= 300 {
+        let body = if method == "HEAD" {
+            Vec::new()
+        } else if status >= 300 {
             let mut bytes = Vec::new();
             // The status remains authoritative even if its explanation is oversized or cut short.
             resp.body_mut().as_reader().take(64 << 10).read_to_end(&mut bytes).ok();
             bytes
-        } else if limit == 32 << 20 && is_json(&content_type) {
-            // An indefinite page may be a single enormous string. Four readers buffering to
-            // the page ceiling used hundreds of MiB before any one of them refused the page.
+        } else if is_message_route(path) && is_json(&content_type) {
+            // An indefinite or large page may be a single enormous tool text string. Probe up to
+            // the inline tool text budget first so giant text outputs still refuse early into
+            // PartialOutput without buffering the whole page, while inline screenshot payloads
+            // proceed cleanly up to `limit`.
             let declared_large = length.is_some_and(|n| n > limit);
+            let probe_budget = (2 << 20) + (64 << 10);
             let probe = match length {
-                Some(n) if n <= limit && header("content-encoding").is_none() => limit,
-                // Unknown-length legacy responses grow only to the inline tool budget plus a
-                // small allowance for the page envelope before inspecting the in-flight token.
-                None => (2 << 20) + (64 << 10),
-                Some(n) if n <= limit => (2 << 20) + (64 << 10),
-                _ => 8 << 10,
+                Some(n) if n <= limit && n <= probe_budget && header("content-encoding").is_none() => limit,
+                Some(n) if n > limit => 8 << 10,
+                _ => probe_budget,
             };
             let mut reader = resp.body_mut().as_reader();
             let mut bytes = Vec::new();
@@ -125,6 +148,85 @@ impl Server {
         Ok(Answer { status, content_type, location, body, first_byte })
     }
 
+    /// Reads a session message page with optional `media:` ref negotiation (`explicit_open`) and
+    /// optional elevated single-message body budget (`single_message`) for messages packed with
+    /// inline screenshot results. Speculative background prefetches pass `explicit_open = false`
+    /// so unvisited server locations are never initialized as a side effect of a read.
+    pub fn read_message_page(
+        &self,
+        path: &str,
+        explicit_open: bool,
+        single_message: bool,
+    ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
+        let timeout = if single_message { Duration::from_secs(60) } else { Duration::from_secs(30) };
+        self.read_message_page_within(path, explicit_open, single_message, timeout)
+    }
+
+    pub fn read_early_message_page(&self, path: &str) -> Result<crate::model::WireMessagePage, WireError> {
+        self.read_message_page_within(path, true, false, Duration::from_secs(15)).map(|(page, _)| page)
+    }
+
+    fn read_message_page_within(
+        &self,
+        path: &str,
+        explicit_open: bool,
+        single_message: bool,
+        timeout: Duration,
+    ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
+        let caps;
+        let headers: &[(&str, &str)] = if self.media_refs || explicit_open {
+            caps = [("X-OpenCode-Capabilities", crate::client::MEDIA_CAPABILITY)];
+            &caps
+        } else {
+            &[]
+        };
+        let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
+        let answer = self.exchange_with_limit("GET", path, None, Some(timeout), headers, limit)?;
+        let first_byte = answer.first_byte;
+        let (page, bytes, parsing) = answer.decode_json("GET", path, crate::model::parse_wire_page)?;
+        Ok((page, crate::client::ReadTiming { first_byte, bytes, parsing }))
+    }
+
+    /// `GET path` of OpenCode's JSON within `timeout`.
+    pub fn get_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, None, timeout).map(|(v, _)| v)
+    }
+
+    /// Like [`Server::read`], waiting up to `timeout` for the answer.
+    pub fn read_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, self.media_refs.then_some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
+    /// Non-speculative message/inbox read for an explicitly opened session: always attaches
+    /// `X-OpenCode-Capabilities: experimental-media-uri` so the server may return `media:<hash>`
+    /// refs instead of multi-megabyte inline payloads (`packages/client/src/solid/data.ts`,
+    /// matching `read_message_page(..., explicit_open = true, ...)`).
+    pub fn read_media_refs(&self, path: &str) -> Result<Value, WireError> {
+        self.read_media_refs_within(path, Duration::from_secs(15))
+    }
+
+    /// Like [`Server::read_media_refs`], waiting up to `timeout` for the answer.
+    pub fn read_media_refs_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, Some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
+    /// Reads a session message page with inline payloads (no `media:` ref capability header) for
+    /// self-contained session exports; raises the body budget to `SINGLE_MESSAGE_INLINE_LIMIT`
+    /// when `single_message` is true.
+    pub(crate) fn read_inline_page(&self, path: &str, single_message: bool) -> Result<Value, WireError> {
+        let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?
+            .json("GET", path)
+            .map(|(v, _, _)| v)
+    }
+
+    /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office
+    /// documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap; matches official
+    /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
+    pub fn get_bytes_with_limit(&self, path: &str, limit: u64) -> Result<Vec<u8>, WireError> {
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?.bytes("GET", path)
+    }
+
     pub(crate) fn dress<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>) -> ureq::RequestBuilder<B> {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a);
@@ -151,22 +253,32 @@ impl Answer {
         Some(WireError::new(method, path, kind))
     }
 
-    /// OpenCode's JSON: a 2xx with a JSON body, or `Value::Null` for its empty answers (`204`).
-    pub fn json(self, method: &'static str, path: &str) -> Result<(Value, usize, Instant), WireError> {
+    /// Decodes a 2xx JSON body directly with `decode` (or `T::default()` on empty `204` / empty JSON).
+    pub(crate) fn decode_json<T: Default>(
+        self,
+        method: &'static str,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
+    ) -> Result<(T, usize, Instant), WireError> {
         if let Some(e) = self.refusal(method, path) {
             return Err(e);
         }
         let parsing = Instant::now();
         let json = is_json(&self.content_type);
         if self.body.is_empty() && (self.status == 204 || json) {
-            return Ok((Value::Null, 0, parsing));
+            return Ok((T::default(), 0, parsing));
         }
         if !json {
             return Err(WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) }));
         }
-        let value = serde_json::from_slice(&self.body)
-            .map_err(|_| WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: "JSON that doesn't parse".into() }))?;
+        let value = decode(&self.body)
+            .map_err(|e| WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: format!("JSON that doesn't parse ({e})") }))?;
         Ok((value, self.body.len(), parsing))
+    }
+
+    /// OpenCode's JSON: a 2xx with a JSON body, or `Value::Null` for its empty answers (`204`).
+    pub fn json(self, method: &'static str, path: &str) -> Result<(Value, usize, Instant), WireError> {
+        self.decode_json(method, path, crate::json::from_slice)
     }
 
     /// A file's bytes as OpenCode serves them (`/api/fs/read`, `/api/experimental/media`). OpenCode

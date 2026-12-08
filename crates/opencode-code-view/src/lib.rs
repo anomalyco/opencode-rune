@@ -48,6 +48,58 @@ const NUMBER_INSET: f32 = 2.0;
 /// Width of the fade where long lines run under the no-wrap viewers' edges.
 pub const EDGE_FADE: f32 = 24.0;
 pub const CHUNK_LINES: u32 = 128;
+/// Maximum cached 128-line highlight chunks per `CodeDocState` / `DiffDocState` (16,384 lines,
+/// ~5 MiB worst case; -75% vs prior 512 chunks = 65,536 lines / ~20 MiB per open viewer, while
+/// avoiding re-lex thrash on ~10k-line wrapped narrow Changes files and multi-file split diffs).
+pub(crate) const MAX_HIGHLIGHT_CHUNKS: usize = 128;
+/// Radius (in chunks) retained around the requested chunk when trimming an over-budget chunk map.
+pub(crate) const KEEP_CHUNK_RADIUS: u32 = 8;
+
+/// Shrinks `v` once finished building if its slack exceeds 25% of `len` (above `min_slack`).
+pub(crate) fn shrink_vec_slack<T>(v: &mut Vec<T>, min_slack: usize) {
+    let slack = v.capacity().saturating_sub(v.len());
+    if slack >= min_slack && slack > v.len() / 4 {
+        v.shrink_to_fit();
+    }
+}
+
+/// Shrinks `s` once immutable if its slack exceeds 25% of `len` (and at least `min_slack` bytes).
+pub(crate) fn shrink_string_slack(s: &mut String, min_slack: usize) {
+    let slack = s.capacity().saturating_sub(s.len());
+    if slack >= min_slack && slack > s.len() / 4 {
+        s.shrink_to_fit();
+    }
+}
+
+/// Releases excess hash-table bucket capacity once a map shrinks well below its allocation.
+pub(crate) fn shrink_map_slack<K: Eq + Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
+    if m.capacity() > m.len().saturating_mul(2).saturating_add(floor) {
+        m.shrink_to(m.len().max(floor));
+    }
+}
+
+/// Clears `m` and releases its bucket table when it grew past `floor`.
+pub(crate) fn clear_shrink_map<K: Eq + Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
+    m.clear();
+    if m.capacity() > floor {
+        m.shrink_to(floor);
+    }
+}
+
+/// Inserts a highlight chunk while keeping `cache` within [`MAX_HIGHLIGHT_CHUNKS`], retaining
+/// chunks that satisfy `keep` (the viewport neighborhood) instead of wiping the whole cache.
+pub(crate) fn insert_chunk<K: Eq + Hash>(
+    cache: &mut ChunkMap<K>,
+    key: K,
+    built: std::sync::Arc<HighlightChunk>,
+    keep: impl Fn(&K) -> bool,
+) {
+    if cache.len() >= MAX_HIGHLIGHT_CHUNKS {
+        cache.retain(|k, _| keep(k));
+        shrink_map_slack(cache, 16);
+    }
+    cache.insert(key, built);
+}
 
 /// Keybind matcher for the two host shortcuts code and diff views listen for:
 /// Find (`⌘F` / `Ctrl+F`) and Copy selection (`⌘C` / `Ctrl+C`).
@@ -91,6 +143,147 @@ pub fn scroll_gutter(bar: &rune_kit::ScrollBarStyle, viewport: &str, rows: &str)
         bar.strip()
     } else {
         0.0
+    }
+}
+
+/// Viewport and rows geometry tracked via `El::on_layout_tx` for [`DiffViewer`] and [`CodeViewer`].
+///
+/// Replaces raw `memo::layout_with` height/width reads so continuous `El::live_width` /
+/// `El::live_height` pane drags stay `Tx::live_only()` on every pixel except the exact crossing
+/// pixel where vertical scrollbar overflow (`pad_r`) or unwrapped horizontal overflow (`sticky_x`)
+/// flips. `live_view_w` drives unwrapped diff header/gap/note widths in place at 1 px.
+#[derive(Clone)]
+pub(crate) struct ScrollMetrics {
+    view_w: std::cell::Cell<f32>,
+    view_h: std::cell::Cell<f32>,
+    rows_w: std::cell::Cell<f32>,
+    rows_h: std::cell::Cell<f32>,
+    content_w: std::cell::Cell<f32>,
+    pad_r: std::cell::Cell<f32>,
+    built_v_over: std::cell::Cell<bool>,
+    built_h_over: std::cell::Cell<bool>,
+    pub(crate) live_view_w: rune::Live<f32>,
+}
+
+impl Default for ScrollMetrics {
+    fn default() -> Self {
+        Self {
+            view_w: std::cell::Cell::new(0.0),
+            view_h: std::cell::Cell::new(0.0),
+            rows_w: std::cell::Cell::new(0.0),
+            rows_h: std::cell::Cell::new(0.0),
+            content_w: std::cell::Cell::new(0.0),
+            pad_r: std::cell::Cell::new(0.0),
+            built_v_over: std::cell::Cell::new(false),
+            built_h_over: std::cell::Cell::new(true),
+            live_view_w: rune::Live::new(0.0),
+        }
+    }
+}
+
+impl ScrollMetrics {
+    #[inline]
+    pub(crate) fn view_w(&self) -> f32 {
+        self.view_w.get()
+    }
+
+    #[inline]
+    pub(crate) fn seed_view_w(&self, w: f32) {
+        if w.is_finite() && w > 0.0 {
+            self.view_w.set(w);
+            self.live_view_w.snap(w);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn needs_seed(&self) -> bool {
+        self.view_h.get() <= 0.0
+    }
+
+    /// One-shot layout read while `view_h <= 0.0` (before `on_layout_tx` has measured the mounted
+    /// scroll container, or after a fresh state attaches to an already-mounted key). Registers
+    /// zero `memo::layout_with` reads once `view_h > 0.0`.
+    #[inline]
+    pub(crate) fn seed_from_layout(&self, viewport: &str, rows: &str) {
+        if self.view_h.get() > 0.0 {
+            return;
+        }
+        if let Some([_, _, vw, vh]) = rune::memo::layout_with(viewport, |r| r)
+            && vh.is_finite()
+            && vh > 0.0
+        {
+            let vw = if vw.is_finite() && vw > 0.0 { vw } else { 0.0 };
+            self.view_w.set(vw);
+            self.view_h.set(vh);
+            if vw > 0.0 {
+                self.live_view_w.snap(vw);
+            }
+        }
+        if let Some([_, _, rw, rh]) = rune::memo::layout_with(rows, |r| r) {
+            if rw.is_finite() && rw > 0.0 {
+                self.rows_w.set(rw);
+            }
+            if rh.is_finite() && rh > 0.0 {
+                self.rows_h.set(rh);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v_overflows(&self) -> bool {
+        let vh = self.view_h.get();
+        vh > 0.0 && self.rows_h.get() > vh + 0.5
+    }
+
+    #[inline]
+    pub(crate) fn h_overflows(&self, content_w: f32, pad_r: f32) -> bool {
+        let vw = self.view_w.get();
+        vw <= 0.0 || content_w > (vw - pad_r).max(0.0) - 0.5 || self.rows_w.get() > vw + 0.5
+    }
+
+    #[inline]
+    pub(crate) fn begin_build(&self, content_w: f32, pad_r: f32, v_over: bool, h_over: bool) {
+        self.content_w.set(content_w);
+        self.pad_r.set(pad_r);
+        self.built_v_over.set(v_over);
+        self.built_h_over.set(h_over);
+    }
+
+    /// Updates viewport rect from `scroll`'s `on_layout_tx`; returns `true` only when vertical
+    /// overflow or (when `track_h`) horizontal overflow differs from the last built view.
+    #[inline]
+    pub(crate) fn on_view_layout(&self, w: f32, h: f32, track_h: bool) -> bool {
+        let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
+        let prev_vw = self.view_w.get();
+        self.view_w.set(w);
+        self.view_h.set(h);
+        if w > 0.0 {
+            self.live_view_w.snap(w);
+        }
+        // Parent `scroll` reports `on_layout_tx` before child `rows` in pre-order traversal. When
+        // shrinking a fitted `w_full()` list, clamp stale `rows_w` to `w.max(content_w)` until
+        // `rows`'s own `on_layout_tx` fires in the same frame so shrinking never false-flips.
+        let cw = self.content_w.get();
+        if w > 0.0 && w < prev_vw && self.rows_w.get() <= prev_vw + 0.5 {
+            self.rows_w.set(w.max(cw));
+        }
+        let v_flip = self.v_overflows() != self.built_v_over.get();
+        let h_flip = track_h && self.h_overflows(cw, self.pad_r.get()) != self.built_h_over.get();
+        v_flip || h_flip
+    }
+
+    /// Updates rows rect from `rows`'s `on_layout_tx`; returns `true` only when vertical overflow
+    /// or (when `track_h`) horizontal overflow differs from the last built view.
+    #[inline]
+    pub(crate) fn on_rows_layout(&self, w: f32, h: f32, track_h: bool) -> bool {
+        let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
+        self.rows_w.set(w);
+        self.rows_h.set(h);
+        let v_flip = self.v_overflows() != self.built_v_over.get();
+        let h_flip = track_h && self.h_overflows(self.content_w.get(), self.pad_r.get()) != self.built_h_over.get();
+        v_flip || h_flip
     }
 }
 
@@ -254,7 +447,8 @@ impl SourceLines {
     }
 
     /// `new` for text read on a worker, kept rather than copied.
-    pub fn from_string(src: String) -> Self {
+    pub fn from_string(mut src: String) -> Self {
+        shrink_string_slack(&mut src, 1024);
         let mut lines = Vec::new();
         let mut max_cols = 0u32;
         let mut start = 0usize;
@@ -313,8 +507,8 @@ pub fn visual_columns(line: &str) -> u32 {
 
 /// Cached 128-line highlight chunk for either a `SourceLines` or a slice of lines.
 pub struct HighlightChunk {
-    starts: Vec<u32>,
-    hl: std::sync::Arc<[Highlight]>,
+    starts: Box<[u32]>,
+    hl: Box<[Highlight]>,
     line_hashes: Box<[u64]>,
 }
 
@@ -380,14 +574,15 @@ impl HighlightChunk {
             buf.push('\n');
         }
         let base = buf.len();
-        let mut starts = Vec::with_capacity(CHUNK_LINES as usize + 1);
+        let cap = (last.saturating_sub(first) as usize).saturating_add(2);
+        let mut starts = Vec::with_capacity(cap);
         for m in first..=last {
             starts.push((buf.len() - base) as u32);
             buf.push_str(line(m));
             buf.push('\n');
         }
         starts.push((buf.len() - base) as u32);
-        let hl: std::sync::Arc<[Highlight]> = lex(&buf, base).into();
+        let hl: Box<[Highlight]> = lex(&buf, base).into_boxed_slice();
         let line_count = starts.len().saturating_sub(1);
         let mut line_hashes = Vec::with_capacity(line_count);
         let mut idx = 0usize;
@@ -414,7 +609,7 @@ impl HighlightChunk {
             line_hashes.push(h.finish());
         }
         std::sync::Arc::new(Self {
-            starts,
+            starts: starts.into_boxed_slice(),
             hl,
             line_hashes: line_hashes.into_boxed_slice(),
         })
@@ -422,6 +617,13 @@ impl HighlightChunk {
 
     pub fn line_hash(&self, offset: usize) -> u64 {
         self.line_hashes.get(offset).copied().unwrap_or(0)
+    }
+
+    /// Approximate heap bytes owned by this highlight chunk.
+    pub fn estimated_bytes(&self) -> usize {
+        self.starts.len() * std::mem::size_of::<u32>()
+            + self.hl.len() * std::mem::size_of::<Highlight>()
+            + self.line_hashes.len() * std::mem::size_of::<u64>()
     }
 
     /// Token highlights within `offset` (`0..CHUNK_LINES`), shifted to line-local byte offsets.
@@ -463,27 +665,44 @@ impl RowHeights {
         self.0.borrow().get(key).copied()
     }
 
-    /// Records row `key`'s height; whether a height it had changed (a row seen for the first
-    /// time, as one scrolls in, isn't a change).
+    /// Records row `key`'s height sparsely: rows matching the default [`LINE_H`] are omitted (or
+    /// removed when reverting to default), preserving all wrapped and annotated row heights without
+    /// allocating entries for plain single-line rows.
     pub fn record(&self, key: &str, h: f32) -> bool {
         let mut map = self.0.borrow_mut();
-        match map.insert(key.to_owned(), h) {
-            Some(old) => (old - h).abs() >= 0.25,
-            None => false,
+        if (h - LINE_H).abs() < 0.25 {
+            let changed = map.remove(key).is_some_and(|old| (old - h).abs() >= 0.25);
+            if changed {
+                shrink_map_slack(&mut map, 64);
+            }
+            return changed;
+        }
+        match map.get_mut(key) {
+            Some(old) => {
+                let changed = (*old - h).abs() >= 0.25;
+                *old = h;
+                changed
+            }
+            None => {
+                map.insert(key.to_owned(), h);
+                false
+            }
         }
     }
 
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        clear_shrink_map(&mut self.0.borrow_mut(), 64);
     }
 
     /// Keeps laid-out heights for `cl1..=cl{prefix}` across an edit below `prefix`.
     pub fn retain_prefix(&self, prefix: u32) {
-        self.0.borrow_mut().retain(|k, _| {
+        let mut map = self.0.borrow_mut();
+        map.retain(|k, _| {
             k.strip_prefix("cl")
                 .and_then(|n| n.parse::<u32>().ok())
                 .is_some_and(|n| n <= prefix)
         });
+        shrink_map_slack(&mut map, 64);
     }
 }
 

@@ -3,8 +3,9 @@
 # inside-out (each Contents/Frameworks/*.dylib, then the app) with Anomaly's Developer ID identity
 # (hardened runtime, secure timestamp, microphone entitlement on the app), notarizes and staples
 # it, then writes:
-#   OpenCode-Rune-<version>-macos-<arch>.zip  (root "OpenCode (Rune).app", for the auto-updater)
-#   OpenCode-Rune-<version>-macos-<arch>.dmg  (signed, notarized, stapled, with /Applications link)
+#   OpenCode-Rune-<version>-macos-<arch>.tar.zst  (root "OpenCode (Rune).app", preferred auto-updater archive)
+#   OpenCode-Rune-<version>-macos-<arch>.zip      (root "OpenCode (Rune).app", legacy auto-updater fallback)
+#   OpenCode-Rune-<version>-macos-<arch>.dmg      (signed, notarized, stapled, with /Applications link)
 #
 # Optional overrides for side-by-side PR builds:
 #   OPENCODE_RUNE_APP_NAME    (default: "OpenCode (Rune)")
@@ -24,7 +25,9 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
 arch=${3:-arm64}
 zip="$out/$stem-macos-$arch.zip"
+tar_zst="$out/$stem-macos-$arch.tar.zst"
 dmg="$out/$stem-macos-$arch.dmg"
+command -v zstd > /dev/null || die "zstd is required to create $tar_zst."
 
 /usr/bin/ditto -x -k "$input" "$work/unpacked"
 app="$work/unpacked/$app_name.app"
@@ -79,8 +82,11 @@ notarize "$work/notarize.zip"
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 
-rm -f "$zip" "$dmg"
+rm -f "$zip" "$tar_zst" "$dmg"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+# Strip macOS extended attributes / AppleDouble ._ files so codesign --verify --deep --strict
+# and xcrun stapler validate stay identical across .tar.zst, .zip, and .dmg.
+COPYFILE_DISABLE=1 /usr/bin/tar --format paxr --no-xattrs --no-mac-metadata -C "$work/unpacked" -cf - "$app_name.app" | zstd -T0 -19 -q -o "$tar_zst"
 
 mkdir "$work/staging"
 /usr/bin/ditto "$app" "$work/staging/$app_name.app"

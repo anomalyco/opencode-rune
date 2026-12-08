@@ -20,10 +20,10 @@ pub mod restore;
 pub mod run;
 pub mod view;
 
-pub use edit::{base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edits, rows};
+pub use edit::{base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, park_edit, resume_edit, rows};
 pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
-pub use view::{alternate_hint, panel, pending_label, row_key};
+pub use view::{alternate_hint, alternate_hint_for_room, panel, pending_label, row_key};
 
 use crate::send_failed::{self, SendFailedHost, Sent, State as SendState};
 use machine::{Effect, Event, Operation, Stage};
@@ -36,6 +36,7 @@ pub struct EditWire {
     pub agents: Vec<AgentInput>,
     pub skills: Vec<SkillInput>,
     pub files: Vec<FileInput>,
+    pub attachment_mentions: HashMap<String, Vec<opencode_kit::prompt::Mention>>,
 }
 
 /// Object-safe host boundary for the session prompt queue strip, edit-in-composer workflow,
@@ -98,9 +99,16 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn write_quiet(&mut self, write: Write) -> Offered {
         if self.write(write) { Offered::Sent } else { Offered::NoWriter }
     }
-    /// Whether a steered row flies out of the tray into its bubble (Smooth timeline).
-    fn queue_flights(&self) -> bool {
+    /// Whether a steered row in `session` flies out of the tray into its bubble (Smooth timeline
+    /// while pinned at the tail so scrolled-up timelines never fly a bubble downward over the composer).
+    fn queue_flights(&self, session: &str) -> bool {
+        let _ = session;
         false
+    }
+    /// Optional flight gate holding `Pending` invisible while a steered bubble flies into place.
+    fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
+        let _ = prompt;
+        None
     }
     /// Builds the write used to send `prompt` to `session` (`Send`).
     fn send_write(&self, session: &str, prompt: Prompt) -> Write {
@@ -123,6 +131,22 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn extend_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
     /// Replaces staged composer file and path attachments (e.g. edit load/restore).
     fn set_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
+    /// Selection context items currently staged on the composer.
+    fn composer_context(&self) -> &[opencode_runtime::ContextFile] {
+        &[]
+    }
+    /// Replaces staged selection context items on the composer (edit load/restore).
+    fn set_composer_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
+        let _ = context;
+    }
+    /// Quote comments currently staged on the composer.
+    fn composer_quotes(&self) -> Vec<PromptComment> {
+        Vec::new()
+    }
+    /// Replaces staged quote comments on the composer (edit load/restore).
+    fn set_composer_quotes(&mut self, quotes: Vec<PromptComment>) {
+        let _ = quotes;
+    }
     /// Whether the composer is currently in shell mode.
     fn composer_shell(&self) -> bool {
         false
@@ -138,6 +162,14 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Clears pending code/diff line comments for `session` on admission.
     fn clear_line_comments(&mut self, session: &str) {
         let _ = session;
+    }
+    /// Whether the active composer currently holds `session`'s draft (even mid-close before `show_draft` swaps).
+    fn composer_holds_session(&self, session: &str) -> bool {
+        self.active_session_id() == Some(session)
+    }
+    /// Replaces the saved/parked draft of a non-shown `session` (e.g. restoring an edit stash).
+    fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
+        let _ = (session, draft);
     }
     /// Merges text and attachments into the saved/parked draft of a non-shown `session`.
     fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
@@ -379,7 +411,7 @@ pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
             ),
             Effect::Reverted => host.toast_say(opencode_i18n::t!("session.queue.reverted").into(), String::new()),
             Effect::UndoShell => host.toast_say(opencode_i18n::t!("session.queue.undoShell").into(), String::new()),
-            Effect::Load(_) | Effect::Restore { .. } | Effect::Merge { .. } => {}
+            Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) | Effect::Restore(_) | Effect::Merge { .. } => {}
         }
     }
     let now_busy = host.queue_ops().get(session).is_some_and(machine::Queue::busy);
@@ -444,7 +476,7 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
 }
 
 /// Each frame: confirmed rows' hiding expires and a change past its bound ends as it got.
-pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) {
+pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
     let now = host.clock();
     let due: Vec<String> = host
         .queue_ops()
@@ -452,6 +484,7 @@ pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) {
         .filter(|(_, q)| q.due().is_some_and(|d| now + 1e-9 >= d))
         .map(|(s, _)| s.clone())
         .collect();
+    let changed = !due.is_empty();
     for session in due {
         let (stage, hidden) = match host.queue_ops().get(&session).and_then(|q| q.running()) {
             // An undo's cancel goes out at once, so it waits for its answer (`committed`).
@@ -464,6 +497,7 @@ pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) {
     if let Some(next) = host.queue_ops().values().filter_map(machine::Queue::due).reduce(f64::min) {
         tx.wake_after(std::time::Duration::from_secs_f64((next - now).max(0.0)));
     }
+    changed
 }
 
 /// `session.inbox.*` in the server's copy (`App::apply_shared`): a delivered prompt joins
@@ -540,8 +574,13 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
         ("session.inbox.delivered", Some(sf)) => send_failed::accept_send(sf, id),
         _ => false,
     };
-    sync_queue(host, sid);
-    admitted
+    let queued_now = !id.is_empty()
+        && ((ty == "session.inbox.delivery.changed" && Delivery::parse(&data["delivery"]) == Some(Delivery::Queue))
+            || (ty == "session.inbox.enqueued"
+                && data["item"]["type"] == "user"
+                && Delivery::parse(&data["item"]["delivery"]) == Some(Delivery::Queue)));
+    sync_queue(host, sid, queued_now.then(|| id.to_owned()));
+    admitted || queued_now
 }
 
 /// Replaces `sid`'s inbox with a freshly listed server snapshot and reconciles pending sends.
@@ -568,15 +607,15 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
         send_failed::judge_sends_by_inbox(sf, sid, &ids);
         send_failed::check_sends(sf);
     }
-    sync_queue(host, sid);
+    sync_queue(host, sid, None);
 }
 
-fn sync_queue(host: &mut dyn QueueHost, sid: &str) {
+fn sync_queue(host: &mut dyn QueueHost, sid: &str, show: Option<String>) {
     // The queue hears the server's queued prompts whenever they change (`inbox.synced`).
     if let Some(queue) = host.queue_ops().get(sid) {
         let ids = host.inboxes().get(sid).map(|i| i.queued().map(|i| i.id.clone()).collect()).unwrap_or_default();
         let delivered = queue.doubted().is_some_and(|d| host.transcripts().get(sid).is_some_and(|t| t.messages.iter().any(|m| m.id() == d)));
-        step_queue(host, sid, Event::Synced { ids, delivered });
+        step_queue(host, sid, Event::Synced { ids, delivered, show });
     }
     host.on_inbox_changed(sid);
 }

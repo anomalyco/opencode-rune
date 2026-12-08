@@ -151,6 +151,7 @@ pub struct BrowserHost {
     pub(crate) focused_tab: Option<u64>,
     pub(crate) visible_tabs: Vec<u64>,
     pub(crate) unthrottled_tabs: HashSet<u64>,
+    pub(crate) retained_hidden: VecDeque<u64>,
     pub(crate) surfaces: Arc<Mutex<HashMap<u64, TabSurface>>>,
     #[cfg(all(feature = "engine", target_os = "linux"))]
     pub(crate) dmabuf_pools: Arc<Mutex<Option<Arc<Mutex<crate::dmabuf::Pools>>>>>,
@@ -190,8 +191,8 @@ pub struct BrowserHost {
     pub(crate) cdp_events: VecDeque<CdpEvent>,
     picked: VecDeque<PickedElement>,
     pub(crate) popup_opens: VecDeque<crate::prompts::PopupRequest>,
-    /// The person's Copy image results (PNG, base64), drained by the app for its clipboard.
-    pub(crate) copied_images: VecDeque<String>,
+    /// The person's Copy image results (`Ok(png_b64)` or `Err(reason)`), drained by the app.
+    pub(crate) copied_images: VecDeque<Result<String, String>>,
     /// Host-bridged text copy/cut results, drained by the app for its clipboard (#1308).
     pub(crate) copied_texts: VecDeque<String>,
     /// Tabs whose first navigation became the person's download, now placed: drained by the app.
@@ -253,6 +254,7 @@ impl BrowserHost {
             focused_tab: None,
             visible_tabs: Vec::new(),
             unthrottled_tabs: HashSet::new(),
+            retained_hidden: VecDeque::new(),
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(all(feature = "engine", target_os = "linux"))]
             dmabuf_pools: Arc::new(Mutex::new(None)),
@@ -535,15 +537,16 @@ impl BrowserHost {
         }
     }
 
-    pub fn focus_tab(&mut self, id: u64) {
-        if self.tabs.iter().any(|t| t.id == id) {
-            if self.focused_tab != Some(id) {
-                self.close_extension_popup();
-                self.rearm_tab_prompts(id);
-            }
+    pub fn focus_tab(&mut self, id: u64) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) { return false; }
+        let changed = self.focused_tab != Some(id);
+        if changed {
+            self.close_extension_popup();
+            self.rearm_tab_prompts(id);
             self.focused_tab = Some(id);
-            self.send(HostMsg::FocusTab { tab_id: id });
         }
+        self.send(HostMsg::FocusTab { tab_id: id });
+        changed
     }
 
     pub fn close_tab(&mut self, id: u64) {
@@ -551,6 +554,7 @@ impl BrowserHost {
         self.tab_favicons.remove(&id);
         self.visible_tabs.retain(|&x| x != id);
         self.unthrottled_tabs.remove(&id);
+        self.retained_hidden.retain(|&x| x != id);
         self.close_dmabuf_pool(id);
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             let removed = self.tabs.remove(pos);

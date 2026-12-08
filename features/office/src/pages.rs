@@ -69,10 +69,14 @@ pub fn view<H: 'static>(p: &Pal, id: u64, labels: &Labels) -> El {
                 tx.live_only();
             }
         })
-        .on_scroll_offset(move |at: ScrollPos| near(id, at))
+        .on_scroll_offset(move |at: ScrollPos| {
+            registry::set_page_scroll(id, at.offset[1], at.viewport[1]);
+            near(id, at.offset[1], at.viewport[1]);
+        })
         .child(column);
     if width > 0.0 {
-        near(id, ScrollPos::default());
+        let (offset_y, viewport_h) = registry::page_scroll(id).unwrap_or((0.0, 0.0));
+        near(id, offset_y, viewport_h);
     }
     let disabled = width <= 0.0 || snap.pages.is_empty();
     let controls = row()
@@ -96,7 +100,7 @@ pub fn view<H: 'static>(p: &Pal, id: u64, labels: &Labels) -> El {
 }
 
 /// One page or slide: its surface, and under a slide its Hidden badge and notes.
-fn page_row(p: &Pal, id: u64, i: usize, page: &office_preview::PageInfo, snap: &Snapshot, labels: &Labels, width: f32) -> El {
+fn page_row(p: &Pal, id: u64, i: usize, page: &office_protocol::PageInfo, snap: &Snapshot, labels: &Labels, width: f32) -> El {
     let scale = fit(width, snap.zoom, page.width);
     let (w, h) = (page.width as f32 * scale, page.height as f32 * scale);
     let label = labels.page.replace("{{number}}", &(i + 1).to_string());
@@ -140,13 +144,13 @@ fn page_row(p: &Pal, id: u64, i: usize, page: &office_preview::PageInfo, snap: &
 }
 
 /// The pages a viewport either side of the one shown (Desktop's observer, `rootMargin: 100%`).
-fn near(id: u64, at: ScrollPos) {
+fn near(id: u64, offset_y: f32, viewport_h: f32) {
     let Some(snap) = registry::snapshot(id) else { return };
     if snap.width <= 0.0 || snap.pages.is_empty() {
         return;
     }
-    let viewport = if at.viewport[1] > 0.0 { at.viewport[1] } else { 900.0 };
-    let (top, bottom) = (at.offset[1] - viewport, at.offset[1] + viewport * 2.0);
+    let viewport = if viewport_h > 0.0 { viewport_h } else { 900.0 };
+    let (top, bottom) = (offset_y - viewport, offset_y + viewport * 2.0);
     let mut y = 1.0;
     let (mut from, mut to) = (usize::MAX, 0);
     for (i, page) in snap.pages.iter().enumerate() {

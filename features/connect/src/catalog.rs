@@ -4,14 +4,18 @@
 //! composer's pickers take too.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::integration::{Integration, location_query};
+use opencode_kit::path::{same as same_path, trim as trim_path};
+use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use serde_json::Value;
 
-use crate::{ConnectHost, ConnectJob, ConnectRequest};
+use crate::picker_reads::MAX_LOCATIONS;
+use crate::{ConnectHost, ConnectJob, ConnectRequest, PickerList};
 
 /// A provider the server runs (`/api/provider`).
 #[derive(Clone, Debug, PartialEq)]
@@ -22,39 +26,221 @@ pub struct ProviderInfo {
     pub integration: Option<String>,
 }
 
+struct SlotEntry<T> {
+    list: Arc<[T]>,
+    rev: u64,
+}
+
+struct ServerSlots<T> {
+    rev: u64,
+    entries: HashMap<String, SlotEntry<T>>,
+}
+
+impl<T> Default for ServerSlots<T> {
+    fn default() -> Self {
+        Self { rev: 0, entries: HashMap::new() }
+    }
+}
+
+impl<T> ServerSlots<T> {
+    fn get(&self, dir: Option<&str>) -> Option<&[T]> {
+        let key = dir.unwrap_or_default();
+        self.entries
+            .get(key)
+            .or_else(|| (!key.is_empty()).then(|| self.entries.get("")).flatten())
+            .map(|e| e.list.as_ref())
+    }
+
+    fn contains_exact(&self, dir: Option<&str>) -> bool {
+        self.entries.contains_key(dir.unwrap_or_default())
+    }
+
+    /// Evicts all non-protected entries sharing the oldest `rev` so `(dir, canon)` pairs stored
+    /// together are never half-evicted in arbitrary `HashMap` iteration order.
+    fn evict_if_full(&mut self, keep_a: &str, keep_b: Option<&str>, evicted: &mut Vec<String>) {
+        while self.entries.len() >= MAX_LOCATIONS {
+            let min_rev = self
+                .entries
+                .iter()
+                .filter(|(k, _)| {
+                    !k.is_empty() && k.as_str() != keep_a && keep_b != Some(k.as_str())
+                })
+                .map(|(_, e)| e.rev)
+                .min();
+            let Some(min_rev) = min_rev else { break };
+            self.entries.retain(|k, e| {
+                let drop_it = !k.is_empty()
+                    && k.as_str() != keep_a
+                    && keep_b != Some(k.as_str())
+                    && e.rev == min_rev;
+                if drop_it {
+                    evicted.push(k.clone());
+                }
+                !drop_it
+            });
+        }
+    }
+
+    fn put(&mut self, primary: &str, alias: Option<&str>, shared: Arc<[T]>) -> Vec<String> {
+        self.rev = self.rev.wrapping_add(1);
+        let rev = self.rev;
+        let alias = alias.filter(|c| !c.is_empty() && *c != primary);
+        let mut evicted = Vec::new();
+        if let Some(canon) = alias {
+            if !self.entries.contains_key(canon) {
+                self.evict_if_full(primary, Some(canon), &mut evicted);
+            }
+            self.entries.insert(canon.to_owned(), SlotEntry { list: Arc::clone(&shared), rev });
+        }
+        if !self.entries.contains_key(primary) {
+            self.evict_if_full(primary, alias, &mut evicted);
+        }
+        self.entries.insert(primary.to_owned(), SlotEntry { list: shared, rev });
+        evicted
+    }
+}
+
+/// Reuses an existing `Arc<[T]>` across all servers and locations when the parsed slice matches
+/// exactly, skipping duplicate `Arc` pointers so shared slots are compared only once.
+fn dedup_arc<T: PartialEq>(servers: &HashMap<ServerKey, ServerSlots<T>>, list: Vec<T>) -> Arc<[T]> {
+    let slice = list.as_slice();
+    let mut seen: Vec<&Arc<[T]>> = Vec::new();
+    for slots in servers.values() {
+        for entry in slots.entries.values() {
+            if entry.list.len() != slice.len() {
+                continue;
+            }
+            if seen.iter().any(|s| Arc::ptr_eq(s, &entry.list)) {
+                continue;
+            }
+            if entry.list.as_ref() == slice {
+                return Arc::clone(&entry.list);
+            }
+            seen.push(&entry.list);
+        }
+    }
+    Arc::from(list)
+}
+
+fn store_shared<T: PartialEq>(
+    servers: &mut HashMap<ServerKey, ServerSlots<T>>,
+    server: &ServerKey,
+    dir: Option<&str>,
+    canon: Option<&str>,
+    list: Vec<T>,
+) -> Vec<String> {
+    let shared = dedup_arc(servers, list);
+    let primary = dir.unwrap_or_default();
+    let slots = match servers.get_mut(server) {
+        Some(s) => s,
+        None => servers.entry(server.clone()).or_default(),
+    };
+    slots.put(primary, canon, shared)
+}
+
 #[derive(Default)]
 pub struct Catalogs {
-    integrations: HashMap<String, Vec<Integration>>,
-    providers: HashMap<String, Vec<ProviderInfo>>,
+    integrations: HashMap<ServerKey, ServerSlots<Integration>>,
+    providers: HashMap<ServerKey, ServerSlots<ProviderInfo>>,
 }
 
 impl Catalogs {
-    /// The integrations at `dir` (falling back to the server's default slot when `dir` is not yet cached).
-    pub fn integrations(&self, dir: Option<&str>) -> Option<&[Integration]> {
-        self.integrations.get(&slot(dir)).or_else(|| self.integrations.get("")).map(Vec::as_slice)
+    /// The integrations at `(server, dir)` (falling back to `server`'s own default slot `""`
+    /// when `dir` is not yet cached, never another server's).
+    pub fn integrations(&self, server: &ServerKey, dir: Option<&str>) -> Option<&[Integration]> {
+        self.integrations.get(server)?.get(dir)
     }
 
-    pub fn integration_of(&self, dir: Option<&str>, id: &str) -> Option<&Integration> {
-        self.integrations(dir)?.iter().find(|i| i.id == id)
+    /// Whether `server` holds a cached integrations slot specifically for `dir` (no `""` fallback).
+    pub fn has_exact_integrations(&self, server: &ServerKey, dir: Option<&str>) -> bool {
+        self.integrations.get(server).is_some_and(|s| s.contains_exact(dir))
     }
 
-    /// The providers the server runs at `dir` (falling back to the default slot when `dir` is not yet cached).
-    pub fn provider_infos(&self, dir: Option<&str>) -> Option<&[ProviderInfo]> {
-        self.providers.get(&slot(dir)).or_else(|| self.providers.get("")).map(Vec::as_slice)
+    pub fn integration_of(&self, server: &ServerKey, dir: Option<&str>, id: &str) -> Option<&Integration> {
+        self.integrations(server, dir)?.iter().find(|i| i.id == id)
     }
 
-    /// Puts a scene's integrations and providers in the server's default slot, as a sync would.
-    pub fn seed(&mut self, integrations: Vec<Integration>, providers: Vec<ProviderInfo>) {
-        self.integrations.insert(String::new(), integrations);
-        self.providers.insert(String::new(), providers);
+    /// The providers `server` runs at `dir` (falling back to `server`'s own default slot `""`
+    /// when `dir` is not yet cached, never another server's).
+    pub fn provider_infos(&self, server: &ServerKey, dir: Option<&str>) -> Option<&[ProviderInfo]> {
+        self.providers.get(server)?.get(dir)
     }
 
-    pub fn insert_integrations(&mut self, dir: Option<&str>, list: Vec<Integration>) {
-        self.integrations.insert(slot(dir), list);
+    /// Whether `server` holds a cached providers slot specifically for `dir` (no `""` fallback).
+    pub fn has_exact_providers(&self, server: &ServerKey, dir: Option<&str>) -> bool {
+        self.providers.get(server).is_some_and(|s| s.contains_exact(dir))
     }
 
-    pub fn insert_providers(&mut self, dir: Option<&str>, list: Vec<ProviderInfo>) {
-        self.providers.insert(slot(dir), list);
+    /// Puts a scene's integrations and providers in `server`'s default slot, as a sync would.
+    pub fn seed(&mut self, server: &ServerKey, integrations: Vec<Integration>, providers: Vec<ProviderInfo>) {
+        let _ = store_shared(&mut self.integrations, server, None, None, integrations);
+        let _ = store_shared(&mut self.providers, server, None, None, providers);
+    }
+
+    pub fn insert_integrations(&mut self, server: &ServerKey, dir: Option<&str>, list: Vec<Integration>) {
+        let _ = store_shared(&mut self.integrations, server, dir, None, list);
+    }
+
+    pub fn insert_providers(&mut self, server: &ServerKey, dir: Option<&str>, list: Vec<ProviderInfo>) {
+        let _ = store_shared(&mut self.providers, server, dir, None, list);
+    }
+
+    /// Stores `list` under `dir` (or `""` when `None`) and optional canonical alias `canon`,
+    /// sharing one `Arc<[Integration]>` with zero cloning and deduplicating across servers.
+    /// Returns any directory keys evicted to satisfy `MAX_LOCATIONS`.
+    pub(crate) fn store_integrations(
+        &mut self,
+        server: &ServerKey,
+        dir: Option<&str>,
+        canon: Option<&str>,
+        list: Vec<Integration>,
+    ) -> Vec<String> {
+        store_shared(&mut self.integrations, server, dir, canon, list)
+    }
+
+    /// Stores `list` under `dir` (or `""` when `None`) and optional canonical alias `canon`,
+    /// sharing one `Arc<[ProviderInfo]>` with zero cloning and deduplicating across servers.
+    /// Returns any directory keys evicted to satisfy `MAX_LOCATIONS`.
+    pub(crate) fn store_providers(
+        &mut self,
+        server: &ServerKey,
+        dir: Option<&str>,
+        canon: Option<&str>,
+        list: Vec<ProviderInfo>,
+    ) -> Vec<String> {
+        store_shared(&mut self.providers, server, dir, canon, list)
+    }
+
+    /// Updates `server`'s default-slot providers from a server-wide `/api/provider` read without
+    /// clobbering per-directory entries (`packages/client/src/solid/data.ts:1489-1520`).
+    pub fn sync_default_providers(&mut self, server: &ServerKey, list: Vec<ProviderInfo>) {
+        let _ = store_shared(&mut self.providers, server, None, None, list);
+    }
+
+    /// Updates `server`'s default-slot integrations from a server-wide `/api/integration` read
+    /// without clobbering per-directory entries.
+    pub fn sync_default_integrations(&mut self, server: &ServerKey, list: Vec<Integration>) {
+        let _ = store_shared(&mut self.integrations, server, None, None, list);
+    }
+
+    /// Drops cached integrations and providers for `server` at `dir` (or every slot of `server`
+    /// when `dir` is `None`).
+    pub fn invalidate(&mut self, server: &ServerKey, dir: Option<&str>) {
+        match dir.filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let same = |k: &str| !k.is_empty() && same_path(trim_path(k), trim_path(d));
+                if let Some(s) = self.integrations.get_mut(server) {
+                    s.entries.retain(|k, _| !same(k));
+                }
+                if let Some(s) = self.providers.get_mut(server) {
+                    s.entries.retain(|k, _| !same(k));
+                }
+            }
+            None => {
+                self.integrations.remove(server);
+                self.providers.remove(server);
+            }
+        }
     }
 }
 
@@ -88,10 +274,6 @@ pub enum SyncAfter {
     },
 }
 
-fn slot(dir: Option<&str>) -> String {
-    dir.unwrap_or_default().to_owned()
-}
-
 pub fn parse_providers(v: &Value) -> Vec<ProviderInfo> {
     v["data"]
         .as_array()
@@ -106,23 +288,70 @@ pub fn parse_providers(v: &Value) -> Vec<ProviderInfo> {
         .collect()
 }
 
-/// The integrations at `dir` (the server's default when none), once read.
+/// The integrations at `dir` (the active server's default when none), once read.
 pub fn integrations<'a>(host: &'a dyn ConnectHost, dir: Option<&str>) -> Option<&'a [Integration]> {
-    host.catalogs().integrations(dir)
+    let server = host.server_key();
+    host.catalogs().integrations(&server, dir)
 }
 
 pub fn integration_of<'a>(host: &'a dyn ConnectHost, dir: Option<&str>, id: &str) -> Option<&'a Integration> {
-    host.catalogs().integration_of(dir, id)
+    let server = host.server_key();
+    host.catalogs().integration_of(&server, dir, id)
 }
 
-/// The providers the server runs at `dir`, once read.
+/// The providers the active server runs at `dir`, once read.
 pub fn provider_infos<'a>(host: &'a dyn ConnectHost, dir: Option<&str>) -> Option<&'a [ProviderInfo]> {
-    host.catalogs().provider_infos(dir)
+    let server = host.server_key();
+    host.catalogs().provider_infos(&server, dir)
 }
 
-/// Puts a scene's integrations and providers in the server's default slot, as a sync would.
+/// Puts a scene's integrations and providers in the active server's default slot, as a sync would.
 pub fn seed_catalogs(host: &mut dyn ConnectHost, integrations: Vec<Integration>, providers: Vec<ProviderInfo>) {
-    host.catalogs_mut().seed(integrations, providers);
+    let server = host.server_key();
+    host.catalogs_mut().seed(&server, integrations, providers);
+}
+
+/// Drops cached integrations and providers for the active server at `dir` (or all slots when `None`).
+pub fn invalidate_catalogs(host: &mut dyn ConnectHost, dir: Option<&str>) {
+    let server = host.server_key();
+    host.catalogs_mut().invalidate(&server, dir);
+}
+
+/// Handles SSE `credential.updated`, `credential.switched`, and `integration.updated` events
+/// (`packages/client/src/solid/data.ts:1489-1520, 1572-1588`): preserves cached default/active/open
+/// entries until the debounced refetch lands so Settings and Connect never flash disconnected,
+/// drops only an unaffected non-default directory entry when named, and schedules coalesced
+/// refreshes of integrations, providers, and models.
+pub fn on_credential_or_integration_updated(
+    host: &mut dyn ConnectHost,
+    loc: Option<&str>,
+    server_dir: Option<&str>,
+    active_dir: Option<&str>,
+    now: f64,
+    mut tx: Option<&mut Tx>,
+) -> bool {
+    let dir_eq = |a: &str, b: &str| same_path(trim_path(a), trim_path(b));
+    let server = host.server_key();
+    let open_dir = crate::connect_dir(host).filter(|d| !d.is_empty()).map(str::to_owned);
+    if let Some(dir) = loc.filter(|d| !d.is_empty()) {
+        let is_default = server_dir.is_some_and(|s| dir_eq(s, dir));
+        let is_active = active_dir.is_some_and(|a| dir_eq(a, dir));
+        let is_open = open_dir.as_deref().is_some_and(|o| dir_eq(o, dir));
+        if !is_default && !is_active && !is_open {
+            host.catalogs_mut().invalidate(&server, Some(dir));
+        }
+    }
+    let mut armed = false;
+    for list in [PickerList::Integrations, PickerList::Providers, PickerList::Models] {
+        armed |= crate::picker_reads::on_updated(host, list, loc, server_dir, now, tx.as_deref_mut());
+    }
+    if let Some(dir) = open_dir
+        && active_dir.is_none_or(|a| !dir_eq(a, &dir))
+        && loc.is_none_or(|l| dir_eq(l, &dir))
+    {
+        sync_catalogs(host, Some(dir));
+    }
+    armed
 }
 
 /// Reads `dir`'s integrations, providers, and model list again.
@@ -138,12 +367,14 @@ pub(crate) fn sync_catalogs_with(host: &mut dyn ConnectHost, dir: Option<String>
 }
 
 /// Executes the off-thread reads for one catalog sync against `server`.
+/// All four endpoints scope to `dir` via `?location[directory]=…`
+/// (`packages/client/src/solid/data.ts:1067`, `packages/protocol/src/groups/model.ts`).
 pub(crate) fn fetch_read(server: &Server, dir: Option<&str>) -> CatalogRead {
     let q = location_query(dir);
     CatalogRead {
         integrations: server.integrations(dir).ok(),
         providers: server.get(&format!("/api/provider{q}")).ok(),
-        models: server.get("/api/model").ok(),
+        models: server.get(&format!("/api/model{q}")).ok(),
         agents: server.get(&format!("/api/agent{q}")).ok(),
     }
 }
@@ -151,19 +382,23 @@ pub(crate) fn fetch_read(server: &Server, dir: Option<&str>) -> CatalogRead {
 /// Applies one completed [`CatalogRead`] to the host's catalogs and pickers, returning whether
 /// every part answered.
 pub(crate) fn apply_read(host: &mut dyn ConnectHost, dir: Option<&str>, read: CatalogRead, tx: &mut Tx) -> bool {
+    let server = host.server_key();
     let ok = read.integrations.is_some() && read.providers.is_some() && read.models.is_some();
     if let Some(list) = read.integrations {
-        host.catalogs_mut().insert_integrations(dir, list);
+        let evicted = host.catalogs_mut().store_integrations(&server, dir, None, list);
+        crate::picker_reads::drop_evicted(host, PickerList::Integrations, &evicted);
     }
     if let Some(p) = &read.providers {
-        host.catalogs_mut().insert_providers(dir, parse_providers(p));
-        host.load_providers(p.get("data").unwrap_or(p));
+        let canon = crate::picker_reads::canonical_dir(Some(p));
+        let evicted = host.catalogs_mut().store_providers(&server, dir, canon, parse_providers(p));
+        crate::picker_reads::drop_evicted(host, PickerList::Providers, &evicted);
+        crate::picker_reads::seed(host, PickerList::Providers, dir, p);
     }
     if let Some(m) = &read.models {
-        host.load_models(m.get("data").unwrap_or(m));
+        crate::picker_reads::seed(host, PickerList::Models, dir, m);
     }
     if let Some(agents) = &read.agents {
-        crate::picker_reads::seed_agents(host, dir, agents);
+        crate::picker_reads::seed(host, PickerList::Agents, dir, agents);
     }
     tx.instant();
     crate::catalogs_changed(host, tx);

@@ -4,7 +4,7 @@
 //! each shows and does itself: its view, plugins, notifications and sounds (each claimed
 //! once per event, [`Claim`]), its own sends and stops.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use opencode_kit::client::{Incoming, Request};
@@ -14,102 +14,13 @@ use serde_json::Value;
 
 use crate::{App, Route, Source, pickers, servers};
 
+mod edits;
 pub mod incoming;
+mod invalidate;
 pub mod stream;
 mod text_block;
 
-/// The latest uninterrupted run of stream writes to one transcript. Bulk loads, clears,
-/// other transcript writers and server swaps need no bookkeeping: the cell and both ends of
-/// the version interval must match before a reader can narrow its comparison to this id.
-#[derive(Default)]
-pub(crate) struct TranscriptEdits {
-    cell: u32,
-    from: u64,
-    to: u64,
-    session: String,
-    /// The first message the run's writes may have changed (`touched`): a streamed reply's
-    /// writes change only the message they name, so the messages above it hold.
-    low: usize,
-}
-
-impl TranscriptEdits {
-    fn get_mut<'a>(&mut self, map: &'a mut rune::Tracked<HashMap<String, Transcript>>, id: &str) -> Option<&'a mut Transcript> {
-        let cell = rune::Tracked::id(map);
-        let before = rune::Tracked::version(map);
-        let rows = &mut **map;
-        if self.cell != cell || self.to != before || self.session != id {
-            self.cell = cell;
-            self.from = before;
-            self.session.clear();
-            self.session.push_str(id);
-            self.low = usize::MAX;
-        }
-        self.to = before + 1;
-        rows.get_mut(id)
-    }
-
-    /// The write just made changed messages from `at` on, as far as anyone can tell.
-    fn touched(&mut self, at: usize) {
-        self.low = self.low.min(at);
-    }
-
-    pub(crate) fn only(&self, cell: u32, from: u64, to: u64) -> Option<&str> {
-        (cell == self.cell && self.from <= from && from < to && to == self.to).then_some(&self.session)
-    }
-
-    /// Session `session`'s first message that may have changed between versions `from` and `to`
-    /// of the transcripts (`cell`), when only this run of stream writes came between (past its
-    /// end when the run wrote another session); `None` when anything else wrote them.
-    pub(crate) fn changed_from(&self, cell: u32, from: u64, to: u64, session: &str) -> Option<usize> {
-        self.only(cell, from, to).map(|s| if s == session { self.low } else { usize::MAX })
-    }
-
-    pub(crate) fn from(&self) -> u64 {
-        self.from
-    }
-}
-
-/// The first message stream event `ty` (`d`) may have changed in transcript `t`, which held
-/// `len` messages before it. A step's own events (`Transcript::apply`: started, its text,
-/// reasoning, tools, retry, end) change only the step they name, found from the end as `apply`
-/// finds it; a prompt adds only itself; anything else (compaction, revert, notices) may have
-/// changed any message.
-fn touched_at(t: &Transcript, ty: &str, d: &serde_json::Value, len: usize) -> usize {
-    let step = ty.starts_with("session.tool.")
-        || matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.text.started" | "session.reasoning.started"
-            | "session.text.ended" | "session.reasoning.ended" | "session.step.started" | "session.step.first-token"
-            | "session.step.streamed" | "session.step.ended" | "session.step.failed" | "session.retry.scheduled");
-    if step && let Some(mid) = d["assistantMessageID"].as_str() {
-        return t.messages.iter().rposition(|m| m.id() == mid).map_or(0, |i| i.min(len));
-    }
-    if matches!(ty, "session.prompted" | "session.user.message") && t.messages.len() == len + 1 {
-        return len;
-    }
-    0
-}
-
-impl App {
-    /// Session `session`'s first message that may have changed since version `since` of its
-    /// family's transcripts, when only stream writes to it came between (`TranscriptEdits`).
-    pub(crate) fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
-        let (cell, now) = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
-        self.transcript_edits.changed_from(cell, since, now, session)
-    }
-
-    /// Version of `session`'s family in `self.transcripts`: unchanged across an uninterrupted
-    /// stream run on an unrelated session (`TranscriptEdits`), and jumping to the map's version
-    /// whenever anything else writes `self.transcripts`.
-    pub(crate) fn family_transcript_version(&self, session: &str) -> (u32, u64) {
-        let cell = rune::Tracked::id(&self.transcripts);
-        let now = rune::Tracked::version(&self.transcripts);
-        let root = self.root_of(session);
-        let v = match self.transcript_edits.only(cell, self.transcript_edits.from(), now) {
-            Some(edited) if self.root_of(edited) != root => self.transcript_edits.from(),
-            _ => now,
-        };
-        (cell, v)
-    }
-}
+pub(crate) use edits::TranscriptEdits;
 
 /// A stream message after `apply_shared`, for each window's `react`.
 pub enum Heard {
@@ -136,7 +47,11 @@ pub(crate) static TAIL_CHANGE: opencode_kernel::Slot<TailChange> = opencode_kern
 /// again only from whole text (`Transcript::apply_caught`, the catching-up barrier). Stored in
 /// `App::kernel.slots`.
 #[derive(Default)]
-pub(crate) struct StreamGaps(pub(crate) HashMap<String, HashSet<String>>);
+pub(crate) struct StreamGaps(
+    pub(crate) HashMap<String, HashSet<String>>,
+    /// Sessions with a new execution, prompt, or inbox delivery awaiting their next step's reload.
+    RefCell<HashSet<String>>,
+);
 
 pub(crate) static STREAM_GAPS: opencode_kernel::Slot<StreamGaps> = opencode_kernel::Slot::new();
 
@@ -201,6 +116,8 @@ pub struct Done {
     pub transcript: bool,
     pub renamed: bool,
     pub project: bool,
+    /// Session and descendant IDs removed by `session.deleted`.
+    pub deleted: Vec<String>,
 }
 
 /// A session-scoped live event that changes what the open timeline shows, its tail included: a
@@ -253,24 +170,41 @@ impl App {
 
     pub(crate) fn react_live(&mut self, e: &StreamEvent, tx: &mut Tx) -> bool {
         let ty = e.ty.as_str();
+        // Promote a pending start as soon as the server emits any event for its session ID
+        // (or roll it back quietly if the server deleted it).
+        if ty.starts_with("session.")
+            && let Some(id) = e.data["sessionID"].as_str()
+            && !id.is_empty()
+            && self.queue.starts.has(id)
+        {
+            if ty == "session.deleted" {
+                self.start_deleted(id, tx);
+            } else {
+                self.promote_start(id, None, tx);
+            }
+        }
         if !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Page)
             && let Some(id) = e.data["sessionID"].as_str()
             && self.showing_here(id)
         {
             // Opt Smooth timeline commits into motion when they open the queued-prompt tray, start
             // a new streamed text block (linear reveal mask), or update tool-call counts (rolling
-            // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise.
+            // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise. A Code
+            // Mode script's nested calls arrive as `session.tool.progress`, so its "Ran N
+            // commands" rolls only when progress animates too; a call that fails ends on
+            // `session.tool.failed` (`opencode_kit::model::transcript`, official `data.ts`).
             let smooth = session_view::TimelineHost::smooth_timeline(self);
             let item = &e.data["item"];
-            let queue_open = ty == "session.inbox.enqueued" && e.done.inbox && !e.done.transcript && item["type"] == "user" && item["delivery"] == "queue";
+            let queue_open = e.done.inbox && !e.done.transcript && ((ty == "session.inbox.enqueued" && item["type"] == "user" && item["delivery"] == "queue") || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == "queue"));
+            let steer_open = e.done.inbox && !e.done.transcript && ((ty == "session.inbox.enqueued" && item["type"] == "user" && item["delivery"] == "steer") || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == "steer"));
             let animate = smooth
                 && (queue_open
+                    || steer_open
                     || e.done.queued_delivery
                     // A delivered steer's Pending fades as its prompt lands.
                     || e.done.steer_delivery
-                    || (ty == "session.text.delta" && e.done.transcript && self.opens_text_block(id, &e.data))
                     || (e.done.transcript
-                        && matches!(ty, "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
+                        && matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.reasoning.started" | "session.reasoning.ended" | "session.tool.input.started" | "session.tool.called" | "session.tool.progress" | "session.tool.success" | "session.tool.failed")));
             if animate {
                 tx.animated();
             }
@@ -281,10 +215,14 @@ impl App {
                 tx.unclipped_flights();
             }
             // A queued delivery launches out of the tray into its new bubble while the tray
-            // collapses smoothly in lockstep with the timeline.
-            let from = if smooth && e.done.queued_delivery {
+            // collapses smoothly in lockstep with the timeline (only when pinned at the tail so a
+            // scrolled-up timeline never flies a bubble downward over the composer).
+            let at_end = e.data["sessionID"].as_str().is_some_and(|sid| self.timeline_fx.ends.at_end(sid));
+            let from = if smooth && e.done.queued_delivery && at_end {
                 if let Some(qid) = e.data["inboxID"].as_str() {
-                    tx.launch(format!("queued-{qid}"), format!("u-{qid}/bubble"));
+                    tx.motion(opencode_ui::roll::SLIDE);
+                    let gate = session_view::TimelineHost::working_state(self).fades.launch(qid);
+                    tx.launch_gated(format!("queued-{qid}"), format!("u-{qid}/bubble"), gate);
                 }
                 e.data["inboxID"].as_str().map(|id| format!("u-{id}"))
             } else {
@@ -297,7 +235,7 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
-        self.react(e)
+        self.react_with(e, Some(tx))
     }
 
     fn showing_here(&self, sid: &str) -> bool {
@@ -319,6 +257,9 @@ impl App {
     }
 
     pub(crate) fn finish_tail_change(&mut self, tx: &mut Tx) {
+        if matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::None) {
+            return;
+        }
         let TailChange::Live { route, from } = std::mem::take(self.kernel.slots.get_mut(&TAIL_CHANGE)) else { return };
         let Route::Session { id, .. } = &route else { return };
         // Only a step the drop left open is a gap: `UNSEEN` alone marks none yet.
@@ -353,30 +294,35 @@ impl App {
         }
         done.selected = self.apply_selected(ty, data, &sid);
         done.info = done.selected.is_some() | self.apply_created(ty, data, &sid, now) | self.apply_archive(ty, data, &sid);
+        if ty == "session.deleted" && !sid.is_empty() {
+            let (removed, deleted) = self.apply_deleted(&sid);
+            (done.info, done.deleted) = (done.info | removed, deleted);
+        }
         if ty == "session.usage.updated" {
             done.info |= self.usage_updated(&sid, data["cost"].as_f64());
         }
-        let len = self.transcripts.get(&sid).map_or(0, |t| t.messages.len());
-        if let Some(t) = self.transcript_edits.get_mut(&mut self.transcripts, &sid) {
-            let (changed, reread) = if self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(&sid) {
-                let gaps = self.kernel.slots.get_mut(&STREAM_GAPS);
-                let Some(gapped) = gaps.0.get_mut(&sid) else { unreachable!("checked contains_key") };
-                let res = t.apply_caught(ty, data, now, gapped);
-                if gapped.is_empty() {
-                    gaps.0.remove(&sid);
+        if Transcript::may_apply(ty) {
+            let has_gap = self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(&sid);
+            let gaps_slot = &mut self.kernel.slots;
+            if let Some((applied, reread)) = self.transcript_edits.edit(&mut self.transcripts, &sid, |t| {
+                let (dirty, reread) = if has_gap {
+                    let gaps = gaps_slot.get_mut(&STREAM_GAPS);
+                    let Some(gapped) = gaps.0.get_mut(&sid) else { unreachable!("checked contains_key") };
+                    let res = t.apply_caught_from(ty, data, now, gapped);
+                    if gapped.is_empty() {
+                        gaps.0.remove(&sid);
+                    }
+                    res
+                } else {
+                    (t.apply_from(ty, data, now), false)
+                };
+                (dirty, (dirty.is_some(), reread))
+            }) {
+                done.transcript = applied;
+                if reread {
+                    self.reload_session(&sid);
                 }
-                res
-            } else {
-                (t.apply(ty, data, now), false)
-            };
-            done.transcript = changed;
-            if reread {
-                self.reload_session(&sid);
             }
-        }
-        if done.transcript {
-            let at = self.transcripts.get(&sid).map_or(0, |t| touched_at(t, ty, data, len));
-            self.transcript_edits.touched(at);
         }
         // A user's message can reach the transcript before the separate inbox delivery.
         // Once the echo landed, the steer is that row, not another copy below Working.
@@ -423,6 +369,13 @@ impl App {
             }
             self.sort_projects();
             done.project = true;
+        }
+        if matches!(ty, "project.removed" | "project.deleted" | "worktree.removed")
+            && let Some(dir) = data["directory"].as_str().or_else(|| data["worktree"].as_str()).or_else(|| data["path"].as_str()).map(str::to_owned).or_else(|| {
+                data["projectID"].as_str().or_else(|| data["id"].as_str()).and_then(|pid| self.projects.iter().find(|p| p.id == pid).map(|p| p.directory.clone()))
+            })
+        {
+            crate::plugin_host::workspace_removed(&crate::plugin_host::services::session::server_id(crate::servers::runtime::active(self)), &dir);
         }
         done
     }
@@ -526,6 +479,10 @@ impl App {
     /// An event the server's copy took, in this window: what it shows and does. True when its
     /// view changed.
     pub(crate) fn react(&mut self, e: &StreamEvent) -> bool {
+        self.react_with(e, None)
+    }
+
+    fn react_with(&mut self, e: &StreamEvent, tx: Option<&mut Tx>) -> bool {
         let (ty, data, done) = (e.ty.as_str(), &e.data, &e.done);
         let sid = data["sessionID"].as_str().unwrap_or("").to_owned();
         if matches!(*self.source, Source::Fixture) { self.fixture_run.served.record(ty, data); }
@@ -533,9 +490,7 @@ impl App {
         let mut changed = self.note_agent(ty, data, &sid);
         changed |= done.status | self.status_landed(ty, data);
         changed |= self.note_review_event(ty, data);
-        if ty == "filesystem.changed" {
-            crate::files::watch::changed(self, data);
-        }
+        crate::files::watch::on_event(self, ty, data, &sid);
         if ty.starts_with("pty.") || ty.starts_with("persistent-pty.") {
             changed |= self.apply_pty_event(ty, data);
         }
@@ -560,8 +515,11 @@ impl App {
         }
         changed |= done.info;
         // What the tab saved of its session (its folder) follows the move.
-        if ty == "session.moved" && done.info { self.note_tab_titles(); }
-        if matches!(ty, "session.archived" | "session.unarchived") { self.session_search.invalidate(); }
+        if ty == "session.moved" && done.info { self.note_tab_titles(); self.ensure_session_worktrees(&sid, true); }
+        if matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") { self.session_search.invalidate(); }
+        if matches!(ty, "session.deleted" | "session.archived" | "session.unarchived" | "session.created" | "session.renamed" | "session.moved") {
+            changed |= self.sync_home_project_sessions_event(&crate::servers::runtime::active(self).clone(), ty, data, &done.deleted);
+        }
         if ty == "session.text.delta" && self.shows_transcript(&sid) {
             crate::telemetry::streamed(&self.window.id, &sid, data);
         }
@@ -572,12 +530,42 @@ impl App {
             changed |= crate::free_limit::on_step_failed(self, data);
             if matches!(&*self.route, Route::Session { id, .. } if id == &sid) {
                 changed |= crate::connect::on_step_failed(self, data);
+                changed |= crate::rewind::take_back::recall_on_limit(self, &sid, data);
             }
         }
         if ty.starts_with("session.") && !sid.is_empty() {
-            // A step started in the open session may follow a prompt we haven't seen.
-            if ty == "session.step.started" && self.route == Route::here(sid.clone()) {
-                self.reload_session(&sid);
+            let reloads = &self.kernel.slots.untracked(&STREAM_GAPS).1;
+            if matches!(ty, "session.execution.started" | "session.inbox.delivered" | "session.prompted" | "session.user.message")
+                && (self.showing_here(&sid) || self.transcripts.contains_key(&sid))
+            {
+                let mut set = reloads.borrow_mut();
+                if set.len() >= 64 {
+                    set.retain(|id| self.transcripts.contains_key(id));
+                }
+                set.insert(sid.clone());
+            } else if ty == "session.deleted" {
+                let mut set = reloads.borrow_mut();
+                set.remove(&sid);
+                for del in &done.deleted {
+                    set.remove(del);
+                }
+            } else if matches!(ty, "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted")
+                && !(ty == "session.execution.interrupted" && data["reason"] == "shutdown")
+            {
+                reloads.borrow_mut().remove(&sid);
+            } else if ty == "session.step.started" && self.showing_here(&sid) {
+                // Re-read only on the first step after a new execution, prompt, or inbox delivery,
+                // or when not yet synced/running or recovering from a stream gap — avoiding full
+                // newest-page reload storms on every live tool step of a long turn.
+                let prompted = reloads.borrow_mut().remove(&sid);
+                if prompted
+                    || !self.running.contains(&sid)
+                    || !self.transcripts.contains_key(&sid)
+                    || !self.pages.sync.live(&sid)
+                    || self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(&sid)
+                {
+                    self.reload_session(&sid);
+                }
             }
         }
         if ty == "worktree.updated" && let Some(project) = data["projectID"].as_str() {
@@ -604,54 +592,16 @@ impl App {
             let active_server = crate::servers::runtime::active(self).clone();
             crate::surfaces::browser::rpc::on_session_lifecycle(self, &active_server, ty, &sid);
         }
-        if let Some(list) = match ty {
-            "provider.updated" => Some(crate::connect::PickerList::Providers),
-            "model.updated" => Some(crate::connect::PickerList::Models),
-            "config.updated" => Some(crate::connect::PickerList::Config),
-            _ => None,
-        } {
-            // Only react to global updates or updates for the active/default location, and
-            // coalesce bursts per single resource (`packages/app/src/runtime/server/sync.tsx:163`,
-            // `packages/client/src/solid/data.ts:346-356,1460-1528`).
-            let loc = data["eventLocation"]["directory"].as_str();
-            let active_dir = match &*self.route {
-                Route::Session { id, .. } => self.session(id).map(|i| i.directory.as_str()),
-                Route::Draft(_) => Some(self.draft_dir()),
-                Route::Home | Route::Automations => None,
-            };
-            if loc.is_none() || loc == crate::start_location::server_directory(self) || loc == active_dir {
-                let now = *self.clock;
-                crate::connect::picker_reads::schedule(self, list, now);
-            }
+        #[cfg(not(target_arch = "wasm32"))]
+        if ty == "location.shutdown"
+            && let Some(dir) = data["eventLocation"]["directory"].as_str().filter(|d| !d.is_empty())
+        {
+            let active_server = crate::servers::runtime::active(self).clone();
+            crate::surfaces::browser::rpc::on_location_shutdown(self, &active_server, dir);
         }
-        if ty == "command.updated" {
-            // Refresh composer slash commands on both location-scoped and locationless deferred
-            // plugin registrations (`packages/client/src/solid/data.ts:1522-1540`, `opencode#66813`).
-            let loc = data["eventLocation"]["directory"].as_str();
-            self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.invalidate(loc);
-            changed = true;
-        }
-        if ty == "skill.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(loc);
-            crate::settings::pages::extensions::on_skill_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, loc);
-            changed = true;
-        }
-        if ty == "agent.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            let now = *self.clock;
-            let server_dir = crate::start_location::server_directory(self).map(str::to_owned);
-            if crate::connect::picker_reads::on_agent_updated(self, loc, server_dir.as_deref(), now) {
-                changed = true;
-            }
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(loc);
-        }
-        if ty == "config.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            crate::settings::pages::extensions::on_config_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, loc);
-        }
+        changed |= self.invalidate_catalogs_on_event(ty, data, tx);
+        changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
+        if done.project { self.list_unlisted_worktrees(); }
         if done.project || done.renamed {
             self.session_search.invalidate();
             changed = true;
@@ -743,15 +693,15 @@ impl App {
         true
     }
 
-    /// Archives and metadata changed from other clients.
+    /// Archives and metadata changed from other clients (`inbox-archive.ts`, `opencode#67546`).
     fn apply_archive(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         if !matches!(ty, "session.archived" | "session.unarchived" | "session.metadata.updated") {
             return false;
         }
-        if ty == "session.unarchived" && self.session(sid).is_none() {
-            // Archived before this window read its sessions: it comes back from the inbox's archived list.
+        if ty == "session.unarchived" {
             self.unarchive_session_locally(sid);
-            return self.session(sid).is_some();
+            if self.session(sid).is_none() { self.fetch_info(sid); return false; }
+            return true;
         }
         let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else { return false };
         match ty {
@@ -760,7 +710,6 @@ impl App {
                 let info = i.clone();
                 self.inbox_file(info);
             }
-            "session.unarchived" => i.archived = None,
             "session.metadata.updated" => i.metadata = data["metadata"].clone(),
             _ => return false,
         }

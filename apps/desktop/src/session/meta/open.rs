@@ -18,7 +18,11 @@ impl App {
             let _ = self.pinned_local_root(&dir);
         }
         if self.opening.as_ref().is_some_and(|o| o.id == id) { return; }
-        let held = self.pages.has_pool() && self.route != Route::here(id.to_owned());
+        // A warm transcript is already readable. An evicted thumbnail must not hold the
+        // previous tab on screen while its pixels decode again. Like Desktop's
+        // `session/timeline/sync-machine.ts`, only the initial sync needs a loading state.
+        let held = self.pages.has_pool() && !self.transcripts.contains_key(id)
+            && self.route != Route::here(id.to_owned()) && !self.queue.starts.has(id);
         if self.route != Route::here(id.to_owned()) { crate::telemetry::open_begin(id, held); }
         if held {
             self.begin_open(id, tx);
@@ -52,12 +56,12 @@ impl App {
     /// (`packages/app/src/shell/titlebar/route-machine.ts:136`, `opencode#66496`).
     pub(crate) fn ensure_routed_session_tab(&mut self) {
         let Route::Session { id, server } = (*self.route).clone() else { return };
-        let root = crate::servers::runtime::with_server(self, &server, |s| s.root_of(&id).to_owned())
+        let root = crate::servers::runtime::with_server_no_snap(self, &server, |s| s.root_of(&id).to_owned())
             .unwrap_or_else(|| id.clone());
         if self.tabs.iter().any(|t| t.is(&server, &root) && !t.is_draft()) {
             return;
         }
-        let (title, directory) = crate::servers::runtime::with_server(self, &server, |s| {
+        let (title, directory) = crate::servers::runtime::with_server_no_snap(self, &server, |s| {
             s.session(&root)
                 .or_else(|| s.inbox_archived().iter().find(|a| a.id == root))
                 .map(|i| (i.title.clone(), i.directory.clone()))
@@ -79,7 +83,9 @@ impl App {
         self.close_message_menu();
         self.close_fork_dialog(false);
         crate::subagents::shells::set_open(self, false);
-        *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+        if *self.kernel.slots.untracked(&crate::todos::TODO_OPEN) {
+            *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+        }
         if self.route != Route::here(id.to_owned()) {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
             self.timeline_fx.ends.reopen(id);
@@ -92,20 +98,26 @@ impl App {
         crate::session_state::opened(self, id, tx);
         // Its own draft is in the composer on the first frame.
         let _ = self.show_draft();
-        let root = self.root_of(id).to_owned();
+        // Use `page_tab::root_of` so a restored subagent route keeps its held root tab before its
+        // `SessionInfo` lands from `Request::Lookup`, rather than spawning a tab for the child id.
+        let root = crate::launch::saved::page_tab::root_of(self, id).to_owned();
         // As in Desktop, you can type straight away, handing focus on from whatever control held it
         // when the session opened (including a titlebar button or side panel via a tab shortcut,
         // `session/composer/focus.tsx` #64418/#64504). A subagent's page waits for a click into its
         // composer, so its keys (E in the inbox, Esc) stay with the page, and a story's keys stay
         // with the storybook.
         if !crate::auto_focus_composer(tx) {
-            self.composer.focused = false;
+            if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
         } else if root == id && self.fixture_run.stage.is_none() && !self.dock_shown() {
-            self.search.focused = false;
-            self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
-            self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            if rune::Tracked::untracked(&self.search).focused { self.search.focused = false; }
+            if self.kernel.slots.untracked(&crate::find::FIND).input.focused {
+                self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+            }
+            if self.kernel.slots.untracked(&crate::panels::SIDE).focus.is_focused() {
+                self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            }
             crate::plugin_host::blur_fields(self);
-            self.composer.focused = true;
+            if !rune::Tracked::untracked(&self.composer).focused { self.composer.focused = true; }
             tx.focus("prompt", tx.focus_visible());
         }
         // Reading it, and reporting it read, waits for a focused window (`session_viewed::poll`).
@@ -138,6 +150,7 @@ impl App {
                     crate::subagents::shells::list(self, &dir);
                     self.prefetch_review_vcs(&dir);
                 }
+                self.ensure_session_worktrees(id, false);
                 crate::subagents::jobs::list(self, id);
             }
             Source::Live { .. } => {}
@@ -150,6 +163,8 @@ impl App {
     /// once for all its windows (`App::apply_shared`).
     pub(crate) fn resync_shared(&mut self) {
         self.refresh_recent();
+        crate::inbox_model::reset_archived(self);
+        self.forget_refreshed_worktrees();
         crate::reconnect::request_active(self, true);
         let Source::Live { requests: Some(r), .. } = &*self.source else { return };
         r.send(Request::Sessions).ok();
@@ -158,16 +173,23 @@ impl App {
         // Requests asked while the stream was down never arrive as events: read again what shows
         // them, as Desktop's store invalidates its syncs on a disconnect.
         self.forget_request_reads();
-        let mut asked: Vec<String> = self
+        let mut asked: Vec<(String, Option<String>)> = self
             .pending
             .iter()
-            .map(|p| p.session().to_owned())
-            .chain(self.requests.iter().map(|(s, _)| s.clone()))
+            .map(|p| {
+                let dir = (p.session() == "global").then(|| p.directory().map(str::to_owned)).flatten();
+                (p.session().to_owned(), dir)
+            })
+            .chain(self.requests.iter().filter(|(s, _)| s != "global").map(|(s, _)| (s.clone(), None)))
             .collect();
         asked.sort();
         asked.dedup();
-        for id in asked {
-            self.read_requests(&id);
+        for (id, dir) in asked {
+            if id == "global" {
+                self.read_global_forms(dir.as_deref());
+            } else {
+                self.read_requests(&id);
+            }
         }
     }
 
@@ -180,11 +202,15 @@ impl App {
         if let Some(dir) = dir {
             crate::subagents::shells::list(self, &dir);
         }
-        if let Route::Session { id, .. } = (*self.route).clone() {
+        if let Route::Session { id, .. } = (*self.route).clone()
+            && !self.queue.starts.has(&id)
+        {
             crate::subagents::jobs::list(self, &id);
         }
         let Source::Live { requests: Some(r), .. } = &*self.source else { return };
-        if let Route::Session { id, .. } = (*self.route).clone() {
+        if let Route::Session { id, .. } = (*self.route).clone()
+            && !self.queue.starts.has(&id)
+        {
             r.send(Request::Inbox(id.clone())).ok();
             self.list_children(&id);
             self.read_open_requests(&id);

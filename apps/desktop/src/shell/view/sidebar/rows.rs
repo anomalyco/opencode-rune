@@ -3,8 +3,10 @@
 //! `sidebar-customized.tsx:543-644`), a section's title and the small ghost buttons.
 
 use super::*;
+use crate::popup::{self, Item, Menu, MenuButton as _};
 use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
+use session_view::style::{DOT, Dot, status_dot};
 
 /// A collapsible section's title (`text-[12px] font-medium`) and a group's (`text-[13px]`, 440).
 const SECTION: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0);
@@ -31,26 +33,29 @@ pub(super) struct SessionRow<'a> {
 }
 
 /// `ProjectSessionRow`: 28 tall, 32 in (14 more per step), its title in the text colour while
-/// current and faint otherwise, a ring while it works or a dot while unread; its menu on a
-/// right-click. A press opens it.
+/// current and faint otherwise, a ring while it works or a status dot while unread or failed;
+/// its menu on a right-click. A press opens it.
 pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     let id = r.session.id.clone();
     let mark = match s.tab_status(&id) {
         Some(crate::TabStatus::Busy) => Some(activity_ring(p).key("ring")),
         _ if crate::session_menu::preferences::muted(r.server, &id) => Some(super::pins::muted_mark(p)),
-        Some(crate::TabStatus::Unread | crate::TabStatus::Failed) if !r.active => Some(el().key("unread").size(6.0, 6.0).radius(3.0).fill(p.text)),
+        Some(crate::TabStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
+        Some(crate::TabStatus::Unread) if !r.active => Some(status_dot(p, Dot::Unread, DOT)),
+        Some(crate::TabStatus::Failed) if !r.active => Some(status_dot(p, Dot::Failed, DOT)),
         _ => None,
     };
     let start = 32.0 + 14.0 * r.depth as f32;
+    let title = crate::tabs::tab_title(&r.session.title);
     let open = id.clone();
     let mut row = row()
         .key(key)
         .role("button")
-        .label(r.session.title.clone())
+        .label(title.clone())
         .w_full()
         .h(28.0)
         .pl(start)
-        .pr(4.0)
+        .pr(if mark.is_some() { 4.0 } else { 8.0 })
         .gap(8.0)
         .center_y()
         .radius(6.0)
@@ -59,11 +64,13 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.open(&open, tx));
     // Rename from its menu opens the Rename dialog (`project-session-row.tsx:185-197`).
     let target = Target::on(r.server, &id, Spot::Row);
-    row = row.child(text(r.session.title.clone()).key("title").font(UI_MED).color(if r.active { p.text } else { p.faint }).grow(1.0).shrink().truncate().dir(rune::Direction::Auto));
+    row = row.child(text(title).key("title").font(UI_MED).color(if r.active { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
     if let Some(label) = r.label {
         row = row.child(text(label).key("server").font(LABEL).color(p.faint).shrink().truncate());
     }
-    row = row.child(el().key("status").size(20.0, 20.0).center().children(mark));
+    if let Some(m) = mark {
+        row = row.child(el().key("status").size(20.0, 20.0).center().child(m));
+    }
     if r.open_tab {
         row = row.child(el().key("open-tab").label(t!("sidebar.organize.openTab")).pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(el().size(4.0, 4.0).radius(2.0).fill(p.icon_faint)));
     } else if let Some(proj) = r.project {
@@ -86,7 +93,7 @@ pub(super) enum Lead<'a> {
 /// The label toggles the group; at its end a collapsed group counts its open tabs, and a
 /// project's pencil (shown on hover, over the count) starts a session there.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn group_header(s: &App, p: &Pal, key: &str, label: String, lead: Lead, section: bool, first: bool, collapsed: bool, open: usize, new_session: Option<(String, opencode_kit::servers::ServerKey)>) -> El {
+pub(super) fn group_header(s: &App, p: &Pal, key: &str, label: String, lead: Lead, section: bool, first: bool, collapsed: bool, open: usize, new_session: Option<(String, opencode_kit::servers::ServerKey)>, project_menu: Option<(String, opencode_kit::servers::ServerKey)>) -> El {
     let toggle_key = key.to_owned();
     let glyph = match lead {
         Lead::Project(proj) => crate::icons::badge(s, p, Some(proj), &proj.name),
@@ -116,10 +123,31 @@ pub(super) fn group_header(s: &App, p: &Pal, key: &str, label: String, lead: Lea
         })
         .child(el().size(16.0, 16.0).center().child(glyph))
         .child(text(label).font(font).color(ink).group_color(hover_ink).grow(1.0).shrink().truncate().dir(rune::Direction::Auto));
+    let menu_anchor = format!("{key}-menu");
+    let menu_open = project_menu.is_some() && s.popup.open_at(&menu_anchor);
+    let opts_btn = project_menu.map(|(pid, server)| {
+        let anchor = menu_anchor.clone();
+        let b = super::super::home::projects::icon_button(p, &anchor, t!("common.moreOptions"), &ic::OUTLINE_DOTS, menu_open)
+            .menu_button(anchor.clone(), move |s: &mut App, tx: &mut Tx| {
+                let menu = Menu::new(t!("common.moreOptions"))
+                    .align(rune::Align::End)
+                    .gap(4.0)
+                    .item(Item::new("edit", t!("dialog.project.edit.title")))
+                    .separator()
+                    .item(Item::new("close", t!("common.close")));
+                let (srv, id) = (server.clone(), pid.clone());
+                popup::open_drawn(s, menu, anchor.clone(), tx, move |s: &mut App, picked, tx| match picked {
+                    Some("edit") => s.open_project_settings(&srv, &id, tx),
+                    Some("close") => s.close_project(&srv, &id, tx),
+                    _ => {}
+                });
+            });
+        if menu_open { b } else { b.group_opacity(0.0, 1.0) }
+    });
     let mut end = el().key("end").size(20.0, 20.0).center();
     if collapsed && open > 0 {
         let count = text(open.to_string()).key("count").font(LABEL).color(p.faint);
-        end = end.child(if new_session.is_some() { count.group_opacity(1.0, 0.0) } else { count });
+        end = end.child(if new_session.is_some() { if menu_open { count.opacity(0.0) } else { count.group_opacity(1.0, 0.0) } } else { count });
     }
     if let Some((dir, server)) = new_session {
         let b = super::super::home::projects::icon_button(p, &format!("{key}-new"), t!("command.session.new"), &ic::EDIT, false)
@@ -130,11 +158,22 @@ pub(super) fn group_header(s: &App, p: &Pal, key: &str, label: String, lead: Lea
                 }
                 s.new_session_in(&dir, tx)
             });
-        end = end.child(b.group_opacity(0.0, 1.0));
+        end = end.child(if menu_open { b } else { b.group_opacity(0.0, 1.0) });
     }
-    let r = row().key(format!("head-{key}")).w_full().pr(4.0).center_y().radius(6.0).hover_group().child(button).child(end);
+    let r = row()
+        .key(format!("head-{key}"))
+        .w_full()
+        .pr(4.0)
+        .center_y()
+        .radius(6.0)
+        .hover_group()
+        .child(button)
+        .children(opts_btn)
+        .child(end);
     if section {
         r.h(24.0).mt(if first { 0.0 } else { 8.0 })
+    } else if menu_open {
+        r.h(28.0).fill(p.hover).hover(p.hover)
     } else {
         r.h(28.0).hover(p.hover)
     }
@@ -160,4 +199,185 @@ pub(super) fn ghost_button(p: &Pal, key: &str, label: &str, small: bool) -> El {
         .press(p.pressed)
         .child(text(label.to_owned()).font(BUTTON).color(p.muted));
     if small { b.ml(23.0).self_start().h(24.0) } else { b.w_full().h(28.0) }
+}
+
+/// Single-line and two-line heights plus vertical gap for virtualized Recent / Consolidated rows.
+pub(super) const RECENT_ROW_H: f32 = 28.0;
+pub(super) const RECENT_TWO_LINE_H: f32 = 45.0;
+pub(super) const RECENT_ROW_GAP: f32 = 3.0;
+
+/// One row of a virtualized Recent or Consolidated List section.
+pub(super) enum RecentLine<H> {
+    Header { key: String, data: H },
+    Session { id: String, pos: usize, size: usize, shortcut: Option<usize> },
+    More,
+}
+
+impl<H> RecentLine<H> {
+    pub(super) fn key(&self) -> String {
+        match self {
+            RecentLine::Header { key, .. } => format!("rg-head-{key}"),
+            RecentLine::Session { id, .. } => format!("rg-row-{id}"),
+            RecentLine::More => "rg-more".to_owned(),
+        }
+    }
+}
+
+pub(super) fn recent_space_above<H>(lines: &[RecentLine<H>], i: usize) -> f32 {
+    let Some(prev) = i.checked_sub(1).map(|j| &lines[j]) else { return 0.0 };
+    match (prev, &lines[i]) {
+        (_, RecentLine::Header { .. } | RecentLine::More) => 10.0,
+        (RecentLine::Header { .. }, RecentLine::Session { .. }) => 8.0,
+        (RecentLine::Session { .. }, RecentLine::Session { .. }) => RECENT_ROW_GAP,
+        (RecentLine::More, _) => 0.0,
+    }
+}
+
+pub(super) fn recent_lines_version<H>(lines: &[RecentLine<H>]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    lines.len().hash(&mut h);
+    for line in lines {
+        match line {
+            RecentLine::Header { key, .. } => {
+                0u8.hash(&mut h);
+                key.hash(&mut h);
+            }
+            RecentLine::Session { id, .. } => {
+                1u8.hash(&mut h);
+                id.hash(&mut h);
+            }
+            RecentLine::More => 2u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// Inputs for [`recent_tab_row`]: one virtualized session row in Recent or Consolidated List.
+pub(super) struct RecentTabRow<'a> {
+    pub info: &'a SessionInfo,
+    pub pos: usize,
+    pub size: usize,
+    pub shortcut: Option<usize>,
+    pub active: bool,
+    pub marked: bool,
+    pub muted: bool,
+    pub raw_mark: Option<rune_kit::shell::TabItemStatus>,
+    pub mark: Option<rune_kit::shell::TabItemStatus>,
+    pub subtitle: Option<String>,
+    pub editor: Option<El>,
+    pub dragging: bool,
+    pub hide_avatar: bool,
+    pub show_hints: bool,
+}
+
+/// One virtualized Recent / Consolidated List session row, matching vertical `TabStrip`
+/// (`tab_strip/tab.rs`: 28 pt single-line, 45 pt with metadata subtitle, `px(8)`, 16 pt avatar,
+/// fading title, and 20 pt trailing status/muted slot).
+pub(super) fn recent_tab_row(
+    s: &App,
+    p: &Pal,
+    row_data: RecentTabRow<'_>,
+    on_menu: impl Fn(&mut App, rune::PointerPress, &mut Tx) + 'static,
+) -> El {
+    use rune_kit::shell::TabItemStatus;
+    let id = &row_data.info.id;
+    let title = crate::tabs::tab_title(&row_data.info.title);
+    let editing = row_data.editor.is_some();
+    let two_line = row_data.subtitle.is_some();
+    let h = if two_line { RECENT_TWO_LINE_H } else { RECENT_ROW_H };
+    let avatar = if row_data.hide_avatar && !(row_data.show_hints && row_data.shortcut.is_some()) {
+        el().size(16.0, 16.0)
+    } else {
+        crate::icons::tab_badge(s, p, s.project_for_session(row_data.info), &row_data.info.title, row_data.shortcut, row_data.show_hints)
+    };
+    let lead = row().key("avatar").size(16.0, 16.0).center().a11y_hidden().child(avatar);
+    let font = TextStyle { weight: UI_MED.weight, tracking: 0.0, ..UI };
+    let ink = if row_data.active || editing { p.text } else { p.faint };
+    let title_el = match row_data.editor {
+        Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).mr(4.0).child(field),
+        None if row_data.mark.is_some() => row()
+            .key("title")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .py(2.0)
+            .mt(-2.0)
+            .mb(-2.0)
+            .mr(24.0)
+            .dir(rune::Direction::Auto)
+            .clip_fade_linear(0.0, 0.0, 16.0, 0.0)
+            .child(text(title.clone()).key("label").font(font).color(ink).grow(1.0).shrink().truncate_fade_width(0.0).a11y_hidden()),
+        None => row()
+            .key("title")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(text(title.clone()).key("label").font(font).color(ink).grow(1.0).shrink().dir(rune::Direction::Auto).truncate_fade_width(16.0 / font.size).a11y_hidden()),
+    };
+    let mut r = row()
+        .key(format!("t-{id}"))
+        .label(title)
+        .focusable(!editing)
+        .focus_selected(row_data.active)
+        .position_in_set(row_data.pos, row_data.size)
+        .w_full()
+        .h(h)
+        .px(8.0)
+        .gap(if two_line { 6.0 } else { 8.0 })
+        .center_y()
+        .radius(6.0)
+        .focus_inset(p)
+        .hover_group_focus()
+        .hover_motion(INSTANT, INSTANT)
+        .fill(if row_data.active || editing { p.pressed } else if row_data.marked { p.hover } else { Color::TRANSPARENT });
+    if !row_data.active && !editing && !row_data.marked {
+        r = r.hover(p.hover);
+    }
+    if let Some(sub) = row_data.subtitle {
+        let sub_el = text(sub).key("subtitle").font(UI).color(p.muted).truncate_fade_width(16.0 / UI.size).a11y_hidden();
+        let line1 = row().key("line1").w_full().gap(6.0).center_y().child(lead).child(title_el);
+        let line2 = row().key("line2").w_full().pl(22.0).pr(if row_data.mark.is_some() { 24.0 } else { 0.0 }).child(sub_el);
+        r = r.child(col().key("lines").grow(1.0).shrink().min_w(0.0).child(line1).child(line2));
+    } else {
+        r = r.child(lead).child(title_el);
+    }
+    if !editing && let Some(st) = row_data.mark {
+        let glyph = super::sections::status_mark(p, st);
+        r = r.child(row().key("status").pin(None, Some((h - 20.0) * 0.5), Some(4.0), None).size(20.0, 20.0).center().a11y_hidden().child(glyph));
+    }
+    if !editing {
+        let (open_id, hover_id) = (id.clone(), id.clone());
+        r = r
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                s.open(&open_id, tx);
+                tx.scroll_into_view_in("recent-scroll", format!("rg-row-{open_id}"));
+            })
+            .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+                tx.live_only();
+                if inside {
+                    s.prefetch_session(&hover_id);
+                }
+            })
+            .non_closable_tab::<App>()
+            .on_secondary_press(on_menu);
+    }
+    r = if row_data.muted {
+        super::pins::marked_slot(r, super::pins::muted_mark(p), row_data.raw_mark)
+    } else {
+        let words = crate::view::tab_strip::tab_words();
+        match row_data.mark {
+            Some(TabItemStatus::Busy) => r.description_static(words.busy),
+            Some(TabItemStatus::Attention) => r.description_static(words.attention),
+            Some(TabItemStatus::Unread) => r.description_static(words.unread),
+            Some(TabItemStatus::Failed) => r.description_static(words.failed),
+            None => r.description_static(""),
+        }
+    };
+    let renaming = editing || crate::view::tab_strip::is_renaming_tab(s, crate::servers::runtime::active(s), id, false);
+    if row_data.show_hints && row_data.shortcut.is_none() && !renaming && !row_data.dragging {
+        r = r.layer_opacity(0.38);
+    }
+    // After the handlers, which would make it a button.
+    r.role("tab")
 }

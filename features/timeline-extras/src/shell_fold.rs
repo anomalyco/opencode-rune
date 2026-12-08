@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use opencode_kit::model::{Assistant, Message, Part, ToolStatus, Transcript};
+use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus, Transcript};
 use serde_json::json;
 
 /// What the shell printed, so pressed open it shows a console as in Kit's capture (t1484).
@@ -21,17 +21,16 @@ pub fn messages() -> Vec<Message> {
             name: "shell".into(),
             title: "git log --oneline -5".into(),
             status: ToolStatus::Completed,
-            input: json!({ "command": "git log --oneline -5" }),
             files: vec![],
-            metadata: json!({ "output": LOG }),
+            payload: ToolPayload::new("shell", json!({ "command": "git log --oneline -5" }), json!({ "output": LOG })),
         },
         Part::Text { text: format!("I'm building three things for you to run in your terminal.\n\n{answer}") },
     ];
     let thinking = vec![Part::Reasoning { text: "Waiting on the builds".into(), started: 0, completed: None }];
     vec![
         Message::User { id: "msg_zzshellfold0".into(), text: "Build me some programs to look at".into() },
-        Message::Assistant(Assistant { id: "msg_zzshellfold1".into(), completed: Some(1), parts, ..Default::default() }),
-        Message::Assistant(Assistant { id: "msg_zzshellfold2".into(), parts: thinking, ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_zzshellfold1".into(), completed: Some(1), parts: parts.into(), ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_zzshellfold2".into(), parts: thinking.into(), ..Default::default() }),
     ]
 }
 
