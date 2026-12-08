@@ -578,6 +578,26 @@ fn open_workspace_file_in_viewer(
     force_source: bool,
     tx: &mut Tx,
 ) {
+    // Snapshot existing concrete `file:` tabs (including restored-on-launch preview tabs) before
+    // `open_side_tab` can overwrite the preview slot, so `prune_closed_tabs` only reclaims files
+    // opened as `file:` tabs and never evicts third-party `Workspace.OpenDocument` handles.
+    let prior_tabs: Vec<String> = host
+        .session_open_file_tabs(sid)
+        .0
+        .iter()
+        .filter_map(|id| crate::data::file_tab_path(id))
+        .collect();
+    {
+        let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
+        ws.tab_opened.extend(prior_tabs);
+        ws.tab_opened.insert(path.to_owned());
+        // Apply forced source mode *before* `ensure_file_loaded` so `start_read` sees
+        // `is_forced_source()` and skips eager 2x SVG rasterization.
+        if force_source {
+            ws.close_preview(path);
+            ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
+        }
+    }
     ensure_file_loaded(host, sid, path);
     // A file outside the session's folder (`links::open_outside_file`), and a skill's virtual
     // file, is not in its tree and is not watched.
@@ -586,10 +606,6 @@ fn open_workspace_file_in_viewer(
         watch::watch(host, sid, path);
     }
     let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
-    if force_source {
-        ws.close_preview(path);
-        ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
-    }
     ws.narrow = ws.narrow.step(narrow::NarrowFilesEvent::Opened);
     ws.push_recent(path);
     // Ensure parent folders in the tree are expanded so the active file highlights in context.
@@ -620,23 +636,15 @@ fn open_workspace_file_in_viewer(
 }
 
 /// Drops cached documents, decoded images, videos, derived HTML/table projections, and server
-/// watches for files in `sid` that are no longer present in its open side-panel strip (for
-/// example when single-clicking through files replaces the transient preview tab). Skips fixture
-/// mode and parked-server sessions.
+/// watches for `tab_opened` files in `sid` that are no longer present in its open side-panel strip
+/// (for example when single-clicking through files replaces the transient preview tab). Never
+/// removes documents opened solely by plugins via `Workspace.OpenDocument`, and skips fixture mode
+/// and parked-server sessions.
 pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: Option<&str>) {
     if !host.is_live() || host.session_directory(sid).is_none() {
         return;
     }
-    let has_loaded = host.files().sessions.get(sid).is_some_and(|ws| {
-        !ws.docs.is_empty()
-            || !ws.images.is_empty()
-            || !ws.evicted_images.is_empty()
-            || !ws.videos.is_empty()
-            || !ws.tables.is_empty()
-            || !ws.html.is_empty()
-            || !ws.code_paths.is_empty()
-    });
-    if !has_loaded {
+    if host.files().sessions.get(sid).is_none_or(|ws| ws.tab_opened.is_empty()) {
         return;
     }
     let (opened, _) = host.session_open_file_tabs(sid);
@@ -646,23 +654,15 @@ pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: 
         .collect();
     let stale: Vec<String> = {
         let Some(ws) = host.files().sessions.get(sid) else { return };
-        let keep = |p: &str| {
-            keep_path == Some(p) || open_paths.contains(p) || ws.link_opens.contains_key(p)
-        };
-        let mut dead = std::collections::HashSet::new();
-        for p in ws.docs.keys()
-            .chain(ws.images.keys())
-            .chain(ws.evicted_images.keys())
-            .chain(ws.videos.keys())
-            .chain(ws.tables.keys())
-            .chain(ws.html.keys())
-            .chain(ws.code_paths.keys())
-        {
-            if !keep(p.as_str()) {
-                dead.insert(p.clone());
-            }
-        }
-        dead.into_iter().collect()
+        ws.tab_opened
+            .iter()
+            .filter(|p| {
+                keep_path != Some(p.as_str())
+                    && !open_paths.contains(p.as_str())
+                    && !ws.link_opens.contains_key(p.as_str())
+            })
+            .cloned()
+            .collect()
     };
     if stale.is_empty() {
         return;

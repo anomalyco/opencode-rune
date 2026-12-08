@@ -239,7 +239,9 @@ impl SessionReview {
         next_diffs.set_mode(diff_mode);
         next_diffs.set_expand_mode(expand_mode);
         next_diffs.keep_keys_rev(&self.diffs);
-        let folders_list = prepared.folders.clone();
+        let bytes = if lines_ok { diff_bytes(next_diffs.files()) } else { usize::MAX };
+        let within_budget = lines_ok && bytes <= REVIEW_CACHE_MAX_BYTES;
+        let folders_list = if within_budget { prepared.folders.clone() } else { Vec::new() };
         let old_folders = std::mem::replace(
             &mut self.folders,
             prepared.folders.into_iter().map(|p| (p, folders::Listing::default())).collect(),
@@ -254,8 +256,6 @@ impl SessionReview {
         let old_narrow = std::mem::replace(&mut self.narrow, next_narrow);
         self.active_path = prepared.active_path;
         self.stamp += 1;
-        let bytes = if lines_ok { diff_bytes(self.diffs.files()) } else { usize::MAX };
-        let within_budget = lines_ok && bytes <= REVIEW_CACHE_MAX_BYTES;
         let cache = if within_budget {
             Some(CachedReview {
                 files: prepared.cache_files,
@@ -367,7 +367,7 @@ impl SessionReview {
         self.narrow.set_wrap(wrap);
         self.diffs.set_expand_mode(expand_mode);
         let old_listed = std::mem::replace(&mut self.listed, listed);
-        if !old_meta.is_empty() || !old_narrow.open_diffs().is_empty() {
+        if !old_meta.is_empty() || !old_listed.is_empty() || !old_narrow.open_diffs().is_empty() {
             drop_off_ui((old_meta, old_listed, old_tree, old_narrow.into_prepared()));
         }
         let next = prev
@@ -525,7 +525,9 @@ fn meta_lines(meta: &[ReviewFileMeta]) -> usize {
 
 fn diff_bytes(files: &[FileDiff]) -> usize {
     files.iter().fold(0usize, |acc, f| {
-        let h: usize = f.hunks.iter().flat_map(|hk| &hk.lines).map(|l| l.text.len()).sum();
+        let h = f.hunks.iter().fold(0usize, |a, hk| {
+            hk.lines.iter().fold(a.saturating_add(hk.section.len()), |b, l| b.saturating_add(l.text.len()))
+        });
         acc.saturating_add(h).saturating_add(f.old_path.as_ref().map_or(0, String::len)).saturating_add(f.new_path.as_ref().map_or(0, String::len))
     })
 }

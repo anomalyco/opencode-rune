@@ -131,6 +131,11 @@ impl EvictedImage {
         Self { zoom: StageZoom::default(), natural: None, bytes, svg: true }
     }
 
+    /// Updates byte length and clears stale intrinsic dimensions while preserving zoom on reload.
+    pub(crate) fn into_svg_deferred(self, bytes: u64) -> Self {
+        Self { zoom: self.zoom, natural: None, bytes, svg: true }
+    }
+
     /// Toolbar metadata formatted identically to [`FileImage::meta`].
     pub fn meta(&self) -> Vec<String> {
         format_meta(self.natural, self.bytes)
@@ -351,4 +356,109 @@ pub fn evicted<'a>(ws: &'a SessionFiles, path: &str) -> Option<&'a EvictedImage>
         return None;
     }
     Some(ev)
+}
+
+impl SessionFiles {
+    /// Installs `img` for `path`, preserving zoom (and prior pixels while reloading) and always
+    /// keeping `images` and `evicted_images` strictly mutually exclusive.
+    pub(crate) fn install_image(&mut self, path: String, mut img: FileImage) {
+        let prev_evicted = self.evicted_images.remove(&path);
+        if let Some(old) = self.images.remove(&path) {
+            img.carry_from(old);
+        } else if let Some(ev) = prev_evicted {
+            img.restore_zoom(ev);
+        }
+        self.images.insert(path, img);
+    }
+
+    /// Replaces any live or evicted image for a source-mode SVG reload, keeping zoom, updating
+    /// `bytes`, and resetting `natural` so stale dimensions never linger.
+    pub(crate) fn defer_svg_image(&mut self, path: String, bytes: u64) {
+        let prev_evicted = self.evicted_images.remove(&path);
+        let next = if let Some(old) = self.images.remove(&path) {
+            old.into_evicted().into_svg_deferred(bytes)
+        } else if let Some(ev) = prev_evicted {
+            ev.into_svg_deferred(bytes)
+        } else {
+            EvictedImage::svg_deferred(bytes)
+        };
+        self.evicted_images.insert(path, next);
+    }
+
+    /// Drops any live (off-UI) or evicted image record for `path`.
+    pub(crate) fn remove_image(&mut self, path: &str) {
+        if let Some(old) = self.images.remove(path) {
+            old.drop_pixels_off_ui();
+        }
+        self.evicted_images.remove(path);
+    }
+
+    /// Evicts decoded pixel buffers for `path` off the UI thread, keeping zero-pixel metadata.
+    pub(crate) fn evict_image(&mut self, path: &str) -> bool {
+        if self.images.get(path).is_none_or(FileImage::has_error) {
+            return false;
+        }
+        if let Some(old) = self.images.remove(path) {
+            self.evicted_images.insert(path.to_owned(), old.into_evicted());
+            return true;
+        }
+        false
+    }
+}
+
+impl FilesPane {
+    pub(crate) fn next_image_seq(&mut self) -> u64 {
+        self.image_seq = self.image_seq.wrapping_add(1);
+        self.image_seq
+    }
+
+    pub(crate) fn current_image_seq(&self) -> u64 {
+        self.image_seq
+    }
+
+    /// Lazily constructs and returns a shared `Arc<rune::ImageCache>` safe to pass to `file-read`
+    /// workers so `Vec<u8> -> Arc<[u8]>` conversion and BLAKE3 hashing stay off the UI thread.
+    pub(crate) fn image_cache(&mut self) -> std::sync::Arc<ImageCache> {
+        let waker = self.waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}));
+        self.images
+            .get_or_insert_with(|| std::sync::Arc::new(ImageCache::new(waker)))
+            .clone()
+    }
+
+    /// Drops the weak-entry `ImageCache` map only when no session holds decoded handles AND no
+    /// in-flight `file-read` worker still shares it (preserving concurrent decode dedup).
+    pub(crate) fn maybe_drop_image_cache(&mut self) {
+        if self.images.as_ref().is_some_and(|c| std::sync::Arc::strong_count(c) == 1)
+            && self.sessions.values().all(|ws| ws.images.is_empty())
+        {
+            self.images = None;
+        }
+    }
+
+    /// Records a mounted evicted image during render (without dirtying the tracked slot) and wakes
+    /// `poll_files` to reload it (and pin it for non-tab plugin `ui.codeView` mounts).
+    pub(crate) fn request_mounted_image(&self, sid: &str, path: &str) {
+        if self.reads.running(sid, path) {
+            return;
+        }
+        let mut q = self.pending_mounted_images.borrow_mut();
+        if q.len() >= 8 || q.iter().any(|(s, p)| s == sid && p == path) {
+            return;
+        }
+        q.push((sid.to_owned(), path.to_owned()));
+        drop(q);
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    pub(crate) fn pin_mounted_image(&mut self, sid: &str, path: &str) {
+        if self.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path) {
+            return;
+        }
+        if self.mounted_image_pins.len() >= 4 {
+            self.mounted_image_pins.remove(0);
+        }
+        self.mounted_image_pins.push((sid.to_owned(), path.to_owned()));
+    }
 }

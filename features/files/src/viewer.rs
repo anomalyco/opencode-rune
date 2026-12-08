@@ -345,8 +345,11 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
         return out.child(image::stage(s, p, img));
     }
     if evicted_picture.is_some() {
-        if s.is_live() {
-            s.files_untracked().request_mounted_image(session_id, path);
+        if s.is_live() && s.session_directory(session_id).is_some_and(|d| !d.is_empty()) {
+            let is_vis = s.visible_file_tabs().iter().any(|(sid, p)| sid == session_id && p == path);
+            if is_vis || (s.side_open() && !ws.tab_opened.contains(path)) {
+                s.files_untracked().request_mounted_image(session_id, path);
+            }
         }
         return out.child(image::evicted_stage(p));
     }

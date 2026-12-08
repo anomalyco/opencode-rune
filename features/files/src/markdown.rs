@@ -100,6 +100,15 @@ pub struct MdView {
     pub properties: PropertiesShown,
 }
 
+impl MdView {
+    /// Clears stale rendered-find hits on file reload while preserving `mode` and `properties`.
+    pub(crate) fn clear_find(&mut self) {
+        self.applied.clear();
+        self.matches.clear();
+        self.active = 0;
+    }
+}
+
 fn ext(path: &str) -> Option<String> {
     let name = opencode_kit::path::basename(path);
     match name.rsplit_once('.') {

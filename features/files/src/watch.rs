@@ -249,8 +249,9 @@ pub fn changed(host: &mut dyn FilesHost, data: &serde_json::Value) {
 /// files costs no reads for files nobody is looking at.
 pub fn reload(host: &mut dyn FilesHost, sid: &str, path: &str) {
     let is_shown = host
-        .active_file_tab()
-        .is_some_and(|(s, p)| s == sid && p.as_deref() == Some(path))
+        .visible_file_tabs()
+        .iter()
+        .any(|(s, p)| s == sid && p == path)
         || host
             .files()
             .mounted_image_pins
@@ -259,16 +260,28 @@ pub fn reload(host: &mut dyn FilesHost, sid: &str, path: &str) {
     if !is_shown && crate::image::is_image(path) {
         let pane_ro = host.files();
         if let Some(ws) = pane_ro.sessions.get(sid) {
-            if ws.evicted_images.contains_key(path) {
+            // Skip already-evicted hidden rasters unless a reload is already in flight (in which
+            // case fall through so `reads` marks `Then::Again` for the newer disk revision).
+            if ws.evicted_images.contains_key(path) && !pane_ro.reads.running(sid, path) {
                 return;
             }
             if ws.images.contains_key(path) {
                 let pane = host.files_mut();
+                let evicted = pane
+                    .sessions
+                    .get_mut(sid)
+                    .is_some_and(|ws| ws.evict_image(path));
+                if evicted {
+                    pane.reads.clear(sid, path);
+                    pane.maybe_drop_image_cache();
+                    return;
+                }
+                // Decode previously failed (`has_error()`, e.g. half-written PNG): drop the failed
+                // handle and fall through so the repaired file reloads cleanly.
                 if let Some(ws) = pane.sessions.get_mut(sid) {
-                    ws.evict_image(path);
+                    ws.remove_image(path);
                 }
                 pane.maybe_drop_image_cache();
-                return;
             }
         }
     }

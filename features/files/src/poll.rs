@@ -65,6 +65,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         for (sid, ws) in pane.sessions.iter_mut() {
             if session.as_deref() != Some(sid.as_str()) && ws.diagram.has_any() {
                 ws.diagram.clear_all();
+                ws.diagram_find = Default::default();
             }
         }
         if let Some(sid) = session {
@@ -104,14 +105,23 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             }
         }
     }
-    // A file tab that comes to show arms its watch again (Desktop's tab `focus` syncs it).
+    // Collapsing the side panel while a non-file tab (Review, Terminal, Browser) is active still
+    // must clear non-tab pins and evict cached background images.
+    let side_open = host.side_open();
+    if side_open != host.files().shown_side_open {
+        let pane = host.files_mut();
+        pane.shown_side_open = side_open;
+        if !side_open {
+            pane.mounted_image_pins.clear();
+        }
+        should_trim_images = true;
+    }
     let active_file = active_tab.and_then(|(sid, path)| Some((sid, path?)));
-    // It counts as shown once its watch could be asked (its session's folder may come later).
+    // Settle `shown` unconditionally on the first tick after `active_file` changes (separate from
+    // `shown_watched`) so unwatched outside/skill/machine paths and unloaded dirs never spin.
     if active_file != host.files().shown {
         let prev_shown = host.files().shown.clone();
-        if !host.side_open() && !host.files().mounted_image_pins.is_empty() {
-            host.files_mut().mounted_image_pins.clear();
-        }
+        host.files_mut().shown = active_file.clone();
         if let Some((prev_sid, _)) = prev_shown {
             let keep = active_file
                 .as_ref()
@@ -120,35 +130,75 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             ops::prune_closed_tabs(host, &prev_sid, keep);
         }
         if let Some((sid, path)) = active_file.as_ref() {
-            if host.files().sessions.get(sid).is_some_and(|w| w.images.contains_key(path)) {
-                let pane = host.files_mut();
-                let seq = pane.next_image_seq();
-                if let Some(img) = pane.sessions.get_mut(sid).and_then(|w| w.images.get_mut(path)) {
-                    img.touch(seq);
-                }
-            } else {
-                changed |= restore_evicted_image(host, sid, path);
+            if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
+                && let Some(ws) = host.files_mut().sessions.get_mut(sid)
+            {
+                ws.tab_opened.insert(path.clone());
             }
+            changed |= touch_or_restore_image(host, sid, path);
         }
-        let armed = active_file
-            .as_ref()
-            .is_none_or(|(sid, path)| watch::watch(host, sid, path) || !host.is_live());
-        if armed {
-            host.files_mut().shown = active_file.clone();
+        should_trim_images = true;
+    }
+    // A workspace file tab that comes to show arms its watch once its folder is known.
+    if active_file != host.files().shown_watched {
+        let settled = match active_file.as_ref() {
+            None => true,
+            Some((_, path)) if !host.is_live() || crate::data::is_outside(path) => true,
+            Some((sid, path)) => {
+                host.session_directory(sid).is_some_and(|d| !d.is_empty())
+                    && watch::watch(host, sid, path)
+            }
+        };
+        if settled {
+            host.files_mut().shown_watched = active_file.clone();
+        }
+    }
+    let track_visible = {
+        let pane = host.files();
+        !pane.shown_visible.is_empty()
+            || !pane.mounted_image_pins.is_empty()
+            || !pane.pending_mounted_images.borrow().is_empty()
+            || pane.sessions.values().any(|ws| !ws.images.is_empty() || !ws.evicted_images.is_empty())
+    };
+    let visible_files = if track_visible { host.visible_file_tabs() } else { Vec::new() };
+    if track_visible && visible_files != host.files().shown_visible {
+        {
+            let pane = host.files_mut();
+            pane.shown_visible = visible_files.clone();
+            // Drop stale fallback pins for any path that is a tab-opened file or now invisible.
+            pane.mounted_image_pins.retain(|(s, p)| {
+                side_open && pane.sessions.get(s).is_some_and(|ws| !ws.tab_opened.contains(p))
+            });
+        }
+        for (sid, path) in &visible_files {
+            if host.files().sessions.get(sid).is_some_and(|w| !w.tab_opened.contains(path))
+                && let Some(ws) = host.files_mut().sessions.get_mut(sid)
+            {
+                ws.tab_opened.insert(path.clone());
+            }
+            changed |= touch_or_restore_image(host, sid, path);
         }
         should_trim_images = true;
     }
     if !host.files().pending_mounted_images.borrow().is_empty() {
         let reqs: Vec<(String, String)> = host.files().pending_mounted_images.borrow_mut().drain(..).collect();
         for (sid, path) in reqs {
-            if active_file.as_ref().is_none_or(|(s, p)| s != &sid || p != &path) {
+            if host.session_directory(&sid).is_none_or(str::is_empty) {
+                continue;
+            }
+            let is_vis = visible_files.iter().any(|(s, p)| s == &sid && p == &path);
+            let is_tab = host.files().sessions.get(&sid).is_some_and(|w| w.tab_opened.contains(&path));
+            if !is_vis && (!side_open || is_tab) {
+                continue;
+            }
+            if !is_vis {
                 host.files_mut().pin_mounted_image(&sid, &path);
             }
             changed |= restore_evicted_image(host, &sid, &path);
         }
     }
     if should_trim_images && host.is_live() {
-        changed |= evict_background_images(host, active_file.as_ref());
+        changed |= evict_background_images(host, &visible_files);
     }
     // Sync active file's live find query if open.
     if let Some((sid, path)) = active_file
@@ -412,10 +462,10 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
         ops::start_read(host, &sid, &path, attempt);
     }
     let body = landed.body;
-    // An evicted image only keeps a `Binary` stub doc, so a failed reload must show the error
-    // instead of hanging on the reload spinner.
+    // An evicted *raster* only keeps a `Binary` stub doc, so a failed reload must show the error
+    // instead of hanging on the spinner; an evicted/deferred SVG keeps readable `doc.text()`.
     let shows_content = host.files().sessions.get(&sid).is_some_and(|w| {
-        !w.evicted_images.contains_key(&path)
+        !w.evicted_images.get(&path).is_some_and(|ev| !ev.svg)
             && w.docs.get(&path).is_some_and(|d| d.content().has_content())
     });
     if !body.content() && (again.is_some() || (shows_content && matches!(body, content::Body::Failed(_)))) {
@@ -467,18 +517,14 @@ fn land_read(host: &mut dyn FilesHost, landed: content::Landed, tx: &mut Tx) -> 
         match (picture, svg_deferred) {
             // A picture read again keeps its zoom and its decoded pixels while the new ones decode.
             (Some(p), _) => ws.install_image(path.clone(), p),
-            (None, Some(len)) => {
-                if let Some(old) = ws.images.remove(&path) {
-                    ws.evicted_images.insert(path.clone(), old.into_evicted());
-                } else {
-                    ws.evicted_images
-                        .entry(path.clone())
-                        .or_insert_with(|| image::EvictedImage::svg_deferred(len));
-                }
-            }
+            (None, Some(len)) => ws.defer_svg_image(path.clone(), len),
             (None, None) => ws.remove_image(&path),
         }
-        ws.md.remove(&path);
+        if matches!(body, content::Body::Missing) {
+            ws.md.remove(&path);
+        } else if let Some(view) = ws.md.get_mut(&path) {
+            view.clear_find();
+        }
         if let Some(previous) = ws.tables.remove(&path) {
             ws.table_find.forget(&previous);
             opencode_code_view::drop_off_ui(previous);
@@ -618,6 +664,30 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+/// Updates MRU order for a visible loaded image (skipping `files_mut()` when already newest), or
+/// restores it if evicted.
+fn touch_or_restore_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
+    let cur_seq = host.files().current_image_seq();
+    if let Some(used) = host
+        .files()
+        .sessions
+        .get(sid)
+        .and_then(|w| w.images.get(path))
+        .map(image::FileImage::last_used)
+    {
+        if used != cur_seq {
+            let pane = host.files_mut();
+            let seq = pane.next_image_seq();
+            if let Some(img) = pane.sessions.get_mut(sid).and_then(|w| w.images.get_mut(path)) {
+                img.touch(seq);
+            }
+        }
+        false
+    } else {
+        restore_evicted_image(host, sid, path)
+    }
+}
+
 /// Restores an evicted picture tab when it becomes visible again: SVGs re-rasterize directly from
 /// their loaded `CodeDocState` text (zero HTTP request); rasters reload asynchronously via `reads`.
 fn restore_evicted_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
@@ -649,15 +719,21 @@ fn restore_evicted_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> boo
         }
         return false;
     }
+    if host.files().reads.running(sid, path)
+        || host.session_directory(sid).is_none_or(str::is_empty)
+    {
+        return false;
+    }
     ops::read_file(host, sid, path, true);
     false
 }
 
 /// Enforces `image::BG_IMAGE_PIXEL_BUDGET` across hidden open picture tabs: drops all decoded
-/// pictures in non-active sessions and when the side panel is collapsed (keeping pinned mounted
-/// split/bottom/narrow views), cancels abandoned hidden decodes, and evicts oldest landed hidden
-/// pictures in the active session above budget. Never writes `files_mut()` when within budget.
-fn evict_background_images(host: &mut dyn FilesHost, active_file: Option<&(String, String)>) -> bool {
+/// pictures in non-active sessions and when the side panel is collapsed (protecting every visible
+/// `Side`/`Split`/`Bottom`/narrow file tab plus active non-tab plugin mounts), cancels abandoned
+/// hidden decodes, and evicts oldest landed hidden pictures in the active session above budget.
+/// Never writes `files_mut()` when within budget.
+fn evict_background_images(host: &mut dyn FilesHost, visible: &[(String, String)]) -> bool {
     let active_sid = host.active_session_id();
     let side_open = host.side_open();
     let mut victims: Vec<(String, String)> = Vec::new();
@@ -667,8 +743,8 @@ fn evict_background_images(host: &mut dyn FilesHost, active_file: Option<&(Strin
             return false;
         }
         let is_pinned = |sid: &str, path: &str| {
-            active_file.is_some_and(|(s, p)| s == sid && p == path)
-                || pane.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path)
+            visible.iter().any(|(s, p)| s == sid && p == path)
+                || (side_open && pane.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path))
         };
         let mut active_bg: Vec<(String, u64, usize)> = Vec::new();
         let mut active_bg_bytes: usize = 0;
