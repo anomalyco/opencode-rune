@@ -66,16 +66,20 @@ indicator.header = function (env, view, props) {
     const usage = indicator.usage(env, session);
     const open = env.Popover.IsOpen("usage");
     const compact = props.compact === true;
-    const version = `${usage.total}:${usage.percent}:${usage.cost}:${usage.showCost}:${compact}:${open}:${themeKey(env)}`;
+    // ⌘⇧K › Composer chrome › Ring and cost: dot (today), airy, hairline, wide or pill.
+    const spacing = env.Diagnostics.Get("chrome.usage") || "dot";
+    const version = `${usage.total}:${usage.percent}:${usage.cost}:${usage.showCost}:${compact}:${open}:${spacing}:${themeKey(env)}`;
     return view.Memo(`header-${sid}`, version, () => {
-        function button(label, children, onPress, pressed) {
+        function button(label, children, onPress, pressed, spaced) {
             return ui.row(
                 {
                     key: "context-usage",
                     role: "button",
                     h: 28,
                     px: 6,
-                    gap: 8,
+                    // The tuned spacings set each gap themselves; wide breathes 6 past the button.
+                    gap: spaced ? 0 : 8,
+                    mr: spaced === "wide" ? 6 : 0,
                     align: "center",
                     radius: 6,
                     hover: "surface-hover",
@@ -110,24 +114,67 @@ indicator.header = function (env, view, props) {
                 ),
             ]);
         }
-        function figure(key, words, value) {
-            return ui.metric({
-                key,
-                value,
-                text: words,
-                // The count sits in a `button-v2`, which sets figures at one width (`button.css:21`).
-                tabular: true,
-                size: 13,
-                weight: "regular",
-                lineHeight: 20,
-                tracking: -0.04,
-                color: "text-faint",
-            });
+        function figure(key, words, value, extra) {
+            return ui.metric(
+                Object.assign(
+                    {
+                        key,
+                        value,
+                        text: words,
+                        // The count sits in a `button-v2`, which sets figures at one width (`button.css:21`).
+                        tabular: true,
+                        size: 13,
+                        weight: "regular",
+                        lineHeight: 20,
+                        tracking: -0.04,
+                        color: "text-faint",
+                    },
+                    extra || {}
+                )
+            );
         }
-        const children = [
-            circle,
-            figure(`ctx-${sid}`, env.I18n.Number(usage.total, { notation: "compact" }), usage.total),
-        ];
+        const tokens = env.I18n.Number(usage.total, { notation: "compact" });
+        const cost = env.I18n.Number(usage.cost, { style: "currency" });
+        const label = env.I18n.T("usage.toggle");
+        const toggle = () => {
+            env.Layout.TogglePanel("main");
+        };
+        if (spacing !== "dot") {
+            // The count in `text-muted`, 5 after the ring (6 when wide), and the cost faint after it.
+            const tight = [
+                circle,
+                figure(`ctx-${sid}`, tokens, usage.total, { color: "text-muted", ml: spacing === "wide" ? 6 : 5 }),
+            ];
+            if (usage.showCost) {
+                const money = (extra) => figure(`cost-${sid}`, cost, Math.round(usage.cost * 100), extra);
+                if (spacing === "airy") {
+                    tight.push(money({ ml: 10 }));
+                } else if (spacing === "wide") {
+                    tight.push(money({ ml: 12 }));
+                } else if (spacing === "hairline") {
+                    tight.push(ui.box({ w: 1, h: 12, mx: 8, fill: "border-base" }, []));
+                    tight.push(money());
+                } else {
+                    tight.push(
+                        ui.row(
+                            {
+                                h: 18,
+                                px: 6,
+                                ml: 8,
+                                radius: 5,
+                                fill: "surface-2",
+                                border: "border-weak",
+                                borderWidth: 0.5,
+                                align: "center",
+                            },
+                            [money({ size: 12, weight: 440, lineHeight: 16, tracking: -0.02 })]
+                        )
+                    );
+                }
+            }
+            return ui.row({}, [button(label, tight, toggle, false, spacing)]);
+        }
+        const children = [circle, figure(`ctx-${sid}`, tokens, usage.total)];
         if (usage.showCost) {
             children.push(
                 ui.box({ w: 6, center: true }, [
@@ -140,25 +187,9 @@ indicator.header = function (env, view, props) {
                     }),
                 ])
             );
-            children.push(
-                figure(
-                    `cost-${sid}`,
-                    env.I18n.Number(usage.cost, { style: "currency" }),
-                    Math.round(usage.cost * 100)
-                )
-            );
+            children.push(figure(`cost-${sid}`, cost, Math.round(usage.cost * 100)));
         }
-        const label = env.I18n.T("usage.toggle");
-        return ui.row({}, [
-            button(
-                label,
-                children,
-                () => {
-                    env.Layout.TogglePanel("main");
-                },
-                false
-            ),
-        ]);
+        return ui.row({}, [button(label, children, toggle, false)]);
     });
 };
 
