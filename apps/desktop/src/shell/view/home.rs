@@ -579,6 +579,7 @@ fn location(s: &App, p: &Pal, ses: &SessionInfo, labels_w: f32) -> El {
         .center_y()
         .clip_soft(0.0)
         .dir(rune::Direction::Ltr)
+        .transition(rune::Transition::none())
         .child(icon(&ic::OUTLINE_WORKTREE, 16.0).color(p.icon_muted))
         .child(text(worktree).font(HOME).color(p.muted).truncate().shrink().min_w(0.0));
     if let Some(branch) = s.sidebar_inbox.branches.get(crate::servers::runtime::active(s), &ses.directory) {

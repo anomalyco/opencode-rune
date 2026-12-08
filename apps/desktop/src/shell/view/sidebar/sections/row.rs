@@ -171,7 +171,7 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
     r = if lifted {
         r.motion(super::GLIDE).elevate(p.floating)
     } else {
-        r.box_shadow(Pal::ring_in(if picked { selection_ring } else { Color::TRANSPARENT }))
+        r.motion(Spring::NONE).box_shadow(Pal::ring_in(if picked { selection_ring } else { Color::TRANSPARENT }))
     };
     if !is_editing {
         r = r

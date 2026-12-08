@@ -122,7 +122,8 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let label = open.then(|| {
         let l = text(pill.label.clone())
             .font(rune::TextStyle::new(11.0, 530.0).lh(16.0))
-            .color(label_color);
+            .color(label_color)
+            .transition(rune::Transition::none());
         if vertical { l.ml(1.0).mr(16.0) } else { l.ml(8.0).mr(1.0) }
     });
     let inner = if vertical { row().child(glyph).children(label) } else { row().justify_end().children(label).child(glyph) };
