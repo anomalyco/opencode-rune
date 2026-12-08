@@ -309,8 +309,9 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // window rests (opt-in since rune#2006, per effect since rune#2011), so the first drag
             // does not wait for the GPU driver (~80-100 ms cold).
             // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
-            // glibc while Rust uses mimalloc; opt in to Rune's rest-only off-UI-thread malloc_trim
-            // (active periodic sweeps also trigger background trimming in `memory_reclaim::c_heap`).
+            // glibc while Rust uses mimalloc; opt in to Rune's off-UI-thread malloc_trim, which
+            // runs both on `App::on_rest` and every 30 s of sustained active drawing via
+            // `RestEffect::TrimUnused`.
             .trim_c_heap_at_rest(true)
             .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
             .titlebar(rune::Titlebar::new(view::TITLEBAR_H))

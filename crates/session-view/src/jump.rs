@@ -439,7 +439,7 @@ fn at_end<S: TimelineHost>(id: &str) -> impl Fn(&mut S, bool) -> bool + 'static 
 /// The button as it stands: semi-opaque `bg-base` at 92% (`p.frost`), raised, with a soft
 /// `bg-base` halo under it (`0 2px 8px`).
 ///
-/// Official OpenCode (`packages/app/src/session/timeline/virtualizer.tsx:1005`) also applies
+/// Official OpenCode (`packages/app/src/session/timeline/virtualizer.tsx:1194`) also applies
 /// `backdrop-blur-[2px]` over the 92% `bg-base` fill (`8%` peek-through across `32×28 pt`). We
 /// intentionally omit `.backdrop_blur(2.0)` here: in Rune it flips
 /// `CAMetalLayer.framebufferOnly = NO` (`COPY_SRC`), disabling Apple Silicon AFBC lossless
@@ -452,7 +452,7 @@ pub fn face(p: &Pal, radius: f32) -> El {
         .key("jump-latest")
         .role("button")
         .label_static(opencode_i18n::t!("session.messages.jumpToLatest"))
-        // `w-8 h-7 rounded-lg` (`packages/app/src/session/timeline/virtualizer.tsx:1005`).
+        // `w-8 h-7 rounded-lg` (`packages/app/src/session/timeline/virtualizer.tsx:1194`).
         .size(32.0, 28.0)
         .radius(radius)
         .center()
