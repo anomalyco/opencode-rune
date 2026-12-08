@@ -629,8 +629,20 @@ pub(crate) fn mix_lab(a: Color, b: Color, t: f32) -> Color {
     let [r, g, b2] = INV.map(|r| (r[0] * xyz[0] + r[1] * xyz[1] + r[2] * xyz[2]).clamp(0.0, 1.0));
     Color { r, g, b: b2, a: a.a + (b.a - a.a) * t }
 }
+thread_local! {
+    static ACTIVE_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The active [`Pal`] on this thread (`pal` with the last appearance resolved on this thread,
+/// defaulting to dark), following [`crate::themes::active`], [`crate::themes::raised_contrast`],
+/// and [`crate::readability::active`].
+pub fn active_pal() -> &'static Pal {
+    pal(ACTIVE_DARK.get())
+}
+
 /// The tokens for an appearance in this thread's theme (`themes::active`), built once each.
 pub fn pal(dark: bool) -> &'static Pal {
+    ACTIVE_DARK.set(dark);
     type PalKey = (usize, u64, bool, bool, bool, bool);
     static PALS: [[[[OnceLock<Pal>; 2]; 2]; 2]; 2] = [const { [const { [const { [const { OnceLock::new() }; 2] }; 2] }; 2] }; 2];
     static THEMED: Mutex<Vec<(PalKey, &'static Pal)>> = Mutex::new(Vec::new());

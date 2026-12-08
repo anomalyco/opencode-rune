@@ -27,10 +27,13 @@ pub fn odometer_staggered(key: impl Into<String>, text: impl Into<String>, value
 }
 
 fn build(label: RollingText, value: f64, font: TextStyle, color: Color) -> El {
+    let p = crate::palette::active_pal();
+    // Light-mode `faint` drops to ~3.1:1 on white (`A09`); lift metric digits to `muted` (>= 4.5:1).
+    let color = if !p.dark && color == p.faint { p.muted } else { color };
     label
         .value(value)
         .font(font.features("\"tnum\""))
         .color(color)
         .spring(SPRING)
-        .build(crate::palette::kit(crate::palette::pal(true)))
+        .build(crate::palette::kit(p))
 }
