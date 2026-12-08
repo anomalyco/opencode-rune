@@ -28,8 +28,6 @@ fn open_key(id: &str, i: usize) -> String {
     format!("quote-open:{id}:{i}")
 }
 
-/// Prompt `id`'s quotes and comments as the bubble holds them, when it has any. `pending`: a
-/// steer the server hasn't delivered, which reads fainter.
 const QUOTE_BRACKET_KEPT: usize = 256;
 type QuoteBracketKey = (u64, usize, bool, [u32; 3], u8, u64);
 type QuoteBracket = (u8, Option<f32>, Option<f32>);
@@ -112,6 +110,8 @@ fn quote_tier<S: TimelineHost>(s: &S, session: &str, quoted: &str, icon: bool) -
     .unwrap_or(t_def)
 }
 
+/// Prompt `id`'s quotes and comments as the bubble holds them, when it has any. `pending`: a
+/// steer the server hasn't delivered, which reads fainter.
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, pending: bool) -> Option<El> {
     let comments = opencode_kit::model::user_comments(id);
     if comments.is_empty() {

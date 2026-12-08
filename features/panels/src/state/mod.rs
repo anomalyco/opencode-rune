@@ -404,6 +404,15 @@ pub struct SideState {
     pub(crate) tabs_stamp: Cell<Option<u64>>,
 }
 
+impl SideState {
+    /// Whether the last resolved strip for `sid` contains a visible (including pinned) tab in `pane`.
+    pub fn cached_pane_has_tab(&self, sid: &str, pane: SessionPane) -> bool {
+        self.resolved.borrow().as_ref().and_then(|(_, _, r)| r.as_ref()).is_some_and(|r| {
+            r.session_id == sid && r.strip.iter().any(|e| e.pane == pane && !e.tab.hidden)
+        })
+    }
+}
+
 impl Default for SideState {
     fn default() -> Self {
         Self {

@@ -81,6 +81,10 @@ impl<S: 'static> CodeViewer<S> {
         // `pierre/index.ts:329`), and Desktop's file tab leaves 160 px of the panel under the last
         // (`gui-plugins/src/file/view.tsx:480`, `pb-40`).
         let bar = crate::scroll_bar(p);
+        if st.scroll.needs_seed() {
+            let rows_key = format!("{scroll_key}/rows");
+            st.scroll.seed_from_layout(&scroll_key, &rows_key);
+        }
         let v_over = st.scroll.v_overflows();
         let pad_r = if v_over { bar.strip() } else { 0.0 };
         let h_over = !wrap && st.scroll.h_overflows(content_w, pad_r);
@@ -103,7 +107,8 @@ impl<S: 'static> CodeViewer<S> {
             .on_layout_tx(move |s: &mut S, r, tx| {
                 let st = rows_get(s);
                 if st.scroll.on_rows_layout(r[2], r[3], !st.wrap()) {
-                    let _ = rows_mut(s);
+                    let d = rows_mut(s);
+                    d.rev = d.rev.wrapping_add(1);
                 } else {
                     tx.live_only();
                 }
@@ -220,7 +225,8 @@ fn wrap_scroll<S: 'static>(
         .on_layout_tx(move |s: &mut S, r, tx| {
             let st = get(s);
             if st.scroll.on_view_layout(r[2], r[3], !st.wrap()) {
-                let _ = get_mut(s);
+                let d = get_mut(s);
+                d.rev = d.rev.wrapping_add(1);
             } else {
                 tx.live_only();
             }

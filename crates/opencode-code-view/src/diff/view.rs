@@ -105,14 +105,19 @@ impl<S: 'static> DiffViewer<S> {
         let look = CodeLook::new(p);
         let wrap = st.wraps();
         let root_key = self.key.clone();
+        let sticky_on = self.sticky_headers;
+        let whole = self.whole && wrap;
+        if !whole && st.scroll.needs_seed() {
+            let scroll_path = format!("{root_key}/scroll-scroll-area/scroll");
+            let rows_key = format!("{scroll_path}/rows");
+            st.scroll.seed_from_layout(&scroll_path, &rows_key);
+        }
         if !wrap && st.view_w.get() <= 0.0 {
             let sw = st.scroll.view_w();
             if sw > 0.0 {
                 st.set_viewport([0.0, 0.0, sw, 0.0]);
             }
         }
-        let sticky_on = self.sticky_headers;
-        let whole = self.whole && wrap;
         let bar = crate::scroll_bar(p);
         let v_over = !whole && st.scroll.v_overflows();
         let pad_r = if v_over { bar.strip() } else { 0.0 };
@@ -151,7 +156,7 @@ impl<S: 'static> DiffViewer<S> {
             .on_layout_tx(move |s: &mut S, r, tx| {
                 let st = rows_get(s);
                 if st.scroll.on_rows_layout(r[2], r[3], !st.wraps()) {
-                    let _ = rows_mut(s);
+                    rows_mut(s).bump_rev();
                 } else {
                     tx.live_only();
                 }
@@ -159,7 +164,7 @@ impl<S: 'static> DiffViewer<S> {
             .virtual_rows(count, LINE_H, row_keys(inner.d.get.clone()), move |s: &S, i| {
                 build_inner.row(s, i)
             })
-            .virtual_rows_version((st.keys_rev, sticky_x))
+            .virtual_rows_version((st.keys_rev, sticky_x, view_w(st).is_some()))
             .on_visible_rows(move |s: &mut S, rows| {
                 let (reported, sticky_changed) = vis_mut(s).set_visible_rows(rows);
                 if let (Some(f), Some(cb)) = (reported, &on_file) {
@@ -313,7 +318,7 @@ fn wrap_diff_scroll<S: 'static>(
                 if unwrapped && r[2].is_finite() && r[2] > 0.0 {
                     st.set_viewport([0.0, 0.0, r[2], 0.0]);
                 }
-                let _ = get_mut(s);
+                get_mut(s).bump_rev();
             } else {
                 tx.live_only();
             }

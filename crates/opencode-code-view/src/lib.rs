@@ -196,6 +196,40 @@ impl ScrollMetrics {
     }
 
     #[inline]
+    pub(crate) fn needs_seed(&self) -> bool {
+        self.view_h.get() <= 0.0
+    }
+
+    /// One-shot layout read while `view_h <= 0.0` (before `on_layout_tx` has measured the mounted
+    /// scroll container, or after a fresh state attaches to an already-mounted key). Registers
+    /// zero `memo::layout_with` reads once `view_h > 0.0`.
+    #[inline]
+    pub(crate) fn seed_from_layout(&self, viewport: &str, rows: &str) {
+        if self.view_h.get() > 0.0 {
+            return;
+        }
+        if let Some([_, _, vw, vh]) = rune::memo::layout_with(viewport, |r| r)
+            && vh.is_finite()
+            && vh > 0.0
+        {
+            let vw = if vw.is_finite() && vw > 0.0 { vw } else { 0.0 };
+            self.view_w.set(vw);
+            self.view_h.set(vh);
+            if vw > 0.0 {
+                self.live_view_w.snap(vw);
+            }
+        }
+        if let Some([_, _, rw, rh]) = rune::memo::layout_with(rows, |r| r) {
+            if rw.is_finite() && rw > 0.0 {
+                self.rows_w.set(rw);
+            }
+            if rh.is_finite() && rh > 0.0 {
+                self.rows_h.set(rh);
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn v_overflows(&self) -> bool {
         let vh = self.view_h.get();
         vh > 0.0 && self.rows_h.get() > vh + 0.5

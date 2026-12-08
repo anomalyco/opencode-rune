@@ -374,6 +374,9 @@ pub(crate) fn needs_drag_bucket_commits(app: &App, pane: SessionPane) -> bool {
     }
     let Some(sid) = app.panel_session_id() else { return false };
     let side = app.kernel.slots.untracked(&crate::panels::SIDE);
+    if side.cached_pane_has_tab(sid, pane) {
+        return true;
+    }
     let Some(st) = side.sessions.get(sid) else { return false };
     let tabs = &st.tab_state.tabs;
     crate::panels::tabs::session_pane_tab(tabs, pane).is_some()
