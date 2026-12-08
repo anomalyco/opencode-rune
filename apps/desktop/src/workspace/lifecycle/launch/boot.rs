@@ -648,7 +648,6 @@ impl App {
                 .filter(|id| !self.stops.pending(id))
                 .collect();
             self.stops.active_sync.mark_boot_synced();
-            self.sync_all_live_runs();
         }
         crate::windows::peer::touch(self);
         // A fresh profile has used no projects yet: Home lists none, as Desktop's

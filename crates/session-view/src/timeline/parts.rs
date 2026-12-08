@@ -94,26 +94,6 @@ pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize
     items
 }
 
-/// Total uploaded and path-referenced attachments recorded for prompt `id`.
-pub(super) fn user_attachment_count(id: &str) -> usize {
-    model::user_files(id).len() + opencode_kit::mention::user_path_attachments(id).len()
-}
-
-/// Delivered bubble copy for prompt `id`: its own text when non-empty (or when comment cards stand
-/// in for missing words), otherwise the attachment-count label matching `Pending` so `u-{id}/bubble`
-/// stays continuous across delivery.
-pub(super) fn user_display_body<'a>(id: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
-    if !text.trim().is_empty() || !model::user_comments(id).is_empty() {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let files = user_attachment_count(id);
-    if files > 0 {
-        std::borrow::Cow::Owned(opencode_i18n::plural!("session.queue.attachments", files))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
-}
-
 /// A prompt's bubble, as Desktop's `user-message` (`message-part.css:10-567`): 14/21 text on
 /// `layer-02`, 8 by 12 inside, 10 pt corners, at most `min(82%, 64ch)` wide. A run of prompts
 /// sits 4 apart with the trailing corners tightened where they meet (`above`, `below`).

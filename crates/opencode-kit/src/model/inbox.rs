@@ -66,7 +66,11 @@ pub fn parse_inbox_item(v: &Value) -> Option<InboxItem> {
         store.insert(id.clone(), payload.clone());
         INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
     }
-    Some(InboxItem { id, text, delivery, files: parse_attachments(&payload["files"]) })
+    let files = parse_user_attachments(&payload["files"]);
+    if delivery == Delivery::Steer && user_files(&id).is_empty() && !files.is_empty() {
+        set_user_files(&id, files.clone());
+    }
+    Some(InboxItem { id, text, delivery, files })
 }
 
 static INBOX_PAYLOAD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

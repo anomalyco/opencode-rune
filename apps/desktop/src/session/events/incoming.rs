@@ -301,7 +301,6 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             reconnect::page_in(s, &session);
             s.settle_inbox(&session, &delivered);
-            s.sync_live_run(&session);
             if (first || cold) && s.route == Route::here(session.clone()) {
                 // Guarantee 8: the first load of the open session lands, nothing grows in. One
                 // read up from its end (a place kept from the last run) stays where it is: landing
@@ -431,7 +430,6 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             reconnect::active(s, &reconciled);
             // A stop the server hasn't confirmed yet stays stopped, whichever window pressed it.
             *s.running = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
-            s.sync_all_live_runs();
         }
         Incoming::Projects(projects) => {
             s.session_search.invalidate();

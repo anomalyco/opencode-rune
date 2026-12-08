@@ -604,32 +604,29 @@ impl App {
         self.inboxes.get(id).is_some_and(|i| i.steering().next().is_some() || i.compaction.is_some())
     }
 
-    pub(crate) fn run_sync_for(&self, id: &str) -> opencode_kit::model::RunSync {
+    /// Whether `id`'s own server execution is active (`packages/client/src/solid/data.ts`,
+    /// `data.session.status(id) === "running"`), excluding undelivered local inbox prompts and
+    /// child sub-agents so completed historical turns never re-enter live step mode when a new
+    /// prompt or steer is queued.
+    pub fn session_executing(&self, id: &str) -> bool {
         if self.stops.pending(id) || self.stops.has(id) {
-            opencode_kit::model::RunSync::Idle
-        } else if self.running.contains(id) {
-            if self.inbox_busy(id) {
-                opencode_kit::model::RunSync::RunningWithPendingSteer
-            } else {
-                opencode_kit::model::RunSync::Running
-            }
-        } else if self.stops.active_sync.synced() {
-            opencode_kit::model::RunSync::Idle
-        } else {
-            opencode_kit::model::RunSync::RunningWithPendingSteer
+            return false;
         }
-    }
-
-    pub(crate) fn sync_live_run(&self, id: &str) {
-        if let Some(t) = rune::Tracked::untracked(&self.transcripts).get(id) {
-            t.sync_live_run(self.run_sync_for(id));
+        if self.running.contains(id) {
+            return true;
         }
-    }
-
-    pub(crate) fn sync_all_live_runs(&self) {
-        for (id, t) in rune::Tracked::untracked(&self.transcripts) {
-            t.sync_live_run(self.run_sync_for(id));
+        if !self.live() || !self.stops.active_sync.synced() {
+            return rune::Tracked::untracked(&self.transcripts)
+                .get(id)
+                .is_some_and(|t| {
+                    matches!(
+                        self.last_settled_message(t),
+                        Some(opencode_kit::model::Message::Assistant(a))
+                            if (a.completed.is_none() && a.error.is_none()) || a.retry.is_some()
+                    )
+                });
         }
+        false
     }
 
     fn last_settled_message<'a>(&self, t: &'a Transcript) -> Option<&'a opencode_kit::model::Message> {
