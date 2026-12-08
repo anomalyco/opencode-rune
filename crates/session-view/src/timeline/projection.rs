@@ -207,6 +207,7 @@ struct Tail {
     older: bool,
     busy: bool,
     stopped: bool,
+    flags: [bool; 3],
     actions: Option<usize>,
     queued: Option<String>,
     inbox: u64,
@@ -360,10 +361,12 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
 }
 
 fn tail_of<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs) -> Tail {
+    let live_step = span::trailing_live_step(&t.messages[..inp.shown]);
     Tail {
         older: inp.older,
         busy: inp.busy,
         stopped: inp.stopped,
+        flags: [live_step, s.working_label_for(&t.session).is_some(), s.subagents_awaited(&t.session) > 0],
         actions: inp.actions,
         queued: inp.queued.map(str::to_owned),
         inbox: inbox_hash(s, &t.session),

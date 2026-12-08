@@ -203,9 +203,7 @@ impl<'a> TurnBuild<'a> {
         // Transcripts without a trailing `NoticeKind::Idle` (paged/restored/fixture turns) keep
         // completed or errored steps permanently settled while preserving inter-step liveness for
         // open SSE runs (`packages/session-ui/src/timeline/turn-phase-machine.ts:15,57`).
-        let step_live = |a: &model::Assistant| {
-            a.error.is_none() && (a.completed.is_none() || model::is_live_run_step(&a.id))
-        };
+        let step_live = assistant_step_live;
         let shell_live = |failed: bool, step: &model::Assistant| {
             !failed
                 && step.completed.is_none()
@@ -591,9 +589,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
         Some(last) => {
             let assistant_settled = matches!(&messages[last], Message::Assistant(a) if {
                 let idle_after = messages[last + 1..].iter().any(|m| matches!(m, Message::Notice(n) if n.kind == model::NoticeKind::Idle));
-                let step_done = (a.completed.is_some() && !model::is_live_run_step(&a.id))
-                    || (a.error.is_some() && a.retry.is_none());
-                (idle_after || step_done) && s.subagents_awaited(&t.session) == 0
+                (idle_after || !assistant_step_live(a)) && s.subagents_awaited(&t.session) == 0
             });
             let tail_busy = inp.busy && !assistant_settled;
             let at = out.tail_at(t, open.first);
@@ -649,6 +645,20 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
         });
     }
     out.finish(t)
+}
+
+pub(super) fn trailing_live_step(messages: &[Message]) -> bool {
+    messages.iter().rev().find_map(|m| match m {
+        Message::Assistant(a) => Some(model::is_live_run_step(&a.id)),
+        Message::Notice(n) if n.kind == model::NoticeKind::Idle => Some(false),
+        Message::User { .. } | Message::Note { .. } => Some(false),
+        Message::Notice(_) | Message::Compaction(_) => None,
+    }).unwrap_or(false)
+}
+
+fn assistant_step_live(a: &model::Assistant) -> bool {
+    (a.error.is_none() || a.retry.is_some())
+        && (a.completed.is_none() || model::is_live_run_step(&a.id))
 }
 
 /// Seals turn `open`: a finished turn with a reply or interruption ends in its settled footer

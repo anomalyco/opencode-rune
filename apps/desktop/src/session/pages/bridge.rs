@@ -99,6 +99,7 @@ impl App {
                     let from = t.merge_from(messages);
                     ((from != usize::MAX).then_some(from), ())
                 });
+                self.sync_live_run(&id);
             }
             ReadOf::Before(cursor) if self.pages.bridges.get(&id).is_some_and(|h| h.awaits(cursor)) => {
                 let Some(held) = self.pages.remove_bridge(&id) else { return };

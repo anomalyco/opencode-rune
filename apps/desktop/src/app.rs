@@ -604,6 +604,34 @@ impl App {
         self.inboxes.get(id).is_some_and(|i| i.steering().next().is_some() || i.compaction.is_some())
     }
 
+    pub(crate) fn run_sync_for(&self, id: &str) -> opencode_kit::model::RunSync {
+        if self.stops.pending(id) || self.stops.has(id) {
+            opencode_kit::model::RunSync::Idle
+        } else if self.running.contains(id) {
+            if self.inbox_busy(id) {
+                opencode_kit::model::RunSync::RunningWithPendingSteer
+            } else {
+                opencode_kit::model::RunSync::Running
+            }
+        } else if self.stops.active_sync.synced() {
+            opencode_kit::model::RunSync::Idle
+        } else {
+            opencode_kit::model::RunSync::RunningWithPendingSteer
+        }
+    }
+
+    pub(crate) fn sync_live_run(&self, id: &str) {
+        if let Some(t) = rune::Tracked::untracked(&self.transcripts).get(id) {
+            t.sync_live_run(self.run_sync_for(id));
+        }
+    }
+
+    pub(crate) fn sync_all_live_runs(&self) {
+        for (id, t) in rune::Tracked::untracked(&self.transcripts) {
+            t.sync_live_run(self.run_sync_for(id));
+        }
+    }
+
     fn last_settled_message<'a>(&self, t: &'a Transcript) -> Option<&'a opencode_kit::model::Message> {
         t.messages.iter().rev().find(|m| {
             !matches!(m, opencode_kit::model::Message::Notice(_))

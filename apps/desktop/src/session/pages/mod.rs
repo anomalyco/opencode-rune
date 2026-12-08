@@ -590,7 +590,7 @@ impl crate::App {
             ((dirty != usize::MAX).then_some(dirty), (first, delivered))
         });
         if first && !page.history { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); }
-        self.settle_inbox(id, &delivered);
+        self.settle_inbox(id, &delivered); if !page.history { self.sync_live_run(id); }
         let active_srv = crate::servers::runtime::active(self).clone();
         crate::restore::clear_boot_preview(self, &active_srv, id);
         if cold { self.launch.cold_transcripts.remove(id); }

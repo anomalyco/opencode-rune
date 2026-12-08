@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-pub use self::streaming::is_live_run_step;
+pub use self::streaming::{RunSync, is_live_run_step};
 use self::streaming::{
     clear_live_run_transcript, clear_streaming_message, clear_streaming_messages,
     clear_streaming_transcript, is_streaming, mark_live_run_step, mark_streaming,
-    retain_streaming_parts, stream_ordinal, unmark_live_run_step, unmark_streaming,
+    reconcile_caught_live_run, retain_streaming_parts, stream_ordinal, sync_live_run_messages,
+    unmark_live_run_step, unmark_streaming,
 };
 
 use super::{
@@ -103,7 +104,14 @@ impl Transcript {
     /// [`Transcript::merge`] after a dropped stream (which, like any page read, keeps the text a
     /// step shows where the page's copy is only a start of it): an open step this page brings
     /// that the drop hid joins the barrier, and a step the page says ended leaves it.
+    /// Reconciles active-run step marks against authoritative server execution status.
+    pub fn sync_live_run(&self, sync: RunSync) {
+        sync_live_run_messages(&self.messages, sync);
+    }
+
     pub fn merge_caught(&mut self, fresh: Vec<Message>, gapped: &mut HashSet<String>) {
+        let had_active_run = gapped.iter().any(|id| id != UNSEEN)
+            || self.messages.iter().rev().any(|m| matches!(m, Message::Assistant(a) if is_live_run_step(&a.id)));
         let unseen = gapped.remove(UNSEEN);
         for m in &fresh {
             let Message::Assistant(new) = m else { continue };
@@ -114,11 +122,11 @@ impl Transcript {
             }
             if !open {
                 gapped.remove(&new.id);
-                unmark_live_run_step(&new.id);
             }
         }
         clear_streaming_messages(gapped);
         self.merge(fresh);
+        reconcile_caught_live_run(&self.messages, had_active_run);
     }
 
     pub fn merge(&mut self, fresh: Vec<Message>) {
@@ -283,7 +291,6 @@ impl Transcript {
             "session.prompted" | "session.user.message" => {
                 let id = s(&d["messageID"]);
                 if id.is_empty() || self.contains_id(&id) { return None; }
-                clear_live_run_transcript(&self.messages);
                 if super::user_files(&id).is_empty() {
                     let mut files = super::parse_user_attachments(&d["files"]);
                     if files.is_empty()
@@ -436,11 +443,9 @@ impl Transcript {
             "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
                 // The run ends, as the idle message the server records says (a shutdown resumes it).
                 let before = self.messages.len();
+                clear_streaming_transcript(&self.messages);
+                clear_live_run_transcript(&self.messages);
                 let ending = !(ty == "session.execution.interrupted" && d["reason"] == "shutdown");
-                if ending {
-                    clear_streaming_transcript(&self.messages);
-                    clear_live_run_transcript(&self.messages);
-                }
                 let idle = ending && self.apply_idle(d);
                 let mut low = idle.then_some(before);
                 if let Some((idx, Message::Assistant(a))) = self
@@ -651,6 +656,8 @@ impl Transcript {
                     unmark_live_run_step(&mid);
                     a.error = Some(d["error"]["message"].as_str().unwrap_or("The step failed").to_owned());
                     a.failure = StepError::parse(&d["error"]);
+                } else {
+                    mark_live_run_step(&mid);
                 }
                 a.shrink_settled();
                 Some(msg_at)
@@ -666,6 +673,7 @@ impl Transcript {
                 let at = self.visible_len(to);
                 if at == self.messages.len() { return unpacked.then_some(0); }
                 clear_streaming_transcript(&self.messages[at..]);
+                clear_live_run_transcript(&self.messages);
                 self.messages.truncate(at);
                 if self.messages.capacity() > self.messages.len().saturating_add(32) { self.messages.shrink_to_fit(); }
                 Some(0)
