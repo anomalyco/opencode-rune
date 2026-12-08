@@ -720,7 +720,7 @@ impl App {
             model: opencode_kit::model::ModelRef::parse(&data["model"]),
             agent: data["agent"].as_str().unwrap_or("").to_owned(),
             created,
-            metadata: data["metadata"].clone(),
+            metadata: opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
             browser: opencode_kit::model::BrowserGrant::of(&data["permissions"]),
             ..Default::default()
         });
@@ -745,7 +745,7 @@ impl App {
                 let info = i.clone();
                 self.inbox_file(info);
             }
-            "session.metadata.updated" => i.metadata = data["metadata"].clone(),
+            "session.metadata.updated" => i.metadata = opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
             _ => return false,
         }
         true

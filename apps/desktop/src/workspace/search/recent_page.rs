@@ -156,12 +156,24 @@ impl Reload {
     }
 }
 
+/// High-water retention ceiling for `ServerData::sessions` after merging a fresh newest-500 page.
+/// All protected rows (fresh page, open tabs across windows, active route/opening, running/stopping/
+/// starting/pending/request/inbox/unsent sessions, resident transcripts, newest `ARCHIVED_LIMIT`
+/// archived roots, direct children of open tabs/transcripts, and their ancestor chains) are always
+/// kept even when their combined count exceeds this ceiling.
+const MAX_RETAINED_SESSIONS: usize = 1_000;
+
+/// Minimum `sessions` vector capacity retained before `shrink_to` reclaims peak list spikes.
+const MIN_SHRINK_CAPACITY: usize = 256;
+
 impl App {
     /// Replace the page, dropping active roots that vanished from it (archived or deleted while
-    /// disconnected) unless open in a tab or active route, which are re-verified via `Lookup`.
+    /// disconnected) unless open in a tab or active route, which are re-verified via `Lookup`,
+    /// then pruning excess stale unreferenced rows above [`MAX_RETAINED_SESSIONS`].
     pub(crate) fn sessions_listed(&mut self, mut list: Vec<SessionInfo>) {
         let prev_listed: HashSet<String> = self.recent_page.times.keys().cloned().collect();
-        let complete = list.len() < opencode_kit::client::SESSION_INDEX_LIMIT;
+        let incoming_len = list.len();
+        let complete = incoming_len < opencode_kit::client::SESSION_INDEX_LIMIT;
         self.recent_page.listed(&list);
         let new_oldest = self.recent_page.range.map(|(min, _)| min);
         self.recent_reload.step(Event::Listed, Instant::now());
@@ -185,12 +197,184 @@ impl App {
             }
             list.push(old);
         }
+        self.prune_stale_sessions(&here, incoming_len, &verify, &mut list);
+        let floor = list.len().max(MIN_SHRINK_CAPACITY);
+        if list.capacity() > floor.saturating_mul(2) {
+            list.shrink_to(floor);
+        }
         *self.sessions = list;
         if let Source::Live { requests: Some(r), .. } = &*self.source {
             for id in verify { r.send(Request::Lookup(id)).ok(); }
         }
         self.sidebar_inbox.heard_sessions();
         self.note_tab_titles();
+    }
+
+    /// Bounds monotonic `ServerData::sessions` growth across long multi-server runs by trimming
+    /// unreferenced stale rows (completed subagents first, then aged archived roots beyond
+    /// `ARCHIVED_LIMIT`, then aged-out unarchived roots) whenever `list.len()` exceeds
+    /// [`MAX_RETAINED_SESSIONS`]. Skips trimming during the brief multi-window startup gap while a
+    /// sibling window has not yet reported its shown tabs/route.
+    fn prune_stale_sessions(
+        &self,
+        here: &opencode_kit::servers::ServerKey,
+        incoming_len: usize,
+        verify: &[String],
+        list: &mut Vec<SessionInfo>,
+    ) {
+        let len = list.len();
+        if len <= MAX_RETAINED_SESSIONS || crate::windows::any_other_window_unreported(&self.window.id) {
+            return;
+        }
+        let other_shown = crate::windows::other_windows_shown(&self.window.id, here);
+        let keep = {
+            let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(len);
+            for (i, s) in list.iter().enumerate() {
+                id_to_idx.entry(s.id.as_str()).or_insert(i);
+            }
+            let mut protected = vec![false; len];
+            let mut tab_or_transcript = vec![false; len];
+            protected[..incoming_len.min(len)].fill(true);
+            let mark = |id: &str, keep_children: bool, prot: &mut [bool], kids: &mut [bool]| {
+                if let Some(&idx) = id_to_idx.get(id) {
+                    prot[idx] = true;
+                    if keep_children {
+                        kids[idx] = true;
+                    }
+                }
+            };
+            for tab in &*self.tabs {
+                if !tab.is_draft() && tab.server == *here {
+                    mark(&tab.id, true, &mut protected, &mut tab_or_transcript);
+                }
+            }
+            if let Some(pins) = self.kernel.slots.try_untracked(&crate::tabs::pins::PINS) {
+                for r in pins.doc.refs() {
+                    if r.server == *here {
+                        mark(&r.session_id, false, &mut protected, &mut tab_or_transcript);
+                    }
+                }
+            }
+            for id in &other_shown {
+                mark(id, true, &mut protected, &mut tab_or_transcript);
+            }
+            if let crate::Route::Session { id, server } = &*self.route
+                && server == here
+            {
+                mark(id, true, &mut protected, &mut tab_or_transcript);
+            }
+            if let Some(opening) = self.opening.as_ref() {
+                mark(&opening.id, true, &mut protected, &mut tab_or_transcript);
+                if let crate::Route::Session { id, server } = &opening.from
+                    && server == here
+                {
+                    mark(id, true, &mut protected, &mut tab_or_transcript);
+                }
+            }
+            for id in &*self.running {
+                mark(id, false, &mut protected, &mut tab_or_transcript);
+            }
+            for p in &*self.pending {
+                mark(p.session(), false, &mut protected, &mut tab_or_transcript);
+            }
+            for (sid, _) in &*self.requests {
+                mark(sid, false, &mut protected, &mut tab_or_transcript);
+            }
+            for (sid, inbox) in &*self.inboxes {
+                if !inbox.items.is_empty() || inbox.compaction.is_some() {
+                    mark(sid, false, &mut protected, &mut tab_or_transcript);
+                }
+            }
+            for id in verify {
+                mark(id, false, &mut protected, &mut tab_or_transcript);
+            }
+            for sid in self.transcripts.keys() {
+                mark(sid, true, &mut protected, &mut tab_or_transcript);
+            }
+            for (i, s) in list.iter().enumerate() {
+                if !protected[i]
+                    && (self.stops.has(&s.id)
+                        || self.queue.starts.has(&s.id)
+                        || self.unsent.latest_for_session(&s.id).is_some())
+                {
+                    protected[i] = true;
+                }
+            }
+            let arch_limit = crate::inbox_model::ARCHIVED_LIMIT;
+            for a in self.inbox_archived().iter().take(arch_limit) {
+                mark(&a.id, false, &mut protected, &mut tab_or_transcript);
+            }
+            let mut archived_roots: Vec<usize> = (0..len)
+                .filter(|&i| list[i].parent.is_none() && list[i].archived.is_some())
+                .collect();
+            if archived_roots.len() > arch_limit {
+                archived_roots.select_nth_unstable_by_key(arch_limit, |&i| {
+                    let s = &list[i];
+                    (std::cmp::Reverse(s.archived.unwrap_or(0)), std::cmp::Reverse(s.active_ms()), i)
+                });
+                archived_roots.truncate(arch_limit);
+            }
+            for i in archived_roots {
+                protected[i] = true;
+            }
+            // Protect direct children of open tabs, shown routes, opening targets, and resident
+            // transcripts so parent timelines, activity panels, and subagent counts stay exact.
+            for (i, s) in list.iter().enumerate() {
+                if let Some(parent) = s.parent.as_deref()
+                    && let Some(&p_idx) = id_to_idx.get(parent)
+                    && tab_or_transcript[p_idx]
+                {
+                    protected[i] = true;
+                }
+            }
+            // Protect the full transitive ancestor chain of every protected session. Stopping when
+            // a parent is already marked is cycle-safe and strictly O(N) because the outer loop
+            // visits every initially protected node and each newly marked node is walked at once.
+            for start in 0..len {
+                if !protected[start] {
+                    continue;
+                }
+                let mut cur = start;
+                while let Some(parent) = list[cur].parent.as_deref()
+                    && let Some(&p_idx) = id_to_idx.get(parent)
+                {
+                    if protected[p_idx] {
+                        break;
+                    }
+                    protected[p_idx] = true;
+                    cur = p_idx;
+                }
+            }
+            let protected_count = protected.iter().filter(|&&k| k).count();
+            let budget = MAX_RETAINED_SESSIONS.saturating_sub(protected_count);
+            if budget > 0 {
+                let mut unprotected: Vec<usize> = (0..len).filter(|&i| !protected[i]).collect();
+                if unprotected.len() > budget {
+                    unprotected.select_nth_unstable_by_key(budget, |&i| {
+                        let s = &list[i];
+                        let tier: u8 = if s.parent.is_some() {
+                            2
+                        } else if s.archived.is_some() {
+                            1
+                        } else {
+                            0
+                        };
+                        (tier, std::cmp::Reverse(s.active_ms()), i)
+                    });
+                    unprotected.truncate(budget);
+                }
+                for i in unprotected {
+                    protected[i] = true;
+                }
+            }
+            protected
+        };
+        let mut i = 0usize;
+        list.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
     }
 
     pub(crate) fn schedule_recent_reload(&mut self) {
