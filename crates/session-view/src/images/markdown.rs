@@ -13,18 +13,20 @@ use std::sync::{Arc, Mutex};
 use rune::{Image, ImageCache, Pixels, Waker};
 
 use super::FullLoad;
-use super::budget::{self, GLOBAL_MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, PeerScope, Residency};
+use super::budget::{self, GLOBAL_MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_BYTES_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, PeerScope, Residency};
 use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, is_recent_frame, live_weight, load_thumb, md_effective_pt, scaled_weight, shrink_map};
 
 /// Maximum decoded CPU pixel bytes kept in `MdStore` (recent-frame images are always pinned).
 pub(super) const MD_PIXEL_BUDGET: usize = 16 << 20;
 /// Tighter decoded pixel budget kept when resting (recent-frame images remain pinned).
 pub(super) const MD_REST_PIXEL_BUDGET: usize = 8 << 20;
-/// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots while active or
-/// on mounted-tab rest (prevents refetch loops on large GIFs/images and keeps lightbox full-res).
+/// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots while active.
+/// Every `Source` is either `File` or public HTTP(S) `Web` (`image_source` rejects `data:` URIs),
+/// so evicted offscreen bytes cleanly refetch on scroll-back or lightbox `full_load`.
 pub(super) const MD_BYTES_BUDGET: usize = 24 << 20;
-/// Tighter encoded bytes kept in `MdStore` when a server has zero open tabs (`MdStore::rest`).
-const MD_REST_BYTES_BUDGET: usize = 6 << 20;
+/// Tighter encoded bytes kept in `MdStore` at idle rest (`trim_rest`, keeping recent-frame and
+/// open lightbox entries pinned) and on 0-tab/parked servers (`MdStore::rest`).
+pub(super) const MD_REST_BYTES_BUDGET: usize = 6 << 20;
 /// Cap on cached `Slot::Failed` records (e.g. dead favicons / missing paths).
 const MD_MAX_FAILED_ENTRIES: usize = 256;
 /// Maximum simultaneous markdown image fetch+decode worker tasks (bounds peak RAM).
@@ -379,8 +381,15 @@ impl MdStore {
                 *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
             }
         }
-        self.trim_with_global(0, MD_REST_BYTES_BUDGET, None, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, false, PeerScope::ParkedOnly);
+        self.trim_with_global(0, MD_REST_BYTES_BUDGET, None, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_REST_BYTES_BUDGET, false, PeerScope::ParkedOnly);
         shrink_map(&mut self.slots.borrow_mut(), 0);
+    }
+
+    /// Trims decoded pixels and offscreen encoded bytes down to rest ceilings while preserving
+    /// recent-frame entries and any image currently open in the lightbox (`pin`).
+    pub(super) fn trim_rest(&self, pin: Option<(Option<&str>, &str)>) {
+        let pin_src = pin.and_then(|(dir, src)| image_source(dir, src));
+        self.trim_with_global(MD_REST_PIXEL_BUDGET, MD_REST_BYTES_BUDGET, pin_src.as_ref(), GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_REST_BYTES_BUDGET, true, PeerScope::ParkedOnly);
     }
 
     pub(super) fn trim(&self, pixel_budget: usize, bytes_budget: usize, global_pixel_budget: usize, pixel_scope: PeerScope) {

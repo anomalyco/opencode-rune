@@ -39,10 +39,13 @@ pub(super) const PREPARE_PIXEL_BUDGET: usize = 8 << 20;
 pub const PIXEL_BUDGET: usize = 24 << 20;
 /// Tighter decoded pixel budget kept when resting (current-frame tiles remain pinned).
 pub const REST_PIXEL_BUDGET: usize = 8 << 20;
-/// Maximum encoded `media:` ref bytes kept in `MediaStore` while active or on mounted-tab rest
-/// (preserves full-resolution bytes for lightbox opens after idle rest without refetching).
+/// Maximum encoded `media:` ref bytes kept in `MediaStore` while active.
+/// `refs` holds only server-backed `media:<hash>` blobs (inline/`data:` attachments live in
+/// `Attachment.bytes` and are never evicted here).
 pub const REF_BYTES_BUDGET: usize = 24 << 20;
-/// Tighter encoded `media:` ref bytes kept when a server has zero open tabs (`rest_pixels`).
+/// Tighter encoded `media:` ref bytes kept at idle rest (`rest`, with current-frame and open
+/// lightbox entries pinned) and on 0-tab/parked servers (`rest_pixels`). Offscreen entries
+/// refetch on demand via `Media::get` / `full_load` when scrolled back or opened in lightbox.
 pub const REST_REF_BYTES_BUDGET: usize = 6 << 20;
 /// Cap on auxiliary metadata caches (`ref_sizes`, `shas`, and failed `Media.state` records).
 pub const MAX_META_ENTRIES: usize = 256;
@@ -351,6 +354,13 @@ pub struct Media {
 }
 
 impl Media {
+    /// Whether a server fetch callback is wired so evicted `media:` refs can be refetched.
+    /// Offline fixtures injected via `fixture_media` leave the fetcher `Unset` and must not
+    /// have their encoded bytes dropped at rest.
+    pub(super) fn can_refetch(&self) -> bool {
+        !matches!(*self.fetcher.borrow(), FetcherState::Unset)
+    }
+
     pub(super) fn set_fetch(&mut self, fetch: Fetch) {
         let mut f = self.fetcher.borrow_mut();
         *f = step_fetcher(std::mem::take(&mut *f), FetcherEvent::SetFetch(fetch));

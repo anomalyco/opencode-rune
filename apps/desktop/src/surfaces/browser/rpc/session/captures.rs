@@ -7,8 +7,8 @@ use opencode_kit::servers::ServerKey;
 use super::SessionAttachment;
 
 /// Maximum combined desktop-owned capture bytes across all sessions before oldest idle-session
-/// captures are evicted (64 MiB). Active-family and busy sessions are never evicted.
-pub(in super::super) const MAX_GLOBAL_IDLE_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+/// captures are evicted (16 MiB). Active-family and busy sessions are never evicted.
+pub(in super::super) const MAX_GLOBAL_IDLE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Enforces [`MAX_GLOBAL_IDLE_CAPTURE_BYTES`] across all sessions by evicting the oldest
 /// captures from idle sessions (sorted by oldest `last_activity`). Never evicts from any
@@ -50,6 +50,11 @@ pub(in super::super) fn prune_idle_captures(
         let Some(evicted) = evict_oldest_capture(att) else {
             break;
         };
+        if att.captures.is_empty() {
+            att.captures.shrink_to_fit();
+            att.capture_lru.clear();
+            att.capture_lru.shrink_to_fit();
+        }
         total = total.saturating_sub(evicted);
     }
 }

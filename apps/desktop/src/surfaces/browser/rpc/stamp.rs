@@ -8,8 +8,7 @@ use super::workers::connected_bases_version;
 use super::{BROWSER_RPC, BrowserRpcState};
 use crate::App;
 
-/// Matches `session::captures::MAX_GLOBAL_IDLE_CAPTURE_BYTES`.
-const MAX_IDLE_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+use super::session::MAX_GLOBAL_IDLE_CAPTURE_BYTES;
 
 #[inline]
 fn cell<T>(t: &Tracked<T>) -> (u32, u64) {
@@ -160,7 +159,7 @@ pub(super) fn step4_quiet(app: &App, st: &BrowserRpcState, now: Instant, tabs_st
         for list in att.captures.values() {
             for c in list {
                 capture_bytes = capture_bytes.saturating_add(c.bytes.len());
-                if capture_bytes > MAX_IDLE_CAPTURE_BYTES {
+                if capture_bytes > MAX_GLOBAL_IDLE_CAPTURE_BYTES {
                     return None;
                 }
             }

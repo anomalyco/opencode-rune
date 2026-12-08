@@ -3,8 +3,8 @@
 //!
 //! Multiple connected servers (and multiple desktop windows) each own a `MediaStore` on the UI
 //! thread. Without coordination, `N` connected servers multiply the per-store active ceiling
-//! (`88 MiB`) to `N × 88 MiB` (`352 MiB` on 4 servers) and mounted-rest ceiling (`64 MiB`) to
-//! `N × 64 MiB` (`256 MiB` on 4 servers), while each parked server's frozen per-store `frame`
+//! (`88 MiB`) to `N × 88 MiB` (`352 MiB` on 4 servers) and mounted-rest ceiling (`28 MiB`) to
+//! `N × 28 MiB` (`112 MiB` on 4 servers), while each parked server's frozen per-store `frame`
 //! counter kept its last visible thumbnails permanently pinned.
 //!
 //! This module keeps `session-view` app-agnostic (standalone examples work with zero registration
@@ -17,8 +17,9 @@
 //!   `is_recent_frame` alone would drop visible Copy/Save/drag/lightbox bytes). The `24 MiB`
 //!   encoded-byte cap across simultaneously `Active` windows is therefore a soft target when both
 //!   windows hold live bytes.
-//! - **Rest ceilings** (`GLOBAL_REST_PIXEL_BUDGET`, `GLOBAL_MD_REST_PIXEL_BUDGET`) apply only to
-//!   the caller and `Parked` peers; a resting or 0-tab store never trims an `Active` peer.
+//! - **Rest ceilings** (`GLOBAL_REST_PIXEL_BUDGET`, `GLOBAL_REST_REF_BYTES_BUDGET`,
+//!   `GLOBAL_MD_REST_PIXEL_BUDGET`, `GLOBAL_MD_REST_BYTES_BUDGET`) apply only to the caller and
+//!   `Parked` peers; a resting or 0-tab store never trims an `Active` peer.
 //! - **`Parked` callers** yield from **themselves first** (down to `0`) before touching other
 //!   `Parked` peers (e.g. an incoming server during `swap_to`), and never touch `Active` peers.
 //! - **`Active` callers** trim locally first, then `Parked` peers oldest-first (`protect_frame =
@@ -39,16 +40,20 @@ use super::{Fetched, InlineEntry};
 pub(super) const GLOBAL_PIXEL_BUDGET: usize = 32 << 20;
 /// Global decoded CPU pixel ceiling enforced against the caller and `Parked` peers on idle rest.
 pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 12 << 20;
-/// Global encoded `media:` ref byte ceiling (hard across `Parked` peers; soft across multiple
-/// simultaneously `Active` windows so another window's live bytes are never dropped).
+/// Global encoded `media:` ref byte ceiling while active (hard across `Parked` peers; soft
+/// across simultaneously `Active` windows so another window's live bytes are never dropped).
 pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
+/// Global encoded `media:` ref byte ceiling enforced against the caller and `Parked` peers on rest.
+pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 8 << 20;
 /// Global decoded markdown CPU pixel ceiling across all live `MdStore`s while active.
 pub(super) const GLOBAL_MD_PIXEL_BUDGET: usize = 16 << 20;
 /// Global decoded markdown CPU pixel ceiling enforced against the caller and `Parked` peers on rest.
 pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 8 << 20;
-/// Global encoded markdown byte ceiling (hard across `Parked` peers; soft across multiple
-/// simultaneously `Active` windows so memoized `TurnText` rows retain Copy/Save/drag/lightbox bytes).
+/// Global encoded markdown byte ceiling while active (hard across `Parked` peers; soft across
+/// simultaneously `Active` windows so memoized `TurnText` rows keep live bytes).
 pub(super) const GLOBAL_MD_BYTES_BUDGET: usize = 24 << 20;
+/// Global encoded markdown byte ceiling enforced against the caller and `Parked` peers on rest.
+pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 8 << 20;
 
 /// Warm decoded CPU pixel floor kept by a newly parked server store (`park()` / `trim_active()`).
 pub(super) const PARKED_PIXEL_BUDGET: usize = 4 << 20;
@@ -229,10 +234,16 @@ impl StoreSlot {
         }
     }
 
-    pub(super) fn evict_local_and_global_ref_bytes(&self, local_budget: usize, pin: Option<&str>, protect_frame: bool) {
+    pub(super) fn evict_local_and_global_ref_bytes(
+        &self,
+        local_budget: usize,
+        global_budget: usize,
+        pin: Option<&str>,
+        protect_frame: bool,
+    ) {
         let cur_frame = protect_frame.then(|| self.protect_frame()).flatten();
         let self_bytes = self.run_local_ref_bytes(local_budget, pin, cur_frame);
-        let excess = total_ref_bytes_excess(self.id, self_bytes, GLOBAL_REF_BYTES_BUDGET);
+        let excess = total_ref_bytes_excess(self.id, self_bytes, global_budget);
         if excess == 0 {
             return;
         }
@@ -254,7 +265,7 @@ impl StoreSlot {
     pub(super) fn trim_parked(&self, media: &cache::Media) {
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
         self.evict_local_and_global_pixels(PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, cache::Pin::None, PeerScope::ParkedOnly);
-        self.evict_local_and_global_ref_bytes(PARKED_REF_BYTES_BUDGET, None, false);
+        self.evict_local_and_global_ref_bytes(PARKED_REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET, None, false);
         media.prune_orphaned_ready(&self.refs.borrow());
         self.markdown.trim(MD_PARKED_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, PeerScope::ParkedOnly);
         self.shrink_tables(0);

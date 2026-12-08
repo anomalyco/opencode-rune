@@ -19,7 +19,8 @@ use super::exec::ActiveCommand;
 use super::frames::TabFrameState;
 use crate::App;
 
-const MAX_SESSION_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+/// Per-session capture byte ceiling (8 MiB; every single wire file is <= `MAX_FILE_BYTES` = 5 MiB).
+const MAX_SESSION_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Process-wide monotonic identifier assigned to each [`SessionAttachment`] so a late
 /// `WorkerMsg::AttachEnded` / `PluginsListed` from a disposed attachment cannot affect its
@@ -29,7 +30,7 @@ static NEXT_ATTACHMENT_GEN: AtomicU64 = AtomicU64::new(1);
 mod captures;
 mod outbound;
 mod refs;
-pub(super) use captures::prune_idle_captures;
+pub(super) use captures::{MAX_GLOBAL_IDLE_CAPTURE_BYTES, prune_idle_captures};
 use outbound::{OutboundMsg, OutboundWorker};
 pub(super) use refs::TabRefs;
 
@@ -567,7 +568,7 @@ impl SessionAttachment {
     }
 
     /// Stores a capture while bounding BOTH per-tab count (<= 16) and session-wide memory
-    /// (<= 32 MiB) so repeated captures across many tabs cannot OOM the app.
+    /// (<= 8 MiB) so repeated captures across many tabs cannot OOM the app.
     pub fn record_capture(&mut self, host_id: u64, file: CapturedFile) {
         self.last_activity = Instant::now();
         self.capture_lru.push_back((host_id, file.id.clone()));
@@ -598,6 +599,9 @@ impl SessionAttachment {
                 && !v.is_empty()
             {
                 let evicted = v.remove(0);
+                if v.is_empty() {
+                    self.captures.remove(&tid);
+                }
                 self.capture_lru.retain(|(h, id)| !(*h == tid && id == &evicted.id));
             } else {
                 break;

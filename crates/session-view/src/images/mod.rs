@@ -24,9 +24,9 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 
 use budget::{
-    GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET,
-    GLOBAL_REST_PIXEL_BUDGET, PARKED_PIXEL_BUDGET, PeerScope, Residency, ResidencyEffect,
-    ResidencyEvent, StoreSlot, step_residency,
+    GLOBAL_MD_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET,
+    GLOBAL_REST_PIXEL_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, PARKED_PIXEL_BUDGET, PeerScope,
+    Residency, ResidencyEffect, ResidencyEvent, StoreSlot, step_residency,
 };
 pub use cache::Media;
 use cache::{
@@ -338,19 +338,21 @@ impl MediaStore {
         self.slot.shrink_tables(16);
     }
 
-    /// Trims decoded pixels + encoded ref bytes down to rest budgets; parked servers drop all
-    /// decoded CPU pixels while keeping warm encoded bytes within rest budgets.
+    /// Trims decoded pixels + offscreen refetchable encoded bytes down to rest budgets (keeping
+    /// recent-frame tiles, inline/`data:` attachments, offline fixtures, and open lightbox pinned).
     pub fn rest(&self) {
-        if self.slot.residency.get() == Residency::Parked {
-            self.rest_pixels();
-            return;
-        }
+        if self.slot.residency.get() == Residency::Parked { self.rest_pixels(); return; }
+        let (ref_pin, md_pin) = match self.viewing.as_ref().map(|v| &v.dragged) {
+            Some(Dragged::File(f)) => (f.media.as_deref(), None),
+            Some(Dragged::Markdown { directory, src }) => (None, Some((directory.as_deref(), src.as_str()))),
+            None => (None, None),
+        };
         prune_orphan_inline(&mut self.slot.images.borrow_mut(), &self.slot.refs.borrow(), &self.media.state);
         // Rest ceilings apply only to `self` and `Parked` peers — never trim an `Active` peer.
-        self.slot.evict_local_and_global_pixels(REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, cache::Pin::None, PeerScope::ParkedOnly);
-        self.evict_ref_bytes(REF_BYTES_BUDGET, None, true);
+        self.slot.evict_local_and_global_pixels(REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, ref_pin.map_or(cache::Pin::None, cache::Pin::Ref), PeerScope::ParkedOnly);
+        if self.media.can_refetch() { self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, true); }
         self.media.prune_orphaned_ready(&self.slot.refs.borrow());
-        self.markdown.trim(markdown::MD_REST_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, PeerScope::ParkedOnly);
+        self.markdown.trim_rest(md_pin);
         self.slot.shrink_tables(0);
     }
 
@@ -373,7 +375,7 @@ impl MediaStore {
             }
         }
         drop((state, refs));
-        self.evict_ref_bytes(REST_REF_BYTES_BUDGET, None, false);
+        if self.media.can_refetch() { self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, None, false); }
         self.media.prune_orphaned_ready(&self.slot.refs.borrow());
         self.markdown.rest();
         self.slot.shrink_tables(0);
@@ -553,7 +555,7 @@ impl MediaStore {
     }
 
     fn evict_ref_bytes(&self, local_budget: usize, pin: Option<&str>, protect_frame: bool) {
-        self.slot.evict_local_and_global_ref_bytes(local_budget, pin, protect_frame);
+        self.slot.evict_local_and_global_ref_bytes(local_budget, GLOBAL_REF_BYTES_BUDGET, pin, protect_frame);
     }
 
     fn inline_copy(&self, hash: &str) -> Option<PreparedImage> {
