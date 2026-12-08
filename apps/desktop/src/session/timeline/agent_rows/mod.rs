@@ -6,6 +6,7 @@ pub use opencode_feature_timeline_extras::agent_rows::*;
 use std::collections::HashSet;
 
 use opencode_kit::model::{SessionInfo, ToolStatus, Transcript};
+use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use serde_json::Value;
 
@@ -33,6 +34,10 @@ impl AgentRowsHost for App {
     fn running_sessions(&self) -> &HashSet<String> {
         &self.running
     }
+
+    fn server_key(&self) -> &ServerKey {
+        crate::servers::runtime::active(self)
+    }
 }
 
 impl App {
@@ -59,6 +64,12 @@ impl App {
 
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     opencode_feature_timeline_extras::agent_rows::poll(s, tx)
+}
+
+/// Extracts and caches a compact [`summary::AgentRowSummary`] for completed child `child`
+/// on `server` immediately before `tab_hibernate` evicts its full `Transcript`.
+pub(crate) fn extract_and_cache_agent_summary(s: &mut App, server: &ServerKey, child: &str) {
+    opencode_feature_timeline_extras::agent_rows::extract_and_cache_summary(s, server, child);
 }
 
 pub(crate) mod steered_stories;

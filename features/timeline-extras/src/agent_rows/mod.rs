@@ -2,12 +2,14 @@
 //! and how it ended (`session_view::subagent_card` draws it).
 
 pub mod calls;
+pub mod summary;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use opencode_kit::model::{Assistant, Message, Part, SessionInfo, ToolStatus, Transcript};
+use opencode_kit::model::{SessionInfo, ToolStatus, Transcript};
+use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use serde_json::Value;
 
@@ -32,6 +34,9 @@ pub trait AgentRowsHost: opencode_kernel::AppEnv {
     fn transcript(&self, id: &str) -> Option<&Transcript>;
     /// Set of currently running session IDs.
     fn running_sessions(&self) -> &HashSet<String>;
+    /// Canonical key of the currently checked-out server (scopes cached child summaries so
+    /// two servers never collide on child session IDs across `Half::swap`).
+    fn server_key(&self) -> &ServerKey;
 }
 
 /// How a live-observed subagent execution ended.
@@ -90,6 +95,8 @@ pub struct Live {
     pub(crate) ends: HashMap<String, Vec<(i64, bool)>>,
     /// When each subagent call began, by its tool part, for calls made while we watched.
     pub called: HashMap<String, i64>,
+    /// Compact summaries for evicted completed child transcripts, scoped per `ServerKey`.
+    pub(crate) summaries: summary::SummaryCache,
     /// The last poll's clock while a running time is shown (`None` while hidden so idle sessions
     /// incur zero 1 Hz writes and fallback reads never see a stale timestamp).
     polled: Option<i64>,
@@ -162,6 +169,40 @@ impl Live {
     pub fn forget_steps(&mut self, child: &str) {
         self.steps.remove(child);
     }
+
+    /// Cached compact summary for evicted child `child` on `server`, if any.
+    pub fn summary(&self, server: &ServerKey, child: &str) -> Option<&summary::AgentRowSummary> {
+        self.summaries.get(server, child)
+    }
+
+    /// Advances `(server, child)`'s explicit [`summary::ChildSummary`] state machine.
+    pub fn step_summary(&mut self, server: &ServerKey, child: &str, event: summary::SummaryEvent) -> bool {
+        self.summaries.apply(server, child, event)
+    }
+
+    /// True if any cached summary belongs to a server no longer accepted by `keep`.
+    pub fn has_stale_servers(&self, keep: impl Fn(&ServerKey) -> bool) -> bool {
+        self.summaries.has_stale_servers(keep)
+    }
+
+    /// Drops all cached summaries for servers no longer accepted by `keep`.
+    pub fn retain_servers(&mut self, keep: impl Fn(&ServerKey) -> bool) {
+        self.summaries.retain_servers(keep);
+    }
+
+    /// True if `server` has any cached summary matching `is_stale`.
+    pub fn has_stale_summaries(&self, server: &ServerKey, is_stale: impl Fn(&str) -> bool) -> bool {
+        self.summaries.has_stale_in(server, is_stale)
+    }
+
+    /// Collects invalidation events for stale cached summaries on `server`.
+    pub fn stale_summary_events(
+        &self,
+        server: &ServerKey,
+        classify: impl Fn(&str) -> Option<summary::SummaryEvent>,
+    ) -> Vec<(String, summary::SummaryEvent)> {
+        self.summaries.stale_events_in(server, classify)
+    }
 }
 
 /// One session's latest steps and when each came, newest last, and the steps it let go of.
@@ -216,8 +257,24 @@ fn format_step_target(name: &str, target: Option<&str>) -> String {
     }
 }
 
-fn first_line(text: &str) -> Option<String> {
+pub(crate) fn first_line(text: &str) -> Option<String> {
     text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.trim_start_matches(['#', '*', '-', ' ']).to_owned())
+}
+
+fn summary_invalidation(ty: &str) -> Option<summary::SummaryEvent> {
+    if ty == "session.deleted" {
+        return Some(summary::SummaryEvent::Deleted);
+    }
+    let resumed = matches!(
+        ty,
+        "session.execution.started"
+            | "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
+            | "session.reasoning.started"
+            | "session.revert.committed"
+    ) || Transcript::may_apply(ty);
+    resumed.then_some(summary::SummaryEvent::Resumed)
 }
 
 /// Keeps [`Live`] up to date from one event; true when what it shows changed.
@@ -234,11 +291,20 @@ pub fn note_agent(host: &mut dyn AgentRowsHost, ty: &str, data: &Value, sid: &st
     if sid.is_empty() || host.session_info(sid).is_some_and(|i| i.parent.is_none()) {
         return false;
     }
+    let mut invalidated = false;
+    if let Some(ev) = summary_invalidation(ty)
+        && host.agent_rows().summaries.contains(host.server_key(), sid)
+    {
+        let server = host.server_key().clone();
+        invalidated = host.agent_rows_mut().step_summary(&server, sid, ev)
+            && ty != "session.deleted";
+    }
     let step = match ty {
         "session.tool.called" => step_of(data["name"].as_str().unwrap_or(""), &data["input"]),
         "session.reasoning.started" => opencode_i18n::t!("ui.sessionTurn.status.thinking").to_owned(),
         "session.execution.started" => {
-            return host.agent_rows_mut().step(LiveEvent::ExecutionStarted { sid: sid.to_owned(), now_ms });
+            return invalidated
+                | host.agent_rows_mut().step(LiveEvent::ExecutionStarted { sid: sid.to_owned(), now_ms });
         }
         "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
             let outcome = if ty == "session.execution.succeeded" {
@@ -247,14 +313,15 @@ pub fn note_agent(host: &mut dyn AgentRowsHost, ty: &str, data: &Value, sid: &st
                 let error = data["error"]["message"].as_str().or(data["error"].as_str()).map(str::to_owned);
                 RunOutcome::Failed { error }
             };
-            return host.agent_rows_mut().step(LiveEvent::ExecutionEnded { sid: sid.to_owned(), outcome, now_ms });
+            return invalidated
+                | host.agent_rows_mut().step(LiveEvent::ExecutionEnded { sid: sid.to_owned(), outcome, now_ms });
         }
-        _ => return false,
+        _ => return invalidated,
     };
     let began = host.agent_rows().began.get(sid).copied().unwrap_or(i64::MIN);
     // The same step again, in the same run.
     if host.agent_rows().steps.get(sid).and_then(|log| log.list.last()).is_some_and(|l| l.1 == step && l.0 >= began) {
-        return false;
+        return invalidated;
     }
     let log = host.agent_rows_mut().steps.entry(sid.to_owned()).or_default();
     log.list.push((now_ms, step));
@@ -266,11 +333,28 @@ pub fn note_agent(host: &mut dyn AgentRowsHost, ty: &str, data: &Value, sid: &st
     true
 }
 
-/// Drops `child`'s step log, so its row reads its steps from a freshly loaded page.
+/// Drops `child`'s step log (and any cached summary), so its row reads from the freshly loaded page.
 pub fn forget_agent_steps(host: &mut dyn AgentRowsHost, child: &str) {
     if host.agent_rows().steps.contains_key(child) {
         host.agent_rows_mut().steps.remove(child);
     }
+    if host.agent_rows().summaries.contains(host.server_key(), child) {
+        let server = host.server_key().clone();
+        host.agent_rows_mut().step_summary(&server, child, summary::SummaryEvent::Rehydrated);
+    }
+}
+
+/// Extracts and caches a compact [`summary::AgentRowSummary`] for completed child `child`
+/// under `server` right before its full `Transcript` is evicted.
+pub fn extract_and_cache_summary(host: &mut dyn AgentRowsHost, server: &ServerKey, child: &str) {
+    let Some(extracted) = summary::extract(host, child) else { return };
+    if extracted.is_empty() {
+        if host.agent_rows().summaries.contains(server, child) {
+            host.agent_rows_mut().step_summary(server, child, summary::SummaryEvent::Deleted);
+        }
+        return;
+    }
+    host.agent_rows_mut().step_summary(server, child, summary::SummaryEvent::Evict(extracted));
 }
 
 /// How call `call` in `parent`, which started `child` or sent it more work, is going: only
@@ -397,35 +481,27 @@ pub(crate) fn steps_in(host: &dyn AgentRowsHost, child: &str, from: Option<i64>,
     Some((shown, count - n))
 }
 
+/// The child's last tool call between `from` and `to` (preferring a live transcript over
+/// a cached evicted summary).
+pub(crate) fn last_tool_in(host: &dyn AgentRowsHost, child: &str, from: Option<i64>, to: Option<i64>) -> Option<String> {
+    if let Some(t) = host.transcript(child) {
+        return summary::extract_last_tool(&t.messages, from, to);
+    }
+    host.agent_rows().summary(host.server_key(), child)?.last_tool(from, to).map(str::to_owned)
+}
+
 /// The child's last tool call since `from`.
 fn last_tool(host: &dyn AgentRowsHost, child: &str, from: Option<i64>) -> Option<String> {
-    steps_of(host, child, from, None).find_map(|a| {
-        a.parts.iter().rev().find_map(|p| match p {
-            Part::Tool { name, payload, .. } => Some(step_of_summary(name, payload.summary())),
-            _ => None,
-        })
-    })
+    last_tool_in(host, child, from, None)
 }
 
-/// The first line of the child's last answer between `from` and `to`.
+/// The first line of the child's last answer between `from` and `to` (preferring a live
+/// transcript over a cached evicted summary).
 pub(crate) fn answer(host: &dyn AgentRowsHost, child: &str, from: Option<i64>, to: Option<i64>) -> Option<String> {
-    steps_of(host, child, from, to).find_map(|a| {
-        a.parts.iter().rev().find_map(|p| match p {
-            Part::Text { text } => first_line(text),
-            _ => None,
-        })
-    })
-}
-
-/// The child's steps that began between `from` and `to`, newest first: all of them when
-/// both are open.
-pub(crate) fn steps_of<'a>(host: &'a dyn AgentRowsHost, child: &str, from: Option<i64>, to: Option<i64>) -> impl Iterator<Item = &'a Assistant> {
-    let open = from.is_none() && to.is_none();
-    let messages = host.transcript(child).map_or(&[][..], |t| &t.messages[..]);
-    messages.iter().rev().filter_map(move |m| match m {
-        Message::Assistant(a) if open || (a.created > 0 && from.is_none_or(|f| a.created >= f) && to.is_none_or(|t| a.created < t)) => Some(a),
-        _ => None,
-    })
+    if let Some(t) = host.transcript(child) {
+        return summary::extract_answer(&t.messages, from, to);
+    }
+    host.agent_rows().summary(host.server_key(), child)?.answer(from, to).map(str::to_owned)
 }
 
 /// `id` and its loaded parents, up to 32 steps.

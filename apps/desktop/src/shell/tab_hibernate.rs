@@ -2,13 +2,15 @@
 //!
 //! Evicts **only** reloadable heavy payloads (`pages`, `transcripts`, `context_windows`, cached
 //! `review` diff blobs, `turn_diffs`) for:
-//! - completed subagents whose root tab is cooling, hibernated, or closed after
-//!   [`SUBAGENT_IDLE_SECS`] (30 s), and
+//! - completed, non-routed, non-open-tab subagents (including nested completed grandchildren)
+//!   after [`SUBAGENT_IDLE_SECS`] (30 s), right after caching a compact `AgentRowSummary` so
+//!   parent `agent_rows` cards stay instant and pixel-identical without pinning full child
+//!   `Transcript`s, and
 //! - untouched background tabs outside the [`WARM_BACKGROUND_TABS`] (2) MRU buffer after
 //!   [`TAB_IDLE_SECS`] (90 s).
 //!
-//! Subagent children of the active route, `opening`, busy sessions, the 2 warm MRU tabs, or
-//! `other_windows_shown` stay warm so parent timelines (`agent_rows`) retain summary lines.
+//! Running subagents, completed subagents with a running descendant, routed/opening subagents,
+//! and subagents shown in another window stay warm via `collect_protected`'s ancestor chains.
 //! Open tabs' `App::tabs`, `App::sessions` (titles/badges/unread dots), `SessionReview` UI state,
 //! scroll places (`restore::RESTORE` / `KEPT_PLACES`, `timeline_fx.ends`), composer drafts, and
 //! in-app browser panes (`workspace_panes.browser`) stay untouched. Global `retain_user_messages`
@@ -290,6 +292,11 @@ fn run_all_servers(s: &mut App, active_tab: Option<&SessionKey>, recent: &[Sessi
     let keys = s.checkout.keys();
     let key_set: HashSet<&ServerKey> = keys.iter().collect();
     warmth.retain(|(srv, _), _| key_set.contains(srv));
+    if s.kernel.slots.try_untracked(&crate::agent_rows::AGENT_ROWS)
+        .is_some_and(|rows| rows.has_stale_servers(|srv| key_set.contains(srv)))
+    {
+        s.kernel.slots.get_mut(&crate::agent_rows::AGENT_ROWS).retain_servers(|srv| key_set.contains(srv));
+    }
     let warm_mru = warm_mru_tabs(s, active_tab, recent);
     let other_unreported = windows::any_other_window_unreported(&Tracked::untracked(&s.window).id);
     // Capture before swapping halves: a cross-server tab open holds `opening.from` on the active half.
@@ -356,6 +363,7 @@ fn eval_current_server(
     let resident: Vec<String> = Tracked::untracked(&s.transcripts).keys().cloned().collect();
     let resident_set: HashSet<&str> = resident.iter().map(String::as_str).collect();
     warmth.retain(|(srv, sid), _| srv != server || resident_set.contains(sid.as_str()));
+    prune_server_summaries(s, server, &resident_set);
 
     let reloadable = !other_unreported
         && matches!(*Tracked::untracked(&s.source), Source::Live { .. })
@@ -366,7 +374,7 @@ fn eval_current_server(
         .filter(|t| !t.is_draft() && t.server == *server).map(|t| t.id.clone()).collect();
     let mru_here: HashSet<&str> = warm_mru.iter().filter(|(srv, _)| srv == server).map(|(_, id)| id.as_str()).collect();
 
-    let (mut earliest_due, mut evict, mut warm_ids) = (None, Vec::new(), HashSet::new());
+    let (mut earliest_due, mut evict, mut evict_subagents, mut warm_ids) = (None, Vec::new(), Vec::new(), HashSet::new());
     for sid in &resident {
         let key = (server.clone(), sid.clone());
         let is_tab = open_tabs.contains(sid);
@@ -381,16 +389,25 @@ fn eval_current_server(
             warmth.insert(key, TabWarmth::Active);
             continue;
         }
-        // Protect subagent children of active, busy, warm MRU, or other-window-shown ancestors so
-        // visible/warm parent timelines (`agent_rows`) retain completed child summary lines.
-        let input = if s.ancestors(sid).any(|a| active_ids.contains(a)) {
+        // Completed non-routed, non-open-tab subagents (including nested completed grandchildren)
+        // no longer inherit ancestor active/busy/MRU holds: their compact `AgentRowSummary` keeps
+        // parent `agent_rows` cards instant and pixel-identical while freeing full transcripts.
+        // Any active/opening/other-window-routed or busy/running descendant chains upward into
+        // `active_ids`/`busy_ids` in `collect_protected`, keeping its ancestors warm.
+        let input = if is_subagent {
+            if active_ids.contains(sid) {
+                WarmthInput::Active
+            } else if busy_ids.contains(sid) {
+                WarmthInput::Busy { recheck: aux_busy.contains(sid) }
+            } else {
+                WarmthInput::Idle(CoolKind::Subagent)
+            }
+        } else if s.ancestors(sid).any(|a| active_ids.contains(a)) {
             WarmthInput::Active
         } else if s.ancestors(sid).any(|a| busy_ids.contains(a)) {
             WarmthInput::Busy { recheck: s.ancestors(sid).any(|a| aux_busy.contains(a)) }
-        } else if mru_here.contains(sid.as_str()) || (is_subagent && s.ancestors(sid).any(|a| mru_here.contains(a))) {
+        } else if mru_here.contains(sid.as_str()) {
             WarmthInput::WarmMru
-        } else if is_subagent {
-            WarmthInput::Idle(CoolKind::Subagent)
         } else {
             WarmthInput::Idle(CoolKind::BackgroundTab)
         };
@@ -402,6 +419,9 @@ fn eval_current_server(
             }
             WarmthOutcome::Evict { idle_since, kind } => {
                 evict.push(sid.clone());
+                if is_subagent {
+                    evict_subagents.push(sid.clone());
+                }
                 if apply_evict {
                     warmth.remove(&key);
                 } else {
@@ -411,6 +431,12 @@ fn eval_current_server(
         }
     }
     if apply_evict {
+        // Pass 1: extract compact summaries while all resident parent transcripts (including
+        // intermediate parents in nested subagent-of-subagent trees) are still loaded.
+        for sid in &evict_subagents {
+            crate::agent_rows::extract_and_cache_agent_summary(s, server, sid);
+        }
+        // Pass 2: drop heavy payloads for every evicted session.
         for sid in &evict {
             s.pages.forget(sid);
             s.transcript_edits.remove(&mut s.transcripts, sid);
@@ -499,6 +525,44 @@ fn collect_protected(s: &App, server: &ServerKey, opening_from: Option<&SessionK
     }
     for id in aux_ids { chain(&mut busy, id); chain(&mut aux, id); }
     (active, busy, aux)
+}
+
+/// Drops cached `AgentRowSummary` entries on `server` whose child transcript re-hydrated,
+/// resumed running, or vanished from `s.sessions`. Zero allocations or `Tracked` bumps when clean.
+fn prune_server_summaries(s: &mut App, server: &ServerKey, resident_set: &HashSet<&str>) {
+    use crate::agent_rows::summary::SummaryEvent;
+    let running = Tracked::untracked(&s.running);
+    let has_stale = s
+        .kernel
+        .slots
+        .try_untracked(&crate::agent_rows::AGENT_ROWS)
+        .is_some_and(|rows| {
+            rows.has_stale_summaries(server, |sid| {
+                resident_set.contains(sid) || running.contains(sid) || s.session(sid).is_none()
+            })
+        });
+    if !has_stale {
+        return;
+    }
+    let stale = s
+        .kernel
+        .slots
+        .untracked(&crate::agent_rows::AGENT_ROWS)
+        .stale_summary_events(server, |sid| {
+            if s.session(sid).is_none() {
+                Some(SummaryEvent::Deleted)
+            } else if running.contains(sid) {
+                Some(SummaryEvent::Resumed)
+            } else if resident_set.contains(sid) {
+                Some(SummaryEvent::Rehydrated)
+            } else {
+                None
+            }
+        });
+    let rows = s.kernel.slots.get_mut(&crate::agent_rows::AGENT_ROWS);
+    for (sid, ev) in stale {
+        rows.step_summary(server, &sid, ev);
+    }
 }
 
 fn min_due(a: Option<f64>, b: Option<f64>) -> Option<f64> {
