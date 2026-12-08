@@ -3,7 +3,8 @@
 //!
 //! Every worker sleeps until it has something to do: a stream's worker on its channel, a
 //! persistent PTY's on its socket and channel together (`inbox.rs`). Neither wakes on a timer
-//! unless a program holds its frame (`?2026`) or a resize waits out its debounce.
+//! unless a program holds its frame (`?2026`), a resize waits out its debounce, or idle
+//! scrollback compression (`compress.rs`) is finishing a pass.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -15,6 +16,7 @@ use opencode_kit::client::Server;
 use parking_lot::Mutex;
 use rune::Waker;
 
+use crate::compress::{self, Compress};
 use crate::core::VtCore;
 use crate::inbox::{Inbox, SocketWait};
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +27,7 @@ use crate::types::{
     GridPoint, KeyInput, MouseInput, ScrollOp, SelectionOp, TerminalSnapshot, VtEvent,
 };
 
+/// Matches official OpenCode's `persistedScrollbackRows` (`packages/gui-plugins/src/terminal/terminal.tsx`).
 pub const MAX_PERSIST_SCROLLBACK: usize = 2_000;
 /// The most output fed before the worker looks at its commands again.
 pub(crate) const COALESCE_BUDGET: Duration = Duration::from_millis(2);
@@ -52,6 +55,7 @@ impl Default for TerminalConfig {
             rows: 24,
             cell_w_px: 8,
             cell_h_px: 18,
+            // Matches official OpenCode's `scrollback: 10_000` (`packages/gui-plugins/src/terminal/terminal.tsx`).
             scrollback_lines: 10_000,
             theme: TerminalTheme::default(),
         }
@@ -489,6 +493,7 @@ pub(crate) fn build_core(
 pub(crate) struct Screen {
     pub(crate) core: VtCore,
     pub(crate) publish: Publish,
+    compress: Compress,
     /// Whether the emulator's own title changes name the tab; a session terminal's come from
     /// the server (`title_changed`).
     titles: bool,
@@ -496,7 +501,34 @@ pub(crate) struct Screen {
 
 impl Screen {
     pub(crate) fn new(core: VtCore, titles: bool) -> Screen {
-        Screen { core, publish: Publish::Current, titles }
+        let compress = Compress::new(core.compression_activity(), Instant::now());
+        Screen { core, publish: Publish::Current, compress, titles }
+    }
+
+    /// Earliest deadline owned by the screen (frame hold or idle scrollback compression).
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        [self.publish.deadline(), self.compress.deadline()].into_iter().flatten().min()
+    }
+
+    /// Advances the idle scrollback compression and off-screen `row_cache` trimming machine.
+    pub(crate) fn tick_idle(&mut self) {
+        let now = Instant::now();
+        let activity = self.core.compression_activity();
+        let (next, action) = self.compress.step(compress::Event::Tick { activity, now });
+        self.compress = next;
+        match action {
+            compress::Action::Nothing => {}
+            compress::Action::TrimOnly => self.core.trim_row_cache(),
+            compress::Action::TrimAndStep | compress::Action::Step => {
+                if action == compress::Action::TrimAndStep {
+                    self.core.trim_row_cache();
+                }
+                let outcome = self.core.compress_incremental();
+                let activity = self.core.compression_activity();
+                let (after, _) = self.compress.step(compress::Event::Stepped { outcome, activity, now: Instant::now() });
+                self.compress = after;
+            }
+        }
     }
 
     /// The emulator's events the UI hears (`titles` decides the title's).
@@ -674,6 +706,7 @@ pub(crate) fn apply_worker_cmd(
         }
         WorkerCmd::ClearScrollback => {
             core.feed(b"\x1b[3J");
+            core.trim_row_cache();
             *dirty = true;
         }
         WorkerCmd::Interact | WorkerCmd::Break | WorkerCmd::Nudge | WorkerCmd::Show(_) => {}
@@ -697,8 +730,8 @@ fn run_stream_worker(
     let mut screen = Screen::new(core, true);
 
     loop {
-        // Asleep until a command, output, or the end of a program's frame hold.
-        let first = match screen.publish.deadline() {
+        // Asleep until a command, output, frame hold, or idle scrollback compression step.
+        let first = match screen.deadline() {
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -759,5 +792,6 @@ fn run_stream_worker(
         if let Some(reply) = show {
             screen.show(&shared, &waker, reply);
         }
+        screen.tick_idle();
     }
 }
