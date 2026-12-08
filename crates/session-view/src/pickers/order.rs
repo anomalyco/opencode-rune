@@ -1,34 +1,58 @@
-//! The model picker's order: newest models first, and how search breaks ties.
+//! The model picker's order: newest models first, and collapsing duplicate alias rows.
+
+use std::collections::HashMap;
 
 use opencode_kit::model::Model;
 
 use super::ModelPrefs;
 
-/// The row to keep when a provider lists one model under two ids (an alias and its version, as
-/// Claude's `opus` and `claude-opus-5-5`): the session's model, then a favorite, then a recent
-/// pick, then the better search match.
-pub(super) fn row_pref(m: &Model, score: i64, current: &str, prefs: &ModelPrefs) -> (u8, i64) {
+/// Whether two entries belong to the same provider and share a display name (an alias and its
+/// version, as Claude's `opus` and `claude-opus-5-5`).
+pub(super) fn same_name(a: &Model, b: &Model) -> bool {
+    a.provider == b.provider && a.name == b.name
+}
+
+/// The row to keep when a provider lists one model under two ids: the session's model, then a
+/// favorite, then a recent pick, then the better search match.
+fn row_pref(m: &Model, score: i64, current: &str, prefs: &ModelPrefs) -> (u8, i64) {
     let rank = if m.key == current { 3 } else if prefs.is_favorite(&m.key) { 2 }
-        else if prefs.recent.iter().any(|k| *k == m.key) { 1 } else { 0 };
+        else if prefs.recent.contains(&m.key) { 1 } else { 0 };
     (rank, score)
 }
 
-/// Where `search::score`'s match kinds begin (`model_search.rs:10-14`: a prefix scores 20_000, a
-/// substring 10_000, letters in order under 5_000) and the most its name-length bonus adds
-/// (`200 - len`, `model_search.rs:52-54`).
-const PREFIX_SCORE: i64 = 20_000;
-const CONTAINS_SCORE: i64 = 10_000;
-const LENGTH_BONUS: i64 = 200;
-
-/// A match's kind: 2 for a prefix, 1 for a substring, 0 for letters in order.
-pub(super) fn match_kind(score: i64) -> u8 {
-    if score >= PREFIX_SCORE { 2 } else if score >= CONTAINS_SCORE { 1 } else { 0 }
+/// Collapses scored models that share `(provider, name)` to one row each, keeping the one
+/// [`row_pref`] prefers (or the first seen on a tie).
+pub(super) fn collapse_aliases<'a>(
+    hits: impl IntoIterator<Item = (i64, &'a Model)>,
+    current: &str,
+    prefs: &ModelPrefs,
+) -> Vec<(i64, &'a Model)> {
+    let mut kept: Vec<(i64, &'a Model)> = Vec::new();
+    let mut at: HashMap<(&'a str, &'a str), usize> = HashMap::new();
+    for (score, m) in hits {
+        let name = (m.provider.as_str(), m.name.as_str());
+        if let Some(&i) = at.get(&name) {
+            if row_pref(m, score, current, prefs) > row_pref(kept[i].1, kept[i].0, current, prefs) {
+                kept[i] = (score, m);
+            }
+        } else {
+            at.insert(name, kept.len());
+            kept.push((score, m));
+        }
+    }
+    kept
 }
 
-/// Two matches of one kind closer than the name-length bonus differ only by the shorter name
-/// (20194 against 20192 is a tie, not a better match), so the newest model leads.
-pub(super) fn tied(a: i64, b: i64) -> bool {
-    (a - b).abs() < LENGTH_BONUS
+/// Collapses unscored models that share `(provider, name)` to one row each via [`collapse_aliases`].
+pub(super) fn dedup_aliases<'a>(
+    models: impl IntoIterator<Item = &'a Model>,
+    current: &str,
+    prefs: &ModelPrefs,
+) -> Vec<&'a Model> {
+    collapse_aliases(models.into_iter().map(|m| (0, m)), current, prefs)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
 }
 
 /// Newest first: the server's release date when it gives one (0 is no date), else the versions
