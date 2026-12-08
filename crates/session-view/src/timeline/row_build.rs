@@ -459,7 +459,6 @@ impl RowSpec {
                     let draining = reply.is_some_and(|i| s.line_hold().is_draining(session, t.messages[i].id()));
                     let settling = s.working_state().is_settling(session, run);
                     let raw_busy = *busy || draining;
-                    let eff_busy = raw_busy || settling;
                     let run_st = s.run_state(session);
                     let tail_state = super::tail::tail_state(s, session, run_st, raw_busy, settling, anchor_msg);
                     let shown = tail_state.status().is_none() && has_text;
@@ -543,7 +542,7 @@ impl RowSpec {
                             (run_st, tail_state, words, fades_mask, working_ver),
                             tail_geom,
                             (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
-                            (s.turn_tail_extra_version(session), footer_ver, footer_info, (footer_ver != 0).then_some(eff_busy)),
+                            (s.turn_tail_extra_version(session), footer_ver, footer_info),
                         );
                         return self.memo_row(p, shell, ver, || {
                             let (el, fold) = turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade);

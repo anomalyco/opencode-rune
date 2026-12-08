@@ -317,7 +317,7 @@ impl App {
             done.inbox = self.apply_inbox(ty, data, &sid);
             done.inbox_notice = done.inbox && (had_waiting || in_inbox(&self.inboxes, waiting));
             self.prune_empty_inbox(&sid);
-            if done.steer_delivery || compaction_delivery {
+            if (done.steer_delivery || compaction_delivery) && rune::Tracked::untracked(&self.stops).confirmed(&sid) {
                 done.status |= self.stops.resumed(&sid);
             }
         }
@@ -377,6 +377,7 @@ impl App {
                     | "session.compaction.started"
                     | "session.shell.started"
             )
+            && rune::Tracked::untracked(&self.stops).confirmed(&sid)
         {
             done.status |= self.stops.resumed(&sid);
         }
