@@ -125,8 +125,17 @@ pub fn open_retry<'a>(t: &'a Transcript, revert: Option<&str>) -> Option<&'a Ret
 }
 
 /// [`TimelineHost::run_state`] from what any host knows: whether the session is live and
-/// stopped, and its transcript.
+/// stopped, and its transcript. A running session's activity is the one its status line shows,
+/// held steady over a quick back-and-forth (`working::Steady`).
 pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
+    match derive_raw(s, session) {
+        SessionRunState::Running(raw) => SessionRunState::Running(s.working_state().steady.read(session, raw)),
+        run => run,
+    }
+}
+
+/// [`derive`] as the run reads this instant, before the status line holds it steady.
+pub fn derive_raw<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
     // A stop on record wins over a run the server still reports: what it sends about the run
     // until it confirms changes nothing in the tail. A new run or prompt forgets the stop.
     if s.is_session_stopped(session) {
