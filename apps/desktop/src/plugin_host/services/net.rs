@@ -483,11 +483,11 @@ fn send(
     // Bypass HTTP_PROXY for loopback targets (127.0.0.1, localhost, [::1]) so SSH/WSL
     // /api/info probes never leak Basic auth credentials to an outbound proxy; keep OS TLS
     // roots configured on non-loopback requests so `http://` -> `https://` redirects verify.
-    let config = if is_loopback(&r.url) {
+    let config = net_trust::with_external_buffers(if is_loopback(&r.url) {
         net_trust::agent_config_for(&r.url).proxy(None)
     } else {
         net_trust::agent_config()
-    }
+    })
     .timeout_global(Some(timeout))
     .http_status_as_error(false);
     let agent = net_trust::build_agent(config.build());

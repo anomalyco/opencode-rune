@@ -161,6 +161,8 @@ pub enum Prepared {
 
 #[derive(Clone)]
 pub struct Server {
+    /// Server origin URL without trailing slash; expected immutable after construction (mutating
+    /// it bypasses the shared cached agent in [`Server::agent`]).
     pub base: String,
     pub(crate) auth: Option<String>,
     pub(crate) media_refs: bool,
@@ -169,7 +171,9 @@ pub struct Server {
     pub(crate) remote_files: bool,
     /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
     /// first request ([`Server::agent`]) and shared across clones with the same `base` and `auth`.
-    pub(crate) agent: std::sync::Arc<std::sync::OnceLock<ureq::Agent>>,
+    /// Records the `base` it was initialized for so mutating `pub base` never reuses a mismatched
+    /// agent (e.g. plain-`http://` or loopback proxy bypass).
+    pub(crate) agent: std::sync::Arc<std::sync::OnceLock<(String, ureq::Agent)>>,
 }
 
 impl std::fmt::Debug for Server {
