@@ -30,6 +30,10 @@ pub(crate) fn panel(s: &App, p: &Pal) -> El {
     let st = s.kernel.slots.get(&LOCATION_MISSING);
     // A frame before the poll that starts its steps draws it at rest.
     let Some((subject, card)) = st.card.clone().or_else(|| super::subject(s).map(|subject| (subject, Card::default()))) else { return el() };
+    let style = super::faces::style(s);
+    if style != super::faces::Style::Today {
+        return super::faces::panel(s, p, &subject, &card, style);
+    }
     // `light-dark(yellow-800, yellow-700)`.
     let yellow = opencode_ui::palette::token(p.dark, if p.dark { "yellow-700" } else { "yellow-800" }).unwrap_or(p.warning);
     let description = t!("session.location.description");

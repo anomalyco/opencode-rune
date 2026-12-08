@@ -12,6 +12,7 @@
 //! app's subagent pages take replies, so theirs gives way to the card too.
 
 mod card;
+pub(crate) mod faces;
 mod sync;
 mod view;
 
@@ -40,9 +41,12 @@ const KEY: &str = "rune.location.missing";
 /// The folders kept; the oldest goes first.
 const KNOWN_MAX: usize = 32;
 
-/// The buttons' keys: Choose worktree, and Choose directory, which takes focus back.
+/// The buttons' keys: Choose worktree, and Choose directory, which takes focus back; the compact
+/// faces' Move to (the project's checkout) and Cancel.
 const WORKTREE: &str = "session-location-worktree";
 const CHOOSE: &str = "session-location-choose";
+const ROOT: &str = "session-location-root";
+const CANCEL: &str = "session-location-cancel";
 
 /// What the card is for (`region.tsx`'s `missing`): a new one starts its steps over.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,11 +294,12 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    let Some(card) = s.kernel.slots.get(&LOCATION_MISSING).card.as_ref().map(|(_, c)| *c) else { return changed };
+    let Some(card) = s.kernel.slots.get(&LOCATION_MISSING).card.as_ref().map(|(_, c)| c.clone()) else { return changed };
     if card.due(now) {
         changed |= dispatch(s, card::Event::Tick { now }, tx);
     }
-    if card.state == (card::State::Idle { restore_focus: true }) && !dialog_open(s) {
+    let restores = matches!(card.state, card::State::Idle { restore_focus: true } | card::State::Failed { restore_focus: true, .. });
+    if restores && !dialog_open(s) {
         changed |= dispatch(s, card::Event::DialogChanged { open: false }, tx);
     }
     changed
@@ -308,7 +313,7 @@ fn dialog_open(s: &App) -> bool {
 /// Feeds the card `event` and runs what it asks for. True when it changed.
 fn dispatch(s: &mut App, event: card::Event, tx: &mut Tx) -> bool {
     let Some((subject, before)) = s.kernel.slots.get(&LOCATION_MISSING).card.clone() else { return false };
-    let mut next = before;
+    let mut next = before.clone();
     let effects = card::step(&mut next, event);
     if next == before && effects.is_empty() {
         return false;
@@ -321,7 +326,16 @@ fn dispatch(s: &mut App, event: card::Event, tx: &mut Tx) -> bool {
         match effect {
             card::Effect::WakeAt(at) => wake(s, at, tx),
             card::Effect::FocusChoose => tx.focus(CHOOSE, tx.focus_visible()),
-            card::Effect::ToastMoveFailed { error } => crate::status_toast::fail(s, t!("session.location.moveFailed"), error),
+            // Today's card toasts a failure as Desktop does; the compact faces say it on the card.
+            card::Effect::ToastMoveFailed { failure } if faces::style(s) == faces::Style::Today => {
+                let error = match failure {
+                    card::Failure::Said(m) => m,
+                    card::Failure::NoReply => t!("rune.location.noReply").to_owned(),
+                };
+                crate::status_toast::fail(s, t!("session.location.moveFailed"), error);
+            }
+            card::Effect::ToastMoveFailed { .. } => {}
+            card::Effect::CreateWorktree { attempt } => run_create(s, &subject, attempt),
             card::Effect::PickerOpen { attempt } => {
                 let server = crate::servers::runtime::active(s).clone();
                 let picked: OnPick = std::rc::Rc::new(move |h: &mut dyn ProjectsHost, directory: String, tx: &mut Tx| h.session_location_picked(attempt, Some(directory), tx));
@@ -335,51 +349,73 @@ fn dispatch(s: &mut App, event: card::Event, tx: &mut Tx) -> bool {
     true
 }
 
-/// `move.run`: a new worktree of the project first when no folder was picked, then the session
-/// moves (`POST /api/session/:id/move`), and its info is read again so the card gives way even
-/// when the server's event lags.
-fn run_move(s: &mut App, subject: &Subject, attempt: Attempt, directory: Option<String>) {
-    let session = subject.session.clone();
-    // The missing worktree can't resolve its own project, so a new one is made from the project's
-    // saved checkout.
+/// `move.run`, a new worktree's half: made from the project's saved checkout, since the missing
+/// worktree can't resolve its own project. The move into it follows (`WorktreeMade`).
+fn run_create(s: &mut App, subject: &Subject, attempt: Attempt) {
     let checkout = subject.project.as_ref().and_then(|id| s.project(id)).map(|p| (p.id.clone(), p.directory.clone()));
-    // Nothing to ask (a fixture): the move fails as a request would.
     if !s.live() {
-        let dialog_open = dialog_open(s);
-        return s.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-            dispatch(s, card::Event::MoveFailed { attempt, error: t!("common.requestFailed").to_owned(), dialog_open }, tx);
-        }));
+        return fail_later(s, attempt);
     }
     s.job(move |srv| {
-        let made = directory.is_none();
-        let moved = match (directory, checkout.as_ref()) {
-            (Some(directory), _) => Ok(directory),
-            (None, Some((project, from))) => srv.create_worktree(project, from, None),
+        let made = match checkout.as_ref() {
+            Some((project, from)) => srv.create_worktree(project, from, None),
             // The project hasn't loaded yet, so there is no checkout to make the worktree from.
-            (None, None) => Err(WireError::new("POST", "/api/worktree", WireKind::Other(t!("common.requestFailed").to_owned()))),
-        }
-        .and_then(|directory| srv.move_session(&session, &directory));
+            None => Err(WireError::new("POST", "/api/worktree", WireKind::Other(t!("common.requestFailed").to_owned()))),
+        };
         Box::new(move |s: &mut App, tx: &mut Tx| {
-            if made && let Some((project, _)) = &checkout {
-                s.worktree_updated(project);
-            }
-            let event = match moved {
-                Ok(()) => {
-                    s.fetch_info(&session);
-                    card::Event::MoveSucceeded { attempt, now: *s.clock }
+            let event = match made {
+                Ok(directory) => {
+                    if let Some((project, _)) = &checkout {
+                        s.worktree_updated(project);
+                    }
+                    card::Event::WorktreeMade { attempt, directory, now: *s.clock }
                 }
-                Err(e) => card::Event::MoveFailed { attempt, error: failure(e), dialog_open: dialog_open(s) },
+                Err(e) => card::Event::MoveFailed { attempt, failure: failure(e), dialog_open: dialog_open(s) },
             };
             dispatch(s, event, tx);
         }) as Apply
     });
 }
 
-/// The server's own words when it gave them, else what the client knows.
-fn failure(e: WireError) -> String {
-    match &e.kind {
-        WireKind::Status { message: Some(m), .. } | WireKind::Other(m) => m.clone(),
-        _ => e.to_string(),
+/// `move.run`: the session moves (`POST /api/session/:id/move`), and its info is read again so
+/// the card gives way even when the server's event lags. The card goes as soon as the session's
+/// folder changes here (that event or this read), not when the new folder has been checked.
+fn run_move(s: &mut App, subject: &Subject, attempt: Attempt, directory: String) {
+    let session = subject.session.clone();
+    if !s.live() {
+        return fail_later(s, attempt);
+    }
+    s.job(move |srv| {
+        let moved = srv.move_session_within(&session, &directory, Duration::from_secs_f64(card::MOVE_TIMEOUT));
+        Box::new(move |s: &mut App, tx: &mut Tx| {
+            let event = match moved {
+                Ok(()) => {
+                    s.fetch_info(&session);
+                    card::Event::MoveSucceeded { attempt, now: *s.clock }
+                }
+                Err(e) => card::Event::MoveFailed { attempt, failure: failure(e), dialog_open: dialog_open(s) },
+            };
+            dispatch(s, event, tx);
+        }) as Apply
+    });
+}
+
+/// Nothing to ask (a fixture): the move fails as a request would.
+fn fail_later(s: &App, attempt: Attempt) {
+    let dialog_open = dialog_open(s);
+    s.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+        let failure = card::Failure::Said(t!("common.requestFailed").to_owned());
+        dispatch(s, card::Event::MoveFailed { attempt, failure, dialog_open }, tx);
+    }));
+}
+
+/// The server's own words when it gave them, else what the client knows. A request that ran out
+/// of time may still finish on the server.
+fn failure(e: WireError) -> card::Failure {
+    match e.kind {
+        WireKind::TimedOut => card::Failure::NoReply,
+        WireKind::Status { message: Some(m), .. } | WireKind::Other(m) => card::Failure::Said(m),
+        _ => card::Failure::Said(e.to_string()),
     }
 }
 
@@ -390,8 +426,20 @@ pub(super) fn choose_directory(s: &mut App, tx: &mut Tx) {
 
 /// `picker.settled`: the folder picked, or none.
 pub(crate) fn picker_settled(s: &mut App, attempt: Attempt, directory: Option<String>, tx: &mut Tx) {
-    let dialog_open = dialog_open(s);
-    dispatch(s, card::Event::PickerSettled { attempt, directory, dialog_open }, tx);
+    let (dialog_open, now) = (dialog_open(s), *s.clock);
+    dispatch(s, card::Event::PickerSettled { attempt, directory, dialog_open, now }, tx);
+}
+
+/// The compact faces' Cancel: stop waiting on the running step.
+pub(super) fn cancel(s: &mut App, tx: &mut Tx) {
+    dispatch(s, card::Event::Cancel, tx);
+}
+
+/// The compact faces' Move to: back to the project's own checkout, as the worktree dialog's row
+/// for it does.
+pub(super) fn move_to(s: &mut App, directory: String, tx: &mut Tx) {
+    let now = *s.clock;
+    dispatch(s, card::Event::MoveWorktree { directory: Some(directory), now }, tx);
 }
 
 /// Choose worktree: the new-session location dialog's worktree step on its own, the session's
@@ -410,7 +458,8 @@ pub(crate) fn worktree_picked(s: &mut App, pick: crate::project_switcher::Worktr
         WorktreePick::Create => None,
         WorktreePick::Directory(directory) => Some(directory),
     };
-    dispatch(s, card::Event::MoveWorktree { directory }, tx);
+    let now = *s.clock;
+    dispatch(s, card::Event::MoveWorktree { directory, now }, tx);
 }
 
 /// Kernel feature registration for the card.
@@ -427,8 +476,18 @@ impl Feature<App> for LocationMissingFeature {
     }
 }
 
+/// What a scene shows the card doing.
+#[derive(Clone, Copy)]
+pub(crate) enum Shown {
+    Idle,
+    /// Moving back to the project's checkout.
+    Moving,
+    /// The last move got no reply.
+    Failed,
+}
+
 /// A scene's session with its folder gone, in a Git project with three other worktrees.
-fn scene(s: &mut App, state: card::State) {
+pub(crate) fn scene(s: &mut App, shown: Shown) {
     crate::scenes::open_scene(s);
     let Route::Session { id, server } = (*s.route).clone() else { return };
     let Some(info) = s.session(&id).cloned() else { return };
@@ -446,12 +505,18 @@ fn scene(s: &mut App, state: card::State) {
     st.sync = Some(sync::Check::new(sync::Location { server: server.as_str().to_owned(), directory }, true));
     let _ = mount(s);
     s.composer.focused = false;
+    let state = match shown {
+        Shown::Idle => card::State::Idle { restore_focus: false },
+        Shown::Moving => card::State::Moving { attempt: Attempt(1), source: card::Source::Worktree, target: root, due: f64::MAX },
+        Shown::Failed => card::State::Failed { failure: card::Failure::NoReply, restore_focus: false },
+    };
     if let Some((_, card)) = s.kernel.slots.get_mut(&LOCATION_MISSING).card.as_mut() {
         card.state = state;
     }
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
-    ("location-missing", |s| scene(s, card::State::Idle { restore_focus: false })),
-    ("location-missing-moving", |s| scene(s, card::State::Moving { attempt: Attempt(1), source: card::Source::Directory })),
+    ("location-missing", |s| scene(s, Shown::Idle)),
+    ("location-missing-moving", |s| scene(s, Shown::Moving)),
+    ("location-missing-failed", |s| scene(s, Shown::Failed)),
 ]);
