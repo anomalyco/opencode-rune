@@ -165,7 +165,11 @@ impl App {
                 // What is newer than everything read stays (a live delta, a prompt just sent); the
                 // loaded messages before the pages go when the pages do not reach them.
                 if replace && let (Some(t), Some(last)) = (self.transcripts.get_mut(&id), messages.last()) {
-                    t.clear_cold();
+                    if t.cold_chunks().iter().any(|c| c.max_id() > last.id()) {
+                        t.unpack_all();
+                    } else {
+                        t.clear_cold();
+                    }
                     t.messages.retain(|m| m.id() > last.id());
                 }
                 let first_id = messages.first().map(|m| m.id().to_owned());

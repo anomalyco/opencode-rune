@@ -205,8 +205,10 @@ fn is_root_session(host: &dyn ForkHost, session: &str) -> bool {
 fn has_visible_user_message(host: &dyn ForkHost, session: &str) -> bool {
     let revert = host.session(session).and_then(|i| i.revert.as_deref());
     let Some(t) = host.transcript(session) else { return false };
-    let shown = t.visible_len(revert);
-    t.messages[..shown].iter().any(|m| matches!(m, Message::User { .. }))
+    match revert {
+        None => t.has_user_message(),
+        Some(b) => t.user_message_ids().into_iter().any(|id| id < b),
+    }
 }
 
 /// Whether `/fork` and `⌘K → Fork from message` are enabled on the open session.

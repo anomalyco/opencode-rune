@@ -108,7 +108,6 @@ impl State {
             QueueState::Running(q) => ready::user_message_ids(&q.ready), QueueState::Stopped => Vec::new(),
         }).unwrap_or_default();
         for held in self.bridges.values() { ids.extend(held.user_ids()); }
-        ids.extend(opencode_kit::model::cold_user_message_ids());
         ids
     }
 

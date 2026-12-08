@@ -32,6 +32,10 @@ impl FindHost for App {
         self.transcripts.get(session)
     }
 
+    fn prepare_full_transcript(&mut self, session: &str) {
+        self.unpack_all_cold(session);
+    }
+
     fn transcript_version(&self, session: &str) -> u64 {
         self.own_transcript_version(session)
     }
@@ -122,16 +126,10 @@ impl App {
     }
 
     pub fn open_find(&mut self, tx: &mut Tx) {
-        if let Some(id) = self.active_session_id().map(str::to_owned) {
-            self.unpack_all_cold(&id);
-        }
         open(self, tx);
     }
 
     pub fn open_find_at(&mut self, query: &str, message: &str, tx: &mut Tx) {
-        if let Some(id) = self.active_session_id().map(str::to_owned) {
-            self.unpack_all_cold(&id);
-        }
         open_at(self, query, message, tx);
     }
 

@@ -119,6 +119,11 @@ impl MessageNavHost for App {
 
 impl App {
     pub fn navigate_message(&mut self, offset: i32, tx: &mut Tx) {
+        if offset < 0
+            && let Some(id) = self.displayed_session_id().map(str::to_owned)
+        {
+            self.unpack_all_cold(&id);
+        }
         navigate(self, offset, tx);
     }
 

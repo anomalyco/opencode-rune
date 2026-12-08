@@ -1,9 +1,10 @@
 //! Lossless tiered cold-chunk compression for older off-viewport [`Transcript`] messages.
 //!
 //! Open tabs keep their hot tail (`Transcript::messages`) uncompressed in RAM for `0.00 ms`
-//! instant tab switching. Older messages transition explicitly via [`Packing`] into `~64 KiB`
-//! compressed [`ColdChunk`]s (`zstd -1` on native, `flate2` fast deflate on `wasm32`, falling
-//! back to uncompressed bytes when a chunk does not shrink).
+//! instant tab switching. Older **complete turns** (cut strictly on `Message::User` boundaries)
+//! transition explicitly via [`Packing`] into `~64 KiB` compressed [`ColdChunk`]s (`zstd -1` on
+//! native, `flate2` fast deflate on `wasm32`, falling back to uncompressed bytes when a chunk does
+//! not shrink).
 //!
 //! Unlike [`super::preview`] (which truncates inline attachments > 4 KiB and omits
 //! `Assistant::text_phases`, `Parts::gens`, and explicit `NoticeKind::Job::required`), this codec
@@ -13,8 +14,8 @@
 //! Global per-user stores (`USER_FILES`, `user_created`, `user_mentions`, `user_path_attachments`,
 //! `user_comments`, `inbox_payloads`) stay untouched while a `Message::User` is cold-packed: every
 //! live [`ColdChunk`] registers its `user_ids` in a process-global refcounted map and removes them
-//! on `Drop`, so `retain_user_messages` and `pages::State::user_message_ids` never evict
-//! attachments for cold-packed user messages and never leak once a transcript is evicted.
+//! on `Drop`, so both `retain_user_messages` and `retain_user_files_grace` never evict attachments
+//! for cold-packed user messages and never leak once a transcript is evicted.
 
 #![forbid(unsafe_code)]
 
@@ -31,7 +32,7 @@ use super::{
 
 /// Uncompressed payload target per cold chunk (`~38–79 µs` p50 `zstd -1` decompress on native).
 pub const COLD_CHUNK_TARGET_BYTES: usize = 64 * 1024;
-/// Soft cap when appending a 2nd+ message so single chunks stay sub-millisecond to unpack.
+/// Soft cap when appending a 2nd+ turn so single chunks stay sub-millisecond to unpack.
 const COLD_CHUNK_MAX_MULTI_BYTES: usize = COLD_CHUNK_TARGET_BYTES * 2;
 const COLD_VERSION: u8 = 1;
 
@@ -64,14 +65,13 @@ fn unregister_user_ids(ids: &[Box<str>]) {
 }
 
 /// Whether `id` is currently held as a `Message::User` inside any live [`ColdChunk`].
+/// Lock ordering: always acquired *after* `user_file_store` (never acquires `user_file_store`).
 pub(super) fn is_live_user_id(id: &str) -> bool {
     if LIVE_COLD_USER_COUNT.load(Ordering::Acquire) == 0 { return false; }
     live_cold_users().lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
 }
 
-/// Snapshot of every user message ID currently held inside live [`ColdChunk`]s across transcripts
-/// (active window, parked servers, peer vaults). Included by `pages::State::user_message_ids()` so
-/// `USER_FILES` grace retention never evicts attachments belonging to cold-packed messages.
+/// Snapshot of every user message ID currently held inside live [`ColdChunk`]s across transcripts.
 pub fn cold_user_message_ids() -> Vec<String> {
     if LIVE_COLD_USER_COUNT.load(Ordering::Acquire) == 0 { return Vec::new(); }
     let map = live_cold_users().lock().unwrap_or_else(PoisonError::into_inner);
@@ -157,8 +157,8 @@ pub enum Packing {
 /// Events accepted by [`Packing::step`].
 pub enum PackEvent { PushChunk(ColdChunk), PopLatest, TakeFrom(usize), TakeAll, Clear }
 
-/// Effects returned by [`Packing::step`] for the caller to apply to `Transcript::messages`.
-pub enum PackEffect { None, Prepend(Vec<ColdChunk>) }
+/// Effects returned by [`Packing::step`].
+pub enum PackEffect { None, Released(Vec<ColdChunk>) }
 
 impl Packing {
     /// Pure state transition maintaining the non-empty invariant of [`Packing::Tiered`].
@@ -176,7 +176,7 @@ impl Packing {
                 Self::Tiered { cold } => {
                     let Some(chunk) = cold.pop() else { *self = Self::Hot; return PackEffect::None; };
                     if cold.is_empty() { *self = Self::Hot; }
-                    PackEffect::Prepend(vec![chunk])
+                    PackEffect::Released(vec![chunk])
                 }
             },
             PackEvent::TakeFrom(idx) => match self {
@@ -185,17 +185,17 @@ impl Packing {
                 Self::Tiered { cold } if idx == 0 => {
                     let taken = std::mem::take(cold);
                     *self = Self::Hot;
-                    PackEffect::Prepend(taken)
+                    PackEffect::Released(taken)
                 }
                 Self::Tiered { cold } => {
                     let taken: Vec<ColdChunk> = cold.drain(idx..).collect();
                     if cold.is_empty() { *self = Self::Hot; }
-                    PackEffect::Prepend(taken)
+                    PackEffect::Released(taken)
                 }
             },
             PackEvent::TakeAll => match std::mem::take(self) {
                 Self::Hot => PackEffect::None,
-                Self::Tiered { cold } => PackEffect::Prepend(cold),
+                Self::Tiered { cold } => PackEffect::Released(cold),
             },
             PackEvent::Clear => { *self = Self::Hot; PackEffect::None }
         }
@@ -230,6 +230,12 @@ impl Transcript {
         self.messages.iter().any(|m| m.id() == id) || self.cold.contains_id(id)
     }
 
+    /// Whether this transcript holds at least one `Message::User` (hot or cold, zero decompression).
+    pub fn has_user_message(&self) -> bool {
+        self.messages.iter().any(|m| matches!(m, Message::User { .. }))
+            || self.cold.chunks().iter().any(|c| !c.user_ids().is_empty())
+    }
+
     /// All `Message::User` IDs across cold chunks and hot `self.messages` (oldest first).
     pub fn user_message_ids(&self) -> Vec<&str> {
         let mut out = Vec::new();
@@ -240,17 +246,24 @@ impl Transcript {
         out
     }
 
-    /// Packs **at most one** `~64 KiB` chunk from the oldest end of `self.messages`, leaving at
-    /// least `keep_tail` hot messages untouched for `0.00 ms` instant tab switching.
+    /// Packs **at most one** `~64 KiB` chunk of **complete turns** from the oldest end of
+    /// `self.messages`, snapping every cut strictly to a `Message::User` boundary so a turn is
+    /// never split across cold/hot and the entire newest turn plus at least `keep_tail` hot
+    /// messages remain uncompressed for `0.00 ms` instant tab switching.
+    ///
     /// Returns `true` if a chunk was packed (shifting `self.messages` indices from `0`).
     pub fn pack_older_one_chunk(&mut self, keep_tail: usize) -> bool {
-        let avail = self.messages.len().saturating_sub(keep_tail).min(usize::from(u16::MAX));
-        if avail == 0 { return false; }
-        let (count, raw) = encode_messages_prefix(&self.messages[..avail]);
+        let raw_avail = self.messages.len().saturating_sub(keep_tail.max(1)).min(usize::from(u16::MAX));
+        // Snap `avail` to a `Message::User` boundary so `self.messages[avail]` opens a turn.
+        let Some(avail) = (1..=raw_avail).rev().find(|&i| matches!(self.messages[i], Message::User { .. })) else {
+            return false;
+        };
+        let (count, raw) = encode_turns_prefix(&self.messages[..avail]);
         if count == 0 { return false; }
         let Ok(raw_len) = u32::try_from(raw.len()) else { return false; };
         let slice = &self.messages[..count];
-        let (first_id, last_id) = (slice[0].id().into(), slice[count - 1].id().into());
+        let first_id: Box<str> = slice[0].id().into();
+        let last_id: Box<str> = slice[count - 1].id().into();
         let (mut min_s, mut max_s) = (slice[0].id(), slice[0].id());
         let mut ids_w = W::with_capacity(count.saturating_mul(32));
         let mut user_ids = Vec::new();
@@ -261,13 +274,16 @@ impl Transcript {
             ids_w.s(id);
             if let Message::User { id, .. } = m { user_ids.push(id.as_str().into()); }
         }
+        // Allocate every owned buffer BEFORE registering user IDs so registration is immediately
+        // paired with `ColdChunkInner` ownership (no leak if anything above returns early).
+        let min_id: Box<str> = min_s.into();
+        let max_id: Box<str> = max_s.into();
+        let ids_packed: Box<[u8]> = ids_w.into_inner().into_boxed_slice();
         let user_ids: Box<[Box<str>]> = user_ids.into_boxed_slice();
         let payload = compress_or_raw(raw);
-        // Register user IDs BEFORE draining `self.messages` so there is never an unprotected gap.
         register_user_ids(&user_ids);
         let chunk = ColdChunk(Arc::new(ColdChunkInner {
-            first_id, last_id, min_id: min_s.into(), max_id: max_s.into(),
-            ids_packed: ids_w.into_inner().into_boxed_slice(),
+            first_id, last_id, min_id, max_id, ids_packed,
             user_ids, msg_count: count as u16, raw_len, payload,
         }));
         self.cold.step(PackEvent::PushChunk(chunk));
@@ -277,9 +293,11 @@ impl Transcript {
     }
 
     /// Prepends the newest cold chunk back into `self.messages` (`< 0.5 ms` for `64 KiB`).
+    /// Leaves `self.cold` intact and returns `0` if decoding fails.
     pub fn unpack_latest_cold(&mut self) -> usize {
-        let eff = self.cold.step(PackEvent::PopLatest);
-        self.apply_prepend(eff)
+        let len = self.cold.chunks().len();
+        if len == 0 { return 0; }
+        self.unpack_suffix(len - 1, PackEvent::PopLatest)
     }
 
     /// Unpacks from the chunk containing `id` through the newest cold chunk (stays contiguous).
@@ -288,32 +306,42 @@ impl Transcript {
         self.unpack_from(idx)
     }
 
-    /// Unpacks chunks `idx..` back into `self.messages`. Returns count of messages prepended.
+    /// Unpacks chunks `idx..` back into `self.messages`. Leaves `self.cold` intact on decode error.
     pub fn unpack_from(&mut self, idx: usize) -> usize {
-        let eff = self.cold.step(PackEvent::TakeFrom(idx));
-        self.apply_prepend(eff)
+        self.unpack_suffix(idx, PackEvent::TakeFrom(idx))
     }
 
     /// Unpacks every cold chunk (Ctrl+F, Jump to message, Fork, Rewind, older HTTP history page).
     pub fn unpack_all(&mut self) -> usize {
-        let eff = self.cold.step(PackEvent::TakeAll);
-        self.apply_prepend(eff)
+        self.unpack_suffix(0, PackEvent::TakeAll)
     }
 
-    /// Drops all cold chunks (used when a bridge replacement discards history before a fresh page).
+    /// Drops all cold chunks (used when a bridge replacement discards strictly older history).
     pub fn clear_cold(&mut self) { self.cold.step(PackEvent::Clear); }
 
-    /// Whether a `session.compaction.*` event targets a compaction ID already stored in cold chunks.
-    pub(super) fn compaction_id_in_cold(&self, ty: &str, d: &serde_json::Value) -> bool {
+    /// Handles `session.compaction.*` against cold chunks:
+    /// - For `.started`, reports `(skip = true, unpacked = false)` when already present in cold.
+    /// - For `.failed`/`.ended`/`.delta`, unpacks the targeted chunk so the event updates in place
+    ///   instead of silently dropping (`(skip = false, unpacked = true)`).
+    pub(super) fn prepare_compaction_event(&mut self, ty: &str, d: &serde_json::Value) -> (bool, bool) {
+        let matched = self.compaction_cold_id(ty, d);
+        let Some(id) = matched else { return (false, false); };
+        if ty == "session.compaction.started" {
+            return (true, false);
+        }
+        (false, self.unpack_to_id(&id) > 0)
+    }
+
+    fn compaction_cold_id(&self, ty: &str, d: &serde_json::Value) -> Option<String> {
         if matches!(ty, "session.compaction.started" | "session.compaction.failed")
             && let Some(input_id) = d["inputID"].as_str()
             && self.cold.contains_id(input_id)
         {
-            return true;
+            return Some(input_id.to_owned());
         }
-        d["eventID"].as_str().is_some_and(|e| {
+        d["eventID"].as_str().and_then(|e| {
             let id = format!("msg_{}", e.strip_prefix("evt_").unwrap_or(e));
-            self.cold.contains_id(&id)
+            self.cold.contains_id(&id).then_some(id)
         })
     }
 
@@ -336,19 +364,25 @@ impl Transcript {
         earliest.map_or(0, |idx| self.unpack_from(idx))
     }
 
-    fn apply_prepend(&mut self, effect: PackEffect) -> usize {
-        let PackEffect::Prepend(chunks) = effect else { return 0; };
-        let expected: usize = chunks.iter().map(ColdChunk::msg_count).sum();
+    /// Decodes `self.cold[from_idx..]` **before** mutating `self.cold` or `self.messages`, so a
+    /// decode failure never discards chunks or unregisters `LIVE_COLD_USERS`.
+    fn unpack_suffix(&mut self, from_idx: usize, event: PackEvent) -> usize {
+        let chunks = self.cold.chunks();
+        if from_idx >= chunks.len() { return 0; }
+        let target = &chunks[from_idx..];
+        let expected: usize = target.iter().map(ColdChunk::msg_count).sum();
         let mut restored = Vec::with_capacity(expected.saturating_add(self.messages.len()));
-        for c in &chunks {
-            if let Some(msgs) = c.decode() { restored.extend(msgs); }
+        for c in target {
+            let Some(msgs) = c.decode() else { return 0; };
+            restored.extend(msgs);
         }
         let added = restored.len();
         if added == 0 { return 0; }
         restored.append(&mut self.messages);
         self.messages = restored;
-        // Drop `chunks` AFTER `self.messages` owns the restored `Message::User` entries.
-        drop(chunks);
+        // Release chunks AFTER `self.messages` holds the restored `Message::User` entries.
+        let released = self.cold.step(event);
+        drop(released);
         added
     }
 }
@@ -363,7 +397,7 @@ fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn decompress(bytes: &[u8], raw_len: usize) -> Option<Vec<u8>> {
-    zstd::bulk::decompress(bytes, raw_len).ok()
+    zstd::bulk::decompress(bytes, raw_len).ok().filter(|out| out.len() == raw_len)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -380,36 +414,47 @@ fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
 fn decompress(bytes: &[u8], raw_len: usize) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let mut out = Vec::with_capacity(raw_len);
-    flate2::read::DeflateDecoder::new(bytes).read_to_end(&mut out).ok()?;
-    Some(out)
+    flate2::read::DeflateDecoder::new(bytes)
+        .take(raw_len as u64 + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() == raw_len).then_some(out)
 }
 
-fn encode_messages_prefix(messages: &[Message]) -> (usize, Vec<u8>) {
+/// Encodes one or more **complete turns** from `messages` directly into a single buffer with a
+/// 3-byte fixed header (`[COLD_VERSION, count_lo, count_hi]`, zero double copy).
+/// Caller guarantees `messages.len() <= u16::MAX` and `messages` ends on a turn boundary.
+fn encode_turns_prefix(messages: &[Message]) -> (usize, Vec<u8>) {
     if messages.is_empty() { return (0, Vec::new()); }
-    let mut body = W::with_capacity(COLD_CHUNK_TARGET_BYTES.min(8192));
+    let mut out = W::with_capacity(COLD_CHUNK_TARGET_BYTES.min(8192));
+    out.push(COLD_VERSION);
+    out.push(0);
+    out.push(0);
     let mut count = 0usize;
-    for m in messages {
-        if count > 0 && body.len() >= COLD_CHUNK_TARGET_BYTES { break; }
-        let mark = body.len();
-        write_message(&mut body, m);
-        if count > 0 && body.len() > COLD_CHUNK_MAX_MULTI_BYTES {
-            body.truncate(mark);
+    while count < messages.len() {
+        if count > 0 && out.len() >= COLD_CHUNK_TARGET_BYTES { break; }
+        let turn_end = (count + 1..messages.len())
+            .find(|&i| matches!(messages[i], Message::User { .. }))
+            .unwrap_or(messages.len());
+        let mark = out.len();
+        for m in &messages[count..turn_end] { write_message(&mut out, m); }
+        if count > 0 && out.len() > COLD_CHUNK_MAX_MULTI_BYTES {
+            out.truncate(mark);
             break;
         }
-        count += 1;
+        count = turn_end;
     }
-    let body_bytes = body.into_inner();
-    let mut out = W::with_capacity(6 + body_bytes.len());
-    out.push(COLD_VERSION);
-    out.n(count);
-    out.extend_raw(&body_bytes);
-    (count, out.into_inner())
+    let mut buf = out.into_inner();
+    let [lo, hi] = (count as u16).to_le_bytes();
+    buf[1] = lo;
+    buf[2] = hi;
+    (count, buf)
 }
 
 fn decode_messages(bytes: &[u8]) -> Option<Vec<Message>> {
     let mut r = R::new(bytes);
     if r.u8()? != COLD_VERSION { return None; }
-    let n = r.n()?;
+    let n = usize::from(u16::from_le_bytes([r.u8()?, r.u8()?]));
     let mut out = Vec::with_capacity(n.min(4096));
     for _ in 0..n { out.push(read_message(&mut r)?); }
     r.is_eof().then_some(out)
@@ -475,6 +520,7 @@ fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
     let (id, completed) = (r.s()?, r.oi()?);
     let items = (0..r.n()?).map(|_| read_part(r)).collect::<Option<Vec<_>>>()?;
     let gens = (0..r.n()?).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
+    if gens.len() != items.len() { return None; }
     let parts = Parts::from_raw(items, gens);
     let text_phases = (0..r.n()?).map(|_| {
         let idx = r.n()?;

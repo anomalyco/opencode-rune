@@ -22,7 +22,7 @@ use crate::{RestoreHost, RestoreRoute};
 /// How many sessions keep a copy (open tabs and the recently shown).
 const KEEP: usize = 30;
 /// How much of a session a copy keeps: what a reader scrolls back through offline.
-const MESSAGES: usize = 200;
+pub(crate) const MESSAGES: usize = 200;
 const BYTES: usize = 2 << 20;
 /// The copies, most recently written first (`[server, session]` pairs).
 const INDEX: (&str, &str) = ("rune.copies", "index");

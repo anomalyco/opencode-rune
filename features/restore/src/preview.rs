@@ -200,7 +200,7 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         let msg_stamp = stamp(&t.messages, host.transcript_version(id));
         // The session's copy for reading it later (`copies`), once it has settled.
         // A transcript that's still the boot record's two turns would overwrite a fuller copy.
-        let cold = host.is_cold_transcript(id);
+        let cold = host.is_cold_transcript(id) || (t.has_cold() && t.messages.len() < crate::copies::MESSAGES);
         let copy = (!busy && !cold && crate::copies::copy_due(host, id, msg_stamp, now)).then(|| {
             if now {
                 rune::marks::mark("state.copy.encode");

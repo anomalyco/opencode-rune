@@ -632,8 +632,9 @@ impl Transcript {
                 Some(msg_at)
             }
             "session.compaction.started" | "session.compaction.delta" | "session.compaction.ended" | "session.compaction.failed" => {
-                if self.has_cold() && self.compaction_id_in_cold(ty, d) { return None; }
-                compaction::apply(&mut self.messages, ty, d, now).then_some(0)
+                let (skip, unpacked) = if self.has_cold() { self.prepare_compaction_event(ty, d) } else { (false, false) };
+                if skip { return None; }
+                (compaction::apply(&mut self.messages, ty, d, now) || unpacked).then_some(0)
             }
             "session.revert.committed" => {
                 let to = d["to"].as_str();

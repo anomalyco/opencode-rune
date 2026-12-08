@@ -166,7 +166,7 @@ impl W {
     pub(super) fn len(&self) -> usize { self.0.len() }
     pub(super) fn truncate(&mut self, len: usize) { self.0.truncate(len); }
     pub(super) fn push(&mut self, b: u8) { self.0.push(b); }
-    pub(super) fn extend_raw(&mut self, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
+
     pub(super) fn u64(&mut self, mut v: u64) {
         loop {
             let byte = (v & 0x7f) as u8;
@@ -195,6 +195,7 @@ impl<'a> R<'a> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
+            if shift == 63 && byte > 1 { return None; }
             v |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 { return Some(v); }
         }
@@ -204,8 +205,9 @@ impl<'a> R<'a> {
     pub(super) fn i(&mut self) -> Option<i64> { let v = self.u64()?; Some(((v >> 1) as i64) ^ -((v & 1) as i64)) }
     pub(super) fn b(&mut self) -> Option<bool> { Some(self.u8()? != 0) }
     pub(super) fn f(&mut self) -> Option<f64> {
-        let v = self.b.get(self.at..self.at + 8)?;
-        self.at += 8;
+        let end = self.at.checked_add(8)?;
+        let v = self.b.get(self.at..end)?;
+        self.at = end;
         Some(f64::from_le_bytes(v.try_into().ok()?))
     }
     pub(super) fn raw(&mut self) -> Option<&'a [u8]> {
