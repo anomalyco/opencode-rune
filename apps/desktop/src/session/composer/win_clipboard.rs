@@ -182,16 +182,25 @@ fn read_format_bytes(fmt: u32) -> Option<Vec<u8>> {
     }
 }
 
-fn read_clipboard_dib_png() -> Option<Vec<u8>> {
-    let (dibv5, dib) = {
+fn try_read_and_decode(fmt: u32) -> Option<(u32, u32, Vec<u8>)> {
+    // SAFETY: `IsClipboardFormatAvailable` takes only an integer format ID and needs no open clipboard.
+    if unsafe { IsClipboardFormatAvailable(fmt) } == 0 {
+        return None;
+    }
+    let raw = {
         let _guard = ClipboardGuard::open()?;
-        (read_format_bytes(CF_DIBV5), read_format_bytes(CF_DIB))
+        read_format_bytes(fmt)?
     };
-    let (w, h, rgba) = dibv5
-        .as_deref()
-        .and_then(decode_dib)
-        .or_else(|| dib.as_deref().and_then(decode_dib))?;
+    // `raw` drops when this helper returns, before any `CF_DIB` fallback read or PNG encode.
+    decode_dib(&raw)
+}
+
+fn read_clipboard_dib_png() -> Option<Vec<u8>> {
+    // Read and decode `CF_DIBV5` first, drop it immediately, and only touch `CF_DIB` when
+    // `CF_DIBV5` is absent or fails to decode so both DIB buffers are never resident at once.
+    let (w, h, rgba) = try_read_and_decode(CF_DIBV5).or_else(|| try_read_and_decode(CF_DIB))?;
     let image = rune::ClipboardImage::from_rgba(w, h, &rgba)?;
+    drop(rgba);
     Some(image.png().to_vec())
 }
 
