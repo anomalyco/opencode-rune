@@ -13,7 +13,7 @@ use crate::SessionPane;
 use crate::drag::note_zones;
 use crate::host::PanelsHost;
 use crate::keys::closing_side_entry;
-use crate::resize::{DragAxis, ResizeEvent, step_resize_drag};
+use crate::resize::{DragAxis, ResizeEvent, StepOutcome, step_resize_drag};
 use crate::state::{
     CloseTabGuardEvent, ResolvedRegion, SPLIT_MIN_H, press_side_toggle, resolve_side_region, session_side_mut,
     side_mounted, side_open,
@@ -118,7 +118,12 @@ pub fn side_region<H: PanelsHost + 'static>(
     let chrome = host.panel_chrome();
     let slot_w = if col_open { w + 8.0 } else { 0.0 };
 
-    let outer = el()
+    let side = host.side();
+    let resizing_w = side.chat_resize.dragging() || host.sidebar_resizing();
+    let resizing_split = side.split_resize.dragging();
+    let resizing_bottom = side.bottom_resize.dragging();
+
+    let mut outer = el()
         .key("side-region")
         .role("complementary")
         .w(slot_w)
@@ -128,18 +133,21 @@ pub fn side_region<H: PanelsHost + 'static>(
         // and Chromium paints a box layout moves on whole device pixels each frame, so the card's
         // ring and shadow keep their resting profile mid-flight instead of blending.
         .motion_snaps();
+    if col_open && resizing_w {
+        side.live_size.side_slot_w.snap(slot_w);
+        outer = outer.live_width(&side.live_size.side_slot_w);
+    }
     // The slot clips what slides out of it, but lets the card's raised ring and shadow
     // ("--v2-elevation-raised", outside its box) show past its start edge while it is open or
     // still sliding shut, as Desktop's aside does; a slot at rest shut shows none.
     let bleed = if shown { SIDE_BLEED } else { 0.0 };
-    let mut clip = el().key("side-region-clip").pin(Some(-bleed), Some(0.0), Some(0.0), Some(0.0)).clip_soft(0.0);
 
     // The column's opacity track exists before the first open. Its heavy body mounts only if
     // this session has shown it; another session's pane never pays for it here.
     // `session-side-panel-content` (`screen.tsx:521`, `will-change-[opacity]`) opens its own
     // composited layer: `layer_top` aligns vertically with `<main>`, while `paint_contained_self`
     // locks horizontal snapping to the panel's own left edge during resizes and `SIDE_SPRING` slides.
-    let col_bottom = (if col_open { 8.0 + bottom_reserve } else { 8.0 }) + chrome.foot;
+    let col_bottom = 8.0 + chrome.foot;
     let top = chrome.top;
     let main_top = main[1];
     let layer_top = if scale > 0.0 {
@@ -154,10 +162,14 @@ pub fn side_region<H: PanelsHost + 'static>(
         .paint_contained_self()
         .opacity(if col_open { 1.0 } else { 0.0 })
         .opacity_motion(if col_open { OPEN_FADE } else { CLOSE_FADE });
+    if col_open && resizing_w {
+        side.live_size.side_w.snap(w);
+        column = column.live_width(&side.live_size.side_w);
+    }
     if on_session {
         // Mount the card's frame with the column: its border follows the same track even on the
         // first open. At zero opacity no body, plugin output or row layout is needed.
-        let mut card = card_frame(p, w)
+        let mut card = card_frame(p)
             .key("side-panel")
             .role("region")
             .label_static(opencode_i18n::t!("session.panel.reviewAndFiles"))
@@ -170,20 +182,28 @@ pub fn side_region<H: PanelsHost + 'static>(
         if shown && side_mounted(host) {
             let compact = crate::width::active_compact_in_pane(host, SessionPane::Side);
             let compact_bar = w <= 88.0;
-            let resizing_w = host.side().chat_resize.dragging() || host.sidebar_resizing();
+            let bucket_step = side_needs_bucket_commits(host);
             let body_w = crate::width::quantize_drag_w(
-                &host.side().body_drag_w,
+                &side.body_drag_w,
                 w,
                 resizing_w,
                 compact.is_some() || w < 96.0,
+                bucket_step,
             );
-            let flying = host.side().edge_flight.is_flying();
+            let flying = side.edge_flight.is_flying();
             let ratio = split_ratio(host);
+            let split_key = if resizing_split {
+                let est_h = side.col_drag_h.get().unwrap_or(720.0 / host.zoom());
+                let exact_sh = (est_h * (1.0 - ratio)).round();
+                crate::width::quantize_drag_w(&side.split_drag_h, exact_sh, true, false, bucket_step).to_bits()
+            } else {
+                ratio.to_bits()
+            };
             let body_inputs = (
                 (p.theme, p.generation, p.dark),
                 opencode_i18n::locale().id(),
-                (col_open, in_strip, compact, compact_bar, resizing_w, flying),
-                (body_w.to_bits(), ratio.to_bits(), scale.to_bits()),
+                (col_open, in_strip, compact, compact_bar, resizing_w, resizing_split, resizing_bottom, flying),
+                (body_w.to_bits(), split_key, scale.to_bits()),
                 host.plugin_surfaces_version(),
                 host.plugin_tooltip_version(),
                 host.composer_focused(),
@@ -193,7 +213,22 @@ pub fn side_region<H: PanelsHost + 'static>(
                 let Some(reg) = resolve_side_region(host) else {
                     return col().key("side-body").w_full().grow(1.0).min_h(0.0);
                 };
-                let col_h = cx.layout_with("side-column", |r| r[3]).unwrap_or(720.0 / host.zoom());
+                let col_h = if resizing_bottom {
+                    if bucket_step {
+                        cx.layout_with("side-column", |r| crate::width::quantize_bucket(r[3]))
+                            .filter(|&h| h > 0.0)
+                            .or_else(|| side.col_drag_h.get())
+                            .unwrap_or(720.0 / host.zoom())
+                    } else {
+                        // Skip registering a raw `side-column` height read while dragging the
+                        // bottom dock so `layout_reads_moved()` stays quiet until `Phase::Up`.
+                        side.col_drag_h.get().unwrap_or(720.0 / host.zoom())
+                    }
+                } else {
+                    let exact = cx.layout_with("side-column", |r| r[3]).unwrap_or(720.0 / host.zoom());
+                    side.col_drag_h.set(Some(exact));
+                    exact
+                };
                 region_body(host, p, &reg, body_w, col_h, scale)
             });
             card = card.child(body);
@@ -203,8 +238,31 @@ pub fn side_region<H: PanelsHost + 'static>(
         }
         column = column.child(card);
     }
-    clip = clip.child(if col_open { column } else { column.inert() });
+    let col_area = el()
+        .key("side-column-area")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(if col_open { column } else { column.inert() });
+    let mut bottom_spacer = el()
+        .key("side-bottom-spacer")
+        .w_full()
+        .h(if col_open { bottom_reserve } else { 0.0 });
+    if col_open && resizing_bottom && bottom_reserve > 0.0 {
+        side.live_size.bottom_reserve_h.snap(bottom_reserve);
+        bottom_spacer = bottom_spacer.live_height(&side.live_size.bottom_reserve_h);
+    }
+    let clip = col()
+        .key("side-region-clip")
+        .pin(Some(-bleed), Some(0.0), Some(0.0), Some(0.0))
+        .clip_soft(0.0)
+        .child(col_area)
+        .child(bottom_spacer);
     el().key("side-region-wrap").h_full().paint_contained(main).child(outer.child(clip))
+}
+
+fn side_needs_bucket_commits(host: &dyn PanelsHost) -> bool {
+    host.needs_drag_bucket_commits(SessionPane::Side) || host.needs_drag_bucket_commits(SessionPane::Split)
 }
 
 /// Standalone card for storybook stages (`side_stories.rs`).
@@ -212,14 +270,14 @@ pub fn story_card<H: PanelsHost + 'static>(host: &H, p: &Pal, width: f32, height
     let Some(reg) = resolve_side_region(host) else {
         return el().key("side-panel").size(width, height);
     };
-    card_frame(p, width)
+    card_frame(p)
         .child(region_body(host, p, &reg, width, height, 2.0))
         .key("side-panel")
         .size(width, height)
 }
 
-fn card_frame(p: &Pal, width: f32) -> El {
-    col().w(width).radius(10.0).fill(p.bg_base).elevate(p.raised)
+fn card_frame(p: &Pal) -> El {
+    col().w_full().radius(10.0).fill(p.bg_base).elevate(p.raised)
 }
 
 fn region_body<H: PanelsHost + 'static>(
@@ -233,9 +291,17 @@ fn region_body<H: PanelsHost + 'static>(
     // A tab switch lands the contents at once. While the sidebar's flight moves the region's edge
     // they glide with it instead (`App::toggle_sidebar`): what keeps to the start rides the edge,
     // what keeps to the end stays, as Desktop's holdLandingWidth "blocks" does (`screen.tsx:171`).
-    let flying = host.side().edge_flight.is_flying();
+    let side = host.side();
+    let flying = side.edge_flight.is_flying();
+    let split_dragging = side.split_resize.dragging();
     let panes = visible_side_panes(host, reg);
     let split_h = (col_h * (1.0 - split_ratio(host))).round();
+    let body_split_h = if split_dragging {
+        side.split_drag_h.get().unwrap_or(split_h)
+    } else {
+        side.split_drag_h.set(Some(split_h));
+        split_h
+    };
 
     let mut body = col()
         .key("side-body")
@@ -249,26 +315,44 @@ fn region_body<H: PanelsHost + 'static>(
         let ph = if panes.len() == 1 {
             col_h
         } else if idx == 0 {
-            (col_h - split_h).max(0.0)
+            (col_h - body_split_h).max(0.0)
         } else {
-            split_h
+            body_split_h
         };
         let pane_el = pane_box(host, p, reg, pane, (width, ph), env_scale, idx == 0);
         // The lower pane takes its height from the split, under a 1 px `border-base` rule.
         let sized = if idx == 0 {
             pane_el.grow(1.0).min_h(0.0)
         } else {
-            col()
+            let mut lower = col()
+                .key("side-split-lower")
                 .w_full()
                 .h(split_h)
                 .paint_contained_self()
                 .child(el().w_full().h(1.0).fill(p.border))
-                .child(pane_el.grow(1.0).min_h(0.0))
+                .child(pane_el.grow(1.0).min_h(0.0));
+            if split_dragging {
+                side.live_size.split_h.snap(split_h);
+                lower = lower.live_height(&side.live_size.split_h);
+            }
+            lower
         };
         body = body.child(sized);
     }
     if panes.len() > 1 {
-        body = body.child(split_handle::<H>(col_h, split_h));
+        let anchor_h = if split_dragging {
+            match side.split_handle_anchor_h.get() {
+                Some(h) => h,
+                None => {
+                    side.split_handle_anchor_h.set(Some(split_h));
+                    split_h
+                }
+            }
+        } else {
+            side.split_handle_anchor_h.set(Some(split_h));
+            split_h
+        };
+        body = body.child(split_handle::<H>(col_h, split_h, anchor_h));
     }
 
     if flying { body } else { body.instant_changes() }
@@ -299,10 +383,9 @@ fn visible_side_panes(host: &dyn PanelsHost, reg: &ResolvedRegion) -> &'static [
 /// The split's `ResizeHandle` (`direction="vertical" edge="start"`, `resize-handle.css`,
 /// `opencode#67765`): 8 tall across the lower pane's top edge, sizing it between `SPLIT_MIN_H`
 /// and the column less `SPLIT_MIN_H`.
-fn split_handle<H: PanelsHost + 'static>(col_h: f32, split_h: f32) -> El {
+fn split_handle<H: PanelsHost + 'static>(col_h: f32, split_h: f32, anchor_h: f32) -> El {
     el().key("side-split-resize")
-        .absolute(0.0, col_h - split_h - 4.0)
-        .w_full()
+        .pin(Some(0.0), None, Some(0.0), Some(anchor_h - 4.0))
         .h(8.0)
         .cursor(Cursor::ResizeRow)
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_split_resize_drag(s, col_h, split_h, d, tx))
@@ -411,7 +494,24 @@ pub fn resize_handle<H: PanelsHost + 'static>(host: &H, _p: &Pal, zoomed_w: f32)
     if host.active_session_id().is_none() || host.settings_open() || !side_open(host) || zoomed_w <= 0.0 {
         return None;
     }
-    let x = (zoomed_w - side_width(host, zoomed_w) - 16.0).max(0.0);
+    let exact_x = (zoomed_w - side_width(host, zoomed_w) - 16.0).max(0.0);
+    let side = host.side();
+    let resizing_w = side.chat_resize.dragging() || host.sidebar_resizing();
+    // Hold the invisible captured handle's laid-out `x` steady while a horizontal drag runs via
+    // `El::live_width` + `Tx::live_only()` so debug `live_only` verification sees matching rects;
+    // lands on the exact new edge on `Phase::Up`.
+    let x = if resizing_w {
+        match side.side_handle_anchor_x.get() {
+            Some(held) => held,
+            None => {
+                side.side_handle_anchor_x.set(Some(exact_x));
+                exact_x
+            }
+        }
+    } else {
+        side.side_handle_anchor_x.set(Some(exact_x));
+        exact_x
+    };
     let chat = chat_width(host, zoomed_w);
     let max = chat_width_max(host, zoomed_w);
     Some(
@@ -444,7 +544,7 @@ fn on_split_resize_drag(host: &mut dyn PanelsHost, col_h: f32, split_h: f32, d: 
         Phase::Move => ResizeEvent::Move { by: -d.dy },
         Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
     };
-    if step_resize_drag(
+    match step_resize_drag(
         host,
         DragAxis::Split,
         event,
@@ -454,9 +554,19 @@ fn on_split_resize_drag(host: &mut dyn PanelsHost, col_h: f32, split_h: f32, d: 
         |h| (col_h > 1.0).then(|| 1.0 - h.clamp(SPLIT_MIN_H, SPLIT_MIN_H.max(col_h - SPLIT_MIN_H)) / col_h),
         |st, v| st.split_ratio = v,
     ) {
-        tx.instant();
-    } else {
-        tx.live_only();
+        StepOutcome::Unchanged => tx.live_only(),
+        StepOutcome::Committed => {
+            let next_h = (col_h * (1.0 - split_ratio(host))).round();
+            host.side().live_size.split_h.snap(next_h);
+            tx.instant();
+        }
+        StepOutcome::LiveMoved(next_ratio) => {
+            let next_h = (col_h * (1.0 - next_ratio)).round();
+            host.side().live_size.split_h.snap(next_h);
+            let crossed = side_needs_bucket_commits(host)
+                && crate::width::drag_bucket_crossed(&host.side().split_drag_h, next_h);
+            if crossed { tx.instant(); } else { tx.live_only(); }
+        }
     }
 }
 
@@ -467,6 +577,8 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
         None if matches!(d.phase, Phase::Up) => None,
         None => return tx.live_only(),
     };
+    let laid_w = host.side().laid_w.get();
+    let prev_w = side_width(host, laid_w);
     let hi_w = max.max(SESSION_MIN_W);
     let mut mutated = false;
     match d.phase {
@@ -515,7 +627,7 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
         },
         Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
     };
-    if step_resize_drag(
+    let outcome = step_resize_drag(
         host,
         DragAxis::Chat,
         event,
@@ -524,9 +636,25 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
         stored,
         |w| Some(w.clamp(SESSION_MIN_W, hi_w)),
         |st, v| st.session_width = v,
-    ) || mutated {
-        tx.instant();
-    } else {
-        tx.live_only();
+    );
+    match outcome {
+        StepOutcome::Unchanged if !mutated => tx.live_only(),
+        StepOutcome::LiveMoved(_) if !mutated => {
+            let next_w = side_width(host, laid_w);
+            let side = host.side();
+            side.live_size.side_w.snap(next_w);
+            side.live_size.side_slot_w.snap(next_w + 8.0);
+            let threshold = !side_open(host) || !toggle_in_strip(host) || prev_w < 96.0 || next_w < 96.0;
+            let crossed = side_needs_bucket_commits(host)
+                && crate::width::drag_bucket_crossed(&side.body_drag_w, next_w);
+            if threshold || crossed { tx.instant(); } else { tx.live_only(); }
+        }
+        StepOutcome::Unchanged | StepOutcome::LiveMoved(_) | StepOutcome::Committed => {
+            let next_w = side_width(host, laid_w);
+            let side = host.side();
+            side.live_size.side_w.snap(next_w);
+            side.live_size.side_slot_w.snap(next_w + 8.0);
+            tx.instant();
+        }
     }
 }

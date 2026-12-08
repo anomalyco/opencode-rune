@@ -65,6 +65,14 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn sidebar_resizing(&self) -> bool {
         false
     }
+    /// Whether an active drag affecting `pane` should commit on 32 pt bucket boundaries (e.g. a
+    /// mounted JS plugin subscribed to `Dep::SideWidth` or a visible terminal tab whose PTY grid
+    /// refits in `view()`). When `false`, steady 1 px drags run purely via `El::live_width` /
+    /// `El::live_height` and `Tx::live_only()` with zero view rebuilds until release.
+    fn needs_drag_bucket_commits(&self, pane: SessionPane) -> bool {
+        let _ = pane;
+        false
+    }
     /// Default pane a new dockable panel (e.g. terminal) opens in (`Settings › Terminal`).
     fn dock_placement(&self) -> DockPlacement {
         DockPlacement::Side

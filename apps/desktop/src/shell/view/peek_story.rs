@@ -127,7 +127,7 @@ fn view(s: &App, p: &Pal) -> El {
         .clip_soft(0.0)
         .child(sidebar_region(s, p))
         .child(panel)
-        .children((*s.sidebar_open).then(|| resize_handle(*s.sidebar_w)))
+        .children((*s.sidebar_open).then(|| resize_handle(s, *s.sidebar_w)))
         .children(peek(s))
         .children(chrome().sidebar_header().then(|| sidebar_toggle(s, p, *s.sidebar_open, *s.sidebar_w)))
 }

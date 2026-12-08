@@ -344,6 +344,8 @@ pub struct SideState {
     pub bottom_resize: Resize,
     pub(crate) resize_only: crate::resize::ResizeOnlyTrack,
     pub(crate) live_drag: crate::resize::LiveDragSizes,
+    /// Per-window `Live<f32>` layout handles bound during active resize drags.
+    pub live_size: crate::resize::PanelLiveSizes,
     /// The open, empty side region that already opened its New tab.
     pub empty_span: EmptySpan,
     /// The window's width at the last layout, for sizes estimated outside the view.
@@ -373,8 +375,12 @@ pub struct SideState {
     /// Chrome-style mouse-close tab width holds per pane (`tab-strip-widths.ts`, `opencode#66887`).
     pub width_holds: [StripWidthHold; 3],
     pub(crate) tabbar_drag_w: [Cell<Option<f32>>; 3],
-    pub(crate) body_drag_w: Cell<Option<f32>>,
-    pub(crate) bottom_drag_w: Cell<Option<f32>>,
+    pub body_drag_w: Cell<Option<f32>>,
+    pub(crate) split_drag_h: Cell<Option<f32>>,
+    pub(crate) col_drag_h: Cell<Option<f32>>,
+    pub(crate) side_handle_anchor_x: Cell<Option<f32>>,
+    pub(crate) split_handle_anchor_h: Cell<Option<f32>>,
+    pub bottom_drag_w: Cell<Option<f32>>,
     pub(crate) bottom_drag_h: Cell<Option<f32>>,
     /// One side panel open state shared across sessions while `sharedSidePanel` is on (#64950).
     pub shared_open: Option<bool>,
@@ -399,7 +405,7 @@ impl Default for SideState {
     fn default() -> Self {
         Self {
             chat_resize: Default::default(), split_resize: Default::default(),
-            bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(),
+            bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(), live_size: Default::default(),
             empty_span: EmptySpan::Outside,
             laid_w: Cell::new(1280.0),
             edge_flight: EdgeFlight::Idle,
@@ -412,7 +418,7 @@ impl Default for SideState {
             closing: Default::default(),
             menu: SideMenu::Closed,
             strips: Rc::default(),
-            width_holds: Default::default(), tabbar_drag_w: Default::default(), body_drag_w: Cell::new(None), bottom_drag_w: Cell::new(None), bottom_drag_h: Cell::new(None),
+            width_holds: Default::default(), tabbar_drag_w: Default::default(), body_drag_w: Cell::new(None), split_drag_h: Cell::new(None), col_drag_h: Cell::new(None), side_handle_anchor_x: Cell::new(None), split_handle_anchor_h: Cell::new(None), bottom_drag_w: Cell::new(None), bottom_drag_h: Cell::new(None),
             resolved: Default::default(),
             resolved_gen: Cell::new(0),
             tabs_stamp: Cell::new(None),

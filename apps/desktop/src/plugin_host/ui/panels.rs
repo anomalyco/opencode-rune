@@ -352,6 +352,30 @@ fn resolve_drag_size(cache: &std::cell::RefCell<std::collections::HashMap<String
     resolved
 }
 
+/// Whether any mounted plugin surface or cached panel/titlebar/pill query reads `Dep::SideWidth`.
+pub(crate) fn has_side_width_dep(app: &App) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    plugins.running().any(|(_, p)| p.half.reads.borrow().values().any(|d| d.contains(&cx::Dep::SideWidth)))
+        || plugins.panel_answers.borrow().values().any(|(_, _, d)| d.contains(&cx::Dep::SideWidth))
+        || plugins.panel_listed.borrow().values().any(|l| l.reads.contains(&cx::Dep::SideWidth))
+        || plugins.pill_answers.borrow().iter().any(|(_, e)| e.deps.contains(&cx::Dep::SideWidth))
+        || plugins.titlebar_answers.borrow().iter().any(|(_, e)| e.deps.contains(&cx::Dep::SideWidth))
+}
+
+/// Whether active resize drags affecting `pane` need periodic 32 pt bucket commits (either a
+/// mounted plugin subscribes to `Dep::SideWidth` for side/split width, or a visible terminal tab
+/// in `pane` refits its PTY grid in `view()`).
+pub(crate) fn needs_drag_bucket_commits(app: &App, pane: SessionPane) -> bool {
+    if matches!(pane, SessionPane::Side | SessionPane::Split) && has_side_width_dep(app) {
+        return true;
+    }
+    let Some(sid) = app.panel_session_id() else { return false };
+    let side = app.kernel.slots.untracked(&crate::panels::SIDE);
+    let Some(st) = side.sessions.get(sid) else { return false };
+    crate::panels::tabs::session_pane_tab(&st.tab_state.tabs, pane)
+        .is_some_and(|key| key.starts_with("terminal:"))
+}
+
 /// `app.side_width(laid_w)` quantized to `RESIZE_BUCKET_PX` while a horizontal divider drag is
 /// active (holding the starting idle width within its initial 32 px bucket and bypassing/clearing
 /// while compact so compact-to-full promotion emits the promoted width), snapping exact on `Phase::Up`.
