@@ -272,7 +272,7 @@ impl Worker<'_> {
                 Ok(WorkerCmd::Show(reply)) => show.push(reply),
                 Ok(cmd) => {
                     let (mut input, mut resized) = (Vec::new(), None);
-                    if !apply_worker_cmd(cmd, &mut self.screen.core, self.shared, &mut input, &mut resized, &mut dirty) {
+                    if !apply_worker_cmd(cmd, self.screen, self.shared, &mut input, &mut resized, &mut dirty) {
                         return (Flow::End(None), false);
                     }
                     if !input.is_empty() {

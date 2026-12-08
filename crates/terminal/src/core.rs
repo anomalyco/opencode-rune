@@ -252,6 +252,7 @@ impl VtCore {
             }
         }
 
+        let max_bytes = scrollback_max_bytes(scrollback_lines, cols, rows);
         let cb = Box::into_raw(Box::new(CallbackState {
             pty_writes: Vec::new(),
             bell_count: 0,
@@ -330,7 +331,6 @@ impl VtCore {
             // Scaled to the terminal's column width instead of flat 2,048 B/line so 80-120 col
             // panes retain ~10k lines (packages/gui-plugins/src/terminal/terminal.tsx) at 7-10 MiB
             // rather than 20 MiB (20-30k lines).
-            let max_bytes = scrollback_max_bytes(scrollback_lines, cols, rows);
             let _ = ffi::ghostty_terminal_set(
                 term,
                 GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
@@ -382,7 +382,7 @@ impl VtCore {
             finding: false,
             marks: Default::default(),
             scrollback_lines,
-            scrollback_max_bytes: scrollback_max_bytes(scrollback_lines, cols, rows),
+            scrollback_max_bytes: max_bytes,
             written: 0,
         };
         core.apply_theme_colors(&theme);
@@ -567,7 +567,9 @@ impl VtCore {
             cell_height: ch,
         };
         let new_max = scrollback_max_bytes(self.scrollback_lines, cols, rows);
-        // Widen the byte cap before reflow so history isn't pruned prematurely; narrow it after.
+        // Monotonic high-water: raise before reflow on widen, never lower on narrow so a transient
+        // split-pane drag cannot permanently prune soft-wrapped lines (idle LZ4 compression keeps
+        // cold pages shrunk regardless of width).
         if new_max > self.scrollback_max_bytes {
             self.apply_scrollback_max_bytes(new_max);
         }
@@ -576,9 +578,6 @@ impl VtCore {
         // above has ended), so synchronous callbacks may access `CallbackState` via `userdata`.
         unsafe {
             let _ = ffi::ghostty_terminal_resize(self.term, cols, rows, cw, ch);
-        }
-        if new_max < self.scrollback_max_bytes {
-            self.apply_scrollback_max_bytes(new_max);
         }
         self.mutated_since_snapshot = true;
         self.row_cache.clear();
@@ -628,6 +627,11 @@ impl VtCore {
             GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE => StepOutcome::Complete,
             _ => StepOutcome::Unsupported,
         }
+    }
+
+    /// Whether off-screen `row_cache` currently holds cached rows or heap capacity.
+    pub(crate) fn has_cached_rows(&self) -> bool {
+        !self.row_cache.is_empty() || !self.row_lru.is_empty()
     }
 
     /// Releases off-screen cached `TerminalRow`s and shrinks backing tables while keeping
