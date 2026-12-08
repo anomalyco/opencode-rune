@@ -80,7 +80,7 @@ fn extract_list_owned(reply: Option<Value>) -> Option<(Value, Option<String>)> {
     list.is_array().then_some((list, canon))
 }
 
-fn canonical_dir(reply: Option<&Value>) -> Option<&str> {
+pub(crate) fn canonical_dir(reply: Option<&Value>) -> Option<&str> {
     reply
         .and_then(|v| v.get("location"))
         .and_then(|l| l.get("directory"))
@@ -102,17 +102,12 @@ fn sync_catalogs_slots(host: &mut dyn ConnectHost, list: PickerList, dir: &str, 
     let server = host.server_key();
     let dir = (!dir.is_empty()).then_some(dir);
     let canon = canon.filter(|c| !c.is_empty());
-    match list {
-        PickerList::Providers => {
-            let parsed = crate::catalog::parse_providers(value);
-            host.catalogs_mut().store_providers(&server, dir, canon, parsed);
-        }
-        PickerList::Integrations => {
-            let parsed = opencode_kit::integration::parse_integrations(value);
-            host.catalogs_mut().store_integrations(&server, dir, canon, parsed);
-        }
-        PickerList::Config | PickerList::Models | PickerList::Agents => {}
-    }
+    let evicted = match list {
+        PickerList::Providers => host.catalogs_mut().store_providers(&server, dir, canon, crate::catalog::parse_providers(value)),
+        PickerList::Integrations => host.catalogs_mut().store_integrations(&server, dir, canon, opencode_kit::integration::parse_integrations(value)),
+        PickerList::Config | PickerList::Models | PickerList::Agents => return,
+    };
+    drop_evicted(host, list, &evicted);
 }
 
 /// Per-location fetch state for a single catalog (`/api/{provider,config,model,agent,integration}`).
@@ -221,45 +216,52 @@ impl LocationCatalog {
         });
     }
 
-    fn evict_if_full(&mut self, keep: &str) {
+    fn evict_if_full(&mut self, target: &str, keep_a: &str, keep_b: Option<&str>) {
+        if self.slots.contains_key(target) {
+            return;
+        }
+        let slot_rev = |v: &CatalogSlot| match v {
+            CatalogSlot::Idle => Some(0),
+            CatalogSlot::Loaded { rev, .. } | CatalogSlot::Failed { rev, .. } => Some(*rev),
+            CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. } => None,
+        };
         while self.slots.len() >= MAX_LOCATIONS {
-            let victim = self
-                .slots
-                .iter()
-                .filter(|(k, v)| {
-                    !k.is_empty()
-                        && k.as_str() != keep
-                        && !matches!(v, CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. })
-                })
-                .min_by_key(|(_, v)| match v {
-                    CatalogSlot::Idle => 0,
-                    CatalogSlot::Loaded { rev, .. } | CatalogSlot::Failed { rev, .. } => *rev,
-                    CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. } => u64::MAX,
-                })
-                .map(|(k, _)| k.clone());
-            let Some(victim) = victim else { break };
-            self.remove_slot(&victim);
-            self.last_sent.remove(&victim);
+            let min_rev = self.slots.iter()
+                .filter(|(k, _)| !k.is_empty() && k.as_str() != keep_a && keep_b != Some(k.as_str()))
+                .filter_map(|(_, v)| slot_rev(v))
+                .min();
+            let Some(min_rev) = min_rev else { break };
+            let last_sent = &mut self.last_sent;
+            self.slots.retain(|k, v| {
+                let drop_it = !k.is_empty() && k.as_str() != keep_a && keep_b != Some(k.as_str()) && slot_rev(v) == Some(min_rev);
+                if drop_it { last_sent.remove(k); }
+                !drop_it
+            });
+        }
+    }
+
+    fn set_canon_slot(&mut self, dir: &str, alias: Option<&str>, list: StoredList, rev: u64) {
+        if let Some(canon) = alias
+            && !matches!(self.slots.get(canon), Some(CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. }))
+        {
+            self.evict_if_full(canon, dir, Some(canon));
+            self.set_slot(canon.to_owned(), CatalogSlot::Loaded { list, rev });
         }
     }
 
     fn store_loaded(&mut self, dir: &str, list: &Value, canon: Option<&str>) -> u64 {
         let stored = StoredList::intern(self.kind, list);
         let cid = stored.content_id;
-        self.evict_if_full(dir);
+        let alias = canon.filter(|c| !c.is_empty() && *c != dir);
+        self.evict_if_full(dir, dir, alias);
         let rev = self.next_rev();
         self.set_slot(dir.to_owned(), CatalogSlot::Loaded { list: stored.clone(), rev });
-        if let Some(canon) = canon.filter(|c| !c.is_empty() && *c != dir)
-            && !matches!(self.slots.get(canon), Some(CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. }))
-        {
-            self.evict_if_full(canon);
-            self.set_slot(canon.to_owned(), CatalogSlot::Loaded { list: stored, rev });
-        }
+        self.set_canon_slot(dir, alias, stored, rev);
         cid
     }
 
     fn schedule_slot(&mut self, dir: &str, now: f64) {
-        self.evict_if_full(dir);
+        self.evict_if_full(dir, dir, None);
         let min_at = self.last_sent.get(dir).map_or(0.0, |last| last + MIN_GAP_SECS);
         let due = (now + SETTLE_SECS).max(min_at);
         let (list, rev) = self.remove_slot(dir).map_or((None, 0), CatalogSlot::take_list);
@@ -267,7 +269,7 @@ impl LocationCatalog {
     }
 
     fn start_fetch(&mut self, dir: &str, read: PickerRead) -> CatalogEffect {
-        self.evict_if_full(dir);
+        self.evict_if_full(dir, dir, None);
         let (list, rev) = self.remove_slot(dir).map_or((None, 0), CatalogSlot::take_list);
         let attempt = self.seq.next();
         self.set_slot(dir.to_owned(), CatalogSlot::Loading { attempt, list, rev });
@@ -291,10 +293,8 @@ impl LocationCatalog {
     }
 
     fn needs_project(&self, dir: &str) -> bool {
-        let Some(stored) = self.effective_list(dir) else {
-            return false;
-        };
-        self.projected_cid != stored.content_id
+        if self.kind == PickerList::Integrations { return false; }
+        self.effective_list(dir).is_some_and(|s| self.projected_cid != s.content_id)
     }
 }
 
@@ -398,6 +398,7 @@ fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects
                 return effects;
             };
             let canon = canonical_dir(Some(reply)).map(str::to_owned);
+            let alias = canon.as_deref().filter(|c| !c.is_empty() && *c != dir);
             let stored = StoredList::intern(state.kind, raw);
             let cid = stored.content_id;
             let rev = state.next_rev();
@@ -407,16 +408,11 @@ fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects
                     *cur_rev = rev;
                 }
                 _ => {
-                    state.evict_if_full(dir);
+                    state.evict_if_full(dir, dir, alias);
                     state.set_slot(dir.to_owned(), CatalogSlot::Loaded { list: stored.clone(), rev });
                 }
             }
-            if let Some(canon) = canon.as_deref().filter(|c| !c.is_empty() && *c != dir)
-                && !matches!(state.slots.get(canon), Some(CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. }))
-            {
-                state.evict_if_full(canon);
-                state.set_slot(canon.to_owned(), CatalogSlot::Loaded { list: stored, rev });
-            }
+            state.set_canon_slot(dir, alias, stored, rev);
             effects.push(CatalogEffect::Changed(cid));
         }
     }
@@ -498,7 +494,7 @@ fn project_list(host: &mut dyn ConnectHost, list: PickerList, fresh: Option<(u64
         && fresh_cid == stored.content_id
     {
         host.apply_picker_list(list, stored.content_id, fresh_val);
-    } else {
+    } else if !host.try_apply_cached_picker_list(list, stored.content_id) {
         let materialized = stored.materialize();
         host.apply_picker_list(list, stored.content_id, &materialized);
     }
@@ -535,9 +531,9 @@ pub fn first(host: &mut dyn ConnectHost, replies: [Option<Value>; 4]) {
     for (list, reply) in PickerList::ALL.into_iter().zip(replies) {
         let extracted = extract_list_owned(reply);
         if list == PickerList::Providers
-            && let Some((v, _)) = &extracted
+            && let Some((v, canon)) = &extracted
         {
-            sync_catalogs_slots(host, list, "", None, v);
+            sync_catalogs_slots(host, list, "", canon.as_deref(), v);
         }
         let borrowed = extracted.as_ref().map(|(v, c)| (v, c.as_deref()));
         let effects = step_catalog(host.picker_reads_mut().catalog_mut(list), CatalogEvent::BootReply(borrowed));
@@ -654,12 +650,33 @@ pub fn ensure_active(host: &mut dyn ConnectHost, lists: &[PickerList], force_ret
         }
         changed |= project_list(host, list, None);
     }
+    // Refetch `Integrations` when opening the model picker on a directory evicted from `Catalogs`.
+    if force_retry && !dir.is_empty() && lists.contains(&PickerList::Providers) {
+        let server = host.server_key();
+        if !host.catalogs().has_exact_integrations(&server, Some(&dir))
+            && host.picker_reads().catalog(PickerList::Integrations).needs_ensure(&dir, false)
+        {
+            let fx = step_catalog(host.picker_reads_mut().catalog_mut(PickerList::Integrations), CatalogEvent::Ensure { dir: &dir, force_retry: false });
+            run_effects(host, PickerList::Integrations, fx, None, Some(tx));
+        }
+    }
     if changed {
         host.finish_picker_batch();
         tx.instant();
         host.on_models_changed(tx);
     }
     changed
+}
+
+/// Drops non-in-flight `PickerReads` slots evicted from `Catalogs` so both caches stay aligned.
+pub(crate) fn drop_evicted(host: &mut dyn ConnectHost, list: PickerList, keys: &[String]) {
+    let cat = host.picker_reads_mut().catalog_mut(list);
+    for key in keys.iter().filter(|k| !k.is_empty()) {
+        if !matches!(cat.slots.get(key), Some(CatalogSlot::Loading { .. } | CatalogSlot::Debouncing { .. })) {
+            cat.remove_slot(key);
+            cat.last_sent.remove(key);
+        }
+    }
 }
 
 /// Records a catalog returned by a location-scoped catalog sync (`catalog::apply_read`) into

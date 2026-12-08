@@ -2,17 +2,17 @@
 //!
 //! Identical `/api/{provider,config,model,agent}` payloads arriving for different directories,
 //! different connected servers, or unchanged SSE refreshes share one process-wide `Arc` of
-//! canonical compact UTF-8 JSON bytes and one monotonic `content_id`. Dead `Weak` entries are
-//! swept on every new insert so evicted or disconnected servers leak zero memory.
+//! compact UTF-8 JSON bytes and one monotonic `content_id`. Dead `Weak` entries are swept on every
+//! new insert so evicted or disconnected servers leak zero memory.
 //!
 //! Storing compact UTF-8 bytes instead of live `serde_json::Value` (`preserve_order` `IndexMap`)
 //! trees avoids keeping tens of thousands of pointer-heavy DOM allocations resident after parsing.
-//! `Providers`, `Models`, and `Agents` are additionally slimmed to the exact field subset read by
-//! `crates/session-view/src/pickers/mod.rs` (`parse_providers_parts`, `parse_model_list`,
-//! `accumulate_limits`, `parse_agents_parts`) and `catalog::parse_providers`. `Config` is kept
-//! verbatim so `app_meta::update_from_config` sees arbitrary plugin options. `Integrations` is
-//! never projected onto `Pickers` (it is parsed directly into `Catalogs`), so it stores only its
-//! digest and `content_id` with zero retained bytes.
+//! `Providers`, `Models`, and `Agents` are additionally slimmed in fixed key order to the exact
+//! field subset read by `crates/session-view/src/pickers/mod.rs` (`parse_providers_parts`,
+//! `parse_model_list`, `accumulate_limits`, `parse_agents_parts`). `Config` is serialized verbatim
+//! (`preserve_order` key order intact) so `app_meta::update_from_config` sees arbitrary plugin
+//! options in their original order. `Integrations` is never projected onto `Pickers` (it is parsed
+//! directly into `Catalogs`), so it stores only a `content_id` marker with zero retained bytes.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -57,11 +57,11 @@ fn kind_tag(list: PickerList) -> u8 {
 
 #[derive(Clone, Debug)]
 enum StoredPayload {
-    /// Canonical compact UTF-8 JSON bytes shared globally across all servers and locations.
+    /// Compact UTF-8 JSON bytes shared globally across all servers and locations.
     Compact(Arc<InternedBytes>),
-    /// Digest-only marker for `PickerList::Integrations`, which is never projected after
-    /// `sync_catalogs_slots` parses it into `Catalogs`.
-    DigestOnly,
+    /// Empty marker for `PickerList::Integrations`, which is never projected onto `Pickers` after
+    /// `sync_catalogs_slots` parses it directly into `Catalogs`.
+    Unprojected,
 }
 
 /// Content-addressed picker catalog entry stored in a location slot without pinning a raw
@@ -77,7 +77,7 @@ impl StoredList {
     /// `content_id`) when any connected server or location already holds the identical payload.
     pub(crate) fn intern(list: PickerList, raw: &Value) -> Self {
         if list == PickerList::Integrations {
-            return Self { payload: StoredPayload::DigestOnly, content_id: next_content_id() };
+            return Self { payload: StoredPayload::Unprojected, content_id: next_content_id() };
         }
         let tag = kind_tag(list);
         let bytes = encode_payload(list, raw);
@@ -88,13 +88,13 @@ impl StoredList {
     }
 
     /// Reconstructs the JSON array value from compact UTF-8 bytes when switching to a previously
-    /// stored location whose raw `Value` has already been dropped.
+    /// stored location whose raw `Value` has already been dropped and cache lookup missed.
     pub(crate) fn materialize(&self) -> Value {
         match &self.payload {
             StoredPayload::Compact(entry) => {
                 serde_json::from_slice(&entry.bytes).unwrap_or_else(|_| Value::Array(Vec::new()))
             }
-            StoredPayload::DigestOnly => Value::Array(Vec::new()),
+            StoredPayload::Unprojected => Value::Array(Vec::new()),
         }
     }
 }
@@ -149,20 +149,15 @@ fn encode_payload(list: PickerList, raw: &Value) -> Vec<u8> {
         PickerList::Agents => {
             serde_json::to_vec(&slim_agents(raw)).unwrap_or_else(|_| b"[]".to_vec())
         }
-        PickerList::Config => {
-            let mut out = Vec::new();
-            match write_canonical_json(raw, &mut out) {
-                Ok(()) => out,
-                Err(_) => b"[]".to_vec(),
-            }
-        }
+        // Preserve `serde_json` `preserve_order` key insertion order for `App.PluginOptions()`.
+        PickerList::Config => serde_json::to_vec(raw).unwrap_or_else(|_| b"[]".to_vec()),
         PickerList::Integrations => Vec::new(),
     }
 }
 
 /// Keeps only `id`, `name`, and `integrationID` in fixed key order
-/// (mirrors `parse_providers_parts` in `crates/session-view/src/pickers/mod.rs` and
-/// `catalog::parse_providers`).
+/// (mirrors `parse_providers_parts` in `crates/session-view/src/pickers/mod.rs`; `catalog::parse_providers`
+/// always reads the raw unslimmed `&Value` before storage).
 fn slim_providers(raw: &Value) -> Value {
     let items = raw.as_array().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::with_capacity(items.len());
@@ -368,42 +363,4 @@ fn slim_capabilities(caps: &Value) -> Option<Value> {
         m.insert("input".to_owned(), Value::Array(inputs));
     }
     Some(Value::Object(m))
-}
-
-/// Writes compact JSON with object keys sorted so structurally equal `serde_json::Value`s
-/// produce identical UTF-8 bytes even under `preserve_order`.
-fn write_canonical_json(v: &Value, out: &mut Vec<u8>) -> serde_json::Result<()> {
-    match v {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(true) => out.extend_from_slice(b"true"),
-        Value::Bool(false) => out.extend_from_slice(b"false"),
-        Value::Number(n) => serde_json::to_writer(&mut *out, n)?,
-        Value::String(s) => serde_json::to_writer(&mut *out, s)?,
-        Value::Array(items) => {
-            out.push(b'[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_canonical_json(item, out)?;
-            }
-            out.push(b']');
-        }
-        Value::Object(map) => {
-            out.push(b'{');
-            let mut pairs: Vec<(&str, &Value)> =
-                map.iter().map(|(k, val)| (k.as_str(), val)).collect();
-            pairs.sort_unstable_by_key(|(k, _)| *k);
-            for (i, (k, val)) in pairs.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                serde_json::to_writer(&mut *out, k)?;
-                out.push(b':');
-                write_canonical_json(val, out)?;
-            }
-            out.push(b'}');
-        }
-    }
-    Ok(())
 }
