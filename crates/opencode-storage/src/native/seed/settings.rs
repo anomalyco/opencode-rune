@@ -8,6 +8,8 @@
 //! - `packages/desktop/src/main/storage/keys.ts:3-23` (`opencode.settings`)
 //! - `packages/ui/src/theme/context.tsx:31-37` (`opencode-theme-id`, `opencode-color-scheme`)
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Map, Value, json};
 
 use super::legacy::OfficialState;
@@ -54,12 +56,38 @@ pub(super) struct ExtractedSettings {
 
 /// Extracts and transforms all global settings rows without ever splicing partial fields from a
 /// stale secondary `settings.v3` copy.
+/// Returns canonical server scopes where >= 2 distinct raw URLs in `server.list` collapse to one key.
+fn detect_server_collisions(state: &OfficialState<'_>) -> HashSet<String> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut colliding = HashSet::new();
+    let Ok(Some(raw)) = state.get("opencode.global.dat", "server", 512 * 1024) else {
+        return colliding;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return colliding };
+    for entry in v.get("list").and_then(Value::as_array).into_iter().flatten() {
+        let raw_url = match entry {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(m) => m.get("http").and_then(|h| h.get("url")).or_else(|| m.get("url")).and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(u) = raw_url
+            && let Some(canon) = scrub_server_key(u)
+            && let Some(prev) = seen.insert(canon.clone(), u.trim().to_owned())
+            && prev != u.trim()
+        {
+            colliding.insert(canon);
+        }
+    }
+    colliding
+}
+
 pub(super) fn extract_settings(
     state: &OfficialState<'_>,
     native_settings: &Value,
     renderer: &RendererStorage,
     notes: &mut Vec<String>,
 ) -> Result<ExtractedSettings, String> {
+    let colliding_scopes = detect_server_collisions(state);
     // 1. Canonical single-source `settings.v3`: `default.dat` is Electron's real writer
     //    (`settings/model.tsx:447`, `renderer/platform/storage.ts:50`). Fall back to
     //    `opencode.global.dat` ONLY if `default.dat` is absent, oversized, or not a JSON object.
@@ -98,7 +126,7 @@ pub(super) fn extract_settings(
         Some(mut map) => {
             migrate_keybinds(&mut map);
             migrate_legacy_timeline_detail(&mut map);
-            normalize_scoped_project_maps(&mut map);
+            normalize_scoped_project_maps(&mut map, &colliding_scopes);
             if let Some(wrap) = plugin_mobile_diff_wrap {
                 let general = map
                     .entry("general".to_owned())
@@ -241,23 +269,44 @@ fn is_valid_bcp47_tag(s: &str) -> bool {
 /// Normalizes `<scope>\0<projectID>` keys in `permissions.autoApproveProjects` and
 /// `workspaces.lastUsed` through `scrub_server_key` so URL canonicalization cannot orphan an
 /// explicit per-project denial. On collision in `autoApproveProjects`, `false` (deny) ALWAYS wins.
-fn normalize_scoped_project_maps(v3: &mut Map<String, Value>) {
-    let norm_key = |raw: &str| -> Option<String> {
+fn normalize_scoped_project_maps(v3: &mut Map<String, Value>, server_collisions: &HashSet<String>) {
+    let norm_key = |raw: &str| -> Option<(Option<String>, String)> {
         let Some((scope, project_id)) = raw.split_once('\0') else {
-            return (!raw.is_empty()).then(|| raw.to_owned());
+            return (!raw.is_empty()).then(|| (None, raw.to_owned()));
         };
         if project_id.is_empty() || project_id.contains('\0') {
             return None;
         }
-        Some(format!("{}\0{project_id}", scrub_server_key(scope)?))
+        let canon = scrub_server_key(scope)?;
+        Some((Some(canon.clone()), format!("{canon}\0{project_id}")))
     };
     if let Some(perms) = v3.get_mut("permissions").and_then(Value::as_object_mut)
         && let Some(raw_map) = perms.get("autoApproveProjects").and_then(Value::as_object)
     {
+        // Also detect raw scope collisions inside `autoApproveProjects` itself.
+        let mut all_collisions = server_collisions.clone();
+        let mut raw_for_canon: HashMap<String, String> = HashMap::new();
+        for k in raw_map.keys() {
+            if let Some((raw_scope, _)) = k.split_once('\0')
+                && let Some(canon) = scrub_server_key(raw_scope)
+                && let Some(prev) = raw_for_canon.insert(canon.clone(), raw_scope.to_owned())
+                && prev != raw_scope
+            {
+                all_collisions.insert(canon);
+            }
+        }
         let mut clean = Map::new();
         for (k, v) in raw_map {
             let Some(b) = v.as_bool() else { continue };
-            let Some(nk) = norm_key(k) else { continue };
+            let Some((canon_scope, nk)) = norm_key(k) else { continue };
+            // Fail closed on any colliding canonical scope: keep `false` denials, NEVER import `true`
+            // (so one URL's explicit grant cannot broaden approval onto a sibling URL whose default was false).
+            if canon_scope.as_deref().is_some_and(|s| all_collisions.contains(s)) {
+                if !b {
+                    clean.insert(nk, json!(false));
+                }
+                continue;
+            }
             let merged = clean.get(&nk).and_then(Value::as_bool).map_or(b, |prev| prev && b);
             clean.insert(nk, json!(merged));
         }
@@ -269,7 +318,7 @@ fn normalize_scoped_project_maps(v3: &mut Map<String, Value>) {
         let mut clean = Map::new();
         for (k, v) in raw_map {
             let Some(s) = v.as_str() else { continue };
-            let Some(nk) = norm_key(k) else { continue };
+            let Some((_, nk)) = norm_key(k) else { continue };
             clean.entry(nk).or_insert_with(|| json!(s));
         }
         ws.insert("lastUsed".into(), Value::Object(clean));

@@ -30,6 +30,9 @@ const MAX_COMMENTS_PER_FILE: usize = 128;
 /// An open session tab whose exact `(server, directory, session_id)` identity is known.
 #[derive(Clone, Debug)]
 pub(super) struct OpenSessionRef {
+    /// Original (pre-canonicalization) server key for reading Electron's workspace namespaces.
+    pub(super) source_server: ServerKey,
+    /// Canonical server key written into Rune's `SessionStateKey` / ambiguity table.
     pub(super) server: ServerKey,
     pub(super) session_id: String,
     pub(super) directory: Option<String>,
@@ -172,7 +175,7 @@ pub(super) fn collect_open_comments(
             continue;
         }
         let Some(dir) = s.directory.as_deref().filter(|d| !d.is_empty()) else { continue };
-        let scope = s.server.scope().to_string();
+        let scope = s.source_server.scope().to_string();
         let key = format!("session:{}:comments", s.session_id);
         let mut hits = Vec::new();
         for ns in workspace_namespace_candidates(&scope, dir, true) {
@@ -274,7 +277,7 @@ pub(super) fn collect_open_model_selection(
             continue;
         }
         let Some(dir) = s.directory.as_deref().filter(|d| !d.is_empty()) else { continue };
-        let scope = s.server.scope().to_string();
+        let scope = s.source_server.scope().to_string();
         for ns in workspace_namespace_candidates(&scope, dir, false) {
             if !cache.contains_key(&ns) {
                 let parsed = state
@@ -389,10 +392,11 @@ pub(super) fn collect_open_review_sessions(
     for s in open {
         let Some(dir) = s.directory.as_deref().filter(|d| !d.is_empty()) else { continue };
         let sk = session_state_key(&s.server, dir, &s.session_id);
+        let src_sk = session_state_key(&s.source_server, dir, &s.session_id);
         if !seen.insert(sk.clone()) {
             continue;
         }
-        let scope = s.server.scope().to_string();
+        let scope = s.source_server.scope().to_string();
         let mut parsed: Option<Value> = None;
         for plugin_prefix in ["plugin.review.session", "extension.review.session"] {
             let key = format!("session:{}:{plugin_prefix}", s.session_id);
@@ -414,7 +418,7 @@ pub(super) fn collect_open_review_sessions(
                 v.get("mode").and_then(Value::as_str).map(str::to_owned),
                 v.get("file").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_owned),
             )
-        } else if let Some(sv) = view_map.and_then(|m| m.get(&sk)) {
+        } else if let Some(sv) = view_map.and_then(|m| m.get(&src_sk).or_else(|| m.get(&sk))) {
             (
                 sv.get("reviewMode").and_then(Value::as_str).map(str::to_owned),
                 sv.get("reviewFile").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_owned),

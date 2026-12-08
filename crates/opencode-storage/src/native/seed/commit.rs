@@ -10,6 +10,37 @@ use super::{
 };
 use crate::native::{boot_record, schema, sql};
 
+/// Ensures the target SQLite database and existing sidecar files are owner-only (`0o600`) on
+/// Unix before committing migrated credentials (covers both fresh creation and retry launches).
+#[cfg(unix)]
+fn ensure_private_db_files(conn: &Connection) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(db_path) = conn.path().filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{db_path}{suffix}"));
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("stat {}: {e}", p.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{}: refusing to seed non-regular database file", p.display()));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 {}: {e}", p.display()))?;
+            let after = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("re-stat {}: {e}", p.display()))?;
+            if after.permissions().mode() & 0o077 != 0 {
+                return Err(format!("{}: database file permissions remain group/world accessible", p.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns how many prior failed seed attempts are recorded in `rune.storage`.
 pub(crate) fn prior_attempts(conn: &Connection) -> u32 {
     conn.query_row(
@@ -162,6 +193,11 @@ pub(crate) fn commit(conn: &mut Connection, collected: Collected, settle_flags: 
         Collected::Failed(why) => return record_attempt(conn, settle_flags, now_ms, why),
         Collected::Bundle { dir, bundle } => (dir, *bundle),
     };
+
+    #[cfg(unix)]
+    if let Err(why) = ensure_private_db_files(conn) {
+        return record_attempt(conn, settle_flags, now_ms, why);
+    }
 
     let is_retry = prior_attempts(conn) > 0;
     type CommitRows = (Vec<(String, String, String)>, bool);

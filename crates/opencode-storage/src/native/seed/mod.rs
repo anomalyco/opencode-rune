@@ -385,7 +385,8 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
             let mut kept_raw = Vec::with_capacity(arr.len());
             let mut win_dropped = 0usize;
             for mut raw_tab in arr {
-                let raw_orig_tk = Tab::from_json(&raw_tab).map(|t| t.key().encode());
+                let raw_orig_tab = Tab::from_json(&raw_tab);
+                let raw_orig_tk = raw_orig_tab.as_ref().map(|t| t.key().encode());
                 if let Some((old_tk, new_tk)) = canonicalize_tab_server(&mut raw_tab) {
                     key_renames.insert(old_tk, new_tk);
                     tabs_mutated = true;
@@ -448,8 +449,12 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
                             .and_then(Value::as_str)
                             .filter(|d| !d.is_empty())
                             .map(str::to_owned);
+                        let source_server = match &raw_orig_tab {
+                            Some(Tab::Session(orig)) => orig.server.clone(),
+                            _ => sess.server.clone(),
+                        };
                         if let Some(ref dir) = dir_opt {
-                            let scope = sess.server.scope().to_string();
+                            let scope = source_server.scope().to_string();
                             match read_session_doc_exact(conn, has_doc, &state, &scope, dir, &sess.session_id) {
                                 Ok(Some(raw_doc)) => {
                                     let mut draft_blobs = Vec::new();
@@ -481,6 +486,7 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
                             }
                         }
                         open_sessions.push(OpenSessionRef {
+                            source_server,
                             server: sess.server.clone(),
                             session_id: sess.session_id.clone(),
                             directory: dir_opt,

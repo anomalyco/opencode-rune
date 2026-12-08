@@ -264,6 +264,25 @@ fn decode_blink_string(raw: &[u8]) -> Option<String> {
 fn validate_manifest_files(files: &[(String, Vec<u8>)]) -> Result<(), String> {
     const BLOCK_SIZE: usize = 32 * 1024;
     const HEADER_SIZE: usize = 7;
+    // Bind `CURRENT` strictly to an included `MANIFEST-*` file so recovery can never open an
+    // unvalidated file as its manifest.
+    let current_bytes = files
+        .iter()
+        .find(|(n, _)| n == "CURRENT")
+        .map(|(_, b)| b.as_slice())
+        .ok_or_else(|| "missing CURRENT file".to_owned())?;
+    let current_target = std::str::from_utf8(current_bytes)
+        .map_err(|_| "CURRENT is not valid UTF-8".to_owned())?
+        .trim_end_matches(['\r', '\n']);
+    if !current_target.starts_with("MANIFEST-")
+        || current_target.contains(['/', '\\', '\0'])
+        || current_target.contains("..")
+    {
+        return Err(format!("CURRENT names non-manifest target: {current_target}"));
+    }
+    if !files.iter().any(|(n, _)| n == current_target) {
+        return Err(format!("CURRENT target {current_target} not in snapshot"));
+    }
     for (name, data) in files {
         if !name.starts_with("MANIFEST-") {
             continue;
@@ -457,7 +476,7 @@ fn validate_sstable_files(files: &[(String, Vec<u8>)]) -> Result<(), String> {
                 let mut vp = key_end;
                 let doff = read_u64_varint(&block[..val_end], &mut vp).ok_or_else(|| format!("{name}: bad data offset"))?;
                 let dsz = read_u64_varint(&block[..val_end], &mut vp).ok_or_else(|| format!("{name}: bad data size"))?;
-                drop(check_handle(name, data, doff, dsz)?);
+                check_handle(name, data, doff, dsz)?;
                 p = val_end;
             }
         }

@@ -437,5 +437,5 @@ fn canonical_persistable_origin(raw: &str) -> Option<String> {
         return None;
     }
     let canon = parsed.origin().ascii_serialization();
-    (canon != "null").then_some(canon)
+    (canon != "null" && trimmed.eq_ignore_ascii_case(&canon)).then_some(canon)
 }

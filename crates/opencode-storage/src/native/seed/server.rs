@@ -209,6 +209,8 @@ pub(super) struct GlobalCollected {
     pub(super) has_server: bool,
 }
 
+
+
 /// Queries, validates, and collects all approved global `opencode.global.dat` keys using a
 /// dedicated byte budget so large global rows can never starve window restore rows.
 pub(super) fn collect_global_rows(

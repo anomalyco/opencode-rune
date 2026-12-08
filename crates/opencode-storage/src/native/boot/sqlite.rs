@@ -281,9 +281,10 @@ fn connect(path: &Path) -> rusqlite::Result<(Connection, bool)> {
         }
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::CannotOpen => {
             if let Some(dir) = path.parent() {
+                let existed = dir.exists();
                 std::fs::create_dir_all(dir).ok();
                 #[cfg(unix)]
-                {
+                if !existed {
                     use std::os::unix::fs::PermissionsExt as _;
                     drop(std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)));
                 }
@@ -297,11 +298,6 @@ fn connect(path: &Path) -> rusqlite::Result<(Connection, bool)> {
                 }
             }
             let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_CREATE)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                drop(std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)));
-            }
             sql::persist_wal(&conn);
             // 16 KiB pages: a commit writes whole pages to the WAL, so a keystroke's kill-safe
             // commit (`Storage::commit_soon`) costs 16 KiB, not 64 (4 KiB would be 4, but a 5 MB
