@@ -36,6 +36,7 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Whether the active text renderer dilates light stems (e.g. `FontSmoothing::On` / `Windfoil`).
     static DILATED: Cell<bool> = const { Cell::new(false) };
+    static DEFAULT_TABLE_LOOK: Cell<TableLook> = const { Cell::new(TableLook::ConsoleV2) };
     static TABLE_LOOK: Cell<TableLook> = const { Cell::new(TableLook::ConsoleV2) };
 }
 
@@ -45,9 +46,20 @@ pub fn set_frame(active: bool, dilated: bool) {
     DILATED.set(dilated);
 }
 
-/// Sets the active Markdown table look (for CLI comparison runs and `Prototypes/Tables`).
+/// Sets the launch baseline Markdown table look (from `--table-look`) and makes it active.
+pub fn set_default_table_look(look: TableLook) {
+    DEFAULT_TABLE_LOOK.set(look);
+    TABLE_LOOK.set(look);
+}
+
+/// Temporarily overrides the active Markdown table look (for `Prototypes/Tables`).
 pub fn set_table_look(look: TableLook) {
     TABLE_LOOK.set(look);
+}
+
+/// Restores the launch baseline Markdown table look when switching scenes or stories.
+pub fn reset_table_look() {
+    TABLE_LOOK.set(DEFAULT_TABLE_LOOK.get());
 }
 
 /// The active Markdown table look.

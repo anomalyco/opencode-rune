@@ -68,7 +68,7 @@ Running `instructions.ts` yields **7,094 exact rendered chars** (99.1% match aga
 
 | Server (`initial_values`) | Chars | Est. tok (`÷3.42`) | Est. tok (`÷4.0`) |
 | --- | --- | --- | --- |
-| **`anomaly_elevenlabs`** | 4,221 | 1,236 | 1,055 |
+| **`media_synth`** | 4,221 | 1,236 | 1,055 |
 | **`artifacts`** | 2,008 | 588 | 502 |
 | **`mesh`** | 297 | 87 | 74 |
 | **`strobe`** | — | 87 | 74 |

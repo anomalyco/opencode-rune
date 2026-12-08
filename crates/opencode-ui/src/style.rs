@@ -494,9 +494,17 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
     let body_font = TextStyle { weight: 440.0, tracking: -0.04, ..k.ty.ui_compact }.lh(18.0);
     match crate::readability::table_look() {
         crate::readability::TableLook::ConsoleV2 => {
-            let outer_ring = if p.dark { Color::TRANSPARENT } else { p.text.alpha(0.04) };
-            let inner_ring = if p.dark { Color::WHITE.alpha(0.13) } else { Color::BLACK.alpha(0.11) };
-            let inner_drop = Color::BLACK.alpha(if p.dark { 0.34 } else { 0.06 });
+            // Under forced-colors (`p.forced`), `layer_01` and `bg_base` share the same window
+            // fill, so keep solid theme `border` rings to preserve contrast.
+            let (outer_ring, inner_ring, inner_drop) = if p.forced {
+                (p.border, p.border, Color::TRANSPARENT)
+            } else {
+                (
+                    if p.dark { Color::TRANSPARENT } else { p.text.alpha(0.04) },
+                    p.text.alpha(if p.dark { 0.13 } else { 0.11 }),
+                    Color::BLACK.alpha(if p.dark { 0.34 } else { 0.06 }),
+                )
+            };
             let shadows = [
                 rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: inner_drop, inset: false },
                 rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: inner_ring, inset: false },
@@ -536,8 +544,7 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
             .table_margin(16.0, 16.0)
             .table_header_text(p.muted)
             .table_header_weight(530.0)
-            .table_column_align(false)
-            .table_fade(0.0),
+            .table_column_align(false),
     }
 }
 
