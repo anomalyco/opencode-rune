@@ -114,14 +114,7 @@ pub fn apply_args(app: &mut App) {
         app.settings.text_renderer = crate::text_rendering::TextRenderer::parse(Some(name));
     }
     if let Some(name) = value("--table-look") {
-        use opencode_ui::readability::TableLook;
-        match TableLook::parse(name) {
-            TableLook::Flat => app.diag.knobs.set(&session_view::knobs::TABLE_SURFACE, 0.0),
-            TableLook::ConsoleV2 => app.diag.knobs.set(&session_view::knobs::TABLE_SURFACE, 1.0),
-            TableLook::TonalTray => app.diag.knobs.set(&session_view::knobs::TABLE_SURFACE, 2.0),
-            TableLook::Hairline => app.diag.knobs.set(&session_view::knobs::TABLE_SURFACE, 3.0),
-            TableLook::LegacyTray => opencode_ui::readability::set_default_table_look(TableLook::LegacyTray),
-        }
+        crate::knobs::apply_table_look(app, name);
     }
     apply_font_args(&mut app.settings);
 }
