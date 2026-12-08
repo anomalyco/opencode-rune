@@ -398,7 +398,7 @@ fn view_tiles<S: TimelineHost>(
         && let Some(command) = &e.title
     {
         let (st, word) = shell_tile_state(s, p, e);
-        let slot_el = tiles::slot(p, frame, TileKind::Shell, st, tiles::ROW_H, s.reduced_motion());
+        let slot_el = tiles::slot(p, frame, TileKind::Shell, st, s.reduced_motion());
         let shell = opencode_i18n::t!("ui.tool.shell");
         let verb = events::verb_word(e.verb);
         let said = match word {
@@ -421,7 +421,7 @@ fn view_tiles<S: TimelineHost>(
             .children(crate::tools::codemode::repeat_badge(p, e.count));
         let right = tiles::right_meta(p, word, None, None);
         return col().w_full().child(
-            tiles::row_line("trigger", tiles::ROW_H, slot_el, left, right)
+            tiles::row_line("trigger", slot_el, left, right)
                 .role("group")
                 .label(said)
                 .help(command.clone()),
@@ -436,7 +436,7 @@ fn view_tiles<S: TimelineHost>(
     } else {
         TileState::Done
     };
-    let slot_el = tiles::slot(p, frame, TileKind::Shell, st, 28.0, s.reduced_motion());
+    let slot_el = tiles::slot(p, frame, TileKind::Shell, st, s.reduced_motion());
     let items: Vec<&Event> = events.iter().filter(|e| e.title.is_some()).collect();
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).transition(rune::Transition::none());
     let mut label = Vec::new();
@@ -584,8 +584,8 @@ fn subagent_tile<S: TimelineHost>(
             && run.state != crate::subagent_card::State::Steered
             && !e.failed
             && !matches!(e.verb, Verb::Stopped | Verb::Finished);
-        let failed = e.failed || run.state == crate::subagent_card::State::Failed;
-        let running = !waiting && !failed && run.state == crate::subagent_card::State::Running;
+        let failed = e.verb != Verb::Stopped && (e.failed || run.state == crate::subagent_card::State::Failed);
+        let running = !waiting && !failed && e.verb != Verb::Stopped && run.state == crate::subagent_card::State::Running;
         let settled = matches!(e.verb, Verb::Ran | Verb::Finished)
             || run.state == crate::subagent_card::State::Steered
             || run.ms.is_some()
@@ -616,7 +616,9 @@ fn subagent_tile<S: TimelineHost>(
         };
         let time = resolved
             .as_deref()
-            .and_then(|c| s.subagent_run(session, "", Some(c), &opencode_kit::model::ToolStatus::Completed).ms)
+            .map(|c| s.subagent_run(session, "", Some(c), &opencode_kit::model::ToolStatus::Completed))
+            .filter(|run| run.state != crate::subagent_card::State::Running)
+            .and_then(|run| run.ms)
             .filter(|&ms| ms > 0)
             .map(|ms| (ms, false));
         (st, word, time)
@@ -640,19 +642,23 @@ fn subagent_tile<S: TimelineHost>(
         .child(title_el)
         .children(crate::tools::codemode::repeat_badge(p, e.count));
     let right = tiles::right_meta(p, word, rhs_agent, time);
-    let slot_el = tiles::slot(p, tiles::frame_of(s.knobs()), TileKind::Subagent, st, 28.0, s.reduced_motion());
-    let status_word = if st == TileState::Waiting {
-        opencode_i18n::t!("navigation.section.attention")
-    } else {
-        events::subagent_status(e)
-    };
+    let slot_el = tiles::slot(p, tiles::frame_of(s.knobs()), TileKind::Subagent, st, s.reduced_motion());
+    let status_word = word.map_or_else(
+        || match st {
+            TileState::Done => opencode_i18n::t!("ui.timeline.subagent.completed"),
+            TileState::Failed => opencode_i18n::t!("ui.toolErrorCard.failed"),
+            TileState::Waiting => opencode_i18n::t!("navigation.section.attention"),
+            TileState::Running | TileState::Idle => events::subagent_status(e),
+        },
+        |(w, _)| w,
+    );
     let said = [status_word, name.as_str(), title.as_str()]
         .iter()
         .filter(|w| !w.is_empty())
         .copied()
         .collect::<Vec<_>>()
         .join(" ");
-    let line = tiles::row_line("subagent-tile", tiles::ROW_H, slot_el, left, right).label(said);
+    let line = tiles::row_line("subagent-tile", slot_el, left, right).label(said);
     let Some(child) = resolved.filter(|_| s.can_open_subagent()) else {
         return row().w_full().child(line.role("group"));
     };

@@ -289,7 +289,7 @@ pub fn notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, run: crate::compactio
 
 /// Compact bare-mark notice row rendered inside an expanded `ContextGroup`'s `14 pt` nested rail.
 pub fn grouped_notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
-    notice_classic(s, p, n, None, None, crate::compaction::Run::default())
+    notice_classic(s, p, n)
 }
 
 /// Like [`notice`], supporting paired agent+model switch dividers (`alongside`) and multi-switch
@@ -303,32 +303,62 @@ pub fn notice_with<S: TimelineHost>(
     from: Option<&Notice>,
     run: crate::compaction::Run,
 ) -> El {
-    if s.timeline_tiles() {
-        return notice_tile(s, p, n, alongside, from, run);
+    match &n.kind {
+        NoticeKind::Agent { .. } | NoticeKind::Model { .. } => switched_divider(s, p, n, alongside, from, run),
+        NoticeKind::Moved { directory, .. } => {
+            let words = row()
+                .key("words")
+                .gap(6.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(text(opencode_i18n::t!("ui.sessionTimeline.notice.movedTo")).key("label").font(UI).color(p.faint))
+                .child(text(directory.clone()).key("value").font(UI).color(p.faint).truncate_fade().shrink().min_w(0.0));
+            crate::compaction::divider_of(s, p, words, run)
+        }
+        // Background work reporting back is an event (`noticeEvent`): a subagent's a row of its
+        // own, a shell's counted ("Finished 1 shell").
+        NoticeKind::Finished(f) if f.subagent => match crate::activity::events::notice_event(n) {
+            Some(e) => crate::activity::event_row::subagent(s, p, session_of(s), &e),
+            None => col(),
+        },
+        NoticeKind::Finished(_) => {
+            let key = format!("ev-{}", n.id);
+            let open = s.expanded().contains(&key);
+            let events: Vec<_> = crate::activity::events::notice_event(n).into_iter().collect();
+            // The row its trigger draws in (`n-{id}`): a press holds that while the list folds.
+            let hold = format!("n-{}/trigger", n.id);
+            crate::activity::event_row::view(
+                s,
+                p,
+                session_of(s),
+                &key,
+                &events,
+                open,
+                crate::disclosure::set::<S>(key.clone(), false, hold.clone()),
+                crate::disclosure::collapse::<S>(key.clone(), false, hold),
+            )
+        }
+        NoticeKind::Idle => col(),
+        NoticeKind::Instructions { .. } | NoticeKind::Restart | NoticeKind::Job { .. } | NoticeKind::Text(_) => {
+            if s.timeline_tiles() {
+                notice_tile(s, p, n)
+            } else {
+                notice_classic(s, p, n)
+            }
+        }
     }
-    notice_classic(s, p, n, alongside, from, run)
 }
 
-fn notice_tile<S: TimelineHost>(
-    s: &S,
-    p: &Pal,
-    n: &Notice,
-    alongside: Option<&Notice>,
-    from: Option<&Notice>,
-    run: crate::compaction::Run,
-) -> El {
+fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
     use crate::activity::tiles::{self, TileKind, TileState};
-    if matches!(n.kind, NoticeKind::Agent { .. } | NoticeKind::Model { .. }) {
-        return switched_divider(s, p, n, alongside, from, run);
-    }
     let frame = tiles::frame_of(s.knobs());
     let rm = s.reduced_motion();
     let rule_row = |st: TileState, left: El, right: Option<El>, said: String| {
-        let slot_el = tiles::slot(p, frame, TileKind::Rule, st, tiles::ROW_H, rm);
-        tiles::row_line("notice-tile", tiles::ROW_H, slot_el, left, right).role("status").label(said)
+        let slot_el = tiles::slot(p, frame, TileKind::Rule, st, rm);
+        tiles::row_line("notice-tile", slot_el, left, right).role("status").label(said)
     };
     match &n.kind {
-        NoticeKind::Agent { .. } | NoticeKind::Model { .. } => unreachable!(),
         NoticeKind::Instructions { sources } => {
             let label = opencode_i18n::t!("ui.sessionTimeline.notice.instructionsUpdated");
             let mut left = row()
@@ -348,27 +378,6 @@ fn notice_tile<S: TimelineHost>(
             let left = text(label).key("label").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0);
             rule_row(TileState::Done, left, None, label.to_owned())
         }
-        NoticeKind::Finished(f) if f.subagent => match crate::activity::events::notice_event(n) {
-            Some(e) => crate::activity::event_row::subagent(s, p, session_of(s), &e),
-            None => col(),
-        },
-        NoticeKind::Finished(_) => {
-            let key = format!("ev-{}", n.id);
-            let open = s.expanded().contains(&key);
-            let events: Vec<_> = crate::activity::events::notice_event(n).into_iter().collect();
-            let hold = format!("n-{}/trigger", n.id);
-            crate::activity::event_row::view(
-                s,
-                p,
-                session_of(s),
-                &key,
-                &events,
-                open,
-                crate::disclosure::set::<S>(key.clone(), false, hold.clone()),
-                crate::disclosure::collapse::<S>(key.clone(), false, hold),
-            )
-        }
-        NoticeKind::Idle => col(),
         NoticeKind::Job { id, script: Some(outcome), .. } => {
             use opencode_kit::model::Outcome;
             let (st, word, full_label) = match outcome {
@@ -402,9 +411,9 @@ fn notice_tile<S: TimelineHost>(
                 };
                 text(fallback).key("label").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0)
             };
-            let slot_el = tiles::slot(p, frame, TileKind::Script, st, tiles::ROW_H, rm);
+            let slot_el = tiles::slot(p, frame, TileKind::Script, st, rm);
             let right = tiles::right_meta(p, word, None, None);
-            tiles::row_line("notice-tile", tiles::ROW_H, slot_el, left, right).role("status").label(words)
+            tiles::row_line("notice-tile", slot_el, left, right).role("status").label(words)
         }
         NoticeKind::Job { description: t, script: None, required, .. } => {
             let (st, word, ink) = if *required {
@@ -419,28 +428,11 @@ fn notice_tile<S: TimelineHost>(
             let left = text(t.clone()).key("label").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0);
             rule_row(TileState::Done, left, None, t.clone())
         }
-        NoticeKind::Moved { directory, .. } => {
-            let words = row()
-                .key("words")
-                .gap(6.0)
-                .center_y()
-                .shrink()
-                .min_w(0.0)
-                .child(text(opencode_i18n::t!("ui.sessionTimeline.notice.movedTo")).key("label").font(UI).color(p.faint))
-                .child(text(directory.clone()).key("value").font(UI).color(p.faint).truncate_fade().shrink().min_w(0.0));
-            crate::compaction::divider_of(s, p, words, run)
-        }
+        _ => col(),
     }
 }
 
-fn notice_classic<S: TimelineHost>(
-    s: &S,
-    p: &Pal,
-    n: &Notice,
-    alongside: Option<&Notice>,
-    from: Option<&Notice>,
-    run: crate::compaction::Run,
-) -> El {
+fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
     let faint_med = |key: &'static str, words: String| text(words).key(key).font(UI_MED).color(p.faint).truncate_fade().shrink().min_w(0.0);
     let faint = |key: &'static str, words: String| text(words).key(key).font(UI).color(p.faint).truncate_fade().shrink().min_w(0.0);
     // A notice that only tells leads with a faint bare mark, as the timeline's events do (t1582);
@@ -451,11 +443,7 @@ fn notice_classic<S: TimelineHost>(
             .child(crate::activity::event_row::mark(p, m, words)).children(kids)
     };
     use crate::activity::event_row::Mark;
-    if matches!(n.kind, NoticeKind::Agent { .. } | NoticeKind::Model { .. }) {
-        return switched_divider(s, p, n, alongside, from, run);
-    }
     match &n.kind {
-        NoticeKind::Agent { .. } | NoticeKind::Model { .. } => unreachable!(),
         NoticeKind::Instructions { sources } => {
             let label = opencode_i18n::t!("ui.sessionTimeline.notice.instructionsUpdated");
             let mut kids = vec![faint_med("label", label.into())];
@@ -468,30 +456,6 @@ fn notice_classic<S: TimelineHost>(
             let label = opencode_i18n::t!("ui.sessionTimeline.notice.restart");
             line(Mark::Info, label, vec![faint_med("label", label.into())])
         }
-        // Background work reporting back is an event (`noticeEvent`): a subagent's a row of its
-        // own, a shell's counted ("Finished 1 shell").
-        NoticeKind::Finished(f) if f.subagent => match crate::activity::events::notice_event(n) {
-            Some(e) => crate::activity::event_row::subagent(s, p, session_of(s), &e),
-            None => col(),
-        },
-        NoticeKind::Finished(_) => {
-            let key = format!("ev-{}", n.id);
-            let open = s.expanded().contains(&key);
-            let events: Vec<_> = crate::activity::events::notice_event(n).into_iter().collect();
-            // The row its trigger draws in (`n-{id}`): a press holds that while the list folds.
-            let hold = format!("n-{}/trigger", n.id);
-            crate::activity::event_row::view(
-                s,
-                p,
-                session_of(s),
-                &key,
-                &events,
-                open,
-                crate::disclosure::set::<S>(key.clone(), false, hold.clone()),
-                crate::disclosure::collapse::<S>(key.clone(), false, hold),
-            )
-        }
-        NoticeKind::Idle => col(),
         // Finished background Code Mode script (`timeline-next/row.tsx`, anomalyco/opencode#64741):
         // "Script finished" (or failed / cancelled) in its outcome's ink (`p.cancelled` maps to
         // `yellow-900` in light and `state-fg-warning` in dark, matching `outcomeNoticeColor`),
@@ -516,12 +480,7 @@ fn notice_classic<S: TimelineHost>(
             line(m, &words, kids)
         }
         NoticeKind::Text(t) | NoticeKind::Job { description: t, .. } => line(Mark::Info, t, vec![faint_med("label", t.clone())]),
-        NoticeKind::Moved { directory, .. } => {
-            let words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0)
-                .child(text(opencode_i18n::t!("ui.sessionTimeline.notice.movedTo")).key("label").font(UI).color(p.faint))
-                .child(faint("value", directory.clone()));
-            crate::compaction::divider_of(s, p, words, run)
-        }
+        _ => col(),
     }
 }
 

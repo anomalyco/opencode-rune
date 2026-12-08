@@ -30,7 +30,9 @@ fn running_shells_stamp(s: &App) -> (bool, u64) {
     }
     if let Some(tracker) = shells.jobs.get(opencode_feature_subagents::SubagentsHost::server_scope(s)) {
         for j in tracker.running() {
-            if let opencode_kit::model::JobKind::Shell { shell_id, .. } = &j.kind {
+            if let opencode_kit::model::JobKind::Shell { shell_id, .. } = &j.kind
+                && !shells.running().iter().any(|sh| sh.id == *shell_id)
+            {
                 let mut h = DefaultHasher::new();
                 shell_id.hash(&mut h);
                 sum = sum.wrapping_add(h.finish());

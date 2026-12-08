@@ -213,6 +213,10 @@ impl RowSpec {
                                 } else {
                                     group_hash::of(s, t, range.clone(), group.is_some(), &detail, script_diffs, flatten_cm)
                                 };
+                                let tile_ver = group
+                                    .as_ref()
+                                    .filter(|_| disclosure.contains(":events:"))
+                                    .and_then(|at| group_hash::events_tile_stamp(s, at, &t.messages[*start..range.end], script_diffs));
                                 let ver = (
                                     turn_cx,
                                     slice_hash,
@@ -220,7 +224,7 @@ impl RowSpec {
                                     (group.is_none().then_some(*block), group),
                                     ([live, open, shutting, after], s.expanded().opening_tail_skip(&disclosure)),
                                     [pt.to_bits(), fade.to_bits()],
-                                    open_aux,
+                                    (open_aux, tile_ver),
                                 );
                                 return self.memo_row(p, shell, ver, || {
                                     if let Some(at) = group

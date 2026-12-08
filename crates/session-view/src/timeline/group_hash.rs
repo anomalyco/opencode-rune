@@ -769,7 +769,9 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
     } else {
         let ms = resolved
             .as_deref()
-            .and_then(|c| s.subagent_run(session, "", Some(c), &ToolStatus::Completed).ms);
+            .map(|c| s.subagent_run(session, "", Some(c), &ToolStatus::Completed))
+            .filter(|run| run.state != crate::subagent_card::State::Running)
+            .and_then(|run| run.ms);
         (resolved, can_open, Some((0, ms, false)))
     }
 }
