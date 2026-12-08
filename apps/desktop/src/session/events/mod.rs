@@ -738,7 +738,12 @@ impl App {
             if self.session(sid).is_none() { self.fetch_info(sid); return false; }
             return true;
         }
-        let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else { return false };
+        let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else {
+            if ty == "session.archived" && !data["parentID"].as_str().is_some_and(|p| !p.is_empty()) {
+                crate::inbox_model::reset_archived(self);
+            }
+            return false;
+        };
         match ty {
             "session.archived" => {
                 i.archived = Some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));

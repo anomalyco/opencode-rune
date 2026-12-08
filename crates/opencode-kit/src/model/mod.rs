@@ -230,7 +230,7 @@ pub struct SessionInfo {
 /// Normalizes `Value::Null` and empty objects (`{}`) to `None`, shrinking `SessionInfo` inline
 /// by 64 B on 64-bit targets (unboxed `serde_json::Value` with `preserve_order` is 72 B) and
 /// avoiding an `IndexMap` heap allocation on sessions with no metadata.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionMetadata(Option<Box<Value>>);
 
 impl SessionMetadata {
@@ -270,26 +270,6 @@ impl std::ops::Deref for SessionMetadata {
 
     fn deref(&self) -> &Value {
         self.as_value()
-    }
-}
-
-impl PartialEq for SessionMetadata {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_value() == other.as_value()
-    }
-}
-
-impl Eq for SessionMetadata {}
-
-impl From<Value> for SessionMetadata {
-    fn from(value: Value) -> Self {
-        Self::from_value(value)
-    }
-}
-
-impl From<&Value> for SessionMetadata {
-    fn from(value: &Value) -> Self {
-        Self::from_ref(value)
     }
 }
 
