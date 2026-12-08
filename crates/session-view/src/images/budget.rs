@@ -507,3 +507,34 @@ pub(super) fn trim_peer_markdown(
     }
     (px_excess, byte_excess)
 }
+
+/// Read-only aggregate byte totals across every live UI-thread [`MediaStore`](super::MediaStore).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaBytes {
+    pub pixels: usize,
+    pub ref_bytes: usize,
+    pub md_pixels: usize,
+    pub md_bytes: usize,
+}
+
+/// Sums decoded pixel bytes and encoded ref/markdown bytes across all live [`MediaStore`](super::MediaStore)s
+/// registered on this UI thread without mutating or evicting any cache.
+pub fn total_bytes() -> MediaBytes {
+    let mut out = MediaBytes::default();
+    REGISTRY.with(|reg| {
+        let Ok(list) = reg.try_borrow() else {
+            return;
+        };
+        for weak in list.iter() {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            out.pixels = out.pixels.saturating_add(slot.pixel_bytes());
+            out.ref_bytes = out.ref_bytes.saturating_add(slot.ref_bytes());
+            let (md_px, md_b) = slot.markdown.measure_bytes();
+            out.md_pixels = out.md_pixels.saturating_add(md_px);
+            out.md_bytes = out.md_bytes.saturating_add(md_b);
+        }
+    });
+    out
+}
