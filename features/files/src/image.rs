@@ -10,6 +10,11 @@ use opencode_ui::palette::{Pal, kit};
 
 use crate::{FilesHost, FilesPane, SessionFiles};
 
+/// Maximum decoded CPU pixel bytes retained across hidden open image tabs in the active
+/// session while the side panel is open. Small assets (icons/badges/thumbnails) switch back
+/// instantly; multi-MiB 1080p/4K screenshots evict immediately when hidden and reload on reopen.
+pub(crate) const BG_IMAGE_PIXEL_BUDGET: usize = 4 * 1024 * 1024;
+
 /// Decode lifecycle of a picture file: while `next` decodes on a reload, `previous` stays visible
 /// so replacing a picture never flashes blank; once landed, only the decoded image remains.
 enum Decode {
@@ -53,13 +58,41 @@ impl Decode {
         matches!(self, Self::Decoding { next, .. } if next.is_ready())
     }
 
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Decoding { next, .. } if !next.is_ready())
+    }
+
+    fn decoded_bytes(&self) -> usize {
+        match self {
+            Self::Landed(image) => image.decoded_bytes(),
+            Self::Decoding { next, previous } => {
+                let n = next.decoded_bytes();
+                match previous {
+                    Some(prev) if prev.id() != next.id() => n.saturating_add(prev.decoded_bytes()),
+                    _ => n,
+                }
+            }
+        }
+    }
+
+    fn into_images(self) -> (Image, Option<Image>) {
+        match self {
+            Self::Landed(image) => (image, None),
+            Self::Decoding { next, previous } => (next, previous),
+        }
+    }
+
     fn step(&mut self, event: DecodeEvent) -> DecodeEffect {
         match event {
             DecodeEvent::CarryPrevious(prev) => {
                 if let Self::Decoding { next, previous } = self
                     && !next.is_ready()
                 {
-                    *previous = prev;
+                    if let Some(old) = std::mem::replace(previous, prev) {
+                        opencode_code_view::drop_off_ui(old);
+                    }
+                } else if let Some(old) = prev {
+                    opencode_code_view::drop_off_ui(old);
                 }
                 DecodeEffect::None
             }
@@ -69,7 +102,11 @@ impl Decode {
                     _ => None,
                 };
                 if let Some(image) = ready {
-                    *self = Self::Landed(image);
+                    if let Self::Decoding { previous: Some(old), .. } =
+                        std::mem::replace(self, Self::Landed(image))
+                    {
+                        opencode_code_view::drop_off_ui(old);
+                    }
                     DecodeEffect::Landed
                 } else {
                     DecodeEffect::None
@@ -79,6 +116,34 @@ impl Decode {
     }
 }
 
+/// Lightweight metadata kept for an evicted background picture tab (0 decoded pixel bytes) so
+/// its toolbar dimensions, file size, and zoom/pan survive until the user switches back.
+pub struct EvictedImage {
+    pub zoom: StageZoom,
+    natural: Option<[f32; 2]>,
+    bytes: u64,
+    pub svg: bool,
+}
+
+impl EvictedImage {
+    /// Placeholder for an SVG opened directly in source mode without eager 2x rasterization.
+    pub(crate) fn svg_deferred(bytes: u64) -> Self {
+        Self { zoom: StageZoom::default(), natural: None, bytes, svg: true }
+    }
+
+    /// Toolbar metadata formatted identically to [`FileImage::meta`].
+    pub fn meta(&self) -> Vec<String> {
+        format_meta(self.natural, self.bytes)
+    }
+}
+
+fn format_meta(natural: Option<[f32; 2]>, bytes: u64) -> Vec<String> {
+    let dimensions = natural
+        .filter(|[w, h]| *w > 0.0 && *h > 0.0)
+        .map(|[w, h]| format!("{} x {}", w.round(), h.round()));
+    dimensions.into_iter().chain([opencode_i18n::bytes(bytes)]).collect()
+}
+
 /// A picture file's decoded image and its zoom.
 pub struct FileImage {
     decode: Decode,
@@ -86,6 +151,8 @@ pub struct FileImage {
     svg: bool,
     /// The file's size in bytes.
     bytes: u64,
+    /// Monotonic MRU sequence number used to evict hidden background images oldest-first.
+    last_used: u64,
 }
 
 /// What Desktop shows as a picture, by extension (`util/src/artifact.ts`): a format the image
@@ -113,19 +180,67 @@ fn extension(path: &str) -> Option<String> {
 impl FileImage {
     pub fn new(cache: &ImageCache, bytes: Vec<u8>, svg: bool) -> FileImage {
         let len = bytes.len() as u64;
-        let decode = Decode::new(cache.load(bytes));
+        Self::from_handle(cache.load(bytes), len, svg, 0)
+    }
+
+    pub(crate) fn from_handle(image: Image, bytes: u64, svg: bool, last_used: u64) -> FileImage {
         FileImage {
-            bytes: len,
-            decode,
+            bytes,
+            decode: Decode::new(image),
             zoom: StageZoom::default(),
             svg,
+            last_used,
         }
     }
 
-    /// Keeps `old`'s zoom and decoded pixels until the reloaded image finishes decoding.
+    /// Keeps `old`'s zoom and decoded pixels until the reloaded image finishes decoding,
+    /// dropping any unkept pixel handle off the UI thread.
     pub fn carry_from(&mut self, old: FileImage) {
-        self.decode.step(DecodeEvent::CarryPrevious(old.shown_ready().cloned()));
-        self.zoom = old.zoom;
+        let prev = old.shown_ready().cloned();
+        let zoom = old.zoom;
+        let dropped = old.decode.into_images();
+        self.decode.step(DecodeEvent::CarryPrevious(prev));
+        opencode_code_view::drop_off_ui(dropped);
+        self.zoom = zoom;
+    }
+
+    /// Restores zoom/pan from a previously evicted snapshot of the same tab.
+    pub(crate) fn restore_zoom(&mut self, evicted: EvictedImage) {
+        self.zoom = evicted.zoom;
+    }
+
+    pub(crate) fn touch(&mut self, seq: u64) {
+        self.last_used = seq;
+    }
+
+    pub(crate) fn last_used(&self) -> u64 {
+        self.last_used
+    }
+
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        self.decode.decoded_bytes()
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.decode.is_pending()
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.shown().error().is_some()
+    }
+
+    /// Releases the decoded `rune::Image` handle(s) on the background drop worker while retaining
+    /// zero-pixel metadata and zoom state so returning to the tab reloads cleanly.
+    pub(crate) fn into_evicted(self) -> EvictedImage {
+        let natural = self.natural();
+        let evicted = EvictedImage { zoom: self.zoom, natural, bytes: self.bytes, svg: self.svg };
+        opencode_code_view::drop_off_ui(self.decode.into_images());
+        evicted
+    }
+
+    /// Drops decoded pixel buffer handle(s) off the UI thread when closing a file tab.
+    pub(crate) fn drop_pixels_off_ui(self) {
+        opencode_code_view::drop_off_ui(self.decode.into_images());
     }
 
     /// The decoded handle currently shown (the new one once ready, else the previous revision's).
@@ -147,11 +262,7 @@ impl FileImage {
     /// What the toolbar says of it (`artifact-view.tsx` `meta`): its dimensions once decoded and
     /// its size, `1200 x 520 · 23 kB`.
     pub fn meta(&self) -> Vec<String> {
-        let dimensions = self
-            .natural()
-            .filter(|[w, h]| *w > 0.0 && *h > 0.0)
-            .map(|[w, h]| format!("{} x {}", w.round(), h.round()));
-        dimensions.into_iter().chain([opencode_i18n::bytes(self.bytes)]).collect()
+        format_meta(self.natural(), self.bytes)
     }
 
     /// Whether `landed` would report the picture decoded: polls write the files only then.
@@ -213,6 +324,17 @@ pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, img: &FileImage) -> El {
     })
 }
 
+/// Quiet loading stage shown briefly while an evicted background image reloads on return.
+pub fn evicted_stage(p: &Pal) -> El {
+    el().key("artifact-stage")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .fill(p.layer1)
+        .center()
+        .child(rune_kit::Loader::new().size(16.0).build(kit(p)))
+}
+
 /// Whether the open file shows as a picture: a decoded image, or an SVG in preview.
 pub fn showing<'a>(ws: &'a SessionFiles, path: &str) -> Option<&'a FileImage> {
     let img = ws.images.get(path).filter(|i| i.shows())?;
@@ -220,4 +342,13 @@ pub fn showing<'a>(ws: &'a SessionFiles, path: &str) -> Option<&'a FileImage> {
         return None;
     }
     Some(img)
+}
+
+/// Evicted picture metadata for `path` when it should render as a picture (not an SVG in source).
+pub fn evicted<'a>(ws: &'a SessionFiles, path: &str) -> Option<&'a EvictedImage> {
+    let ev = ws.evicted_images.get(path)?;
+    if ev.svg && !super::markdown::shows_rendered(ws, path) {
+        return None;
+    }
+    Some(ev)
 }

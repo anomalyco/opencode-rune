@@ -248,6 +248,30 @@ pub fn changed(host: &mut dyn FilesHost, data: &serde_json::Value) {
 /// file is marked stale and reads when the session shows (`shown`), so an agent rewriting many
 /// files costs no reads for files nobody is looking at.
 pub fn reload(host: &mut dyn FilesHost, sid: &str, path: &str) {
+    let is_shown = host
+        .active_file_tab()
+        .is_some_and(|(s, p)| s == sid && p.as_deref() == Some(path))
+        || host
+            .files()
+            .mounted_image_pins
+            .iter()
+            .any(|(s, p)| s == sid && p == path);
+    if !is_shown && crate::image::is_image(path) {
+        let pane_ro = host.files();
+        if let Some(ws) = pane_ro.sessions.get(sid) {
+            if ws.evicted_images.contains_key(path) {
+                return;
+            }
+            if ws.images.contains_key(path) {
+                let pane = host.files_mut();
+                if let Some(ws) = pane.sessions.get_mut(sid) {
+                    ws.evict_image(path);
+                }
+                pane.maybe_drop_image_cache();
+                return;
+            }
+        }
+    }
     if host.active_session_id() != Some(sid) {
         host.files_mut().reads.outdate(sid, path);
         return;

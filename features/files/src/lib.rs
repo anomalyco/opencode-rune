@@ -88,6 +88,8 @@ pub struct SessionFiles {
     pub code_paths: HashMap<String, code_paths::CodePaths>,
     /// Picture files (and SVGs) as decoded images, with their zoom.
     pub images: HashMap<String, image::FileImage>,
+    /// Evicted background picture metadata (0 decoded pixel bytes), mutually exclusive with `images`.
+    pub(crate) evicted_images: HashMap<String, image::EvictedImage>,
     /// Video files, each with its player and controls.
     pub videos: HashMap<String, video::FileVideo>,
     /// Root workspace directory listing lifecycle (`packages/app/src/workspaces/files/tree-machine.ts`).
@@ -399,6 +401,7 @@ impl Default for SessionFiles {
             diagram: Default::default(),
             code_paths: HashMap::new(),
             images: HashMap::new(),
+            evicted_images: HashMap::new(),
             videos: HashMap::new(),
             tree_load: TreeLoad::Idle,
             tree_refresh: TreeRefresh::Idle,
@@ -414,11 +417,14 @@ impl SessionFiles {
     pub fn invalidate_document(&mut self, path: &str) {
         self.close_preview(path);
         self.docs.remove(path);
+        self.code_paths.remove(path);
         if let Some(previous) = self.tables.remove(path) {
             self.table_find.forget(&previous);
+            opencode_code_view::drop_off_ui(previous);
         }
         if let Some(previous) = self.html.remove(path) {
             self.html_find.forget(&previous);
+            opencode_code_view::drop_off_ui(previous);
         }
         self.md.remove(path);
     }
@@ -472,15 +478,56 @@ impl SessionFiles {
         }
     }
 
-    /// Releases all buffers (code, decoded images, video players, tables, HTML) when a file side
-    /// tab is closed.
+    /// Installs `img` for `path`, preserving zoom (and prior pixels while reloading) and keeping
+    /// `images` and `evicted_images` strictly mutually exclusive.
+    pub(crate) fn install_image(&mut self, path: String, mut img: image::FileImage) {
+        if let Some(old) = self.images.remove(&path) {
+            img.carry_from(old);
+        } else if let Some(ev) = self.evicted_images.remove(&path) {
+            img.restore_zoom(ev);
+        }
+        self.images.insert(path, img);
+    }
+
+    /// Drops any live (off-UI) or evicted image record for `path`.
+    pub(crate) fn remove_image(&mut self, path: &str) {
+        if let Some(old) = self.images.remove(path) {
+            old.drop_pixels_off_ui();
+        }
+        self.evicted_images.remove(path);
+    }
+
+    /// Evicts decoded pixel buffers for `path` off the UI thread, keeping zero-pixel metadata.
+    pub(crate) fn evict_image(&mut self, path: &str) -> bool {
+        if self.images.get(path).is_none_or(image::FileImage::has_error) {
+            return false;
+        }
+        if let Some(old) = self.images.remove(path) {
+            self.evicted_images.insert(path.to_owned(), old.into_evicted());
+            return true;
+        }
+        false
+    }
+
+    /// Releases all buffers (code, decoded images, video players, tables, HTML, code-path checks,
+    /// pending jumps/link opens) when a file side tab closes or a preview tab is displaced.
     pub fn close_file(&mut self, path: &str) {
         self.close_preview(path);
-        self.tables.remove(path);
-        self.html.remove(path);
-        self.images.remove(path);
+        if let Some(t) = self.tables.remove(path) { opencode_code_view::drop_off_ui(t); }
+        if let Some(h) = self.html.remove(path) { opencode_code_view::drop_off_ui(h); }
+        self.remove_image(path);
         self.videos.remove(path);
+        self.code_paths.remove(path);
+        self.pending_jump.remove(path);
+        self.link_opens.remove(path);
         self.docs.remove(path);
+        shrink_if_empty(&mut self.images);
+        shrink_if_empty(&mut self.evicted_images);
+        shrink_if_empty(&mut self.tables);
+        shrink_if_empty(&mut self.html);
+        shrink_if_empty(&mut self.videos);
+        shrink_if_empty(&mut self.code_paths);
+        shrink_if_empty(&mut self.md);
     }
 
     pub(crate) fn shown_diagram(&self, path: &str) -> Option<std::rc::Rc<mermaid::Diagram>> {
@@ -585,13 +632,25 @@ pub struct FilesPane {
         std::sync::mpsc::Receiver<DirBatch>,
     ),
     pub(crate) find_fetch: Latest<(String, String, Vec<String>)>,
-    /// Decodes picture files, once one opens.
-    images: Option<rune::ImageCache>,
+    /// Shared image decoder cache, created lazily and cleared once zero live images remain.
+    images: Option<std::sync::Arc<rune::ImageCache>>,
+    /// Monotonic MRU counter assigned to `FileImage::last_used`.
+    image_seq: u64,
+    /// Secondary visible images (split/bottom/narrow panes) pinned against background eviction.
+    pub(crate) mounted_image_pins: Vec<(String, String)>,
+    /// Evicted images rendered by a live pane and queued for reload on the next `poll_files`.
+    pub(crate) pending_mounted_images: std::cell::RefCell<Vec<(String, String)>>,
     pub(crate) waker: Option<Waker>,
     /// The zoom a picture's stage acts on while no picture is open.
     pub spare_zoom: rune_kit::StageZoom,
     /// The open picture's stage, as last laid out.
     pub stage_size: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
+}
+
+fn shrink_if_empty<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() && map.capacity() > 8 {
+        map.shrink_to_fit();
+    }
 }
 
 impl Default for FilesPane {
@@ -613,6 +672,9 @@ impl Default for FilesPane {
             dir_results: std::sync::mpsc::channel(),
             find_fetch: Latest::default().debounce(Duration::from_millis(100)),
             images: None,
+            image_seq: 0,
+            mounted_image_pins: Vec::new(),
+            pending_mounted_images: Default::default(),
             waker: None,
             spare_zoom: rune_kit::StageZoom::default(),
             stage_size: Default::default(),
@@ -626,6 +688,7 @@ impl FilesPane {
     }
 
     pub fn retain_reply_links(&self, keep: impl Fn(&str) -> bool) {
+        view::retain_tree_state(&keep);
         self.replies.retain(keep);
     }
 
@@ -681,9 +744,51 @@ impl FilesPane {
         self.waker = Some(waker);
     }
 
-    /// `bytes` decoding on the image cache's workers.
-    pub(crate) fn picture(&mut self, bytes: Vec<u8>, svg: bool) -> image::FileImage {
+    pub(crate) fn next_image_seq(&mut self) -> u64 {
+        self.image_seq = self.image_seq.wrapping_add(1);
+        self.image_seq
+    }
+
+    /// Lazily constructs and returns a shared `Arc<rune::ImageCache>` safe to pass to `file-read`
+    /// workers so `Vec<u8> -> Arc<[u8]>` conversion and BLAKE3 hashing stay off the UI thread.
+    pub(crate) fn image_cache(&mut self) -> std::sync::Arc<rune::ImageCache> {
         let waker = self.waker.clone().unwrap_or_else(|| std::sync::Arc::new(|| {}));
-        image::FileImage::new(self.images.get_or_insert_with(|| rune::ImageCache::new(waker)), bytes, svg)
+        self.images
+            .get_or_insert_with(|| std::sync::Arc::new(rune::ImageCache::new(waker)))
+            .clone()
+    }
+
+    /// Drops the weak-entry `ImageCache` map when no session holds any decoded picture handles.
+    pub(crate) fn maybe_drop_image_cache(&mut self) {
+        if self.images.is_some() && self.sessions.values().all(|ws| ws.images.is_empty()) {
+            self.images = None;
+        }
+    }
+
+    /// Records a mounted evicted image during render (without dirtying the tracked slot) and wakes
+    /// `poll_files` to reload it (and pin it when shown in a split/bottom/narrow pane).
+    pub(crate) fn request_mounted_image(&self, sid: &str, path: &str) {
+        if self.reads.running(sid, path) {
+            return;
+        }
+        let mut q = self.pending_mounted_images.borrow_mut();
+        if q.len() >= 8 || q.iter().any(|(s, p)| s == sid && p == path) {
+            return;
+        }
+        q.push((sid.to_owned(), path.to_owned()));
+        drop(q);
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    pub(crate) fn pin_mounted_image(&mut self, sid: &str, path: &str) {
+        if self.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path) {
+            return;
+        }
+        if self.mounted_image_pins.len() >= 4 {
+            self.mounted_image_pins.remove(0);
+        }
+        self.mounted_image_pins.push((sid.to_owned(), path.to_owned()));
     }
 }

@@ -432,15 +432,21 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
         host.files_mut().reads.abandon(sid, path);
         return;
     };
-    let (find, prior) = {
-        let doc = host.files().sessions.get(sid).and_then(|w| w.docs.get(path));
+    let (find, prior, need_image_cache) = {
+        let ws = host.files().sessions.get(sid);
+        let doc = ws.and_then(|w| w.docs.get(path));
         let find = doc.and_then(|d| d.find_query());
         let prior = doc.map_or_else(|| Prior::initial(path), |d| d.prior());
-        (find, prior)
+        let forced_source = ws
+            .and_then(|w| w.md.get(path))
+            .is_some_and(|v| v.mode.is_forced_source());
+        let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
+        (find, prior, need_cache)
     };
-    host.files_mut()
-        .reads
-        .start(&server, &directory, sid, path, attempt, find, prior);
+    let pane = host.files_mut();
+    let image_cache = need_image_cache.then(|| pane.image_cache());
+    pane.reads
+        .start(&server, &directory, sid, path, attempt, find, prior, image_cache);
 }
 
 /// Opens workspace-relative `path` (local or remote) as an isolated `oc-preview://` tab.
@@ -535,7 +541,8 @@ pub fn prepare_preview_reload(host: &mut dyn FilesHost, sid: &str, path: &str) -
     let Some(ws) = pane.sessions.get_mut(sid) else {
         return running;
     };
-    let has_content = ws.docs.get(path).is_some_and(|d| d.content().has_content());
+    let has_content = ws.docs.get(path).is_some_and(|d| d.content().has_content())
+        || ws.evicted_images.contains_key(path);
     if ws
         .docs
         .get(path)
@@ -607,6 +614,76 @@ fn open_workspace_file_in_viewer(
     // `SIDE_SPRING` (`show_pane_tab`). Removes the transient `file:open` tab once a concrete
     // file is picked (`file/renderer.tsx:128`).
     host.open_side_tab(sid, &file_tab_key(path), preview, steal_focus, true, tx);
+    // Preview-tab replacement in `features/panels` overwrites the slot without firing
+    // `on_side_tab_closing`, so drop displaced file buffers and server watches immediately.
+    prune_closed_tabs(host, sid, Some(path));
+}
+
+/// Drops cached documents, decoded images, videos, derived HTML/table projections, and server
+/// watches for files in `sid` that are no longer present in its open side-panel strip (for
+/// example when single-clicking through files replaces the transient preview tab). Skips fixture
+/// mode and parked-server sessions.
+pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: Option<&str>) {
+    if !host.is_live() || host.session_directory(sid).is_none() {
+        return;
+    }
+    let has_loaded = host.files().sessions.get(sid).is_some_and(|ws| {
+        !ws.docs.is_empty()
+            || !ws.images.is_empty()
+            || !ws.evicted_images.is_empty()
+            || !ws.videos.is_empty()
+            || !ws.tables.is_empty()
+            || !ws.html.is_empty()
+            || !ws.code_paths.is_empty()
+    });
+    if !has_loaded {
+        return;
+    }
+    let (opened, _) = host.session_open_file_tabs(sid);
+    let open_paths: std::collections::HashSet<String> = opened
+        .iter()
+        .filter_map(|id| crate::data::file_tab_path(id))
+        .collect();
+    let stale: Vec<String> = {
+        let Some(ws) = host.files().sessions.get(sid) else { return };
+        let keep = |p: &str| {
+            keep_path == Some(p) || open_paths.contains(p) || ws.link_opens.contains_key(p)
+        };
+        let mut dead = std::collections::HashSet::new();
+        for p in ws.docs.keys()
+            .chain(ws.images.keys())
+            .chain(ws.evicted_images.keys())
+            .chain(ws.videos.keys())
+            .chain(ws.tables.keys())
+            .chain(ws.html.keys())
+            .chain(ws.code_paths.keys())
+        {
+            if !keep(p.as_str()) {
+                dead.insert(p.clone());
+            }
+        }
+        dead.into_iter().collect()
+    };
+    if stale.is_empty() {
+        return;
+    }
+    {
+        let pane = host.files_mut();
+        for path in &stale {
+            pane.reads.clear(sid, path);
+            pane.forget_video_auth(sid, path);
+            pane.mounted_image_pins.retain(|(s, p)| !(s == sid && p == path));
+        }
+        if let Some(ws) = pane.sessions.get_mut(sid) {
+            for path in &stale {
+                ws.close_file(path);
+            }
+        }
+        pane.maybe_drop_image_cache();
+    }
+    for path in &stale {
+        watch::unwatch(host, sid, path);
+    }
 }
 
 pub fn filtered_sidebar_files(host: &dyn FilesHost, session_id: &str) -> Vec<String> {
