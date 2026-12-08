@@ -52,6 +52,22 @@ impl RewindHost for App {
     }
 
     fn apply_draft(&mut self, session: &str, draft: SavedDraft) {
+        // Leave any open queue edit first so `Queue` doesn't stay `Editing` over the rewound
+        // prompt (which would also make `capture_draft` read `edit.stash` on rollback), without
+        // letting a stashed shell mode undo `exit_shell`.
+        if let Some(
+            crate::queue::machine::State::Editing { edit }
+            | crate::queue::machine::State::EditingWhileMutating { edit, .. },
+        ) = self
+            .kernel
+            .slots
+            .get_mut(&crate::queue::QUEUE_OPS)
+            .get_mut(session)
+            .map(|q| &mut q.state)
+        {
+            edit.stash.shell = false;
+        }
+        self.leave_session_queue_edit(session);
         App::apply_draft(self, session, draft);
     }
 
