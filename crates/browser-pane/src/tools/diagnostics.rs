@@ -2,6 +2,7 @@
 //! redaction (`packages/gui-plugins/src/browser/{diagnostics,diagnostics-machine}.ts`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::Hash;
 
 use browser_policy::extension_origin;
 use serde_json::{Value, json};
@@ -9,13 +10,15 @@ use serde_json::{Value, json};
 pub const MAX_RETAINED_MESSAGES: usize = 500;
 pub const MAX_RETAINED_REQUESTS: usize = 500;
 /// Hard per-tab approximate heap budget across retained console messages, network requests, and
-/// out-of-order stashed `ExtraInfo` events (2 MiB total per live attached tab).
-pub const MAX_DIAGNOSTICS_BYTES: usize = 2 * 1024 * 1024;
+/// out-of-order stashed `ExtraInfo` events (3 MiB total per live attached tab).
+pub const MAX_DIAGNOSTICS_BYTES: usize = 3 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 768 * 1024;
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STASHED_BYTES: usize = 256 * 1024;
 const _: () = assert!(MAX_MESSAGE_BYTES + MAX_REQUEST_BYTES + MAX_STASHED_BYTES == MAX_DIAGNOSTICS_BYTES);
 const MAX_TEXT: usize = 100_000;
+const MAX_METHOD_LEN: usize = 64;
+const MAX_MIME_LEN: usize = 256;
 const MAX_HEADER_COUNT: usize = 100;
 const MAX_HEADER_VALUE: usize = 2_000;
 const MAX_HEADERS_TOTAL: usize = 16_000;
@@ -82,10 +85,13 @@ pub struct NetworkHop {
 
 impl NetworkHop {
     fn approx_bytes(&self) -> usize {
+        let sid_len = self.session_id.as_ref().map_or(0, String::len);
         let failure = match &self.phase { HopPhase::Failed { failure, .. } => failure.len(), _ => 0 };
+        // Includes matching `by_native` index entry (`"{session}:{native_id}" -> id`) overhead.
+        let index_entry = sid_len + 1 + self.native_id.len() + self.id.len() + size_of::<(String, String)>() + 16;
         size_of::<Self>()
-            + self.id.len() + self.native_id.len() + self.url.len() + self.method.len() + self.mime_type.len()
-            + self.session_id.as_ref().map_or(0, String::len)
+            + self.id.len() + self.native_id.len() + sid_len + index_entry
+            + self.url.len() + self.method.len() + self.mime_type.len()
             + self.post_data.as_ref().map_or(0, String::len)
             + headers_approx_bytes(&self.request_headers) + headers_approx_bytes(&self.response_headers)
             + failure
@@ -177,10 +183,19 @@ impl TabDiagnostics {
         Self { scope, ..Self::default() }
     }
 
-    pub fn clear(&mut self) {
+    /// Releases all retained heap buffers while preserving `scope` and monotonic `seq` and folding
+    /// evicted entry counts into `dropped_*` (used on Tier 3 hibernation so post-wake IDs never
+    /// alias pre-hibernation IDs).
+    pub fn release(&mut self) {
+        self.dropped_messages = self.dropped_messages.saturating_add(self.messages.len() as u64);
+        self.dropped_requests = self.dropped_requests.saturating_add(self.requests.len() as u64);
         (self.messages, self.requests, self.by_native) = Default::default();
         (self.stashed, self.stash_order) = Default::default();
         (self.message_bytes, self.request_bytes, self.stashed_bytes) = (0, 0, 0);
+    }
+
+    pub fn clear(&mut self) {
+        self.release();
         (self.dropped_messages, self.dropped_requests) = (0, 0);
     }
 
@@ -291,7 +306,7 @@ impl TabDiagnostics {
                             let (headers, trunc) = redact_headers(redirect.get("headers"));
                             prev.headers_truncated |= merge_headers(&mut prev.response_headers, headers) || trunc;
                             prev.status_code = prev.status_code.or_else(|| redirect.get("status").and_then(Value::as_u64));
-                            prev.mime_type = redirect.get("mimeType").and_then(Value::as_str).unwrap_or("").to_owned();
+                            prev.mime_type = truncate_chars(redirect.get("mimeType").and_then(Value::as_str).unwrap_or(""), MAX_MIME_LEN);
                             prev.phase = HopPhase::Completed { duration_ms: ((ts - started) * 1000.0).max(0.0) };
                         }
                     });
@@ -309,7 +324,7 @@ impl TabDiagnostics {
                     session_id: session_id.map(str::to_owned),
                     extension: ext,
                     url: truncate_chars(url, 16_384),
-                    method: req.get("method").and_then(Value::as_str).unwrap_or("GET").to_owned(),
+                    method: truncate_chars(req.get("method").and_then(Value::as_str).unwrap_or("GET"), MAX_METHOD_LEN),
                     resource_type: normalize_resource_type(params.get("type").and_then(Value::as_str).unwrap_or("other")),
                     timestamp_ms: params.get("wallTime").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0,
                     status_code: None,
@@ -355,7 +370,7 @@ impl TabDiagnostics {
                         if hop.status_code.is_none() {
                             hop.status_code = resp.get("status").and_then(Value::as_u64);
                         }
-                        hop.mime_type = resp.get("mimeType").and_then(Value::as_str).unwrap_or("").to_owned();
+                        hop.mime_type = truncate_chars(resp.get("mimeType").and_then(Value::as_str).unwrap_or(""), MAX_MIME_LEN);
                     });
                 }
             }
@@ -402,10 +417,13 @@ impl TabDiagnostics {
     /// and total approximate byte budget (`MAX_STASHED_BYTES`).
     fn stash(&mut self, method: &str, params: &Value, session_id: Option<&str>) {
         let Some(req_id) = params.get("requestId").and_then(Value::as_str) else { return };
-        let ev_bytes = size_of::<(String, Value)>() + method.len() + approx_json_bytes(params);
+        let ev_bytes = size_of::<(String, Value)>() + method.len() + approx_json_bytes(params, MAX_STASHED_BYTES);
+        if ev_bytes > MAX_STASHED_BYTES { return; }
         let key = format!("{}:{req_id}", session_id.unwrap_or(""));
         if let Some(chain) = self.stashed.get_mut(&key) {
-            if chain.events.len() >= MAX_WIRE_QUEUE || ev_bytes > MAX_STASHED_BYTES { return; }
+            if chain.events.len() >= MAX_WIRE_QUEUE || chain.bytes.saturating_add(ev_bytes) > MAX_STASHED_BYTES {
+                return;
+            }
             chain.events.push((method.to_owned(), params.clone()));
             chain.bytes = chain.bytes.saturating_add(ev_bytes);
             self.stashed_bytes = self.stashed_bytes.saturating_add(ev_bytes);
@@ -423,6 +441,8 @@ impl TabDiagnostics {
                 self.stashed_bytes = self.stashed_bytes.saturating_sub(removed.bytes);
             }
         }
+        shrink_map(&mut self.stashed);
+        shrink_deque(&mut self.stash_order);
     }
 
     fn mutate_native(&mut self, params: &Value, session_id: Option<&str>, f: impl FnOnce(&mut NetworkHop)) -> bool {
@@ -449,9 +469,7 @@ impl TabDiagnostics {
             self.dropped_requests += 1;
         }
         shrink_deque(&mut self.requests);
-        if self.by_native.capacity() > 64 && self.by_native.len().saturating_mul(4) < self.by_native.capacity() {
-            self.by_native.shrink_to(self.by_native.len().saturating_mul(2));
-        }
+        shrink_map(&mut self.by_native);
     }
 
     fn find_native_mut(&mut self, params: &Value, session_id: Option<&str>) -> Option<&mut NetworkHop> {
@@ -728,23 +746,37 @@ fn shrink_deque<T>(d: &mut VecDeque<T>) {
     }
 }
 
+fn shrink_map<K: Eq + Hash, V>(m: &mut HashMap<K, V>) {
+    if m.capacity() > 64 && m.len().saturating_mul(4) < m.capacity() {
+        m.shrink_to(m.len().saturating_mul(2));
+    }
+}
+
 fn headers_approx_bytes(map: &BTreeMap<String, String>) -> usize {
     map.iter().map(|(k, v)| k.len() + v.len() + size_of::<(String, String)>() + 16).sum()
 }
 
-fn approx_json_bytes(root: &Value) -> usize {
+fn approx_json_bytes(root: &Value, cap: usize) -> usize {
     let (mut total, mut stack) = (0usize, vec![root]);
     while let Some(v) = stack.pop() {
         total = total.saturating_add(size_of::<Value>());
+        if total > cap { return total; }
         match v {
             Value::String(s) => total = total.saturating_add(s.len()),
-            Value::Array(arr) => stack.extend(arr),
+            Value::Array(arr) => {
+                if total.saturating_add(arr.len().saturating_mul(size_of::<Value>())) > cap {
+                    return cap.saturating_add(1);
+                }
+                stack.extend(arr);
+            }
             Value::Object(map) => for (k, val) in map {
                 total = total.saturating_add(k.len() + size_of::<String>() + 24);
+                if total > cap { return total; }
                 stack.push(val);
             },
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
+        if total > cap { return total; }
     }
     total
 }

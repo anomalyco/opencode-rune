@@ -83,8 +83,9 @@ pub fn is_certificate_refusal(_: &ureq_web::Error) -> bool {
     false
 }
 
-/// Builds a `ureq::Agent` that shares the process-wide default connector (and its cached
-/// `rustls::RootCertStore` + `rustls::ClientConfig`) when `config` uses [`tls_config`].
+/// Builds a `ureq::Agent` that shares the process-wide default connector (its cached
+/// `rustls::RootCertStore`, `rustls::ClientConfig`, and rustls's bounded 256-entry TLS
+/// session-resumption cache) when `config` uses [`tls_config`].
 ///
 /// Each agent still owns its own connection pool and shutdown handle list, so
 /// `ureq::Agent::shutdown` only interrupts requests belonging to that agent. Plain `http://`
@@ -135,6 +136,8 @@ pub fn rustls_client_config() -> Option<Arc<rustls::ClientConfig>> {
 #[cfg(not(target_arch = "wasm32"))]
 static ROOTS: OnceLock<Arc<Vec<ureq::tls::Certificate<'static>>>> = OnceLock::new();
 
+// Enumerates all 6 `ureq::tls::TlsConfig` fields in `ureq 3.5.0` (`provider`, `client_cert`,
+// `root_certs`, `use_sni`, `disable_verification`, `rustls_crypto_provider`); re-check on upgrades.
 #[cfg(not(target_arch = "wasm32"))]
 fn matches_shared_tls(cfg: &ureq::tls::TlsConfig) -> bool {
     let ureq::tls::RootCerts::Specific(certs) = cfg.root_certs() else {

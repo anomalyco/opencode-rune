@@ -51,9 +51,15 @@ impl TabRefs {
             self.backend_to_ref.retain(|_, r| self.ref_to_target.contains_key(r));
         }
         if self.ref_to_target.len().saturating_add(refs.len()) > MAX_TAB_REFS {
-            clear_and_shrink(&mut self.ref_to_target);
-            clear_and_shrink(&mut self.ref_frames);
-            clear_and_shrink(&mut self.backend_to_ref);
+            if refs.len() <= SHRINK_CAP_THRESHOLD {
+                clear_and_shrink(&mut self.ref_to_target);
+                clear_and_shrink(&mut self.ref_frames);
+                clear_and_shrink(&mut self.backend_to_ref);
+            } else {
+                self.ref_to_target.clear();
+                self.ref_frames.clear();
+                self.backend_to_ref.clear();
+            }
         }
         for (k, id) in refs {
             self.backend_to_ref.insert((cdp_session.clone(), frame.clone(), id), k.clone());
