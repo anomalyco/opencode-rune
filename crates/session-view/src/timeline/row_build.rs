@@ -461,11 +461,7 @@ impl RowSpec {
                     let raw_busy = *busy || draining;
                     let eff_busy = raw_busy || settling;
                     let run_st = s.run_state(session);
-                    let tail_state = if settling && !raw_busy {
-                        TurnTailState::Live(s.working_state().settling_activity(session).unwrap_or(LiveActivity::Working))
-                    } else {
-                        TurnTailState::of(run_st, eff_busy, anchor_msg)
-                    };
+                    let tail_state = super::tail::tail_state(s, session, run_st, raw_busy, settling, anchor_msg);
                     let shown = tail_state.status().is_none() && has_text;
                     let interrupted = matches!(tail_state, TurnTailState::Interrupted);
                     let detail = s.timeline_detail();

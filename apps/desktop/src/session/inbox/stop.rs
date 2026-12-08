@@ -56,9 +56,13 @@ enum Event {
     Failed { attempt: Attempt },
     /// `now` is past its confirmation window.
     Due { now: i64 },
-    /// A run started, or a prompt went to it.
+    /// A run started; `waiting` says steer or compaction inbox work still waits to deliver.
+    Started { waiting: bool },
+    /// Resumed inbox work delivered, or a new prompt or step opened in the transcript.
+    Resumed,
+    /// A prompt went to the session, or a send failed before asking.
     Forgotten,
-    /// Its last step closed after the confirmation, and no steer waits for the resumed run.
+    /// Its last step closed after the confirmation, and no steer or compaction waits to resume.
     Closed,
 }
 
@@ -93,7 +97,9 @@ fn step(stop: &mut Option<Stop>, seq: &mut Seq, event: Event) -> Effects<Effect>
             *stop = None;
             Effects::one(Effect::Resume { failed: false })
         }
-        (Some(_), Event::Forgotten) | (Some(Stop::Confirmed), Event::Closed) => {
+        (Some(Stop::Confirmed), Event::Started { waiting: true }) => Effects::none(),
+        (Some(_), Event::Forgotten | Event::Started { .. })
+        | (Some(Stop::Confirmed), Event::Closed | Event::Resumed) => {
             *stop = None;
             Effects::none()
         }
@@ -122,7 +128,21 @@ impl Stops {
         effects
     }
 
-    /// A run started in `sid`, or a prompt went to it: it's no longer being stopped.
+    /// `session.execution.started` in `sid`: keeps a confirmed stop while steer or compaction
+    /// inbox work still waits to deliver into the resumed run.
+    pub fn started(&mut self, sid: &str, waiting: bool) {
+        self.step(sid, Event::Started { waiting });
+    }
+
+    /// Resumed work opened in `sid` (inbox delivery or a new transcript prompt/step): drops a
+    /// confirmed stop held across `session.execution.started`.
+    pub fn resumed(&mut self, sid: &str) -> bool {
+        let had = self.by.contains_key(sid);
+        self.step(sid, Event::Resumed);
+        had && !self.by.contains_key(sid)
+    }
+
+    /// A prompt went to `sid`: it's no longer being stopped.
     pub fn forget(&mut self, sid: &str) {
         self.step(sid, Event::Forgotten);
     }
@@ -197,15 +217,14 @@ impl App {
             self.schedule(at, "session.step.failed", json!({ "sessionID": sid, "assistantMessageID": step, "error": error }));
         }
         self.schedule(at, "session.execution.interrupted", json!({ "sessionID": sid, "reason": "user" }));
-        let steers: Vec<(String, String)> = self.inbox_for(sid).map_or_else(Vec::new, |i| i.steering().map(|i| (i.id.clone(), i.text.clone())).collect());
-        let Some((last, _)) = steers.last().cloned() else { return };
+        let steers: Vec<String> = self.inbox_for(sid).map_or_else(Vec::new, |i| i.steering().map(|i| i.id.clone()).collect());
+        let Some(last) = steers.last().cloned() else { return };
         let step = format!("{last}_resumed");
-        self.schedule(at, "session.execution.started", json!({ "sessionID": sid, "assistantMessageID": step }));
-        for (id, text) in steers {
-            self.schedule(at, "session.inbox.delivered", json!({ "sessionID": sid, "inboxID": id }));
-            self.schedule(at, "session.prompted", json!({ "sessionID": sid, "messageID": id, "text": text }));
+        self.schedule(at + 0.02, "session.execution.started", json!({ "sessionID": sid }));
+        for id in steers {
+            self.schedule(at + 0.04, "session.inbox.delivered", json!({ "sessionID": sid, "inboxID": id }));
         }
-        self.schedule(at + 0.05, "session.step.started", json!({ "sessionID": sid, "assistantMessageID": step }));
+        self.schedule(at + 0.06, "session.step.started", json!({ "sessionID": sid, "assistantMessageID": step }));
     }
 
     /// Whether this session's stop is still waiting on the server.
@@ -257,6 +276,11 @@ pub fn press(s: &mut App, tx: &mut rune::Tx) {
     s.stop_tx(tx);
 }
 
+/// Whether steer or compaction work waits in `inbox` for the resumed run to deliver it.
+pub fn resuming(inbox: &opencode_kit::model::Inbox) -> bool {
+    inbox.steering().next().is_some() || inbox.compaction.is_some()
+}
+
 /// The server ended `sid`'s run.
 pub fn confirmed(s: &mut App, sid: &str) {
     s.stops.step(sid, Event::Confirmed);
@@ -295,10 +319,10 @@ pub fn poll(s: &mut App, _clock: f64, tx: &mut rune::Tx) -> bool {
                 crate::status_toast::fail(s, why, "");
             }
         }
-        // The interrupt resumes with the steers already waiting: until that run starts
-        // (`session.execution.started` forgets the stop), the stopped turn stays interrupted
-        // rather than reading as busy again because a steer waits.
-        let waiting = s.inbox_for(&sid).is_some_and(|i| i.steering().next().is_some());
+        // The interrupt resumes with steer or compaction work already waiting: until that work
+        // delivers or opens its turn, the stopped turn stays interrupted rather than reading as
+        // busy again.
+        let waiting = s.inbox_for(&sid).is_some_and(resuming);
         if !waiting && !s.transcripts.get(&sid).is_some_and(|t| t.busy()) {
             s.stops.step(&sid, Event::Closed);
         }

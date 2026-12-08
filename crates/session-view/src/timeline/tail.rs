@@ -176,6 +176,24 @@ pub(super) fn live_compaction(t: &Transcript, revert: Option<&str>) -> bool {
     false
 }
 
+/// Resolves `TurnTailState` across server state, Adaptive Drip drain, and `Handoff::Settling`
+/// without letting `settling && !raw_busy` pull an already-aborted or stopped turn back into `Live`.
+pub(super) fn tail_state<S: TimelineHost>(
+    s: &S,
+    session: &str,
+    run: crate::run_state::SessionRunState,
+    raw_busy: bool,
+    settling: bool,
+    anchor_msg: &Message,
+) -> TurnTailState {
+    match TurnTailState::of(run, raw_busy || settling, anchor_msg) {
+        TurnTailState::Live(_) if settling && !raw_busy => {
+            TurnTailState::Live(s.working_state().settling_activity(session).unwrap_or(LiveActivity::Working))
+        }
+        state => state,
+    }
+}
+
 /// Whether the tail status line (`Working`, `Thinking`, `Waiting...`) should show: steps aside
 /// when a separate live `Thought` row stands in for `Thinking`, or when a running compaction
 /// shows its own Compacting indicator during `Working` (`opencode#68921`).
@@ -254,13 +272,8 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let draining = reply.is_some_and(|i| s.line_hold().is_draining(session, t.messages[i].id()));
     let settling = s.working_state().is_settling(session, run_key);
     let raw_busy = busy || draining;
-    let busy = raw_busy || settling;
     let run = s.run_state(session);
-    let tail_state = if settling && !raw_busy {
-        TurnTailState::Live(s.working_state().settling_activity(session).unwrap_or(LiveActivity::Working))
-    } else {
-        TurnTailState::of(run, busy, anchor_msg)
-    };
+    let tail_state = tail_state(s, session, run, raw_busy, settling, anchor_msg);
     // Copy shows once the tail stops being live: a stopped turn's while a steer waits too.
     let live = tail_state.status().is_some();
     let shown = !live && has_text;
@@ -577,7 +590,6 @@ fn retry_note<S: TimelineHost>(s: &S, p: &Pal, r: &Retry) -> El {
 fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, words: &'static str, thought_heading: Option<(String, String)>, thought_toggle: Option<ThoughtToggle>, tail_fold: TailFold, working: bool, delay_in: bool, hint_lane: bool, landing: bool, fades: Option<&crate::working::Fades>, retry: Option<El>) -> (El, bool) {
     use crate::working::{H, LANE, ROW_TOP};
     let reduced = s.reduced_motion();
-    let has_retry = retry.is_some();
     let drawn = match fades {
         Some(f) => f.working.show_fresh_in(turn_key, working, s.working_state().poll_clock(), reduced),
         None => working,
@@ -598,16 +610,10 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         crate::working::HEADING_STAGGER,
     )
     .key("thought-heading");
-    // A retry's note beside Working cuts itself to the lane's width; were Working's pair to
-    // shrink too, flex would share the overflow by width and squeeze Working to nothing under the
-    // long note, drawing both from the same x. Only a thought heading needs the pair to shrink.
-    let squeezes = !has_retry;
-    let status_pair = row()
-        .key("status-pair")
-        .h(H)
-        .center_y()
-        .gap(0.0);
-    let mut status_pair = if squeezes { status_pair.shrink().min_w(0.0) } else { status_pair }
+    // Only a thought heading shrinks: with a retry note or "Move to background ⌃B" beside the
+    // status words, shrinking the pair would squeeze the words under what sits after them.
+    let status_pair = row().key("status-pair").h(H).center_y().gap(0.0);
+    let mut status_pair = if !heading_text.is_empty() { status_pair.shrink().min_w(0.0) } else { status_pair }
         .animate_layout()
         .animated_changes()
         .motion(opencode_ui::roll::SLIDE)
@@ -640,8 +646,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         Some(f) => status_pair.live_opacity(f.working.binding_working(delay_in)),
         None => status_pair.opacity(if working { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
-    let hint = s.turn_tail_extra(p, session, hint_lane);
-    let hint = retry.or(hint);
+    let hint = retry.or_else(|| s.turn_tail_extra(p, session, hint_lane));
     let gap = if drawn && hint.is_some() { 8.0 } else { 0.0 };
     let mut status = row()
         .key("status")
