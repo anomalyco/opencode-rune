@@ -147,23 +147,11 @@ fn measure_slices_width(slices: &[CarSlice<'_>], comma_w: f32, dot_w: f32) -> f3
     w
 }
 
-fn column_avail<S: TimelineHost>(s: &S, session: &str, cap: f32) -> f32 {
-    let max_w = crate::style::content_w().max(0.0);
-    let sides = crate::style::sides();
-    let clamp_bits = move |r: [f32; 4]| (r[2] - sides).clamp(0.0, max_w).min(cap).to_bits();
-    let bits = match s.timeline_frame() {
-        Some(frame) => rune::memo::layout_with(frame, clamp_bits),
-        None => rune::memo::layout_with(&format!("scroll-{session}"), clamp_bits),
-    };
-    (bits.map_or_else(|| max_w.min(cap), f32::from_bits) - TRIGGER_CHEVRON_W).max(0.0)
-}
-
 fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activity) -> TrackFit<'a> {
     let upper = track_width_upper(a);
-    if upper <= 0.5 || !crate::tools::column_below(s, session, upper - 0.5 + TRIGGER_CHEVRON_W) {
+    if upper <= 0.5 || !crate::tools::column_below(s, session, upper + TRIGGER_CHEVRON_W) {
         return TrackFit::Full;
     }
-    let avail = column_avail(s, session, upper + TRIGGER_CHEVRON_W);
     let measure = |txt: &str, style| rune::text::measure(txt, &[], style, None).0;
     let comma_w = measure(", ", UI);
     let dot_w = measure("\u{00b7}", UI) + 12.0;
@@ -173,9 +161,10 @@ fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activit
         .map(|car| CarSlice { car, chips: car.chips.len(), extra_chips: 0, clauses: car.clauses.len() })
         .collect();
     let exact = measure_slices_width(&full_slices, comma_w, dot_w);
-    if exact <= 0.5 || exact <= avail {
+    if exact <= 0.5 || !crate::tools::column_below(s, session, exact + TRIGGER_CHEVRON_W) {
         return TrackFit::Full;
     }
+    let avail = (crate::tools::column_min(s, session, exact + TRIGGER_CHEVRON_W) - TRIGGER_CHEVRON_W).max(0.0);
 
     let budget = (avail - 1.0).max(0.0);
     // Step 1: if capping excess MCP namespace chips to 2 (or 1) plus `[+N]` lets every car and
@@ -197,7 +186,9 @@ fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activit
     }
 
     // Step 2: walk left-to-right across whole chips and clauses, stopping cleanly at the last
-    // boundary that fits with a single `+N` overflow count.
+    // boundary that fits. Multi-chip cars stay capped at 1 chip so narrowing across Step 1 ->
+    // Step 2 never re-expands collapsed chips (`[s1] [+K]` when clauses/cars after `car`'s chips
+    // are kept; folded into `[+N]` or ` · +N` when stopping at `s1` with 0 clauses kept).
     let total_items: usize = a.cars.iter().map(|c| c.chips.len() + c.clauses.len()).sum();
     if total_items == 0 {
         return TrackFit::Full;
@@ -212,7 +203,8 @@ fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activit
 
     let mut slices: Vec<CarSlice<'a>> = Vec::with_capacity(a.cars.len());
     let mut used_w = 0.0f32;
-    let mut kept_items = 0usize;
+    let mut accounted_items = 0usize;
+    let mut pending_extra = 0usize;
     for car in &a.cars {
         if car.chips.is_empty() && car.clauses.is_empty() {
             continue;
@@ -220,13 +212,16 @@ fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activit
         let car_prefix_w = (if slices.is_empty() { 0.0 } else { dot_w })
             + (if car.verb.is_empty() { 0.0 } else { measure(&car.verb, UI) + 6.0 });
         let mut kept_chips = 0usize;
+        let mut car_extra_chips = 0usize;
         let mut kept_clauses = 0usize;
         let mut stopped = false;
 
-        for (ci, ns) in car.chips.iter().enumerate() {
-            let step_w = if kept_chips == 0 { car_prefix_w + chip_w(ns) } else { 4.0 + chip_w(ns) };
-            let remaining = total_items - (kept_items + 1);
-            let only_this_car_chips_left = remaining > 0 && remaining == car.chips.len() - (ci + 1);
+        if let Some(ns) = car.chips.first() {
+            let pin_w = if pending_extra > 0 { 4.0 + more_chip_w(pending_extra) } else { 0.0 };
+            let step_w = pin_w + car_prefix_w + chip_w(ns);
+            let next_accounted = accounted_items + pending_extra + 1;
+            let remaining = total_items - next_accounted;
+            let only_this_car_chips_left = remaining > 0 && remaining == car.chips.len() - 1;
             let reserve_w = if remaining == 0 {
                 0.0
             } else if only_this_car_chips_left {
@@ -234,32 +229,48 @@ fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activit
             } else {
                 tail_more_w(remaining)
             };
-            if kept_items == 0 || used_w + step_w + reserve_w <= budget {
+            if accounted_items == 0 || used_w + step_w + reserve_w <= budget {
+                if pending_extra > 0
+                    && let Some(prev) = slices.last_mut()
+                {
+                    prev.extra_chips = pending_extra;
+                }
                 used_w += step_w;
-                kept_chips += 1;
-                kept_items += 1;
+                accounted_items = next_accounted;
+                kept_chips = 1;
+                pending_extra = car.chips.len() - 1;
             } else {
                 stopped = true;
-                break;
             }
         }
 
         if !stopped {
             for c in &car.clauses {
+                let pin_w = if pending_extra > 0 { 4.0 + more_chip_w(pending_extra) } else { 0.0 };
                 let cw = measure_clause_width(c);
-                let step_w = if kept_chips == 0 && kept_clauses == 0 {
-                    car_prefix_w + cw
-                } else if kept_clauses == 0 {
-                    1.0 + comma_w + cw
-                } else {
-                    comma_w + cw
-                };
-                let remaining = total_items - (kept_items + 1);
+                let step_w = pin_w
+                    + if kept_chips == 0 && kept_clauses == 0 {
+                        car_prefix_w + cw
+                    } else if kept_clauses == 0 {
+                        1.0 + comma_w + cw
+                    } else {
+                        comma_w + cw
+                    };
+                let next_accounted = accounted_items + pending_extra + 1;
+                let remaining = total_items - next_accounted;
                 let reserve_w = if remaining == 0 { 0.0 } else { tail_more_w(remaining) };
-                if kept_items == 0 || used_w + step_w + reserve_w <= budget {
+                if accounted_items == 0 || used_w + step_w + reserve_w <= budget {
+                    if pending_extra > 0 {
+                        if kept_chips > 0 {
+                            car_extra_chips = pending_extra;
+                        } else if let Some(prev) = slices.last_mut() {
+                            prev.extra_chips = pending_extra;
+                        }
+                        pending_extra = 0;
+                    }
                     used_w += step_w;
+                    accounted_items = next_accounted;
                     kept_clauses += 1;
-                    kept_items += 1;
                 } else {
                     stopped = true;
                     break;
@@ -268,14 +279,14 @@ fn fit_track<'a, S: TimelineHost>(s: &S, session: &str, a: &'a activity::Activit
         }
 
         if kept_chips > 0 || kept_clauses > 0 {
-            slices.push(CarSlice { car, chips: kept_chips, extra_chips: 0, clauses: kept_clauses });
+            slices.push(CarSlice { car, chips: kept_chips, extra_chips: car_extra_chips, clauses: kept_clauses });
         }
         if stopped {
             break;
         }
     }
 
-    let omitted = total_items.saturating_sub(kept_items);
+    let omitted = total_items.saturating_sub(accounted_items);
     if omitted == 0 {
         return if used_w <= avail {
             TrackFit::Full
@@ -366,9 +377,8 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
             ..Effect::IDENTITY
         };
         r = r.transition(
-            Transition { insertion: wipe, removal: wipe, ..Transition::identity() }
-                .springs(SpringPair::new(SLIDE, SLIDE))
-                .hold_layout(),
+            Transition { insertion: wipe, ..Transition::identity() }
+                .springs(SpringPair::new(SLIDE, rune::Spring::NONE)),
         );
     }
     r
@@ -423,9 +433,8 @@ fn render_car(
             ..Effect::IDENTITY
         };
         r = r.transition(
-            Transition { insertion: wipe, removal: wipe, ..Transition::identity() }
-                .springs(SpringPair::new(SLIDE, SLIDE))
-                .hold_layout(),
+            Transition { insertion: wipe, ..Transition::identity() }
+                .springs(SpringPair::new(SLIDE, rune::Spring::NONE)),
         );
     }
     r
