@@ -21,6 +21,11 @@ pub const SPEED: Knob = Knob::new("Speed", 0.25, 4.0, 1.0).step(0.05).about("Glo
 pub const SLOW: Knob = Knob::choice("Slow motion (0.25x)", &["Off", "On"], 0).about("Run every animation at a quarter speed")
     .hints(&["Use the selected speed", "Slow the selected speed fourfold"]);
 
+/// Last `Tracked::version(&s.diag.knobs)` checked by [`persist`], so idle frames do zero work.
+pub(crate) static SAVED_VER: opencode_kernel::Slot<std::cell::Cell<u64>> = opencode_kernel::Slot::new();
+
+const STORAGE_KEY: &str = "knobs";
+
 /// What the window's animation clock runs at, from Speed and Slow motion.
 pub fn time_scale(s: &App) -> f32 {
     s.diag.knobs.get(&SPEED) * if s.diag.knobs.get(&SLOW) > 0.5 { 0.25 } else { 1.0 }
@@ -32,6 +37,7 @@ rune_register::register!(GROUP_LIST: Group = [
     Group::new("Global", "window", &[SPEED, SLOW]),
     Group::new("Composer", "composer", &[CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING, JUMP_PLACE, COMPOSER_FADE]),
     TIMELINE_GROUP,
+    TABLES,
     crate::disclosure::GROUP,
     WORKING,
     crate::compaction::GROUP,
@@ -42,14 +48,72 @@ rune_register::register!(GROUP_LIST: Group = [
 
 /// The panel's order, which module paths don't give. A group not named here goes after these.
 const ORDER: &[&str] = &[
-    "Global", "Composer", "Question dock", "Timeline", "Scroll bar", "Tool groups", "Working", "Terminal",
-    "Header", "Dividers", "Copy", "Popover", "Stream", "Todo pill",
+    "Global", "Composer", "Question dock", "Timeline", "Tables", "Scroll bar", "Tool groups",
+    "Working", "Terminal", "Header", "Dividers", "Copy", "Popover", "Stream", "Todo pill",
 ];
 
 /// The knob groups the panel shows, in order. Each is registered from the module it tunes.
 pub fn groups() -> &'static [Group] {
     static ALL: std::sync::OnceLock<Vec<Group>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| crate::stories::ordered(rune_register::collect(&GROUP_LIST), ORDER, |g| g.name))
+}
+
+fn persists_knob(group: &Group, knob: &Knob) -> bool {
+    group.name != "Global" && knob.name != crate::terminal::TERM_FONT.name
+}
+
+/// Restores saved non-default ⌘⇧K knob overrides from `rune.dev` (`knobs`) on live launches.
+pub fn restore(s: &mut App) {
+    if let Some(serde_json::Value::Object(map)) = crate::storage::json(crate::storage::DEV, STORAGE_KEY) {
+        for g in groups() {
+            for knob in g.knobs {
+                if persists_knob(g, knob)
+                    && let Some(v) = map.get(knob.name).and_then(serde_json::Value::as_f64)
+                {
+                    s.diag.knobs.set(knob, v as f32);
+                }
+            }
+        }
+    }
+    mark_synced(s);
+}
+
+/// Marks the current `s.diag.knobs` version as synced so startup CLI overrides apply only to
+/// this run without overwriting saved overrides on disk.
+pub fn mark_synced(s: &App) {
+    s.kernel.slots.untracked(&SAVED_VER).set(rune::Tracked::version(&s.diag.knobs));
+}
+
+/// Saves non-default ⌘⇧K knob overrides to `rune.dev` (`knobs`) when `s.diag.knobs` changes;
+/// `Reset` (returning all knobs to defaults) deletes the stored entry.
+pub fn persist(s: &App) {
+    let ver = rune::Tracked::version(&s.diag.knobs);
+    let slot = s.kernel.slots.untracked(&SAVED_VER);
+    if slot.get() == ver {
+        return;
+    }
+    slot.set(ver);
+    let knobs = rune::Tracked::untracked(&s.diag.knobs);
+    let mut out = serde_json::Map::new();
+    for g in groups() {
+        for knob in g.knobs {
+            if !persists_knob(g, knob) {
+                continue;
+            }
+            let v = knobs.get(knob);
+            if v.is_finite()
+                && (v - knob.default).abs() > 1e-4
+                && let Some(num) = serde_json::Number::from_f64(f64::from(v))
+            {
+                out.insert(knob.name.to_owned(), serde_json::Value::Number(num));
+            }
+        }
+    }
+    if out.is_empty() {
+        crate::storage::delete(crate::storage::DEV, STORAGE_KEY);
+    } else {
+        crate::storage::set_json(crate::storage::DEV, STORAGE_KEY, &serde_json::Value::Object(out));
+    }
 }
 
 /// Applies a Question dock preset by name (`--preset` on the command line); "Desktop" is
@@ -85,4 +149,3 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn layer(s: &App) -> El {
     rune_knobs::layer(&s.diag.knobs, groups(), rune_knobs::Style::dark(), |s: &mut App| &mut s.diag.knobs)
 }
-
