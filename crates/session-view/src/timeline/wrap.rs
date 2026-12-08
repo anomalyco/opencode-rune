@@ -9,7 +9,7 @@ use rune::{El, col, el};
 use crate::TimelineHost;
 use crate::detail::Category;
 
-use super::{RowContent, RowSpec, TurnRowKind, turn_words};
+use super::{RowContent, RowSpec, turn_words};
 
 /// Bottom feather (points) for compact single-line 28 pt rows (`Subagent`, `CompactionQueued`,
 /// and closed `folds()` triggers) so a 24 pt stack mask neither buries a 28 pt arrival nor leaves
@@ -91,17 +91,15 @@ impl RowSpec {
     /// Classifies a foldable row's bottom-edge feather phase (`Open`, `Closing`, or `Closed`).
     /// Multi-line rows (`e-`, `Calls::Files`) and any unmatched disclosure default to `Open`
     /// (`0.0` feather) so outer rows never clip or fade nested cards (#1362).
-    fn fold_edge_state<S: TimelineHost>(&self, s: &S) -> FoldEdge {
+    fn fold_edge_state<S: TimelineHost>(&self, s: &S, body_open: Option<bool>) -> FoldEdge {
         if self.shutting(s) {
             return FoldEdge::Closing;
         }
+        if let Some(open) = body_open {
+            return if open { FoldEdge::Open } else { FoldEdge::Closed };
+        }
         let detail = s.timeline_detail();
-        let closed = if let Some(id) = self.key.strip_prefix("q-") {
-            let base = crate::tools::key(id);
-            !crate::disclosure::is_open(s, &self.disclosure(), true)
-                && !s.expanded().contains(&base)
-                && !s.expanded().contains(&format!("{base}-error"))
-        } else if self.key.starts_with("th-") {
+        let closed = if self.key.starts_with("th-") {
             !crate::disclosure::is_open(s, &self.disclosure(), detail.expanded(Category::Thinking))
         } else if self.key.starts_with("c-") {
             let d = self.disclosure();
@@ -111,22 +109,6 @@ impl RowSpec {
             || matches!(self.content, RowContent::Compaction { piece: crate::compaction::Piece::Quiet, .. })
         {
             !s.expanded().contains(&self.disclosure())
-        } else if let Some(id) = self.key.strip_prefix("p-") {
-            match &self.content {
-                RowContent::Turn { kind: TurnRowKind::Calls { kind: crate::turns::Calls::Files, .. }, .. } => false,
-                RowContent::Turn { kind: TurnRowKind::Calls { kind: crate::turns::Calls::Reads, .. }, .. } => {
-                    !s.expanded().contains(&self.disclosure())
-                }
-                _ => {
-                    let base = crate::tools::key(id);
-                    let sub_open = !s.expanded().none_touched() && {
-                        let prefix = format!("{base}/");
-                        let err = format!("{base}-error");
-                        s.expanded().iter().any(|k| k == &err || k.starts_with(&prefix))
-                    };
-                    !crate::disclosure::is_open(s, &base, detail.expanded(Category::Shell)) && !sub_open
-                }
-            }
         } else {
             // `e-` (`RowContent::Error`) and any unmatched disclosure stay at `0.0` feather (#1362).
             false
@@ -155,15 +137,79 @@ impl RowSpec {
     }
 
     pub(super) fn wrap<S: TimelineHost>(&self, s: &S, el: El) -> El {
-        self.wrap_row(s, None, el, None, crate::style::content_w(), 0.0)
+        self.wrap_row(s, None, el, None, None, crate::style::content_w(), 0.0)
     }
 
     pub(super) fn wrap_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, el: El) -> El {
-        self.wrap_row(s, None, el, None, max_w, pl)
+        self.wrap_row(s, None, el, None, None, max_w, pl)
+    }
+
+    pub(super) fn wrap_question<S: TimelineHost>(
+        &self,
+        s: &S,
+        id: &str,
+        status: &opencode_kit::model::ToolStatus,
+        payload: &opencode_kit::model::ToolPayload,
+        el: El,
+    ) -> El {
+        let open = crate::question_row::is_open(s, id, status, payload);
+        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wrap_calls<S: TimelineHost>(
+        &self,
+        s: &S,
+        session: &str,
+        kind: crate::turns::Calls,
+        steps: &[crate::turns::Step<'_>],
+        live: bool,
+        after_changes: bool,
+        el: El,
+    ) -> El {
+        let open = match kind {
+            crate::turns::Calls::Files => true,
+            crate::turns::Calls::Reads => s.expanded().contains(&self.disclosure()),
+            crate::turns::Calls::One => steps.first().and_then(crate::turns::Step::tool_ref).is_some_and(|t| {
+                !t.files.is_empty() || {
+                    let cx = crate::tools::Ctx { session, live, sticky: 0.0 };
+                    let call = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
+                    crate::tools::shows_body_with(s, cx, &call, after_changes)
+                }
+            }),
+        };
+        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wrap_block<S: TimelineHost>(
+        &self,
+        s: &S,
+        session: &str,
+        blocks: &[crate::turns::Block<'_>],
+        block: usize,
+        live: bool,
+        flat_exec: bool,
+        el: El,
+    ) -> El {
+        match blocks.get(block) {
+            Some(crate::turns::Block::Question { id, status, payload, .. }) => {
+                self.wrap_question(s, id, status, payload, el)
+            }
+            Some(crate::turns::Block::Calls { kind, steps, .. }) => {
+                let after = *kind == crate::turns::Calls::One
+                    && flat_exec
+                    && steps.first().and_then(crate::turns::Step::tool_ref).is_some_and(|t| {
+                        crate::turns::script_output_for_blocks(blocks, true).after_changes.contains(t.id)
+                    });
+                self.wrap_calls(s, session, *kind, steps, live, after, el)
+            }
+            _ => self.wrap(s, el),
+        }
     }
 
     pub(super) fn wrap_tail<S: TimelineHost>(&self, s: &S, el: El, fold: super::tail::TailFold) -> El {
-        self.wrap_row(s, None, el, Some(fold), crate::style::content_w(), 0.0)
+        self.wrap_row(s, None, el, Some(fold), None, crate::style::content_w(), 0.0)
     }
 
     /// A prompt's row: [`Self::wrap`] with its turn heading first, so a reader reaches the
@@ -182,10 +228,20 @@ impl RowSpec {
             .role("heading")
             .level(2)
             .label(turn_words(turn, more, text));
-        self.wrap_row(s, Some(heading), bubble, None, crate::style::content_w(), 0.0)
+        self.wrap_row(s, Some(heading), bubble, None, None, crate::style::content_w(), 0.0)
     }
 
-    fn wrap_row<S: TimelineHost>(&self, s: &S, heading: Option<El>, el: El, tail_fold: Option<super::tail::TailFold>, max_w: f32, pl: f32) -> El {
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_row<S: TimelineHost>(
+        &self,
+        s: &S,
+        heading: Option<El>,
+        el: El,
+        tail_fold: Option<super::tail::TailFold>,
+        body_open: Option<bool>,
+        max_w: f32,
+        pl: f32,
+    ) -> El {
         // The room between two rows is the upper row's, under what it shows (`rhythm`).
         let row = col().w_full().max_w(max_w).pb(self.room_under(s));
         let row = if pl > 0.0 { row.pl(pl) } else { row };
@@ -233,7 +289,7 @@ impl RowSpec {
             // tail), it keeps a proportional 10 pt feather instead of a 0 pt razor cut.
             let rising_tall = s.expanded().opening_tail_skip(&self.disclosure()).is_some_and(|skip| skip > 0);
             let fold_edge = k.get(&crate::disclosure::FOLD_FEATHER);
-            let (row, feather) = match self.fold_edge_state(s) {
+            let (row, feather) = match self.fold_edge_state(s, body_open) {
                 FoldEdge::Closing => (row.clip_soft(0.0), fold_edge),
                 FoldEdge::Open => (row, 0.0),
                 FoldEdge::Closed => (row, COMPACT_FEATHER.min(fold_edge)),

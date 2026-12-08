@@ -18,36 +18,49 @@ const GLYPH_IN: f32 = 0.12;
 const GLYPH_OUT: f32 = 0.07;
 const WORD_IN: f32 = 0.14;
 
+fn has_bidi(s: &str) -> bool {
+    !s.is_ascii()
+        && s.chars().any(|c| {
+            matches!(
+                c as u32,
+                0x0590..=0x08FF
+                    | 0x200E
+                    | 0x200F
+                    | 0x202A..=0x202E
+                    | 0x2066..=0x2069
+                    | 0xFB1D..=0xFEFF
+                    | 0x10800..=0x10FFF
+                    | 0x1E800..=0x1EFFF
+            )
+        })
+}
+
 fn counted_detail(odo_key: String, phrase: &str, count: usize, color: Color, animate: bool) -> El {
-    let digits = count.to_string();
-    let Some(at) = phrase.find(&digits) else {
-        return text(phrase.to_owned())
+    let plain = || {
+        text(phrase.to_owned())
             .key("detail")
             .font(UI)
             .color(color)
             .shrink()
             .min_w(0.0)
-            .truncate_fade();
+            .truncate_fade()
+            .transition(Transition::none())
+    };
+    if !animate || opencode_i18n::direction() == opencode_i18n::Direction::Rtl || has_bidi(phrase) {
+        return plain();
+    }
+    let digits = count.to_string();
+    let Some(at) = phrase.find(&digits) else {
+        return plain();
     };
     let before = &phrase[..at];
     let after = &phrase[at + digits.len()..];
-    let num = if animate {
-        crate::odometer::odometer(odo_key.clone(), digits, count as f64, UI, color)
-    } else {
-        text(digits)
-            .key(odo_key.clone())
-            .font(UI.features("'tnum' 1"))
-            .color(color)
-            .transition(Transition::none())
-    };
+    let num = crate::odometer::odometer(odo_key.clone(), digits, count as f64, UI, color);
     let part_el = |slot: &'static str, part: &str| {
         (!part.is_empty()).then(|| {
-            let k = format!("{slot}-{odo_key}");
-            if animate {
-                InlineSwap::new(k, part, UI, color).extend(true).build()
-            } else {
-                text(part.to_owned()).key(k).font(UI).color(color).transition(Transition::none())
-            }
+            InlineSwap::new(format!("{slot}-{odo_key}"), part, UI, color)
+                .extend(true)
+                .build()
         })
     };
     row()
@@ -79,6 +92,7 @@ pub fn view<S: TimelineHost>(
         return col();
     }
     let animate = s.smooth_timeline() && !s.reduced_motion();
+    let id_key = key.strip_prefix("c-").unwrap_or(key);
     let items: Vec<&Event> = events.iter().filter(|e| e.title.is_some()).collect();
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0);
     let mut label = Vec::new();
@@ -89,7 +103,7 @@ pub fn view<S: TimelineHost>(
         // A bucket whose every shell failed takes the cross, so "Ran 2 shells" never ticks.
         let all_failed = events.iter().filter(|e| e.kind == events::Kind::Shell && e.verb == b.verb).all(|e| e.failed);
         let m = if all_failed { Mark::Failed } else { Mark::of_verb(b.verb) };
-        let odo_key = format!("odo-ev-{session}-{key}-b{k}");
+        let odo_key = format!("odo-ev-{session}-{id_key}-b{k}");
         let mut bucket = row()
             .key(format!("bucket-{k}"))
             .gap(6.0)
@@ -122,9 +136,14 @@ pub fn view<S: TimelineHost>(
         };
         label.push(words_failed.clone());
         let count_el = if all {
-            text(words_failed).key("count").font(UI).color(p.danger).transition(Transition::none())
+            let el = text(words_failed).key("count").font(UI).color(p.danger);
+            if animate {
+                el.transition_motion(Spring::new(WORD_IN, 0.0), Spring::new(GLYPH_OUT, 0.0))
+            } else {
+                el.transition(Transition::none())
+            }
         } else {
-            counted_detail(format!("odo-ev-{session}-{key}-failed"), &words_failed, failed, p.danger, animate)
+            counted_detail(format!("odo-ev-{session}-{id_key}-failed"), &words_failed, failed, p.danger, animate)
         };
         let failed_row = row()
             .key("failed")
@@ -242,28 +261,19 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
         Mark::Stopped => (&SQUARE, p.muted),
         Mark::Info => (&INFO, p.faint),
     };
-    let box_el = el()
+    let glyph_el = icon(glyph, GLYPH).key(glyph.name).absolute(0.0, 0.0).color(ink);
+    let glyph_el = if animate {
+        glyph_el.transition_motion(Spring::new(GLYPH_IN, 0.0), Spring::new(GLYPH_OUT, 0.0))
+    } else {
+        glyph_el.transition(Transition::none())
+    };
+    el()
         .key("mark")
         .size(GLYPH, GLYPH)
         .role("img")
         .label(word.to_owned())
-        .help(word.to_owned());
-    if animate {
-        box_el.child(
-            icon(glyph, GLYPH)
-                .key(glyph.name)
-                .absolute(0.0, 0.0)
-                .color(ink)
-                .transition_motion(Spring::new(GLYPH_IN, 0.0), Spring::new(GLYPH_OUT, 0.0)),
-        )
-    } else {
-        box_el.center().child(
-            icon(glyph, GLYPH)
-                .key(glyph.name)
-                .color(ink)
-                .transition(Transition::none()),
-        )
-    }
+        .help(word.to_owned())
+        .child(glyph_el)
 }
 
 /// An interactive event row's hover: a quiet fill that comes and goes at once, 6 past its words
@@ -346,15 +356,12 @@ pub fn subagent<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -> El
     } else {
         word.transition(Transition::none())
     };
-    let mut badge = row()
+    let badge = row()
         .key("status")
         .gap(6.0)
         .center_y()
         .child(el().key("bar").size(3.0, 10.0).radius(1.5).fill(ink))
         .child(word);
-    if animate {
-        badge = badge.child_exit(Transition { pop_layout: true, ..Transition::opacity() });
-    }
     let shown_title = crate::tools::plain::one_line(&title);
     let mut line = row().key("subagent").h(28.0).gap(8.0).center_y().shrink().min_w(0.0).label(said);
     if animate {
