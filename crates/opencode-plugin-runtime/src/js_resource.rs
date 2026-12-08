@@ -76,9 +76,28 @@ impl Resource {
         })
     }
 
-    /// Recovers after hot-reload (`Half::adopt` cleared `r.value = None`) when `Body::text` had
-    /// already been released: clears stale `last` on an in-flight load, or resets to `Empty` so
-    /// the next `TicketEvent::Ask` re-fetches for the newly adopted VM.
+    /// Resets VM-pinned state during `Half::adopt`, returning `true` if the entry should remain.
+    /// Drops consumed `Ready`/`Failed` entries uniformly (`Items`, `Json`, `Text`) so ghost
+    /// `payload_bytes` never persist across hot-reloads; for an in-flight `Loading` entry whose
+    /// `last` payload was consumed, clears `last` and resets byte accounting while keeping the fetch.
+    pub fn reset_for_adopt(&mut self) -> bool {
+        self.value = None;
+        if !self.is_payload_dropped() {
+            return true;
+        }
+        match &mut self.ticket {
+            Ticket::Loading { last, .. } => {
+                *last = None;
+                self.body_state = BodyPresence::Held;
+                self.payload_bytes = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Belt-and-suspenders recovery when an adopted VM reads an entry whose `value` was cleared
+    /// after its Rust payload was released: clears stale `last` on a load or resets to `Empty`.
     pub fn prepare_adopted_read(&mut self, vm_id: u64) {
         let Some(pg) = self.ticket.body().map(|b| b.payload_generation) else { return };
         if !self.is_payload_dropped() || self.value.as_ref().is_some_and(|c| c.matches(pg, vm_id)) {
@@ -119,11 +138,13 @@ fn empty_rc_str() -> Rc<str> {
 fn approx_json_bytes(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 16,
-        serde_json::Value::String(s) => 24 + s.len(),
-        serde_json::Value::Array(a) => 24 + a.iter().map(approx_json_bytes).sum::<usize>(),
-        serde_json::Value::Object(m) => {
-            32 + m.iter().map(|(k, val)| 24 + k.len() + approx_json_bytes(val)).sum::<usize>()
-        }
+        serde_json::Value::String(s) => 24usize.saturating_add(s.len()),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .fold(24usize, |acc, item| acc.saturating_add(approx_json_bytes(item))),
+        serde_json::Value::Object(m) => m.iter().fold(32usize, |acc, (k, val)| {
+            acc.saturating_add(24).saturating_add(k.len()).saturating_add(approx_json_bytes(val))
+        }),
     }
 }
 
@@ -133,24 +154,43 @@ pub fn approx_fetched_bytes(f: &Fetched) -> usize {
         Some(items) => items
             .list
             .iter()
-            .map(|i| 64 + i.id.len() + i.kind.len() + i.text.len())
-            .sum::<usize>()
+            .fold(0usize, |acc, i| {
+                acc.saturating_add(64)
+                    .saturating_add(i.id.len())
+                    .saturating_add(i.kind.len())
+                    .saturating_add(i.text.len())
+            })
             .saturating_add(approx_json_bytes(&items.rest)),
         None => f.text.len(),
     }
 }
 
+// `.text` on JSON responses is canonicalized lazily via `JSON.stringify` (`serde_json`'s
+// `preserve_order` preserves server key order; no bundled plugin reads `.text` on JSON resources).
+// Captures `JSON.stringify` once at helper init, memoizes in a closure variable so
+// `Object.freeze(res)` never throws on read, and exposes a setter for strict-mode assignment.
 const LAZY_RESOURCE_TEXT_JS: &str = r#"
-return (function(obj, value) {
-  Object.defineProperty(obj, "text", {
-    enumerable: true, configurable: true,
-    get() {
-      const s = JSON.stringify(value);
-      Object.defineProperty(obj, "text", { value: s, enumerable: true, writable: true, configurable: true });
-      return s;
-    },
-  });
-});
+return (function(stringify) {
+  return function(obj, value) {
+    let hasText = false;
+    let cached;
+    Object.defineProperty(obj, "text", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!hasText) {
+          cached = stringify(value);
+          hasText = true;
+        }
+        return cached;
+      },
+      set(v) {
+        cached = v;
+        hasText = true;
+      },
+    });
+  };
+})(JSON.stringify);
 "#;
 
 #[derive(Clone)]
@@ -327,8 +367,6 @@ pub const RESOURCE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 pub const RESOURCE_MAX_ENTRIES: usize = 64;
 /// Grace window protecting resources touched during the current render or multi-page walk.
 const RESOURCE_ACTIVE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-/// Stale age before a still-referenced non-session resource yields to the byte ceiling.
-const RESOURCE_NON_SESSION_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Returns a monotonic per-thread tick for ordering `Server.Resource` LRU eviction.
 pub fn next_resource_tick() -> u64 {
@@ -349,16 +387,18 @@ fn resource_key_session(key: &str) -> Option<&str> {
 }
 
 /// Evicts oldest inactive `Server.Resource` entries when a plugin half exceeds its byte or entry
-/// cap, protecting `protect_key`, in-flight fetches, active render bursts, and mounted surfaces of
-/// the currently routed session so tab switches and pagination never thrash.
+/// cap, protecting `protect_key`, in-flight fetches, active render bursts, still-referenced
+/// non-session resources, and mounted surfaces of both `active_session` and `panel_session` (so
+/// subagent side-panels and >16 MiB live surfaces never enter a refetch-evict loop).
 pub fn evict_resources_lru(
     map: &mut std::collections::HashMap<String, Resource>,
     protect_key: &str,
     active_session: Option<&str>,
+    panel_session: Option<&str>,
     is_referenced: impl Fn(&str) -> bool,
     now: rune::time::Instant,
 ) {
-    let mut total_bytes: usize = map.values().map(Resource::approx_bytes).sum();
+    let mut total_bytes = map.values().fold(0usize, |acc, r| acc.saturating_add(r.approx_bytes()));
     if total_bytes <= RESOURCE_BYTE_BUDGET && map.len() <= RESOURCE_MAX_ENTRIES {
         return;
     }
@@ -375,18 +415,15 @@ pub fn evict_resources_lru(
             0
         } else {
             match resource_key_session(k) {
-                Some(sid) if Some(sid) != active_session => 1,
-                None if age.is_none_or(|d| d >= RESOURCE_NON_SESSION_STALE) => 2,
+                Some(sid) if Some(sid) != active_session && Some(sid) != panel_session => 1,
                 _ => continue,
             }
         };
         victims.push((tier, r.last_access, r.approx_bytes(), k.clone()));
     }
     victims.sort_unstable_by_key(|(tier, tick, _, _)| (*tier, *tick));
-    for (tier, _, bytes, key) in victims {
-        let over_bytes = total_bytes > RESOURCE_BYTE_BUDGET;
-        let over_count = map.len() > RESOURCE_MAX_ENTRIES;
-        if !over_bytes && (!over_count || tier >= 2) {
+    for (_, _, bytes, key) in victims {
+        if total_bytes <= RESOURCE_BYTE_BUDGET && map.len() <= RESOURCE_MAX_ENTRIES {
             break;
         }
         if map.remove(&key).is_some() {

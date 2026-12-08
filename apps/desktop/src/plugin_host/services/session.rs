@@ -571,10 +571,12 @@ fn server(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     });
                 }
             }
-            let now = rune::time::Instant::now();
-            r.touch(next_resource_tick(), now);
             let out = resource_value(ctx, r, adopted)?;
-            evict_half_resources(app, &half, &mut map, &key, now);
+            if adopted {
+                let now = rune::time::Instant::now();
+                r.touch(next_resource_tick(), now);
+                evict_half_resources(app, &half, &mut map, &key, now);
+            }
             Ok(out)
         })
     });
@@ -694,13 +696,19 @@ fn evict_half_resources(
     protect_key: &str,
     now: rune::time::Instant,
 ) {
-    let reads = half.reads.try_borrow().ok();
+    // Fail closed if `reads` is currently borrowed mutably so we never misclassify live entries.
+    let Ok(reads) = half.reads.try_borrow() else { return };
     let is_referenced = |key: &str| {
-        reads.as_deref().is_some_and(|r| {
-            r.values().any(|deps| deps.iter().any(|d| matches!(d, Dep::Resource(_, k) if k == key)))
-        })
+        reads.values().any(|deps| deps.iter().any(|d| matches!(d, Dep::Resource(_, k) if k == key)))
     };
-    evict_resources_lru(map, protect_key, app.active_session_id(), is_referenced, now);
+    evict_resources_lru(
+        map,
+        protect_key,
+        app.active_session_id(),
+        app.panel_session_id(),
+        is_referenced,
+        now,
+    );
 }
 
 fn land(

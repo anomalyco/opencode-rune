@@ -12,7 +12,6 @@ pub use rune_psychoscript::bridge::{DirectArgs, FnHandle, HostCtx, Key, Session,
 pub use rune_psychoscript::{Completer, Data, Host, JsError, JsFn, JsObj, JsResult, JsVal, Record};
 use serde::de::DeserializeOwned;
 
-
 // ---- Argument access abstraction --------------------------------------------------------------
 
 /// Uniform read-only argument list shared by direct (`DirectArgs`) and slice (`&[Val]`) callbacks.

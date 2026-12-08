@@ -107,14 +107,16 @@ function sourcesOf(env, session, from) {
     const newest = [];
     let key = "";
     let found = false;
+    let sawLoading = false;
     for (let page = 0; page < MAX_PAGES; page++) {
         const res = env.Server.Resource(path, pageVersion);
         if (res.status === "loading") {
-            if (cached) {
-                touchParsedKey(env, cacheKey);
-                return [cached.result, cached.key];
+            sawLoading = true;
+            // When refreshing over a prior body (`generation > 0`), keep walking its cursor chain
+            // so older pages stay registered in `half.reads` while page 1 reloads.
+            if (res.generation === 0) {
+                break;
             }
-            return [{ steps: [], sources: [] }, "loading"];
         }
         key = key === "" ? String(res.generation) : `${key}:${res.generation}`;
         const json = res.json;
@@ -122,7 +124,9 @@ function sourcesOf(env, session, from) {
             break;
         }
         for (const m of json.data) {
-            newest.push(m);
+            if (!sawLoading) {
+                newest.push(m);
+            }
             if (m !== null && typeof m === "object" && m.id === from) {
                 found = true;
                 break;
@@ -141,6 +145,13 @@ function sourcesOf(env, session, from) {
         // Older pages rarely change; the newest page carries the session's version.
         path = `/api/session/${session}/message?limit=200&cursor=${env.Server.EncodeUri(nextCursor)}`;
         pageVersion = 0;
+    }
+    if (sawLoading) {
+        if (cached) {
+            touchParsedKey(env, cacheKey);
+            return [cached.result, cached.key];
+        }
+        return [{ steps: [], sources: [] }, "loading"];
     }
     if (cached && cached.key === key) {
         touchParsedKey(env, cacheKey);
@@ -356,13 +367,21 @@ function search(env, view, s, mode) {
         const id = s.id;
         extra.label = `${I18n.T("searched")} ${s.query}`;
         extra.onPress = () => {
+            const order = env.state.expandOrder || (env.state.expandOrder = []);
             if (env.state.expand[id] === "open") {
                 delete env.state.expand[id];
+                const idx = order.indexOf(id);
+                if (idx !== -1) {
+                    order.splice(idx, 1);
+                }
             } else {
                 env.state.expand[id] = "open";
-                const keys = Object.keys(env.state.expand);
-                if (keys.length > MAX_EXPAND_ENTRIES && keys[0] !== id) {
-                    delete env.state.expand[keys[0]];
+                moveToBack(order, id);
+                while (order.length > MAX_EXPAND_ENTRIES) {
+                    const oldest = order.shift();
+                    if (oldest !== id) {
+                        delete env.state.expand[oldest];
+                    }
                 }
             }
             env.refresh();
