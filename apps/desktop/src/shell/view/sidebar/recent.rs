@@ -542,12 +542,17 @@ fn pinned_strip(s: &App, p: &Pal, strip_key: &str, sessions: &[&SessionInfo], pi
             .closable(false)
             .marked(s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target))
             .avatar(crate::icons::tab_badge(s, p, s.project_for_session(info), &info.title, shortcut, show_hints));
-        if let Some(field) = crate::session_menu_view::field(s, p, &target, UI_MED) {
+        let editing = if let Some(field) = crate::session_menu_view::field(s, p, &target, UI_MED) {
             item = item.editor(field);
-        }
+            true
+        } else {
+            false
+        };
+        let dim_hint = show_hints && shortcut.is_none() && !editing && s.gestures.tab_drag.dragging() != Some(index);
         let (id, server, count) = (info.id.clone(), here.clone(), sessions.len());
         item.decorate(move |slot, _| {
             let slot = if muted { super::pins::marked_slot(slot, super::pins::muted_mark(p), raw_mark) } else { slot };
+            let slot = if dim_hint { slot.layer_opacity(0.38) } else { slot };
             slot.non_closable_tab::<App>().on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
                 open_menu(s, &server, &id, Some((index, count)), false, press, tx)
             })
@@ -735,8 +740,10 @@ fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bo
                 item = item.subtitle(name);
             }
         }
+        let dim_hint = show_hints && shortcut.is_none();
         let menu_uid = uid;
         item.decorate(move |slot, _| {
+            let slot = if dim_hint { slot.layer_opacity(0.38) } else { slot };
             slot.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
                 open_draft_menu(s, &menu_uid, press, tx)
             })
