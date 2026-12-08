@@ -28,7 +28,7 @@ const GUTTER: f32 = 8.0;
 pub(super) use crate::tabs::sections::model::{HEAD_H, REACH, ROW_H, SECTION_GAP, SLOT_H};
 
 /// What the list moves on: a tab gliding to its new slot (into a section, back out, past a
-/// fold), the rows a fold or a header pushes, and a pick's wash. Critical, never bouncy.
+/// fold) and the rows a fold or a header pushes. Critical, never bouncy.
 pub(super) const GLIDE: Spring = Spring::new(0.26, 0.0);
 
 /// A fold opening or shutting: pops out of layout immediately on collapse so sibling blocks glide
@@ -125,7 +125,6 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
         .focus_group()
         .w_full()
         .pb(if picked { BAR_ROOM } else { FADE })
-        .motion(GLIDE)
         .children(lead)
         .child(items)
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {

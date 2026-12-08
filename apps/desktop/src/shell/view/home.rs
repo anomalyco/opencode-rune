@@ -488,7 +488,6 @@ pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) {
 pub(crate) fn home_modifiers(s: &mut App, mods: rune::Mods, tx: &mut Tx) {
     *s.kernel.slots.get_mut(&crate::attachments::SHIFT_HELD) = mods.shift;
     *s.kernel.slots.get_mut(&crate::attachments::ALT_HELD) = mods.alt && !mods.cmd && !mods.ctrl && !mods.shift;
-    crate::tabs::sections::modifiers(s, mods);
     // The quote comment editor shows its alternate send while Mod is held, and tab avatars show
     // 1..9 shortcut numbers after holding Mod alone for 400 ms (#63089).
     let quote = crate::quote::editor::modifiers(s, mods, tx);
@@ -559,23 +558,21 @@ impl Parts {
         // Shown at once while the row is hovered or Alt is held.
         let hs = s.kernel.slots.get(&crate::home_search::HOME_SEARCH);
         let show = hs.alt_held || hs.hovered.as_deref() == Some(ses.id.as_str());
-        labels = labels.child(location(s, p, ses, labels_w, show));
+        if show {
+            labels = labels.child(location(s, p, ses, labels_w));
+        }
         Parts { avatar, labels, project: project_el, ring: busy.then(|| activity_ring(p).key("ring")) }
     }
 }
 
 /// `HomeSessionLocation`: the worktree's folder and its branch, each after its icon, `gap-1.5`,
 /// at most 60% of the labels (`view.tsx:921-938`), appearing and hiding at once on hover or Alt-hold.
-fn location(s: &App, p: &Pal, ses: &SessionInfo, labels_w: f32, show: bool) -> El {
+fn location(s: &App, p: &Pal, ses: &SessionInfo, labels_w: f32) -> El {
     let folder = opencode_kit::path::basename(&ses.directory);
     let worktree = if folder.is_empty() { ses.directory.clone() } else { folder.to_owned() };
     let mut l = row()
         .key("location")
-        .max_w(if show { labels_w * 0.6 } else { 0.0 })
-        .ml(if show { 0.0 } else { -6.0 })
-        .opacity(if show { 1.0 } else { 0.0 })
-        .opacity_motion(INSTANT)
-        .motion(Spring::NONE)
+        .max_w(labels_w * 0.6)
         .shrink()
         .min_w(0.0)
         .gap(6.0)

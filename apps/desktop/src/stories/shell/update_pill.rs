@@ -24,12 +24,12 @@ const KEYS: &[Trigger] = &[
 
 fn enter(s: &mut App, key: &'static str, play: &mut Play<App>) {
     leave(s, play);
-    titlebar_pill::hover(s, key, true, busy(s), play);
+    titlebar_pill::hover(s, key, true, play);
 }
 
 fn leave(s: &mut App, play: &mut Play<App>) {
     if let Some(key) = s.plugins.titlebar_hover {
-        titlebar_pill::hover(s, key, false, busy(s), play);
+        titlebar_pill::hover(s, key, false, play);
     }
 }
 

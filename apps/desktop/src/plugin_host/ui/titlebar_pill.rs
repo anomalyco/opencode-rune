@@ -4,7 +4,7 @@
 //! the label before the icon; in the sidebar's footer (`vertical`) 28 across with the label after it.
 
 use opencode_ui::focus::FocusExt;
-use rune::{El, Spring, Transition, Tx, el, row, text};
+use rune::{El, Spring, Tx, el, row, text};
 
 use crate::App;
 use crate::palette::Pal;
@@ -28,7 +28,7 @@ pub struct Pill {
 /// Strips a titlebar pill's button (`plugin-titlebar-{key}`) or wrapper
 /// (`plugin-titlebar-wrap-{key}`) prefix, returning its contribution `key`.
 fn key_from_element(element_key: &str) -> Option<&str> {
-    if element_key == "plugin-titlebar-items" || element_key.starts_with("plugin-titlebar-arrow-") {
+    if element_key == "plugin-titlebar-items" {
         return None;
     }
     element_key
@@ -82,7 +82,7 @@ fn mix_srgb(a: rune::Color, b: rune::Color, n: f32) -> rune::Color {
 }
 
 /// The pointer entered (`inside`) or left pill `key`: snaps open or shut at once.
-pub fn hover(s: &mut App, key: &'static str, inside: bool, _busy: bool, tx: &mut Tx) {
+pub fn hover(s: &mut App, key: &'static str, inside: bool, tx: &mut Tx) {
     let now = inside.then_some(key);
     if s.plugins.titlebar_hover == now || !(inside || s.plugins.titlebar_hover == Some(key)) {
         return tx.live_only();
@@ -102,8 +102,8 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let key = pill.key;
     // Read untracked so unrelated `app.plugins` mutations never subscribe the enclosing titlebar
     // or sidebar region; `titlebar_surfaces_version` / `sidebar_surfaces_version` already hash
-    // `titlebar_hover`, `titlebar_focus`, `titlebar_drops`, `titlebar_popovers`, and the open
-    // popover owner for the active bar.
+    // `titlebar_hover`, `titlebar_focus`, `titlebar_popovers`, and the open popover owner for the
+    // active bar.
     let plugins = rune::Tracked::untracked(&app.plugins);
     let hovered = plugins.titlebar_hover == Some(key);
     let active = pill.popover_open || pill.pressed;
@@ -116,19 +116,16 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let glyph = if busy {
         rune_kit::Loader::new().size(12.0).color(p.v2.icon_accent).build(crate::palette::kit(p))
     } else {
-        rune::icon(pill.icon, 14.0)
-            .color(icon_color)
-            .key(format!("plugin-titlebar-arrow-{key}"))
-            .transition(Transition::none())
+        rune::icon(pill.icon, 14.0).color(icon_color)
     };
     let glyph = row().size(side, side).center().child(glyph);
-    let label = text(pill.label.clone())
-        .font(rune::TextStyle::new(11.0, 530.0).lh(16.0))
-        .color(label_color)
-        .opacity(if open { 1.0 } else { 0.0 })
-        .opacity_motion(rune::Anim::INSTANT);
-    let label = if vertical { label.ml(1.0).mr(16.0) } else { label.ml(8.0).mr(1.0) };
-    let inner = if vertical { row().child(glyph).child(label) } else { row().justify_end().child(label).child(glyph) };
+    let label = open.then(|| {
+        let l = text(pill.label.clone())
+            .font(rune::TextStyle::new(11.0, 530.0).lh(16.0))
+            .color(label_color);
+        if vertical { l.ml(1.0).mr(16.0) } else { l.ml(8.0).mr(1.0) }
+    });
+    let inner = if vertical { row().child(glyph).children(label) } else { row().justify_end().children(label).child(glyph) };
     let mut button = inner
         .key(format!("plugin-titlebar-{key}"))
         .role("button")
@@ -145,15 +142,12 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     if pill.popover_backed {
         button = button.expanded(pill.popover_open);
     }
-    if !open {
-        button = button.w(side);
-    }
     if busy {
         button = button.layer_opacity(0.6).disabled(true);
     } else if let Some(press) = press {
         button = button.on_press_tx(press);
     }
-    let mut group = el()
+    el()
         .key(format!("plugin-titlebar-wrap-{key}"))
         .h(side)
         .min_w(side)
@@ -162,10 +156,6 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .clip_rounded(side / 2.0)
         .no_window_drag()
         .motion(Spring::NONE)
-        .on_hover_change(move |s: &mut App, inside: bool, tx: &mut Tx| hover(s, key, inside, busy, tx))
-        .child(button);
-    if !open {
-        group = group.w(side);
-    }
-    group
+        .on_hover_change(move |s: &mut App, inside: bool, tx: &mut Tx| hover(s, key, inside, tx))
+        .child(button)
 }

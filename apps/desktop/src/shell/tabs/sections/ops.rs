@@ -311,16 +311,14 @@ pub fn press(s: &mut App, uid: &str, tx: &mut Tx) {
         return;
     }
     tx.instant();
-    let live = s.kernel.slots.untracked(&LIVE);
     let mods = tx.mods();
-    let (cmd, shift) = (live.cmd.get() || mods.cmd, live.shift.get() || mods.shift);
-    if shift {
+    if mods.shift {
         let order = visible_uids(s).unwrap_or_default();
         let from = s.current_tab();
         state_mut(s).selection.step(select::Event::Range { to: uid, order: &order, from: from.as_deref() });
         return;
     }
-    if cmd {
+    if mods.cmd {
         state_mut(s).selection.step(select::Event::Toggle(uid));
         return;
     }
@@ -335,10 +333,9 @@ pub fn tab_drag(s: &mut App, uid: &str, index: usize, d: &mut Drag, tx: &mut Tx)
     }
     let index = s.tab_at(uid).unwrap_or(index);
     let now = tx.clock();
-    let live = s.kernel.slots.untracked(&LIVE);
     if d.phase == Phase::Down {
         let mods = tx.mods();
-        if live.cmd.get() || mods.cmd || live.shift.get() || mods.shift {
+        if mods.cmd || mods.shift {
             // A ⌘- or ⇧-click picks on release; ignore drag moves and tear-out until up.
             drag::step(&mut state_mut(s).drag, drag::Event::Ignore);
             return;
