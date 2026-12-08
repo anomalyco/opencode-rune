@@ -196,13 +196,8 @@ pub(crate) fn snapshot_edit(composer: &TextEdit) -> Option<TextEdit> {
     (!composer.text.is_empty() || composer.history_len() != (0, 0)).then(|| composer.clone())
 }
 
-/// Takes a parked editor out of `Restore::edits` if one was kept for `key`.
-pub fn take_kept_edit(host: &mut dyn RestoreHost, key: &str) -> Option<TextEdit> {
-    host.restore_mut().edits.remove(key)
-}
-
 /// Stores or removes a parked editor and prunes closed empty-draft undo entries past [`MAX_KEPT_EDITS`].
-pub fn keep_edit(host: &mut dyn RestoreHost, key: String, edit: Option<TextEdit>) {
+pub(crate) fn keep_edit(host: &mut dyn RestoreHost, key: String, edit: Option<TextEdit>) {
     match edit {
         Some(e) => {
             let over = {

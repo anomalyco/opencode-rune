@@ -690,7 +690,6 @@ impl App {
         self.inboxes.remove(session);
         self.running.remove(session);
         let draft = draft.unwrap_or_else(crate::tabs::draft_id);
-        crate::dictation::remap_origin_draft(self, session, &draft);
         // The draft's agents get their models back.
         self.composer_ext.pickers.demote_session(session, &draft);
         crate::pickers::saved::save(self, session);

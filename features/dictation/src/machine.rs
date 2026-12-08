@@ -7,7 +7,7 @@ use hex_client::{Cmd, Heard, Presence, Problem};
 use rune::machine::Attempt;
 
 use crate::watch::Backend;
-use crate::{Dictation, ERROR_TIMEOUT, FINISH_LIMIT, HOLD, Origin, PREPARING_AFTER, SubmitKind};
+use crate::{Dictation, ERROR_TIMEOUT, FINISH_LIMIT, HOLD, PREPARING_AFTER, SubmitKind};
 
 /// Where a dictation is, the machine every press, key and word from Hex goes through ([`step`]).
 /// A press goes `Idle` (or `Failed`) → `Starting` → `Listening` → `Finishing` → `Idle` with the
@@ -49,13 +49,11 @@ pub(crate) enum RecBackend {
     Hex { cmd: Sender<Cmd>, wakes: bool },
 }
 
-/// One recording: its attempt, when the press started it, its backend transport, and the draft
-/// the composer held when it started, so its words go there even if the window moved on.
+/// One recording: its attempt, when the press started it, and its backend transport.
 pub(crate) struct Rec {
     pub(crate) attempt: Attempt,
     pub(crate) since: f64,
     pub(crate) backend: RecBackend,
-    pub(crate) origin: Option<Origin>,
 }
 
 impl Rec {
@@ -85,9 +83,8 @@ impl Rec {
 /// What reaches the machine.
 pub(crate) enum Event {
     /// The mic or the shortcut: starts, or finishes the recording that listens. `held`: the
-    /// shortcut went down, so a long hold is push-to-talk. `origin`: the draft the composer
-    /// holds, which the words go back to.
-    Toggle { now: f64, held: bool, origin: Option<Origin> },
+    /// shortcut went down, so a long hold is push-to-talk.
+    Toggle { now: f64, held: bool },
     /// The shortcut came up.
     Release { now: f64 },
     /// Send or ⏎ (`kind` for ⌘⏎ / Alt+⏎).
@@ -114,10 +111,10 @@ pub(crate) enum Effect {
     Stop,
     /// Cancel a recording's Hex thread after leaving an active phase.
     Cancel(Sender<Cmd>),
-    /// Put the words at the caret of the recording's origin, then send them when `Some`.
-    Words { origin: Option<Origin>, words: String, send: Option<SubmitKind> },
+    /// Put the words at the caret, then send them when `Some`.
+    Words { words: String, send: Option<SubmitKind> },
     /// Finish timed out: cancel the Hex thread if any and insert any partial words heard so far.
-    TimedOut { origin: Option<Origin>, words: String, cancel: Option<Sender<Cmd>> },
+    TimedOut { words: String, cancel: Option<Sender<Cmd>> },
 }
 
 /// Whether [`Event::Tick`] at `now` would transition `d` (lets `poll` skip mutating `Tracked`).
@@ -132,7 +129,7 @@ pub(crate) fn tick_due(d: &Dictation, now: f64, heard_empty: bool) -> bool {
 /// Whether the machine took the event.
 pub(crate) fn step(d: &mut Dictation, event: Event) -> (bool, Option<Effect>) {
     match (std::mem::replace(&mut d.phase, Phase::Idle), event) {
-        (Phase::Idle | Phase::Failed { .. }, Event::Toggle { now, held, origin }) => {
+        (Phase::Idle | Phase::Failed { .. }, Event::Toggle { now, held }) => {
             // Off Windows the watcher knows; elsewhere the press's thread finds out.
             if d.presence == Some(Presence::Missing) {
                 d.phase = Phase::Failed {
@@ -151,7 +148,6 @@ pub(crate) fn step(d: &mut Dictation, event: Event) -> (bool, Option<Effect>) {
                 attempt,
                 since: now,
                 backend: if fake { RecBackend::Fake } else { RecBackend::Starting },
-                origin,
             };
             let hold = held.then_some(now);
             d.phase = if fake && d.prepare <= 0.0 {
@@ -211,7 +207,6 @@ pub(crate) fn step(d: &mut Dictation, event: Event) -> (bool, Option<Effect>) {
             (true, None)
         }
         (Phase::Finishing { rec, heard, stopped, .. }, Event::Tick { now, heard_empty: true }) if now + 1e-9 >= stopped + FINISH_LIMIT => {
-            let origin = rec.origin.clone();
             let words = match heard {
                 Some(w) => format!("{}{}", w.stable, w.tentative),
                 None => String::new(),
@@ -222,7 +217,7 @@ pub(crate) fn step(d: &mut Dictation, event: Event) -> (bool, Option<Effect>) {
                 opencode_i18n::t!("rune.dictation.timedOut")
             };
             d.phase = Phase::Failed { problem: Problem { says: says.to_owned(), fix: None }, until: None };
-            (true, Some(Effect::TimedOut { origin, words, cancel: rec.into_cmd() }))
+            (true, Some(Effect::TimedOut { words, cancel: rec.into_cmd() }))
         }
         (phase, Event::Heard { attempt, heard, now }) => {
             if d_attempt(&phase) != Some(attempt) {
@@ -262,12 +257,11 @@ fn hear(d: &mut Dictation, phase: Phase, h: Heard, now: f64) -> (bool, Option<Ef
             Phase::Finishing { rec, heard: Some(Words { stable, tentative }), stopped, send }
         }
         (phase, Heard::Words(words)) => {
-            let (send, origin) = match &phase {
-                Phase::Finishing { rec, send, .. } => (*send, rec.origin.clone()),
-                Phase::Starting { rec, .. } | Phase::Listening { rec, .. } => (None, rec.origin.clone()),
-                _ => (None, None),
+            let send = match phase {
+                Phase::Finishing { send, .. } => send,
+                _ => None,
             };
-            return (true, Some(Effect::Words { origin, words, send }));
+            return (true, Some(Effect::Words { words, send }));
         }
         (_, Heard::Failed(problem)) => {
             let until = problem.fix.is_none().then_some(now + ERROR_TIMEOUT);

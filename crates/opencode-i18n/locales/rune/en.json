@@ -196,7 +196,6 @@
   "rune.diagram.title": "Diagram",
   "rune.dialog.images": "Images",
   "rune.dictation.finishing": "Finishing dictation",
-  "rune.dictation.moved": "Dictation went to its own draft. Send it there when you switch back.",
   "rune.dictation.preparing": "Preparing dictation…",
   "rune.dictation.stop": "Stop dictation",
   "rune.dictation.timedOut": "Dictation didn't finish. The words heard so far are in the draft.",

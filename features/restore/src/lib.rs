@@ -42,7 +42,7 @@ pub use draft_doc::{Blobs, Decoded, Parts, decode as decode_draft, encode as enc
 pub use host::RestoreHost;
 pub use parked::{
     ContextFile, Parked, composer_holds, composer_parked, draft_has_content, draft_parked, drop_shown_draft,
-    keep_edit, land_upload, park_draft, park_shown_draft, take_kept_edit,
+    land_upload, park_draft, park_shown_draft,
 };
 pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced, poll_restore_now};
 pub use places::{Kept as KeptPlaces, land_place, poll_places, restore_places};

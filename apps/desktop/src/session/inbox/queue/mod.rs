@@ -431,35 +431,6 @@ impl App {
         ))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn edit_parked_queue_draft(&mut self, session: &str, f: &mut dyn FnMut(&mut rune::TextEdit)) -> bool {
-        if crate::restore::composer_holds(self, session)
-            || self.kernel.slots.get(&QUEUE_OPS).get(session).and_then(machine::Queue::edit).is_none()
-        {
-            return false;
-        }
-        let Some(edit) = self.kernel.slots.get_mut(&QUEUE_OPS).get_mut(session).and_then(machine::Queue::edit_mut) else {
-            return false;
-        };
-        let mut field = rune::TextEdit::new(std::mem::take(&mut edit.draft.entry.text));
-        field.set_marks(
-            edit.draft
-                .entry
-                .pills
-                .iter()
-                .filter(|(r, _)| field.text.get(r.clone()).is_some_and(|s| !s.is_empty()))
-                .map(|(r, id)| rune::MarkRange::new(r.clone(), rune::Mark::Pill(id.clone())))
-                .collect(),
-        );
-        if field.text.is_char_boundary(edit.draft.caret) {
-            field.set_caret(edit.draft.caret);
-        }
-        f(&mut field);
-        edit.draft.entry = opencode_ui::prompt_history::Entry::of(&field);
-        edit.draft.caret = field.range().1.min(field.text.len());
-        true
-    }
-
     pub(crate) fn queue_edit_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         key(self, ev, tx)
     }
