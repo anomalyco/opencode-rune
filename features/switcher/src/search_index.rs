@@ -32,22 +32,26 @@ const SETTLE: f64 = 1.0;
 const IDLE: Duration = Duration::from_secs(10);
 /// Evict a closed switcher's index after this long without queries even while a window stays
 /// active (for example during long streaming turns where `App::rest` does not fire).
+///
+/// Multi-window / multi-server note: `SessionSearch` is shared per server across sibling windows
+/// (`windows::peer`), and `poll` runs on the active server's swapped-in instance. An active
+/// sibling window with a search surface open refreshes `used` on its polls; if a sibling window
+/// sits completely idle for `IDLE_POLL` while this window keeps polling closed, the index retires
+/// and the sibling rebuilds on its next poll or query (matching `Event::Rest`'s `IDLE` contract).
 const IDLE_POLL: Duration = Duration::from_secs(30);
 
 /// The sessions' and projects' cells and versions, and SessionSearch::invalidate's count.
 type Version = (u32, u64, u32, u64, u64);
 
-/// Frees a large `x` off the UI thread on native builds via Rune's shared task pool so freeing
-/// does not stall a key frame or spawn a dedicated OS thread for small/empty drops.
-fn retire<T: Send + 'static>(x: T, off_thread: bool) {
+/// Frees a retired [`Built`] index off the UI thread on native builds via Rune's shared task pool
+/// when large (`>= EAGER` rows), avoiding UI-thread stalls and dedicated OS thread spawns.
+fn retire_built(built: Box<Built>) {
     #[cfg(not(target_arch = "wasm32"))]
-    if off_thread {
-        drop(rune::task::spawn("search-free", move || drop(x)));
+    if built.is_large() {
+        drop(rune::task::spawn("search-free", move || drop(built)));
         return;
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = off_thread;
-    drop(x);
+    drop(built);
 }
 
 /// What a surface searches in.
@@ -157,6 +161,7 @@ impl Built {
         &self.id_data[start..self.id_ends[i] as usize]
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn is_large(&self) -> bool {
         self.rows.len() >= EAGER
     }
@@ -230,24 +235,36 @@ enum State {
     Settling { built: Built, due: f64, used: Instant },
 }
 
+/// How strongly the polling window needs the shared session index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    /// No search surface is open in this window.
+    Closed,
+    /// A search surface is open, below `EAGER` roots (keep warm; do not schedule a worker build).
+    Open,
+    /// A search surface is open after frame 1 with at least `EAGER` roots (build/refresh eagerly).
+    Eager,
+}
+
 enum Event {
-    /// A poll: the sessions' version now, whether a large list should eagerly build
-    /// (`wanted`), and whether any search surface is currently open (`open`).
-    Poll { version: Version, now: f64, wall: Instant, wanted: bool, open: bool },
+    /// A poll: the sessions' version now and this window's [`Demand`].
+    Poll { version: Version, now: f64, wall: Instant, demand: Demand },
     Landed { built: Built, now: f64 },
     /// A small list's query built it in place.
     BuiltHere { built: Built, now: f64, wall: Instant },
     /// A surface asked it something.
     Asked { wall: Instant },
-    /// The window rests; `wanted` as for [`Event::Poll`].
-    Rest { wall: Instant, wanted: bool },
+    /// The window rests; `open` is whether a search surface is currently open in this window.
+    Rest { wall: Instant, open: bool },
 }
 
 enum Effect {
     Build,
     WakeAt(f64),
-    /// The index went: the build out, if any, isn't wanted.
-    Cancel,
+    /// The index went: cancel any in-flight build, clear cached answers, and drop the old index.
+    Cancel(Option<Box<Built>>),
+    /// Drop a replaced index outside the state transition.
+    Retire(Box<Built>),
 }
 
 impl State {
@@ -259,17 +276,21 @@ impl State {
         }
     }
 
-    fn is_large(&self) -> bool {
-        self.built().is_some_and(Built::is_large)
+    fn into_built(self) -> Option<Box<Built>> {
+        match self {
+            State::Empty => None,
+            State::Building { shown, .. } => shown.map(Box::new),
+            State::Ready { built, .. } | State::Settling { built, .. } => Some(Box::new(built)),
+        }
     }
 
     fn step(&mut self, event: Event) -> Option<Effect> {
         match (std::mem::take(self), event) {
-            (State::Empty, Event::Poll { wanted: true, wall, .. }) => {
+            (State::Empty, Event::Poll { demand: Demand::Eager, wall, .. }) => {
                 *self = State::Building { shown: None, used: wall };
                 Some(Effect::Build)
             }
-            (State::Ready { built, at, .. }, Event::Poll { version, now, wall, wanted: true, .. }) if built.version != version => {
+            (State::Ready { built, at, .. }, Event::Poll { version, now, wall, demand: Demand::Eager }) if built.version != version => {
                 if now >= at + SETTLE {
                     *self = State::Building { shown: Some(built), used: wall };
                     Some(Effect::Build)
@@ -279,30 +300,25 @@ impl State {
                     Some(Effect::WakeAt(due))
                 }
             }
-            (State::Settling { built, due, .. }, Event::Poll { now, wall, wanted: true, .. }) if now >= due => {
+            (State::Settling { built, due, .. }, Event::Poll { now, wall, demand: Demand::Eager, .. }) if now >= due => {
                 *self = State::Building { shown: Some(built), used: wall };
                 Some(Effect::Build)
             }
-            (mut state, Event::Poll { wall, open: true, .. }) => {
+            (mut state, Event::Poll { wall, demand: Demand::Open | Demand::Eager, .. }) => {
                 if let State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. } = &mut state {
                     *used = wall;
                 }
                 *self = state;
                 None
             }
-            (old @ (State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. }), Event::Poll { wall, open: false, .. })
+            (old @ (State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. }), Event::Poll { wall, demand: Demand::Closed, .. })
                 if wall.duration_since(used) >= IDLE_POLL =>
             {
-                let large = old.is_large();
-                retire(old, large);
-                Some(Effect::Cancel)
+                Some(Effect::Cancel(old.into_built()))
             }
             (State::Building { shown, used }, Event::Landed { built, now }) => {
                 *self = State::Ready { built, at: now, used };
-                // The index it replaces is freed off the UI thread when large.
-                let large = shown.as_ref().is_some_and(Built::is_large);
-                retire(shown, large);
-                None
+                shown.map(|b| Effect::Retire(Box::new(b)))
             }
             (old, Event::BuiltHere { built, now, wall }) => {
                 let used = match &old {
@@ -310,9 +326,7 @@ impl State {
                     State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. } => *used,
                 };
                 *self = State::Ready { built, at: now, used };
-                let large = old.is_large();
-                retire(old, large);
-                None
+                old.into_built().map(Effect::Retire)
             }
             (mut state, Event::Asked { wall }) => {
                 if let State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. } = &mut state {
@@ -321,12 +335,10 @@ impl State {
                 *self = state;
                 None
             }
-            (old @ (State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. }), Event::Rest { wall, wanted: false })
+            (old @ (State::Building { used, .. } | State::Ready { used, .. } | State::Settling { used, .. }), Event::Rest { wall, open: false })
                 if wall.duration_since(used) >= IDLE =>
             {
-                let large = old.is_large();
-                retire(old, large);
-                Some(Effect::Cancel)
+                Some(Effect::Cancel(old.into_built()))
             }
             (state, _) => {
                 *self = state;
@@ -400,11 +412,14 @@ fn same_surface(a: &Scope, b: &Scope) -> bool {
 /// `App::rest`: the index goes when nothing here searches and no window asked it anything
 /// for `IDLE`; the next surface that searches builds it again.
 pub fn rest(host: &mut dyn SwitcherHost) {
-    let event = Event::Rest { wall: Instant::now(), wanted: is_wanted(host) };
+    let event = Event::Rest { wall: Instant::now(), open: is_wanted(host) };
     let ss = host.session_search_mut();
-    if let Some(Effect::Cancel) = ss.state.get_mut().step(event) {
+    if let Some(Effect::Cancel(retired)) = ss.state.get_mut().step(event) {
         ss.worker.cancel();
         clear_cached_answers(ss.last.get_mut());
+        if let Some(old) = retired {
+            retire_built(old);
+        }
     }
 }
 
@@ -447,12 +462,24 @@ fn session_snapshot(host: &dyn SwitcherHost) -> Snapshot {
             (crate::project_label(host, s), project)
         });
         let title = opencode_ui::style::single_line_title(&s.title, opencode_i18n::t!("rune.session.untitled"));
+        let Some(id_end) = id_data.len().checked_add(s.id.len()).and_then(|n| u32::try_from(n).ok()) else {
+            break;
+        };
+        let Some(text_end) = text
+            .len()
+            .checked_add(title.len())
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(label.len()))
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            break;
+        };
         text.push_str(&title);
         text.push('\0');
         text.push_str(label);
         id_data.push_str(&s.id);
-        id_ends.push(id_data.len() as u32);
-        ends.push(text.len() as u32);
+        id_ends.push(id_end);
+        ends.push(text_end);
         rows.push(Row { active_ms: host.session_active_ms(s), archived: s.archived.is_some(), automation: crate::is_automation(&s.title), project: *project });
     }
     Snapshot { version: session_version(host), text, id_data, id_ends, ends, rows, projects }
@@ -464,15 +491,23 @@ pub fn poll(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -> bool {
     let changed = landed.is_some();
     if let Some(built) = landed {
         let ss = host.session_search_mut();
-        ss.state.get_mut().step(Event::Landed { built, now });
+        let retired = ss.state.get_mut().step(Event::Landed { built, now });
         ss.last.get_mut().clear();
         ss.landed.set(ss.landed.get().wrapping_add(1));
+        if let Some(Effect::Retire(old)) = retired {
+            retire_built(old);
+        }
     }
     // After the first frame, only for lists large enough to need it, while a surface searches.
-    let open = is_wanted(host);
-    let wanted = host.view_runs() > 1 && host.sessions().len() >= EAGER && open;
+    let demand = if !is_wanted(host) {
+        Demand::Closed
+    } else if host.view_runs() > 1 && host.sessions().len() >= EAGER {
+        Demand::Eager
+    } else {
+        Demand::Open
+    };
     let version = session_version(host);
-    let effect = host.session_search_mut().state.get_mut().step(Event::Poll { version, now, wall: Instant::now(), wanted, open });
+    let effect = host.session_search_mut().state.get_mut().step(Event::Poll { version, now, wall: Instant::now(), demand });
     match effect {
         Some(Effect::Build) => {
             let snapshot = session_snapshot(host);
@@ -485,11 +520,15 @@ pub fn poll(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -> bool {
             ss.worker.request(snapshot, |s| Built::from(s, true));
         }
         Some(Effect::WakeAt(due)) => tx.wake_at(due),
-        Some(Effect::Cancel) => {
+        Some(Effect::Cancel(retired)) => {
             let ss = host.session_search_mut();
             ss.worker.cancel();
             clear_cached_answers(ss.last.get_mut());
+            if let Some(old) = retired {
+                retire_built(old);
+            }
         }
+        Some(Effect::Retire(old)) => retire_built(old),
         None => {}
     }
     changed
@@ -503,8 +542,11 @@ pub fn find_sessions(host: &dyn SwitcherHost, scope: Scope, q: &str, limit: usiz
     let stale = ss.state.borrow().built().is_none_or(|b| b.version != version);
     if stale && host.sessions().len() < EAGER {
         let built = Built::from(session_snapshot(host), false);
-        ss.state.borrow_mut().step(Event::BuiltHere { built, now: host.clock(), wall: Instant::now() });
+        let retired = ss.state.borrow_mut().step(Event::BuiltHere { built, now: host.clock(), wall: Instant::now() });
         ss.last.borrow_mut().clear();
+        if let Some(Effect::Retire(old)) = retired {
+            retire_built(old);
+        }
     }
     ss.state.borrow_mut().step(Event::Asked { wall: Instant::now() });
     if let Some((_, _, hits)) = ss.last.borrow().iter().find(|(s, query, _)| *s == scope && query == q) {

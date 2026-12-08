@@ -14,7 +14,7 @@
 //!   the new car unrolls from `delay = 0.0` behind a `14 pt` linear edge locked to the gliding
 //!   neighbour's left edge — zero gap, zero doubling, zero renames.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 
 use opencode_ui::inline::InlineSwap;
@@ -130,13 +130,9 @@ type SeenGroupsCache = crate::timeline::lru::SessionLru<(u64, usize), (), SEEN_G
 thread_local! {
     /// Group keys already painted once, so initial mount lands at rest while subsequent train cars
     /// and clauses reveal smoothly on live updates. Stored as hashed `(hash, len)` pairs in a
-    /// bounded LRU cleared on thread rest so 24/7 sessions retain zero heap strings or slack.
+    /// bounded 512-entry LRU (~24 KiB max, zero heap strings). Kept across thread rest so live
+    /// activity groups pausing past 10 s do not lose their leading-edge wipe reveal.
     static SEEN_GROUPS: RefCell<SeenGroupsCache> = RefCell::new(crate::timeline::lru::SessionLru::new());
-    static REST_REGISTERED: Cell<bool> = const { Cell::new(false) };
-}
-
-fn rest_seen_groups() {
-    SEEN_GROUPS.with_borrow_mut(|cache| *cache = crate::timeline::lru::SessionLru::new());
 }
 
 fn seen_group_key(key: &str) -> (u64, usize) {
@@ -256,16 +252,7 @@ fn render_car(p: &Pal, group_key: &str, car: &Car, trailing_dot: bool, seen_befo
 /// static `PaintKeep`-reusable text once the turn has settled.
 pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key: &str, a: &activity::Activity, live: bool) -> El {
     let animate = live && s.smooth_timeline();
-    let seen_before = animate && {
-        REST_REGISTERED.with(|done| {
-            if !done.get() {
-                done.set(true);
-                rune::register_thread_rest_hook(rest_seen_groups);
-            }
-        });
-        let sig = seen_group_key(key);
-        SEEN_GROUPS.with_borrow_mut(|cache| cache.get_or_insert_with(sig, || ()).1)
-    };
+    let seen_before = animate && SEEN_GROUPS.with_borrow_mut(|cache| cache.get_or_insert_with(seen_group_key(key), || ()).1);
 
     let mut track = row().key("track").gap(0.0).center_y();
     if animate {
