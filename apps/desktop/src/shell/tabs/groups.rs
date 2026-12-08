@@ -18,25 +18,41 @@ use crate::tabs::Tab;
 
 pub static TAB_GROUPS: Slot<TabGroupsState> = Slot::new();
 
+type CellVer = (u32, u64);
+
+#[inline]
+fn cell_ver<T>(t: &rune::Tracked<T>) -> CellVer {
+    (rune::Tracked::id(t), rune::Tracked::version(t))
+}
+
+#[inline]
+fn slot_ver<T: 'static>(s: &App, id: &'static Slot<T>) -> CellVer {
+    (s.kernel.slots.cell_id(id), s.kernel.slots.version(id))
+}
+
 /// Untracked stamp covering every source that can change `servers::registry::visible(s)` count.
+/// Swapped `Tracked` cells key on `(id, version)` so `peer::join` / `Half::swap` cannot collide.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ServerStamp {
     servers: u64,
     plugin_sources: u64,
     sidecar: u64,
-    source: u64,
+    source: CellVer,
     hidden: u64,
 }
 
 /// Untracked stamp covering every input that can create or change an auto group while `on(s)` is true.
+/// Paired with the active `ServerKey` in `GroupLayout::seen_auto` to guard `Half::swap` switches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AutoStamp {
-    tabs: u64,
-    sessions: u64,
-    projects: u64,
-    checkout: u64,
-    tab_groups: u64,
-    strip_motion: u64,
+    tabs: CellVer,
+    sessions: CellVer,
+    projects: CellVer,
+    checkout: CellVer,
+    tab_groups: CellVer,
+    strip_motion: CellVer,
+    new_worktree: CellVer,
+    project_sandboxes: u64,
     servers: ServerStamp,
 }
 
@@ -48,7 +64,7 @@ pub struct GroupLayout {
     pub tearing: Cell<bool>,
     seen_tabs_ver: Cell<Option<u64>>,
     seen_current_ver: Cell<Option<(u64, u64, u64, u64)>>,
-    seen_auto_ver: Cell<Option<AutoStamp>>,
+    seen_auto: RefCell<Option<(AutoStamp, opencode_kit::servers::ServerKey)>>,
     visible_servers: Cell<Option<(ServerStamp, usize)>>,
 }
 
@@ -106,20 +122,36 @@ fn server_stamp(s: &App) -> ServerStamp {
         servers: crate::servers::version(),
         plugin_sources: crate::plugin_host::server_sources::version(),
         sidecar: crate::servers::runtime::sidecar_stamp(),
-        source: rune::Tracked::version(&s.source),
+        source: cell_ver(&s.source),
         hidden: crate::projects::home::store_version(),
     }
 }
 
 fn auto_stamp(s: &App) -> AutoStamp {
     AutoStamp {
-        tabs: rune::Tracked::version(&s.tabs),
-        sessions: rune::Tracked::version(&s.sessions),
-        projects: rune::Tracked::version(&s.projects),
-        checkout: s.checkout.version(),
-        tab_groups: s.kernel.slots.version(&TAB_GROUPS),
-        strip_motion: s.kernel.slots.version(&crate::tabs::strip_motion::STRIP_MOTION),
+        tabs: cell_ver(&s.tabs),
+        sessions: cell_ver(&s.sessions),
+        projects: cell_ver(&s.projects),
+        checkout: cell_ver(s.checkout.tracked()),
+        tab_groups: slot_ver(s, &TAB_GROUPS),
+        strip_motion: slot_ver(s, &crate::tabs::strip_motion::STRIP_MOTION),
+        new_worktree: slot_ver(s, &crate::new_worktree::NEW_WORKTREE),
+        project_sandboxes: opencode_kit::model::project_sandboxes_version(),
         servers: server_stamp(s),
+    }
+}
+
+fn store_auto_stamp(s: &App, stamp: AutoStamp) {
+    let active = crate::servers::runtime::active(s);
+    let mut slot = s.kernel.slots.untracked(&LAYOUT).seen_auto.borrow_mut();
+    match slot.as_mut() {
+        Some((prev, prev_active)) => {
+            *prev = stamp;
+            if prev_active != active {
+                *prev_active = active.clone();
+            }
+        }
+        None => *slot = Some((stamp, active.clone())),
     }
 }
 
@@ -164,7 +196,7 @@ pub fn restore(s: &mut App) {
     let layout = s.kernel.slots.untracked(&LAYOUT);
     layout.seen_tabs_ver.set(Some(tabs_ver));
     layout.seen_current_ver.set(Some(cur_ver));
-    layout.seen_auto_ver.set(None);
+    *layout.seen_auto.borrow_mut() = None;
     layout.visible_servers.set(None);
 }
 
@@ -302,17 +334,25 @@ pub fn remember_auto(s: &mut App) -> bool {
         return false;
     }
     let stamp = auto_stamp(s);
-    if s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.get() == Some(stamp) {
+    let active = crate::servers::runtime::active(s);
+    if s.kernel
+        .slots
+        .untracked(&LAYOUT)
+        .seen_auto
+        .borrow()
+        .as_ref()
+        .is_some_and(|(seen, seen_active)| *seen == stamp && seen_active == active)
+    {
         return false;
     }
     if !has_unremembered_auto_group(s) {
-        s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.set(Some(stamp));
+        store_auto_stamp(s, stamp);
         return false;
     }
     let items = metas(s);
     let remembered = groups(s, &items).and_then(|gs| model::remember_auto_groups(&gs, &s.kernel.slots.untracked(&TAB_GROUPS).doc));
     let Some((group_order, colors)) = remembered else {
-        s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.set(Some(stamp));
+        store_auto_stamp(s, stamp);
         return false;
     };
     update(s, |d| {
@@ -320,7 +360,7 @@ pub fn remember_auto(s: &mut App) -> bool {
         d.colors = colors;
     });
     let after = auto_stamp(s);
-    s.kernel.slots.untracked(&LAYOUT).seen_auto_ver.set(Some(after));
+    store_auto_stamp(s, after);
     true
 }
 

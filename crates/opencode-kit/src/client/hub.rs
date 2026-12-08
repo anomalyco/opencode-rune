@@ -13,8 +13,9 @@ use super::worker::{read_events, spawn_workers};
 use super::{Incoming, Request, Server, Write};
 
 /// The shared event stream of one server. Its stream thread runs until it drops and the stream
-/// next speaks (the server's heartbeat comes every 15 s), fanning out directly on delivery with
-/// no intermediate fan-out thread.
+/// next emits a message (SSE heartbeats are filtered before sending; stream errors and reconnects
+/// also deliver through the channel), fanning out directly on delivery with no intermediate
+/// fan-out thread.
 pub struct EventHub {
     base: String,
     fan: Arc<Mutex<Fan>>,
@@ -281,71 +282,63 @@ fn stamp_heard(m: &mut Incoming, heard: u64) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn try_coalesce(prev: &mut Incoming, next: &Incoming) -> bool {
-    // Collapse consecutive identical `StreamDown` entries that accumulated while `worker.rs`
-    // skipped `wake()` on repeated identical reconnect failures.
-    if let (Incoming::StreamDown(a), Incoming::StreamDown(b)) = (&*prev, next) {
-        return a == b;
-    }
-    try_coalesce_delta(prev, next)
-}
-
-/// Non-blocking fan-out of one message across `subs`, moving ownership into the last subscriber.
+/// Non-blocking fan-out of one message across `subs`, moving ownership into the last subscriber
+/// that wants `m` (so filtered tail subscribers like `express` do not force the main subscriber to clone).
 fn deliver_one(subs: &mut Vec<Sub>, m: Incoming) -> (Wakes, Vec<Sub>) {
+    let Some(mut last_want) = subs.iter().rposition(|s| s.wants(&m)) else {
+        return (Wakes::None, Vec::new());
+    };
     let mut wakes = Wakes::None;
     let mut dead = Vec::new();
     let mut i = 0;
-    while i + 1 < subs.len() {
+    while i < last_want {
         match subs[i].send_one_cloned(&m) {
             SendOutcome::Sent => {
                 wakes.push(subs[i].wake.clone());
                 i += 1;
             }
             SendOutcome::Quiet => i += 1,
-            SendOutcome::Closed => dead.push(subs.remove(i)),
-        }
-    }
-    if let Some(last) = subs.last() {
-        match last.send_one_owned(m) {
-            SendOutcome::Sent => wakes.push(last.wake.clone()),
-            SendOutcome::Quiet => {}
             SendOutcome::Closed => {
-                if let Some(sub) = subs.pop() {
-                    dead.push(sub);
-                }
+                dead.push(subs.remove(i));
+                last_want -= 1;
             }
         }
+    }
+    match subs[last_want].send_one_owned(m) {
+        SendOutcome::Sent => wakes.push(subs[last_want].wake.clone()),
+        SendOutcome::Quiet => {}
+        SendOutcome::Closed => dead.push(subs.remove(last_want)),
     }
     (wakes, dead)
 }
 
-/// Non-blocking fan-out of a batch across `subs`, moving ownership into the last subscriber.
+/// Non-blocking fan-out of a batch across `subs`, moving ownership into the last subscriber that
+/// matches at least one message in `batch`.
 #[cfg(not(target_arch = "wasm32"))]
 fn deliver_batch(subs: &mut Vec<Sub>, batch: Vec<Incoming>) -> (Wakes, Vec<Sub>) {
+    let Some(mut last_want) = subs.iter().rposition(|s| batch.iter().any(|m| s.wants(m))) else {
+        return (Wakes::None, Vec::new());
+    };
     let mut wakes = Wakes::None;
     let mut dead = Vec::new();
     let mut i = 0;
-    while i + 1 < subs.len() {
+    while i < last_want {
         match subs[i].send_cloned(&batch) {
             SendOutcome::Sent => {
                 wakes.push(subs[i].wake.clone());
                 i += 1;
             }
             SendOutcome::Quiet => i += 1,
-            SendOutcome::Closed => dead.push(subs.remove(i)),
-        }
-    }
-    if let Some(last) = subs.last() {
-        match last.send_owned(batch) {
-            SendOutcome::Sent => wakes.push(last.wake.clone()),
-            SendOutcome::Quiet => {}
             SendOutcome::Closed => {
-                if let Some(sub) = subs.pop() {
-                    dead.push(sub);
-                }
+                dead.push(subs.remove(i));
+                last_want -= 1;
             }
         }
+    }
+    match subs[last_want].send_owned(batch) {
+        SendOutcome::Sent => wakes.push(subs[last_want].wake.clone()),
+        SendOutcome::Quiet => {}
+        SendOutcome::Closed => dead.push(subs.remove(last_want)),
     }
     (wakes, dead)
 }
@@ -372,7 +365,7 @@ fn flush_inbox(subs: &mut Vec<Sub>, inbox: &Receiver<Incoming>) -> (Wakes, Vec<S
             batch.push(first);
             for mut m in std::iter::once(second).chain(inbox.try_iter()) {
                 if let Some(prev) = batch.last_mut()
-                    && try_coalesce(prev, &m)
+                    && try_coalesce_delta(prev, &m)
                 {
                     continue;
                 }

@@ -244,6 +244,7 @@ pub(super) fn run_worker(server: Server, options: ClientMcpOptions, calls: Sende
         if added.is_err() {
             send_normal_close(&mut ws);
             drop(ws);
+            drop(wake);
             if !wait_backoff(&shared, delay, false, &waker, &mut idle) {
                 return;
             }
@@ -274,11 +275,13 @@ pub(super) fn run_worker(server: Server, options: ClientMcpOptions, calls: Sende
             return;
         }
 
-        // Release WebSocket/TLS buffers before backoff so idle heap collection can reclaim them.
+        // Release WebSocket/TLS buffers before backoff and mark the heap dirty so idle heap
+        // collection reclaims them if the backoff outlasts the grace/cooldown window.
         drop(ws);
         drop(out);
         drop(out_rx);
         drop(wake);
+        let _ = step_mcp_idle(&mut idle, McpIdleEvent::Worked);
         if !wait_backoff(&shared, delay, false, &waker, &mut idle) {
             return;
         }
