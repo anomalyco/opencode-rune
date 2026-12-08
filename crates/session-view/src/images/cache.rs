@@ -354,13 +354,6 @@ pub struct Media {
 }
 
 impl Media {
-    /// Whether a server fetch callback is wired so evicted `media:` refs can be refetched.
-    /// Offline fixtures injected via `fixture_media` leave the fetcher `Unset` and must not
-    /// have their encoded bytes dropped at rest.
-    pub(super) fn can_refetch(&self) -> bool {
-        !matches!(*self.fetcher.borrow(), FetcherState::Unset)
-    }
-
     pub(super) fn set_fetch(&mut self, fetch: Fetch) {
         let mut f = self.fetcher.borrow_mut();
         *f = step_fetcher(std::mem::take(&mut *f), FetcherEvent::SetFetch(fetch));
@@ -430,9 +423,11 @@ impl Media {
     /// Drops fetched-but-unconsumed `Fetched::Ready` bytes that never entered `refs` (for example
     /// when a row scrolled away or a tab switched before the HTTP fetch completed), bounds stale
     /// `Fetched::Failed` entries to `MAX_META_ENTRIES`, and shrinks excess bucket capacity.
-    pub(super) fn prune_orphaned_ready(&self, refs: &HashMap<String, RefSlot>) {
+    pub(super) fn prune_orphaned_ready(&self, refs: &HashMap<String, RefSlot>, pin: Option<&str>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.retain(|hash, v| !matches!(v, Fetched::Ready(_)) || refs.contains_key(hash));
+        state.retain(|hash, v| {
+            !matches!(v, Fetched::Ready(_)) || pin == Some(hash.as_str()) || refs.contains_key(hash)
+        });
         let failed = state.values().filter(|v| matches!(v, Fetched::Failed(_))).count();
         if failed > MAX_META_ENTRIES {
             state.retain(|_, v| !matches!(v, Fetched::Failed(_)));

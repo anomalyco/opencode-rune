@@ -324,34 +324,36 @@ impl MediaStore {
         inline.into_iter().chain(refs).collect()
     }
 
+    fn viewing_pins(&self) -> (Option<&str>, Option<(Option<&str>, &str)>) {
+        match self.viewing.as_ref().map(|v| &v.dragged) {
+            Some(Dragged::File(f)) => (f.media.as_deref(), None),
+            Some(Dragged::Markdown { directory, src }) => (None, Some((directory.as_deref(), src.as_str()))),
+            None => (None, None),
+        }
+    }
+
     /// Enforces active-session LRU budgets (or parked warm floor for parked background servers).
     pub fn trim_active(&self) {
-        if self.slot.residency.get() == Residency::Parked {
-            self.trim_parked();
-            return;
-        }
+        if self.slot.residency.get() == Residency::Parked { self.trim_parked(); return; }
+        let (ref_pin, md_pin) = self.viewing_pins();
         prune_orphan_inline(&mut self.slot.images.borrow_mut(), &self.slot.refs.borrow(), &self.media.state);
-        self.evict_pixels(PIXEL_BUDGET, cache::Pin::None);
-        self.evict_ref_bytes(REF_BYTES_BUDGET, None, true);
-        self.media.prune_orphaned_ready(&self.slot.refs.borrow());
-        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, PeerScope::ParkedThenActive);
+        self.evict_pixels(PIXEL_BUDGET, ref_pin.map_or(cache::Pin::None, cache::Pin::Ref));
+        self.evict_ref_bytes(REF_BYTES_BUDGET, ref_pin, true);
+        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), ref_pin);
+        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, md_pin, PeerScope::ParkedThenActive);
         self.slot.shrink_tables(16);
     }
 
     /// Trims decoded pixels + offscreen refetchable encoded bytes down to rest budgets (keeping
-    /// recent-frame tiles, inline/`data:` attachments, offline fixtures, and open lightbox pinned).
+    /// recent-frame tiles, mounted memoized rows, inline/`data:`, offline fixtures, and open lightbox pinned).
     pub fn rest(&self) {
         if self.slot.residency.get() == Residency::Parked { self.rest_pixels(); return; }
-        let (ref_pin, md_pin) = match self.viewing.as_ref().map(|v| &v.dragged) {
-            Some(Dragged::File(f)) => (f.media.as_deref(), None),
-            Some(Dragged::Markdown { directory, src }) => (None, Some((directory.as_deref(), src.as_str()))),
-            None => (None, None),
-        };
+        let (ref_pin, md_pin) = self.viewing_pins();
         prune_orphan_inline(&mut self.slot.images.borrow_mut(), &self.slot.refs.borrow(), &self.media.state);
         // Rest ceilings apply only to `self` and `Parked` peers — never trim an `Active` peer.
         self.slot.evict_local_and_global_pixels(REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, ref_pin.map_or(cache::Pin::None, cache::Pin::Ref), PeerScope::ParkedOnly);
-        if self.media.can_refetch() { self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, true); }
-        self.media.prune_orphaned_ready(&self.slot.refs.borrow());
+        self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, true);
+        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), ref_pin);
         self.markdown.trim_rest(md_pin);
         self.slot.shrink_tables(0);
     }
@@ -375,8 +377,8 @@ impl MediaStore {
             }
         }
         drop((state, refs));
-        if self.media.can_refetch() { self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, None, false); }
-        self.media.prune_orphaned_ready(&self.slot.refs.borrow());
+        self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, None, false);
+        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), None);
         self.markdown.rest();
         self.slot.shrink_tables(0);
     }
@@ -427,6 +429,7 @@ impl MediaStore {
     /// Where `media:` refs' bytes come from.
     pub fn set_fetch(&mut self, fetch: Fetch) {
         self.media.set_fetch(fetch);
+        self.slot.can_refetch.set(true);
     }
 
     /// Decoded thumbnail handle for `a` at default gallery scale (`THUMB_MAX_PT`).
@@ -634,7 +637,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
                 return el().w_full().child(img.key(viewer::HELD).opacity(0.0));
             }
             let name = if f.alt.is_empty() { opencode_i18n::t!("ui.imagePreview.alt").to_owned() } else { f.alt.to_owned() };
-            let fallback = f.image.clone();
+            let (fallback, retain) = (f.image.clone(), m.store.retain_pin(dir.as_deref(), &src));
             let dragged = Dragged::Markdown { directory: dir.clone(), src: src.clone() };
             let img = menu::on_image::<S>(draggable::<S>(img, dragged.clone()), dragged.clone(), m.message.as_deref());
             el().w_full().child(
@@ -647,6 +650,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
                     .focus_default(&pal)
                     .cursor(rune::Cursor::ZoomIn)
                     .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                        let _ = &retain;
                         let strip = viewer::reply_strip(s, &id);
                         let md = &s.media_store().markdown;
                         let load = md.full_load(dir.as_deref(), &src);
