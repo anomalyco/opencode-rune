@@ -48,7 +48,11 @@ pub fn unwatch(host: &mut dyn FilesHost, sid: &str, path: &str) {
 
 /// `sid`'s open files were dropped (its session closed): their watches stop.
 pub fn forget_session(host: &mut dyn FilesHost, sid: &str) {
-    host.files_mut().forget_video_auth_session(sid);
+    {
+        let pane = host.files_mut();
+        pane.forget_video_auth_session(sid);
+        pane.prune_dead_shared_dirs();
+    }
     let held: Vec<(String, String)> = host
         .files()
         .watches
@@ -257,6 +261,16 @@ pub fn reload(host: &mut dyn FilesHost, sid: &str, path: &str) {
             .mounted_image_pins
             .iter()
             .any(|(s, p)| s == sid && p == path);
+    if !is_shown
+        && host
+            .files()
+            .sessions
+            .get(sid)
+            .is_some_and(|ws| ws.evicted_docs.contains(path))
+        && !host.files().reads.running(sid, path)
+    {
+        return;
+    }
     if !is_shown && crate::image::is_image(path) {
         let pane_ro = host.files();
         if let Some(ws) = pane_ro.sessions.get(sid) {

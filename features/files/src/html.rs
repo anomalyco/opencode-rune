@@ -109,6 +109,39 @@ impl Page {
         }
         Some(Arc::new(Page { runs, items, slab }))
     }
+
+    /// Approximate heap bytes owned by this parsed HTML preview and its Find slab.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let runs_bytes: usize = self
+            .runs
+            .iter()
+            .map(|r| {
+                r.words.capacity()
+                    + r.marks.capacity() * std::mem::size_of::<SpanMark>()
+                    + r.words.len()
+                    + std::mem::size_of::<usize>()
+            })
+            .sum();
+        let items_bytes: usize = self
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Table { col_weights, rows, .. } => {
+                    col_weights.capacity() * std::mem::size_of::<f32>()
+                        + rows.capacity() * std::mem::size_of::<TableRow>()
+                        + rows
+                            .iter()
+                            .map(|r| r.cells.capacity() * std::mem::size_of::<TableCell>())
+                            .sum::<usize>()
+                }
+                Item::Run(_) | Item::Rule { .. } => 0,
+            })
+            .sum();
+        self.runs.capacity() * std::mem::size_of::<Run>()
+            + self.items.capacity() * std::mem::size_of::<Item>()
+            + runs_bytes
+            + items_bytes
+    }
 }
 
 fn scope(sid: &str, path: &str) -> String {

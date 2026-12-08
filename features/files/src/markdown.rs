@@ -197,6 +197,7 @@ pub fn shows_rendered(ws: &SessionFiles, path: &str) -> bool {
         || svg
         || ws.html.contains_key(path)
         || ws.tables.contains_key(path)
+        || ws.evicted_previews.contains_key(path)
         || ws.diagram.current(d).is_some())
     {
         return false;
@@ -399,8 +400,11 @@ pub fn toggle_rendered(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut
         .or_default()
         .mode
         .step(PreviewModeEvent::Toggle { currently_preview });
-    if next && let Some(d) = ws.docs.get_mut(path) {
-        d.set_selection(None);
+    if next {
+        ws.restore_evicted_preview(path);
+        if let Some(d) = ws.docs.get_mut(path) {
+            d.set_selection(None);
+        }
     }
     if super::image::is_svg(path) {
         if next {
