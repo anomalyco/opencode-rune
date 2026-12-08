@@ -11,7 +11,7 @@ use crate::App;
 use crate::stories::{Trigger, replay, sid};
 
 const VARIANTS: &[(&str, usize)] = &[
-    ("Outer Ring + Layer Header · Ledger (4×6)", 0),
+    ("No Outer Stroke · Ledger (4×6)", 0),
     ("Old Tray · Ledger (4×6)", 1),
     ("Flat #2567 · Ledger (4×6)", 2),
     ("Hug narrow (2×4)", 3),
@@ -25,7 +25,7 @@ const KEYS: &[Trigger] = &[
     replay(open),
     Trigger {
         key: '1',
-        label: "Outer Ring + Header (v2)",
+        label: "No Outer Stroke (v2)",
         run: |_, _| readability::set_table_look(TableLook::ConsoleV2),
     },
     Trigger {

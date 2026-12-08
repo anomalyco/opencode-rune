@@ -10,9 +10,9 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TableLook {
-    /// Single `0.5 pt` `border-base` outer ring with a distinct `layer_01` header band (dark) /
-    /// `layer_02` (light), flush edge-to-edge row dividers, `WidestFirst` shrink, right-aligned
-    /// numeric columns, NBSP units/short headers, and 56 pt scroll fade.
+    /// No-outer-stroke Console tray: 3 pt `layer_01` bezel with fill-defined outer edge,
+    /// concentric inner `bg_base` body card (one crisp 0.5 pt inner ring), `WidestFirst` shrink,
+    /// narrow-table hugging, right-aligned numeric columns, NBSP units/short headers, and 56 pt fade.
     #[default]
     ConsoleV2 = 0,
     /// Official Electron Console data-table preset (`table_card`: 2 pt tray + both strokes).
