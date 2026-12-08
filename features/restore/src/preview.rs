@@ -84,7 +84,7 @@ pub(crate) fn take_boot_preview(host: &mut dyn RestoreHost, server: &ServerKey, 
         return false;
     }
     rune::marks::mark("state.preview");
-    host.insert_transcript(id.to_owned(), Transcript { session: id.to_owned(), messages });
+    host.insert_transcript(id.to_owned(), Transcript::new(id.to_owned(), messages));
     let msg_stamp = host.transcript(id).map(|t| stamp(&t.messages, host.transcript_version(id))).unwrap_or_default();
     host.restore_mut().previews.0.insert(id.to_owned(), (msg_stamp, None));
     true

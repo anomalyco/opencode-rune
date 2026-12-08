@@ -64,7 +64,9 @@ impl MessageNavHost for App {
     }
 
     fn all_pages_loaded(&self, session: &str) -> bool {
-        self.pages.first_read_done(session) && !self.pages.more_above(session)
+        self.pages.first_read_done(session)
+            && !self.pages.more_above(session)
+            && !self.transcripts.get(session).is_some_and(Transcript::has_cold)
     }
 
     fn read_toward_place(&mut self, session: &str, tx: &mut Tx) {
@@ -121,6 +123,9 @@ impl App {
     }
 
     pub fn open_jump_dialog(&mut self, tx: &mut Tx) -> bool {
+        if let Some(id) = self.displayed_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         jump::open(self, tx)
     }
 

@@ -648,7 +648,11 @@ impl App {
             && let Some(info) = self.sessions.iter_mut().find(|i| i.id == sid)
             && info.revert != next
         {
+            let boundary = next.clone();
             info.revert = next;
+            if let Some(b) = boundary.as_deref() {
+                self.unpack_cold_for_revert(sid, b);
+            }
             crate::windows::peer::touch(self);
             changed = true;
         }

@@ -86,7 +86,9 @@ impl FindHost for App {
     }
 
     fn has_unloaded_older_messages(&self, session: &str) -> bool {
-        !self.pages.first_read_done(session) || self.pages.more_above(session)
+        !self.pages.first_read_done(session)
+            || self.pages.more_above(session)
+            || self.transcripts.get(session).is_some_and(Transcript::has_cold)
     }
 
     fn read_older_messages(&mut self, session: &str, tx: &mut Tx) {
@@ -120,10 +122,16 @@ impl App {
     }
 
     pub fn open_find(&mut self, tx: &mut Tx) {
+        if let Some(id) = self.active_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         open(self, tx);
     }
 
     pub fn open_find_at(&mut self, query: &str, message: &str, tx: &mut Tx) {
+        if let Some(id) = self.active_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         open_at(self, query, message, tx);
     }
 

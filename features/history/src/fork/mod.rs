@@ -341,7 +341,7 @@ fn create_fixture_fork(host: &mut dyn ForkHost, session: &str, before_message: O
         })
         .unwrap_or_default();
     host.upsert_session_front(info);
-    host.insert_transcript(forked_id.clone(), Transcript { session: forked_id.clone(), messages: copied });
+    host.insert_transcript(forked_id.clone(), Transcript::new(forked_id.clone(), copied));
     forked_id
 }
 
