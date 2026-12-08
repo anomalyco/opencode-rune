@@ -112,6 +112,9 @@ pub fn apply_args(app: &mut App) {
     if let Some(name) = value("--text-renderer") {
         app.settings.text_renderer = crate::text_rendering::TextRenderer::parse(Some(name));
     }
+    if let Some(name) = value("--table-look") {
+        opencode_ui::readability::set_table_look(opencode_ui::readability::TableLook::parse(name));
+    }
     apply_font_args(&mut app.settings);
 }
 

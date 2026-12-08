@@ -309,7 +309,8 @@ pub fn markdown_styled_wrap<S: TimelineHost, H: rune_kit::markdown::HighlightIte
     let full = std::rc::Rc::new(style.clone());
     let pal = *p;
     let rewritten = S::rewrite_markdown(src);
-    let md_src = rewritten.as_deref().unwrap_or(src);
+    let table_src = crate::table_fmt::enhance_tables(rewritten.as_deref().unwrap_or(src));
+    let md_src = table_src.as_ref();
     let has_session_refs = !chips.is_empty() || md_src.contains("session-raw:");
     let tips = chips.to_vec();
     let code_click = code_links.clone();
