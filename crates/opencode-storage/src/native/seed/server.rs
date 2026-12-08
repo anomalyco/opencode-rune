@@ -20,27 +20,38 @@ const MAX_FREE_LIMIT_AHEAD_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 const VALID_GROUP_COLORS: &[&str] = &["blue", "green", "orange", "purple", "pink", "cyan", "gray"];
 
-/// Strips embedded `user:pass@` userinfo, `?query` tokens, and `#fragment` from an `http://`
-/// or `https://` server URL. Rejects non-HTTP(S) schemes, control/whitespace chars, and empty hosts.
+/// Parses and normalizes an `http://` or `https://` server URL using WHATWG `url::Url`
+/// (matching Chromium/Electron), rejecting backslashes (which browsers treat as path separators),
+/// control/whitespace chars, empty hosts, and stripping userinfo, `?query`, and `#fragment`.
 pub(super) fn strip_url_userinfo(raw: &str) -> Option<String> {
+    parse_clean_http_url(raw).map(|(s, _)| s)
+}
+
+/// Returns `(cleaned_url, same_origin)` where `same_origin` confirms the cleaned URL matches the
+/// parsed source origin verbatim (and carried no embedded userinfo) before attaching a password.
+fn parse_clean_http_url(raw: &str) -> Option<(String, bool)> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let (scheme, rest) = trimmed.split_once("://")?;
-    let scheme_lower = scheme.to_ascii_lowercase();
-    if !matches!(scheme_lower.as_str(), "http" | "https") {
+    let orig = url::Url::parse(trimmed).ok()?;
+    if !matches!(orig.scheme(), "http" | "https") || orig.host_str().is_none_or(str::is_empty) {
         return None;
     }
-    // Drop any query string or fragment so embedded auth tokens can never survive the scrub.
-    let no_qf = rest.split(['?', '#']).next().unwrap_or(rest);
-    let split_at = no_qf.find('/').unwrap_or(no_qf.len());
-    let (authority, path) = no_qf.split_at(split_at);
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.is_empty() {
-        return None;
+    let orig_origin = orig.origin().ascii_serialization();
+    let mut clean = orig.clone();
+    clean.set_username("").ok()?;
+    clean.set_password(None).ok()?;
+    clean.set_query(None);
+    clean.set_fragment(None);
+    let same_origin = clean.origin().ascii_serialization() == orig_origin
+        && orig.username().is_empty()
+        && orig.password().is_none();
+    let mut out = clean.to_string();
+    if clean.path() == "/" && !trimmed.ends_with('/') {
+        out.pop();
     }
-    Some(format!("{scheme_lower}://{host_port}{path}"))
+    Some((out, same_origin))
 }
 
 /// Sanitizes any server key or scope reference (`"sidecar"`, `"local"`, plugin id, or HTTP(S) URL).
@@ -156,14 +167,16 @@ pub(super) fn scrub_server_json(raw: &str) -> Option<(String, HashSet<String>)> 
                     let raw_url = src.get("url").and_then(Value::as_str);
                     let username = src.get("username").and_then(Value::as_str).filter(|s| !s.is_empty());
                     let password = src.get("password").and_then(Value::as_str).filter(|s| !s.is_empty());
-                    let Some(url) = raw_url.and_then(strip_url_userinfo) else { continue };
+                    let Some((url, same_origin)) = raw_url.and_then(parse_clean_http_url) else { continue };
                     imported_urls.insert(url.trim_end_matches('/').to_owned());
                     let mut clean_http = Map::new();
                     clean_http.insert("url".into(), json!(url));
                     if let Some(user) = username {
                         clean_http.insert("username".into(), json!(user));
                     }
-                    if let Some(pwd) = password {
+                    if same_origin
+                        && let Some(pwd) = password
+                    {
                         clean_http.insert("password".into(), json!(pwd));
                     }
                     let mut clean = Map::new();

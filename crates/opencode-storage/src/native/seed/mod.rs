@@ -43,7 +43,7 @@ mod settings;
 mod snapshot;
 mod workspace;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use opencode_servers::tabs::Tab;
@@ -59,8 +59,8 @@ use self::drafts::{
 use self::legacy::{LegacyStores, OfficialState};
 use self::leveldb::read_renderer_storage;
 use self::panels::{
-    build_window_side_json, resolve_last_active_url, sanitize_tabs_auto_groups,
-    sanitize_tabs_groups, slim_layout,
+    build_window_side_json, canonicalize_tab_server, remap_tab_key_object, remap_tabs_recent,
+    resolve_last_active_url, sanitize_tabs_auto_groups, sanitize_tabs_groups, slim_layout,
 };
 use self::server::{collect_global_rows, strip_url_userinfo};
 use self::settings::extract_settings;
@@ -376,13 +376,20 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
 
         let mut surviving_tabs: Vec<Tab> = Vec::new();
         let mut dropped_tab_keys: HashSet<String> = HashSet::new();
+        let mut key_renames: HashMap<String, String> = HashMap::new();
+        let mut tabs_mutated = false;
         let mut final_tabs_raw = tabs_raw;
         if let Some(ref mut raw) = final_tabs_raw
             && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw)
         {
             let mut kept_raw = Vec::with_capacity(arr.len());
             let mut win_dropped = 0usize;
-            for raw_tab in arr {
+            for mut raw_tab in arr {
+                let raw_orig_tk = Tab::from_json(&raw_tab).map(|t| t.key().encode());
+                if let Some((old_tk, new_tk)) = canonicalize_tab_server(&mut raw_tab) {
+                    key_renames.insert(old_tk, new_tk);
+                    tabs_mutated = true;
+                }
                 let Some(tab) = Tab::from_json(&raw_tab) else {
                     kept_raw.push(raw_tab);
                     continue;
@@ -433,9 +440,10 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
                     }
                     Tab::Session(sess) => {
                         let tk = tab.key().encode();
+                        let lookup_tk = raw_orig_tk.as_deref().unwrap_or(&tk);
                         let dir_opt = tabs_info_map
                             .as_ref()
-                            .and_then(|m| m.get(&tk))
+                            .and_then(|m| m.get(lookup_tk).or_else(|| m.get(&tk)))
                             .and_then(|i| i.get("directory"))
                             .and_then(Value::as_str)
                             .filter(|d| !d.is_empty())
@@ -482,7 +490,7 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
                     }
                 }
             }
-            if win_dropped > 0 {
+            if win_dropped > 0 || tabs_mutated {
                 *raw = Value::Array(kept_raw).to_string();
                 dropped_drafts += win_dropped;
             }
@@ -492,19 +500,21 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
         if let Some(v) = final_tabs_raw {
             push_budgeted(&mut window_rows, &mut window_budget, MAX_WINDOW_VALUE_BYTES, ns.clone(), "tabs".into(), v, &mut notes);
         }
-        if let Some(v) = tabs_recent_raw.as_ref() {
+        let remapped_recent = tabs_recent_raw.as_deref().map(|r| remap_tabs_recent(r, &key_renames));
+        if let Some(v) = remapped_recent.as_ref() {
             push_budgeted(&mut window_rows, &mut window_budget, MAX_WINDOW_VALUE_BYTES, ns.clone(), "tabs.recent".into(), v.clone(), &mut notes);
         }
         if let Some(url_json) = resolve_last_active_url(
             renderer.window_routes.get(wid).map(String::as_str),
             stored_url_raw.as_deref(),
-            tabs_recent_raw.as_deref(),
+            remapped_recent.as_deref(),
             &surviving_tabs,
         ) {
             push_budgeted(&mut window_rows, &mut window_budget, 4096, ns.clone(), "lastActiveUrl".into(), url_json, &mut notes);
         }
-        if let Some(v) = tabs_info_raw {
-            push_budgeted(&mut window_rows, &mut window_budget, MAX_WINDOW_VALUE_BYTES, ns.clone(), "tabs.info".into(), v, &mut notes);
+        let remapped_info = tabs_info_raw.as_deref().map(|r| remap_tab_key_object(r, &key_renames));
+        if let Some(v) = remapped_info.as_ref() {
+            push_budgeted(&mut window_rows, &mut window_budget, MAX_WINDOW_VALUE_BYTES, ns.clone(), "tabs.info".into(), v.clone(), &mut notes);
         }
         // Pass B (deferred until every window's critical rows are budgeted): groups, panes, closed tabs.
         if let Some(raw) = tabs_groups_raw
@@ -517,7 +527,8 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
         {
             optional_window_rows.push((ns.clone(), "tabs.autoGroups".into(), clean));
         }
-        let panes_val = tabs_panes_raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let panes_remapped = tabs_panes_raw.as_deref().map(|r| remap_tab_key_object(r, &key_renames));
+        let panes_val = panes_remapped.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
         let shared_val = tabs_panes_shared_raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
         if let Some(side_json) = build_window_side_json(
             &surviving_tabs,

@@ -91,7 +91,14 @@ fn copy_file_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<bool, Stri
         return Err(format!("{}: exceeds {} B cap ({} B)", src.display(), max_bytes, meta.len()));
     }
     let mut reader = File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?.take(max_bytes + 1);
-    let mut writer = File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut writer = opts.open(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     // 1 MiB a read: `io::copy` moves 8 KiB at a time here (a `Take` has no fast path), 16,000
     // reads and as many writes for a 128 MB database.
     let mut chunk = vec![0u8; 1 << 20];
@@ -351,6 +358,11 @@ fn open_copy(official_dir: &Path, scratch_parent: &Path) -> Result<Snapshot, Sna
         if let Err(e) = fs::create_dir_all(&dir) {
             last_err = format!("create scratch dir: {e}");
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            drop(fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)));
         }
         let dst_db = dir.join("drafts.sqlite");
         let dst_wal = dir.join("drafts.sqlite-wal");

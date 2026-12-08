@@ -402,6 +402,60 @@ pub(super) fn sanitize_tabs_groups(raw: &str, dropped_tab_keys: &HashSet<String>
     )
 }
 
+/// Canonicalizes a `Tab` JSON object's `server` field through `scrub_server_key` so window
+/// tabs, `tabs.info`, `tabs.recent`, and `settings.v3` auto-approve scopes share one identity.
+/// Returns `Some((old_key, new_key))` when a session tab's encoded `TabKey` changed.
+pub(super) fn canonicalize_tab_server(raw_tab: &mut Value) -> Option<(String, String)> {
+    let obj = raw_tab.as_object_mut()?;
+    let old_srv = obj.get("server")?.as_str()?.to_owned();
+    let new_srv = scrub_server_key(&old_srv)?;
+    if new_srv == old_srv {
+        return None;
+    }
+    let old_tk = Tab::from_json(&Value::Object(obj.clone())).map(|t| t.key().encode());
+    obj.insert("server".into(), json!(new_srv));
+    let new_tk = Tab::from_json(&Value::Object(obj.clone())).map(|t| t.key().encode());
+    old_tk.zip(new_tk).filter(|(a, b)| a != b)
+}
+
+/// Applies `key_renames` (`old_encoded_tab_key -> new_encoded_tab_key`) across a JSON object map
+/// (`tabs.info`, `tabs.panes`, `tabs.groups.manualAssignments`).
+pub(super) fn remap_tab_key_object(raw: &str, renames: &HashMap<String, String>) -> String {
+    if renames.is_empty() {
+        return raw.to_owned();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    let mut out = Map::with_capacity(map.len());
+    for (k, v) in map {
+        let nk = renames.get(&k).cloned().unwrap_or(k);
+        out.entry(nk).or_insert(v);
+    }
+    Value::Object(out).to_string()
+}
+
+/// Applies `key_renames` and `scrub_server_key` to `tabs.recent`.
+pub(super) fn remap_tabs_recent(raw: &str, renames: &HashMap<String, String>) -> String {
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    let mut changed = false;
+    if let Some(k) = map.get("key").and_then(Value::as_str).and_then(|k| renames.get(k)).cloned() {
+        map.insert("key".into(), json!(k));
+        changed = true;
+    }
+    if let Some(target) = map.get_mut("target").and_then(Value::as_object_mut)
+        && let Some(srv) = target.get("server").and_then(Value::as_str)
+        && let Some(clean) = scrub_server_key(srv)
+        && clean != srv
+    {
+        target.insert("server".into(), json!(clean));
+        changed = true;
+    }
+    if changed { Value::Object(map).to_string() } else { raw.to_owned() }
+}
+
 /// Validates Electron's `opencode.window.<id>.dat / tabs.autoGroups`.
 pub(super) fn sanitize_tabs_auto_groups(raw: &str) -> Option<String> {
     let v = serde_json::from_str::<Value>(raw).ok()?;

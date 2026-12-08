@@ -520,7 +520,10 @@ impl Settings {
                 self.project_auto_accept.remove(&scoped);
             }
         }
-        if scope == "local" {
+        // Only remove a legacy bare `true` grant; preserve a legacy bare `false` denial so
+        // editing local overrides never silently unlocks auto-approve on a remote server.
+        // Scoped `"local\0<id>"` shadows the bare key on local reads.
+        if scope == "local" && self.project_auto_accept.get(project_id) == Some(&true) {
             self.project_auto_accept.remove(project_id);
         }
     }

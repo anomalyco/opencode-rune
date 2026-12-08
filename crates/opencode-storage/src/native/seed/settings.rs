@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use super::legacy::OfficialState;
 use super::leveldb::RendererStorage;
 use super::plugins::read_renderer_plugin;
+use super::server::scrub_server_key;
 
 const MAX_SETTINGS_V3_BYTES: usize = 512 * 1024;
 const MAX_LANGUAGE_BYTES: usize = 256;
@@ -97,6 +98,7 @@ pub(super) fn extract_settings(
         Some(mut map) => {
             migrate_keybinds(&mut map);
             migrate_legacy_timeline_detail(&mut map);
+            normalize_scoped_project_maps(&mut map);
             if let Some(wrap) = plugin_mobile_diff_wrap {
                 let general = map
                     .entry("general".to_owned())
@@ -234,6 +236,44 @@ fn is_valid_locale(s: &str) -> bool {
 
 fn is_valid_bcp47_tag(s: &str) -> bool {
     !s.is_empty() && s.len() <= 35 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Normalizes `<scope>\0<projectID>` keys in `permissions.autoApproveProjects` and
+/// `workspaces.lastUsed` through `scrub_server_key` so URL canonicalization cannot orphan an
+/// explicit per-project denial. On collision in `autoApproveProjects`, `false` (deny) ALWAYS wins.
+fn normalize_scoped_project_maps(v3: &mut Map<String, Value>) {
+    let norm_key = |raw: &str| -> Option<String> {
+        let Some((scope, project_id)) = raw.split_once('\0') else {
+            return (!raw.is_empty()).then(|| raw.to_owned());
+        };
+        if project_id.is_empty() || project_id.contains('\0') {
+            return None;
+        }
+        Some(format!("{}\0{project_id}", scrub_server_key(scope)?))
+    };
+    if let Some(perms) = v3.get_mut("permissions").and_then(Value::as_object_mut)
+        && let Some(raw_map) = perms.get("autoApproveProjects").and_then(Value::as_object)
+    {
+        let mut clean = Map::new();
+        for (k, v) in raw_map {
+            let Some(b) = v.as_bool() else { continue };
+            let Some(nk) = norm_key(k) else { continue };
+            let merged = clean.get(&nk).and_then(Value::as_bool).map_or(b, |prev| prev && b);
+            clean.insert(nk, json!(merged));
+        }
+        perms.insert("autoApproveProjects".into(), Value::Object(clean));
+    }
+    if let Some(ws) = v3.get_mut("workspaces").and_then(Value::as_object_mut)
+        && let Some(raw_map) = ws.get("lastUsed").and_then(Value::as_object)
+    {
+        let mut clean = Map::new();
+        for (k, v) in raw_map {
+            let Some(s) = v.as_str() else { continue };
+            let Some(nk) = norm_key(k) else { continue };
+            clean.entry(nk).or_insert_with(|| json!(s));
+        }
+        ws.insert("lastUsed".into(), Value::Object(clean));
+    }
 }
 
 /// Applies Electron's `migrateKeybinds` (`packages/app/src/settings/keybinds/migration.ts:9-19`).

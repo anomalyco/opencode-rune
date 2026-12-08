@@ -191,6 +191,22 @@ impl<'a> OfficialState<'a> {
         Ok(self.legacy.get(name, key, max_bytes))
     }
 
+    /// Returns true if `(name, key)` exists in SQLite `state` or legacy `.dat` (regardless of size/validity).
+    pub(super) fn exists(&self, name: &str, key: &str) -> Result<bool, String> {
+        if let Some(conn) = self.conn
+            && self.has_state
+        {
+            let hit: Option<i64> = conn
+                .prepare_cached("SELECT 1 FROM state WHERE name = ?1 AND key = ?2")
+                .and_then(|mut s| s.query_row((name, key), |r| r.get(0)).optional())
+                .map_err(|e| format!("exists state({name}, {key}): {e}"))?;
+            if hit.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(self.legacy.namespace(name).is_some_and(|m| m.contains_key(key)))
+    }
+
     /// Returns true if `(name, key)` exists in SQLite `state` and exceeded `max_bytes`.
     pub(super) fn is_oversized(&self, name: &str, key: &str, max_bytes: usize) -> bool {
         let Some(conn) = self.conn else { return false };
