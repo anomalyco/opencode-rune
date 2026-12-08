@@ -605,6 +605,7 @@ impl crate::App {
             ((dirty != usize::MAX).then_some(dirty), (first, delivered))
         });
         if first && !page.history { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); }
+        if !page.history && !stale && page.epoch == cur_epoch { crate::subagents::marks::note_transcript(self, id); }
         self.settle_inbox(id, &delivered);
         let active_srv = crate::servers::runtime::active(self).clone();
         crate::restore::clear_boot_preview(self, &active_srv, id);
