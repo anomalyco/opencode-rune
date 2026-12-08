@@ -5,7 +5,7 @@
 
 use opencode_kit::model::{Message, Part, ToolStatus};
 
-use super::{AgentRowsHost, Run, State, answer, last_tool_in, steps_in, summary};
+use super::{AgentRowsHost, Run, State, answer, step_of_summary, steps_in, steps_of};
 
 /// Where one call's share of its child's work begins, and whether a later call followed it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,7 +67,7 @@ pub fn earlier_run(host: &dyn AgentRowsHost, child: &str, w: &Window, next: &Opt
     };
     let (steps, taken) = match steps_in(host, child, w.from, end.or(to)).filter(|s| !s.0.is_empty()) {
         Some(s) => s,
-        None => (last_tool_in(host, child, w.from, end.or(to)).into_iter().collect(), 0),
+        None => (steps_of(host, child, w.from, end.or(to)).find_map(|a| a.parts.iter().rev().find_map(tool_step)).into_iter().collect(), 0),
     };
     let ms = w.from.zip(end).map(|(f, e)| (e - f).max(0));
     let result = (state == State::Done).then(|| answer(host, child, w.from, to)).flatten();
@@ -75,13 +75,18 @@ pub fn earlier_run(host: &dyn AgentRowsHost, child: &str, w: &Window, next: &Opt
 }
 
 /// When the child's transcript shows it finished between `from` and `to`: its last step
-/// there answered in words and called nothing (preferring a live transcript over a cached
-/// evicted summary).
+/// there answered in words and called nothing.
 fn finished(host: &dyn AgentRowsHost, child: &str, from: Option<i64>, to: Option<i64>) -> Option<(i64, bool)> {
-    if let Some(t) = host.transcript(child) {
-        return (from.is_some() || to.is_some())
-            .then(|| summary::extract_finished_bounded(&t.messages, from, to))
-            .flatten();
+    let last = steps_of(host, child, from, to).next()?;
+    let answered = last.parts.iter().any(|p| matches!(p, Part::Text { text } if !text.trim().is_empty()));
+    let called = last.parts.iter().any(|p| matches!(p, Part::Tool { .. }));
+    let at = last.completed.filter(|_| answered && !called && (from.is_some() || to.is_some()))?;
+    Some((at, last.error.is_some()))
+}
+
+fn tool_step(p: &Part) -> Option<String> {
+    match p {
+        Part::Tool { name, payload, .. } => Some(step_of_summary(name, payload.summary())),
+        _ => None,
     }
-    host.agent_rows().summary(host.server_key(), child)?.finished(from, to)
 }
