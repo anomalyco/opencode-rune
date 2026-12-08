@@ -250,33 +250,26 @@ impl Hold {
         }
     }
 
-    /// Retires active drips outside `keep_session` (or all drips when `None`), marking them seen
-    /// so unwatched text snaps cleanly on return instead of burst-draining stale backlog.
-    fn retire_drips(&self, keep_session: Option<&str>) -> bool {
+    /// Retires all active drips, marking them seen so unwatched text snaps cleanly on return
+    /// instead of burst-draining stale backlog.
+    fn retire_drips(&self) -> bool {
         let mut drip = self.drip.borrow_mut();
         if drip.is_empty() {
-            return false;
-        }
-        if keep_session.is_some_and(|keep| drip.len() == 1 && drip.contains_key(keep)) {
             return false;
         }
         let mut seen = self.seen.borrow_mut();
         let mut seen_order = self.seen_order.borrow_mut();
         let mut had_unreleased = false;
-        drip.retain(|session, messages| {
-            if keep_session == Some(session.as_str()) {
-                return true;
-            }
-            for (message, parts) in messages.iter() {
-                for (&part, d) in parts.iter() {
+        for (session, messages) in drip.drain() {
+            for (message, parts) in messages {
+                for (part, d) in parts {
                     had_unreleased |= d.shown < d.last_len;
                     if d.last_len > 0 {
-                        Self::mark_seen(&mut seen, &mut seen_order, session, message, part);
+                        Self::mark_seen(&mut seen, &mut seen_order, &session, &message, part);
                     }
                 }
             }
-            false
-        });
+        }
         had_unreleased
     }
 
@@ -332,17 +325,17 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         .filter(|sid| !s.ends().is_far_untracked(sid))
         .map(str::to_owned);
     let Some(sid_owned) = watched_sid else {
-        let had_unreleased = {
+        let changed = {
             let hold = s.line_hold();
             hold.wake.set(WakeState::Disarmed);
             *hold.poll.borrow_mut() = Poll::Unwatched;
             hold.pending.borrow_mut().clear();
-            hold.retire_drips(None)
+            hold.retire_drips()
         };
-        if had_unreleased {
+        if changed {
             let _ = s.line_hold_mut();
         }
-        return false;
+        return changed;
     };
     let sid = sid_owned.as_str();
     let live = s.is_session_live(sid);
@@ -372,8 +365,8 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         s.line_hold().wake.set(WakeState::Disarmed);
         return false;
     }
-    let mut visible_changed = if prior_len.is_none() {
-        s.line_hold().retire_drips(None)
+    let mut changed = if prior_len.is_none() {
+        s.line_hold().retire_drips()
     } else {
         false
     };
@@ -408,16 +401,15 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             *hold.poll.borrow_mut() = Poll::Watching { session: sid.to_owned(), version, live, instant, len };
             hold.pending.borrow_mut().clear();
         }
-        if visible_changed {
+        if changed {
             let _ = s.line_hold_mut();
         }
-        return false;
+        return changed;
     }
     let from = prior.map_or(0, |(v, _)| {
         if Some(v) == version { usize::MAX } else { s.transcript_changed_from(sid, v).unwrap_or(0) }
     });
     let step_dt = drip_step(s.display_hz());
-    let mut changed = false;
     let mut next = f64::INFINITY;
     let mut checked = None;
     {
@@ -475,7 +467,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                     {
                         Hold::unmark_seen(&mut seen, sid, &a.id, i);
                         let _ = d.step(DripEvent { text: "", live: false, instant: true, now, step_dt });
-                        visible_changed = true;
+                        changed = true;
                     }
                     continue;
                 }
@@ -509,8 +501,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                 let was_draining = d.shown < d.last_len;
                 d.message = mi;
                 let effects = d.step(DripEvent { text, live: part_live, instant, now, step_dt });
-                changed |= effects.shown_changed;
-                visible_changed |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
+                changed |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
                 if let Some(w) = effects.next_wake {
                     next = next.min(w);
                     pending[keep_len] = (mi, i);
@@ -533,7 +524,6 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                     let removed = parts.len() != before;
                     if session == sid && prior_len.is_some() {
                         changed |= removed;
-                        visible_changed |= removed;
                     }
                     !parts.is_empty()
                 });
@@ -567,7 +557,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             hold.wake.set(WakeState::Disarmed);
         }
     }
-    if visible_changed {
+    if changed {
         let _ = s.line_hold_mut();
     }
     changed

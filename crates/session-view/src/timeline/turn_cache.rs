@@ -170,7 +170,7 @@ pub(super) fn rows<S: TimelineHost>(
         } else {
             steps
         };
-        return super::turn_rows(&mut out.pending, all, start, end, live, detail, script_diffs, flatten);
+        return super::turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten);
     };
     if total_len < CHUNK || end - start != total_len || detail.placement(Category::Commentary) != Placement::Separate {
         let fallback;
@@ -180,7 +180,7 @@ pub(super) fn rows<S: TimelineHost>(
         } else {
             steps
         };
-        return super::turn_rows(&mut out.pending, all, start, end, live, detail, script_diffs, flatten);
+        return super::turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten);
     }
     let source_id = s.transcript_source_id();
     let msg_id = t.messages[start].id();
@@ -244,6 +244,7 @@ pub(super) fn rows<S: TimelineHost>(
         }
     }
     project_tail(
+        &t.session,
         &mut out.pending,
         &slice_entries[cursor - slice_base..end - slice_base],
         start,
@@ -324,7 +325,7 @@ fn project_chunk(
     flatten: bool,
 ) -> Chunk {
     let mut rows = Vec::new();
-    super::turn_rows(&mut rows, steps, from, end, true, detail, script_diffs, flatten);
+    super::turn_rows(&t.session, &mut rows, steps, from, end, true, detail, script_diffs, flatten);
     let count = relocate_rows(&mut rows, start, from, blocks, true);
     rhythm::space(t, &mut rows);
     let mut last_step = None;
@@ -361,6 +362,7 @@ fn project_chunk(
 
 #[allow(clippy::too_many_arguments)]
 fn project_tail(
+    session: &str,
     out: &mut Vec<RowSpec>,
     steps: &[Entry],
     start: usize,
@@ -373,6 +375,6 @@ fn project_tail(
     flatten: bool,
 ) {
     let base = out.len();
-    super::turn_rows(out, steps, from, end, live, detail, script_diffs, flatten);
+    super::turn_rows(session, out, steps, from, end, live, detail, script_diffs, flatten);
     relocate_rows(&mut out[base..], start, from, blocks, false);
 }

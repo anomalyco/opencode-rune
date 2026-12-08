@@ -15,9 +15,26 @@ use rune_psychoscript::{Data, HostNode, NodeArgs};
 
 use crate::icons;
 
+struct RenderCtx {
+    plugin: Option<Rc<str>>,
+    surface: String,
+    session: String,
+}
+
+#[derive(Default)]
+struct RenderStack {
+    depth: usize,
+    slots: Vec<RenderCtx>,
+}
+
+impl RenderStack {
+    fn active(&self) -> Option<&RenderCtx> {
+        self.depth.checked_sub(1).and_then(|i| self.slots.get(i))
+    }
+}
+
 thread_local! {
-    static PLUGIN: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
-    static METRIC_SCOPE: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+    static RENDER_STACK: RefCell<RenderStack> = RefCell::new(RenderStack::default());
 }
 
 fn prop_session_id(props: &Data) -> Option<&str> {
@@ -34,37 +51,49 @@ fn prop_session_id(props: &Data) -> Option<&str> {
     None
 }
 
-/// Runs `f` as plugin `plugin`'s render: nodes that act for their plugin (`ui.icon`, `ui.flyoutRow`,
-/// `ui.image`, `ui.video`) read it with [`rendering`].
-pub fn rendering_as<R>(plugin: &Rc<str>, f: impl FnOnce() -> R) -> R {
-    rendering_with_scope(plugin, plugin.clone(), f)
-}
-
-/// Like [`rendering_as`], also scoping stateful host primitives (`ui.metric` odometers) to the
-/// enclosing `surface` and any routed `sessionId` in `props` so tab switches never roll digits.
+/// Runs `f` as plugin `plugin`'s render on `surface`: nodes that act for their plugin (`ui.icon`,
+/// `ui.flyoutRow`, `ui.image`, `ui.video`) read `plugin` with [`rendering`], and stateful host
+/// primitives (`ui.metric` odometers) scope their keys lazily to `surface` and any routed
+/// `sessionId` in `props` so tab switches never roll digits.
 pub fn rendering_surface<R>(plugin: &Rc<str>, surface: &str, props: &Data, f: impl FnOnce() -> R) -> R {
-    let scope: Rc<str> = match prop_session_id(props) {
-        Some(sid) if !surface.split(':').any(|seg| seg == sid) => Rc::from(format!("{plugin}:{surface}:{sid}")),
-        _ => Rc::from(format!("{plugin}:{surface}")),
-    };
-    rendering_with_scope(plugin, scope, f)
-}
-
-fn rendering_with_scope<R>(plugin: &Rc<str>, scope: Rc<str>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Rc<str>>, Option<Rc<str>>);
+    struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
-            PLUGIN.set(self.0.take());
-            METRIC_SCOPE.set(self.1.take());
+            RENDER_STACK.with_borrow_mut(|s| {
+                if let Some(slot) = s.slots.get_mut(self.0) {
+                    slot.plugin = None;
+                }
+                s.depth = self.0;
+            });
         }
     }
-    let _restore = Restore(PLUGIN.replace(Some(plugin.clone())), METRIC_SCOPE.replace(Some(scope)));
+    let sid = prop_session_id(props).unwrap_or("");
+    let prev = RENDER_STACK.with_borrow_mut(|s| {
+        let idx = s.depth;
+        if idx == s.slots.len() {
+            s.slots.push(RenderCtx {
+                plugin: Some(plugin.clone()),
+                surface: surface.to_owned(),
+                session: sid.to_owned(),
+            });
+        } else {
+            let slot = &mut s.slots[idx];
+            slot.plugin = Some(plugin.clone());
+            slot.surface.clear();
+            slot.surface.push_str(surface);
+            slot.session.clear();
+            slot.session.push_str(sid);
+        }
+        s.depth = idx + 1;
+        idx
+    });
+    let _restore = Restore(prev);
     f()
 }
 
 /// The plugin whose render runs now.
 pub fn rendering() -> Option<Rc<str>> {
-    PLUGIN.with_borrow(Clone::clone)
+    RENDER_STACK.with_borrow(|s| s.active().and_then(|c| c.plugin.clone()))
 }
 
 /// Icon `name`: the rendering plugin's own (`icons/<name>.svg`), else the host's or the app's.
@@ -285,8 +314,15 @@ fn metric(a: &mut NodeArgs) -> Result<El, String> {
         return Ok(text(words).font(font).color(color));
     }
     let key = a.string("key").unwrap_or("metric");
-    let odo_key = METRIC_SCOPE.with_borrow(|scope| match scope.as_deref() {
-        Some(sc) => format!("js:{sc}:{key}"),
+    let odo_key = RENDER_STACK.with_borrow(|s| match s.active() {
+        Some(c) => {
+            let plugin = c.plugin.as_deref().unwrap_or_default();
+            if !c.session.is_empty() && !c.surface.split(':').any(|seg| seg == c.session) {
+                format!("js:{plugin}:{}:{}:{key}", c.surface, c.session)
+            } else {
+                format!("js:{plugin}:{}:{key}", c.surface)
+            }
+        }
         None => format!("js:{key}"),
     });
     Ok(odometer::odometer_end(odo_key, words, value, font, color))
