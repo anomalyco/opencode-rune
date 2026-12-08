@@ -519,8 +519,13 @@ pub struct MediaBytes {
 
 /// Sums decoded pixel bytes and encoded ref/markdown bytes across all live [`MediaStore`](super::MediaStore)s
 /// registered on this UI thread without mutating or evicting any cache.
-pub fn total_bytes() -> MediaBytes {
+///
+/// Deduplicates shared decoded `rune::ImageId` handles (e.g. `take_inline_copy` sharing an inline
+/// handle with `refs`) and shared `Arc<[u8]>` buffers via `seen_bytes` so bytes already accounted
+/// for in caller-owned `Attachment::bytes` are never counted twice.
+pub fn total_bytes(seen_bytes: &mut std::collections::HashSet<usize>) -> MediaBytes {
     let mut out = MediaBytes::default();
+    let mut seen_images: std::collections::HashSet<rune::ImageId> = std::collections::HashSet::new();
     REGISTRY.with(|reg| {
         let Ok(list) = reg.try_borrow() else {
             return;
@@ -529,8 +534,26 @@ pub fn total_bytes() -> MediaBytes {
             let Some(slot) = weak.upgrade() else {
                 continue;
             };
-            out.pixels = out.pixels.saturating_add(slot.pixel_bytes());
-            out.ref_bytes = out.ref_bytes.saturating_add(slot.ref_bytes());
+            if let Ok(images) = slot.images.try_borrow() {
+                for entry in images.values() {
+                    if seen_images.insert(entry.prepared.image.id()) {
+                        out.pixels = out.pixels.saturating_add(entry.weight());
+                    }
+                }
+            }
+            if let Ok(refs) = slot.refs.try_borrow() {
+                for r in refs.values() {
+                    if let RefSlot::Decoded { image, .. } = r
+                        && seen_images.insert(image.id())
+                    {
+                        out.pixels = out.pixels.saturating_add(r.pixel_weight());
+                    }
+                    let bytes = r.bytes();
+                    if !bytes.is_empty() && seen_bytes.insert(Arc::as_ptr(bytes).cast::<()>() as usize) {
+                        out.ref_bytes = out.ref_bytes.saturating_add(bytes.len());
+                    }
+                }
+            }
             let (md_px, md_b) = slot.markdown.measure_bytes();
             out.md_pixels = out.md_pixels.saturating_add(md_px);
             out.md_bytes = out.md_bytes.saturating_add(md_b);
