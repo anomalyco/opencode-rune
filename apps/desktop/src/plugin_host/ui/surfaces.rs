@@ -356,7 +356,6 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
             .radius(10.0)
             .fill(p.layer1)
             .elevate(p.floating)
-            .motion(rune::Spring::NONE).instant_changes()
             .on_press(|_: &mut App| {})
             .child(content);
         return wrap_popover_modal(app, vec![scrim, crate::popover::place(&app.diag.knobs, card, anchor, rune::Side::Top, rune::Align::Start, 8.0)]);
@@ -365,7 +364,10 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
     let found = half.contribs.borrow().popovers.iter().find(|c| c.spec.id == *id).map(|c| (c.key, c.f("render").cloned()));
     let Some((key, Some(f))) = found else { return Vec::new() };
     let content = render(app, p, i, &format!("popover:{id}"), &f, map([("data", data.clone())]));
-    let content = col().key(format!("plugin-popover-{key}")).motion(rune::Spring::NONE).instant_changes().on_press(|_: &mut App| {}).child(content);
+    let mut content = col().key(format!("plugin-popover-{key}")).on_press(|_: &mut App| {}).child(content);
+    if key == "browser.site" {
+        content = content.motion(rune::Spring::NONE).instant_changes();
+    }
     let mut out = vec![scrim, crate::popover::place(&app.diag.knobs, content, anchor, *side, *align, *gap)];
     out.extend(flyout_view(app, p, i, flyout));
     wrap_popover_modal(app, out)

@@ -305,26 +305,19 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
     return ui.row(rowProps, items);
 }
 
-function tabCanOpenExternal(env, tab) {
+function tabCanOpenExternal(env, tab, url) {
     if (tab == null || typeof env.reachable !== "function") {
         return false;
     }
-    const url = tab.Url();
     const page = url === "about:blank" ? "" : url;
     return page !== "" && env.reachable(page, tab) === true;
-}
-
-function rightControlCount(env, tab) {
-    const showExt = env.hasExtensions != null && env.hasExtensions();
-    return 2 + (showExt ? 1 : 0) + (tabCanOpenExternal(env, tab) ? 1 : 0);
 }
 
 // The bar (`panel.tsx:910-1325`): 44 tall, 12 in, 8 between groups, hairline under it.
 // Right controls: [Open in default browser when externalizable HTTP(S)] -> [Extensions slot for WS-9] ->
 // Comment on part of the page -> '...' Options trigger. The device toolbar's toggle is in Options > More tools.
-function bar(env, view, tab, state, width) {
+function bar(env, view, tab, state, width, url, canExternal) {
     const loading = tab.Loading();
-    const url = tab.Url();
     const page = url === "about:blank" ? "" : url;
     const inspectable = page !== "" && tab.LoadError() == null;
     let reload;
@@ -359,8 +352,7 @@ function bar(env, view, tab, state, width) {
     }
     const picking = tab.Inspecting() || (typeof tab.OverlayAccent === "function" && tab.OverlayAccent() === true);
     const showExt = env.hasExtensions != null && env.hasExtensions();
-    const canExternal = tabCanOpenExternal(env, tab);
-    const rightCount = rightControlCount(env, tab);
+    const rightCount = 2 + (showExt ? 1 : 0) + (canExternal ? 1 : 0);
     const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
     const fieldW = Math.max(40, width - 24 - 92 - 8 - 8 - rightW);
     const rightControls = [];
@@ -688,11 +680,12 @@ function omniboxRow(env, view, tab, n, row, query, width, selected) {
 }
 
 // The suggestions under the field (`browser-suggestions`).
-function suggestions(env, view, tab, state, width) {
+function suggestions(env, view, tab, state, width, canExternal) {
     if (!state.listed) {
         return null;
     }
-    const rightCount = rightControlCount(env, tab);
+    const showExt = env.hasExtensions != null && env.hasExtensions();
+    const rightCount = 2 + (showExt ? 1 : 0) + (canExternal ? 1 : 0);
     const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
     const fieldW = Math.max(0, width - 24 - 92 - 8 - 8 - rightW);
     const rows = [];
@@ -748,12 +741,13 @@ panel.render = function (env, view, props) {
     const items = [];
     let chromeH = 0;
 
+    const url = tab.Url();
+    const canExternal = tabCanOpenExternal(env, tab, url);
+
     if (engine !== "unsupported") {
-        items.push(bar(env, view, tab, state, props.width));
+        items.push(bar(env, view, tab, state, props.width, url, canExternal));
         chromeH += 45;
     }
-
-    const url = tab.Url();
     const lowerUrl = url.toLowerCase();
     const isServerPreview = lowerUrl.startsWith("workspace://") || lowerUrl.startsWith("artifact://");
     const offline = isServerPreview && env.serverConnected != null && !env.serverConnected();
@@ -895,7 +889,7 @@ panel.render = function (env, view, props) {
         items.push(ui.browserSurface(surfaceProps));
     }
 
-    const list = suggestions(env, view, tab, state, props.width);
+    const list = suggestions(env, view, tab, state, props.width, canExternal);
     if (list != null) {
         items.push(list);
     }
