@@ -23,7 +23,7 @@ module.exports = plugin.defineWindow((ctx) => {
         Theme: ctx.GetService("Theme"),
         Images: ctx.GetService("Images"),
         Diagnostics,
-        state: { expand: {}, parsed: {} },
+        state: { expand: {}, parsed: {}, parsedOrder: [], sessionOrder: [] },
         refresh() {
             if (handle) {
                 handle.Refresh();

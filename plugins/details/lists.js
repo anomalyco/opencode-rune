@@ -25,9 +25,57 @@ lists.all = function () {
 const PATHS = { mcp: "/api/mcp", plugins: "/api/plugin", skills: "/api/skill" };
 const ICONS = { mcp: "mcp", plugins: "cube", skills: "graduation-cap" };
 
-// Each directory's query, and each list's path for it, made once.
+// Bounded LRU caches for directory query strings and parsed Extensions lists across workspaces.
+const MAX_CACHED_DIRS = 8;
+const MAX_LOCATION_CACHE = 32;
 const LOCATIONS = {};
+const LOCATION_ORDER = [];
 const READ_PATHS = { mcp: {}, plugins: {}, skills: {} };
+
+function moveToBack(order, key) {
+    const idx = order.indexOf(key);
+    if (idx !== -1) {
+        order.splice(idx, 1);
+    }
+    order.push(key);
+}
+
+function touchLocation(directory) {
+    moveToBack(LOCATION_ORDER, directory);
+    while (LOCATION_ORDER.length > MAX_LOCATION_CACHE) {
+        const evicted = LOCATION_ORDER.shift();
+        if (evicted === directory) {
+            LOCATION_ORDER.push(evicted);
+            break;
+        }
+        delete LOCATIONS[evicted];
+        for (const s of ALL) {
+            delete READ_PATHS[s][evicted];
+        }
+    }
+}
+
+function touchParsedDir(env, directory) {
+    const order = env.state.dirOrder || (env.state.dirOrder = []);
+    moveToBack(order, directory);
+    while (order.length > MAX_CACHED_DIRS) {
+        const evicted = order.shift();
+        if (evicted === directory) {
+            order.push(evicted);
+            break;
+        }
+        const loc = evicted === "" ? "" : (LOCATIONS[evicted] ?? `?location%5Bdirectory%5D=${env.Server.EncodeUri(evicted)}`);
+        for (const s of ALL) {
+            const p = PATHS[s] + loc;
+            delete env.state.parsed[p];
+            env.Server.Invalidate(p);
+        }
+        const ms = env.mcp && env.mcp.states ? env.mcp.states[evicted] : null;
+        if (ms && ms.issued === 0 && ms.dialog.status === "closed" && Object.keys(ms.toggles).length === 0) {
+            delete env.mcp.states[evicted];
+        }
+    }
+}
 
 // `?location[directory]=…`, or nothing for the server's default location.
 lists.location = function (env, directory) {
@@ -39,6 +87,7 @@ lists.location = function (env, directory) {
         found = `?location%5Bdirectory%5D=${env.Server.EncodeUri(directory)}`;
         LOCATIONS[directory] = found;
     }
+    touchLocation(directory);
     return found;
 };
 
@@ -164,6 +213,9 @@ lists.read = function (env, service, directory) {
     if (path == null) {
         path = PATHS[service] + lists.location(env, directory);
         paths[directory] = path;
+        if (directory !== "") {
+            touchLocation(directory);
+        }
     }
     const res = env.Server.Resource(path, env.state.opens);
     const cached = env.state.parsed[path];
@@ -172,18 +224,21 @@ lists.read = function (env, service, directory) {
         return [{ kind: "failed" }, res.generation];
     }
     if (res.status === "loading" && res.generation === 0) {
-        // `Server.Invalidate` dropped the read, so it loads again from nothing: the rows it showed
-        // stay until the new answer lands rather than blinking to "Loading".
-        if (cached && cached.refreshing) {
+        // `Server.Invalidate` or host LRU eviction dropped the read: keep showing cached rows
+        // until the fresh answer lands rather than blinking to "Loading".
+        if (cached) {
+            touchParsedDir(env, directory);
             return [{ kind: "ready", items: cached.items }, cached.generation];
         }
         return [{ kind: "loading" }, 0];
     }
     if (cached && cached.generation === res.generation) {
+        touchParsedDir(env, directory);
         return [{ kind: "ready", items: cached.items }, res.generation];
     }
     const items = parse(service, res.json);
     env.state.parsed[path] = { generation: res.generation, items };
+    touchParsedDir(env, directory);
     if (service === "mcp") {
         synced(env, directory, items);
     }

@@ -30,11 +30,74 @@ function hash(s) {
 
 // Safety bound when walking backward through message history (50 * 200 = 10,000 messages).
 const MAX_PAGES = 50;
+// Keep extracted sources for the active session plus 2 recent sessions so tab switches stay instant.
+const MAX_CACHED_SESSIONS = 3;
+// Upper bound on per-turn cached `{ steps, sources }` summaries across retained sessions.
+const MAX_CACHED_ENTRIES = 24;
+// Upper bound on remembered search-step accordion states.
+const MAX_EXPAND_ENTRIES = 256;
+
+function moveToBack(order, key) {
+    const idx = order.indexOf(key);
+    if (idx !== -1) {
+        order.splice(idx, 1);
+    }
+    order.push(key);
+}
+
+function touchSession(env, session) {
+    if (!session) {
+        return;
+    }
+    const order = env.state.sessionOrder || (env.state.sessionOrder = []);
+    moveToBack(order, session);
+    const parsedOrder = env.state.parsedOrder || (env.state.parsedOrder = []);
+    while (order.length > MAX_CACHED_SESSIONS) {
+        const evicted = order.shift();
+        if (evicted === session) {
+            order.push(evicted);
+            break;
+        }
+        for (let i = parsedOrder.length - 1; i >= 0; i--) {
+            const k = parsedOrder[i];
+            const entry = env.state.parsed[k];
+            if (!entry || entry.session === evicted) {
+                delete env.state.parsed[k];
+                parsedOrder.splice(i, 1);
+            }
+        }
+        for (const k of Object.keys(env.state.parsed)) {
+            if (env.state.parsed[k].session === evicted) {
+                delete env.state.parsed[k];
+            }
+        }
+        env.Server.Invalidate(`/api/session/${evicted}/`);
+    }
+}
+
+function touchParsedKey(env, cacheKey) {
+    const parsedOrder = env.state.parsedOrder || (env.state.parsedOrder = []);
+    moveToBack(parsedOrder, cacheKey);
+}
+
+function storeParsed(env, cacheKey, session, key, result) {
+    env.state.parsed[cacheKey] = { key, session, result };
+    const parsedOrder = env.state.parsedOrder || (env.state.parsedOrder = []);
+    moveToBack(parsedOrder, cacheKey);
+    while (parsedOrder.length > MAX_CACHED_ENTRIES) {
+        const oldest = parsedOrder.shift();
+        if (oldest !== cacheKey) {
+            delete env.state.parsed[oldest];
+        }
+    }
+}
 
 // The session's messages as the server has them, paginated newest-first via `cursor.next`
 // (omitting `order` on cursor pages per `packages/protocol/src/groups/message.ts:23-37`,
-// matching `plugins/context/tab.js`) until the target turn `from` is reached.
+// matching `plugins/context/tab.js`) until the target turn `from` is reached. Only the compact
+// extracted `{ steps, sources }` summary is retained in `env.state.parsed`, never raw messages.
 function sourcesOf(env, session, from) {
+    touchSession(env, session);
     const s = env.Sessions.Get(session);
     const version = s ? s.messagesVersion : 0;
     const cacheKey = `${session}:${from}`;
@@ -48,7 +111,8 @@ function sourcesOf(env, session, from) {
         const res = env.Server.Resource(path, pageVersion);
         if (res.status === "loading") {
             if (cached) {
-                return [turn.sources(turn.messages(cached.messages, from)), cached.key];
+                touchParsedKey(env, cacheKey);
+                return [cached.result, cached.key];
             }
             return [{ steps: [], sources: [] }, "loading"];
         }
@@ -79,14 +143,16 @@ function sourcesOf(env, session, from) {
         pageVersion = 0;
     }
     if (cached && cached.key === key) {
-        return [turn.sources(turn.messages(cached.messages, from)), key];
+        touchParsedKey(env, cacheKey);
+        return [cached.result, key];
     }
     const messages = [];
     for (let i = newest.length - 1; i >= 0; i--) {
         messages.push(newest[i]);
     }
-    env.state.parsed[cacheKey] = { key, messages };
-    return [turn.sources(turn.messages(messages, from)), key];
+    const result = turn.sources(turn.messages(messages, from));
+    storeParsed(env, cacheKey, session, key, result);
+    return [result, key];
 }
 
 panel.label = function (env, view, props) {
@@ -290,7 +356,15 @@ function search(env, view, s, mode) {
         const id = s.id;
         extra.label = `${I18n.T("searched")} ${s.query}`;
         extra.onPress = () => {
-            env.state.expand[id] = env.state.expand[id] === "open" ? "closed" : "open";
+            if (env.state.expand[id] === "open") {
+                delete env.state.expand[id];
+            } else {
+                env.state.expand[id] = "open";
+                const keys = Object.keys(env.state.expand);
+                if (keys.length > MAX_EXPAND_ENTRIES && keys[0] !== id) {
+                    delete env.state.expand[keys[0]];
+                }
+            }
             env.refresh();
         };
     }
