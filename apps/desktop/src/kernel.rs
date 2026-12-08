@@ -533,19 +533,16 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("disclosure.poll");
     b.schedule(stage::DERIVE_TIMELINE, "line_reveal.poll", |s, now, tx| {
-        let changed = crate::line_reveal::poll(s, now, tx);
-        if changed
-            && tx.window_visible()
-            && session_view::TimelineHost::is_timeline_visible(s)
+        let outcome = crate::line_reveal::poll_outcome(s, now, tx);
+        if outcome.tail_stepped
             && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned)
-            && !s.timeline_fx.ends.far(&sid)
         {
             s.tail_moves(&sid);
             if session_view::TimelineHost::smooth_timeline(s) {
                 tx.animated();
             }
         }
-        changed
+        outcome.changed()
     });
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);

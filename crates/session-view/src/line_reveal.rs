@@ -299,10 +299,32 @@ impl Hold {
     }
 }
 
+/// Per-frame outcome of [`poll_outcome`], separating background drip retirement from watched tail motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollOutcome {
+    /// Unwatched or disabled drips were retired, dirtying `Tracked<Hold>`.
+    pub retired: bool,
+    /// The currently watched session's own drips advanced or drained.
+    pub tail_stepped: bool,
+}
+
+impl PollOutcome {
+    /// Whether `Tracked<Hold>` changed this frame (`retired || tail_stepped`).
+    #[inline]
+    pub fn changed(self) -> bool {
+        self.retired || self.tail_stepped
+    }
+}
+
 /// Advances Adaptive Drip for the watched session's live turn with zero allocations on seen parts.
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
+    poll_outcome(s, now, tx).changed()
+}
+
+/// Advances Adaptive Drip and reports whether unwatched drips retired or the watched tail stepped.
+pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOutcome {
     if !crate::experiments::drip(s.knobs()) {
-        let had_drip = {
+        let retired = {
             let hold = s.line_hold();
             hold.wake.set(WakeState::Disarmed);
             let had_drip = !hold.drip.borrow().is_empty();
@@ -313,10 +335,10 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             }
             had_drip
         };
-        if had_drip {
+        if retired {
             let _ = s.line_hold_mut();
         }
-        return had_drip;
+        return PollOutcome { retired, tail_stepped: false };
     }
     let watched = tx.window_visible() && s.is_timeline_visible();
     let watched_sid = watched
@@ -325,17 +347,17 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
         .filter(|sid| !s.ends().is_far_untracked(sid))
         .map(str::to_owned);
     let Some(sid_owned) = watched_sid else {
-        let changed = {
+        let retired = {
             let hold = s.line_hold();
             hold.wake.set(WakeState::Disarmed);
             *hold.poll.borrow_mut() = Poll::Unwatched;
             hold.pending.borrow_mut().clear();
             hold.retire_drips()
         };
-        if changed {
+        if retired {
             let _ = s.line_hold_mut();
         }
-        return changed;
+        return PollOutcome { retired, tail_stepped: false };
     };
     let sid = sid_owned.as_str();
     let live = s.is_session_live(sid);
@@ -363,9 +385,9 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     };
     if steady_skip {
         s.line_hold().wake.set(WakeState::Disarmed);
-        return false;
+        return PollOutcome::default();
     }
-    let mut changed = if prior_len.is_none() {
+    let retired = if prior_len.is_none() {
         s.line_hold().retire_drips()
     } else {
         false
@@ -375,36 +397,41 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             || matches!(m, opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle)
     };
     if !live && s.line_hold().is_empty() {
-        let hold = s.line_hold();
-        hold.wake.set(WakeState::Disarmed);
-        let same_poll = |len: usize, p: &Poll| {
-            matches!(p, Poll::Watching { session, version: v, live: l, instant: i, len: n }
-                if session == sid && *v == version && *l == live && *i == instant && *n == len)
-        };
-        if let Some(len) = s.with_transcript(sid, |t| t.messages.len())
-            && (!same_poll(len, &hold.poll.borrow()) || !hold.pending.borrow().is_empty())
         {
-            let mut seen = hold.seen.borrow_mut();
-            let mut seen_order = hold.seen_order.borrow_mut();
-            s.with_transcript(sid, |t| {
-                for m in t.messages.iter().rev().take_while(|m| !turn_boundary(m)) {
-                    let opencode_kit::model::Message::Assistant(a) = m else { continue };
-                    for (pi, p) in a.parts.iter().enumerate() {
-                        if let opencode_kit::model::Part::Text { text } = p
-                            && !text.trim().is_empty()
-                        {
-                            Hold::mark_seen(&mut seen, &mut seen_order, sid, &a.id, pi);
+            let hold = s.line_hold();
+            hold.wake.set(WakeState::Disarmed);
+            let same_poll = |len: usize, p: &Poll| {
+                matches!(p, Poll::Watching { session, version: v, live: l, instant: i, len: n }
+                    if session == sid && *v == version && *l == live && *i == instant && *n == len)
+            };
+            if let Some(len) = s.with_transcript(sid, |t| t.messages.len()) {
+                if !same_poll(len, &hold.poll.borrow()) || !hold.pending.borrow().is_empty() {
+                    let mut seen = hold.seen.borrow_mut();
+                    let mut seen_order = hold.seen_order.borrow_mut();
+                    s.with_transcript(sid, |t| {
+                        for m in t.messages.iter().rev().take_while(|m| !turn_boundary(m)) {
+                            let opencode_kit::model::Message::Assistant(a) = m else { continue };
+                            for (pi, p) in a.parts.iter().enumerate() {
+                                if let opencode_kit::model::Part::Text { text } = p
+                                    && !text.trim().is_empty()
+                                {
+                                    Hold::mark_seen(&mut seen, &mut seen_order, sid, &a.id, pi);
+                                }
+                            }
                         }
-                    }
+                    });
+                    *hold.poll.borrow_mut() = Poll::Watching { session: sid.to_owned(), version, live, instant, len };
+                    hold.pending.borrow_mut().clear();
                 }
-            });
-            *hold.poll.borrow_mut() = Poll::Watching { session: sid.to_owned(), version, live, instant, len };
-            hold.pending.borrow_mut().clear();
+            } else {
+                *hold.poll.borrow_mut() = Poll::Unwatched;
+                hold.pending.borrow_mut().clear();
+            }
         }
-        if changed {
+        if retired {
             let _ = s.line_hold_mut();
         }
-        return changed;
+        return PollOutcome { retired, tail_stepped: false };
     }
     let from = prior.map_or(0, |(v, _)| {
         if Some(v) == version { usize::MAX } else { s.transcript_changed_from(sid, v).unwrap_or(0) }
@@ -412,6 +439,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     let step_dt = drip_step(s.display_hz());
     let mut next = f64::INFINITY;
     let mut checked = None;
+    let mut tail_stepped = false;
     {
         let sr: &S = s;
         let hold = sr.line_hold();
@@ -467,7 +495,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                     {
                         Hold::unmark_seen(&mut seen, sid, &a.id, i);
                         let _ = d.step(DripEvent { text: "", live: false, instant: true, now, step_dt });
-                        changed = true;
+                        tail_stepped = true;
                     }
                     continue;
                 }
@@ -501,7 +529,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                 let was_draining = d.shown < d.last_len;
                 d.message = mi;
                 let effects = d.step(DripEvent { text, live: part_live, instant, now, step_dt });
-                changed |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
+                tail_stepped |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
                 if let Some(w) = effects.next_wake {
                     next = next.min(w);
                     pending[keep_len] = (mi, i);
@@ -523,7 +551,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                     });
                     let removed = parts.len() != before;
                     if session == sid && prior_len.is_some() {
-                        changed |= removed;
+                        tail_stepped |= removed;
                     }
                     !parts.is_empty()
                 });
@@ -542,7 +570,10 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                 }
                 slot => *slot = Poll::Watching { session: sid.to_owned(), version, live, instant, len },
             },
-            _ => *poll = Poll::Unwatched,
+            None => {
+                *poll = Poll::Unwatched;
+                hold.pending.borrow_mut().clear();
+            }
         }
         if next.is_finite() {
             let wait = next.max(0.0);
@@ -557,10 +588,11 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
             hold.wake.set(WakeState::Disarmed);
         }
     }
-    if changed {
+    let outcome = PollOutcome { retired, tail_stepped };
+    if outcome.changed() {
         let _ = s.line_hold_mut();
     }
-    changed
+    outcome
 }
 
 /// Snaps `n` back to a clean word boundary and strips any dangling bare block marker (`1. `,
