@@ -39,7 +39,7 @@ pub(super) struct Registry {
     by_target: HashMap<(u64, Target), u32>,
     next_doc: u64,
     next_mark: u32,
-    last_idle_sweep: Option<rune::time::Instant>,
+    idle_sweep: bitmaps::IdleSweep,
 }
 
 static WAKERS: std::sync::Mutex<Vec<rune::Waker>> = std::sync::Mutex::new(Vec::new());
@@ -138,9 +138,11 @@ pub(super) struct Open {
     pages: Vec<PageInfo>,
     bitmaps: HashMap<usize, PageSlot>,
     page_ticket: u64,
-    /// Active page anchored by the latest paint frame (or scroll range before first paint);
-    /// exempt from host-RAM bitmap eviction so the displayed page stays instant.
+    /// Active page anchored strictly by the latest compositor paint frame; exempt from host-RAM
+    /// bitmap eviction so the displayed page stays instant.
     anchor_page: Option<usize>,
+    /// Inclusive `(first, last)` page range observed in the latest compositor paint frame.
+    painted_range: Option<(usize, usize)>,
     /// Monotonic per-doc counter incremented whenever the compositor paints page marks.
     paint_epoch: u64,
     /// Last instant a mark for this doc was painted (initialized at open for idle eviction).
@@ -416,6 +418,7 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
                 bitmaps: HashMap::new(),
                 page_ticket: 0,
                 anchor_page: None,
+                painted_range: None,
                 paint_epoch: 0,
                 last_painted: rune::time::Instant::now(),
                 page_scroll: None,
@@ -441,6 +444,9 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
             open.pages = opened.pages;
             open.sheets = opened.sheets;
             open.bitmaps.clear();
+            open.anchor_page = None;
+            open.painted_range = None;
+            open.paint_epoch = 0;
             // Reject any in-flight frame rendered before this reopen (e.g. before CJK fonts arrived).
             open.sheet.shown_ticket = open.sheet.ticket;
             if doc.kind == Kind::Spreadsheet && !open.sheets.is_empty() {
@@ -489,7 +495,7 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
                 slot.bitmap = Some(Arc::new(Bitmap { seq: next_bitmap_seq(), css_width, css_height, pixel_width, pixel_height, rgba: payload }));
                 slot.failed = false;
                 bitmaps::enforce_budget(open);
-                return true;
+                return open.bitmaps.get(&page).is_some_and(|s| s.bitmap.is_some());
             }
             false
         }
