@@ -19,6 +19,11 @@ pub(super) fn mounted(s: &App) -> bool {
     {
         return false;
     }
+    // Show the touch bar only while composing (composer focused) or while a run can be stopped
+    // (`packages/app/src/composer/editor/editor.tsx:144`, `opencode#69175`).
+    if !s.composer.focused && !stopping(s) {
+        return false;
+    }
     match &*s.route {
         Route::Home | Route::Automations => false,
         Route::Draft(_) => true,
