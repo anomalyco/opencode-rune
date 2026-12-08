@@ -148,12 +148,8 @@ fn reset_world(s: &mut App) {
     });
 }
 
-fn setup_scene(s: &mut App) {
-    reset_world(s);
-}
-
-fn open(s: &mut App, _tx: &mut Play<App>) {
-    reset_world(s);
+fn open(_s: &mut App, tx: &mut Play<App>) {
+    tx.scroll_key_to("u-msg_anchor_mid", session_view::style::HEADER_H + 16.0);
 }
 
 fn prepend_older(s: &mut App, _tx: &mut Play<App>) {
@@ -180,7 +176,7 @@ fn toggle_panel(s: &mut App, tx: &mut Play<App>) {
 rune_register::register!(STORY_LIST: Story = [
     Story {
         path: "Timeline/History prepend",
-        scene: setup_scene,
+        scene: reset_world,
         knobs: ROW_KNOBS,
         keys: KEYS,
         variants: &[],
