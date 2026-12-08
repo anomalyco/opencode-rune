@@ -48,10 +48,10 @@ pub(crate) fn enhance_tables(src: &str) -> Cow<'_, str> {
                 end += 1;
             }
             if end > i + 2 {
-                let (new_sep, new_body, changed) = rewrite_table(lines[i + 1], &lines[i + 2..end]);
+                let (new_head, new_sep, new_body, changed) = rewrite_table(raw, lines[i + 1], &lines[i + 2..end]);
                 if changed {
                     let buf = out.get_or_insert_with(|| lines[..i].iter().map(|s| (*s).to_owned()).collect());
-                    buf.push(bind_units_in_line(raw));
+                    buf.push(new_head);
                     buf.push(new_sep);
                     buf.extend(new_body);
                     i = end;
@@ -113,13 +113,44 @@ fn split_cells(line: &str) -> Vec<&str> {
     cells
 }
 
-fn rewrite_table(sep_line: &str, body_lines: &[&str]) -> (String, Vec<String>, bool) {
+/// Replaces ASCII spaces with non-breaking spaces inside short header cells (<= 16 visible chars)
+/// so compact labels like ``Avg `work` `` stay on one line while longer descriptive headers wrap.
+fn bind_short_header_cells(line: &str) -> String {
+    let cr = line.ends_with('\r');
+    let cells = split_cells(line);
+    let mut out_cells = Vec::with_capacity(cells.len());
+    let mut any = false;
+    for cell in cells {
+        let vis = strip_inline(cell).chars().count();
+        if vis > 0 && vis <= 16 && cell.contains(' ') {
+            out_cells.push(cell.replace(' ', "\u{00A0}"));
+            any = true;
+        } else {
+            let u = bind_units_in_line(cell);
+            if u != cell {
+                any = true;
+            }
+            out_cells.push(u);
+        }
+    }
+    if !any {
+        return line.to_owned();
+    }
+    let mut out = format!("| {} |", out_cells.join(" | "));
+    if cr {
+        out.push('\r');
+    }
+    out
+}
+
+fn rewrite_table(head_line: &str, sep_line: &str, body_lines: &[&str]) -> (String, String, Vec<String>, bool) {
+    let new_head = bind_short_header_cells(head_line);
+    let mut changed = new_head != head_line;
     let cr = sep_line.ends_with('\r');
     let sep_cells = split_cells(sep_line);
     let ncols = sep_cells.len();
     let parsed_body: Vec<Vec<&str>> = body_lines.iter().map(|l| split_cells(l)).collect();
 
-    let mut changed = false;
     let mut new_sep_cells = Vec::with_capacity(ncols);
     for (ci, raw_sep) in sep_cells.iter().enumerate() {
         let t = raw_sep.trim();
@@ -145,7 +176,7 @@ fn rewrite_table(sep_line: &str, body_lines: &[&str]) -> (String, Vec<String>, b
     if cr {
         sep_out.push('\r');
     }
-    (sep_out, new_body, changed)
+    (new_head, sep_out, new_body, changed)
 }
 
 fn is_numeric_column(rows: &[Vec<&str>], ci: usize) -> bool {

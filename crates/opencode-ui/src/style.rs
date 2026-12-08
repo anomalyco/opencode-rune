@@ -420,7 +420,7 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
     let k = crate::palette::kit(p);
     let readable = p.readable;
     let [h1, h2, h3, h4] = md_headings();
-    let mut md = MarkdownStyle::from_kit(k)
+    let md = MarkdownStyle::from_kit(k)
         .text(color)
         .muted(p.muted)
         .link(p.accent)
@@ -484,40 +484,33 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
 
 /// Configures Markdown tables for the active [`crate::readability::TableLook`].
 ///
-/// The default (`ConsoleV2`) keeps OpenCode's tactile `layer_01` Console tray
-/// (`packages/session-ui/src/components/markdown.css`) while removing the double parallel outer
-/// border (fill contrast defines the 3 pt bezel; one crisp 0.5 pt inner ring frames the concentric
-/// `bg_base` body card), keeping 18 pt wrapped leading, shrinking widest columns first, letting
-/// narrow tables hug their content, respecting column alignment, fading scrolling edges softly,
-/// and leaving row hover off for read-only text.
+/// The default (`ConsoleV2`) lifts the table off the timeline with one crisp `0.5 pt` `border-base`
+/// outer ring and a distinct `layer_01` header band (no inner tray gutter, eliminating the 2 pt
+/// double wall and ghost inner bezel while keeping a brighter header than #2567), 18 pt wrapped
+/// leading, widest-first column shrinking, content-hugging narrow tables, right-aligned numeric
+/// columns, 56 pt soft horizontal scroll fade, and row hover left off for read-only text.
 fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownStyle {
     let body_font = TextStyle { weight: 440.0, tracking: -0.04, ..k.ty.ui_compact }.lh(18.0);
     match crate::readability::table_look() {
-        crate::readability::TableLook::ConsoleV2 => {
-            let outer_ring = if p.dark { Color::TRANSPARENT } else { p.text.alpha(0.04) };
-            let inner_ring = if p.dark { Color::WHITE.alpha(0.13) } else { Color::BLACK.alpha(0.11) };
-            let inner_drop = Color::BLACK.alpha(if p.dark { 0.34 } else { 0.06 });
-            let shadows = [
-                rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: inner_drop, inset: false },
-                rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: inner_ring, inset: false },
-            ];
-            md.table_frame(p.layer1, outer_ring, 3.0)
-                // Concentric inside rune-kit's 6 pt frame radius (`6.0 - 3.0 = 3.0`).
-                .table_body(p.bg_base, 3.0, &shadows)
-                .table_rules(p.border_muted)
-                .table_header_text(p.muted)
-                .table_header_weight(520.0)
-                .table_header_pad(12.0, 7.0)
-                .table_cell_padding(12.0, 9.0)
-                .table_font(body_font)
-                .table_tabular_figures(true)
-                .table_shrink(rune_kit::TableShrink::WidestFirst)
-                .table_full_width(false)
-                .table_column_align(true)
-                .table_margin(16.0, 16.0)
-                .table_fade(56.0)
-                .table_row_hover(None)
-        }
+        crate::readability::TableLook::ConsoleV2 => md
+            .table_frame(p.bg_base, p.border, 0.5)
+            .table_rules(p.border_muted)
+            .table_header_fill(if p.dark { p.layer1 } else { p.layer2 })
+            .table_header_rule(p.border)
+            .table_header_text(p.muted)
+            .table_header_weight(520.0)
+            .table_header_pad(12.0, 8.0)
+            .table_cell_padding(12.0, 9.0)
+            .table_font(body_font)
+            .table_tabular_figures(true)
+            .table_shrink(rune_kit::TableShrink::WidestFirst)
+            // `rune-kit` only clamps `decor` to `max_w(card)` when `table_body` is set
+            // (`table.rs:482`), so keep full width until upstream removes that guard.
+            .table_full_width(true)
+            .table_column_align(true)
+            .table_margin(16.0, 16.0)
+            .table_fade(56.0)
+            .table_row_hover(None),
         crate::readability::TableLook::LegacyTray => md
             .table_card(k)
             .table_header_text(p.muted)
