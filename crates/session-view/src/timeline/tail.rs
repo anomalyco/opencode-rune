@@ -261,7 +261,9 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     } else {
         TurnTailState::of(run, busy, anchor_msg)
     };
-    let shown = !busy && has_text;
+    // Copy shows once the tail stops being live: a stopped turn's while a steer waits too.
+    let live = tail_state.status().is_some();
+    let shown = !live && has_text;
     let interrupted = matches!(tail_state, TurnTailState::Interrupted);
     let detail = s.timeline_detail();
     let revert = s.session_revert(session);
@@ -360,7 +362,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         None => tail.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
     let plugin_footer = if s.message_footer_version() != 0 {
-        turn_footer_info(t, reply.unwrap_or(anchor), !busy).map_or_else(Vec::new, |info| s.message_footer(p, &info))
+        turn_footer_info(t, reply.unwrap_or(anchor), !live).map_or_else(Vec::new, |info| s.message_footer(p, &info))
     } else {
         Vec::new()
     };
@@ -575,6 +577,7 @@ fn retry_note<S: TimelineHost>(s: &S, p: &Pal, r: &Retry) -> El {
 fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, words: &'static str, thought_heading: Option<(String, String)>, thought_toggle: Option<ThoughtToggle>, tail_fold: TailFold, working: bool, delay_in: bool, hint_lane: bool, landing: bool, fades: Option<&crate::working::Fades>, retry: Option<El>) -> (El, bool) {
     use crate::working::{H, LANE, ROW_TOP};
     let reduced = s.reduced_motion();
+    let has_retry = retry.is_some();
     let drawn = match fades {
         Some(f) => f.working.show_fresh_in(turn_key, working, s.working_state().poll_clock(), reduced),
         None => working,
@@ -595,13 +598,16 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         crate::working::HEADING_STAGGER,
     )
     .key("thought-heading");
-    let mut status_pair = row()
+    // A retry's note beside Working cuts itself to the lane's width; were Working's pair to
+    // shrink too, flex would share the overflow by width and squeeze Working to nothing under the
+    // long note, drawing both from the same x. Only a thought heading needs the pair to shrink.
+    let squeezes = !has_retry;
+    let status_pair = row()
         .key("status-pair")
         .h(H)
         .center_y()
-        .gap(0.0)
-        .shrink()
-        .min_w(0.0)
+        .gap(0.0);
+    let mut status_pair = if squeezes { status_pair.shrink().min_w(0.0) } else { status_pair }
         .animate_layout()
         .animated_changes()
         .motion(opencode_ui::roll::SLIDE)
@@ -614,7 +620,9 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         let a = el().key("arrow").w(16.0).h(24.0).ml(6.0).center().child(crate::style::arrow(p, toggle.open));
         status_pair = status_pair.child(if toggle.open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
     }
-    if drawn && !reduced {
+    // Only a line still on flies: one leaving (a stopped run's, fading for 90 ms) when the steer
+    // the stop resumed opens its turn would otherwise fly down across that steer's bubble.
+    if working && drawn && !reduced {
         // Floating matched Working status: when a steer delivers and opens a new turn below,
         // the exact same Working label glides smoothly downward into its new space while Copy
         // fades cleanly into the vacated spot above. The line keeps its own size as it flies

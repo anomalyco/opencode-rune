@@ -466,7 +466,7 @@ impl RowSpec {
                     } else {
                         TurnTailState::of(run_st, eff_busy, anchor_msg)
                     };
-                    let shown = !eff_busy && has_text;
+                    let shown = tail_state.status().is_none() && has_text;
                     let interrupted = matches!(tail_state, TurnTailState::Interrupted);
                     let detail = s.timeline_detail();
                     let compacting = super::tail::live_compaction(t, s.session_revert(session));
@@ -523,7 +523,7 @@ impl RowSpec {
                         let copied = crate::copied::is_copied_prefixed(s, "copy-", copy_id);
                         let footer_ver = s.message_footer_version();
                         let footer_info = (footer_ver != 0)
-                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(*anchor), !*busy))
+                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(*anchor), tail_state.status().is_none()))
                             .flatten();
                         let tail_geom = (
                             [

@@ -93,8 +93,10 @@ pub enum TurnTailState {
 
 impl TurnTailState {
     /// The tail of a turn whose anchor message is `message`: `busy`, the lane is the run's.
+    /// A stop on record wins over `busy`: a steer waiting for the resumed run keeps the session
+    /// busy, but the stopped turn stays interrupted until that run opens its own turn.
     pub fn of(run: SessionRunState, busy: bool, message: &Message) -> TurnTailState {
-        if busy {
+        if busy && !run.stopped() {
             return TurnTailState::Live(run.activity().unwrap_or(LiveActivity::Working));
         }
         if aborted(message) || run.stopped() { TurnTailState::Interrupted } else { TurnTailState::Completed }

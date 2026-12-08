@@ -58,7 +58,7 @@ enum Event {
     Due { now: i64 },
     /// A run started, or a prompt went to it.
     Forgotten,
-    /// Its last step closed after the confirmation.
+    /// Its last step closed after the confirmation, and no steer waits for the resumed run.
     Closed,
 }
 
@@ -74,7 +74,9 @@ enum Effect {
 /// One session's stop machine: `None` is not stopping.
 fn step(stop: &mut Option<Stop>, seq: &mut Seq, event: Event) -> Effects<Effect> {
     match (*stop, event) {
-        (None, Event::Pressed { now }) => {
+        // Confirmed, a stop holds while a steer waits for the resumed run; Stop pressed again
+        // then (the waiting steer keeps the session busy) asks again.
+        (None | Some(Stop::Confirmed), Event::Pressed { now }) => {
             let attempt = seq.next();
             *stop = Some(Stop::Asked { at: now, attempt });
             Effects::one(Effect::Interrupt(attempt))
@@ -148,7 +150,7 @@ impl App {
         if self.cancel_start(&sid, tx) {
             return;
         }
-        if !self.busy(&sid) || self.stops.has(&sid) {
+        if !self.busy(&sid) || self.stops.pending(&sid) {
             return;
         }
         // The fixture and the storybook answer as a server would, a little later.
@@ -180,7 +182,8 @@ impl App {
 
     /// The fixture's server interrupting `sid`, as a live one does: what's already on its way
     /// lands, the rest of the run never comes, then its open step fails as interrupted and the
-    /// run ends.
+    /// run ends. Asked with `resume`, it starts the next run as that one settles and delivers the
+    /// steers already waiting into it (`packages/core/src/session/execution.ts`, `interrupt`).
     fn fixture_interrupt(&mut self, sid: &str) {
         let on_the_way = *self.clock + ON_THE_WAY_SECS;
         self.fixture_run.playback.retain(|(at, _, d)| *at <= on_the_way || d["sessionID"].as_str() != Some(sid));
@@ -194,6 +197,15 @@ impl App {
             self.schedule(at, "session.step.failed", json!({ "sessionID": sid, "assistantMessageID": step, "error": error }));
         }
         self.schedule(at, "session.execution.interrupted", json!({ "sessionID": sid, "reason": "user" }));
+        let steers: Vec<(String, String)> = self.inbox_for(sid).map_or_else(Vec::new, |i| i.steering().map(|i| (i.id.clone(), i.text.clone())).collect());
+        let Some((last, _)) = steers.last().cloned() else { return };
+        let step = format!("{last}_resumed");
+        self.schedule(at, "session.execution.started", json!({ "sessionID": sid, "assistantMessageID": step }));
+        for (id, text) in steers {
+            self.schedule(at, "session.inbox.delivered", json!({ "sessionID": sid, "inboxID": id }));
+            self.schedule(at, "session.prompted", json!({ "sessionID": sid, "messageID": id, "text": text }));
+        }
+        self.schedule(at + 0.05, "session.step.started", json!({ "sessionID": sid, "assistantMessageID": step }));
     }
 
     /// Whether this session's stop is still waiting on the server.
@@ -283,7 +295,11 @@ pub fn poll(s: &mut App, _clock: f64, tx: &mut rune::Tx) -> bool {
                 crate::status_toast::fail(s, why, "");
             }
         }
-        if !s.transcripts.get(&sid).is_some_and(|t| t.busy()) {
+        // The interrupt resumes with the steers already waiting: until that run starts
+        // (`session.execution.started` forgets the stop), the stopped turn stays interrupted
+        // rather than reading as busy again because a steer waits.
+        let waiting = s.inbox_for(&sid).is_some_and(|i| i.steering().next().is_some());
+        if !waiting && !s.transcripts.get(&sid).is_some_and(|t| t.busy()) {
             s.stops.step(&sid, Event::Closed);
         }
     }
