@@ -187,8 +187,8 @@ pub(crate) fn scan_metadata_with_input(
         ran: wire_ran,
         ..Default::default()
     };
-    let mut content_out = wire_content_out.clone();
-    let mut meta_out = preset_meta_out.clone();
+    let mut scanned_content_out: Option<Box<str>> = None;
+    let mut scanned_meta_out: Option<Box<str>> = None;
     let mut output_members: Vec<(usize, usize)> = Vec::new();
 
     struct MetaVisitor<'a> {
@@ -196,8 +196,8 @@ pub(crate) fn scan_metadata_with_input(
         wire_has_content: bool,
         keep_meta_out: bool,
         summary: &'a mut ToolSummary,
-        content_out: &'a mut Option<Box<str>>,
-        meta_out: &'a mut Option<Box<str>>,
+        scanned_content_out: &'a mut Option<Box<str>>,
+        scanned_meta_out: &'a mut Option<Box<str>>,
         output_members: &'a mut Vec<(usize, usize)>,
     }
 
@@ -233,13 +233,13 @@ pub(crate) fn scan_metadata_with_input(
                                 if let Some(m) = find_member_range(self.raw_src, rv.get()) {
                                     self.output_members.push(m);
                                 }
-                                *self.content_out = Some(s);
+                                *self.scanned_content_out = Some(s);
                             }
                         }
                     }
                     "output" => {
                         let rv = map.next_value::<&'de RawValue>()?;
-                        if !self.keep_meta_out && self.content_out.is_some() {
+                        if !self.keep_meta_out && (self.wire_has_content || self.scanned_content_out.is_some()) {
                             if let Some(m) = find_member_range(self.raw_src, rv.get()) {
                                 self.output_members.push(m);
                             }
@@ -249,7 +249,7 @@ pub(crate) fn scan_metadata_with_input(
                                 if let Some(m) = find_member_range(self.raw_src, rv.get()) {
                                     self.output_members.push(m);
                                 }
-                                *self.meta_out = Some(s);
+                                *self.scanned_meta_out = Some(s);
                             }
                         }
                     }
@@ -319,13 +319,13 @@ pub(crate) fn scan_metadata_with_input(
             wire_has_content,
             keep_meta_out,
             summary: &mut summary,
-            content_out: &mut content_out,
-            meta_out: &mut meta_out,
+            scanned_content_out: &mut scanned_content_out,
+            scanned_meta_out: &mut scanned_meta_out,
             output_members: &mut output_members,
         })
         .and_then(|()| de.end());
 
-    if parsed.is_err() {
+    let (content_out, mut meta_out) = if parsed.is_err() {
         let input_kept = std::mem::take(&mut summary.input);
         summary = ToolSummary {
             input: input_kept,
@@ -333,10 +333,11 @@ pub(crate) fn scan_metadata_with_input(
             ran: wire_ran,
             ..Default::default()
         };
-        content_out = wire_content_out;
-        meta_out = preset_meta_out;
         output_members.clear();
-    }
+        (wire_content_out, preset_meta_out)
+    } else {
+        (wire_content_out.or(scanned_content_out), scanned_meta_out.or(preset_meta_out))
+    };
 
     if !keep_meta_out && content_out.is_some() {
         meta_out = None;

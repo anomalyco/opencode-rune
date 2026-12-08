@@ -223,6 +223,18 @@ impl ToolPayload {
         &self.0.metadata
     }
 
+    /// Approximate heap bytes retained by this payload's raw JSON slices and output/error strings.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        let i = &self.0;
+        std::mem::size_of::<ToolPayloadInner>()
+            .saturating_add(i.input.len())
+            .saturating_add(i.metadata.len())
+            .saturating_add(i.content_output.as_deref().map_or(0, str::len))
+            .saturating_add(i.meta_output.as_deref().map_or(0, str::len))
+            .saturating_add(i.wire_error.as_deref().map_or(0, str::len))
+    }
+
     /// Materializes `input` as a `serde_json::Value` on demand without pinning it in a cache.
     pub fn input(&self) -> Value {
         self.0.materialize_input()

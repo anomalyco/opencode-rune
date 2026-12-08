@@ -216,18 +216,8 @@ fn mcp_min_width(sum: &opencode_kit::model::ToolSummary, tool_name: &str, repeat
 }
 
 /// Whether `mcp_tool` has args that warrant an expandable parameter card (`codemode-tools.tsx:130-143`),
-/// evaluated directly from [`opencode_kit::model::ToolSummary`] without materializing `input`.
-pub fn mcp_expandable_summary(
-    sum: &opencode_kit::model::ToolSummary,
-    tool_name: &str,
-    repeat: Option<u64>,
-    available_w: f32,
-) -> bool {
-    mcp_min_width(sum, tool_name, repeat).is_some_and(|need| need > available_w)
-}
-
-/// Like [`mcp_expandable_summary`], comparing against session `session`'s timeline column via a
-/// boolean `layout_with` predicate so MCP tool rows skip 1 px drag invalidations.
+/// evaluated directly from [`opencode_kit::model::ToolSummary`] against session `session`'s timeline
+/// column via a boolean `layout_with` predicate so MCP tool rows skip 1 px drag invalidations.
 pub fn mcp_expandable<S: TimelineHost>(
     s: &S,
     session: &str,

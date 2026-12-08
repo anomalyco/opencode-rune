@@ -52,7 +52,9 @@ pub fn parse_wire_page(bytes: &[u8]) -> Result<WireMessagePage, serde_json::Erro
 
 fn parse_wire_page_str(text: &str) -> Result<WireMessagePage, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_str(text);
-    de.deserialize_any(PageVisitor)
+    let page = de.deserialize_any(PageVisitor)?;
+    de.end()?;
+    Ok(page)
 }
 
 #[derive(Default)]
@@ -432,6 +434,8 @@ pub fn parse_fixture_json(src: &str) -> Result<(Value, FixtureMessages), serde_j
 
     crate::json::parse_utf8_with(src.as_bytes(), |clean| {
         let mut de = serde_json::Deserializer::from_str(clean);
-        de.deserialize_map(FixtureVisitor)
+        let fixture = de.deserialize_map(FixtureVisitor)?;
+        de.end()?;
+        Ok(fixture)
     })
 }

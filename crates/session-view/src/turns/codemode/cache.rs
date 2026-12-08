@@ -75,15 +75,20 @@ const MAX_ENTRY_BYTES: usize = 1 << 20;
 
 fn parts_weight(parts: &Parts) -> usize {
     let Some(list) = parts else { return 64 };
-    list.iter().map(|t| {
-        std::mem::size_of::<SyntheticTool>()
-            + t.id.capacity()
-            + t.name.capacity()
-            + 256
-            // `Attachment::bytes` is an `Arc<[u8]>` owned by the transcript's `Part::Tool`;
-            // count only the handle overhead so `> 1 MiB` screenshots stay cached.
-            + t.files.iter().map(|f| f.mime.capacity() + f.name.capacity() + std::mem::size_of::<std::sync::Arc<[u8]>>()).sum::<usize>()
-    }).sum()
+    list.iter().fold(0usize, |acc, t| {
+        // `Attachment::bytes` is an `Arc<[u8]>` owned by the transcript's `Part::Tool`;
+        // count only the handle overhead so `> 1 MiB` screenshots stay cached.
+        let files: usize = t
+            .files
+            .iter()
+            .map(|f| f.mime.capacity() + f.name.capacity() + std::mem::size_of::<std::sync::Arc<[u8]>>())
+            .sum();
+        acc.saturating_add(std::mem::size_of::<SyntheticTool>())
+            .saturating_add(t.id.capacity())
+            .saturating_add(t.name.capacity())
+            .saturating_add(t.payload.retained_bytes())
+            .saturating_add(files)
+    })
 }
 
 impl Cache {
