@@ -129,7 +129,10 @@ pub fn open_retry<'a>(t: &'a Transcript, revert: Option<&str>) -> Option<&'a Ret
 /// held steady over a quick back-and-forth (`working::Steady`).
 pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
     match derive_raw(s, session) {
-        SessionRunState::Running(raw) => SessionRunState::Running(s.working_state().steady.read(session, raw)),
+        SessionRunState::Running(raw) => {
+            let separate = s.timeline_detail().placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
+            SessionRunState::Running(s.working_state().steady.borrow().read(session, raw, separate))
+        }
         run => run,
     }
 }

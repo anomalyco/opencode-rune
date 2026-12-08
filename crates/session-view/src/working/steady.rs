@@ -13,26 +13,36 @@
 use crate::knobs::{STATUS_DWELL, STATUS_SETTLE, secs};
 use crate::run_state::LiveActivity;
 
-/// The active session's status line as it shows, with the activity waiting to.
+/// Explicit state machine for the active session's steady status line.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Steady(Option<Track>);
-
-#[derive(Clone, Debug, PartialEq)]
-struct Track {
-    session: String,
-    shown: LiveActivity,
-    /// When `shown` first showed, on the app clock.
-    since: f64,
-    /// The activity the run reads as now, and since when, while it waits to show.
-    next: Option<(LiveActivity, f64)>,
-    /// The heading of the thought a shown Thinking is about, kept while the dwell holds Thinking
-    /// after the thought ended, so a short titled thought reads "Thinking <heading>" throughout.
-    heading: Option<String>,
+pub(crate) enum Steady {
+    #[default]
+    Idle,
+    /// Showing `shown` since `since` on the app clock, with no replacement waiting.
+    Showing {
+        session: String,
+        shown: LiveActivity,
+        since: f64,
+        /// The heading of the thought a shown `Thinking` is about, kept while the dwell holds
+        /// `Thinking` after the thought ended so a short titled thought reads
+        /// `"Thinking <heading>"` throughout. `None` unless `shown == LiveActivity::Thinking`.
+        heading: Option<String>,
+    },
+    /// Holding `shown` (since `since`) while `next` (steady since `first`) waits for settle and
+    /// dwell to elapse.
+    Settling {
+        session: String,
+        shown: LiveActivity,
+        since: f64,
+        heading: Option<String>,
+        next: LiveActivity,
+        first: f64,
+    },
 }
 
 /// How long a new activity waits, and how long a shown one stays, in seconds.
 #[derive(Clone, Copy)]
-pub struct Timing {
+pub(crate) struct Timing {
     pub settle: f64,
     pub dwell: f64,
 }
@@ -43,64 +53,141 @@ impl Timing {
     }
 }
 
-fn same(a: LiveActivity, b: LiveActivity) -> bool {
-    a == b || a.words() == b.words()
+pub(crate) enum Event<'a> {
+    Seen {
+        active: Option<(&'a str, LiveActivity)>,
+        heading: Option<String>,
+        now: f64,
+        timing: Timing,
+        separate: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Effects {
+    /// True when what the status line visibly shows (`(session, shown, heading)`) changed.
+    pub changed: bool,
 }
 
 fn urgent(a: LiveActivity, separate: bool) -> bool {
-    matches!(a, LiveActivity::WaitingUser(_) | LiveActivity::Preparing(_) | LiveActivity::Retrying) || (separate && a == LiveActivity::Thinking)
+    matches!(a, LiveActivity::WaitingUser(_) | LiveActivity::Preparing(_) | LiveActivity::Retrying)
+        || (separate && a == LiveActivity::Thinking)
+}
+
+fn same(a: LiveActivity, b: LiveActivity) -> bool {
+    a == b
+        || (!matches!(a, LiveActivity::Retrying | LiveActivity::Preparing(_))
+            && !matches!(b, LiveActivity::Retrying | LiveActivity::Preparing(_))
+            && a.words() == b.words())
+}
+
+pub(crate) fn step(state: &mut Steady, event: Event<'_>) -> Effects {
+    let Event::Seen { active, heading: seen_heading, now, timing, separate } = event;
+    let Some((session, raw)) = active else {
+        let changed = !matches!(state, Steady::Idle);
+        *state = Steady::Idle;
+        return Effects { changed };
+    };
+
+    let same_session = match state {
+        Steady::Showing { session: s, .. } | Steady::Settling { session: s, .. } => s == session,
+        Steady::Idle => false,
+    };
+    if !same_session {
+        let heading = (raw == LiveActivity::Thinking).then_some(seen_heading).flatten();
+        *state = Steady::Showing { session: session.to_owned(), shown: raw, since: now, heading };
+        return Effects { changed: true };
+    }
+
+    let prev = std::mem::take(state);
+    let (session_owned, old_shown, since, old_heading, pending) = match prev {
+        Steady::Showing { session, shown, since, heading } => (session, shown, since, heading, None),
+        Steady::Settling { session, shown, since, heading, next, first } => {
+            (session, shown, since, heading, Some((next, first)))
+        }
+        Steady::Idle => unreachable!(),
+    };
+
+    let keep_heading = |shown: LiveActivity, old_heading: Option<String>, seen: Option<String>| -> (Option<String>, bool) {
+        if shown != LiveActivity::Thinking {
+            let changed = old_heading.is_some();
+            (None, changed)
+        } else if raw == LiveActivity::Thinking && seen.is_some() {
+            let changed = seen != old_heading;
+            (seen, changed)
+        } else if old_shown == LiveActivity::Thinking {
+            (old_heading, false)
+        } else {
+            let changed = old_heading.is_some();
+            (None, changed)
+        }
+    };
+
+    let (next_state, next_shown, heading_changed) = if old_shown == raw {
+        let (heading, hc) = keep_heading(raw, old_heading, seen_heading);
+        (Steady::Showing { session: session_owned, shown: raw, since, heading }, raw, hc)
+    } else if urgent(raw, separate) || urgent(old_shown, separate) {
+        let (heading, hc) = keep_heading(raw, old_heading, seen_heading);
+        (Steady::Showing { session: session_owned, shown: raw, since: now, heading }, raw, hc)
+    } else if same(old_shown, raw) {
+        let (heading, hc) = keep_heading(raw, old_heading, seen_heading);
+        (Steady::Showing { session: session_owned, shown: raw, since, heading }, raw, hc)
+    } else {
+        let first = match pending {
+            Some((n, at)) if same(n, raw) => at,
+            _ => now,
+        };
+        if now + 1e-6 >= due(since, first, timing) {
+            let (heading, hc) = keep_heading(raw, old_heading, seen_heading);
+            (Steady::Showing { session: session_owned, shown: raw, since: now, heading }, raw, hc)
+        } else {
+            let (heading, hc) = keep_heading(old_shown, old_heading, seen_heading);
+            (
+                Steady::Settling { session: session_owned, shown: old_shown, since, heading, next: raw, first },
+                old_shown,
+                hc,
+            )
+        }
+    };
+
+    *state = next_state;
+    Effects { changed: next_shown != old_shown || heading_changed }
 }
 
 impl Steady {
-    /// What `session`'s line shows while its run reads as `raw`: the activity it shows while
-    /// `raw` waits its turn, else `raw`.
-    pub fn read(&self, session: &str, raw: LiveActivity) -> LiveActivity {
-        match &self.0 {
-            Some(t) if t.session == session && t.next.is_some_and(|(n, _)| same(n, raw)) => t.shown,
+    /// What `session`'s line shows while its run reads as `raw`: holds `shown` until settle and
+    /// dwell elapse unless `raw` or `shown` is urgent or shares the same status words.
+    pub fn read(&self, session: &str, raw: LiveActivity, separate: bool) -> LiveActivity {
+        match self {
+            Steady::Showing { session: s, shown, .. } | Steady::Settling { session: s, shown, .. }
+                if s == session && !same(*shown, raw) && !urgent(raw, separate) && !urgent(*shown, separate) =>
+            {
+                *shown
+            }
             _ => raw,
         }
     }
 
-    /// The line after seeing the active session's run read as `seen` at `now` (`None`: no live
-    /// run), with `heading` the heading of the thought it ends in, or `None` when nothing
-    /// changes. `separate`: thoughts stand apart as their own row.
-    pub fn step(&self, seen: Option<(&str, LiveActivity)>, heading: Option<String>, now: f64, timing: Timing, separate: bool) -> Option<Steady> {
-        let Some((session, raw)) = seen else { return self.0.is_some().then(Steady::default) };
-        let old = self.0.as_ref().filter(|t| t.session == session);
-        let fresh = |shown| Track { session: session.to_owned(), shown, since: now, next: None, heading: None };
-        let mut next = match old {
-            None => fresh(raw),
-            Some(t) if same(t.shown, raw) => Track { shown: raw, next: None, ..t.clone() },
-            Some(t) if urgent(raw, separate) || urgent(t.shown, separate) => fresh(raw),
-            Some(t) => {
-                let first = match t.next {
-                    Some((n, at)) if same(n, raw) => at,
-                    _ => now,
-                };
-                if now + 1e-6 >= due(t.since, first, timing) { fresh(raw) } else { Track { next: Some((raw, first)), ..t.clone() } }
-            }
-        };
-        // Thinking keeps the latest heading its thought had; anything else shows none.
-        if next.shown != LiveActivity::Thinking {
-            next.heading = None;
-        } else if raw == LiveActivity::Thinking && heading.is_some() {
-            next.heading = heading;
-        } else if next.heading.is_none() {
-            next.heading = old.filter(|t| t.shown == LiveActivity::Thinking).and_then(|t| t.heading.clone());
-        }
-        (old != Some(&next)).then(|| Steady(Some(next)))
-    }
-
-    /// The heading a shown Thinking keeps for `session`, while its thought has ended and the
-    /// dwell still holds it.
+    /// The heading a shown `Thinking` keeps for `session`, including while its thought has ended
+    /// and the dwell still holds it.
     pub fn heading(&self, session: &str) -> Option<&str> {
-        self.0.as_ref().filter(|t| t.session == session && t.shown == LiveActivity::Thinking).and_then(|t| t.heading.as_deref())
+        match self {
+            Steady::Showing { session: s, shown: LiveActivity::Thinking, heading, .. }
+            | Steady::Settling { session: s, shown: LiveActivity::Thinking, heading, .. }
+                if s == session =>
+            {
+                heading.as_deref()
+            }
+            _ => None,
+        }
     }
 
     /// When the activity waiting to show may, on the app clock.
     pub fn due(&self, timing: Timing) -> Option<f64> {
-        let t = self.0.as_ref()?;
-        t.next.map(|(_, first)| due(t.since, first, timing))
+        match self {
+            Steady::Settling { since, first, .. } => Some(due(*since, *first, timing)),
+            Steady::Idle | Steady::Showing { .. } => None,
+        }
     }
 }
 
