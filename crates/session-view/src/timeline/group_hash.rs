@@ -724,7 +724,6 @@ impl<'a> RowMemoContext<'a> {
 
 pub(super) fn events_tile_stamp<S: TimelineHost>(
     s: &S,
-    session: &str,
     locs: &[turns::Loc],
     messages: &[Message],
     script_diffs: bool,
@@ -733,7 +732,6 @@ pub(super) fn events_tile_stamp<S: TimelineHost>(
         return None;
     }
     let mut h = DefaultHasher::new();
-    s.is_session_live(session).hash(&mut h);
     if let Some(steps) = steps_from_locs(locs, messages, script_diffs) {
         for st in &steps {
             if let Some(e) = crate::activity::label::step_event(st)
