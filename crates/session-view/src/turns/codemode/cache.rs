@@ -65,6 +65,26 @@ struct Cache {
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    static REST_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rest_cache() {
+    CACHE.with_borrow_mut(|cache| {
+        cache.parts.clear();
+        cache.parts.shrink_to_fit();
+        cache.order.clear();
+        cache.order.shrink_to_fit();
+        cache.total_bytes = 0;
+    });
+}
+
+fn ensure_rest_hook() {
+    REST_REGISTERED.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(rest_cache);
+        }
+    });
 }
 
 /// Retain at most this many call/flag combinations and total estimated bytes so cached
@@ -75,14 +95,22 @@ const MAX_ENTRY_BYTES: usize = 1 << 20;
 
 fn parts_weight(parts: &Parts) -> usize {
     let Some(list) = parts else { return 64 };
+    let mut seen_arcs: Vec<usize> = Vec::new();
     list.iter().fold(0usize, |acc, t| {
-        // `Attachment::bytes` is an `Arc<[u8]>` owned by the transcript's `Part::Tool`;
-        // count only the handle overhead so `> 1 MiB` screenshots stay cached.
-        let files: usize = t
-            .files
-            .iter()
-            .map(|f| f.mime.capacity() + f.name.capacity() + std::mem::size_of::<std::sync::Arc<[u8]>>())
-            .sum();
+        // Count `Attachment::bytes` once per distinct `Arc<[u8]>` within this entry so closed or
+        // hibernated tabs cannot keep screenshots pinned indefinitely past `MAX_BYTES`.
+        let files: usize = t.files.iter().fold(0usize, |sum, f| {
+            let bytes = if !f.bytes.is_empty() {
+                let ptr = std::sync::Arc::as_ptr(&f.bytes) as *const () as usize;
+                if seen_arcs.contains(&ptr) { 0 } else { seen_arcs.push(ptr); f.bytes.len() }
+            } else {
+                0
+            };
+            sum.saturating_add(f.mime.capacity())
+                .saturating_add(f.name.capacity())
+                .saturating_add(std::mem::size_of::<std::sync::Arc<[u8]>>())
+                .saturating_add(bytes)
+        });
         acc.saturating_add(std::mem::size_of::<SyntheticTool>())
             .saturating_add(t.id.capacity())
             .saturating_add(t.name.capacity())
@@ -147,6 +175,7 @@ pub(in crate::turns) fn flatten(
                 cache.evict_for(0, KEPT.saturating_add(1));
             }
         } else {
+            ensure_rest_hook();
             cache.evict_for(weight, KEPT);
             let key = OwnedKey(id.to_owned(), script_diffs, execute_block);
             cache.order.push_back(key.clone());
