@@ -357,9 +357,37 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
     let mut optional_window_rows: Vec<(String, String, String)> = Vec::new();
     let mut dropped_drafts = 0usize;
 
+    // Pre-read `tabs` across all windows once so colliding raw source servers that collapse to
+    // the same destination `TabKey` in DIFFERENT windows are also rejected as ambiguous.
+    let mut pre_tabs: Vec<Option<String>> = Vec::with_capacity(window_ids.len());
+    let mut dest_src_server: HashMap<String, String> = HashMap::new();
+    let mut ambig_dest_tk: HashSet<String> = HashSet::new();
     for wid in &window_ids {
         let ns = crate::window_namespace(wid);
-        let tabs_raw = state.get(&ns, "tabs", MAX_WINDOW_VALUE_BYTES)?;
+        let raw = state.get(&ns, "tabs", MAX_WINDOW_VALUE_BYTES)?;
+        if let Some(ref s) = raw
+            && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s)
+        {
+            for item in &arr {
+                if let Some(Tab::Session(orig)) = Tab::from_json(item) {
+                    let mut probe = item.clone();
+                    drop(canonicalize_tab_server(&mut probe));
+                    if let Some(canon_tab) = Tab::from_json(&probe) {
+                        let dest_tk = canon_tab.key().encode();
+                        if let Some(prev) = dest_src_server.insert(dest_tk.clone(), orig.server.as_str().to_owned())
+                            && prev != orig.server.as_str()
+                        {
+                            ambig_dest_tk.insert(dest_tk);
+                        }
+                    }
+                }
+            }
+        }
+        pre_tabs.push(raw);
+    }
+
+    for (wid, tabs_raw) in window_ids.iter().zip(pre_tabs) {
+        let ns = crate::window_namespace(wid);
         let tabs_info_raw = state.get(&ns, "tabs.info", MAX_WINDOW_VALUE_BYTES)?;
         let tabs_recent_raw = state.get(&ns, "tabs.recent", MAX_WINDOW_VALUE_BYTES)?;
         let tabs_closed_raw = state.get(&ns, "tabs.closed", MAX_WINDOW_VALUE_BYTES)?;
@@ -382,23 +410,6 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
         if let Some(ref mut raw) = final_tabs_raw
             && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw)
         {
-            // Detect when two distinct raw source servers collapse to the same destination TabKey.
-            let mut dest_src_server: HashMap<String, String> = HashMap::new();
-            let mut ambig_dest_tk: HashSet<String> = HashSet::new();
-            for item in &arr {
-                if let Some(Tab::Session(orig)) = Tab::from_json(item) {
-                    let mut probe = item.clone();
-                    drop(canonicalize_tab_server(&mut probe));
-                    if let Some(canon_tab) = Tab::from_json(&probe) {
-                        let dest_tk = canon_tab.key().encode();
-                        if let Some(prev) = dest_src_server.insert(dest_tk.clone(), orig.server.as_str().to_owned())
-                            && prev != orig.server.as_str()
-                        {
-                            ambig_dest_tk.insert(dest_tk);
-                        }
-                    }
-                }
-            }
             let mut kept_raw = Vec::with_capacity(arr.len());
             let mut win_dropped = 0usize;
             for mut raw_tab in arr {
