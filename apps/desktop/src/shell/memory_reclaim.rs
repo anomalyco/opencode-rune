@@ -571,9 +571,7 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
     let other_unreported = windows::any_other_window_unreported(&s.window.id);
     let mut dropped_ids = Vec::new();
     if crate::servers::runtime::with_server(s, server, |s| {
-        if was_shown {
-            s.composer_ext.attach.store.on_tab_switch();
-        }
+        if was_shown { s.composer_ext.attach.store.on_tab_switch(); }
         let active_server = crate::servers::runtime::active(s).clone();
         let other_shown = windows::other_windows_shown(&s.window.id, &active_server);
         let held_opening = s.opening.as_ref().and_then(|o| match &o.from {
@@ -588,12 +586,8 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
                 || s.queue.starts.has(sid)
                 || other_shown.iter().any(|r| r == sid)
         };
-        if kept_here(&id) {
-            return;
-        }
-        let subagents: Vec<String> = s
-            .transcripts
-            .keys()
+        if kept_here(&id) { return; }
+        let subagents: Vec<String> = s.transcripts.keys()
             .filter(|sid| *sid != &id && s.ancestors(sid).any(|a| a == id) && !s.ancestors(sid).any(&kept_here))
             .cloned()
             .collect();

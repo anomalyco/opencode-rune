@@ -35,7 +35,7 @@ use machines::{HOLD, Histories, HistoryEffect, HistoryEvent, Stall};
 #[derive(Default)]
 pub struct State {
     pub(crate) sync: sync::Transcripts,
-    pub(crate) pool: Option<Pages>,
+    pool: Option<Pages>,
     /// Each session's history, by (server, session) (`machines::History`).
     histories: Histories,
     /// The session whose timeline stands near its top, told by its scroll viewport.
@@ -112,6 +112,10 @@ impl State {
 
     pub fn has_pool(&self) -> bool {
         self.pool.is_some()
+    }
+
+    pub fn has_loaded(&self, id: &str) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.has_loaded(id))
     }
 
     pub(crate) fn has_pending_or_ready(&self, id: &str) -> bool {
@@ -369,13 +373,20 @@ impl Pages {
         self.shared.1.notify_all();
     }
 
+    pub fn has_loaded(&self, id: &str) -> bool {
+        match &*self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            QueueState::Running(q) => q.ready.iter().any(|e| e.is_loaded() && e.page().key.id == id),
+            QueueState::Stopped => false,
+        }
+    }
+
     pub(crate) fn has_pending_or_ready(&self, id: &str) -> bool {
-        let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let QueueState::Running(q) = &mut *guard else { return false };
+        let guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let QueueState::Running(q) = &*guard else { return false };
         let epoch = q.epoch;
         q.active.iter().any(|(e, k, c, exp)| *e == epoch && k.id == id && c.is_none() && *exp)
             || q.jobs.iter().any(|j| j.key.id == id && j.cursor.is_none() && j.explicit_open())
-            || ready::peek(&mut q.ready, id).is_some()
+            || q.ready.iter().any(|e| matches!(e, ready::ReadyEntry::Loaded(p) if p.key.id == id && p.explicit_open))
     }
 
     /// How long the open lane has gone without an answer from the server, if it has.

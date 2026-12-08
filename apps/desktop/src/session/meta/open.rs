@@ -18,7 +18,7 @@ impl App {
             let _ = self.pinned_local_root(&dir);
         }
         if !self.transcripts.contains_key(id) {
-            if self.pages.pool.as_ref().is_some_and(|p| p.peek(id).is_some()) {
+            if self.pages.has_loaded(id) {
                 let active_srv = crate::servers::runtime::active(self).clone();
                 crate::restore::clear_boot_preview(self, &active_srv, id);
             } else {
@@ -26,7 +26,10 @@ impl App {
             }
         }
         if self.opening.as_ref().is_some_and(|o| o.id == id) {
-            if self.pages.has_pool() && !self.pages.has_pending_or_ready(id) {
+            if self.opening.as_ref().is_some_and(|o| !o.received() && o.error().is_none())
+                && self.pages.has_pool()
+                && !self.pages.has_pending_or_ready(id)
+            {
                 self.open_now(id, tx);
                 self.open_page(id, tx);
                 self.poll_open(tx);

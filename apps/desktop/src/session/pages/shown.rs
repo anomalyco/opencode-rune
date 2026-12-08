@@ -176,7 +176,13 @@ impl crate::App {
         }
         if !self.transcripts.contains_key(id) {
             let id = id.clone();
-            if crate::restore::hydrate_boot_preview(self, &id) {
+            if self.pages.has_loaded(&id) {
+                let active_srv = crate::servers::runtime::active(self).clone();
+                crate::restore::clear_boot_preview(self, &active_srv, &id);
+            } else if crate::restore::hydrate_boot_preview(self, &id) {
+                if self.live() && self.pages.has_pool() {
+                    self.open_page(&id, tx);
+                }
                 session_view::jump::settle(self, tx);
                 return true;
             }
