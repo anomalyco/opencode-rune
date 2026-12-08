@@ -43,7 +43,7 @@ use rune_psychoscript::Data;
 pub use self::export::start_export;
 use self::live_ring::{CeilEvent, CeilState, LiveBar, LiveBarRing, base_ceil_for_budget, step_ceil};
 use self::process::ProcessLease;
-use self::snapshot::{PerfProcess, PerfSnapshot, dur_ms, project_window};
+use self::snapshot::{FrameSummary, PerfActivity, PerfProcess, PerfSnapshot, dur_ms, project_window_summary};
 use self::state::{
     CaptureLease, Effect, Event, PendingImageDecode, PerfState, PublishedView, step,
 };
@@ -297,6 +297,8 @@ pub struct WindowPerf {
     /// Monotonic per-window counter bumped when exclusively `perf` SVG images finish decoding so
     /// `Dep::Perf` refreshes `perf`'s active window slot without touching `app.plugins`.
     img_rev: Cell<u64>,
+    /// Scalar aggregates computed while skipping `frames[]` / `recent_breaches[]` allocation.
+    frame_summary: Cell<Option<FrameSummary>>,
     /// Non-`None` strictly inside deterministic headless `--snap` scenes.
     seed_view: Option<SeedView>,
 }
@@ -354,11 +356,11 @@ impl WindowPerf {
     }
 
     fn project_unseeded(&self, win_rev: u64, allow_observed: bool, process: PerfProcess) -> Rc<PerfSnapshot> {
-        let now = rune::time::now();
         let core = self.handle.core.borrow();
-        let snap = core.monitor.snapshot(now);
+        let snap = core.monitor.snapshot(rune::time::now());
         let observed = allow_observed && snap.capture() != Capture::Frozen;
-        let window = project_window(&snap, win_rev, observed, core.config.minimum_samples, process::launch_origin(), Some(core.ceil_state.rung_ms()));
+        let (window, summary) = project_window_summary(&snap, win_rev, observed, core.config.minimum_samples, process::launch_origin(), Some(core.ceil_state.rung_ms()));
+        self.frame_summary.set(Some(summary));
         Rc::new(PerfSnapshot { window, process })
     }
 }
@@ -419,6 +421,7 @@ pub fn on_close(app: &mut App) {
         return;
     }
     slot.slot_open.set(SlotDisplay::Hidden);
+    slot.frame_summary.set(None);
     let fx = step(&mut slot.state, Event::Close);
     slot.pending_image.set(PendingImageDecode::None);
     slot.handle.core.borrow_mut().self_draw = SelfDraw::Normal;
@@ -500,6 +503,7 @@ pub fn apply_control(app: &mut App, control: Control) {
             core.live_ring.clear();
             let base_ceil = base_ceil_for_budget(dur_ms(core.config.work_budget) as f32);
             step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil });
+            slot.frame_summary.set(None);
             slot.handle.bump_drawn_gen();
         }
         core.monitor.snapshot(now).capture()
@@ -646,54 +650,43 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         return false;
     };
 
-    if let Some(lease) = slot.lease.as_ref() {
-        let _ = process::poll_sample(lease, now);
-    }
-
-    let process_view = match &slot.state {
-        PerfState::Visible {
-            capture_lease: CaptureLease::Frozen { retained_process, .. },
-            ..
-        } => retained_process.clone(),
-        _ => process::snapshot(),
-    };
-    let origin = process::launch_origin();
-    let win_view = {
-        let core = slot.handle.core.borrow();
-        let snap = core.monitor.snapshot(now);
-        let observed = snap.capture() != Capture::Frozen;
-        project_window(&snap, next_win_rev, observed, core.config.minimum_samples, origin, Some(core.ceil_state.rung_ms()))
-    };
-
+    if let Some(lease) = slot.lease.as_ref() { let _ = process::poll_sample(lease, now); }
     if only_settle
-        && let PerfState::Visible { published: PublishedView::Ready { snapshot: prev, .. }, .. } =
-            &slot.state
-        && prev.window.activity == win_view.activity
+        && let PerfState::Visible { published: PublishedView::Ready { snapshot: prev, .. }, .. } = &slot.state
+        && prev.window.activity == PerfActivity::from(slot.handle.core.borrow().monitor.snapshot(now).activity())
     {
         let settle_fx = step(&mut slot.state, Event::SettleNoChange);
         let _ = slot.execute_effects(settle_fx, now, Some(tx));
-        if pending_image == PendingImageDecode::SelfOnly {
-            slot.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextUnprompted;
-        }
+        if pending_image == PendingImageDecode::SelfOnly { slot.handle.core.borrow_mut().self_draw = SelfDraw::IgnoreNextUnprompted; }
         return false;
     }
-
+    let process_view = match &slot.state {
+        PerfState::Visible { capture_lease: CaptureLease::Frozen { retained_process, .. }, .. } => retained_process.clone(),
+        _ => process::snapshot(),
+    };
+    let (win_view, summary) = {
+        let core = slot.handle.core.borrow();
+        let snap = core.monitor.snapshot(now);
+        let observed = snap.capture() != Capture::Frozen;
+        project_window_summary(&snap, next_win_rev, observed, core.config.minimum_samples, process::launch_origin(), Some(core.ceil_state.rung_ms()))
+    };
+    slot.frame_summary.set(Some(summary));
     let snapshot = Rc::new(PerfSnapshot { window: win_view, process: process_view });
-    let post_fx = step(
-        &mut slot.state,
-        Event::Published {
-            snapshot,
-            now,
-            clock,
-            raw_gen,
-            win_rev: next_win_rev,
-            has_new_win,
-            settle_due,
-            self_only_draw,
-        },
-    );
+    let post_fx = step(&mut slot.state, Event::Published {
+        snapshot, now, clock, raw_gen, win_rev: next_win_rev, has_new_win, settle_due, self_only_draw,
+    });
     let _ = slot.execute_effects(post_fx, now, Some(tx));
     true
+}
+
+pub(super) fn live_frame_summary(app: &App, rev: u64) -> Option<FrameSummary> {
+    app.kernel.slots.try_untracked(&PERF)?.frame_summary.get().filter(|s| s.revision == rev)
+}
+
+pub(super) fn with_live_snapshot<R>(app: &App, f: impl FnOnce(&rune_perf_monitor::WindowSnapshot<'_>, Instant) -> R) -> Option<R> {
+    let slot = app.kernel.slots.try_untracked(&PERF)?;
+    if matches!(slot.state, PerfState::Seeded { .. }) { return None; }
+    Some(f(&slot.handle.core.try_borrow().ok()?.monitor.snapshot(rune::time::now()), process::launch_origin()))
 }
 
 /// Returns this window's immutable published snapshot without starting collection or sampling OS.
@@ -780,6 +773,7 @@ pub fn seed_view_data(app: &App) -> Data {
 /// Installs a deterministic frozen snapshot and slot view state (used strictly by `--snap` scenes).
 pub(crate) fn install_seeded(app: &mut App, snap: PerfSnapshot, seed_view: SeedView) {
     let slot = app.kernel.slots.get_or_default(&PERF);
+    slot.frame_summary.set(None);
     slot.seed_view = Some(seed_view);
     slot.slot_open.set(match seed_view.edge {
         SeedEdge::Bottom => SlotDisplay::Bottom,
