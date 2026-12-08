@@ -21,6 +21,7 @@ pub mod hover;
 pub mod manage;
 pub use opencode_ui::provider_mark as mark;
 pub mod menu;
+mod order;
 pub mod prefs;
 pub use opencode_search::model_search as search;
 pub mod view;

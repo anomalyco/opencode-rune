@@ -4,7 +4,8 @@
 use opencode_kit::model::{ModelRef, capitalize, effort_label};
 use rune::{El, Key, KeyEvent, TextEdit, Tx};
 
-use super::{ADD_PROJECT_KEY, Choice, Effort, FAVORITES, FREE, Item, Kind, Model, ModelAction, ModelPrefs, Pickers, RECENT, Selection, hover, menu, search};
+use super::{ADD_PROJECT_KEY, Choice, Effort, FAVORITES, FREE, Item, Kind, Model, ModelAction, Pickers, RECENT, Selection, hover, menu, search};
+use super::order::{match_kind, newest_first, row_pref, tied};
 use super::hover::ModelHover;
 use crate::composer::ComposerHost;
 use crate::palette::Pal;
@@ -501,9 +502,9 @@ fn group_by_provider<'a>(models: Vec<&'a Model>) -> Vec<(String, Vec<&'a Model>)
 /// first managed provider's position (even when a search hides the workspace root). Free models
 /// leave their provider for a group of their own, always last (both when browsing and searching).
 ///
-/// A search lists what it finds best first, each provider's models together: [`search::score`]
-/// finds a typo as well as a word (t1389), the newest model breaking a tie, and one model under
-/// two ids is listed once.
+/// A search lists what it finds best first (an exact name, then the kind of match, the newest
+/// model breaking a tie), each provider's models together: [`search::score`] finds a typo as
+/// well as a word (t1389), and one model under two ids is listed once.
 ///
 /// With no search, each provider's shown models go by name and the providers in Desktop's
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
@@ -539,8 +540,17 @@ fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
                 kept.push((score, m));
             }
         }
-        // Best match first, and the newest model among matches that score the same.
-        kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(a.1, b.1)));
+        // An exact name first, then the better kind of match; two matches of one kind closer
+        // than the scorer's name-length bonus only differ by the shorter name, so they tie and
+        // the newest model leads.
+        let needle = search::normalize(&pk.search.text);
+        kept.sort_by(|a, b| {
+            let exact = |m: &Model| search::normalize(&m.name) == needle;
+            exact(b.1).cmp(&exact(a.1))
+                .then_with(|| match_kind(b.0).cmp(&match_kind(a.0)))
+                .then_with(|| if tied(a.0, b.0) { std::cmp::Ordering::Equal } else { b.0.cmp(&a.0) })
+                .then_with(|| newest_first(a.1, b.1))
+        });
         (Vec::new(), Vec::new(), group_by_provider(kept.into_iter().map(|(_, m)| m).collect()))
     } else {
         let prefs = &pk.prefs;
@@ -602,66 +612,6 @@ fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
         }
     }
     super::workspace::apply_workspace_grouping(pk, out)
-}
-
-/// The row to keep when a provider lists one model under two ids (an alias and its version, as
-/// Claude's `opus` and `claude-opus-5-5`): the session's model, then a favorite, then a recent
-/// pick, then the better search match.
-fn row_pref(m: &Model, score: i64, current: &str, prefs: &ModelPrefs) -> (u8, i64) {
-    let rank = if m.key == current { 3 } else if prefs.is_favorite(&m.key) { 2 }
-        else if prefs.recent.iter().any(|k| *k == m.key) { 1 } else { 0 };
-    (rank, score)
-}
-
-/// Newest first: the server's release date when it gives one (0 is no date), else the versions
-/// the names spell out. Model names in order: families by name, each family's newest version
-/// first, so "Opus 5.5" leads "Opus 5" and "Opus 4.8". Versions are runs of digits and dots.
-pub(super) fn newest_first(a: &Model, b: &Model) -> std::cmp::Ordering {
-    if a.released != b.released {
-        return b.released.cmp(&a.released);
-    }
-    name_version_first(&a.name, &b.name)
-}
-
-fn name_version_first(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    #[derive(PartialEq)]
-    enum Tok { Text(String), Num(Vec<u64>) }
-    fn toks(s: &str) -> Vec<Tok> {
-        let mut out = Vec::new();
-        let mut chars = s.chars().peekable();
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_digit() {
-                let mut run = String::new();
-                while let Some(&d) = chars.peek() {
-                    if !(d.is_ascii_digit() || d == '.') { break; }
-                    run.push(d);
-                    chars.next();
-                }
-                out.push(Tok::Num(run.split('.').filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()));
-            } else {
-                let mut run = String::new();
-                while let Some(&d) = chars.peek() {
-                    if d.is_ascii_digit() { break; }
-                    run.extend(d.to_lowercase());
-                    chars.next();
-                }
-                out.push(Tok::Text(run));
-            }
-        }
-        out
-    }
-    let (ta, tb) = (toks(a), toks(b));
-    for (x, y) in ta.iter().zip(&tb) {
-        let o = match (x, y) {
-            (Tok::Text(x), Tok::Text(y)) => x.cmp(y),
-            (Tok::Num(x), Tok::Num(y)) => y.cmp(x),
-            (Tok::Num(_), Tok::Text(_)) => Ordering::Less,
-            (Tok::Text(_), Tok::Num(_)) => Ordering::Greater,
-        };
-        if o != Ordering::Equal { return o; }
-    }
-    ta.len().cmp(&tb.len()).then_with(|| rune::text::compare_names(a, b))
 }
 
 /// Desktop's `popularProviders` (`providers/catalog/order.ts`), which lead the list in this order.
