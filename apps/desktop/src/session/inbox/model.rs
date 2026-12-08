@@ -570,7 +570,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     } else {
         Vec::new()
     };
-    let nav_dirs = crate::navigation::source::branch_dirs(s);
+    let nav_dirs = crate::shell::navigation::source::branch_dirs(s);
     if s.tab_layout() != TabLayout::Inbox {
         s.sidebar_inbox.state_untracked().tick_wake.set(TickWake::Idle);
         let archived = needs_archived(s) && load_archived(s, now, tx);
