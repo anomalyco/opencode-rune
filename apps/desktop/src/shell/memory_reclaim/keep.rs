@@ -11,6 +11,10 @@ use crate::{App, Route, files, windows};
 
 /// Borrowed per-server liveness predicate that avoids rebuilding `Catalog` or cloning
 /// unreferenced subagent session IDs during periodic 30 s sweeps.
+///
+/// Product invariant: every open non-draft tab (even inactive background tabs) stays protected in
+/// `ServerKeep::shown` so switching between open sidebar tabs is always instant without reload
+/// spinners. Reclamation instead compacts/drops duplicate buffers, closed tabs, and idle caches.
 pub(super) struct ServerKeep<'a> {
     shown: HashSet<&'a str>,
     starts: &'a crate::new_session::Starts,
@@ -124,4 +128,117 @@ pub(super) fn stale_slot_keys(s: &App, kept: &HashSet<String>) -> (Vec<String>, 
     let files_gone = s.kernel.slots.try_untracked(&files::FILES)
         .map_or_else(Vec::new, |f| f.sessions.keys().filter(|id| !kept.contains(*id)).cloned().collect());
     (review_gone, files_gone)
+}
+
+/// Active 30 s sweeps before running a periodic `retain_global_user_messages` pass even when no
+/// transcript key disappeared (120 s), reclaiming `USER_FILES` left behind by LRU-evicted hover
+/// prefetches or message trims.
+const PERIODIC_USER_RETAIN_SWEEPS: u8 = 4;
+
+/// Prunes process-global user-message metadata (`USER_FILES`, creation times, mentions, comments,
+/// inbox payloads) to IDs still referenced by active/parked transcripts, cached/bridge pages across
+/// all windows, other server peers, and active inboxes.
+pub(super) fn retain_global_user_messages(s: &App) {
+    let active_server = crate::servers::runtime::active(s).clone();
+    let cached = Tracked::untracked(&s.pages).user_message_ids();
+    let parked = crate::servers::runtime::parked_user_message_ids(s);
+    let other_cached = windows::other_windows_cached_user_messages(&Tracked::untracked(&s.window).id);
+    let other_peer_msgs = crate::servers::runtime::other_peer_user_message_ids(&active_server);
+    let inboxes = Tracked::untracked(&s.inboxes);
+    let inbox_ids: Vec<&str> = inboxes.values().flat_map(|i| i.items.iter().map(|it| it.id.as_str())).collect();
+    let messages: HashSet<&str> = Tracked::untracked(&s.transcripts)
+        .values()
+        .flat_map(|t| t.messages.iter())
+        .filter_map(|m| match m {
+            opencode_kit::model::Message::User { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .chain(cached.iter().map(String::as_str))
+        .chain(parked.iter().map(String::as_str))
+        .chain(other_cached.iter().map(String::as_str))
+        .chain(other_peer_msgs.iter().map(String::as_str))
+        .chain(inbox_ids)
+        .collect();
+    opencode_kit::model::retain_user_messages(&|id| messages.contains(id));
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint for one `(server, session_id)` resident transcript key.
+pub(super) fn hash_transcript_key(srv: &ServerKey, id: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mix = |mut h: u64, bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+        }
+        h
+    };
+    let h = mix(OFFSET, srv.as_str().as_bytes());
+    mix((h ^ 0xff).wrapping_mul(PRIME), id.as_bytes())
+}
+
+/// Explicit state machine deciding when `retain_global_user_messages` runs during active 30 s
+/// sweeps so `USER_FILES` (`Arc<[Attachment]>`, up to 20 MiB each) orphaned by `tab_hibernate`
+/// (which skips global retention to avoid racing page workers) are reclaimed promptly without
+/// per-sweep allocation churn or racing active foreground/history page loads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum UserRetainState {
+    #[default]
+    Unprimed,
+    /// Retained against `seen` (sorted deduplicated `(server, session_id)` hashes).
+    Clean { seen: Vec<u64>, quiet_sweeps: u8 },
+    /// A transcript disappeared or a periodic pass came due while unsafe; retry when safe.
+    Pending { seen: Vec<u64> },
+}
+
+pub(super) enum UserRetainEvent {
+    Sweep { current: Vec<u64>, removed_any: bool, full_rest: bool, safe: bool },
+    /// `on_tab_closed` already ran `retain_global_user_messages` after dropping `dropped`.
+    ExternalRetained { dropped: Vec<u64> },
+}
+
+pub(super) fn step_user_retain(state: &mut UserRetainState, event: UserRetainEvent) -> bool {
+    match event {
+        UserRetainEvent::ExternalRetained { dropped } => {
+            let mut seen = match std::mem::take(state) {
+                UserRetainState::Unprimed => return false,
+                UserRetainState::Clean { seen, .. } | UserRetainState::Pending { seen } => seen,
+            };
+            seen.retain(|h| !dropped.contains(h));
+            *state = UserRetainState::Clean { seen, quiet_sweeps: 0 };
+            false
+        }
+        UserRetainEvent::Sweep { mut current, removed_any, full_rest, safe } => {
+            current.sort_unstable();
+            current.dedup();
+            let prev = std::mem::take(state);
+            let due = if full_rest {
+                true
+            } else {
+                match &prev {
+                    UserRetainState::Unprimed | UserRetainState::Pending { .. } => true,
+                    UserRetainState::Clean { seen, quiet_sweeps } => {
+                        removed_any
+                            || seen.iter().any(|h| current.binary_search(h).is_err())
+                            || quiet_sweeps.saturating_add(1) >= PERIODIC_USER_RETAIN_SWEEPS
+                    }
+                }
+            };
+            if due {
+                if safe {
+                    *state = UserRetainState::Clean { seen: current, quiet_sweeps: 0 };
+                    true
+                } else {
+                    *state = UserRetainState::Pending { seen: current };
+                    false
+                }
+            } else {
+                let next_quiet = match prev {
+                    UserRetainState::Clean { quiet_sweeps, .. } => quiet_sweeps.saturating_add(1),
+                    UserRetainState::Unprimed | UserRetainState::Pending { .. } => 0,
+                };
+                *state = UserRetainState::Clean { seen: current, quiet_sweeps: next_quiet };
+                false
+            }
+        }
+    }
 }
