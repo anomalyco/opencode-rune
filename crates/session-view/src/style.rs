@@ -116,6 +116,8 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     let closing = crate::disclosure::is_shutting(s, key);
     // `hideDetails={props.parts.every((part) => !part.text.trim())}` (`thought.tsx:50`).
     let has_details = parts.iter().any(|part| !part.body.trim().is_empty());
+    let open = open && has_details;
+    let closing = closing && has_details;
     let thinking_word = opencode_i18n::t!("ui.sessionTurn.status.thinking");
     let thought_word = opencode_i18n::t!("ui.message.thought");
     let title = if streaming { crate::working::shimmer(s, p, thinking_word, UI) } else { text(thought_word).font(UI).color(p.muted) };
@@ -170,13 +172,13 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
         None => {}
     }
     if !open && let Some(took) = &duration {
-        trigger = trigger.help(format!("{thought_word} \u{00b7} {took}")).help_above();
+        trigger = trigger.help(format!("{thought_word} \u{00b7} {took}")).help_above().help_anchor("thought");
     }
     // A row whose thoughts are all empty is neither expandable nor clickable (`hideDetails`).
     let hold = format!("{key}/head");
     let fold_row = row_key.map(str::to_owned).or_else(|| crate::disclosure::row_key(key)).unwrap_or_else(|| hold.clone());
     // Collapse-only fallback for `sweeps_end`: skip walking reasoning text while shut or closing.
-    let hint = if has_details && open { thought_height_hint(parts) } else { 0.0 };
+    let hint = if open { thought_height_hint(parts) } else { 0.0 };
     let trigger = if has_details {
         let a = el().key("arrow").w(16.0).h(24.0).center().child(arrow(p, open));
         trigger
@@ -198,12 +200,12 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     if has_details {
         head = head.fill(p.bg_base);
     }
-    if (open || closing) && has_details {
+    if open || closing {
         let soft = rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() };
         head = head.sticky_top(sticky).stuck_shadow(soft);
     }
     let mut c = col().w_full().child(head);
-    if (open || closing) && has_details {
+    if open || closing {
         c = c.child(reasoning_body::<S>(p, key, default_open, fold_row, hold, hint, parts, closing, fade, 0.0));
     }
     c
