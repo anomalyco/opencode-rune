@@ -201,7 +201,8 @@ thread_local! {
 }
 
 fn rest_flat_calls_cache() {
-    FLAT_CALLS_CACHE.with_borrow_mut(|cache| {
+    FLAT_CALLS_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
         cache.clear();
         cache.shrink_to_fit();
     });

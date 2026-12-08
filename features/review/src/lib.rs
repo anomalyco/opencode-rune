@@ -181,7 +181,13 @@ impl SessionReview {
 
     pub(crate) fn has_full_texts(&self) -> bool { self.diffs.full_text_bytes() > 0 || self.narrow.has_full_texts() }
 
-    pub(crate) fn clear_full_texts(&mut self) { self.diffs.clear_full_texts(); self.narrow.clear_full_texts(); }
+    pub(crate) fn clear_full_texts(&mut self) {
+        if (self.diffs.clear_full_texts() | self.narrow.clear_full_texts())
+            && let Load::Ready { revision, .. } | Load::NoVcs { revision, .. } = &mut self.load
+        {
+            *revision = 0;
+        }
+    }
 
     pub(crate) fn drop_heavy_off_ui(self) {
         if !self.diffs.files().is_empty() || !self.meta.is_empty() {
@@ -536,9 +542,10 @@ fn meta_lines(meta: &[ReviewFileMeta]) -> usize {
 pub(crate) fn diff_bytes(files: &[FileDiff]) -> usize {
     files.iter().fold(0usize, |acc, f| {
         let h = f.hunks.iter().fold(0usize, |a, hk| {
-            hk.lines.iter().fold(a.saturating_add(hk.section.len()), |b, l| b.saturating_add(l.text.len()))
+            let base = a.saturating_add(std::mem::size_of_val(hk)).saturating_add(hk.section.len());
+            hk.lines.iter().fold(base, |b, l| b.saturating_add(std::mem::size_of_val(l)).saturating_add(l.text.len()))
         });
-        acc.saturating_add(h).saturating_add(f.old_path.as_ref().map_or(0, String::len)).saturating_add(f.new_path.as_ref().map_or(0, String::len))
+        acc.saturating_add(std::mem::size_of_val(f)).saturating_add(h).saturating_add(f.old_path.as_ref().map_or(0, String::len)).saturating_add(f.new_path.as_ref().map_or(0, String::len))
     })
 }
 
@@ -628,14 +635,11 @@ impl ReviewPane {
 
     pub(crate) fn evict_inactive_sessions(&mut self, keep: &str, active: Option<&str>) {
         loop {
-            let inactive: usize = self.sessions.iter()
-                .filter(|(k, _)| k.as_str() != keep && active != Some(k.as_str()))
-                .map(|(_, sr)| sr.retained_bytes()).fold(0, usize::saturating_add);
-            if self.sessions.len() <= REVIEW_SESSIONS_CAP && inactive <= REVIEW_SESSIONS_MAX_INACTIVE_BYTES { break; }
             let asked_id = self.asked.as_ref().map(|(sid, ..)| sid.as_str());
-            let oldest = self.sessions.iter()
-                .filter(|(k, _)| { let id = k.as_str(); id != keep && active != Some(id) && asked_id != Some(id) && !self.waiting.contains(id) })
-                .min_by_key(|(_, sr)| sr.last_used).map(|(k, _)| k.clone());
+            let can_evict = |id: &str| id != keep && active != Some(id) && asked_id != Some(id) && !self.waiting.contains(id);
+            let inactive: usize = self.sessions.iter().filter(|(k, _)| can_evict(k.as_str())).map(|(_, sr)| sr.retained_bytes()).fold(0, usize::saturating_add);
+            if self.sessions.len() <= REVIEW_SESSIONS_CAP && inactive <= REVIEW_SESSIONS_MAX_INACTIVE_BYTES { break; }
+            let oldest = self.sessions.iter().filter(|(k, _)| can_evict(k.as_str())).min_by_key(|(_, sr)| sr.last_used).map(|(k, _)| k.clone());
             let Some(id) = oldest else { break };
             if let Some(evicted) = self.sessions.remove(&id) { evicted.drop_heavy_off_ui(); }
         }
@@ -659,7 +663,7 @@ impl ReviewPane {
         }
     }
 
-    /// Whether `prune_cache` would remove any cached diff, VCS record, or orphaned `waiting` key.
+    /// Whether `prune_cache` would remove any cached diff, VCS record, orphaned `waiting` key, or cold `full_texts`.
     pub fn has_prunable_cache(&self, keep_sessions: &HashSet<&str>, keep_dirs: &HashSet<String>) -> bool {
         self.cache.keys().any(|k| match k {
             ReviewCacheKey::Turn { session_id, .. } => !keep_sessions.contains(session_id.as_str()),

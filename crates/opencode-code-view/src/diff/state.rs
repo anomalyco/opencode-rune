@@ -358,6 +358,13 @@ impl DiffDocState {
     /// it was asked to, and under "Show all lines" the rest open too.
     pub fn attach_file_text(&mut self, path: &str, text: &str) -> bool {
         let active = self.files.get(self.only.unwrap_or(self.visible)).map(|f| f.path().to_owned());
+        if let Some(act) = active.as_deref().filter(|&a| a != path) {
+            let new_bytes = super::full_texts::estimate_bytes(path, text);
+            if self.full_texts.entry_bytes_of(act).saturating_add(new_bytes) > super::full_texts::MAX_FULL_TEXT_BYTES {
+                self.text_failed(path);
+                return false;
+            }
+        }
         self.full_texts.insert(path.to_owned(), SourceLines::new(text));
         let evicted = self.full_texts.evict_over_budget(|p| p == path || active.as_deref() == Some(p));
         self.recompute_metrics();
@@ -377,11 +384,11 @@ impl DiffDocState {
 
     pub fn full_text_bytes(&self) -> usize { self.full_texts.total_bytes() }
 
-    /// Drops all cached full file texts, shrinks storage, and refolds unchanged gaps.
+    /// Drops all cached full file texts, shrinks storage, clears measured heights, and refolds gaps.
     pub fn clear_full_texts(&mut self) -> bool {
         if self.full_texts.is_empty() { return false; }
         self.full_texts.clear(); self.recompute_metrics(); self.step_file_folds(None, FoldEvent::Fold);
-        crate::clear_shrink_map(&mut self.chunks.borrow_mut(), 16); self.rebuild(); true
+        crate::clear_shrink_map(&mut self.chunks.borrow_mut(), 16); self.heights.clear(); self.rebuild(); true
     }
 
     /// The text of `path` can't be had: ranges waiting on it fold again.

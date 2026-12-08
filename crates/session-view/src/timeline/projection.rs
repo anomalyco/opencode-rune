@@ -754,7 +754,7 @@ fn inbox_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
 }
 
 pub(super) fn rest_trim() -> Vec<(u64, String)> {
-    SESSIONS.with_borrow_mut(|m| { m.trim_to(REST_KEPT); m.keys().map(|k| (k.0, k.1.clone())).collect() })
+    SESSIONS.with(|c| c.try_borrow_mut().map(|mut m| { m.trim_to(REST_KEPT); m.keys().map(|k| (k.0, k.1.clone())).collect() }).unwrap_or_default())
 }
 
 /// Where the timeline's region learns a partial projection was filled in: an input of the

@@ -265,7 +265,8 @@ pub(super) fn rows<S: TimelineHost>(
 }
 
 pub(super) fn rest_trim(kept: &[(u64, String)]) {
-    TURNS.with_borrow_mut(|m| {
+    TURNS.with(|cell| {
+        let Ok(mut m) = cell.try_borrow_mut() else { return };
         if !kept.is_empty() {
             m.retain(|k, _| kept.iter().any(|(src, id)| *src == k.0 && id == &k.1));
         }

@@ -61,10 +61,8 @@ impl NarrowReview {
         self.open.iter().any(|(_, d)| d.full_text_bytes() > 0)
     }
 
-    pub(crate) fn clear_full_texts(&mut self) {
-        for (_, d) in &mut self.open {
-            d.clear_full_texts();
-        }
+    pub(crate) fn clear_full_texts(&mut self) -> bool {
+        self.open.iter_mut().fold(false, |cleared, (_, d)| cleared | d.clear_full_texts())
     }
 
     fn shrink_slack(&mut self) {
@@ -121,10 +119,15 @@ impl NarrowReview {
                 .saturating_add(f.text(rune_kit::diff::Side::New).map_or(0, str::len))
                 .saturating_add(NARROW_DOC_BASE_BYTES);
             if !self.open.is_empty() && used.saturating_add(est) > NARROW_OPEN_MAX_BYTES {
-                break;
+                continue;
             }
             let doc = DiffDocState::inline(f.clone());
-            used = used.saturating_add(m.path.len()).saturating_add(doc_bytes(&doc));
+            let actual = m.path.len().saturating_add(doc_bytes(&doc));
+            if !self.open.is_empty() && used.saturating_add(actual) > NARROW_OPEN_MAX_BYTES {
+                drop_off_ui(doc.into_prepared());
+                continue;
+            }
+            used = used.saturating_add(actual);
             self.open.push((m.path.clone(), doc));
         }
     }

@@ -27,6 +27,14 @@ fn entry_bytes(path: &str, src: &SourceLines) -> usize {
         .saturating_add((src.len() as usize).saturating_mul(std::mem::size_of::<(u32, u32)>()))
 }
 
+pub(crate) fn estimate_bytes(path: &str, text: &str) -> usize {
+    let lines = text.as_bytes().iter().filter(|&&b| b == b'\n').count()
+        + usize::from(!text.is_empty() && !text.ends_with('\n'));
+    path.len()
+        .saturating_add(text.len())
+        .saturating_add(lines.saturating_mul(std::mem::size_of::<(u32, u32)>()))
+}
+
 impl FullTextCache {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -52,12 +60,31 @@ impl FullTextCache {
         self.entries.values().map(|e| &e.src)
     }
 
+    pub(crate) fn entry_bytes_of(&self, path: &str) -> usize {
+        self.entries.get(path).map_or(0, |e| e.bytes)
+    }
+
+    pub(crate) fn remove(&mut self, path: &str) {
+        if let Some(removed) = self.entries.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            if self.entries.is_empty() {
+                self.entries.shrink_to_fit();
+            } else {
+                crate::shrink_map_slack(&mut self.entries, 4);
+            }
+        }
+    }
+
+    /// Compares full texts present on both sides so budget-driven evictions or manual expansions
+    /// do not force a document swap, while still mismatching when `other` was pruned empty on rest
+    /// and `self` carries texts to restore.
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.entries.len() == other.entries.len()
-            && self
-                .entries
-                .iter()
-                .all(|(k, v)| other.entries.get(k).is_some_and(|c| c.src.text() == v.src.text()))
+        if !self.entries.is_empty() && other.entries.is_empty() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .all(|(k, v)| other.entries.get(k).is_none_or(|c| c.src.text() == v.src.text()))
     }
 
     pub(crate) fn touch(&mut self, path: &str) {
@@ -132,9 +159,17 @@ impl FullTextCache {
             let path = f.path();
             if active_path == Some(path) { continue; }
             let Some(text) = f.text(rune_kit::diff::Side::New) else { continue };
-            if self.is_empty() || self.contains_key(path) || self.total_bytes.saturating_add(text.len()) <= MAX_FULL_TEXT_BYTES {
+            let est = estimate_bytes(path, text);
+            if est > MAX_FULL_TEXT_BYTES && !self.is_empty() {
+                self.remove(path);
+                continue;
+            }
+            let prev = self.entry_bytes_of(path);
+            if self.is_empty() || self.total_bytes.saturating_sub(prev).saturating_add(est) <= MAX_FULL_TEXT_BYTES {
                 self.insert(path.to_owned(), SourceLines::new(text));
                 let _ = self.evict_over_budget(|p| active_path == Some(p));
+            } else if prev > 0 {
+                self.remove(path);
             }
         }
         if let Some(active) = active_path { self.touch(active); }

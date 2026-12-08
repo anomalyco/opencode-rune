@@ -133,7 +133,8 @@ thread_local! {
 }
 
 fn rest_open_diffs() {
-    OPEN_DIFFS.with_borrow_mut(|cache| {
+    OPEN_DIFFS.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
         cache.clear();
         cache.shrink_to_fit();
     });
@@ -148,12 +149,19 @@ fn file_diff_bytes(fd: &FileDiff) -> usize {
         });
         acc.saturating_add(std::mem::size_of_val(hk)).saturating_add(hk.section.len()).saturating_add(lines)
     });
+    let side_bytes = |side: rune_kit::diff::Side| {
+        fd.text(side).map_or(0, |t| {
+            let lines = t.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!t.is_empty() && !t.ends_with('\n'));
+            t.len().saturating_add(lines.saturating_mul(std::mem::size_of::<(u32, u32)>()))
+        })
+    };
     std::mem::size_of_val(fd)
         .saturating_add(hunks)
         .saturating_add(fd.old_path.as_ref().map_or(0, String::len))
         .saturating_add(fd.new_path.as_ref().map_or(0, String::len))
-        .saturating_add(fd.text(rune_kit::diff::Side::Old).map_or(0, str::len))
-        .saturating_add(fd.text(rune_kit::diff::Side::New).map_or(0, str::len))
+        .saturating_add(side_bytes(rune_kit::diff::Side::Old))
+        .saturating_add(side_bytes(rune_kit::diff::Side::New))
 }
 
 fn cached_open_input_diff(c: &Call, path: &str) -> std::rc::Rc<FileDiff> {
