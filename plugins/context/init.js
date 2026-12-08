@@ -15,7 +15,6 @@ module.exports = plugin.defineWindow((ctx) => {
         Sessions: ctx.GetService("Sessions"),
         Models: ctx.GetService("Models"),
         Server: ctx.GetService("Server"),
-        Process: ctx.GetService("Process"),
         Images: ctx.GetService("Images"),
         I18n,
         Theme: ctx.GetService("Theme"),

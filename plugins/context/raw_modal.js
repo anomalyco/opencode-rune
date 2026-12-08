@@ -6,13 +6,6 @@ const ui = require("@opencode/ui");
 const palette = require("./palette");
 const analyze = require("./analyze");
 
-const LEGACY_SYS_MAP = Object.freeze({
-    cm: ["raw_cm", "core/codemode"],
-    mcp: ["raw_mcp", "core/mcp-guidance"],
-    sk: ["raw_skills", "core/skill-guidance"],
-    ref: ["raw_refs", "core/reference-guidance"],
-});
-
 let S = null;
 
 function lc(v) {
@@ -66,36 +59,6 @@ function findMatchingRawPart(items, target) {
                 || (src && tCat && sys.find((x) => x.cat === tCat && ((x.ref && lc(x.ref.source) === src) || lc(x.wire).includes(src))))
                 || (src && sys.find((x) => (x.ref && lc(x.ref.source) === src) || lc(x.wire).includes(src)))
                 || (tCat && sys.find((x) => x.cat === tCat));
-            if (hit) return hit;
-        }
-    } else if (t && t.k) {
-        // Legacy `./fallback.js` ref branch
-        if (t.k === "sys_unpersisted" || t.k === "sys_base") {
-            return items.find((x) => x.wire === "system[0]") || items.find((x) => x.slot === "system") || items[0];
-        }
-        if (t.k === "raw_tools_note") return items.find((x) => x.slot === "tools") || items[0];
-        if (t.mid) {
-            const byMid = items.filter((x) => x.ref && x.ref.mid === t.mid);
-            if (byMid.length > 0) {
-                return (t.cid && byMid.find((x) => x.ref.k === "tool" && x.ref.cid === t.cid))
-                    || (typeof t.idx === "number" && byMid.find((x) => x.ref.k === t.k && x.ref.idx === t.idx))
-                    || (t.name && byMid.find((x) => x.ref.k === t.k && x.ref.name === t.name))
-                    || byMid.find((x) => x.ref.k === t.k)
-                    || (tCat && byMid.find((x) => x.cat === tCat))
-                    || byMid[0];
-            }
-        }
-        if (t.k === "ag" && typeof t.idx === "number") {
-            const hit = items.find((x) => x.ref && x.ref.k === "ag" && x.ref.idx === t.idx);
-            if (hit) return hit;
-        }
-        if (t.k === "inst" && t.key) {
-            const hit = items.find((x) => (x.ref && x.ref.k === "inst" && x.ref.key === t.key) || (x.wire && x.wire.includes(t.key)));
-            if (hit) return hit;
-        }
-        const mapped = LEGACY_SYS_MAP[t.k];
-        if (mapped) {
-            const hit = items.find((x) => (x.ref && x.ref.k === mapped[0]) || (x.wire && x.wire.includes(mapped[1])));
             if (hit) return hit;
         }
     }
@@ -447,38 +410,18 @@ function buildToolInfo(inp, out, err, inTok, outTok, errTok) {
     return { inp, out, err, inTok, outTok, errTok, outFrac: lIn / lTot, errFrac: (lIn + lOut) / lTot };
 }
 
-// Tiny string fallback ONLY for `./fallback.js` local SQLite payloads lacking `sections`.
-function parseToolPayload(text) {
-    const raw = String(text || "");
-    if (!raw.startsWith("\u2500\u2500 INPUT \u2500\u2500\n")) return null;
-    const outSep = "\n\n\u2500\u2500 OUTPUT \u2500\u2500\n";
-    const oi = raw.indexOf(outSep);
-    if (oi < 0) return null;
-    const inp = raw.slice("\u2500\u2500 INPUT \u2500\u2500\n".length, oi);
-    const rest = raw.slice(oi + outSep.length);
-    const errSep = rest.includes("\n\n\u2500\u2500 ERROR \u2500\u2500\n") ? "\n\n\u2500\u2500 ERROR \u2500\u2500\n" : "\n\nERROR:\n";
-    const ei = rest.indexOf(errSep);
-    const out = ei >= 0 ? rest.slice(0, ei) : rest;
-    const err = ei >= 0 ? rest.slice(ei + errSep.length) : "";
-    const tok = (s) => (s.length > 0 ? Math.max(1, Math.round(s.length / 3.1)) : 0);
-    return buildToolInfo(inp, out, err, tok(inp), tok(out), tok(err));
-}
-
 function resolveToolView(ps) {
-    if (!ps || ps.status !== "ready") return null;
-    if (Array.isArray(ps.sections) && ps.sections.length > 0) {
-        const byKind = (k) => ps.sections.find((x) => x && x.kind === k);
-        const sIn = byKind("input"), sOut = byKind("output"), sErr = byKind("error");
-        return buildToolInfo(
-            (sIn && sIn.text) || "",
-            (sOut && sOut.text) || "",
-            (sErr && sErr.text) || "",
-            (sIn && sIn.tokens) || 0,
-            (sOut && sOut.tokens) || 0,
-            (sErr && sErr.tokens) || 0
-        );
-    }
-    return parseToolPayload(ps.text);
+    if (!ps || ps.status !== "ready" || !Array.isArray(ps.sections) || ps.sections.length === 0) return null;
+    const byKind = (k) => ps.sections.find((x) => x && x.kind === k);
+    const sIn = byKind("input"), sOut = byKind("output"), sErr = byKind("error");
+    return buildToolInfo(
+        (sIn && sIn.text) || "",
+        (sOut && sOut.text) || "",
+        (sErr && sErr.text) || "",
+        (sIn && sIn.tokens) || 0,
+        (sOut && sOut.tokens) || 0,
+        (sErr && sErr.tokens) || 0
+    );
 }
 
 function rawDialog(env, view) {
@@ -767,5 +710,4 @@ module.exports = {
     findMatchingRawPart,
     buildRailEntries,
     rowIndexForPart,
-    parseToolPayload,
 };

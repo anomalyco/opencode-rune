@@ -627,7 +627,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
 
     const hasOtherRow = includeFooterRows && snap.reconcile.kind === "under" && snap.unattributedTok >= Math.max(400, denom * 0.015);
     const hasMediaBucket = snap.buckets.some((b) => b.id === "media" && b.estTok > 0);
-    const hasMediaRow = includeFooterRows && snap.media.count > 0 && !(snap.media.measuredTok > 0) && !hasMediaBucket;
+    const hasMediaRow = includeFooterRows && snap.media.count > 0 && !hasMediaBucket;
 
     for (let bi = 0; bi < buckets.length; bi++) {
         const b = buckets[bi];
@@ -642,7 +642,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
 
         const ratio = suppressed ? 0 : Math.max(0, Math.min(1, b.displayTok / Math.max(1, denom)));
         const fw = Math.round(ratio * barW);
-        const canOpen = (b.items && b.items.length > 0) || b.id === "baseline";
+        const canOpen = b.items && b.items.length > 0;
         const isLastRow = bi === buckets.length - 1 && !hasOtherRow && !hasMediaRow && !(isSel && canOpen);
         const rowCorners = isFirstRow && isLastRow ? [5.5, 5.5, 5.5, 5.5] : isFirstRow ? [5.5, 5.5, 0, 0] : isLastRow ? [0, 0, 5.5, 5.5] : undefined;
 
@@ -653,12 +653,6 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
                 hint = subtleHint(`${inP}% in`);
             } else if (b.id === "media" && snap.media.count > 0) {
                 hint = subtleHint(`${snap.media.count}${snap.media.bytes > 0 ? ` \u00b7 ${analyze.fmtBytes(snap.media.bytes)}` : ""}`);
-            } else if (b.id === "skills" && snap.skillLoadedCount > 0) {
-                hint = subtleHint(`${snap.skillLoadedCount} loaded`);
-            } else if (b.id === "cm_catalog" && snap.cmUpdateCount > 0) {
-                hint = subtleHint(`+${snap.cmUpdateCount} ${snap.cmUpdateCount === 1 ? "update" : "updates"}`);
-            } else if (b.id === "mcp" && snap.mcpUpdateCount > 0) {
-                hint = subtleHint(`+${snap.mcpUpdateCount} ${snap.mcpUpdateCount === 1 ? "update" : "updates"}`);
             }
         }
 
@@ -714,17 +708,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
 
         if (isSel && canOpen) {
             const expLast = bi === buckets.length - 1 && !hasOtherRow && !hasMediaRow;
-            const list = b.items.slice();
-            if (b.id === "baseline" && !list.some((x) => x.id === "srv-sys-base" || (x.ref && (x.ref.kind === "system" || x.ref.k === "sys_base")))) {
-                list.unshift({
-                    id: "sys-base-prompt",
-                    label: "Base & model system prompt",
-                    tokens: 0,
-                    cat: "baseline",
-                    unpersisted: true,
-                    ref: { k: "sys_unpersisted" },
-                });
-            }
+            const list = b.items;
             const showAll = env.state.showAllCats[b.id] === true;
             const visible = showAll ? list : list.slice(0, 8);
             const extraCount = Math.max(0, list.length - visible.length);
@@ -750,17 +734,17 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
                     compact([
                         ui.text(it.label, {
                             ...SUB,
-                            color: it.unpersisted ? "text-muted" : "text-chrome",
+                            color: "text-chrome",
                             truncate: true,
                             shrink: true,
                             minW: 0,
                             grow: 1,
                         }),
                         clickable && ui.icon("chevron-right", { size: 12, color: "icon-weak", revealOnHover: true }),
-                        rText(it.unpersisted ? "default" : analyze.fmtTok(it.tokens), it.unpersisted ? 48 : 42, {
+                        rText(analyze.fmtTok(it.tokens), 42, {
                             ...MICRO,
                             tabular: true,
-                            color: it.unpersisted ? "text-faint" : "text-muted",
+                            color: "text-muted",
                             noWrap: true,
                         }),
                     ])
@@ -814,12 +798,6 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
                 compact([
                     ui.icon(CAT_ICON.unattributed, { size: 13, color: isSel ? "text-chrome" : "text-muted" }),
                     ui.text("Unattributed", { ...LINE, color: "text-muted", shrink: true, minW: 0, grow: 1 }),
-                    wide && !snap.baseRendered && snap.source === "api" && ui.text("initial setup not over HTTP", {
-                        ...MICRO,
-                        color: "text-faint",
-                        noWrap: true,
-                        help: "Stock remote server doesn't expose initial AGENTS.md, skills index, MCP instructions, tool catalog, or tool schemas over HTTP yet (needs /api/experimental/session/:id/context/usage).",
-                    }),
                     ui.box(
                         { w: barW, h: 3, radius: 1.5, fill: "surface-3", shrink: false, clip: true },
                         uW > 0 && hId ? [ui.image({ image: hId, w: uW, h: 3, fit: "cover" })] : []
@@ -830,9 +808,7 @@ function buildLedgerCard(env, view, pal, snap, buckets, innerW, includeFooterRow
             )
         );
         if (isSel) {
-            const note = snap.source === "api"
-                ? "Includes initial setup not exposed by this server over HTTP (AGENTS.md, skills, MCP, catalog), tool schemas, ephemeral plugin context hooks, and tokenizer variance."
-                : "Includes tokenizer variance, unpersisted request-time additions (tool schemas or ephemeral plugin context hooks), and any unmeasured media.";
+            const note = "Includes tokenizer variance, unpersisted request-time additions (tool schemas or ephemeral plugin context hooks), and any unmeasured media.";
             rows.push(
                 ui.col({ key: "ul-other-x", w: "full", minW: 0, pl: 33, pr: 12, py: 7, fill: "surface-1", corners: !hasMediaRow ? [0, 0, 5.5, 5.5] : undefined }, [
                     ui.text(note, { ...MICRO, color: "text-faint", wrap: true, w: "full", minW: 0, shrink: true }),
@@ -1060,7 +1036,7 @@ function panel(env, view, props) {
     );
     if (snap.source === "loading") {
         body.push(statusCard("u-loading", 32, 6, [
-            ui.text(snap.note ? `Reading active context (${snap.note})\u2026` : "Reading active context\u2026", { ...SUB, color: "text-muted" }),
+            ui.text("Reading active context\u2026", { ...SUB, color: "text-muted" }),
         ]));
     } else if (snap.source === "error") {
         body.push(statusCard("u-error", 28, 8, compact([

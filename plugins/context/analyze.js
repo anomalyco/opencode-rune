@@ -3,14 +3,9 @@
 //   - GET /api/experimental/session/:id/context/raw?includePrompt=true
 //   - GET /api/session/:id/message/:mid (lazy single-part text & on-demand media)
 //
-// Queries the server API FIRST on both local and remote servers. When a stock
-// server returns non-OK (e.g. 404), delegates to optional `./fallback.js` if present.
+// Pure HTTP client: when an older server returns 404/501, shows an upgrade prompt.
 
-// TEMPORARY stock-server fallback: delete `fallback.js` once anomalyco/opencode#68429 ships everywhere.
-let fallback = null;
-try { fallback = require("./fallback"); } catch (_e) { fallback = null; }
-
-const MISSING_SERVER_ERR = "Context breakdown requires a server with /api/experimental/session/:id/context/usage.";
+const UPGRADE_SERVER_ERR = "Context breakdown requires a newer OpenCode server. Upgrade your server and retry.";
 const CATS = ["compaction", "codemode", "files", "shell", "agents", "media", "skills", "agents_global", "agents_local", "mcp", "cm_catalog", "baseline", "reasoning", "chat", "notices"];
 const CAT_SET = new Set(CATS);
 const MAX_TEXT = 120000;
@@ -28,49 +23,6 @@ function truncateText(str) {
     const s = String(str || "");
     const truncated = s.length > MAX_TEXT;
     return { chars: s.length, truncated, text: truncated ? s.slice(0, MAX_TEXT) + "\n\n\u2026 (truncated)" : s };
-}
-
-function truncOutJs(v) {
-    const s = String(v || "");
-    if (s.length <= 1250) return s;
-    let end = 0, k = 0;
-    for (const c of s) { if (k === 1250) break; end += c.length; k++; }
-    return end === s.length ? s : s.slice(0, end) + "\n[truncated]";
-}
-
-function serToolOutJs(arr) {
-    return (Array.isArray(arr) ? arr : [])
-        .map((it) => (it && it.type === "text" ? it.text || "" : `[Attached ${(it && it.mime) || "media"}${it && it.name ? `: ${it.name}` : ""}]`))
-        .join("\n");
-}
-
-function recentMsgTextJs(m) {
-    if (!m || typeof m !== "object") return "";
-    if (m.type === "user") {
-        const sk = (Array.isArray(m.skills) ? m.skills : []).filter((s) => s && s.text !== undefined).map((s) => `[Skill activated: ${s.name}]\n${s.text}`);
-        const fl = (Array.isArray(m.files) ? m.files : []).map((f) => `[Attached ${f.mime}: ${f.name || "inline attachment"}]`);
-        return [...sk, `[User]: ${m.text || ""}`, ...fl].join("\n");
-    }
-    if (m.type === "location-switched") return `[User]: The working directory has been changed to ${(m.location && m.location.directory) || ""}.`;
-    if (m.type === "assistant") {
-        const out = [];
-        for (const p of (Array.isArray(m.content) ? m.content : [])) {
-            if (!p) continue;
-            if (p.type === "text") out.push(`[Assistant]: ${p.text || ""}`);
-            else if (p.type === "tool") {
-                const st = p.state || {};
-                const inp = typeof st.input === "string" ? st.input : JSON.stringify(st.input || {});
-                out.push(`[Assistant tool call]: ${p.name}(${inp})`);
-                if (st.status === "completed") out.push(`[Tool result]: ${truncOutJs(serToolOutJs(st.content))}`);
-                else if (st.status === "error") out.push(`[Tool error]: ${(st.error && st.error.message) || ""}`);
-            }
-        }
-        return out.join("\n");
-    }
-    if (m.type === "synthetic") return `[Synthetic context]: ${m.text || ""}`;
-    if (m.type === "skill") return `[Skill activated: ${m.name || "skill"}]\n${m.text || ""}`;
-    if (m.type === "shell" && !(m.metadata && m.metadata.background === true)) return `[Shell]: ${m.command || ""}\n${truncOutJs((m.output && m.output.output) || "")}`;
-    return "";
 }
 
 function fmtTok(n) {
@@ -162,10 +114,9 @@ function finalizeSnapshot(o, win, session, models) {
         limit, compactionTrigger,
         usagePct: limit && measured > 0 ? Math.round((measured / limit) * 100) : null,
         overflow: limit != null && measured > limit,
-        compacted: !!o.compacted, baseEstTok: o.baseEstTok || 0, baseRendered: !!o.baseRendered,
-        skillLoadedCount: o.skillLoadedCount || 0, mcpUpdateCount: o.mcpUpdateCount || 0, cmUpdateCount: o.cmUpdateCount || 0,
+        compacted: !!o.compacted, baseEstTok: o.baseEstTok || 0,
         estTotal, reconcile, buckets, unattributedTok, media: o.media, steps: o.steps,
-        sig: `${o.sid}:${o.source}:${measured}:${estTotal}:${o.steps.length}:${o.media.count}:${o.media.measuredTok || 0}:${limit || 0}`,
+        sig: `${o.sid}:${o.source}:${measured}:${estTotal}:${o.steps.length}:${o.media.count}:${limit || 0}`,
     };
 }
 
@@ -242,33 +193,18 @@ function snapshotFromServer(sid, srv, session, models) {
         lastIn, lastRead, lastWrite,
         sessIn: num(cs.input, lastIn), sessRead: num(cs.cacheRead, lastRead), sessWrite: num(cs.cacheWrite, lastWrite),
         cacheMissCount: num(c.misses, 0), cacheStepCount: steps.length,
-        compacted: !!srv.compacted, baseRendered: available || !!(byId.baseline && byId.baseline.estTok > 0),
+        compacted: !!srv.compacted,
     }, w, session, models);
 }
 
-// Tiny adapter for disposable `./fallback.js` output (and empty loading/error snapshots).
-function snapshotFromFallback(sid, source, note, raw, session, models) {
-    const r = raw || {}, lastU = r.lastUsage && typeof r.lastUsage === "object" ? r.lastUsage : null, su = session && session.usage;
-    const lastIn = lastU ? num(lastU.input, 0) : (su ? su.input : 0);
-    const lastRead = lastU ? num(lastU.cacheRead, 0) : (su ? su.cacheRead : 0);
-    const lastWrite = lastU ? num(lastU.cacheWrite, 0) : (su ? su.cacheWrite : 0);
-    const bEst = r.bucketEst || {}, bCnt = r.bucketCnt || {}, bItems = r.bucketItems || {};
-    const rawBuckets = [];
-    let estTotal = 0;
-    for (const cid of CATS) {
-        const est = Math.max(0, num(bEst[cid], 0));
-        estTotal += est;
-        if (est > 0) rawBuckets.push({ id: cid, estTok: est, count: Math.max(0, num(bCnt[cid], 0)), inTok: cid === "codemode" ? num(r.codeInTok, 0) : null, outTok: cid === "codemode" ? num(r.codeOutTok, 0) : null, items: Array.isArray(bItems[cid]) ? bItems[cid] : [] });
-    }
-    const steps = Array.isArray(r.steps) ? r.steps : [], ct = r.cacheTotals || null, rm = r.media || {};
-    const media = { count: num(rm.count, 0), bytes: num(rm.bytes, 0), sampleDims: Array.isArray(rm.sampleDims) ? rm.sampleDims : [], mimes: Array.isArray(rm.mimes) ? rm.mimes : [], measuredTok: num(rm.measuredTok, 0) };
+function emptySnapshot(sid, source, note, session, models) {
+    const su = session && session.usage;
+    const lastIn = su ? num(su.input, 0) : 0, lastRead = su ? num(su.cacheRead, 0) : 0, lastWrite = su ? num(su.cacheWrite, 0) : 0;
     return finalizeSnapshot({
-        sid, source, note, measured: lastIn + lastRead + lastWrite, estTotal, rawBuckets, steps, media,
-        lastIn, lastRead, lastWrite,
-        sessIn: ct ? num(ct.input, lastIn) : lastIn, sessRead: ct ? num(ct.read, lastRead) : lastRead, sessWrite: ct ? num(ct.write, lastWrite) : lastWrite,
-        cacheMissCount: ct ? num(ct.misses, 0) : 0, cacheStepCount: ct ? num(ct.steps, steps.length) : steps.length,
-        compacted: !!r.compacted, baseEstTok: num(r.baseEstTok, 0), baseRendered: !!r.baseRendered,
-        skillLoadedCount: num(r.skillLoadedCount, 0), mcpUpdateCount: num(r.mcpUpdateCount, 0), cmUpdateCount: num(r.cmUpdateCount, 0),
+        sid, source, note, measured: lastIn + lastRead + lastWrite, estTotal: 0, rawBuckets: [], steps: [],
+        media: { count: 0, bytes: 0, sampleDims: [], mimes: [] },
+        lastIn, lastRead, lastWrite, sessIn: lastIn, sessRead: lastRead, sessWrite: lastWrite,
+        cacheMissCount: 0, cacheStepCount: 0, compacted: false,
     }, null, session, models);
 }
 
@@ -292,20 +228,16 @@ async function getUsageWithText(env, sid, seqHint) {
 }
 
 function startUsageFetch(env, dbStates, sid, key, prev) {
-    dbStates[sid] = { kind: "loading", key, prev, pages: 0 };
+    dbStates[sid] = { kind: "loading", key, prev };
     task.spawn(async () => {
         const commit = (next) => { const cur = dbStates[sid]; if (cur && cur.key === key) { dbStates[sid] = next; env.refresh(); } };
         try {
-            const srv = await tryServerGet(env, `/api/experimental/session/${sid}/context/usage`, 4);
+            const srv = await tryServerGet(env, `/api/experimental/session/${sid}/context/usage`, 8);
             if (srv && Array.isArray(srv.buckets)) {
                 if (srv.throughSeq != null) knownSeq[sid] = srv.throughSeq;
-                return commit({ kind: "ready", source: "server", note: "server /context/usage", key, srv });
+                return commit({ kind: "ready", key, srv });
             }
-            if (!fallback) return commit({ kind: "error", key, reason: MISSING_SERVER_ERR, prev });
-            const fb = await fallback.loadUsage(env, sid, (pg) => { const cur = dbStates[sid]; if (cur && cur.key === key) cur.pages = pg; });
-            commit(fb && fb.ok
-                ? { kind: "ready", source: fb.source, note: fb.note, key, raw: fb.raw }
-                : { kind: "error", key, reason: (fb && fb.error) || "request failed", prev });
+            commit({ kind: "error", key, reason: UPGRADE_SERVER_ERR, prev });
         } catch (e) {
             commit({ kind: "error", key, reason: String(e), prev });
         }
@@ -316,16 +248,15 @@ function load(env, dbStates, sid, session) {
     const key = `${sid}:${session ? session.messagesVersion : 0}`;
     const cur = dbStates[sid];
     if (sid && (!cur || cur.key !== key)) {
-        const prev = cur ? (cur.kind === "ready" ? { source: cur.source, note: cur.note, srv: cur.srv, raw: cur.raw } : cur.prev) : null;
+        const prev = cur ? (cur.kind === "ready" ? { srv: cur.srv } : cur.prev) : null;
         startUsageFetch(env, dbStates, sid, key, prev);
     }
     const st = dbStates[sid];
     const entry = st && st.kind === "ready" ? st : st && st.prev;
-    if (entry) return entry.srv ? snapshotFromServer(sid, entry.srv, session, env.Models) : snapshotFromFallback(sid, entry.source || "api", entry.note, entry.raw, session, env.Models);
-    const empty = snapshotFromFallback(sid, "api", null, null, session, env.Models);
-    if (sid && st && st.kind === "loading") { empty.source = "loading"; empty.note = st.pages > 0 ? `page ${st.pages}` : null; }
-    else if (sid && st && st.kind === "error") { empty.source = "error"; empty.note = st.reason || "failed to load messages"; }
-    return empty;
+    if (entry && entry.srv) return snapshotFromServer(sid, entry.srv, session, env.Models);
+    if (sid && st && st.kind === "loading") return emptySnapshot(sid, "loading", null, session, env.Models);
+    if (sid && st && st.kind === "error") return emptySnapshot(sid, "error", st.reason || UPGRADE_SERVER_ERR, session, env.Models);
+    return emptySnapshot(sid, "empty", null, session, env.Models);
 }
 
 async function fetchRawIndex(env, sid) {
@@ -356,13 +287,11 @@ async function fetchRawIndex(env, sid) {
             messageCount: msgIds.size || msgParts, totalChars, totalEstTok, items,
         };
     }
-    if (!fallback) return { ok: false, error: MISSING_SERVER_ERR };
-    return fallback.fetchRawIndex(env, sid, await getUsageWithText(env, sid));
+    return { ok: false, error: UPGRADE_SERVER_ERR };
 }
 
 function createMediaCollector() {
     const images = [];
-    let unresolved = false;
     const modOf = (m) => (m === "application/pdf" ? "pdf" : m.startsWith("audio/") ? "audio" : m.startsWith("video/") ? "video" : "binary");
     const add = (entry, fallbackName, allowNonImage) => {
         if (!entry || typeof entry !== "object") return;
@@ -383,7 +312,7 @@ function createMediaCollector() {
             images.push({ name, mime, bytes, modality: modOf(mime), nonImage: true });
         }
     };
-    return { images, isUnresolved: () => unresolved, add };
+    return { images, add };
 }
 
 function formatToolPart(p, media) {
@@ -437,7 +366,7 @@ function extractMessageMedia(m, content, ref, media) {
 }
 
 function formatCompaction(m, tag) {
-    if (tag === "kept" || m.type !== "compaction") return { meta: `serialized into <recent-context> (${m.type})`, text: recentMsgTextJs(m) || String(m.text || JSON.stringify(m, null, 2)) };
+    if (m.type !== "compaction") return { meta: `serialized into <recent-context> (${m.type})`, text: String(m.text || JSON.stringify(m, null, 2)) };
     if (tag === "native" || (m.native && m.native.messages && !m.summary)) return { meta: "native provider checkpoint", text: JSON.stringify((m.native && m.native.messages) || [], null, 2) };
     if (tag === "recent") return { meta: "stored recent context", text: String((m.metadata && m.metadata.recent) || "") };
     let text = String(m.summary || "");
@@ -452,21 +381,20 @@ async function fetchItemText(env, sid, item, throughSeq) {
     if (!item || !item.ref) return { ok: false, error: "Preview unavailable for this item." };
     const ref = item.ref;
 
-    // 1. Prompt-backed refs (`system`, `instruction`, `tools` + legacy fallback equivalents).
-    if (ref.kind === "system" || ref.k === "sys_base" || ref.k === "sys_unpersisted") {
+    // 1. Prompt-backed refs (`system`, `instruction`, `tools`).
+    if (ref.kind === "system") {
         const srv = await getUsageWithText(env, sid, throughSeq);
         const sys = srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system : [];
-        const hit = (ref.kind === "system" && findPromptEntry(sys, ref, item)) || sys[0];
+        const hit = findPromptEntry(sys, ref, item) || sys[0];
         if (hit && hit.text) return { ok: true, meta: `live server \u00b7 ${hit.source || "system[0]"}`, ...truncateText(hit.text) };
-        if (fallback) { const fb = await fallback.fetchItemText(env, sid, ref.k ? item : { ...item, ref: { k: "sys_base" } }); if (fb) return fb; }
-        return { ok: false, error: MISSING_SERVER_ERR };
+        return { ok: false, error: UPGRADE_SERVER_ERR };
     }
     if (ref.kind === "instruction" && !ref.messageID) {
         const srv = await getUsageWithText(env, sid, throughSeq);
         const hit = findPromptEntry(srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system : [], ref, item);
         return hit && hit.text ? { ok: true, meta: `live server \u00b7 ${hit.source || "system"}`, ...truncateText(hit.text) } : { ok: false, error: "Verbatim text not returned by server for this item." };
     }
-    if (ref.kind === "tools" || ref.k === "raw_tools_note") {
+    if (ref.kind === "tools") {
         const srv = await getUsageWithText(env, sid, throughSeq);
         const tools = srv && srv.prompt && Array.isArray(srv.prompt.tools) ? srv.prompt.tools : [];
         if (tools.length > 0) {
@@ -474,23 +402,20 @@ async function fetchItemText(env, sid, item, throughSeq) {
             const joined = (pick.length ? pick : tools).map((t) => `=== ${t.label || "tool"}${t.tokens ? ` (~${t.tokens} tok)` : ""} ===\n${t.text || JSON.stringify(t, null, 2)}`).join("\n\n");
             return { ok: true, meta: "live server \u00b7 tools.definitions[]", ...truncateText(joined) };
         }
-        const tlist = ref.cm ? ["execute", "subagent", "skill", "question", "cancel"] : ["read", "edit", "write", "shell", "grep", "glob", "subagent", "skill"];
-        return { ok: true, meta: "built in memory at request time (~1.2\u20131.5k tok)", chars: 0, truncated: false, text: "Native tool JSON schemas sent in `tools.definitions[]`:\n\n" + tlist.map((t) => `- ${t} (JSON schema)`).join("\n") + "\n\nOpenCode builds `tools.definitions[]` at request time. Connect to a server with `/api/experimental/session/:id/context/usage?includeText=true` to inspect full JSON schemas." };
+        return { ok: false, error: "Tool definitions are only available while the session workspace is mounted." };
     }
 
-    // 2. Message-backed refs (`part`, `message`, `compaction`, `instruction` w/ messageID, and legacy `ref.mid`).
-    const mid = ref.messageID || ref.mid;
-    if (mid) {
-        const m = await tryServerGet(env, `/api/session/${sid}/message/${mid}`, 15);
+    // 2. Message-backed refs (`part`, `message`, `compaction`, `instruction` w/ messageID).
+    if (ref.messageID) {
+        const m = await tryServerGet(env, `/api/session/${sid}/message/${ref.messageID}`, 15);
         if (m) {
             const content = Array.isArray(m.content) ? m.content : [];
             const media = createMediaCollector();
             let text = "", meta = m.type || "", toolRes = null;
-            const partId = ref.partID || ref.cid, toolName = ref.toolName || (ref.k === "tool" ? ref.name : "");
-            const p = (ref.kind === "part" || ref.k === "tool")
-                ? ((partId && content.find((x) => x && x.id === partId))
+            const p = ref.kind === "part"
+                ? ((ref.partID && content.find((x) => x && x.id === ref.partID))
                     || (typeof ref.index === "number" && content[ref.index])
-                    || (toolName && content.find((x) => x && x.type === "tool" && x.name === toolName))
+                    || (ref.toolName && content.find((x) => x && x.type === "tool" && x.name === ref.toolName))
                     || null)
                 : null;
 
@@ -500,33 +425,27 @@ async function fetchItemText(env, sid, item, throughSeq) {
                 meta = "thinking"; text = p.text || ENCRYPTED_THINKING;
             } else if (p && p.type === "text") {
                 meta = "assistant message"; text = p.text || "";
-            } else if (ref.kind === "compaction" || (ref.k && ref.k.startsWith("comp_"))) {
-                ({ meta, text } = formatCompaction(m, ref.source || ref.name || (ref.k ? ref.k.slice(5) : "")));
-            } else if (ref.k === "img" || item.cat === "media") {
+            } else if (ref.kind === "compaction") {
+                ({ meta, text } = formatCompaction(m, ref.source || ref.name || ""));
+            } else if (item.cat === "media") {
                 meta = extractMessageMedia(m, content, ref, media);
-            } else if (ref.k === "uskill" || (item.cat === "skills" && m.type === "user" && Array.isArray(m.skills))) {
-                const sk = (Array.isArray(m.skills) ? m.skills : []).find((s) => !ref.name || s.name === ref.name) || (typeof ref.index === "number" && m.skills && m.skills[ref.index]);
+            } else if (item.cat === "skills" && m.type === "user" && Array.isArray(m.skills)) {
+                const sk = m.skills.find((s) => !ref.name || s.name === ref.name) || (typeof ref.index === "number" && m.skills[ref.index]);
                 meta = "inline skill"; text = sk ? String(sk.text || "") : String(m.text || "");
-            } else if (ref.k === "rsn" || (ref.kind === "part" && item.cat === "reasoning")) {
+            } else if (ref.kind === "part" && item.cat === "reasoning") {
                 meta = "thinking"; text = content.filter((x) => x && x.type === "reasoning").map((x) => x.text || "").filter(Boolean).join("\n\n") || ENCRYPTED_THINKING;
-            } else if (ref.k === "txt" || (ref.kind === "part" && item.cat === "chat" && content.length)) {
+            } else if (ref.kind === "part" && item.cat === "chat" && content.length) {
                 meta = "assistant message"; text = content.filter((x) => x && x.type === "text").map((x) => x.text || "").join("\n\n");
             } else {
                 text = p ? JSON.stringify(p, null, 2) : (m.text || m.summary || (m.command ? `$ ${m.command}\n\n${typeof m.output === "string" ? m.output : JSON.stringify(m.output || "", null, 2)}` : JSON.stringify(m, null, 2)));
             }
 
-            if (media.isUnresolved() && fallback && env.Server.IsLocal()) {
-                const loc = await fallback.fetchItemText(env, sid, item);
-                if (loc && loc.ok) return loc;
-            }
             const images = media.images.length ? media.images : undefined;
             return toolRes ? { ok: true, ...toolRes, images } : { ok: true, meta, ...truncateText(text), images };
         }
     }
 
-    // 3. Disposable local SQLite / remote note fallback when `fallback.js` is present.
-    if (fallback) { const fb = await fallback.fetchItemText(env, sid, item); if (fb) return fb; }
-    return { ok: false, error: fallback ? "Full content is only available locally until the server exposes /context/usage." : MISSING_SERVER_ERR };
+    return { ok: false, error: UPGRADE_SERVER_ERR };
 }
 
-module.exports = { load, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel, num, serToolOutJs, recentMsgTextJs };
+module.exports = { load, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel };
