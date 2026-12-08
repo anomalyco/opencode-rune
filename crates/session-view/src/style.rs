@@ -46,7 +46,7 @@ pub struct ThoughtPart<'a> {
 /// `live`, the turn still runs.
 ///
 /// The New timeline's `ThoughtRow` (`timeline-next/tools/thought.tsx`) reads like a row of
-/// activity: while shut, settled thoughts keep their summary heading in `p.text` beside muted
+/// activity: while shut, settled thoughts keep their summary heading in `p.muted` beside
 /// "Thought" and omit sub-10 s durations inline (appending a faint `· 14s` once `>= 10 s` and
 /// keeping exact seconds on the hover tooltip; intentional difference from official's plain
 /// `Thought 4s`), while opening hides the duplicate heading and shows `Thought` plus exact
@@ -120,9 +120,9 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     let thought_word = opencode_i18n::t!("ui.message.thought");
     let title = if streaming { crate::working::shimmer(s, p, thinking_word, UI) } else { text(thought_word).font(UI).color(p.muted) };
     // Extract the latest completed thought summary heading (`message-content.tsx:917`,
-    // `reasoningHeading`) while shut (`!open`): shimmering beside "Thinking" while streaming, and
-    // kept in `p.text` beside "Thought" once settled (hidden when open so the trigger never
-    // repeats the bold heading at the top of the expanded Markdown body).
+    // `reasoningHeading`) while shut (`!open`): shown via `heading_row` in `p.muted` beside
+    // shimmering "Thinking" while streaming and kept under the same drum key beside "Thought"
+    // once settled (hidden when open so the trigger never repeats the bold heading in the body).
     let heading = (!open)
         .then(|| parts.iter().rev().find_map(|part| crate::working::reasoning_heading(part.body)))
         .flatten();
@@ -138,35 +138,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
         (false, None, None) => thought_word.to_string(),
     };
     let tnum = UI.features("'tnum' 1");
-    let mut words = row()
-        .key("words")
-        .h(28.0)
-        .gap(6.0)
-        .center_y()
-        .shrink()
-        .min_w(0.0)
-        .child(title.key(if streaming { "thinking" } else { "thought" }));
-    match (streaming, heading.as_deref()) {
-        (true, Some(head)) => words = words.child(crate::working::heading_row(s, p, key, head)),
-        (false, Some(head)) => {
-            words = words.child(text(head).key("heading").dir(rune::Direction::Auto).font(UI).color(p.text).shrink().min_w(0.0).truncate_fade());
-            if long_duration && let Some(took) = &duration {
-                words = words
-                    .child(text("\u{00b7}").key("sep").font(UI).color(p.faint))
-                    .child(text(took.clone()).key("tail-duration").font(tnum).color(p.faint));
-            }
-        }
-        (false, None) if open || long_duration => {
-            if let Some(took) = &duration {
-                words = words.child(text(took.clone()).key("subtitle").font(tnum).color(p.muted).shrink().min_w(0.0).truncate_fade());
-            }
-        }
-        _ => {}
-    }
-    if !open && let Some(took) = &duration {
-        words = words.help(format!("{thought_word} \u{00b7} {took}")).help_above();
-    }
-    let trigger = row()
+    let mut trigger = row()
         .key("trigger")
         // Its words as official's trigger names itself from them, "Thought 4s": the texts below
         // are then nothing new for a reader, and the tree leaves them out.
@@ -180,7 +152,26 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
         .radius(4.0)
         // "Thinking" crossfades to "Thought" while the triangle slides over.
         .animate_layout()
-        .child(words);
+        .child(title.key(if streaming { "thinking" } else { "thought" }));
+    match heading.as_deref() {
+        Some(head) => {
+            trigger = trigger.child(crate::working::heading_row(s, p, key, head));
+            if long_duration && let Some(took) = &duration {
+                trigger = trigger
+                    .child(text("\u{00b7}").key("sep").font(UI).color(p.faint))
+                    .child(text(took.clone()).key("tail-duration").font(tnum).color(p.faint));
+            }
+        }
+        None if open || long_duration => {
+            if let Some(took) = &duration {
+                trigger = trigger.child(text(took.clone()).key("subtitle").font(tnum).color(p.muted).shrink().min_w(0.0).truncate_fade());
+            }
+        }
+        None => {}
+    }
+    if !open && let Some(took) = &duration {
+        trigger = trigger.help(format!("{thought_word} \u{00b7} {took}")).help_above();
+    }
     // A row whose thoughts are all empty is neither expandable nor clickable (`hideDetails`).
     let hold = format!("{key}/head");
     let fold_row = row_key.map(str::to_owned).or_else(|| crate::disclosure::row_key(key)).unwrap_or_else(|| hold.clone());
