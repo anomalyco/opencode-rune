@@ -3,7 +3,6 @@
 //! (such as the Thinking spinner or blinking caret) never block reclamation indefinitely.
 
 mod keep;
-mod media;
 
 use std::collections::HashSet;
 
@@ -12,9 +11,9 @@ use rune::Tracked;
 
 use self::keep::{
     ServerKeep, UserRetainEvent, UserRetainState, collect_active_candidates, collect_all_kept,
-    hash_transcript_key, retain_global_user_messages, stale_slot_keys, step_user_retain,
+    hash_transcript_key, push_surviving_hashes, retain_global_user_messages, run_user_retain,
+    stale_slot_keys, step_user_retain,
 };
-use self::media::ActiveMedia;
 use crate::{App, Route, files, windows};
 
 /// Periodic quiet sweep cadence while the window is active and `App::on_rest` cannot fire.
@@ -494,9 +493,9 @@ pub(crate) struct SweepSlot {
 
 pub(crate) static SWEEP: opencode_kernel::Slot<SweepSlot> = opencode_kernel::Slot::new();
 
-/// Quiet periodic sweep called from `tick::poll`: reclaims closed sessions, orphaned `USER_FILES`,
-/// inactive math/diagram caches, decoded image budgets, staggered shrinking plugin GC, and
-/// soft/forced `mimalloc` purging (without Windows `HeapCompact`) without forcing a redraw.
+/// Quiet periodic sweep called from `tick::poll`: reclaims closed sessions, orphaned `USER_FILES`
+/// (via two-sweep grace in single-window mode), decoded image budgets, staggered shrinking plugin
+/// GC, and soft/forced `mimalloc` purging (without Windows `HeapCompact`) without forcing a redraw.
 pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
     #[cfg(target_os = "windows")]
     let _ = win_compact::on_event(&Tracked::untracked(&s.window).id, false);
@@ -649,9 +648,6 @@ struct SweepAccum {
     keep_dirs: HashSet<String>,
     transcript_hashes: Vec<u64>,
     removed_any: bool,
-    in_flight_page: bool,
-    saw_route_server: bool,
-    active_media: ActiveMedia,
 }
 
 fn sweep_all(s: &mut App, full_rest: bool, input_waiting: bool) {
@@ -659,22 +655,18 @@ fn sweep_all(s: &mut App, full_rest: bool, input_waiting: bool) {
     let has_rest_hooks = scheduler.rest_names().next().is_some();
     let other_unreported = windows::any_other_window_unreported(&Tracked::untracked(&s.window).id);
     let initial_active = crate::servers::runtime::active(s).clone();
-    let check_mermaid = Tracked::untracked(&s.timeline_fx.diagram).has_restable();
-    let route_is_session = matches!(Tracked::untracked(&s.route), Route::Session { .. });
-    let opening_from = Tracked::untracked(&s.opening).as_ref().and_then(|o| match &o.from {
-        Route::Session { server, id } => Some((server.clone(), id.clone())),
-        _ => None,
-    });
     let keys = s.checkout.keys();
     let candidates = (!full_rest).then(|| collect_active_candidates(s));
     let mut acc = SweepAccum {
-        kept_ids: HashSet::new(), keep_dirs: HashSet::new(), transcript_hashes: Vec::new(),
-        removed_any: false, in_flight_page: false, saw_route_server: false, active_media: ActiveMedia::default(),
+        kept_ids: HashSet::new(),
+        keep_dirs: HashSet::new(),
+        transcript_hashes: Vec::new(),
+        removed_any: false,
     };
     for key in &keys {
         let is_initial = *key == initial_active;
         let _ = crate::servers::runtime::with_server_no_snap(s, key, |s| {
-            sweep_current_server(s, other_unreported, full_rest, is_initial, check_mermaid, opening_from.as_ref(), candidates.as_ref(), &mut acc);
+            sweep_current_server(s, other_unreported, full_rest, is_initial, candidates.as_ref(), &mut acc);
         });
     }
     let (review_gone, files_gone) = stale_slot_keys(s, &acc.kept_ids);
@@ -684,69 +676,76 @@ fn sweep_all(s: &mut App, full_rest: bool, input_waiting: bool) {
     if full_rest || !review_gone.is_empty() {
         let shown_refs: HashSet<&str> = acc.kept_ids.iter().map(String::as_str).collect();
         let review = s.kernel.slots.get_mut(&crate::review::REVIEW);
-        for id in &review_gone { review.sessions.remove(id); }
+        for id in &review_gone {
+            review.sessions.remove(id);
+        }
         review.prune_cache(&shown_refs, &acc.keep_dirs);
     }
     if full_rest || !files_gone.is_empty() {
         s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
         for id in &files_gone {
             let f = s.kernel.slots.get_mut(&files::FILES);
-            f.sessions.remove(id); f.reads.forget_session(id); files::watch::forget_session(s, id);
+            f.sessions.remove(id);
+            f.reads.forget_session(id);
+            files::watch::forget_session(s, id);
         }
     }
     if full_rest || acc.removed_any {
         s.turn_diffs.retain(&|id| acc.kept_ids.contains(id));
         s.timeline_fx.ends.retain_bounded(&|id| acc.kept_ids.contains(id), 50);
     }
-    let safe_retain = !other_unreported && (full_rest || (!acc.in_flight_page && !input_waiting));
-    let retain_ev = UserRetainEvent::Sweep { current: acc.transcript_hashes, removed_any: acc.removed_any, full_rest, safe: safe_retain };
-    if step_user_retain(&mut s.kernel.slots.get_or_default(&SWEEP).user_retain, retain_ev) {
-        retain_global_user_messages(s);
-    }
-    if (!route_is_session || acc.saw_route_server) && (full_rest || !acc.in_flight_page) {
-        if check_mermaid && !acc.active_media.has_mermaid { s.timeline_fx.diagram.rest(); }
-        if !acc.active_media.has_math { s.kernel.slots.get(&crate::app::MATH).rest(); }
+    run_user_retain(s, acc.transcript_hashes, acc.removed_any, full_rest, other_unreported, input_waiting);
+    // Keep `diagram.rest()` / `MATH.rest()` gated on empty tabs until Files markdown preview,
+    // question dock, and plugin `ui.markdown` surfaces participate in `MATH.hold()`.
+    if full_rest && s.tabs.is_empty() && !matches!(&*s.route, Route::Session { .. } | Route::Draft(_)) {
+        if Tracked::untracked(&s.timeline_fx.diagram).has_restable() {
+            s.timeline_fx.diagram.rest();
+        }
+        s.kernel.slots.get(&crate::app::MATH).rest();
     }
     if full_rest {
-        if has_rest_hooks { scheduler.run_rest(s, &|id| acc.kept_ids.contains(id)); }
+        if has_rest_hooks {
+            scheduler.run_rest(s, &|id| acc.kept_ids.contains(id));
+        }
     } else {
         let _ = crate::plugin_host::PluginHostFeature::prune_caches(s, &|id| acc.kept_ids.contains(id), false);
         let _ = crate::plugin_host::PluginHostFeature::step_active_gc(s, input_waiting);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sweep_current_server(
-    s: &mut App, other_unreported: bool, full_rest: bool, is_initial: bool, check_mermaid: bool,
-    opening_from: Option<&(ServerKey, String)>, candidates: Option<&HashSet<String>>, acc: &mut SweepAccum,
+    s: &mut App,
+    other_unreported: bool,
+    full_rest: bool,
+    is_initial: bool,
+    candidates: Option<&HashSet<String>>,
+    acc: &mut SweepAccum,
 ) {
     let active_server = crate::servers::runtime::active(s).clone();
     let other_shown = windows::other_windows_shown(&Tracked::untracked(&s.window).id, &active_server);
     let (any_tab_here, route_here, draft_route_here, gone) = {
         let (tabs, route) = (Tracked::untracked(&s.tabs), Tracked::untracked(&s.route));
-        let opening = Tracked::untracked(&s.opening).as_ref();
         let any_tab_here = tabs.iter().any(|t| t.server == active_server);
-        let route_id = match route { Route::Session { server, id } if *server == active_server => Some(id.as_str()), _ => None };
-        let route_here = route_id.is_some();
+        let route_here = matches!(route, Route::Session { server, .. } if *server == active_server);
         let draft_route_here = is_initial && matches!(route, Route::Draft(_));
         let transcripts = Tracked::untracked(&s.transcripts);
-        let pages = Tracked::untracked(&s.pages);
-        let near = pages.near_top();
-        acc.in_flight_page |= opening.is_some() || (!near.is_empty() && pages.loading_older(&near)) || route_id.is_some_and(|id| pages.gap(id));
-        drop(near);
-        acc.saw_route_server |= acc.active_media.scan_server(
-            &active_server, route_id, opening_from, opening, transcripts, check_mermaid,
-        );
         let keep = ServerKeep::new(
-            &active_server, tabs, route, opening, Tracked::untracked(&s.running), &other_shown,
-            Tracked::untracked(&s.queue.starts), &s.sessions, s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
+            &active_server, tabs, route, Tracked::untracked(&s.opening).as_ref(),
+            Tracked::untracked(&s.running), &other_shown, Tracked::untracked(&s.queue.starts),
+            &s.sessions, s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
         );
-        let gone: Vec<String> = if other_unreported { Vec::new() } else { transcripts.keys().filter(|id| !keep.is_kept(id)).cloned().collect() };
-        for id in transcripts.keys() {
-            if gone.iter().all(|g| g != id) { acc.transcript_hashes.push(hash_transcript_key(&active_server, id)); }
-        }
+        let gone: Vec<String> = if other_unreported {
+            Vec::new()
+        } else {
+            transcripts.keys().filter(|id| !keep.is_kept(id)).cloned().collect()
+        };
+        push_surviving_hashes(&active_server, transcripts, &gone, &mut acc.transcript_hashes);
         if let Some(cands) = candidates {
-            for id in cands { if !acc.kept_ids.contains(id) && keep.is_kept(id) { acc.kept_ids.insert(id.clone()); } }
+            for id in cands {
+                if !acc.kept_ids.contains(id) && keep.is_kept(id) {
+                    acc.kept_ids.insert(id.clone());
+                }
+            }
         } else {
             keep.extend_all(&mut acc.kept_ids, Some(&mut acc.keep_dirs));
         }
@@ -758,10 +757,16 @@ fn sweep_current_server(
         (any_tab_here, route_here, draft_route_here, gone)
     };
     acc.removed_any |= !gone.is_empty();
-    for id in &gone { s.transcript_edits.remove(&mut s.transcripts, id); }
-    if !any_tab_here && !route_here && !draft_route_here { s.composer_ext.attach.store.rest_pixels(); }
-    else if full_rest { s.composer_ext.attach.store.rest(); }
-    else { s.composer_ext.attach.store.trim_active(); }
+    for id in &gone {
+        s.transcript_edits.remove(&mut s.transcripts, id);
+    }
+    if !any_tab_here && !route_here && !draft_route_here {
+        s.composer_ext.attach.store.rest_pixels();
+    } else if full_rest {
+        s.composer_ext.attach.store.rest();
+    } else {
+        s.composer_ext.attach.store.trim_active();
+    }
 }
 
 /// Bounds glibc's per-thread C-library arenas at startup on Linux/glibc before worker threads

@@ -150,8 +150,8 @@ pub struct PluginHostFeature;
 
 impl PluginHostFeature {
     /// Runs the staggered, time-budgeted active 30-second PsychoScript GC sweep across running
-    /// window and app halves, shrinking settled/stale VM chunks via `Script::collect_garbage()`
-    /// (skipped when `input_waiting` is true) and advancing other dirty VMs with `Session::gc_step()`.
+    /// window and app halves (skipped when `input_waiting` is true), shrinking warmed/settled VMs
+    /// via `Script::collect_garbage()` and advancing remaining dirty VMs with `Session::gc_step()`.
     pub(crate) fn step_active_gc(s: &mut App, input_waiting: bool) -> bool {
         memory::collect_garbage_active(s, input_waiting)
     }
