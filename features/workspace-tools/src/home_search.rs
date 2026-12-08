@@ -315,7 +315,7 @@ pub struct HomeSearch {
     /// Scoped session fetch for the selected Home project (`projectSessionsQuery`).
     pub project_sessions: crate::home_project_sessions::ProjectSessions,
     /// Debounced server-side title search across all sessions (`homeSessionSearchQuery`, `opencode#68892`).
-    pub remote_search: crate::home_remote_search::RemoteSearch,
+    pub remote_search: crate::remote_search::RemoteSearch,
 }
 
 impl Default for HomeSearch {
@@ -329,7 +329,7 @@ impl Default for HomeSearch {
             loaded: Vec::new(),
             lookup: Latest::default(),
             project_sessions: crate::home_project_sessions::ProjectSessions::default(),
-            remote_search: crate::home_remote_search::RemoteSearch::default(),
+            remote_search: crate::remote_search::RemoteSearch::default(),
         }
     }
 }
@@ -687,7 +687,7 @@ pub fn poll_home_search(host: &mut dyn HomeSearchHost, tx: &mut Tx) -> bool {
     }
     let query = host.search_input().text.trim().to_owned();
     let now = host.clock();
-    let remote_target = crate::home_remote_search::RemoteTarget {
+    let remote_target = crate::remote_search::RemoteTarget {
         server: host.home_server(),
         scope: scope.clone(),
         directories: dirs_opt,
