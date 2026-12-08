@@ -515,7 +515,7 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
                 .table_full_width(false)
                 .table_column_align(true)
                 .table_margin(16.0, 16.0)
-                .table_fade(36.0)
+                .table_fade(56.0)
                 .table_row_hover(None)
         }
         crate::readability::TableLook::LegacyTray => md
