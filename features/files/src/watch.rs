@@ -215,7 +215,8 @@ pub fn changed(host: &mut dyn FilesHost, data: &serde_json::Value) {
     let mut reads = Vec::new();
     let mut refresh_sessions = Vec::new();
     let event = data["event"].as_str().unwrap_or("");
-    for (sid, ws) in host.files().sessions.iter() {
+    let files = host.files();
+    for (sid, ws) in files.sessions.iter() {
         let Some(path) = host
             .session_directory(sid)
             .and_then(|dir| super::data::relative_path(file, dir))
@@ -225,7 +226,7 @@ pub fn changed(host: &mut dyn FilesHost, data: &serde_json::Value) {
         if path == ".git" || path.starts_with(".git/") {
             continue;
         }
-        if ws.docs.contains_key(&path) {
+        if ws.docs.contains_key(&path) || files.reads.running(sid, &path) {
             reads.push((sid.clone(), path.clone()));
         }
         let structural = event != "change"
@@ -363,9 +364,19 @@ pub fn shown(host: &mut dyn FilesHost, sid: &str) {
 /// The stream came back: a change made while the server was away went unreported, so every
 /// open file reads again once, the shown one first (one read at a time per file, as in a burst).
 pub fn reread(host: &mut dyn FilesHost) {
+    let visible = host.visible_file_tabs();
     for (sid, path) in open_tabs(host) {
-        if host.files().sessions.get(&sid).is_some_and(|w| w.docs.contains_key(&path)) {
+        let (has_doc, evicted_vis) = host.files().sessions.get(&sid).map_or((false, false), |w| {
+            let has_doc = w.docs.contains_key(&path);
+            let evicted_vis = !has_doc
+                && w.doc_evicted(&path)
+                && visible.iter().any(|(s, p)| s == &sid && p == &path);
+            (has_doc, evicted_vis)
+        });
+        if has_doc {
             reload(host, &sid, &path);
+        } else if evicted_vis {
+            crate::ops::ensure_file_loaded(host, &sid, &path);
         }
     }
 }

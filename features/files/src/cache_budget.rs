@@ -7,8 +7,8 @@
 //! source files keep their raw text in memory (under [`HIDDEN_DOC_BUDGET`]) so switching between
 //! open sidebar tabs stays instant — dropping only excess cached syntax-highlight chunks (the
 //! visible viewport re-lexes in `< 1 ms`) and excess parsed `tables`/`html` previews (re-parsed
-//! directly from resident `doc.text()` with zero HTTP round-trip). Only when total hidden text
-//! exceeds [`HIDDEN_DOC_BUDGET`] are hidden `tab_opened` docs evicted, large files
+//! directly from resident `doc.text()` with zero HTTP round-trip). Only when total eligible hidden
+//! text exceeds [`HIDDEN_DOC_BUDGET`] are hidden `tab_opened` docs evicted, large files
 //! (`>= LARGE_DOC_THRESHOLD`) first so multi-MiB logs/CSVs/JSONs cannot pin unbounded RAM while
 //! small source files stay instant.
 
@@ -24,9 +24,9 @@ pub(crate) const HIDDEN_HIGHLIGHT_BUDGET: usize = 1024 * 1024;
 /// (including their `SlabFind` cell/run indexes).
 pub(crate) const HIDDEN_PREVIEW_BUDGET: usize = 4 * 1024 * 1024;
 
-/// Global byte budget across all hidden loaded text `docs` (plus remaining parsed previews).
-/// Typical source files across 4+ tabs stay well under this cap and remain instant to switch to;
-/// multi-MiB monster logs/CSVs/JSONs are evicted oldest-first above it.
+/// Global byte budget across all eligible hidden loaded text `docs` (plus remaining parsed
+/// previews). Typical source files across 4+ tabs stay well under this cap and remain instant to
+/// switch to; multi-MiB monster logs/CSVs/JSONs are evicted oldest-first above it.
 pub(crate) const HIDDEN_DOC_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Hidden docs at or above this size are evicted before small source files when enforcing
@@ -69,6 +69,23 @@ impl FilesPane {
 }
 
 impl SessionFiles {
+    /// Whether `path` was a loaded text file whose raw buffers were evicted while hidden under
+    /// [`HIDDEN_DOC_BUDGET`] (mutually exclusive with `docs`). Used by `Workspace.OpenDocument`
+    /// and `missing_version` so hidden-tab status checks do not trigger an evict/re-download loop.
+    pub fn doc_evicted(&self, path: &str) -> bool {
+        self.evicted_docs.contains(path)
+    }
+
+    /// Snapshot of `(has_table, has_html, has_evicted_preview)` for `path`, hashed into
+    /// `Dep::Files` / `Dep::FilesDoc` so restoring an evicted preview invalidates UI memos.
+    pub fn preview_cache_state(&self, path: &str) -> (bool, bool, bool) {
+        (
+            self.tables.contains_key(path),
+            self.html.contains_key(path),
+            self.evicted_previews.contains_key(path),
+        )
+    }
+
     /// Drops a hidden tab's parsed `Table` or `html::Page` off the UI thread while keeping its
     /// source text in `docs`, recording the preview kind so it re-parses instantaneously when
     /// shown again without an HTTP round-trip.
@@ -139,6 +156,9 @@ impl SessionFiles {
             self.html_find.forget(&page);
             opencode_code_view::drop_off_ui(page);
         }
+        if let Some(view) = self.md.get_mut(path) {
+            view.clear_find();
+        }
         self.evicted_previews.remove(path);
         self.code_paths.remove(path);
         self.doc_last_used.remove(path);
@@ -163,11 +183,12 @@ fn shrink_map_slack<K: Eq + std::hash::Hash, V>(map: &mut std::collections::Hash
     }
 }
 
-/// Marks a visible document MRU (skipping `files_mut()` when already newest), re-parses any
-/// evicted CSV/TSV/HTML preview from resident `doc.text()`, or triggers a lazy reload if its raw
-/// text was evicted under [`HIDDEN_DOC_BUDGET`].
+/// Marks a visible document MRU (skipping `files_mut()` when already newest), re-warms any
+/// dropped Find slab off-UI when Find is open, re-parses any evicted CSV/TSV/HTML preview from
+/// resident `doc.text()`, or triggers a lazy reload if its raw text was evicted under
+/// [`HIDDEN_DOC_BUDGET`] (only when live and `session_directory` is known).
 pub(crate) fn touch_or_restore_doc(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
-    let (was_evicted_doc, need_preview, need_touch) = {
+    let (was_evicted_doc, need_preview, need_slab, need_touch) = {
         let pane = host.files();
         let cur_seq = pane.current_doc_seq();
         let Some(ws) = pane.sessions.get(sid) else {
@@ -176,29 +197,36 @@ pub(crate) fn touch_or_restore_doc(host: &mut dyn FilesHost, sid: &str, path: &s
         let evicted_doc = ws.evicted_docs.contains(path);
         let forced_source = ws.md.get(path).is_some_and(|v| v.mode.is_forced_source());
         let preview = !forced_source && ws.evicted_previews.contains_key(path);
-        let touch = ws.docs.contains_key(path)
-            && ws.doc_last_used.get(path).copied().unwrap_or(0) != cur_seq;
-        (evicted_doc, preview, touch)
+        let doc = ws.docs.get(path);
+        let slab = doc.is_some_and(|d| d.find_open() && !d.has_find_slab());
+        let touch = doc.is_some() && ws.doc_last_used.get(path).copied() != Some(cur_seq);
+        (evicted_doc, preview, slab, touch)
     };
     if was_evicted_doc {
-        if let Some(ws) = host.files_mut().sessions.get_mut(sid) {
-            ws.evicted_docs.remove(path);
-            if ws.evicted_docs.is_empty() && ws.evicted_docs.capacity() > 8 {
+        if host.is_live() && host.session_directory(sid).is_some_and(|d| !d.is_empty()) {
+            // Keep `evicted_docs` intact while offline or before `session_directory` loads;
+            // once reachable, `ensure_file_loaded` clears it and kicks off the single read.
+            ops::ensure_file_loaded(host, sid, path);
+            if let Some(ws) = host.files_mut().sessions.get_mut(sid)
+                && ws.evicted_docs.is_empty()
+                && ws.evicted_docs.capacity() > 8
+            {
                 ws.evicted_docs.shrink_to_fit();
             }
+            return true;
         }
-        if host.is_live() && host.session_directory(sid).is_some_and(|d| !d.is_empty()) {
-            ops::ensure_file_loaded(host, sid, path);
-        }
-        return true;
+        return false;
     }
     let mut changed = false;
-    if need_preview || need_touch {
+    if need_preview || need_slab || need_touch {
         let pane = host.files_mut();
         let seq = if need_touch { pane.next_doc_seq() } else { 0 };
         if let Some(ws) = pane.sessions.get_mut(sid) {
             if need_preview {
                 changed |= ws.restore_evicted_preview(path);
+            }
+            if need_slab && let Some(doc) = ws.docs.get_mut(path) {
+                doc.prepare_slab();
             }
             if need_touch {
                 ws.doc_last_used.insert(path.to_owned(), seq);
@@ -226,10 +254,11 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                 || (side_open && pane.mounted_image_pins.iter().any(|(s, p)| s == sid && p == path))
         };
 
-        // Pass 1: hidden syntax-highlight chunks and ready folded Find slabs.
+        // Pass 1: hidden syntax-highlight chunks and folded Find slabs.
         let mut hl_entries: Vec<(String, String, u64, usize)> = Vec::new();
         let mut hl_total: usize = 0;
-        // Pass 2: hidden parsed `Table` and `html::Page` projections.
+        // Pass 2: hidden parsed `Table` and `html::Page` projections (`tab_opened` only so
+        // non-tab plugin `ui.codeView` mounts are never evicted without a restore path).
         let mut preview_entries: Vec<(String, String, u64, usize)> = Vec::new();
         let mut preview_total: usize = 0;
 
@@ -246,7 +275,7 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                 }
             }
             for (path, table) in &ws.tables {
-                if is_pinned(sid, path) {
+                if is_pinned(sid, path) || !ws.tab_opened.contains(path) {
                     continue;
                 }
                 let used = ws.doc_last_used.get(path).copied().unwrap_or(0);
@@ -255,7 +284,7 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                 preview_entries.push((sid.clone(), path.clone(), used, bytes));
             }
             for (path, page) in &ws.html {
-                if is_pinned(sid, path) {
+                if is_pinned(sid, path) || !ws.tab_opened.contains(path) {
                     continue;
                 }
                 let used = ws.doc_last_used.get(path).copied().unwrap_or(0);
@@ -291,14 +320,29 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
             }
         }
 
-        // Pass 3: hidden raw text docs + remaining previews (live servers only, `tab_opened`
-        // only so plugin `Workspace.OpenDocument` handles are never evicted).
+        // Pass 3: hidden raw text docs + remaining previews (live sessions with a known directory
+        // and `tab_opened` files only, never evicting plugin `Workspace.OpenDocument` handles or
+        // docs holding an open Find bar or line selection). Count only eligible bytes toward
+        // `doc_total` so an un-evictable large plugin doc cannot evict unrelated small tabs.
         if is_live {
             let mut doc_total: usize = 0;
             let mut eligible: Vec<(String, String, u64, usize)> = Vec::new();
             for (sid, ws) in &pane.sessions {
+                if host.session_directory(sid).is_none_or(str::is_empty) {
+                    continue;
+                }
                 for (path, doc) in &ws.docs {
                     if is_pinned(sid, path) || !doc.content().is_text() {
+                        continue;
+                    }
+                    let can_evict = ws.tab_opened.contains(path)
+                        && !doc.find_open()
+                        && doc.selection().is_none()
+                        && !pane.reads.running(sid, path)
+                        && !ws.pending_jump.contains_key(path)
+                        && !ws.link_opens.contains_key(path)
+                        && !ws.images.contains_key(path);
+                    if !can_evict {
                         continue;
                     }
                     let key = (sid.clone(), path.clone());
@@ -317,15 +361,8 @@ pub(crate) fn trim_hidden_caches(host: &mut dyn FilesHost, visible: &[(String, S
                         }
                     }
                     doc_total = doc_total.saturating_add(bytes);
-                    let can_evict = ws.tab_opened.contains(path)
-                        && !pane.reads.running(sid, path)
-                        && !ws.pending_jump.contains_key(path)
-                        && !ws.link_opens.contains_key(path)
-                        && !ws.images.contains_key(path);
-                    if can_evict {
-                        let used = ws.doc_last_used.get(path).copied().unwrap_or(0);
-                        eligible.push((sid.clone(), path.clone(), used, bytes));
-                    }
+                    let used = ws.doc_last_used.get(path).copied().unwrap_or(0);
+                    eligible.push((sid.clone(), path.clone(), used, bytes));
                 }
             }
             if doc_total > HIDDEN_DOC_BUDGET {

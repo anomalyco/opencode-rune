@@ -219,6 +219,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
                 Some(
                     (!ws.html.contains_key(&path)
                         && !ws.tables.contains_key(&path)
+                        && !ws.evicted_previews.contains_key(&path)
                         && ws.diagram.current(doc).is_none())
                         || ws.md.get(&path).is_some_and(|v| v.mode.is_forced_source()),
                 )

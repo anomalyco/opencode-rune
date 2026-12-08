@@ -28,9 +28,9 @@ impl CodeDocState {
         chunks.saturating_add(cache.capacity().saturating_mul(entry_size))
     }
 
-    /// Whether a completed folded Find slab is currently retained in memory.
+    /// Whether a folded Find slab is currently retained or folding in the background.
     pub fn has_find_slab(&self) -> bool {
-        matches!(self.slab, Slab::Ready(_))
+        !matches!(self.slab, Slab::Absent)
     }
 
     /// Approximate heap bytes held by a ready folded Find slab (lowercased copy + row ends).
@@ -84,11 +84,11 @@ impl CodeDocState {
         true
     }
 
-    /// Releases a ready folded Find slab while keeping `matches` and `by_line_matches` intact.
-    /// Editing the Find query lazily rebuilds the slab via `Slab::ready`. Returns `true` if
-    /// a slab was dropped.
+    /// Releases a ready or in-flight folded Find slab while keeping `matches` and
+    /// `by_line_matches` intact. Re-showing the file calls `prepare_slab` to refold off-UI;
+    /// editing the Find query also lazily rebuilds via `Slab::ready`. Returns `true` if dropped.
     pub fn drop_find_slab_off_ui(&mut self) -> bool {
-        if !matches!(self.slab, Slab::Ready(_)) {
+        if matches!(self.slab, Slab::Absent) {
             return false;
         }
         let bytes = self.find_slab_bytes();
@@ -106,7 +106,7 @@ impl CodeDocState {
         let large = self.source.text().len() >= OFF_UI_MIN_BYTES
             || self.source.len() > 512
             || !self.chunks.borrow().is_empty()
-            || matches!(self.slab, Slab::Ready(_));
+            || !matches!(self.slab, Slab::Absent);
         let chunks: Vec<Arc<HighlightChunk>> = {
             let mut cache = self.chunks.borrow_mut();
             let out = cache.drain().map(|(_, c)| c).collect();

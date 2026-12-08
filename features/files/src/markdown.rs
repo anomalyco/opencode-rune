@@ -489,6 +489,9 @@ pub fn sync_rendered_find(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &
         ws.table_find.reveal(sid, path, tx);
         return true;
     }
+    if ws.evicted_previews.contains_key(path) {
+        return false;
+    }
     let q = doc.find_input.text.clone();
     let v = ws.md.entry(path.to_owned()).or_default();
     if v.applied == q {

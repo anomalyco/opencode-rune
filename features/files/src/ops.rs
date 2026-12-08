@@ -552,9 +552,10 @@ pub fn prepare_preview_reload(host: &mut dyn FilesHost, sid: &str, path: &str) -
     let Some(ws) = pane.sessions.get_mut(sid) else {
         return running;
     };
+    // Do not include `evicted_docs`: `ensure_file_loaded` already kicks off read attempt #1
+    // when `ws.docs` lacks `path`, so returning `true` here would force a duplicate download.
     let has_content = ws.docs.get(path).is_some_and(|d| d.content().has_content())
-        || ws.evicted_images.contains_key(path)
-        || ws.evicted_docs.contains(path);
+        || ws.evicted_images.contains_key(path);
     if ws
         .docs
         .get(path)

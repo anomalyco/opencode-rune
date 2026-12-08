@@ -553,7 +553,7 @@ impl CodeDocState {
     }
 
     /// Open on a text: its slab starts folding on a worker, ready before a person's first key.
-    fn prepare_slab(&mut self) {
+    pub fn prepare_slab(&mut self) {
         if self.find_open() && !self.source.is_empty() && matches!(self.slab, Slab::Absent) {
             self.slab = Slab::fold(&self.source);
         }

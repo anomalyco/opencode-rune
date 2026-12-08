@@ -112,35 +112,36 @@ impl Page {
 
     /// Approximate heap bytes owned by this parsed HTML preview and its Find slab.
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let runs_bytes: usize = self
-            .runs
-            .iter()
-            .map(|r| {
-                r.words.capacity()
-                    + r.marks.capacity() * std::mem::size_of::<SpanMark>()
-                    + r.words.len()
-                    + std::mem::size_of::<usize>()
-            })
-            .sum();
-        let items_bytes: usize = self
-            .items
-            .iter()
-            .map(|it| match it {
+        let runs_bytes = self.runs.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(r.words.capacity())
+                .saturating_add(r.marks.capacity().saturating_mul(std::mem::size_of::<SpanMark>()))
+                .saturating_add(r.words.len())
+                .saturating_add(std::mem::size_of::<usize>())
+        });
+        let items_bytes = self.items.iter().fold(0usize, |acc, it| {
+            let entry = match it {
                 Item::Table { col_weights, rows, .. } => {
-                    col_weights.capacity() * std::mem::size_of::<f32>()
-                        + rows.capacity() * std::mem::size_of::<TableRow>()
-                        + rows
-                            .iter()
-                            .map(|r| r.cells.capacity() * std::mem::size_of::<TableCell>())
-                            .sum::<usize>()
+                    let cell_bytes = rows.iter().fold(0usize, |c_acc, r| {
+                        c_acc.saturating_add(
+                            r.cells.capacity().saturating_mul(std::mem::size_of::<TableCell>()),
+                        )
+                    });
+                    col_weights
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<f32>())
+                        .saturating_add(rows.capacity().saturating_mul(std::mem::size_of::<TableRow>()))
+                        .saturating_add(cell_bytes)
                 }
                 Item::Run(_) | Item::Rule { .. } => 0,
-            })
-            .sum();
-        self.runs.capacity() * std::mem::size_of::<Run>()
-            + self.items.capacity() * std::mem::size_of::<Item>()
-            + runs_bytes
-            + items_bytes
+            };
+            acc.saturating_add(entry)
+        });
+        self.runs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Run>())
+            .saturating_add(self.items.capacity().saturating_mul(std::mem::size_of::<Item>()))
+            .saturating_add(runs_bytes)
+            .saturating_add(items_bytes)
     }
 }
 

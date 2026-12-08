@@ -177,11 +177,6 @@ impl LivePaths {
         }
     }
 
-    /// Shared handle to the latest built index snapshot, if any has landed.
-    pub fn snapshot(&self) -> Option<Arc<PathIndex>> {
-        self.state.index().map(Arc::clone)
-    }
-
     /// The paths matching `query` in the index built last; none before the first lands.
     pub fn query(&self, query: &str, limit: usize) -> Vec<String> {
         self.state
