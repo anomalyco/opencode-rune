@@ -116,7 +116,7 @@ pub trait PickerHost: ComposerHost {
     fn durable(&self) -> Selection {
         let pk = self.pickers();
         let info = self.picker_running();
-        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str()), self.picker_show_agent()).to_owned();
+        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str()), self.picker_agent_enabled()).to_owned();
         if let Some(model) = info.map(|i| i.model).filter(|m| !m.id.is_empty()) {
             return Selection { model, agent, effort: Effort::Chosen };
         }

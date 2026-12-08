@@ -307,7 +307,7 @@ impl Pickers {
     }
 
     /// Whether the composer should show the agent selector for `scope` with server-confirmed
-    /// `running` agent: when a custom agent exists, the agent menu is open, or the active/default
+    /// `running` agent: when a custom agent exists, the agent menu is open, or the resolved active
     /// agent is non-default (such as `plan`) so the user can see it and switch back to `build`.
     pub fn should_show_agent(&self, scope: &str, running: Option<&str>) -> bool {
         if self.has_custom_agent() || self.open() == Some(Kind::Agent) {
@@ -316,23 +316,21 @@ impl Pickers {
         let picked = self.selections.get(scope).map(|p| p.agent.as_str()).filter(|a| !a.is_empty());
         let running = running.filter(|a| !a.is_empty());
         let default = self.catalog.agents.first().map_or("build", String::as_str);
-        picked.is_some_and(|a| a != "build")
-            || running.is_some_and(|a| a != "build")
-            || default != "build"
+        picked.or(running).unwrap_or(default) != "build"
     }
 
     /// A session need not name its agent, so a pick and the server's confirmation compare
     /// through the same default (`packages/app/src/providers/models/selection.tsx:425-430`,
     /// `packages/app/src/providers/models/agent.ts:5-7`). The server puts the configured
     /// `default_agent` first in `/api/agent` (`packages/core/src/agent.ts:53-70`), falling back
-    /// to `build` and then the first selectable primary agent; when the agent picker is hidden,
+    /// to `build` and then the first selectable primary agent; when agent switching is disabled,
     /// `build` is preferred when available.
-    pub fn effective_agent<'a>(&'a self, agent: &'a str, show_agent: bool) -> &'a str {
+    pub fn effective_agent<'a>(&'a self, agent: &'a str, agent_enabled: bool) -> &'a str {
         if !agent.is_empty() {
             return agent;
         }
         let cat = &*self.catalog;
-        if !show_agent && cat.agents.iter().any(|a| a == "build") {
+        if !agent_enabled && cat.agents.iter().any(|a| a == "build") {
             return "build";
         }
         cat.agents.first().map_or("build", String::as_str)
