@@ -382,6 +382,23 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
         if let Some(ref mut raw) = final_tabs_raw
             && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw)
         {
+            // Detect when two distinct raw source servers collapse to the same destination TabKey.
+            let mut dest_src_server: HashMap<String, String> = HashMap::new();
+            let mut ambig_dest_tk: HashSet<String> = HashSet::new();
+            for item in &arr {
+                if let Some(Tab::Session(orig)) = Tab::from_json(item) {
+                    let mut probe = item.clone();
+                    drop(canonicalize_tab_server(&mut probe));
+                    if let Some(canon_tab) = Tab::from_json(&probe) {
+                        let dest_tk = canon_tab.key().encode();
+                        if let Some(prev) = dest_src_server.insert(dest_tk.clone(), orig.server.as_str().to_owned())
+                            && prev != orig.server.as_str()
+                        {
+                            ambig_dest_tk.insert(dest_tk);
+                        }
+                    }
+                }
+            }
             let mut kept_raw = Vec::with_capacity(arr.len());
             let mut win_dropped = 0usize;
             for mut raw_tab in arr {
@@ -453,7 +470,10 @@ fn collect_bundle(dir: &Path, snap: &snapshot::Snapshot, now_ms: i64) -> Result<
                             Some(Tab::Session(orig)) => orig.server.clone(),
                             _ => sess.server.clone(),
                         };
-                        if let Some(ref dir) = dir_opt {
+                        if ambig_dest_tk.contains(&tk) {
+                            win_dropped += 1;
+                            notes.push(format!("skipped ambiguous unsent draft for colliding session {}", sess.session_id));
+                        } else if let Some(ref dir) = dir_opt {
                             let scope = source_server.scope().to_string();
                             match read_session_doc_exact(conn, has_doc, &state, &scope, dir, &sess.session_id) {
                                 Ok(Some(raw_doc)) => {

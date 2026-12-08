@@ -141,11 +141,13 @@ fn ambiguous_session_ids(open: &[OpenSessionRef]) -> HashSet<String> {
     let mut by_id: HashMap<&str, &str> = HashMap::new();
     let mut dup = HashSet::new();
     for s in open {
+        // Compare original `source_server` so two distinct source servers that canonicalize to
+        // the same key are still flagged as ambiguous.
         match by_id.get(s.session_id.as_str()) {
             None => {
-                by_id.insert(s.session_id.as_str(), s.server.as_str());
+                by_id.insert(s.session_id.as_str(), s.source_server.as_str());
             }
-            Some(&prev) if prev != s.server.as_str() => {
+            Some(&prev) if prev != s.source_server.as_str() => {
                 dup.insert(s.session_id.clone());
             }
             Some(_) => {}
@@ -389,11 +391,24 @@ pub(super) fn collect_open_review_sessions(
     let mut seen = HashSet::new();
     let view_map = raw_layout.and_then(|l| l.get("sessionView")).and_then(Value::as_object);
 
+    let mut sk_source: HashMap<String, &str> = HashMap::new();
+    let mut ambig_sk: HashSet<String> = HashSet::new();
+    for s in open {
+        if let Some(dir) = s.directory.as_deref().filter(|d| !d.is_empty()) {
+            let sk = session_state_key(&s.server, dir, &s.session_id);
+            if let Some(prev) = sk_source.insert(sk.clone(), s.source_server.as_str())
+                && prev != s.source_server.as_str()
+            {
+                ambig_sk.insert(sk);
+            }
+        }
+    }
+
     for s in open {
         let Some(dir) = s.directory.as_deref().filter(|d| !d.is_empty()) else { continue };
         let sk = session_state_key(&s.server, dir, &s.session_id);
         let src_sk = session_state_key(&s.source_server, dir, &s.session_id);
-        if !seen.insert(sk.clone()) {
+        if ambig_sk.contains(&sk) || !seen.insert(sk.clone()) {
             continue;
         }
         let scope = s.source_server.scope().to_string();

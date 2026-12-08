@@ -281,6 +281,7 @@ fn connect(path: &Path) -> rusqlite::Result<(Connection, bool)> {
         }
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::CannotOpen => {
             if let Some(dir) = path.parent() {
+                #[cfg(unix)]
                 let existed = dir.exists();
                 std::fs::create_dir_all(dir).ok();
                 #[cfg(unix)]
