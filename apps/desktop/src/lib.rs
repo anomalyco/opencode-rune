@@ -370,8 +370,8 @@ fn quit_last() {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
-    // Configure mimalloc before any `run_native` helper allocates on the main thread so initial
-    // small pages commit in 16 KiB steps on demand instead of eager 64 KiB.
+    // Configure mimalloc on macOS/Linux before any `run_native` helper allocates on the main
+    // thread so initial small pages commit in 16 KiB steps on demand (no-op on Windows SegmentHeap).
     commit_pages_on_demand();
     // Before anything is started: what this process starts doesn't inherit the installer's layer.
     #[cfg(windows)]
