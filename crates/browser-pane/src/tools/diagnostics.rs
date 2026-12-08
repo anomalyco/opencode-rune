@@ -8,6 +8,13 @@ use serde_json::{Value, json};
 
 pub const MAX_RETAINED_MESSAGES: usize = 500;
 pub const MAX_RETAINED_REQUESTS: usize = 500;
+/// Hard per-tab approximate heap budget across retained console messages, network requests, and
+/// out-of-order stashed `ExtraInfo` events (2 MiB total per live attached tab).
+pub const MAX_DIAGNOSTICS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 768 * 1024;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_STASHED_BYTES: usize = 256 * 1024;
+const _: () = assert!(MAX_MESSAGE_BYTES + MAX_REQUEST_BYTES + MAX_STASHED_BYTES == MAX_DIAGNOSTICS_BYTES);
 const MAX_TEXT: usize = 100_000;
 const MAX_HEADER_COUNT: usize = 100;
 const MAX_HEADER_VALUE: usize = 2_000;
@@ -26,6 +33,10 @@ pub struct ConsoleEntry {
 }
 
 impl ConsoleEntry {
+    fn approx_bytes(&self) -> usize {
+        size_of::<Self>() + self.id.len() + self.text.len() + self.source.as_ref().map_or(0, |(u, _, _)| u.len())
+    }
+
     pub fn to_json(&self) -> Value {
         let mut obj = json!({
             "id": self.id,
@@ -70,6 +81,16 @@ pub struct NetworkHop {
 }
 
 impl NetworkHop {
+    fn approx_bytes(&self) -> usize {
+        let failure = match &self.phase { HopPhase::Failed { failure, .. } => failure.len(), _ => 0 };
+        size_of::<Self>()
+            + self.id.len() + self.native_id.len() + self.url.len() + self.method.len() + self.mime_type.len()
+            + self.session_id.as_ref().map_or(0, String::len)
+            + self.post_data.as_ref().map_or(0, String::len)
+            + headers_approx_bytes(&self.request_headers) + headers_approx_bytes(&self.response_headers)
+            + failure
+    }
+
     pub fn summary_json(&self) -> Value {
         let mut obj = json!({
             "id": self.id,
@@ -124,20 +145,28 @@ impl NetworkHop {
     }
 }
 
+struct StashedChain {
+    events: Vec<(String, Value)>,
+    bytes: usize,
+}
+
 /// Bounded console and network diagnostics store for one browser tab.
 #[derive(Default)]
 pub struct TabDiagnostics {
     scope: u64,
     seq: u64,
     messages: VecDeque<ConsoleEntry>,
+    message_bytes: usize,
     dropped_messages: u64,
     requests: VecDeque<NetworkHop>,
+    request_bytes: usize,
     by_native: HashMap<String, String>,
     dropped_requests: u64,
     /// `ExtraInfo` events that came before their `requestWillBeSent`, by `session:requestId`,
     /// replayed when it comes (official `MAX_STASHED_CHAINS` keys, `MAX_WIRE_QUEUE` each).
-    stashed: HashMap<String, Vec<(String, Value)>>,
+    stashed: HashMap<String, StashedChain>,
     stash_order: VecDeque<String>,
+    stashed_bytes: usize,
 }
 
 const MAX_STASHED_CHAINS: usize = 128;
@@ -149,13 +178,10 @@ impl TabDiagnostics {
     }
 
     pub fn clear(&mut self) {
-        self.messages.clear();
-        self.requests.clear();
-        self.by_native.clear();
-        self.stashed.clear();
-        self.stash_order.clear();
-        self.dropped_messages = 0;
-        self.dropped_requests = 0;
+        (self.messages, self.requests, self.by_native) = Default::default();
+        (self.stashed, self.stash_order) = Default::default();
+        (self.message_bytes, self.request_bytes, self.stashed_bytes) = (0, 0, 0);
+        (self.dropped_messages, self.dropped_requests) = (0, 0);
     }
 
     fn next_id(&mut self) -> String {
@@ -258,16 +284,17 @@ impl TabDiagnostics {
                     || stack_is_extension(params.get("initiator").and_then(|i| i.get("stack")));
                 // A redirect reuses the request ID: its earlier hop ends there with the redirect's
                 // response (official `transitionChain` `redirected`, reported as completed).
-                if let Some(redirect) = params.get("redirectResponse")
-                    && let Some(prev) = self.find_native_mut(params, session_id)
-                    && let HopPhase::Pending { started } = prev.phase
-                {
-                    let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(started);
-                    let (headers, trunc) = redact_headers(redirect.get("headers"));
-                    prev.headers_truncated |= merge_headers(&mut prev.response_headers, headers) || trunc;
-                    prev.status_code = prev.status_code.or_else(|| redirect.get("status").and_then(Value::as_u64));
-                    prev.mime_type = redirect.get("mimeType").and_then(Value::as_str).unwrap_or("").to_owned();
-                    prev.phase = HopPhase::Completed { duration_ms: ((ts - started) * 1000.0).max(0.0) };
+                if let Some(redirect) = params.get("redirectResponse") {
+                    self.mutate_native(params, session_id, |prev| {
+                        if let HopPhase::Pending { started } = prev.phase {
+                            let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(started);
+                            let (headers, trunc) = redact_headers(redirect.get("headers"));
+                            prev.headers_truncated |= merge_headers(&mut prev.response_headers, headers) || trunc;
+                            prev.status_code = prev.status_code.or_else(|| redirect.get("status").and_then(Value::as_u64));
+                            prev.mime_type = redirect.get("mimeType").and_then(Value::as_str).unwrap_or("").to_owned();
+                            prev.phase = HopPhase::Completed { duration_ms: ((ts - started) * 1000.0).max(0.0) };
+                        }
+                    });
                 }
                 let (headers, trunc) = redact_headers(req.get("headers"));
                 let post_raw = req.get("postData").and_then(Value::as_str);
@@ -275,8 +302,8 @@ impl TabDiagnostics {
                 let post_data = post_raw.map(|s| truncate_chars(s, 20_000));
                 let id = self.next_id();
                 let key = format!("{}:{req_id}", session_id.unwrap_or(""));
-                self.by_native.insert(key, id.clone());
-                self.requests.push_back(NetworkHop {
+                self.by_native.insert(key.clone(), id.clone());
+                let hop = NetworkHop {
                     id,
                     native_id: req_id.to_owned(),
                     session_id: session_id.map(str::to_owned),
@@ -296,62 +323,60 @@ impl TabDiagnostics {
                     phase: HopPhase::Pending {
                         started: params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0),
                     },
-                });
-                while self.requests.len() > MAX_RETAINED_REQUESTS {
-                    if let Some(old) = self.requests.pop_front() {
-                        let k = format!("{}:{}", old.session_id.as_deref().unwrap_or(""), old.native_id);
-                        if self.by_native.get(&k).map(String::as_str) == Some(old.id.as_str()) {
-                            self.by_native.remove(&k);
-                        }
-                        self.dropped_requests += 1;
-                    }
-                }
-                let key = format!("{}:{req_id}", session_id.unwrap_or(""));
+                };
+                self.request_bytes = self.request_bytes.saturating_add(hop.approx_bytes());
+                self.requests.push_back(hop);
+                self.evict_requests();
                 if let Some(early) = self.stashed.remove(&key) {
+                    self.stashed_bytes = self.stashed_bytes.saturating_sub(early.bytes);
                     self.stash_order.retain(|k| *k != key);
-                    for (method, params) in early {
+                    if self.stashed.is_empty() && self.stashed.capacity() > 16 {
+                        self.stashed.shrink_to_fit();
+                        self.stash_order.shrink_to_fit();
+                    }
+                    for (method, params) in early.events {
                         self.ingest_cdp_event(&method, &params, session_id);
                     }
                 }
             }
             "Network.requestWillBeSentExtraInfo" => {
-                if let Some(hop) = self.find_native_mut(params, session_id) {
+                if !self.mutate_native(params, session_id, |hop| {
                     let (extra, trunc) = redact_headers(params.get("headers"));
                     hop.headers_truncated |= merge_headers(&mut hop.request_headers, extra) || trunc;
-                } else {
+                }) {
                     self.stash(method, params, session_id);
                 }
             }
             "Network.responseReceived" => {
-                if let Some(hop) = self.find_native_mut(params, session_id)
-                    && let Some(resp) = params.get("response")
-                {
-                    let (headers, trunc) = redact_headers(resp.get("headers"));
-                    hop.headers_truncated |= merge_headers(&mut hop.response_headers, headers) || trunc;
-                    if hop.status_code.is_none() {
-                        hop.status_code = resp.get("status").and_then(Value::as_u64);
-                    }
-                    hop.mime_type = resp.get("mimeType").and_then(Value::as_str).unwrap_or("").to_owned();
+                if let Some(resp) = params.get("response") {
+                    self.mutate_native(params, session_id, |hop| {
+                        let (headers, trunc) = redact_headers(resp.get("headers"));
+                        hop.headers_truncated |= merge_headers(&mut hop.response_headers, headers) || trunc;
+                        if hop.status_code.is_none() {
+                            hop.status_code = resp.get("status").and_then(Value::as_u64);
+                        }
+                        hop.mime_type = resp.get("mimeType").and_then(Value::as_str).unwrap_or("").to_owned();
+                    });
                 }
             }
             "Network.responseReceivedExtraInfo" => {
-                if let Some(hop) = self.find_native_mut(params, session_id) {
+                if !self.mutate_native(params, session_id, |hop| {
                     let (extra, trunc) = redact_headers(params.get("headers"));
                     hop.headers_truncated |= merge_headers(&mut hop.response_headers, extra) || trunc;
                     if let Some(code) = params.get("statusCode").and_then(Value::as_u64) {
                         hop.status_code = Some(code);
                     }
-                } else {
+                }) {
                     self.stash(method, params, session_id);
                 }
             }
             "Network.loadingFinished" => {
                 let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
-                if let Some(hop) = self.find_native_mut(params, session_id)
-                    && let HopPhase::Pending { started } = hop.phase
-                {
-                    hop.phase = HopPhase::Completed { duration_ms: ((ts - started) * 1000.0).max(0.0) };
-                }
+                self.mutate_native(params, session_id, |hop| {
+                    if let HopPhase::Pending { started } = hop.phase {
+                        hop.phase = HopPhase::Completed { duration_ms: ((ts - started) * 1000.0).max(0.0) };
+                    }
+                });
             }
             "Network.loadingFailed" => {
                 let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
@@ -360,34 +385,72 @@ impl TabDiagnostics {
                     .and_then(Value::as_str)
                     .unwrap_or("Request failed")
                     .to_owned();
-                if let Some(hop) = self.find_native_mut(params, session_id)
-                    && let HopPhase::Pending { started } = hop.phase
-                {
-                    hop.phase = HopPhase::Failed {
-                        duration_ms: ((ts - started) * 1000.0).max(0.0),
-                        failure: truncate_chars(&err, 2_048),
-                    };
-                }
+                self.mutate_native(params, session_id, |hop| {
+                    if let HopPhase::Pending { started } = hop.phase {
+                        hop.phase = HopPhase::Failed {
+                            duration_ms: ((ts - started) * 1000.0).max(0.0),
+                            failure: truncate_chars(&err, 2_048),
+                        };
+                    }
+                });
             }
             _ => {}
         }
     }
 
-    /// Holds an `ExtraInfo` that came before its request, bounded per request and in all.
+    /// Holds an `ExtraInfo` that came before its request, bounded by chain count, queue length,
+    /// and total approximate byte budget (`MAX_STASHED_BYTES`).
     fn stash(&mut self, method: &str, params: &Value, session_id: Option<&str>) {
         let Some(req_id) = params.get("requestId").and_then(Value::as_str) else { return };
+        let ev_bytes = size_of::<(String, Value)>() + method.len() + approx_json_bytes(params);
         let key = format!("{}:{req_id}", session_id.unwrap_or(""));
-        let queue = self.stashed.entry(key.clone()).or_default();
-        if queue.is_empty() {
+        if let Some(chain) = self.stashed.get_mut(&key) {
+            if chain.events.len() >= MAX_WIRE_QUEUE || ev_bytes > MAX_STASHED_BYTES { return; }
+            chain.events.push((method.to_owned(), params.clone()));
+            chain.bytes = chain.bytes.saturating_add(ev_bytes);
+            self.stashed_bytes = self.stashed_bytes.saturating_add(ev_bytes);
+        } else {
+            let chain_bytes = ev_bytes.saturating_add(key.len().saturating_mul(2) + size_of::<String>() * 2 + 48);
+            if chain_bytes > MAX_STASHED_BYTES { return; }
+            let chain = StashedChain { events: vec![(method.to_owned(), params.clone())], bytes: chain_bytes };
+            self.stashed.insert(key.clone(), chain);
             self.stash_order.push_back(key);
+            self.stashed_bytes = self.stashed_bytes.saturating_add(chain_bytes);
         }
-        if queue.len() < MAX_WIRE_QUEUE {
-            queue.push((method.to_owned(), params.clone()));
-        }
-        while self.stash_order.len() > MAX_STASHED_CHAINS {
-            if let Some(oldest) = self.stash_order.pop_front() {
-                self.stashed.remove(&oldest);
+        while self.stash_order.len() > MAX_STASHED_CHAINS || self.stashed_bytes > MAX_STASHED_BYTES {
+            let Some(oldest) = self.stash_order.pop_front() else { self.stashed_bytes = 0; break; };
+            if let Some(removed) = self.stashed.remove(&oldest) {
+                self.stashed_bytes = self.stashed_bytes.saturating_sub(removed.bytes);
             }
+        }
+    }
+
+    fn mutate_native(&mut self, params: &Value, session_id: Option<&str>, f: impl FnOnce(&mut NetworkHop)) -> bool {
+        let Some(hop) = self.find_native_mut(params, session_id) else { return false };
+        let before = hop.approx_bytes();
+        f(hop);
+        let after = hop.approx_bytes();
+        self.request_bytes = self.request_bytes.saturating_sub(before).saturating_add(after);
+        self.evict_requests();
+        true
+    }
+
+    fn evict_requests(&mut self) {
+        // Keep at least the newest hop when enforcing the byte cap so it stays inspectable.
+        while self.requests.len() > MAX_RETAINED_REQUESTS
+            || (self.request_bytes > MAX_REQUEST_BYTES && self.requests.len() > 1)
+        {
+            let Some(old) = self.requests.pop_front() else { self.request_bytes = 0; break; };
+            self.request_bytes = self.request_bytes.saturating_sub(old.approx_bytes());
+            let k = format!("{}:{}", old.session_id.as_deref().unwrap_or(""), old.native_id);
+            if self.by_native.get(&k).map(String::as_str) == Some(old.id.as_str()) {
+                self.by_native.remove(&k);
+            }
+            self.dropped_requests += 1;
+        }
+        shrink_deque(&mut self.requests);
+        if self.by_native.capacity() > 64 && self.by_native.len().saturating_mul(4) < self.by_native.capacity() {
+            self.by_native.shrink_to(self.by_native.len().saturating_mul(2));
         }
     }
 
@@ -407,18 +470,25 @@ impl TabDiagnostics {
     ) {
         let truncated = raw_text.chars().count() > 2_000;
         let id = self.next_id();
-        self.messages.push_back(ConsoleEntry {
+        let entry = ConsoleEntry {
             id,
             timestamp_ms,
             level,
             text: truncate_chars(raw_text, 2_000),
             text_truncated: truncated,
             source,
-        });
-        while self.messages.len() > MAX_RETAINED_MESSAGES {
-            self.messages.pop_front();
+        };
+        self.message_bytes = self.message_bytes.saturating_add(entry.approx_bytes());
+        self.messages.push_back(entry);
+        // Keep at least the newest message when enforcing the byte cap so it stays inspectable.
+        while self.messages.len() > MAX_RETAINED_MESSAGES
+            || (self.message_bytes > MAX_MESSAGE_BYTES && self.messages.len() > 1)
+        {
+            let Some(old) = self.messages.pop_front() else { self.message_bytes = 0; break; };
+            self.message_bytes = self.message_bytes.saturating_sub(old.approx_bytes());
             self.dropped_messages += 1;
         }
+        shrink_deque(&mut self.messages);
     }
 
     pub fn query_console(&self, min_level: Option<&str>, limit: Option<usize>) -> Value {
@@ -650,6 +720,33 @@ fn bounded_tail(items: &[Value], limit: usize) -> (Vec<Value>, bool) {
     selected.reverse();
     let truncated = selected.len() < items.len();
     (selected, truncated)
+}
+
+fn shrink_deque<T>(d: &mut VecDeque<T>) {
+    if d.capacity() > 64 && d.len().saturating_mul(4) < d.capacity() {
+        d.shrink_to(d.len().saturating_mul(2));
+    }
+}
+
+fn headers_approx_bytes(map: &BTreeMap<String, String>) -> usize {
+    map.iter().map(|(k, v)| k.len() + v.len() + size_of::<(String, String)>() + 16).sum()
+}
+
+fn approx_json_bytes(root: &Value) -> usize {
+    let (mut total, mut stack) = (0usize, vec![root]);
+    while let Some(v) = stack.pop() {
+        total = total.saturating_add(size_of::<Value>());
+        match v {
+            Value::String(s) => total = total.saturating_add(s.len()),
+            Value::Array(arr) => stack.extend(arr),
+            Value::Object(map) => for (k, val) in map {
+                total = total.saturating_add(k.len() + size_of::<String>() + 24);
+                stack.push(val);
+            },
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    total
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
