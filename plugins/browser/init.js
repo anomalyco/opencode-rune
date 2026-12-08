@@ -778,12 +778,6 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // Picked elements open the native spotlight + comment editor (`surfaces/browser/comment.rs`).
 
-    // A loopback address opens on the machine that runs the server; the system browser here
-    // reaches it only when the server runs here too (authoritative Rust policy via CanOpenExternally).
-    function reachable(url, tab) {
-        return address.canOpenExternal(url, tab, Server.IsLocal());
-    }
-
     // Where the keyboard goes when a new blank tab opens ("address" | "kept").
     const kept = {};
     let opening = null;
@@ -985,16 +979,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         } else if (what === "external") {
             Popover.Close();
-            const url = pageUrl(tab);
-            if (reachable(url, tab)) {
-                if (typeof tab.OpenExternally === "function") {
-                    tab.OpenExternally();
-                } else {
-                    System.OpenExternal(url);
-                }
-            } else {
-                Toast.Error(I18n.T("menu.failed"));
-            }
+            tab.OpenExternally();
         } else if (what === "reveal") {
             Popover.Close();
             const path = localFilePath(pageUrl(tab));
@@ -1085,7 +1070,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 suspended: tab.Refusal() === "browser.proxy.required",
                 failed: tab.LoadError() != null,
                 serverFile: isServerFile(url),
-                canOpenExternal: reachable(url, tab),
+                canOpenExternal: tab.CanOpenExternally(),
                 canRevealFile: localPath != null && Server.IsLocal(),
                 canViewSource: canSource,
                 canFind,
@@ -1209,7 +1194,6 @@ module.exports = plugin.defineWindow((ctx) => {
         state: () => state,
         epoch,
         visits,
-        reachable,
         siteOpen: () => Popover.IsOpen("site"),
         optionsOpen: () => Popover.IsOpen("options"),
         hasExtensions: () => enabledExtActions().length > 0,
@@ -1238,7 +1222,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     },
                 };
             }
-            if (reachable(url, tab)) {
+            if (tab.CanOpenExternally()) {
                 return {
                     text: I18n.T("video.unsupportedCodec"),
                     actionLabel: I18n.T("external.open"),

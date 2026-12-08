@@ -272,15 +272,7 @@ site.render = function (env, view, url) {
             items.push(row("file-document", env.I18n.T("site.cache"), env.I18n.T("site.clearCache.description"), clearCacheBtn));
         }
 
-        const permTitle = env.I18n.T("site.permissions");
-        const permDetail = env.I18n.T("rune.browser.site.permissions.description");
-        if (typeof env.openSettings === "function") {
-            items.push(actionRow("browser-site-permissions", "outline-eye-slash", permTitle, permDetail, () => {
-                env.openSettings();
-            }));
-        } else {
-            items.push(row("outline-eye-slash", permTitle, permDetail, null));
-        }
+        items.push(actionRow("browser-site-permissions", "outline-eye-slash", env.I18n.T("site.permissions"), env.I18n.T("rune.browser.site.permissions.description"), env.openSettings));
     }
     items.push(row("select-element", env.I18n.T("rune.browser.site.agent"), env.I18n.T("rune.browser.site.agent.description"), null));
     const remote = env.server();

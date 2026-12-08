@@ -344,7 +344,6 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             tx.instant();
             app.open_settings();
             match page.as_deref().map(|s| s.split_once('#').unwrap_or((s, ""))) {
-                Some(("servers", "")) => app.open_settings_page(crate::settings::pages::Page::Servers, tx),
                 Some((page, target)) if !page.is_empty() => {
                     let page = if page == "servers" {
                         crate::settings::pages::Page::Servers

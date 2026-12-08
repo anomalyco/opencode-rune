@@ -305,18 +305,10 @@ function field(env, view, tab, bar, zoom, fieldWidth) {
     return ui.row(rowProps, items);
 }
 
-function tabCanOpenExternal(env, tab, url) {
-    if (tab == null || typeof env.reachable !== "function") {
-        return false;
-    }
-    const page = url === "about:blank" ? "" : url;
-    return page !== "" && env.reachable(page, tab) === true;
-}
-
 // The bar (`panel.tsx:910-1325`): 44 tall, 12 in, 8 between groups, hairline under it.
 // Right controls: [Open in default browser when externalizable HTTP(S)] -> [Extensions slot for WS-9] ->
 // Comment on part of the page -> '...' Options trigger. The device toolbar's toggle is in Options > More tools.
-function bar(env, view, tab, state, width, url, canExternal) {
+function bar(env, view, tab, state, width, url, canExternal, showExt, fieldBaseW) {
     const loading = tab.Loading();
     const page = url === "about:blank" ? "" : url;
     const inspectable = page !== "" && tab.LoadError() == null;
@@ -351,10 +343,7 @@ function bar(env, view, tab, state, width, url, canExternal) {
         }, { keybind: "browser.reload" });
     }
     const picking = tab.Inspecting() || (typeof tab.OverlayAccent === "function" && tab.OverlayAccent() === true);
-    const showExt = env.hasExtensions != null && env.hasExtensions();
-    const rightCount = 2 + (showExt ? 1 : 0) + (canExternal ? 1 : 0);
-    const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
-    const fieldW = Math.max(40, width - 24 - 92 - 8 - 8 - rightW);
+    const fieldW = Math.max(40, fieldBaseW);
     const rightControls = [];
     if (canExternal) {
         rightControls.push(large(
@@ -547,7 +536,7 @@ function failed(env, view, tab, loadError) {
         const bracketMatch = rawHost.match(/^\[[^\]]*\]/);
         const colonMatch = rawHost.match(/^[^:]*/);
         const hostName = bracketMatch ? bracketMatch[0] : (colonMatch ? colonMatch[0] : rawHost);
-        if (address.loopback(hostName) && env.reachable(url, tab)) {
+        if (address.loopback(hostName) && tab.CanOpenExternally()) {
             actions.push({
                 key: "browser-failed-external",
                 label: env.I18n.T("external.open"),
@@ -680,14 +669,11 @@ function omniboxRow(env, view, tab, n, row, query, width, selected) {
 }
 
 // The suggestions under the field (`browser-suggestions`).
-function suggestions(env, view, tab, state, width, canExternal) {
+function suggestions(env, view, tab, state, fieldBaseW) {
     if (!state.listed) {
         return null;
     }
-    const showExt = env.hasExtensions != null && env.hasExtensions();
-    const rightCount = 2 + (showExt ? 1 : 0) + (canExternal ? 1 : 0);
-    const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
-    const fieldW = Math.max(0, width - 24 - 92 - 8 - 8 - rightW);
+    const fieldW = Math.max(0, fieldBaseW);
     const rows = [];
     for (let i = 0; i < state.rows.length; i++) {
         const row = state.rows[i];
@@ -742,10 +728,14 @@ panel.render = function (env, view, props) {
     let chromeH = 0;
 
     const url = tab.Url();
-    const canExternal = tabCanOpenExternal(env, tab, url);
+    const canExternal = tab.CanOpenExternally();
+    const showExt = env.hasExtensions != null && env.hasExtensions();
+    const rightCount = 2 + (showExt ? 1 : 0) + (canExternal ? 1 : 0);
+    const rightW = rightCount * 28 + Math.max(0, rightCount - 1) * 4;
+    const fieldBaseW = props.width - 24 - 92 - 8 - 8 - rightW;
 
     if (engine !== "unsupported") {
-        items.push(bar(env, view, tab, state, props.width, url, canExternal));
+        items.push(bar(env, view, tab, state, props.width, url, canExternal, showExt, fieldBaseW));
         chromeH += 45;
     }
     const lowerUrl = url.toLowerCase();
@@ -889,7 +879,7 @@ panel.render = function (env, view, props) {
         items.push(ui.browserSurface(surfaceProps));
     }
 
-    const list = suggestions(env, view, tab, state, props.width, canExternal);
+    const list = suggestions(env, view, tab, state, fieldBaseW);
     if (list != null) {
         items.push(list);
     }
