@@ -2170,8 +2170,9 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact) 
         showMemBlock && showSlope
             ? `${pm.kind === "privateWs" ? "RSS " : ""}${fmtSignedRate(mem.slopeMbS, 1)}`
             : "";
+    const frozenRev = w.capture === "frozen" ? w.revision : "";
     const memoKey =
-        `${p995}|${actKind}|${act}|${l.verdict}|${stageKey}|${showMemBlock ? 1 : 0}|${memStr}|${slopeStr}|${memTip || ""}|` +
+        `${p995}|${actKind}|${act}|${l.verdict}|${frozenRev}|${stageKey}|${showMemBlock ? 1 : 0}|${memStr}|${slopeStr}|${memTip || ""}|` +
         `${ceil}|${themeId}|${themeTag}|${tapeH}|${showStage ? 1 : 0}${showSlope ? 1 : 0}${showAct ? 1 : 0}${showTray ? 1 : 0}|${ctlReserve}|${exportKey}`;
 
     return memo(v, "bt-body", memoKey, () => {
@@ -2447,8 +2448,9 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId) {
         ])
     );
 
-    // Live `tapeV` `ui.perfChart` updates inside paint via passive `drawn_gen` (no `w.revision`).
-    const trayKey = `${ceil}:${themeId}:${themeTag}:${trackW}`;
+    // Live `tapeV` `ui.perfChart` updates inside paint via passive `drawn_gen`; include `w.revision`
+    // only while frozen so an armed-trigger freeze with matching rounded KPIs still paints its breach bar.
+    const trayKey = `${ceil}:${w.capture === "frozen" ? w.revision : ""}:${themeId}:${themeTag}:${trackW}`;
     const trayEl = memo(v, "rt-tray-memo", trayKey, () =>
         chartTray(
             "rt-tray",
