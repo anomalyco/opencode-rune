@@ -321,7 +321,7 @@ fn table() -> Vec<Binding> {
         // The composer's shell mode (`composer/model.ts:579-585`).
         row(PromptModeToggle, "prompt.mode.toggle", key!("command.prompt.mode.toggle"), Prompt, on("mod+shift+x")),
         // Experimental › Sidebar sections: gather selected side tabs into a new section.
-        scoped(GroupTabs, "sidebar.sections.new", key!("rune.sections.new"), Navigation, on("mod+g")),
+        hidden(GroupTabs, "sidebar.sections.new", key!("rune.sections.new"), Navigation, on("mod+g")),
     ];
     assert!(rows.iter().enumerate().all(|(i, r)| r.bind as usize == i), "keymap rows follow `Bind`'s order");
     rows
