@@ -2,10 +2,9 @@
 //! `question-answer-composer.css`, `opencode#66825`): preset answers in a raised card above,
 //! and a composer-styled custom answer field with the single Next/Send icon button 8 pt below.
 
-use rune::{Anim, Color, Curve, Easing, El, Key, KeyEvent, Shadow, Spring, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, text};
-use rune_theme_opencode::icons as ic;
+use rune::{Anim, Color, Curve, Easing, El, Key, KeyEvent, Spring, TextEdit, TextStyle, Transition, Tx, col, row, text};
 
-use super::classic::{DESC, LABEL, MIN_H, PANE_GAP, QUESTION, advance, back, enter_field, shortcut};
+use super::classic::{DESC, LABEL, MIN_H, PANE_GAP, QUESTION, advance, back, enter_field, mark, shortcut};
 use super::composer_fold;
 use super::*;
 use crate::dock::{Variant, button, face_transition, flat};
@@ -57,7 +56,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let list = rows(field);
     let n = list.len();
     let picks = s.dock().picks.get(&k).cloned().unwrap_or_default();
-    let minimized = s.dock().form == f.id && s.dock().minimized;
+    let minimized = s.dock().is_minimized(&f.id);
     let active = active_option(s, &f, tab, n, editing_here);
     let reduced = s.reduced_motion();
     let fade = || if reduced { Transition::none() } else { face_transition(s.knobs()) };
@@ -75,7 +74,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         let q = text(text_of.clone()).key("q-text").font(QUESTION).color(p.text).wrap_anywhere();
         readable(p, if minimized { q.max_lines(2) } else { q })
     };
-    let prob = (!minimized && s.dock().checked == Some(tab)).then(|| problem(s, &f, tab)).flatten().map(|err| {
+    let prob = (!minimized && s.dock().form == f.id && s.dock().checked == Some(tab)).then(|| problem(s, &f, tab)).flatten().map(|err| {
         let msg = match err {
             Problem::Required => opencode_i18n::t!("session.question.problem.required").to_owned(),
             Problem::Min(n) => opencode_i18n::plural!("session.question.problem.min", n),
@@ -117,7 +116,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .label(label.clone())
                 .checked(picked)
                 .no_focus_ring()
-                .child(option_mark(p, multi, picked, reduced))
+                .child(mark(p, multi, picked, reduced, Some(p.layer1)))
                 .child(
                     col()
                         .key("main")
@@ -171,7 +170,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
 
     // `question-body`: 16 pt start (`question-answer-composer.css:21`), 12 pt end from the base
     // dock (`packages/session-ui/src/components/question-prompt.css:23`).
-    let mut body = col()
+    let body = col()
         .key("question")
         .w_full()
         .pt(if minimized { 12.0 } else { 10.0 })
@@ -185,21 +184,6 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .child(header)
         .children(options)
         .elevate(p.raised);
-    if live && !minimized {
-        // When Rune rescues focus from the unmounted chat composer into the newly mounted dock,
-        // land on the options listbox (or `q-input` when `n == 0`) instead of `q-minimize`
-        // (`session-question-dock-classic.tsx:392`).
-        body = body.on_focus_within_change(|s: &mut S, within: bool, tx: &mut Tx| {
-            if within
-                && let Some(f) = asking(s)
-                && s.dock().form != f.id
-            {
-                let (tab, _) = place(s, &f);
-                let _ = dock(s, &f);
-                land(s, &f, tab, tx);
-            }
-        });
-    }
     let body = match max {
         Some(m) if !minimized => body.max_h((m - FOOTER_H).max(0.0)),
         Some(m) => body.max_h(m),
@@ -286,10 +270,24 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             .opacity_motion(mark_ease)
             .focus_default(p)
             .preserve_focus_on_press(true)
-            .child(option_mark(p, multi, custom_chosen, reduced));
+            .child(mark(p, multi, custom_chosen, reduced, Some(p.layer1)));
         let btn = if mark_shown { btn } else { btn.clip_soft(0.0) };
         if can_toggle {
-            btn.on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+            btn.on_key(|s: &mut S, ev, tx| {
+                if enter(ev, SubmitKey::Enter) != Some(Enter::Submit) {
+                    return false;
+                }
+                let Some(f) = asking(s) else { return false };
+                if super::busy(s, &f) || !s.dock().allow_submit_key(&f.id, s.clock()) {
+                    return true;
+                }
+                if !tx.key_repeat() {
+                    dock(s, &f).keyboard = true;
+                    next(s, &f, tx);
+                }
+                true
+            })
+            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
                 let Some(f) = asking(s) else { return };
                 s.dock().note_interacted(&f.id);
                 let (tab, _) = place(s, &f);
@@ -397,38 +395,6 @@ fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picke
     if single_line { r.center_y() } else { r.items_start() }
 }
 
-/// Option mark (`question-option-check`, `question-prompt.css:255-317`,
-/// `question-answer-composer.css:145-147`): the box fill switches immediately (`Spring::NONE`,
-/// `layer-01` when unpicked, `bg-accent` when picked) while the persistent inner tick or dot
-/// crossfades opacity over 120 ms (`--question-feedback-duration`).
-fn option_mark(p: &Pal, multi: bool, picked: bool, reduced: bool) -> El {
-    let b = el().key("box").size(16.0, 16.0).center().radius(if multi { 4.0 } else { 8.0 }).motion(Spring::NONE);
-    let b = if picked {
-        b.fill(p.bg_accent).gradient(Color::WHITE.alpha(0.2), Color::WHITE.alpha(0.0))
-    } else {
-        b.fill(p.layer1)
-    };
-    let b = if picked && !multi {
-        b
-    } else {
-        b.box_shadow(Shadow { spread: 0.5, color: p.q.border_strong, inset: true, ..Shadow::default() })
-    };
-    let inner = if multi {
-        icon(&ic::CHECK, 16.0).key("check").color(p.icon_contrast)
-    } else {
-        el().key("dot")
-            .size(6.0, 6.0)
-            .radius(3.0)
-            .fill(p.q.dot)
-            .box_shadow(Shadow { y: 0.5, blur: 0.5, color: Color::BLACK.alpha(0.4), ..Shadow::default() })
-    };
-    let check_ease = if reduced { crate::style::INSTANT } else { Anim::new(Curve::tween(0.12, Easing::EASE)) };
-    el().key("mark")
-        .size(16.0, 20.0)
-        .center()
-        .child(b.child(inner.opacity(if picked { 1.0 } else { 0.0 }).opacity_motion(check_ease)))
-}
-
 /// Labelled Next / Send button in the composer footer (`session-question-dock-classic.tsx:1031-1047`,
 /// `opencode#68047`): `Submit` variant on the last question, `Neutral` before it, normal 28 pt height.
 fn composer_advance_button<S: DockHost>(p: &Pal, last: bool, label: &'static str, submit_keys: Vec<String>, live: bool) -> El {
@@ -481,7 +447,7 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         enter_answer(s, &f, tab, tx);
         return true;
     }
-    if s.dock().minimized || editing_here || ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || matches!(ev.key, Key::Command(_)) {
+    if s.dock().is_minimized(&f.id) || editing_here || ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || matches!(ev.key, Key::Command(_)) {
         return false;
     }
     let field = &f.fields[tab];
@@ -541,10 +507,6 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
-    } else if ev.key == Key::Down && allow_custom {
-        s.dock().note_interacted(&f.id);
-        jump_to_field(s, &f, tab, tx);
-        return true;
     }
     let enter_kind = enter(ev, SubmitKey::Enter);
     if enter_kind == Some(Enter::Submit) {

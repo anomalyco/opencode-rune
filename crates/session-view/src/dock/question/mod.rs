@@ -163,6 +163,11 @@ impl Dock {
         self.custom.contains(key)
     }
 
+    /// Whether `form` is currently folded down to its question header.
+    pub fn is_minimized(&self, form: &str) -> bool {
+        self.form == form && self.minimized
+    }
+
     pub(super) fn note_shown(&self, form: &str, now: f64) {
         let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Shown { form, now });
     }
@@ -255,7 +260,7 @@ pub(super) fn focus_in_options(focused: Option<&str>) -> bool {
 /// or the first option in Classic mode.
 pub fn initial_focus<S: DockHost>(s: &S) -> String {
     let Some(f) = asking(s) else { return "q-opt-0".to_owned() };
-    if s.dock().form == f.id && s.dock().minimized {
+    if s.dock().is_minimized(&f.id) {
         return "q-minimize".to_owned();
     }
     let (tab, _) = place(s, &f);
@@ -429,6 +434,7 @@ fn dock<'a, S: DockHost>(s: &'a mut S, f: &Form) -> &'a mut Dock {
         (d.form, d.tab, d.focus) = (f.id.clone(), 0, focus);
         (d.minimized, d.keyboard, d.active_option) = (false, false, Some(focus));
         (d.header_hovered, d.header_actions_hovered, d.fold_focused) = (false, false, false);
+        d.checked = None;
     }
     s.dock_mut()
 }
@@ -517,12 +523,19 @@ pub fn go_last<S: DockHost>(s: &mut S) {
 /// the dock morphs in over the composer or replaces a closed request.
 pub(super) fn focus_on_morph<S: DockHost>(s: &mut S, from_composer: bool, tx: &mut Tx) {
     let Some(f) = asking(s) else { return };
-    if !busy(s, &f) && (from_composer || focus_in_dock(tx.focused()) || tx.focused() == Some("prompt")) {
+    if !busy(s, &f) && (from_composer || focus_in_dock(tx.focused()) || tx.focus_within("composer")) {
         let target = initial_focus(s);
+        let (tab, _) = place(s, &f);
+        let n = rows(&f.fields[tab]).len();
+        let is_classic = classic(s);
+        let minimized = dock(s, &f).is_minimized(&f.id);
         if target == "q-input" {
-            let (tab, _) = place(s, &f);
-            let _ = dock(s, &f);
+            dock(s, &f).active_option = None;
             classic::enter_field(s, &f, tab);
+        } else if !is_classic && n > 0 && !minimized {
+            let rest = composer::resting_option(s, &f, tab).min(n - 1);
+            let d = dock(s, &f);
+            (d.focus, d.active_option) = (rest, Some(rest));
         }
         tx.focus_when_shown(target, tx.focus_visible());
     }
@@ -648,7 +661,7 @@ fn jump<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     }
     stop_typing(s, f, from);
     let focus = pick_focus(s, f, tab);
-    let minimized = s.dock().minimized;
+    let minimized = s.dock().is_minimized(&f.id);
     let d = dock(s, f);
     d.tab = tab;
     d.focus = focus;

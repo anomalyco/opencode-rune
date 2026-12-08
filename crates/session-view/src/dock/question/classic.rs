@@ -51,7 +51,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let k = f.key(tab);
     let list = rows(field);
     let live = !super::busy(s, &f);
-    let minimized = s.dock().form == f.id && s.dock().minimized;
+    let minimized = s.dock().is_minimized(&f.id);
     let editing = editing(s, &f, tab);
     let picks = s.dock().picks.get(&k).cloned().unwrap_or_default();
     let total = f.fields.len();
@@ -109,7 +109,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .no_focus_ring()
                 .items_start()
                 .padding(10.0)
-                .child(mark(p, multi, picked, instant))
+                .child(mark(p, multi, picked, instant, None))
                 .child(
                     col()
                         .key("main")
@@ -142,7 +142,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         crate::scroller::scroller(format!("q-scroll-{}-{tab}", f.id)).hidden(col().w_full().shrink().min_h(0.0).mx(-4.0).my(-4.0).transition(fade()), answers.padding(4.0))
     });
 
-    let mut body = col()
+    let body = col()
         .key("question")
         .w_full()
         .pt(10.0)
@@ -156,18 +156,6 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .children(options)
         .children(folded)
         .elevate(p.raised);
-    if live && !minimized {
-        body = body.on_focus_within_change(|s: &mut S, within: bool, tx: &mut Tx| {
-            if within
-                && let Some(f) = asking(s)
-                && s.dock().form != f.id
-            {
-                let (tab, _) = place(s, &f);
-                let _ = dock(s, &f);
-                land(s, &f, tab, tx);
-            }
-        });
-    }
     let body = match max {
         Some(m) => body.max_h((m - (TRAY_H - TUCK)).max(0.0)),
         None => body,
@@ -328,13 +316,16 @@ fn chevron<S: DockHost>(p: &Pal, minimized: bool, live: bool) -> El {
     }
 }
 
-/// An answer's mark (`question-option-check`): a circle for one answer, a square for many,
-/// accent with a dot or a tick once picked.
-pub(super) fn mark(p: &Pal, multi: bool, picked: bool, keyboard: bool) -> El {
+/// An answer's mark (`question-option-check`, `question-prompt.css:255-317`,
+/// `question-answer-composer.css:145-147`): a circle for one answer, a square for many,
+/// accent with a dot or a tick once picked (`unpicked` overrides Classic's gradient box fill).
+pub(super) fn mark(p: &Pal, multi: bool, picked: bool, keyboard: bool, unpicked: Option<Color>) -> El {
     // The box's fill isn't transitioned: it turns accent at once (`Spring::NONE`).
     let b = el().key("box").size(16.0, 16.0).center().radius(if multi { 4.0 } else { 8.0 }).motion(Spring::NONE);
     let b = if picked {
         b.fill(p.bg_accent).gradient(Color::WHITE.alpha(0.2), Color::WHITE.alpha(0.0))
+    } else if let Some(fill) = unpicked {
+        b.fill(fill)
     } else {
         b.fill(p.bg_base).gradient(Color::WHITE.alpha(0.06), Color::WHITE.alpha(0.0))
     };
@@ -443,7 +434,7 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
     };
     let keyboard = s.dock().keyboard || s.reduced_motion();
     // `question-custom-toggle`: 4 under the row's top, level with the field's first line.
-    let mark_el = mark(p, multi, on, keyboard).key("q-custom-mark").mt(4.0).role(if multi { "checkbox" } else { "radio" }).label(custom_label());
+    let mark_el = mark(p, multi, on, keyboard, None).key("q-custom-mark").mt(4.0).role(if multi { "checkbox" } else { "radio" }).label(custom_label());
     let mark_el = if live {
         mark_el.cursor(rune::Cursor::Pointer).on_press_tx(|s: &mut S, _: &mut Tx| {
             let Some(f) = asking(s) else { return };
@@ -505,7 +496,7 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let n = rows(field).len();
     let focus = focused_option(tx.focused(), n, has_custom(field)).unwrap_or(focus);
     let count = count(field);
-    let minimized = s.dock().minimized;
+    let minimized = s.dock().is_minimized(&f.id);
     // A reply on its way: Esc, Back and the advance key do nothing, and the rest aren't the dock's.
     if super::busy(s, &f) {
         return ev.key == Key::Escape || back(ev) || advance(ev);
