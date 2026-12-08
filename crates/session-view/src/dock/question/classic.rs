@@ -49,16 +49,16 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let field = &f.fields[tab];
     let multi = f.multi(tab);
     let k = f.key(tab);
-    let editing = editing(s, &f, tab);
     let list = rows(field);
+    let live = !super::busy(s, &f);
+    let minimized = s.dock().minimized;
+    let editing = editing(s, &f, tab) || (list.is_empty() && has_custom(field) && live && !minimized && !s.dock().typed.contains_key(&k));
     let picks = s.dock().picks.get(&k).cloned().unwrap_or_default();
     let total = f.fields.len();
     let d = s.dock();
-    let minimized = d.minimized;
     let ring = d.keyboard && !editing;
     let fade = || face_transition(s.knobs());
     let max = s.dock_pane_h().map(|h| (h - PANE_GAP).max(MIN_H));
-    let live = !super::busy(s, &f);
 
     let title = if total == 1 { opencode_i18n::t!("session.question.title").to_owned() } else { opencode_i18n::t!("session.question.progress", current = tab + 1, total = total) };
     let top = row()
@@ -121,6 +121,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             let card = if live {
                 card.on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     let Some(f) = asking(s) else { return };
+                    s.dock().note_interacted(&f.id);
                     let (tab, _) = place(s, &f);
                     select(s, &f, tab, i);
                     let d = dock(s, &f);
@@ -136,7 +137,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         }
         // No bar, as Desktop hides it (`question-prompt.css:186-194`).
         // Room for the picked card's shadow, which the scroll box would clip (`margin: -4px; padding: 4px`).
-        crate::scroller::scroller(format!("q-scroll-{tab}")).hidden(col().w_full().shrink().min_h(0.0).mx(-4.0).my(-4.0).transition(fade()), answers.padding(4.0))
+        crate::scroller::scroller(format!("q-scroll-{}-{tab}", f.id)).hidden(col().w_full().shrink().min_h(0.0).mx(-4.0).my(-4.0).transition(fade()), answers.padding(4.0))
     });
 
     let body = col()
@@ -356,7 +357,10 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
     let k = f.key(tab);
     let i = rows(field).len();
     let on = s.dock().custom_on(&k);
-    let edit = s.dock().typed.get(&k).cloned().unwrap_or_else(|| TextEdit::new(""));
+    let mut edit = s.dock().typed.get(&k).cloned().unwrap_or_else(|| TextEdit::new(""));
+    if i == 0 && live && !s.dock().typed.contains_key(&k) {
+        edit.focused = true;
+    }
     let (id, field_key) = (f.id.clone(), field.key.clone());
     let mut input = crate::style::field(&edit, INPUT)
         .key("q-input")
@@ -500,6 +504,9 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if advance(ev) {
+        if !s.dock().allow_submit_key(&f.id, s.clock()) {
+            return true;
+        }
         dock(s, &f).keyboard = true;
         next(s, &f, tx);
         return true;
@@ -544,6 +551,7 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => None,
     };
     if let Some(to) = to {
+        s.dock().note_interacted(&f.id);
         tx.instant();
         let d = dock(s, &f);
         (d.focus, d.keyboard) = (to, true);
@@ -560,9 +568,13 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !space && enter.is_none() {
         return false;
     }
+    if enter == Some(Enter::Submit) && !s.dock().allow_submit_key(&f.id, s.clock()) {
+        return true;
+    }
     if tx.key_repeat() {
         return true;
     }
+    s.dock().note_interacted(&f.id);
     dock(s, &f).keyboard = true;
     match enter {
         // The submit key on an answer picks it first on a single choice; on many, it moves on
@@ -612,6 +624,7 @@ fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let m = ev.mods;
     if ev.key == Key::Escape {
         stop_typing(s, &f, tab);
+        s.dock_mut().typed_mut(&f.id, &f.fields[tab].key).focused = false;
         let d = dock(s, &f);
         (d.focus, d.keyboard) = (n, true);
         reveal(s, tx);
@@ -633,6 +646,9 @@ fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !m.cmd && !m.ctrl {
         match enter(ev, s.dock_question_submit()) {
             Some(Enter::Submit) => {
+                if !s.dock().allow_submit_key(&f.id, s.clock()) {
+                    return true;
+                }
                 if !tx.key_repeat() {
                     dock(s, &f).keyboard = true;
                     next(s, &f, tx);
@@ -657,5 +673,5 @@ fn reveal<S: DockHost>(s: &S, tx: &mut Tx) {
     let key = if focus >= rows(field).len() && has_custom(field) { "q-custom".to_owned() } else { format!("q-opt-{focus}") };
     // Keyboard focus goes with the dock's own, so a reader says the answer moved to.
     tx.focus(key.clone(), true);
-    tx.scroll_into_view_in(format!("q-scroll-{tab}"), key);
+    tx.scroll_into_view_in(format!("q-scroll-{}-{tab}", f.id), key);
 }

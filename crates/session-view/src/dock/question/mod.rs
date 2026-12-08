@@ -5,15 +5,17 @@
 //! timings are knobs (⌘⇧K → Question dock, `dock::knobs`) whose defaults are Desktop's.
 //! Answering or dismissing it, here or anywhere else, morphs it back with the draft as it was.
 //!
-//! Keys: ↑/↓ (Home/End) move the highlight, 1–9 pick, Space toggles, ↵ picks the highlighted
-//! answer and moves on (submitting on the last question), ←/→ and ⌘[ change question, ⌘↵ goes
-//! on or submits, Esc dismisses. A printable key on "Type your own answer" starts typing it.
-//! In the field, keys type (digits too), Esc leaves it, and ↑ on its first line goes up to the
-//! answer above. Submitting with a required question unanswered goes to that question.
+//! Keys: ↑/↓ (Home/End) move the highlight, 1–9 pick, N+1/Tab/→ jump to the custom answer field,
+//! Space toggles, ↵ picks the highlighted answer and moves on (submitting on the last question),
+//! ⌘[ goes back, ⌘↵ goes on or submits, Esc dismisses. A printable key starts typing the custom
+//! answer. In the field, keys type (digits too), Esc leaves it back to the answers (a second Esc
+//! dismisses), and ↑ on its first line goes up to the answer above. Submitting with a required
+//! question unanswered goes to that question.
 //!
 //! A long question keeps to part of the pane (p273): the dock is at most ⌘⇧K → Question dock →
 //! Max height of the pane it sits in, so the timeline still shows above it.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use opencode_kit::model::{Field, FieldKind, Pending};
@@ -26,6 +28,82 @@ mod classic;
 mod composer;
 mod composer_fold;
 
+/// Newly arrived questions ignore submit keys (`Enter`, `⌘↵` / `Ctrl+↵`) for 800 ms unless the
+/// user first navigates or clicks inside the dock, so a send key pressed just as a question pops
+/// up never submits the default option (`TYPING_PAUSE_MS`,
+/// `packages/app/src/session/requests/session-question-dock-classic.tsx:30,395-425`).
+pub const ARRIVAL_ENTER_GUARD_SECS: f64 = 0.8;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum ArrivalGuardState {
+    #[default]
+    Idle,
+    Guarding {
+        form: String,
+        until: f64,
+    },
+    Ready {
+        form: String,
+    },
+}
+
+enum ArrivalGuardEvent<'a> {
+    Shown { form: &'a str, now: f64 },
+    Interacted { form: &'a str },
+    SubmitKey { form: &'a str, now: f64 },
+    Hidden,
+    Forget { form: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrivalGuardEffect {
+    None,
+    BlockSubmit,
+    AllowSubmit,
+}
+
+impl ArrivalGuardState {
+    fn step(&mut self, event: ArrivalGuardEvent<'_>) -> ArrivalGuardEffect {
+        match event {
+            ArrivalGuardEvent::Shown { form, now } => {
+                let same = match self {
+                    Self::Guarding { form: cur, .. } | Self::Ready { form: cur } => cur == form,
+                    Self::Idle => false,
+                };
+                if !same {
+                    *self = Self::Guarding { form: form.to_owned(), until: now + ARRIVAL_ENTER_GUARD_SECS };
+                } else if let Self::Guarding { until, .. } = self
+                    && now >= *until
+                {
+                    *self = Self::Ready { form: form.to_owned() };
+                }
+                ArrivalGuardEffect::None
+            }
+            ArrivalGuardEvent::Interacted { form } => {
+                *self = Self::Ready { form: form.to_owned() };
+                ArrivalGuardEffect::None
+            }
+            ArrivalGuardEvent::SubmitKey { form, now } => match self {
+                Self::Guarding { form: cur, until } if cur == form && now < *until => ArrivalGuardEffect::BlockSubmit,
+                _ => {
+                    *self = Self::Ready { form: form.to_owned() };
+                    ArrivalGuardEffect::AllowSubmit
+                }
+            },
+            ArrivalGuardEvent::Hidden => {
+                *self = Self::Idle;
+                ArrivalGuardEffect::None
+            }
+            ArrivalGuardEvent::Forget { form } => {
+                if matches!(self, Self::Guarding { form: cur, .. } | Self::Ready { form: cur } if cur == form) {
+                    *self = Self::Idle;
+                }
+                ArrivalGuardEffect::None
+            }
+        }
+    }
+}
+
 /// Whether the dock is Desktop's Classic one rather than the composer-integrated New question UI
 /// (`general.questionComposer`, `opencode#66825`).
 pub fn classic<S: DockHost>(s: &S) -> bool {
@@ -34,6 +112,13 @@ pub fn classic<S: DockHost>(s: &S) -> bool {
 
 /// The question's face, Classic or composer-integrated (`opencode#66825`).
 pub fn face<S: DockHost>(s: &S, p: &crate::palette::Pal) -> Option<Vec<rune::El>> {
+    match asking(s) {
+        Some(f) => s.dock().note_shown(&f.id, s.clock()),
+        None => {
+            s.dock().note_hidden();
+            return None;
+        }
+    }
     if classic(s) { classic::face(s, p) } else { composer::face(s, p) }
 }
 
@@ -66,6 +151,8 @@ pub struct Dock {
     /// Single-slot FIFO permission queue state pinning the active permission request until
     /// resolved, cancelled, or switched away from.
     pub permission: super::permission::QueueState,
+    /// Explicit arrival Enter-guard state machine (`TYPING_PAUSE_MS` = 800 ms).
+    arrival_guard: RefCell<ArrivalGuardState>,
 }
 
 impl Dock {
@@ -74,11 +161,28 @@ impl Dock {
         self.custom.contains(key)
     }
 
+    pub(super) fn note_shown(&self, form: &str, now: f64) {
+        let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Shown { form, now });
+    }
+
+    pub(super) fn note_hidden(&self) {
+        let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Hidden);
+    }
+
+    pub(super) fn note_interacted(&self, form: &str) {
+        let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Interacted { form });
+    }
+
+    pub(super) fn allow_submit_key(&self, form: &str, now: f64) -> bool {
+        self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::SubmitKey { form, now }) == ArrivalGuardEffect::AllowSubmit
+    }
+
     pub fn forget(&mut self, form: &str) {
         let prefix = format!("{form}/");
         self.picks.retain(|k, _| !k.starts_with(&prefix));
         self.typed.retain(|k, _| !k.starts_with(&prefix));
         self.custom.retain(|k| !k.starts_with(&prefix));
+        let _ = self.arrival_guard.get_mut().step(ArrivalGuardEvent::Forget { form });
         if matches!(&self.permission, super::permission::QueueState::Showing { request_id, .. } if request_id == form) {
             super::permission::step(&mut self.permission, super::permission::QueueEvent::Clear);
         }
@@ -407,7 +511,15 @@ pub fn leave_field<S: DockHost>(s: &mut S) {
     let Some(f) = asking(s) else { return };
     let (tab, _) = place(s, &f);
     stop_typing(s, &f, tab);
-    dock(s, &f).focus = rows(&f.fields[tab]).len();
+    let n = rows(&f.fields[tab]).len();
+    if !classic(s) && n > 0 {
+        let rest = composer::resting_option(s, &f, tab).min(n - 1);
+        let d = dock(s, &f);
+        d.focus = rest;
+        d.active_option = Some(rest);
+    } else {
+        dock(s, &f).focus = n;
+    }
 }
 
 fn answered<S: DockHost>(s: &S, f: &Form, tab: usize) -> bool {
@@ -619,7 +731,7 @@ pub fn reveal_focus<S: DockHost>(s: &S, tx: &mut Tx) {
     let Some(f) = asking(s) else { return };
     let (tab, focus) = place(s, &f);
     let field = &f.fields[tab];
-    let scope = format!("q-scroll-{tab}");
+    let scope = format!("q-scroll-{}-{tab}", f.id);
     if focus == 0 {
         tx.scroll_into_view_in(scope.clone(), format!("q-details-{tab}"));
     }
