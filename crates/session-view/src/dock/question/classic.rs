@@ -11,7 +11,7 @@
 
 use std::f32::consts::PI;
 
-use rune::{Anim, Color, Curve, Easing, El, Key, KeyEvent, Shadow, Spring, TextEdit, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Anim, Color, Curve, Easing, El, Key, KeyEvent, Shadow, Spring, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
 use super::*;
@@ -51,13 +51,15 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let k = f.key(tab);
     let list = rows(field);
     let live = !super::busy(s, &f);
-    let minimized = s.dock().minimized;
-    let editing = editing(s, &f, tab) || (list.is_empty() && has_custom(field) && live && !minimized && !s.dock().typed.contains_key(&k));
+    let minimized = s.dock().form == f.id && s.dock().minimized;
+    let editing = editing(s, &f, tab);
     let picks = s.dock().picks.get(&k).cloned().unwrap_or_default();
     let total = f.fields.len();
     let d = s.dock();
     let ring = d.keyboard && !editing;
-    let fade = || face_transition(s.knobs());
+    let reduced = s.reduced_motion();
+    let instant = d.keyboard || reduced;
+    let fade = || if reduced { Transition::none() } else { face_transition(s.knobs()) };
     let max = s.dock_pane_h().map(|h| (h - PANE_GAP).max(MIN_H));
 
     let title = if total == 1 { opencode_i18n::t!("session.question.title").to_owned() } else { opencode_i18n::t!("session.question.progress", current = tab + 1, total = total) };
@@ -98,7 +100,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             .on_key(|s: &mut S, ev, tx| super::key(s, ev, tx));
         for (i, (value, label, desc)) in list.iter().enumerate() {
             let picked = picks.contains(value);
-            let card = card(p, picked, ring && focus == i, d.keyboard)
+            let card = card(p, picked, ring && focus == i, instant)
                 .key(format!("q-opt-{i}"))
                 .role(if multi { "checkbox" } else { "radio" })
                 .label(label.clone())
@@ -107,7 +109,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .no_focus_ring()
                 .items_start()
                 .padding(10.0)
-                .child(mark(p, multi, picked, d.keyboard))
+                .child(mark(p, multi, picked, instant))
                 .child(
                     col()
                         .key("main")
@@ -117,7 +119,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                         .child(text(label.clone()).key("label").dir(rune::Direction::Auto).font(LABEL).color(p.text).wrap_anywhere())
                         .children((!desc.is_empty()).then(|| text(desc.clone()).key("description").dir(rune::Direction::Auto).font(DESC).color(p.muted).wrap_anywhere())),
                 )
-                .children((i < 9).then(|| shortcut(p, i + 1, picked, d.keyboard)));
+                .children((i < 9).then(|| shortcut(p, i + 1, picked, instant)));
             let card = if live {
                 card.on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     let Some(f) = asking(s) else { return };
@@ -140,7 +142,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         crate::scroller::scroller(format!("q-scroll-{}-{tab}", f.id)).hidden(col().w_full().shrink().min_h(0.0).mx(-4.0).my(-4.0).transition(fade()), answers.padding(4.0))
     });
 
-    let body = col()
+    let mut body = col()
         .key("question")
         .w_full()
         .pt(10.0)
@@ -152,8 +154,20 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .transition(fade())
         .child(header)
         .children(options)
-        .children(folded);
-    let body = body.elevate(p.raised);
+        .children(folded)
+        .elevate(p.raised);
+    if live && !minimized {
+        body = body.on_focus_within_change(|s: &mut S, within: bool, tx: &mut Tx| {
+            if within
+                && let Some(f) = asking(s)
+                && s.dock().form != f.id
+            {
+                let (tab, _) = place(s, &f);
+                let _ = dock(s, &f);
+                land(s, &f, tab, tx);
+            }
+        });
+    }
     let body = match max {
         Some(m) => body.max_h((m - (TRAY_H - TUCK)).max(0.0)),
         None => body,
@@ -297,10 +311,17 @@ fn chevron<S: DockHost>(p: &Pal, minimized: bool, live: bool) -> El {
             let (tab, _) = place(s, &f);
             stop_typing(s, &f, tab);
             let focus = pick_focus(s, &f, tab);
-            let d = dock(s, &f);
-            d.minimized = !d.minimized;
-            d.focus = focus;
-            d.keyboard = false;
+            let unfold_into_field = {
+                let d = dock(s, &f);
+                d.minimized = !d.minimized;
+                d.focus = focus;
+                d.keyboard = false;
+                !d.minimized && rows(&f.fields[tab]).is_empty() && has_custom(&f.fields[tab])
+            };
+            if unfold_into_field {
+                enter_field(s, &f, tab);
+                tx.focus_when_shown("q-input", false);
+            }
         })
     } else {
         b.opacity(0.5).disabled(true).focusable(false)
@@ -357,12 +378,10 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
     let k = f.key(tab);
     let i = rows(field).len();
     let on = s.dock().custom_on(&k);
-    let mut edit = s.dock().typed.get(&k).cloned().unwrap_or_else(|| TextEdit::new(""));
-    if i == 0 && live && !s.dock().typed.contains_key(&k) {
-        edit.focused = true;
-    }
+    let empty_edit = TextEdit::new("");
+    let edit = s.dock().typed.get(&k).unwrap_or(&empty_edit);
     let (id, field_key) = (f.id.clone(), field.key.clone());
-    let mut input = crate::style::field(&edit, INPUT)
+    let mut input = crate::style::field(edit, INPUT)
         .key("q-input")
         .spellcheck(s.composer_spellcheck())
         .label(custom_label())
@@ -422,7 +441,7 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
     } else {
         row().key("q-field").grow(1.0).min_w(0.0).min_h(28.0).pt(5.0).pb(5.0).child(input)
     };
-    let keyboard = s.dock().keyboard;
+    let keyboard = s.dock().keyboard || s.reduced_motion();
     // `question-custom-toggle`: 4 under the row's top, level with the field's first line.
     let mark_el = mark(p, multi, on, keyboard).key("q-custom-mark").mt(4.0).role(if multi { "checkbox" } else { "radio" }).label(custom_label());
     let mark_el = if live {
@@ -623,8 +642,7 @@ fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let n = rows(&f.fields[tab]).len();
     let m = ev.mods;
     if ev.key == Key::Escape {
-        stop_typing(s, &f, tab);
-        s.dock_mut().typed_mut(&f.id, &f.fields[tab].key).focused = false;
+        blur_typing(s, &f, tab);
         let d = dock(s, &f);
         (d.focus, d.keyboard) = (n, true);
         reveal(s, tx);
@@ -663,6 +681,16 @@ fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     s.dock_shortcut(ev, tx)
+}
+
+/// Lands focus on `q-input` when `tab` has no preset options, else on the highlighted answer card.
+pub(super) fn land<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
+    if rows(&f.fields[tab]).is_empty() && has_custom(&f.fields[tab]) {
+        enter_field(s, f, tab);
+        tx.focus_when_shown("q-input", false);
+    } else {
+        reveal(s, tx);
+    }
 }
 
 /// Brings the highlighted answer into sight in the answers' scroller.

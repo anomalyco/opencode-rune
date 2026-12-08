@@ -5,11 +5,13 @@
 //! timings are knobs (⌘⇧K → Question dock, `dock::knobs`) whose defaults are Desktop's.
 //! Answering or dismissing it, here or anywhere else, morphs it back with the draft as it was.
 //!
-//! Keys: ↑/↓ (Home/End) move the highlight, 1–9 pick, N+1/Tab/→ jump to the custom answer field,
-//! Space toggles, ↵ picks the highlighted answer and moves on (submitting on the last question),
-//! ⌘[ goes back, ⌘↵ goes on or submits, Esc dismisses. A printable key starts typing the custom
-//! answer. In the field, keys type (digits too), Esc leaves it back to the answers (a second Esc
-//! dismisses), and ↑ on its first line goes up to the answer above. Submitting with a required
+//! Keys: ↑/↓ (Home/End, plus ←/→ step-by-step in Classic) move the highlight, 1–9 pick (and
+//! advance on single-choice in composer mode), N+1 toggles custom in Classic or jumps with Tab/→
+//! straight to the custom answer field in composer mode, Space toggles, ↵ picks the highlighted
+//! answer and moves on (submitting on the last question), ⌘[ goes back, ⌘↵ goes on or submits, Esc
+//! dismisses. In composer mode a printable key starts typing the custom answer. In the field, keys
+//! type (digits too), Esc leaves it back to the answers (or Dismiss when there are none; a second
+//! Esc dismisses), and ↑ on its first line goes up to the answer above. Submitting with a required
 //! question unanswered goes to that question.
 //!
 //! A long question keeps to part of the pane (p273): the dock is at most ⌘⇧K → Question dock →
@@ -28,9 +30,9 @@ mod classic;
 mod composer;
 mod composer_fold;
 
-/// Newly arrived questions ignore submit keys (`Enter`, `⌘↵` / `Ctrl+↵`) for 800 ms unless the
-/// user first navigates or clicks inside the dock, so a send key pressed just as a question pops
-/// up never submits the default option (`TYPING_PAUSE_MS`,
+/// Newly arrived questions ignore submit keys (`Enter`, `⌘↵` / `Ctrl+↵`, and single-choice `1–9`
+/// auto-submit in composer mode) for 800 ms unless the user first navigates or clicks inside the
+/// dock, so a key pressed just as a question pops up never submits inadvertently (`TYPING_PAUSE_MS`,
 /// `packages/app/src/session/requests/session-question-dock-classic.tsx:30,395-425`).
 pub const ARRIVAL_ENTER_GUARD_SECS: f64 = 0.8;
 
@@ -182,6 +184,11 @@ impl Dock {
         self.picks.retain(|k, _| !k.starts_with(&prefix));
         self.typed.retain(|k, _| !k.starts_with(&prefix));
         self.custom.retain(|k| !k.starts_with(&prefix));
+        if self.form == form {
+            self.form.clear();
+            self.minimized = false;
+            self.checked = None;
+        }
         let _ = self.arrival_guard.get_mut().step(ArrivalGuardEvent::Forget { form });
         if matches!(&self.permission, super::permission::QueueState::Showing { request_id, .. } if request_id == form) {
             super::permission::step(&mut self.permission, super::permission::QueueEvent::Clear);
@@ -248,7 +255,7 @@ pub(super) fn focus_in_options(focused: Option<&str>) -> bool {
 /// or the first option in Classic mode.
 pub fn initial_focus<S: DockHost>(s: &S) -> String {
     let Some(f) = asking(s) else { return "q-opt-0".to_owned() };
-    if s.dock().minimized {
+    if s.dock().form == f.id && s.dock().minimized {
         return "q-minimize".to_owned();
     }
     let (tab, _) = place(s, &f);
@@ -506,11 +513,26 @@ pub fn go_last<S: DockHost>(s: &mut S) {
     d.focus = focus;
 }
 
+/// Focuses the arriving question's initial control (and marks `q-input` editing on `n == 0`) when
+/// the dock morphs in over the composer or replaces a closed request.
+pub(super) fn focus_on_morph<S: DockHost>(s: &mut S, from_composer: bool, tx: &mut Tx) {
+    let Some(f) = asking(s) else { return };
+    if !busy(s, &f) && (from_composer || focus_in_dock(tx.focused()) || tx.focused() == Some("prompt")) {
+        let target = initial_focus(s);
+        if target == "q-input" {
+            let (tab, _) = place(s, &f);
+            let _ = dock(s, &f);
+            classic::enter_field(s, &f, tab);
+        }
+        tx.focus_when_shown(target, tx.focus_visible());
+    }
+}
+
 /// Leaves the typed answer's field as Esc does (the storybook's Custom answer story).
 pub fn leave_field<S: DockHost>(s: &mut S) {
     let Some(f) = asking(s) else { return };
     let (tab, _) = place(s, &f);
-    stop_typing(s, &f, tab);
+    blur_typing(s, &f, tab);
     let n = rows(&f.fields[tab]).len();
     if !classic(s) && n > 0 {
         let rest = composer::resting_option(s, &f, tab).min(n - 1);
@@ -546,7 +568,7 @@ fn commit_typing<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
 }
 
 /// Blurs `tab`'s custom-answer field without promoting an uncommitted IME composition into a
-/// custom answer (when the user explicitly chooses a single-choice preset or toggles custom off).
+/// custom answer (on `Escape`, choosing a single-choice preset, or toggling custom off).
 fn blur_typing<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
     if let Some(t) = s.dock_mut().typed.get_mut(&f.key(tab)) {
         t.cancel_composition();
@@ -637,8 +659,12 @@ fn jump<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     tx.animated();
     tx.motion_curve(knobs::morph(s.knobs()));
     tx.follow_edge();
-    if !classic(s) && !minimized {
-        composer::land(s, f, tab, tx);
+    if !minimized {
+        if classic(s) {
+            classic::land(s, f, tab, tx);
+        } else {
+            composer::land(s, f, tab, tx);
+        }
     }
 }
 

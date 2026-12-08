@@ -2,7 +2,7 @@
 //! `question-answer-composer.css`, `opencode#66825`): preset answers in a raised card above,
 //! and a composer-styled custom answer field with the single Next/Send icon button 8 pt below.
 
-use rune::{Color, Curve, Easing, El, Key, KeyEvent, Shadow, Spring, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Curve, Easing, El, Key, KeyEvent, Shadow, Spring, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use super::classic::{DESC, LABEL, MIN_H, PANE_GAP, QUESTION, advance, back, enter_field, shortcut};
@@ -57,9 +57,10 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let list = rows(field);
     let n = list.len();
     let picks = s.dock().picks.get(&k).cloned().unwrap_or_default();
-    let minimized = s.dock().minimized;
+    let minimized = s.dock().form == f.id && s.dock().minimized;
     let active = active_option(s, &f, tab, n, editing_here);
-    let fade = || face_transition(s.knobs());
+    let reduced = s.reduced_motion();
+    let fade = || if reduced { Transition::none() } else { face_transition(s.knobs()) };
     let max = s.dock_pane_h().map(|h| (h - PANE_GAP).max(MIN_H));
     let live = !super::busy(s, &f);
     let header_tint = composer_fold::header_tint(s, live);
@@ -116,7 +117,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .label(label.clone())
                 .checked(picked)
                 .no_focus_ring()
-                .child(option_mark(p, multi, picked))
+                .child(option_mark(p, multi, picked, reduced))
                 .child(
                     col()
                         .key("main")
@@ -126,7 +127,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                         .child(text(label.clone()).key("label").dir(rune::Direction::Auto).font(LABEL).color(p.text).wrap_anywhere())
                         .children((!desc.is_empty()).then(|| text(desc.clone()).key("description").dir(rune::Direction::Auto).font(DESC).color(p.muted).wrap_anywhere())),
                 )
-                .children((i < 9).then(|| shortcut(p, i + 1, picked, false)));
+                .children((i < 9).then(|| shortcut(p, i + 1, picked, reduced)));
             let row_el = if live {
                 row_el
                     // The listbox (`q-options-{tab}`) is the single Tab stop in composer mode
@@ -192,9 +193,9 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             if within
                 && let Some(f) = asking(s)
                 && s.dock().form != f.id
-                && !s.dock().minimized
             {
                 let (tab, _) = place(s, &f);
+                let _ = dock(s, &f);
                 land(s, &f, tab, tx);
             }
         });
@@ -214,18 +215,14 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     // (`session-question-dock-classic.tsx:195-200,689-700`, `opencode#67990`).
     let allow_custom = has_custom(field);
     let on = s.dock().custom_on(&k);
-    let mut shown_edit = s.dock().typed.get(&k).cloned().unwrap_or_else(|| TextEdit::new(""));
-    // Free-text questions (`n == 0`) auto-focus `q-input` on arrival (`land()`,
-    // `session-question-dock-classic.tsx:337-343,392`).
-    if n == 0 && allow_custom && live && !s.dock().typed.contains_key(&k) {
-        shown_edit.focused = true;
-    }
+    let empty_edit = TextEdit::new("");
+    let shown_edit = s.dock().typed.get(&k).unwrap_or(&empty_edit);
     let has_text = !shown_edit.text.trim().is_empty();
     let unchosen = !on && has_text;
     let custom_chosen = on && has_text;
     let mark_shown = shown_edit.focused || has_text;
     let (form_id, field_key) = (f.id.clone(), field.key.clone());
-    let mut input = crate::style::field(&shown_edit, COMPOSER_INPUT)
+    let mut input = crate::style::field(shown_edit, COMPOSER_INPUT)
         .key("q-input")
         .spellcheck(s.composer_spellcheck())
         .label(answer_label())
@@ -272,7 +269,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     // Custom answer mark button (`question-custom-mark`, `session-question-dock-classic.tsx:1096-1120`,
     // `question-answer-composer.css:216-262`, `opencode#67990`): persistently mounted when `n > 0`
     // so the 4 pt flex gap + 4 pt field pad align resting text at 16 pt and slide smoothly over 180 ms.
-    let mark_ease = || Curve::tween(0.18, Easing::cubic(0.2, 0.0, 0.0, 1.0));
+    let mark_ease = if reduced { crate::style::INSTANT } else { Anim::new(Curve::tween(0.18, Easing::cubic(0.2, 0.0, 0.0, 1.0))) };
     let custom_mark = (n > 0).then(|| {
         let can_toggle = live && mark_shown && has_text;
         let btn = row()
@@ -285,11 +282,11 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             .opacity(if mark_shown { 1.0 } else { 0.0 })
             .center()
             .self_start()
-            .frame_motion(mark_ease())
-            .opacity_motion(mark_ease())
+            .frame_motion(mark_ease)
+            .opacity_motion(mark_ease)
             .focus_default(p)
             .preserve_focus_on_press(true)
-            .child(option_mark(p, multi, custom_chosen));
+            .child(option_mark(p, multi, custom_chosen, reduced));
         let btn = if mark_shown { btn } else { btn.clip_soft(0.0) };
         if can_toggle {
             btn.on_press_tx(move |s: &mut S, _tx: &mut Tx| {
@@ -318,7 +315,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         }
     });
     let input_pl = if n == 0 { 8.0 } else if mark_shown { 6.0 } else { 4.0 };
-    let input_wrap = row().key("q-field").grow(1.0).shrink().min_w(0.0).min_h(28.0).pl(input_pl).py(4.0).frame_motion(mark_ease()).child(input);
+    let input_wrap = row().key("q-field").grow(1.0).shrink().min_w(0.0).min_h(28.0).pl(input_pl).py(4.0).frame_motion(mark_ease).child(input);
 
     let last = f.last(tab);
     // The New question UI sends with Enter, as the chat composer does (`opencode#68047`).
@@ -404,7 +401,7 @@ fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picke
 /// `question-answer-composer.css:145-147`): the box fill switches immediately (`Spring::NONE`,
 /// `layer-01` when unpicked, `bg-accent` when picked) while the persistent inner tick or dot
 /// crossfades opacity over 120 ms (`--question-feedback-duration`).
-fn option_mark(p: &Pal, multi: bool, picked: bool) -> El {
+fn option_mark(p: &Pal, multi: bool, picked: bool, reduced: bool) -> El {
     let b = el().key("box").size(16.0, 16.0).center().radius(if multi { 4.0 } else { 8.0 }).motion(Spring::NONE);
     let b = if picked {
         b.fill(p.bg_accent).gradient(Color::WHITE.alpha(0.2), Color::WHITE.alpha(0.0))
@@ -425,10 +422,11 @@ fn option_mark(p: &Pal, multi: bool, picked: bool) -> El {
             .fill(p.q.dot)
             .box_shadow(Shadow { y: 0.5, blur: 0.5, color: Color::BLACK.alpha(0.4), ..Shadow::default() })
     };
+    let check_ease = if reduced { crate::style::INSTANT } else { Anim::new(Curve::tween(0.12, Easing::EASE)) };
     el().key("mark")
         .size(16.0, 20.0)
         .center()
-        .child(b.child(inner.opacity(if picked { 1.0 } else { 0.0 }).opacity_motion(Curve::tween(0.12, Easing::EASE))))
+        .child(b.child(inner.opacity(if picked { 1.0 } else { 0.0 }).opacity_motion(check_ease)))
 }
 
 /// Labelled Next / Send button in the composer footer (`session-question-dock-classic.tsx:1031-1047`,
@@ -488,10 +486,15 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let field = &f.fields[tab];
     let n = rows(field).len();
+    let allow_custom = has_custom(field);
+    if n == 0 && allow_custom && ev.key == Key::Down && !ev.mods.shift {
+        s.dock().note_interacted(&f.id);
+        jump_to_field(s, &f, tab, tx);
+        return true;
+    }
     if !focus_in_options(tx.focused()) {
         return false;
     }
-    let allow_custom = has_custom(field);
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
     let forward_jump = if rtl { ev.key == Key::Left } else { ev.key == Key::Right };
     if allow_custom
@@ -599,6 +602,9 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
     let Some(i) = pick_idx.filter(|&i| i < n) else { return false };
     if !tx.key_repeat() {
+        if is_digit && !f.multi(tab) && !s.dock().allow_submit_key(&f.id, s.clock()) {
+            return true;
+        }
         s.dock().note_interacted(&f.id);
         select(s, &f, tab, i);
         let d = dock(s, &f);
@@ -649,8 +655,7 @@ fn jump_to_field<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
 /// are no preset options) while preserving any typed draft so a second `Escape` dismisses the
 /// question (`packages/app/src/session/requests/session-question-dock-classic.tsx:891-900`).
 fn leave_composer_field<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
-    stop_typing(s, f, tab);
-    s.dock_mut().typed_mut(&f.id, &f.fields[tab].key).focused = false;
+    blur_typing(s, f, tab);
     let n = rows(&f.fields[tab]).len();
     if n == 0 {
         dock(s, f).keyboard = true;
@@ -686,7 +691,7 @@ pub(super) fn land<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     if has_custom(&f.fields[tab]) && (n == 0 || has_typed) {
         dock(s, f).active_option = None;
         enter_field(s, f, tab);
-        tx.focus("q-input", false);
+        tx.focus_when_shown("q-input", false);
     } else if n > 0 {
         let rest = resting_option(s, f, tab).min(n - 1);
         let d = dock(s, f);
