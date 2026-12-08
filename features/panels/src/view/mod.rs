@@ -90,10 +90,12 @@ static LAYOUT_RIGHT_FULL: Icon = Icon {
 /// Right-hand column of `Side` tabs, animated on `SIDE_SPRING`.
 ///
 /// The thin outer width frame (`side-region`, `side-region-clip`, `side-column`, `side-panel`)
-/// sits outside `region_with("side-body", ...)` so every 1 px divider drag updates layout width
-/// continuously and lets Taffy flex-resize and wrap text smoothly with zero rebuild of the inner
-/// body, tab strip, or `resolve_side_region`. During horizontal drags `body_w` steps per 32 pt
-/// bucket (matching `plugin_host::ui::panels::RESIZE_BUCKET_PX`) and snaps exact on `Phase::Up`.
+/// sits outside `region_with("side-body", ...)` and binds `El::live_width` while dragging so
+/// steady 1 px drags run via `Tx::live_only()` with 0 `view()` calls, commits, or `apply()`
+/// passes while Taffy reflows layout and text smoothly. `body_w` (and vertical `col_h` / `split_h`
+/// body estimates) step per 32 pt bucket when `needs_drag_bucket_commits` is true (holding the
+/// exact drag-start size within the first bucket so `Phase::Down` never shifts) and snap exact on
+/// `Phase::Up`.
 pub fn side_region<H: PanelsHost + 'static>(
     host: &H,
     p: &Pal,
@@ -192,8 +194,27 @@ pub fn side_region<H: PanelsHost + 'static>(
             );
             let flying = side.edge_flight.is_flying();
             let ratio = split_ratio(host);
+            let live_col_h = if resizing_bottom {
+                side.col_base_h
+                    .get()
+                    .map(|base| (base - bottom_reserve).max(0.0))
+                    .or_else(|| side.col_drag_h.get())
+                    .unwrap_or(720.0 / host.zoom())
+            } else {
+                0.0
+            };
+            let body_col_key = if resizing_bottom {
+                crate::width::quantize_drag_w(&side.col_drag_h, live_col_h, true, false, bucket_step).to_bits()
+            } else {
+                0u32
+            };
             let split_key = if resizing_split {
-                let est_h = side.col_drag_h.get().unwrap_or(720.0 / host.zoom());
+                let est_h = side
+                    .col_base_h
+                    .get()
+                    .map(|base| (base - bottom_reserve).max(0.0))
+                    .or_else(|| side.col_drag_h.get())
+                    .unwrap_or(720.0 / host.zoom());
                 let exact_sh = (est_h * (1.0 - ratio)).round();
                 crate::width::quantize_drag_w(&side.split_drag_h, exact_sh, true, false, bucket_step).to_bits()
             } else {
@@ -203,7 +224,7 @@ pub fn side_region<H: PanelsHost + 'static>(
                 (p.theme, p.generation, p.dark),
                 opencode_i18n::locale().id(),
                 (col_open, in_strip, compact, compact_bar, resizing_w, resizing_split, resizing_bottom, flying),
-                (body_w.to_bits(), split_key, scale.to_bits()),
+                (body_w.to_bits(), split_key, body_col_key, scale.to_bits()),
                 host.plugin_surfaces_version(),
                 host.plugin_tooltip_version(),
                 host.composer_focused(),
@@ -213,23 +234,22 @@ pub fn side_region<H: PanelsHost + 'static>(
                 let Some(reg) = resolve_side_region(host) else {
                     return col().key("side-body").w_full().grow(1.0).min_h(0.0);
                 };
-                let col_h = if resizing_bottom {
-                    if bucket_step {
-                        cx.layout_with("side-column", |r| crate::width::quantize_bucket(r[3]))
-                            .filter(|&h| h > 0.0)
-                            .or_else(|| side.col_drag_h.get())
-                            .unwrap_or(720.0 / host.zoom())
-                    } else {
-                        // Skip registering a raw `side-column` height read while dragging the
-                        // bottom dock so `layout_reads_moved()` stays quiet until `Phase::Up`.
-                        side.col_drag_h.get().unwrap_or(720.0 / host.zoom())
-                    }
+                let (exact_col_h, body_col_h) = if resizing_bottom {
+                    // Derive exact `side-column` height from idle `col_base_h - bottom_reserve`
+                    // so split ratio tracks the dock 1:1 with zero `Phase::Down` shift and zero
+                    // raw `layout_with` registration; only `body_col_h` quantizes to 32 pt buckets.
+                    let bch = f32::from_bits(body_col_key);
+                    (live_col_h, bch)
                 } else {
-                    let exact = cx.layout_with("side-column", |r| r[3]).unwrap_or(720.0 / host.zoom());
+                    let measured = cx.layout_with("side-column", |r| r[3]);
+                    let exact = measured.unwrap_or(720.0 / host.zoom());
                     side.col_drag_h.set(Some(exact));
-                    exact
+                    if let Some(m) = measured {
+                        side.col_base_h.set(Some(m + bottom_reserve));
+                    }
+                    (exact, exact)
                 };
-                region_body(host, p, &reg, body_w, col_h, scale)
+                region_body(host, p, &reg, body_w, exact_col_h, body_col_h, scale)
             });
             card = card.child(body);
         }
@@ -261,7 +281,7 @@ pub fn side_region<H: PanelsHost + 'static>(
     el().key("side-region-wrap").h_full().paint_contained(main).child(outer.child(clip))
 }
 
-fn side_needs_bucket_commits(host: &dyn PanelsHost) -> bool {
+pub(crate) fn side_needs_bucket_commits(host: &dyn PanelsHost) -> bool {
     host.needs_drag_bucket_commits(SessionPane::Side) || host.needs_drag_bucket_commits(SessionPane::Split)
 }
 
@@ -271,7 +291,7 @@ pub fn story_card<H: PanelsHost + 'static>(host: &H, p: &Pal, width: f32, height
         return el().key("side-panel").size(width, height);
     };
     card_frame(p)
-        .child(region_body(host, p, &reg, width, height, 2.0))
+        .child(region_body(host, p, &reg, width, height, height, 2.0))
         .key("side-panel")
         .size(width, height)
 }
@@ -286,6 +306,7 @@ fn region_body<H: PanelsHost + 'static>(
     reg: &ResolvedRegion,
     width: f32,
     col_h: f32,
+    body_col_h: f32,
     env_scale: f32,
 ) -> El {
     // A tab switch lands the contents at once. While the sidebar's flight moves the region's edge
@@ -294,10 +315,17 @@ fn region_body<H: PanelsHost + 'static>(
     let side = host.side();
     let flying = side.edge_flight.is_flying();
     let split_dragging = side.split_resize.dragging();
+    let bottom_dragging = side.bottom_resize.dragging();
+    let live_split = split_dragging || bottom_dragging;
     let panes = visible_side_panes(host, reg);
-    let split_h = (col_h * (1.0 - split_ratio(host))).round();
+    let ratio = split_ratio(host);
+    // Split layout height always uses exact `col_h` (never quantized) so dragging the bottom dock
+    // scales both panes proportionally with zero `Phase::Down` jump.
+    let split_h = (col_h * (1.0 - ratio)).round();
     let body_split_h = if split_dragging {
         side.split_drag_h.get().unwrap_or(split_h)
+    } else if bottom_dragging {
+        (body_col_h * (1.0 - ratio)).round()
     } else {
         side.split_drag_h.set(Some(split_h));
         split_h
@@ -313,9 +341,9 @@ fn region_body<H: PanelsHost + 'static>(
 
     for (idx, &pane) in panes.iter().enumerate() {
         let ph = if panes.len() == 1 {
-            col_h
+            body_col_h
         } else if idx == 0 {
-            (col_h - body_split_h).max(0.0)
+            (body_col_h - body_split_h).max(0.0)
         } else {
             body_split_h
         };
@@ -331,7 +359,7 @@ fn region_body<H: PanelsHost + 'static>(
                 .paint_contained_self()
                 .child(el().w_full().h(1.0).fill(p.border))
                 .child(pane_el.grow(1.0).min_h(0.0));
-            if split_dragging {
+            if live_split {
                 side.live_size.split_h.snap(split_h);
                 lower = lower.live_height(&side.live_size.split_h);
             }
@@ -340,7 +368,7 @@ fn region_body<H: PanelsHost + 'static>(
         body = body.child(sized);
     }
     if panes.len() > 1 {
-        let anchor_h = if split_dragging {
+        let anchor_h = if live_split {
             match side.split_handle_anchor_h.get() {
                 Some(h) => h,
                 None => {

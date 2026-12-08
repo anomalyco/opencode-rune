@@ -238,25 +238,35 @@ fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag
         |next_h| Some(next_h.clamp(min_h, hi_h)),
         |st, v| st.bottom_height = v,
     );
+    let sync_live = |host: &dyn PanelsHost| -> (f32, Option<f32>) {
+        let next_h = bottom_height(host);
+        let next_reserve = next_h + 8.0;
+        let side = host.side();
+        side.live_size.bottom_h.snap(next_h);
+        side.live_size.bottom_dock_h.snap(next_h + 16.0);
+        side.live_size.bottom_reserve_h.snap(next_reserve);
+        let next_col_h = side.col_base_h.get().map(|base| (base - next_reserve).max(0.0));
+        if let Some(col_h) = next_col_h {
+            let next_split_h = (col_h * (1.0 - crate::width::split_ratio(host))).round();
+            side.live_size.split_h.snap(next_split_h);
+        }
+        (next_h, next_col_h)
+    };
     match outcome {
         StepOutcome::Unchanged if !mutated => tx.live_only(),
         StepOutcome::LiveMoved(_) if !mutated => {
-            let next_h = bottom_height(host);
+            let (next_h, next_col_h) = sync_live(host);
             let side = host.side();
-            side.live_size.bottom_h.snap(next_h);
-            side.live_size.bottom_dock_h.snap(next_h + 16.0);
-            side.live_size.bottom_reserve_h.snap(next_h + 8.0);
             let threshold = !bottom_open(host) || active_compact_in_pane(host, SessionPane::Bottom).is_some();
-            let crossed = host.needs_drag_bucket_commits(SessionPane::Bottom)
+            let bottom_crossed = host.needs_drag_bucket_commits(SessionPane::Bottom)
                 && crate::width::drag_bucket_crossed(&side.bottom_drag_h, next_h);
-            if threshold || crossed { tx.instant(); } else { tx.live_only(); }
+            let side_crossed = crate::state::side_open(host)
+                && crate::view::side_needs_bucket_commits(host)
+                && next_col_h.is_some_and(|ch| crate::width::drag_bucket_crossed(&side.col_drag_h, ch));
+            if threshold || bottom_crossed || side_crossed { tx.instant(); } else { tx.live_only(); }
         }
         StepOutcome::Unchanged | StepOutcome::LiveMoved(_) | StepOutcome::Committed => {
-            let next_h = bottom_height(host);
-            let side = host.side();
-            side.live_size.bottom_h.snap(next_h);
-            side.live_size.bottom_dock_h.snap(next_h + 16.0);
-            side.live_size.bottom_reserve_h.snap(next_h + 8.0);
+            let _ = sync_live(host);
             tx.instant();
         }
     }

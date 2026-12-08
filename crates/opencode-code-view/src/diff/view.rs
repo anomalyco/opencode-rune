@@ -105,26 +105,23 @@ impl<S: 'static> DiffViewer<S> {
         let look = CodeLook::new(p);
         let wrap = st.wraps();
         let root_key = self.key.clone();
-        let scroll_path = format!("{root_key}/scroll-scroll-area/scroll");
-        if !wrap && let Some(w_bits) = rune::memo::layout_with(&scroll_path, |r| r[2].to_bits()) {
-            st.set_viewport([0.0, 0.0, f32::from_bits(w_bits), 0.0]);
+        if !wrap && st.view_w.get() <= 0.0 {
+            let sw = st.scroll.view_w();
+            if sw > 0.0 {
+                st.set_viewport([0.0, 0.0, sw, 0.0]);
+            }
         }
         let sticky_on = self.sticky_headers;
         let whole = self.whole && wrap;
         let bar = crate::scroll_bar(p);
-        let rows_key = format!("{scroll_path}/rows");
-        let pad_r = if whole { 0.0 } else { crate::scroll_gutter(&bar, &scroll_path, &rows_key) };
+        let v_over = !whole && st.scroll.v_overflows();
+        let pad_r = if v_over { bar.strip() } else { 0.0 };
         let content_w = if wrap { 0.0 } else { content_width(&look, st) };
-        let vw = st.view_width();
-        let avail_w = (vw - pad_r).max(0.0);
+        let h_over = !wrap && st.scroll.h_overflows(content_w, pad_r);
+        st.scroll.begin_build(content_w, pad_r, v_over, h_over);
         // Only attach `sticky_left(0.0)` to every visible gutter and chrome row when horizontal
         // scrolling can actually occur; omitting it when content fits keeps rows `PaintKeep`-clean.
-        let sticky_x = !wrap && (
-            vw <= 0.0
-                || content_w > avail_w - 0.5
-                || rune::memo::layout_with(&rows_key, move |r| r[2] > vw + 0.5).unwrap_or(true)
-                || !diff_is_ascii(st)
-        );
+        let sticky_x = !wrap && (h_over || !diff_is_ascii(st));
         let inner = Rc::new(Inner { look, pal: *p, d: self, sticky_x });
         let count = st.rows.len();
         let list = col().key("rows").w_full().selection_group(true).role("list").label_static(opencode_i18n::t!("rune.diff.label"));
@@ -143,12 +140,22 @@ impl<S: 'static> DiffViewer<S> {
         }
         let mut list = list.growth(GrowthSpec::default()).pr(pad_r);
         if !wrap {
-            list = list.min_w(content_w.max(vw));
+            list = list.min_w(content_w);
         }
         let build_inner = inner.clone();
+        let rows_get = inner.d.get.clone();
+        let rows_mut = inner.d.get_mut.clone();
         let vis_mut = inner.d.get_mut.clone();
         let on_file = inner.d.on_visible_file.clone();
         let list = list
+            .on_layout_tx(move |s: &mut S, r, tx| {
+                let st = rows_get(s);
+                if st.scroll.on_rows_layout(r[2], r[3], !st.wraps()) {
+                    let _ = rows_mut(s);
+                } else {
+                    tx.live_only();
+                }
+            })
             .virtual_rows(count, LINE_H, row_keys(inner.d.get.clone()), move |s: &S, i| {
                 build_inner.row(s, i)
             })
@@ -167,7 +174,9 @@ impl<S: 'static> DiffViewer<S> {
         } else {
             0.0
         };
-        let mut root = wrap_diff_scroll(root_key, wrap, gutter_offset, p, bar, list);
+        let view_get = inner.d.get.clone();
+        let view_mut = inner.d.get_mut.clone();
+        let mut root = wrap_diff_scroll(root_key, wrap, gutter_offset, p, bar, list, view_get, view_mut);
         if let Some(notes) = inner.d.notes.clone() {
             root = root.on_pointer_move_local(move |s: &mut S, _, tx: &mut Tx| notes.pointer_moved(s, tx));
         }
@@ -271,7 +280,7 @@ fn diff_is_ascii(st: &DiffDocState) -> bool {
 }
 
 pub(super) fn view_w(st: &DiffDocState) -> Option<f32> {
-    let w = st.view_width();
+    let w = st.view_w.get();
     (w > 0.0 && !st.wraps()).then_some(w)
 }
 
@@ -280,12 +289,35 @@ pub(super) fn gutter_w(look: &CodeLook, st: &DiffDocState, f: usize) -> f32 {
     look.number_w(st.digits(f))
 }
 
-fn wrap_diff_scroll(root_key: String, wrap: bool, gutter_offset: f32, p: &Pal, bar: rune_kit::ScrollBarStyle, list: El) -> El {
+#[allow(clippy::too_many_arguments)]
+fn wrap_diff_scroll<S: 'static>(
+    root_key: String,
+    wrap: bool,
+    gutter_offset: f32,
+    p: &Pal,
+    bar: rune_kit::ScrollBarStyle,
+    list: El,
+    get: Rc<dyn Fn(&S) -> &DiffDocState>,
+    get_mut: Rc<dyn Fn(&mut S) -> &mut DiffDocState>,
+) -> El {
     let scroll = col()
         .key("scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .on_layout_tx(move |s: &mut S, r, tx| {
+            let st = get(s);
+            let unwrapped = !st.wraps();
+            let need_init = unwrapped && st.view_w.get() <= 0.0 && r[2].is_finite() && r[2] > 0.0;
+            if st.scroll.on_view_layout(r[2], r[3], unwrapped) || need_init {
+                if unwrapped && r[2].is_finite() && r[2] > 0.0 {
+                    st.set_viewport([0.0, 0.0, r[2], 0.0]);
+                }
+                let _ = get_mut(s);
+            } else {
+                tx.live_only();
+            }
+        })
         .scroll(ScrollSpec { stick_bottom: false });
     let scroll = if wrap {
         scroll.child(list).scroll_bar_styled(bar)
@@ -432,7 +464,7 @@ impl<S: 'static> Inner<S> {
                         file.additions(),
                         file.deletions(),
                         st.collapsed(fu),
-                        (view_w(st).map(f32::to_bits), self.sticky_x),
+                        (view_w(st).is_some(), self.sticky_x),
                     ),
                     || self.file_header(s, st, fu, false),
                 )
@@ -451,7 +483,7 @@ impl<S: 'static> Inner<S> {
                         file.status,
                         &file.old_mode,
                         &file.new_mode,
-                        (self.sticky_x.then(|| view_w(st).map(f32::to_bits)), self.sticky_x),
+                        (self.sticky_x && view_w(st).is_some(), self.sticky_x),
                     ),
                     || super::chrome::note_row(&self.look, st, fu, self.sticky_x),
                 )
@@ -468,7 +500,7 @@ impl<S: 'static> Inner<S> {
                         gu == 0,
                         gu == st.files()[fu].hunks.len(),
                         st.has_full_text(fu) || self.d.on_fetch_text.is_some(),
-                        (self.sticky_x.then(|| view_w(st).map(f32::to_bits)), self.sticky_x),
+                        (self.sticky_x && view_w(st).is_some(), self.sticky_x),
                     ),
                     || self.gap_row(st, fu, gu),
                 )

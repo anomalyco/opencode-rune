@@ -626,15 +626,19 @@ pub(super) fn resize_handle(s: &App, w: f32) -> El {
                         let next_side_w = s.side_width(laid_w);
                         need_commit |= crate::panels::width::drag_bucket_crossed(&plugins.drag_side_width, next_side_w);
                     }
-                    if !need_commit
-                        && on_session
-                        && s.bottom_open()
-                        && s.bottom_has_candidate()
-                        && crate::plugin_host::ui::panels::needs_drag_bucket_commits(s, crate::panels::SessionPane::Bottom)
-                    {
+                    if !need_commit && on_session && s.bottom_open() && s.bottom_has_candidate() {
+                        let compact_bottom = crate::panels::width::active_compact_in_pane(
+                            s,
+                            crate::panels::SessionPane::Bottom,
+                        )
+                        .is_some();
                         let side = s.kernel.slots.untracked(&crate::panels::SIDE);
                         let pane_w = laid_w - width - 16.0;
-                        need_commit |= crate::panels::width::drag_bucket_crossed(&side.bottom_drag_w, pane_w);
+                        need_commit |= compact_bottom
+                            || (crate::plugin_host::ui::panels::needs_drag_bucket_commits(
+                                s,
+                                crate::panels::SessionPane::Bottom,
+                            ) && crate::panels::width::drag_bucket_crossed(&side.bottom_drag_w, pane_w));
                     }
                     if need_commit { tx.instant(); } else { tx.live_only(); }
                 }

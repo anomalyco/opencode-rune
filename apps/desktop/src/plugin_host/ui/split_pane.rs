@@ -398,8 +398,10 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
     let drag_key = full_key.clone();
     let drag_plugin = plugin.clone();
     let drag_cb = on_resize.clone();
+    let drag_live = live.clone();
     let key_key = full_key.clone();
     let key_cb = on_resize;
+    let key_live = live.clone();
 
     let mut rule = match dir {
         SplitDir::Horizontal => el().w(1.0).h_full().fill(rule_color),
@@ -448,7 +450,9 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                             max_size: max_s,
                         },
                     );
-                    let lv = rt.live_for(&drag_key, start, muted_color);
+                    // Prefer the mounted `SplitLive` handle captured at render time so >128 map
+                    // eviction never orphans a still-mounted divider.
+                    let lv = drag_live.clone().unwrap_or_else(|| rt.live_for(&drag_key, start, muted_color));
                     lv.size.snap(start);
                     lv.rule_color.snap(focus_color);
                     tx.live_only();
@@ -472,7 +476,9 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                     };
                     if let SplitDragEffect::Resize { key, size } = effect {
                         rt.drag_laid.set(size);
-                        if let Some(lv) = rt.live.borrow().get(&drag_key) {
+                        if let Some(lv) = drag_live.as_ref() {
+                            lv.size.snap(size);
+                        } else if let Some(lv) = rt.live.borrow().get(&drag_key) {
                             lv.size.snap(size);
                         }
                         if emit_cb && let Some(cb) = &drag_cb {
@@ -501,14 +507,21 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                     let prop_changed = was_key && rt.external_prop_changed(prop_size, prop_bits);
                     rt.reset_drag_meta();
                     let effect = step(&mut rt.drag.borrow_mut(), SplitDragEvent::Up { cancelled: d.cancelled() });
-                    if let Some(lv) = rt.live.borrow().get(&drag_key) {
+                    let snap_size = |v: f32| {
+                        if let Some(lv) = drag_live.as_ref() {
+                            lv.size.snap(v);
+                        } else if let Some(lv) = rt.live.borrow().get(&drag_key) {
+                            lv.size.snap(v);
+                        }
+                    };
+                    if let Some(lv) = drag_live.as_ref() {
+                        lv.rule_color.snap(muted_color);
+                    } else if let Some(lv) = rt.live.borrow().get(&drag_key) {
                         lv.rule_color.snap(muted_color);
                     }
                     match effect {
                         SplitDragEffect::Restore { key, size } => {
-                            if let Some(lv) = rt.live.borrow().get(&drag_key) {
-                                lv.size.snap(size);
-                            }
+                            snap_size(size);
                             if prop_changed {
                                 rt.sizes.borrow_mut().remove(&key);
                                 rt.sync_gen.set(rt.sync_gen.get().wrapping_add(1));
@@ -529,16 +542,15 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                             let need_cb = was_key
                                 && (moved || had_cb_commit)
                                 && last_emitted.is_none_or(|e| (released - e).abs() >= 0.25);
-                            if was_key && let Some(lv) = rt.live.borrow().get(&drag_key) {
-                                lv.size.snap(released);
-                            }
                             if was_key && (moved || had_commit) {
+                                snap_size(released);
                                 rt.sizes.borrow_mut().insert(drag_key.clone(), StoredSize { size: released, prop_bits });
                                 tx.instant();
                                 if need_cb && let Some(cb) = &drag_cb {
                                     cb.run(app, tx, vec![("size", Data::Number(f64::from(released)))]);
                                 }
                             } else if need_cb && let Some(cb) = &drag_cb {
+                                snap_size(released);
                                 tx.instant();
                                 cb.run(app, tx, vec![("size", Data::Number(f64::from(released)))]);
                             } else if prop_changed {
@@ -546,6 +558,9 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                                 rt.sync_gen.set(rt.sync_gen.get().wrapping_add(1));
                                 tx.instant();
                             } else {
+                                if let Some(start) = start_if_key {
+                                    snap_size(start);
+                                }
                                 tx.live_only();
                             }
                         }
@@ -574,7 +589,9 @@ pub(crate) fn node(a: &mut NodeArgs) -> Result<El, String> {
                 tx.live_only();
                 return true;
             }
-            if let Some(lv) = rt.live.borrow().get(&key_key) {
+            if let Some(lv) = key_live.as_ref() {
+                lv.size.snap(next);
+            } else if let Some(lv) = rt.live.borrow().get(&key_key) {
                 lv.size.snap(next);
             }
             rt.sizes.borrow_mut().insert(key_key.clone(), StoredSize { size: next, prop_bits });
