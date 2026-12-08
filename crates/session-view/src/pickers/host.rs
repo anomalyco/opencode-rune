@@ -501,8 +501,9 @@ fn group_by_provider<'a>(models: Vec<&'a Model>) -> Vec<(String, Vec<&'a Model>)
 /// first managed provider's position (even when a search hides the workspace root). Free models
 /// leave their provider for a group of their own, always last (both when browsing and searching).
 ///
-/// A search lists what it finds, best first and ties by name as Desktop lists them, each
-/// provider's models together: [`search::score`] finds a typo as well as a word (t1389).
+/// A search lists what it finds best first, each provider's models together and newest first:
+/// [`search::score`] finds a typo as well as a word (t1389), and one model under two ids is
+/// listed once.
 ///
 /// With no search, each provider's shown models go by name and the providers in Desktop's
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
@@ -522,8 +523,21 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
                 search::score(&pk.search.text, &fields).map(|score| (score, m))
             })
             .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(&a.1.name, &b.1.name)));
-        (Vec::new(), Vec::new(), group_by_provider(hits.into_iter().map(|(_, m)| m).collect()))
+        hits.sort_by(|a, b| b.0.cmp(&a.0));
+        // One model may be listed under two ids (an alias and its version, as Claude's `opus`
+        // and `claude-opus-5-5`): the first the search finds stands for both.
+        let mut seen = std::collections::HashSet::new();
+        let found = hits.into_iter().map(|(_, m)| m)
+            .filter(|m| seen.insert((m.provider.as_str(), m.name.as_str())))
+            .collect();
+        // Each provider's finds go newest first, as its browsed models do.
+        let groups = group_by_provider(found).into_iter()
+            .map(|(provider, mut items)| {
+                items.sort_by(|a, b| newest_first(a, b));
+                (provider, items)
+            })
+            .collect();
+        (Vec::new(), Vec::new(), groups)
     } else {
         let prefs = &pk.prefs;
         // Hidden models stay out of Favorites and Recent (`picker-sections.ts`, `select-dialog.tsx`, `opencode#67756`).
@@ -538,7 +552,7 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
         for m in pk.catalog.models.iter().filter(|m| pk.visible(m) && !lead(m)) {
             if !rest.iter().chain(&favorites).chain(&recent).any(|x| named(m, x)) { rest.push(m); }
         }
-        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| newest_first(&a.name, &b.name)));
+        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| newest_first(a, b)));
         (favorites, recent, group_by_provider(rest))
     };
 
@@ -578,9 +592,17 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
     super::workspace::apply_workspace_grouping(pk, out)
 }
 
-/// Model names in order: families by name, each family's newest version first, so
-/// "Opus 5.5" leads "Opus 5" and "Opus 4.8". Versions are runs of digits and dots.
-pub(super) fn newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+/// Newest first: the server's release date when it gives one (0 is no date), else the versions
+/// the names spell out. Model names in order: families by name, each family's newest version
+/// first, so "Opus 5.5" leads "Opus 5" and "Opus 4.8". Versions are runs of digits and dots.
+pub(super) fn newest_first(a: &Model, b: &Model) -> std::cmp::Ordering {
+    if a.released != b.released {
+        return b.released.cmp(&a.released);
+    }
+    name_version_first(&a.name, &b.name)
+}
+
+fn name_version_first(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     #[derive(PartialEq)]
     enum Tok { Text(String), Num(Vec<u64>) }
