@@ -4,7 +4,7 @@
 use opencode_kit::model::{ModelRef, capitalize, effort_label};
 use rune::{El, Key, KeyEvent, TextEdit, Tx};
 
-use super::{ADD_PROJECT_KEY, Choice, Effort, FAVORITES, FREE, Item, Kind, Model, ModelAction, Pickers, RECENT, Selection, hover, menu, search};
+use super::{ADD_PROJECT_KEY, Choice, Effort, FAVORITES, FREE, Item, Kind, Model, ModelAction, ModelPrefs, Pickers, RECENT, Selection, hover, menu, search};
 use super::hover::ModelHover;
 use crate::composer::ComposerHost;
 use crate::palette::Pal;
@@ -174,7 +174,7 @@ pub trait PickerHost: ComposerHost {
         let selection = self.selection();
         let pk = self.pickers();
         match kind {
-            Kind::Model => model_items(pk),
+            Kind::Model => model_items(pk, &selection.model.key()),
             Kind::Agent => pk.catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect(),
             Kind::Effort => {
                 let variants = pk.catalog.models.iter().find(|m| m.id == selection.model.id && m.provider == selection.model.provider);
@@ -501,13 +501,13 @@ fn group_by_provider<'a>(models: Vec<&'a Model>) -> Vec<(String, Vec<&'a Model>)
 /// first managed provider's position (even when a search hides the workspace root). Free models
 /// leave their provider for a group of their own, always last (both when browsing and searching).
 ///
-/// A search lists what it finds best first, each provider's models together and newest first:
-/// [`search::score`] finds a typo as well as a word (t1389), and one model under two ids is
-/// listed once.
+/// A search lists what it finds best first, each provider's models together: [`search::score`]
+/// finds a typo as well as a word (t1389), the newest model breaking a tie, and one model under
+/// two ids is listed once.
 ///
 /// With no search, each provider's shown models go by name and the providers in Desktop's
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
-fn model_items(pk: &Pickers) -> Vec<Item> {
+fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
     // Rows are grouped by the provider's id; the header says its name as sent.
     let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
         key: m.key.clone(), label: m.name.clone(), group: group.to_owned(), heading: heading.to_owned(),
@@ -516,28 +516,32 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
     };
     let searching = !pk.search.text.trim().is_empty();
     let (favorites, recent, raw_groups) = if searching {
-        let mut hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
+        let hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
             .filter(|m| pk.visible(m))
             .filter_map(|m| {
                 let fields = [m.name.as_str(), m.group.as_str(), m.provider.as_str(), m.id.as_str()];
                 search::score(&pk.search.text, &fields).map(|score| (score, m))
             })
             .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0));
         // One model may be listed under two ids (an alias and its version, as Claude's `opus`
-        // and `claude-opus-5-5`): the first the search finds stands for both.
-        let mut seen = std::collections::HashSet::new();
-        let found = hits.into_iter().map(|(_, m)| m)
-            .filter(|m| seen.insert((m.provider.as_str(), m.name.as_str())))
-            .collect();
-        // Each provider's finds go newest first, as its browsed models do.
-        let groups = group_by_provider(found).into_iter()
-            .map(|(provider, mut items)| {
-                items.sort_by(|a, b| newest_first(a, b));
-                (provider, items)
-            })
-            .collect();
-        (Vec::new(), Vec::new(), groups)
+        // and `claude-opus-5-5`): keep the row the session or a pick names, else the better match.
+        let prefs = &pk.prefs;
+        let mut kept: Vec<(i64, &Model)> = Vec::new();
+        let mut at: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
+        for (score, m) in hits {
+            let name = (m.provider.as_str(), m.name.as_str());
+            if let Some(&i) = at.get(&name) {
+                if row_pref(m, score, current, prefs) > row_pref(kept[i].1, kept[i].0, current, prefs) {
+                    kept[i] = (score, m);
+                }
+            } else {
+                at.insert(name, kept.len());
+                kept.push((score, m));
+            }
+        }
+        // Best match first, and the newest model among matches that score the same.
+        kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(a.1, b.1)));
+        (Vec::new(), Vec::new(), group_by_provider(kept.into_iter().map(|(_, m)| m).collect()))
     } else {
         let prefs = &pk.prefs;
         // Hidden models stay out of Favorites and Recent (`picker-sections.ts`, `select-dialog.tsx`, `opencode#67756`).
@@ -546,11 +550,19 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
         let recent: Vec<&Model> = prefs.recent.iter().filter(|k| !prefs.is_favorite(k)).filter_map(find).collect();
         let lead = |m: &Model| favorites.iter().chain(&recent).any(|x| x.key == m.key);
         // A provider may list one model under two ids (an alias and its version, as Claude's
-        // `opus` and `claude-opus-5-5`): the first listed stands for both, and none repeats a lead row.
+        // `opus` and `claude-opus-5-5`): one row stands for both, none repeats a lead row, and
+        // the row the session or a pick names is the one kept.
         let named = |m: &Model, other: &Model| m.provider == other.provider && m.name == other.name;
         let mut rest: Vec<&Model> = Vec::new();
         for m in pk.catalog.models.iter().filter(|m| pk.visible(m) && !lead(m)) {
-            if !rest.iter().chain(&favorites).chain(&recent).any(|x| named(m, x)) { rest.push(m); }
+            if favorites.iter().chain(&recent).any(|x| named(m, x)) {
+                continue;
+            }
+            match rest.iter().position(|x| named(m, x)) {
+                Some(i) if row_pref(m, 0, current, prefs) > row_pref(rest[i], 0, current, prefs) => rest[i] = m,
+                Some(_) => {}
+                None => rest.push(m),
+            }
         }
         rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| newest_first(a, b)));
         (favorites, recent, group_by_provider(rest))
@@ -590,6 +602,15 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
         }
     }
     super::workspace::apply_workspace_grouping(pk, out)
+}
+
+/// The row to keep when a provider lists one model under two ids (an alias and its version, as
+/// Claude's `opus` and `claude-opus-5-5`): the session's model, then a favorite, then a recent
+/// pick, then the better search match.
+fn row_pref(m: &Model, score: i64, current: &str, prefs: &ModelPrefs) -> (u8, i64) {
+    let rank = if m.key == current { 3 } else if prefs.is_favorite(&m.key) { 2 }
+        else if prefs.recent.iter().any(|k| *k == m.key) { 1 } else { 0 };
+    (rank, score)
 }
 
 /// Newest first: the server's release date when it gives one (0 is no date), else the versions
