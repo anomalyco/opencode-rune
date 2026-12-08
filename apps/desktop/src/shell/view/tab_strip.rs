@@ -374,3 +374,46 @@ pub(crate) fn status(s: &App, t: &crate::tabs::Tab) -> Option<TabItemStatus> {
         TabStatus::Failed => TabItemStatus::Failed,
     })
 }
+
+/// Whether `(server, id)` (`draft = true` for a draft tab) has an inline rename active in any spot.
+pub(crate) fn is_renaming_tab(s: &App, server: &opencode_kit::servers::ServerKey, id: &str, draft: bool) -> bool {
+    s.kernel
+        .slots
+        .get(&crate::session_menu::MENUS)
+        .renaming()
+        .is_some_and(|r| r.id == id && (draft || r.server == *server))
+}
+
+/// Whether `(server, id)` (`draft = true` for a draft tab) is currently being dragged in a tab
+/// strip, tab group, sidebar section, or window tear-out.
+pub(crate) fn is_dragging_tab(s: &App, server: &opencode_kit::servers::ServerKey, id: &str, draft: bool) -> bool {
+    if s.window.tear.dragging(server, id, draft) {
+        return true;
+    }
+    let uid = if draft { format!("draft:{id}") } else { crate::tabs::session_uid(server, id) };
+    if crate::tabs::sections::state(s).drag.carried(&uid).is_some() {
+        return true;
+    }
+    if let Some(t) = s.tabs.iter().find(|t| t.is_draft() == draft && t.is(server, id))
+        && crate::tabs::groups::state(s).drag.dragging_tab(&crate::tabs::groups::tab_key(t)).is_some()
+    {
+        return true;
+    }
+    let Some(drag_idx) = s.gestures.tab_drag.dragging() else {
+        return false;
+    };
+    let chrome = super::chrome();
+    if chrome.narrow || chrome.layout != crate::layout_state::TabLayout::Horizontal {
+        return false;
+    }
+    let indices: Vec<usize> = if s.settings.new_navigation_enabled() {
+        crate::shell::navigation::tabs::horizontal_indices(s)
+    } else if let Some(groups) = crate::tabs::auto_groups::groups(s) {
+        groups.iter().filter(|g| !g.tabs.is_empty()).flat_map(|g| g.tabs.iter().copied()).collect()
+    } else if s.settings.navigation_prototype() {
+        (0..s.tabs.len()).filter(|&i| s.tab_in_strip(&s.tabs[i]) && !crate::tabs::pins::holds(s, &s.tabs[i])).collect()
+    } else {
+        (0..s.tabs.len()).filter(|&i| s.tab_in_strip(&s.tabs[i])).collect()
+    };
+    indices.get(drag_idx).and_then(|&i| s.tabs.get(i)).is_some_and(|t| t.is_draft() == draft && t.is(server, id))
+}

@@ -252,7 +252,9 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hin
         // Matches `TabNavItem` (`pinned-area.tsx:545-565`, `tab-nav.css:1-8`): 20×20 slot 4 pt from end.
         item = item.child(el().key("status").size(20.0, 20.0).center().child(m));
     }
-    if show_hints && d.shortcut.is_none() && !editing {
+    let renaming = editing || crate::view::tab_strip::is_renaming_tab(s, &r.server, &r.session_id, false);
+    let dragging = crate::view::tab_strip::is_dragging_tab(s, &r.server, &r.session_id, false);
+    if show_hints && d.shortcut.is_none() && !renaming && !dragging {
         item = item.layer_opacity(0.38);
     }
     item

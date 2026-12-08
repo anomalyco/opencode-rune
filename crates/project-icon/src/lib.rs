@@ -131,6 +131,14 @@ fn trim_found(found: &mut HashMap<String, Found>, incoming: &str) {
 /// Seed (empty for Desktop), dark, colour, pixels, look, finish, and whether its ring is left off.
 type MarkKey = (String, bool, usize, u32, (Style, i32, i32), Finish, bool);
 
+/// Content-addressed identity for theme-adapted monochrome icons (`Image::id()` BLAKE3 digest for
+/// rasters, precomputed byte digest for SVGs) so frames never hash pixel buffers.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum AdaptedKey {
+    Raster([u8; 32]),
+    Vector(u64),
+}
+
 #[derive(Default)]
 pub struct Icons {
     waker: Option<Waker>,
@@ -142,7 +150,7 @@ pub struct Icons {
     inner: RefCell<Option<Inner>>,
     marks: RefCell<HashMap<MarkKey, Image>>,
     lights: RefCell<HashMap<(Finish, bool, u32, u32), Image>>,
-    adapted: RefCell<HashMap<(u64, bool), Option<Image>>>,
+    adapted: RefCell<HashMap<(AdaptedKey, bool), Option<Image>>>,
     vectors: RefCell<HashMap<(u64, u32), Image>>,
     unread: RefCell<unread::Tiles>,
 }
@@ -469,8 +477,8 @@ impl Icons {
         self.found_view(pal, &project.into(), size_pt, None)
     }
 
-    fn adapted_image(&self, src: &Arc<image::RgbaImage>, dark: bool) -> Option<Image> {
-        let key = (styles::fnv(src.as_raw()), dark);
+    fn adapted_image(&self, id: AdaptedKey, src: &image::RgbaImage, dark: bool) -> Option<Image> {
+        let key = (id, dark);
         if let Some(cached) = self.adapted.borrow().get(&key) {
             return cached.clone();
         }
@@ -493,15 +501,17 @@ impl Icons {
             }
             let body = match shown {
                 Shown::Tile(img, src) => {
-                    let use_img = self.adapted_image(&src, pal.dark).unwrap_or(img);
+                    let use_img = self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img);
                     keycap::Body::Full(el().key("image").pixels_fit(use_img.pixels(), SurfaceFit::Fill))
                 }
                 Shown::Mark(img, src) => {
-                    let use_img = self.adapted_image(&src, pal.dark).unwrap_or(img);
+                    let use_img = self.adapted_image(AdaptedKey::Raster(img.id()), &src, pal.dark).unwrap_or(img);
                     keycap::Body::Mark(el().key("image").pixels_fit(use_img.pixels(), SurfaceFit::Fit))
                 }
                 Shown::Vector(bytes, hash, src) => {
-                    let use_img = self.adapted_image(&src, pal.dark).unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
+                    let use_img = self
+                        .adapted_image(AdaptedKey::Vector(hash), &src, pal.dark)
+                        .unwrap_or_else(|| self.vector(&bytes, hash, size_pt));
                     keycap::Body::Full(el().key("image").pixels_fit(use_img.pixels(), SurfaceFit::Fill))
                 }
             };

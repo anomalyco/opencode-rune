@@ -233,6 +233,7 @@ pub(super) struct RecentTabRow<'a> {
     pub mark: Option<rune_kit::shell::TabItemStatus>,
     pub subtitle: Option<String>,
     pub editor: Option<El>,
+    pub dragging: bool,
     pub hide_avatar: bool,
     pub show_hints: bool,
 }
@@ -340,7 +341,8 @@ pub(super) fn recent_tab_row(
             None => r.description_static(""),
         }
     };
-    if row_data.show_hints && row_data.shortcut.is_none() && !editing {
+    let renaming = editing || crate::view::tab_strip::is_renaming_tab(s, crate::servers::runtime::active(s), id, false);
+    if row_data.show_hints && row_data.shortcut.is_none() && !renaming && !row_data.dragging {
         r = r.layer_opacity(0.38);
     }
     // After the handlers, which would make it a button.

@@ -117,8 +117,8 @@ pub(crate) fn tile(pal: &Palette, body: Body, size: f32) -> El {
     let (rim_hi, rim_lo) = match (dark, chosen.is_some()) {
         (true, true) => (w(0.22), w(0.05)),
         (true, false) => (w(0.18), w(0.04)),
-        (false, true) => (b(0.04), b(0.16)),
-        (false, false) => (b(0.04), b(0.15)),
+        (false, true) => (b(0.09), b(0.17)),
+        (false, false) => (b(0.09), b(0.16)),
     };
     let ring = el().key("ring").absolute(0.0, 0.0).size(size, size).radius(radius).border_gradient(0.5, rim_hi, rim_lo);
     let surface = el()
@@ -148,7 +148,7 @@ pub fn shortcut(pal: &Palette, label: &str, size: f32) -> El {
     let dark = pal.dark;
     let fill = if dark { w(0.10) } else { b(0.045) };
     let dome_peak = if dark { w(0.32) } else { w(0.92) };
-    let (rim_hi, rim_lo) = if dark { (w(0.24), w(0.06)) } else { (b(0.05), b(0.18)) };
+    let (rim_hi, rim_lo) = if dark { (w(0.24), w(0.06)) } else { (b(0.09), b(0.18)) };
     let digit_ink = if dark { w(0.94) } else { b(0.80) };
     let ring = el().key("ring").absolute(0.0, 0.0).size(size, size).radius(radius).border_gradient(0.5, rim_hi, rim_lo);
     let mut surface = el()
@@ -261,7 +261,7 @@ pub(crate) fn unread_rgba(
     let (rim_rgb, rim_hi, rim_lo) = if pal.dark {
         ([1.0; 3], if chosen.is_some() && logo.is_none() { 0.22 } else { 0.18 }, if chosen.is_some() && logo.is_none() { 0.05 } else { 0.04 })
     } else {
-        ([0.0; 3], 0.04, if chosen.is_some() && logo.is_none() { 0.16 } else { 0.15 })
+        ([0.0; 3], 0.09, if chosen.is_some() && logo.is_none() { 0.17 } else { 0.16 })
     };
     let forced_ring = match (logo.is_some(), chosen) {
         (false, Some(v)) => (srgb(pal.avatars[v].1), pal.avatars[v].1.a),
