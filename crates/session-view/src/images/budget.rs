@@ -7,14 +7,23 @@
 //! `N × 64 MiB` (`256 MiB` on 4 servers), while each parked server's frozen per-store `frame`
 //! counter kept its last visible thumbnails permanently pinned.
 //!
-//! This module keeps `session-view` completely app-agnostic (standalone examples work with zero
-//! registration boilerplate) by registering each `MediaStore`'s inner [`StoreSlot`] via a `Weak`
-//! handle in a thread-local registry. When more than one live store exists, eviction runs:
-//! 1. Local store to its own per-store cap (preserving warm parked servers when unnecessary).
-//! 2. Peer `Parked` stores oldest-used first with `protect_frame = false` (can drain to `0`).
-//! 3. Peer `Active` stores (e.g. another open window) oldest-used first with `protect_frame = true`
-//!    so visible thumbnails in another window never flicker or refetch.
-//! 4. Local residual excess if peers' remaining bytes are all pinned on a visible frame.
+//! This module keeps `session-view` app-agnostic (standalone examples work with zero registration
+//! boilerplate) by registering each `MediaStore`'s inner [`StoreSlot`] via a `Weak` handle in a
+//! thread-local registry.
+//!
+//! Eviction priority rules:
+//! - **Encoded bytes (`ref_bytes`, markdown `bytes`)** are NEVER evicted from `Active` peers
+//!   (memoized `TurnText` rows in another active window skip `get()` on static frames, so
+//!   `is_recent_frame` alone would drop visible Copy/Save/drag/lightbox bytes). The `24 MiB`
+//!   encoded-byte cap across simultaneously `Active` windows is therefore a soft target when both
+//!   windows hold live bytes.
+//! - **Rest ceilings** (`GLOBAL_REST_PIXEL_BUDGET`, `GLOBAL_MD_REST_PIXEL_BUDGET`) apply only to
+//!   the caller and `Parked` peers; a resting or 0-tab store never trims an `Active` peer.
+//! - **`Parked` callers** yield from **themselves first** (down to `0`) before touching other
+//!   `Parked` peers (e.g. an incoming server during `swap_to`), and never touch `Active` peers.
+//! - **`Active` callers** trim locally first, then `Parked` peers oldest-first (`protect_frame =
+//!   false`), then (for active pixels only) `Active` peers' non-recent-frame entries oldest-first
+//!   (`protect_frame = true`), then their own local residual off-screen entries.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -28,23 +37,25 @@ use super::{Fetched, InlineEntry};
 /// Global decoded CPU pixel ceiling (inline + `media:` refs) across all live `MediaStore`s while
 /// active. Keeps single-server `PIXEL_BUDGET` (`24 MiB`) unconstrained while bounding 4+ servers.
 pub(super) const GLOBAL_PIXEL_BUDGET: usize = 32 << 20;
-/// Global decoded CPU pixel ceiling across all live `MediaStore`s on idle mounted rest.
+/// Global decoded CPU pixel ceiling enforced against the caller and `Parked` peers on idle rest.
 pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 12 << 20;
-/// Global encoded `media:` ref byte ceiling across all live `MediaStore`s.
+/// Global encoded `media:` ref byte ceiling (hard across `Parked` peers; soft across multiple
+/// simultaneously `Active` windows so another window's live bytes are never dropped).
 pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
 /// Global decoded markdown CPU pixel ceiling across all live `MdStore`s while active.
 pub(super) const GLOBAL_MD_PIXEL_BUDGET: usize = 16 << 20;
-/// Global decoded markdown CPU pixel ceiling across all live `MdStore`s on idle mounted rest.
+/// Global decoded markdown CPU pixel ceiling enforced against the caller and `Parked` peers on rest.
 pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 8 << 20;
-/// Global encoded markdown byte ceiling across all live `MdStore`s.
+/// Global encoded markdown byte ceiling (hard across `Parked` peers; soft across multiple
+/// simultaneously `Active` windows so memoized `TurnText` rows retain Copy/Save/drag/lightbox bytes).
 pub(super) const GLOBAL_MD_BYTES_BUDGET: usize = 24 << 20;
 
 /// Warm decoded CPU pixel floor kept by a newly parked server store (`park()` / `trim_active()`).
 pub(super) const PARKED_PIXEL_BUDGET: usize = 4 << 20;
 /// Warm encoded `media:` ref byte floor kept by a parked server store for instant switch-back.
 pub(super) const PARKED_REF_BYTES_BUDGET: usize = 8 << 20;
-/// Warm decoded markdown pixel floor kept by a parked server store.
-pub(super) const MD_PARKED_PIXEL_BUDGET: usize = 2 << 20;
+/// Warm decoded markdown pixel floor kept by a parked server store (fits a single tile cleanly).
+pub(super) const MD_PARKED_PIXEL_BUDGET: usize = 4 << 20;
 /// Warm encoded markdown byte floor kept by a parked server store.
 pub(super) const MD_PARKED_BYTES_BUDGET: usize = 8 << 20;
 
@@ -88,8 +99,17 @@ pub(super) fn step_residency(state: &mut Residency, event: ResidencyEvent) -> Re
     }
 }
 
+/// Which peer stores may be trimmed when enforcing a global ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerScope {
+    /// Only `Parked` peers (encoded bytes, idle rest sweeps, and parked callers).
+    ParkedOnly,
+    /// `Parked` peers first, then `Active` peers' non-recent-frame decoded pixels.
+    ParkedThenActive,
+}
+
 /// Shared UI-thread interior of a [`MediaStore`](super::MediaStore), held strongly by the owning
-/// `MediaStore` and weakly by [`REGISTRY`] so moving or dropping a store needs zero `unsafe`.
+/// `MediaStore` and weakly by [`REGISTRY`] so moving or dropping a store requires no pointer fixups.
 pub(super) struct StoreSlot {
     pub(super) id: u64,
     pub(super) residency: Cell<Residency>,
@@ -126,12 +146,12 @@ impl StoreSlot {
         (self.residency.get() == Residency::Active && self.frame.get() > 0).then(|| self.frame.get())
     }
 
-    fn is_actively_rendered(&self) -> bool {
-        self.residency.get() == Residency::Active && self.frame.get() > 0
+    fn is_parked(&self) -> bool {
+        self.residency.get() == Residency::Parked
     }
 
     fn sort_key(&self) -> (bool, u64) {
-        (self.is_actively_rendered(), self.last_active.get().max(self.markdown.last_active()))
+        (!self.is_parked(), self.last_active.get().max(self.markdown.last_active()))
     }
 
     fn pixel_bytes(&self) -> usize {
@@ -146,6 +166,102 @@ impl StoreSlot {
             return 0;
         };
         cache::ref_bytes(&refs)
+    }
+
+    fn run_local_pixels(&self, limit: usize, pin: cache::Pin<'_>, cur_frame: Option<u64>) -> usize {
+        let (mut images, mut refs) = (self.images.borrow_mut(), self.refs.borrow_mut());
+        let demoted = cache::evict_pixels(&mut images, &mut refs, limit, pin, cur_frame);
+        let after = cache::pixel_bytes(&images, &refs);
+        drop((images, refs));
+        if !demoted.is_empty() {
+            let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
+            for (hash, bytes) in demoted {
+                state.insert(hash, Fetched::Ready(bytes));
+            }
+        }
+        after
+    }
+
+    fn run_local_ref_bytes(&self, limit: usize, pin: Option<&str>, cur_frame: Option<u64>) -> usize {
+        let mut refs = self.refs.borrow_mut();
+        let dropped = cache::evict_ref_bytes(&mut refs, limit, pin, cur_frame);
+        let after = cache::ref_bytes(&refs);
+        drop(refs);
+        if !dropped.is_empty() {
+            let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
+            for hash in dropped {
+                state.remove(&hash);
+            }
+        }
+        after
+    }
+
+    pub(super) fn evict_local_and_global_pixels(
+        &self,
+        local_budget: usize,
+        global_budget: usize,
+        pin: cache::Pin<'_>,
+        peer_scope: PeerScope,
+    ) {
+        let cur_frame = self.protect_frame();
+        let self_px = self.run_local_pixels(local_budget, pin, cur_frame);
+        if self.is_parked() {
+            // Parked caller yields its own warm bytes FIRST (never evicts an incoming server or
+            // Active peer just to keep its own warm floor).
+            let excess = total_pixels_excess(self.id, self_px, global_budget);
+            if excess == 0 {
+                return;
+            }
+            let after = self.run_local_pixels(self_px.saturating_sub(excess), pin, cur_frame);
+            let rem = excess.saturating_sub(self_px.saturating_sub(after));
+            if rem > 0 {
+                let _ = trim_peer_pixels(self.id, rem, PeerScope::ParkedOnly);
+            }
+            return;
+        }
+        let excess = total_pixels_excess(self.id, self_px, global_budget);
+        if excess == 0 {
+            return;
+        }
+        let rem = trim_peer_pixels(self.id, excess, peer_scope);
+        if rem > 0 {
+            let _ = self.run_local_pixels(self_px.saturating_sub(rem), pin, cur_frame);
+        }
+    }
+
+    pub(super) fn evict_local_and_global_ref_bytes(&self, local_budget: usize, pin: Option<&str>, protect_frame: bool) {
+        let cur_frame = protect_frame.then(|| self.protect_frame()).flatten();
+        let self_bytes = self.run_local_ref_bytes(local_budget, pin, cur_frame);
+        let excess = total_ref_bytes_excess(self.id, self_bytes, GLOBAL_REF_BYTES_BUDGET);
+        if excess == 0 {
+            return;
+        }
+        if self.is_parked() {
+            let after = self.run_local_ref_bytes(self_bytes.saturating_sub(excess), pin, cur_frame);
+            let rem = excess.saturating_sub(self_bytes.saturating_sub(after));
+            if rem > 0 {
+                let _ = trim_peer_ref_bytes(self.id, rem);
+            }
+            return;
+        }
+        // Never evict encoded ref bytes from Active peers; trim only Parked peers, then own off-screen entries.
+        let rem = trim_peer_ref_bytes(self.id, excess);
+        if rem > 0 {
+            let _ = self.run_local_ref_bytes(self_bytes.saturating_sub(rem), pin, cur_frame);
+        }
+    }
+
+    pub(super) fn trim_parked(&self, media: &cache::Media) {
+        cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
+        self.evict_local_and_global_pixels(PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, cache::Pin::None, PeerScope::ParkedOnly);
+        self.evict_local_and_global_ref_bytes(PARKED_REF_BYTES_BUDGET, None, false);
+        media.prune_orphaned_ready(&self.refs.borrow());
+        self.markdown.trim(MD_PARKED_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, PeerScope::ParkedOnly);
+        self.shrink_tables(0);
+    }
+
+    pub(super) fn shrink_tables(&self, floor: usize) {
+        shrink_store_tables(&mut self.images.borrow_mut(), &mut self.refs.borrow_mut(), &mut self.ref_sizes.borrow_mut(), &mut self.shas.borrow_mut(), floor);
     }
 
     fn evict_peer_pixels(&self, target: usize) -> usize {
@@ -164,7 +280,7 @@ impl StoreSlot {
                 state.insert(hash, Fetched::Ready(bytes));
             }
         }
-        if self.residency.get() == Residency::Parked
+        if self.is_parked()
             && after < before
             && let (Ok(mut ref_sizes), Ok(mut shas)) = (self.ref_sizes.try_borrow_mut(), self.shas.try_borrow_mut())
         {
@@ -173,51 +289,10 @@ impl StoreSlot {
         before.saturating_sub(after)
     }
 
-    pub(super) fn evict_local_and_global_pixels(&self, local_budget: usize, global_budget: usize, pin: cache::Pin<'_>) {
-        let cur_frame = self.protect_frame();
-        let run = |limit| {
-            let (mut images, mut refs) = (self.images.borrow_mut(), self.refs.borrow_mut());
-            let demoted = cache::evict_pixels(&mut images, &mut refs, limit, pin, cur_frame);
-            let after = cache::pixel_bytes(&images, &refs);
-            drop((images, refs));
-            if !demoted.is_empty() {
-                let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
-                for (hash, bytes) in demoted {
-                    state.insert(hash, Fetched::Ready(bytes));
-                }
-            }
-            after
-        };
-        let self_px = run(local_budget);
-        let excess = enforce_pixels(self.id, self_px, global_budget);
-        if excess > 0 {
-            let _ = run(self_px.saturating_sub(excess));
-        }
-    }
-
-    pub(super) fn evict_local_and_global_ref_bytes(&self, local_budget: usize, pin: Option<&str>, protect_frame: bool) {
-        let cur_frame = protect_frame.then(|| self.protect_frame()).flatten();
-        let run = |limit| {
-            let mut refs = self.refs.borrow_mut();
-            let dropped = cache::evict_ref_bytes(&mut refs, limit, pin, cur_frame);
-            let after = cache::ref_bytes(&refs);
-            drop(refs);
-            if !dropped.is_empty() {
-                let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
-                for hash in dropped {
-                    state.remove(&hash);
-                }
-            }
-            after
-        };
-        let self_bytes = run(local_budget);
-        let excess = enforce_ref_bytes(self.id, self_bytes, GLOBAL_REF_BYTES_BUDGET);
-        if excess > 0 {
-            let _ = run(self_bytes.saturating_sub(excess));
-        }
-    }
-
     fn evict_peer_ref_bytes(&self, target: usize) -> usize {
+        if !self.is_parked() {
+            return 0;
+        }
         let Ok(mut refs) = self.refs.try_borrow_mut() else {
             return 0;
         };
@@ -225,7 +300,7 @@ impl StoreSlot {
         if before <= target {
             return 0;
         }
-        let dropped = cache::evict_ref_bytes(&mut refs, target, None, self.protect_frame());
+        let dropped = cache::evict_ref_bytes(&mut refs, target, None, None);
         let after = cache::ref_bytes(&refs);
         if !dropped.is_empty() {
             let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,7 +309,7 @@ impl StoreSlot {
             }
             cache::shrink_map(&mut state, 16);
         }
-        if self.residency.get() == Residency::Parked && after < before {
+        if after < before {
             cache::shrink_map(&mut refs, 0);
         }
         before.saturating_sub(after)
@@ -293,10 +368,8 @@ fn live_peers() -> Option<Vec<Rc<StoreSlot>>> {
     })
 }
 
-/// Trims peer stores' decoded inline+ref pixels so total across all live stores fits `global_budget`.
-/// Returns any residual excess bytes that peers could not yield (e.g. visible in another window).
-pub(super) fn enforce_pixels(caller_id: u64, caller_pixels: usize, global_budget: usize) -> usize {
-    let Some(mut stores) = live_peers() else {
+fn total_pixels_excess(caller_id: u64, caller_pixels: usize, global_budget: usize) -> usize {
+    let Some(stores) = live_peers() else {
         return 0;
     };
     let mut total = caller_pixels;
@@ -305,11 +378,14 @@ pub(super) fn enforce_pixels(caller_id: u64, caller_pixels: usize, global_budget
             total = total.saturating_add(s.pixel_bytes());
         }
     }
-    if total <= global_budget {
-        return 0;
-    }
-    let mut excess = total - global_budget;
-    stores.retain(|s| s.id != caller_id);
+    total.saturating_sub(global_budget)
+}
+
+fn trim_peer_pixels(caller_id: u64, mut excess: usize, scope: PeerScope) -> usize {
+    let Some(mut stores) = live_peers() else {
+        return excess;
+    };
+    stores.retain(|s| s.id != caller_id && (scope == PeerScope::ParkedThenActive || s.is_parked()));
     stores.sort_by_key(|s| s.sort_key());
     for peer in stores {
         if excess == 0 {
@@ -319,16 +395,13 @@ pub(super) fn enforce_pixels(caller_id: u64, caller_pixels: usize, global_budget
         if cur == 0 {
             continue;
         }
-        let freed = peer.evict_peer_pixels(cur.saturating_sub(excess));
-        excess = excess.saturating_sub(freed);
+        excess = excess.saturating_sub(peer.evict_peer_pixels(cur.saturating_sub(excess)));
     }
     excess
 }
 
-/// Trims peer stores' encoded `media:` ref bytes so total across all live stores fits `global_budget`.
-/// Returns any residual excess bytes that peers could not yield.
-pub(super) fn enforce_ref_bytes(caller_id: u64, caller_bytes: usize, global_budget: usize) -> usize {
-    let Some(mut stores) = live_peers() else {
+fn total_ref_bytes_excess(caller_id: u64, caller_bytes: usize, global_budget: usize) -> usize {
+    let Some(stores) = live_peers() else {
         return 0;
     };
     let mut total = caller_bytes;
@@ -337,11 +410,14 @@ pub(super) fn enforce_ref_bytes(caller_id: u64, caller_bytes: usize, global_budg
             total = total.saturating_add(s.ref_bytes());
         }
     }
-    if total <= global_budget {
-        return 0;
-    }
-    let mut excess = total - global_budget;
-    stores.retain(|s| s.id != caller_id);
+    total.saturating_sub(global_budget)
+}
+
+fn trim_peer_ref_bytes(caller_id: u64, mut excess: usize) -> usize {
+    let Some(mut stores) = live_peers() else {
+        return excess;
+    };
+    stores.retain(|s| s.id != caller_id && s.is_parked());
     stores.sort_by_key(|s| s.sort_key());
     for peer in stores {
         if excess == 0 {
@@ -351,46 +427,58 @@ pub(super) fn enforce_ref_bytes(caller_id: u64, caller_bytes: usize, global_budg
         if cur == 0 {
             continue;
         }
-        let freed = peer.evict_peer_ref_bytes(cur.saturating_sub(excess));
-        excess = excess.saturating_sub(freed);
+        excess = excess.saturating_sub(peer.evict_peer_ref_bytes(cur.saturating_sub(excess)));
     }
     excess
 }
 
-/// Trims peer stores' markdown decoded pixels and encoded bytes so totals across all live stores
-/// fit `global_pixel_budget` and `global_bytes_budget`. Returns `(pixel_excess, bytes_excess)` left
-/// over when peers' remaining entries are pinned on an active window's recent frame.
-pub(super) fn enforce_markdown(
+/// Computes `(pixel_excess, bytes_excess)` across all live `MdStore`s (draining unlanded peer
+/// entries first). Returns `(0, 0)` on the single-store fast path.
+pub(super) fn markdown_excess(
     caller_md_id: u64,
     caller_pixels: usize,
     caller_bytes: usize,
     global_pixel_budget: usize,
     global_bytes_budget: usize,
 ) -> (usize, usize) {
-    let Some(mut stores) = live_peers() else {
+    let Some(stores) = live_peers() else {
         return (0, 0);
     };
-    let mut total_pixels = caller_pixels;
-    let mut total_bytes = caller_bytes;
+    let (mut total_px, mut total_bytes) = (caller_pixels, caller_bytes);
     for s in &stores {
         if s.markdown.id() != caller_md_id {
             let (p, b) = s.markdown.drain_and_measure();
-            total_pixels = total_pixels.saturating_add(p);
+            total_px = total_px.saturating_add(p);
             total_bytes = total_bytes.saturating_add(b);
         }
     }
-    let mut px_excess = total_pixels.saturating_sub(global_pixel_budget);
-    let mut byte_excess = total_bytes.saturating_sub(global_bytes_budget);
-    if px_excess == 0 && byte_excess == 0 {
-        return (0, 0);
-    }
-    stores.retain(|s| s.markdown.id() != caller_md_id);
+    (total_px.saturating_sub(global_pixel_budget), total_bytes.saturating_sub(global_bytes_budget))
+}
+
+/// Trims peer stores' markdown caches: encoded bytes ONLY from `Parked` peers, decoded pixels from
+/// `Parked` peers and (only when `pixel_scope == PeerScope::ParkedThenActive`) `Active` peers'
+/// non-recent-frame entries. Returns remaining `(pixel_excess, bytes_excess)`.
+pub(super) fn trim_peer_markdown(
+    caller_md_id: u64,
+    mut px_excess: usize,
+    mut byte_excess: usize,
+    pixel_scope: PeerScope,
+) -> (usize, usize) {
+    let Some(mut stores) = live_peers() else {
+        return (px_excess, byte_excess);
+    };
+    stores.retain(|s| s.markdown.id() != caller_md_id && (s.is_parked() || (pixel_scope == PeerScope::ParkedThenActive && px_excess > 0)));
     stores.sort_by_key(|s| s.sort_key());
     for peer in stores {
         if px_excess == 0 && byte_excess == 0 {
             break;
         }
-        let (freed_px, freed_bytes) = peer.markdown.evict_as_peer(px_excess, byte_excess);
+        let peer_px = if peer.is_parked() || pixel_scope == PeerScope::ParkedThenActive { px_excess } else { 0 };
+        let peer_bytes = if peer.is_parked() { byte_excess } else { 0 };
+        if peer_px == 0 && peer_bytes == 0 {
+            continue;
+        }
+        let (freed_px, freed_bytes) = peer.markdown.evict_as_peer(peer_px, peer_bytes);
         px_excess = px_excess.saturating_sub(freed_px);
         byte_excess = byte_excess.saturating_sub(freed_bytes);
     }

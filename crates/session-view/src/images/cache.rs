@@ -625,8 +625,11 @@ pub(crate) fn pixel_bytes(
     images: &HashMap<(usize, usize), super::InlineEntry>,
     refs: &HashMap<String, RefSlot>,
 ) -> usize {
-    images.values().map(super::InlineEntry::weight).sum::<usize>()
-        + refs.values().map(RefSlot::pixel_weight).sum::<usize>()
+    images
+        .values()
+        .map(super::InlineEntry::weight)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(refs.values().map(RefSlot::pixel_weight).fold(0usize, usize::saturating_add))
 }
 
 /// Total retained encoded bytes across `media:` ref slots.

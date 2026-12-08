@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use rune::{Image, ImageCache, Pixels, Waker};
 
-use super::budget::{self, GLOBAL_MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, Residency};
+use super::FullLoad;
+use super::budget::{self, GLOBAL_MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, PeerScope, Residency};
 use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, is_recent_frame, live_weight, load_thumb, md_effective_pt, scaled_weight, shrink_map};
 
 /// Maximum decoded CPU pixel bytes kept in `MdStore` (recent-frame images are always pinned).
@@ -232,7 +233,9 @@ impl MdStore {
 
     fn next_tick(&self) -> u64 {
         let t = budget::next_tick();
-        self.last_active.set(t);
+        if self.residency.get() == Residency::Active {
+            self.last_active.set(t);
+        }
         t
     }
 
@@ -249,14 +252,28 @@ impl MdStore {
         self.get(image_source(directory, src)?, MD_MAX_PT)
     }
 
-    /// Full-resolution image decoded on demand for the lightbox viewer without entering the
-    /// markdown thumbnail LRU cache. Kicks off a refetch if bytes were evicted while off-screen.
-    pub(super) fn image_full(&self, directory: Option<&str>, src: &str) -> Option<Image> {
-        let Some(bytes) = self.bytes(directory, src) else {
-            let _ = self.image(directory, src);
-            return None;
-        };
-        Some(self.cache()?.load(bytes))
+    /// Queries or starts a full-resolution lightbox load without inserting into the thumbnail LRU.
+    /// Drains already-completed background reads first and kicks off a refetch if bytes were evicted.
+    pub(super) fn full_load(&self, directory: Option<&str>, src: &str) -> FullLoad {
+        let _ = self.land_no_trim();
+        if let Some(bytes) = self.bytes(directory, src) {
+            return self.cache().map_or(FullLoad::Unavailable, |c| FullLoad::Image(c.load(bytes)));
+        }
+        let Some(source) = image_source(directory, src) else { return FullLoad::Unavailable };
+        match self.slots.borrow().get(&source) {
+            Some(Slot::Failed(_)) => return FullLoad::Unavailable,
+            Some(Slot::Fetching) => return FullLoad::Fetching,
+            _ => {}
+        }
+        let _ = self.image(directory, src);
+        match self.slots.borrow().get(&source) {
+            Some(Slot::Fetching) => FullLoad::Fetching,
+            Some(Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. }) => {
+                let bytes = bytes.clone();
+                self.cache().map_or(FullLoad::Unavailable, |c| FullLoad::Image(c.load(bytes)))
+            }
+            Some(Slot::Failed(_)) | None => FullLoad::Unavailable,
+        }
     }
 
     /// Header natural dimensions of markdown image `src`, if known.
@@ -323,7 +340,7 @@ impl MdStore {
     fn get(&self, source: Source, max_pt: f32) -> Option<Image> {
         self.land();
         let now = self.next_tick();
-        let cur_frame = self.frame.get();
+        let cur_frame = self.protect_frame().unwrap_or(0);
         let held = match self.slots.borrow_mut().get_mut(&source) {
             Some(Slot::Decoding { image, last_used, last_frame, .. }) => {
                 *last_used = now;
@@ -341,7 +358,7 @@ impl MdStore {
             let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
             let weight = scaled_weight(size, max_px);
             self.slots.borrow_mut().insert(source.clone(), Slot::Decoding { image: image.clone(), bytes, size, weight, last_used: now, last_frame: cur_frame });
-            self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true);
+            self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true, PeerScope::ParkedThenActive);
             return Some(image);
         }
         let scale = display_scale();
@@ -362,89 +379,55 @@ impl MdStore {
                 *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
             }
         }
-        self.trim_with_global(0, MD_REST_BYTES_BUDGET, None, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, false);
+        self.trim_with_global(0, MD_REST_BYTES_BUDGET, None, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, false, PeerScope::ParkedOnly);
         shrink_map(&mut self.slots.borrow_mut(), 0);
     }
 
-    pub(super) fn trim(&self, pixel_budget: usize, bytes_budget: usize, global_pixel_budget: usize) {
-        self.trim_with_global(pixel_budget, bytes_budget, None, global_pixel_budget, GLOBAL_MD_BYTES_BUDGET, true);
+    pub(super) fn trim(&self, pixel_budget: usize, bytes_budget: usize, global_pixel_budget: usize, pixel_scope: PeerScope) {
+        self.trim_with_global(pixel_budget, bytes_budget, None, global_pixel_budget, GLOBAL_MD_BYTES_BUDGET, true, pixel_scope);
     }
 
-    /// Drains any unlanded worker entries and returns `(pixel_bytes, encoded_bytes)` for global
-    /// cross-store budget accounting without panicking if `slots` is already borrowed.
     pub(super) fn drain_and_measure(&self) -> (usize, usize) {
         let _ = self.land_no_trim();
-        let Ok(slots) = self.slots.try_borrow() else {
-            return (0, 0);
-        };
-        slot_totals(&slots)
+        self.slots.try_borrow().map_or((0, 0), |slots| slot_totals(&slots))
     }
 
-    /// Evicts up to `px_excess` decoded pixels and `byte_excess` encoded bytes when another store
-    /// pushes the process-wide ceiling over budget. Returns `(freed_pixels, freed_bytes)`.
+    /// Evicts up to `px_excess` pixels and (only when `Parked`) `byte_excess` encoded bytes.
     pub(super) fn evict_as_peer(&self, px_excess: usize, byte_excess: usize) -> (usize, usize) {
-        let Ok(mut slots) = self.slots.try_borrow_mut() else {
-            return (0, 0);
-        };
+        let Ok(mut slots) = self.slots.try_borrow_mut() else { return (0, 0) };
+        let parked = self.residency.get() == Residency::Parked;
         let (before_px, before_bytes) = slot_totals(&slots);
-        let cur_frame = self.protect_frame();
-        let floor = if self.residency.get() == Residency::Parked { 0 } else { 16 };
-        let (after_px, after_bytes, dropped_bytes) = trim_slots(
-            &mut slots,
-            before_px.saturating_sub(px_excess),
-            before_bytes.saturating_sub(byte_excess),
-            None,
-            cur_frame,
-            floor,
-        );
-        // Bump memo version silently on parked stores whose encoded bytes were evicted so returning
-        // to that server rebuilds memoized markdown rows and refetches evicted pictures.
-        if dropped_bytes && self.residency.get() == Residency::Parked {
-            self.version.fetch_add(1, Ordering::AcqRel);
-        }
+        // Never drop encoded bytes from an Active peer (memoized TurnText rows skip `get()`).
+        let bytes_target = if parked { before_bytes.saturating_sub(byte_excess) } else { usize::MAX };
+        let (after_px, after_bytes, dropped) = trim_slots(&mut slots, before_px.saturating_sub(px_excess), bytes_target, None, self.protect_frame(), if parked { 0 } else { 16 });
+        if dropped && parked { self.version.fetch_add(1, Ordering::AcqRel); }
         (before_px.saturating_sub(after_px), before_bytes.saturating_sub(after_bytes))
     }
 
-    /// Local-first LRU trim followed by cross-store global coordination and local residual pass
-    /// if peer stores' remaining bytes are all pinned on a visible window frame.
-    fn trim_with_global(
-        &self,
-        pixel_budget: usize,
-        bytes_budget: usize,
-        pin: Option<&Source>,
-        global_pixel_budget: usize,
-        global_bytes_budget: usize,
-        protect_frame: bool,
-    ) {
+    #[allow(clippy::too_many_arguments)]
+    fn trim_with_global(&self, pixel_budget: usize, bytes_budget: usize, pin: Option<&Source>, global_px: usize, global_bytes: usize, protect_frame: bool, pixel_scope: PeerScope) {
         let _ = self.land_no_trim();
+        let parked = self.residency.get() == Residency::Parked;
         let cur_frame = protect_frame.then(|| self.protect_frame()).flatten();
-        let floor = if self.residency.get() == Residency::Parked { 0 } else { 16 };
-        let (self_px, self_bytes, mut dropped_bytes) = {
-            let mut slots = self.slots.borrow_mut();
-            trim_slots(&mut slots, pixel_budget, bytes_budget, pin, cur_frame, floor)
-        };
-        let (px_excess, byte_excess) = budget::enforce_markdown(
-            self.id,
-            self_px,
-            self_bytes,
-            global_pixel_budget,
-            global_bytes_budget,
-        );
-        if px_excess > 0 || byte_excess > 0 {
-            let mut slots = self.slots.borrow_mut();
-            let (_, _, dropped_more) = trim_slots(
-                &mut slots,
-                self_px.saturating_sub(px_excess),
-                self_bytes.saturating_sub(byte_excess),
-                pin,
-                cur_frame,
-                floor,
-            );
-            dropped_bytes |= dropped_more;
+        let floor = if parked { 0 } else { 16 };
+        let (self_px, self_bytes, mut dropped) = trim_slots(&mut self.slots.borrow_mut(), pixel_budget, bytes_budget, pin, cur_frame, floor);
+        let (px_ex, byte_ex) = budget::markdown_excess(self.id, self_px, self_bytes, global_px, global_bytes);
+        if px_ex > 0 || byte_ex > 0 {
+            if parked {
+                // Parked caller yields its own warm entries first, then only other Parked peers.
+                let (ap, ab, d2) = trim_slots(&mut self.slots.borrow_mut(), self_px.saturating_sub(px_ex), self_bytes.saturating_sub(byte_ex), pin, cur_frame, 0);
+                dropped |= d2;
+                let (rp, rb) = (px_ex.saturating_sub(self_px.saturating_sub(ap)), byte_ex.saturating_sub(self_bytes.saturating_sub(ab)));
+                if rp > 0 || rb > 0 { let _ = budget::trim_peer_markdown(self.id, rp, rb, PeerScope::ParkedOnly); }
+            } else {
+                let (rp, rb) = budget::trim_peer_markdown(self.id, px_ex, byte_ex, pixel_scope);
+                if rp > 0 || rb > 0 {
+                    let (_, _, d2) = trim_slots(&mut self.slots.borrow_mut(), self_px.saturating_sub(rp), self_bytes.saturating_sub(rb), pin, cur_frame, floor);
+                    dropped |= d2;
+                }
+            }
         }
-        if dropped_bytes && self.residency.get() == Residency::Parked {
-            self.version.fetch_add(1, Ordering::AcqRel);
-        }
+        if dropped && parked { self.version.fetch_add(1, Ordering::AcqRel); }
     }
 
     /// Drains finished reader entries into `slots` without running LRU eviction.
@@ -478,7 +461,7 @@ impl MdStore {
         let Some(last) = self.land_no_trim() else {
             return;
         };
-        self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&last), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true);
+        self.trim_with_global(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&last), GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_BYTES_BUDGET, true, PeerScope::ParkedThenActive);
     }
 
     fn cache(&self) -> Option<Arc<ImageCache>> {

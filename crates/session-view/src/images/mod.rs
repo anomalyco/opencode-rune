@@ -25,15 +25,14 @@ use crate::palette::Pal;
 
 use budget::{
     GLOBAL_MD_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET,
-    GLOBAL_REST_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, MD_PARKED_PIXEL_BUDGET,
-    PARKED_PIXEL_BUDGET, PARKED_REF_BYTES_BUDGET, Residency, ResidencyEffect,
+    GLOBAL_REST_PIXEL_BUDGET, PARKED_PIXEL_BUDGET, PeerScope, Residency, ResidencyEffect,
     ResidencyEvent, StoreSlot, step_residency,
 };
 pub use cache::Media;
 use cache::{
     PIXEL_BUDGET, REF_BYTES_BUDGET, REST_PIXEL_BUDGET, REST_REF_BYTES_BUDGET, RefSlot,
     SINGLE_THUMB_MAX_PT, THUMB_MAX_PT, assistant_max_pt, cap_map, dimensions, display_scale,
-    load_thumb, prune_orphan_inline, scaled_weight, shrink_store_tables, slice_max_pt, target_px,
+    load_thumb, prune_orphan_inline, scaled_weight, slice_max_pt, target_px,
 };
 pub use drag::{Dragged, draggable};
 pub use viewer::{Strip, Viewing, opens, poll, shown, view_image, viewer};
@@ -183,6 +182,13 @@ pub fn inline_images(messages: &[Message]) -> (usize, usize) {
 /// Reads a `media:` ref's bytes (`Server::media` live; a stub in tests).
 pub type Fetch = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
 
+/// Result of querying or starting an on-demand full-resolution lightbox load.
+pub(crate) enum FullLoad {
+    Image(Image),
+    Fetching,
+    Unavailable,
+}
+
 /// Where a ref's bytes are.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetched {
@@ -202,7 +208,9 @@ pub fn decodable(mime: &str) -> bool {
 impl MediaStore {
     fn next_tick(&self) -> u64 {
         let t = budget::next_tick();
-        self.slot.last_active.set(t);
+        if self.slot.residency.get() == Residency::Active {
+            self.slot.last_active.set(t);
+        }
         t
     }
 
@@ -230,12 +238,7 @@ impl MediaStore {
     }
 
     fn trim_parked(&self) {
-        prune_orphan_inline(&mut self.slot.images.borrow_mut(), &self.slot.refs.borrow(), &self.media.state);
-        self.evict_pixels_with(PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, cache::Pin::None);
-        self.evict_ref_bytes(PARKED_REF_BYTES_BUDGET, None, false);
-        self.media.prune_orphaned_ready(&self.slot.refs.borrow());
-        self.markdown.trim(MD_PARKED_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET);
-        self.shrink_tables(0);
+        self.slot.trim_parked(&self.media);
     }
 
     /// Shared `rune::ImageCache` for this store and the server's page workers so identical
@@ -331,8 +334,8 @@ impl MediaStore {
         self.evict_pixels(PIXEL_BUDGET, cache::Pin::None);
         self.evict_ref_bytes(REF_BYTES_BUDGET, None, true);
         self.media.prune_orphaned_ready(&self.slot.refs.borrow());
-        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET);
-        self.shrink_tables(16);
+        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, PeerScope::ParkedThenActive);
+        self.slot.shrink_tables(16);
     }
 
     /// Trims decoded pixels + encoded ref bytes down to rest budgets; parked servers drop all
@@ -343,13 +346,12 @@ impl MediaStore {
             return;
         }
         prune_orphan_inline(&mut self.slot.images.borrow_mut(), &self.slot.refs.borrow(), &self.media.state);
-        self.evict_pixels_with(REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, cache::Pin::None);
-        // Keep encoded bytes within active 24 MiB budget while a tab is mounted so clicking a
-        // visible image after idle rest still opens full-resolution in the lightbox.
+        // Rest ceilings apply only to `self` and `Parked` peers — never trim an `Active` peer.
+        self.slot.evict_local_and_global_pixels(REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, cache::Pin::None, PeerScope::ParkedOnly);
         self.evict_ref_bytes(REF_BYTES_BUDGET, None, true);
         self.media.prune_orphaned_ready(&self.slot.refs.borrow());
-        self.markdown.trim(markdown::MD_REST_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET);
-        self.shrink_tables(0);
+        self.markdown.trim(markdown::MD_REST_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, PeerScope::ParkedOnly);
+        self.slot.shrink_tables(0);
     }
 
     /// Closes any open lightbox on tab switch/close and enforces active budgets.
@@ -374,17 +376,20 @@ impl MediaStore {
         self.evict_ref_bytes(REST_REF_BYTES_BUDGET, None, false);
         self.media.prune_orphaned_ready(&self.slot.refs.borrow());
         self.markdown.rest();
-        self.shrink_tables(0);
-    }
-
-    fn shrink_tables(&self, floor: usize) {
-        shrink_store_tables(&mut self.slot.images.borrow_mut(), &mut self.slot.refs.borrow_mut(), &mut self.slot.ref_sizes.borrow_mut(), &mut self.slot.shas.borrow_mut(), floor);
+        self.slot.shrink_tables(0);
     }
 
     pub fn adopt(&self, prepared: &[PreparedImage]) {
+        if prepared.is_empty() {
+            return;
+        }
         let mut images = self.slot.images.borrow_mut();
         images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > 1);
-        let now = self.next_tick();
+        let parked = self.slot.residency.get() == Residency::Parked;
+        let now = budget::next_tick();
+        if !parked {
+            self.slot.last_active.set(now);
+        }
         for p in prepared {
             let mut p = p.clone();
             if let Some(old) = images.values().find(|old| old.prepared.image.id() == p.image.id() && old.prepared.image.is_ready()) {
@@ -392,11 +397,11 @@ impl MediaStore {
                 p.max_px = old.prepared.max_px;
             }
             let key = (p.bytes.as_ptr() as usize, p.bytes.len());
-            // Leave `last_frame: 0` until painted so back-to-back prefetches obey LRU.
-            images.insert(key, InlineEntry { prepared: p, last_used: now, last_frame: 0 });
+            let last_frame = images.get(&key).map_or(0, |e| e.last_frame);
+            images.insert(key, InlineEntry { prepared: p, last_used: now, last_frame });
         }
         drop(images);
-        self.evict_pixels(PIXEL_BUDGET, cache::Pin::None);
+        self.evict_pixels(if parked { PARKED_PIXEL_BUDGET } else { PIXEL_BUDGET }, cache::Pin::None);
     }
 
     /// The image's own shape at most 320×240 points (2× pixels). A ref's shape is known once its
@@ -516,20 +521,19 @@ impl MediaStore {
         Some(img)
     }
 
-    /// Decodes `a` at full native resolution on demand for the lightbox viewer without inserting it
-    /// into the thumbnail LRU cache. Refetches if a `media:` ref's bytes were evicted while away.
-    pub(crate) fn image_full(&self, a: &Attachment) -> Option<Image> {
+    /// Queries or starts a full-resolution lightbox load without inserting into the thumbnail LRU.
+    pub(crate) fn full_load(&self, a: &Attachment) -> FullLoad {
         if !decodable(&a.mime) {
-            return None;
+            return FullLoad::Unavailable;
         }
-        let bytes = match self.bytes(a) {
-            Some(bytes) => bytes,
-            None => match a.media.as_deref().map(|h| self.media.get(h, self.waker.as_ref())) {
-                Some(Fetched::Ready(bytes)) => bytes,
-                _ => return None,
-            },
-        };
-        Some(self.image_cache().load(bytes))
+        if let Some(bytes) = self.bytes(a) {
+            return FullLoad::Image(self.image_cache().load(bytes));
+        }
+        match a.media.as_deref().map(|h| self.media.get(h, self.waker.as_ref())) {
+            Some(Fetched::Ready(bytes)) => FullLoad::Image(self.image_cache().load(bytes)),
+            Some(Fetched::Loading) => FullLoad::Fetching,
+            _ => FullLoad::Unavailable,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -545,11 +549,7 @@ impl MediaStore {
     }
 
     fn evict_pixels(&self, budget: usize, pin: cache::Pin<'_>) {
-        self.slot.evict_local_and_global_pixels(budget, GLOBAL_PIXEL_BUDGET, pin);
-    }
-
-    fn evict_pixels_with(&self, local_budget: usize, global_budget: usize, pin: cache::Pin<'_>) {
-        self.slot.evict_local_and_global_pixels(local_budget, global_budget, pin);
+        self.slot.evict_local_and_global_pixels(budget, GLOBAL_PIXEL_BUDGET, pin, PeerScope::ParkedThenActive);
     }
 
     fn evict_ref_bytes(&self, local_budget: usize, pin: Option<&str>, protect_frame: bool) {
@@ -647,14 +647,14 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
                     .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                         let strip = viewer::reply_strip(s, &id);
                         let md = &s.media_store().markdown;
-                        let full = md.image_full(dir.as_deref(), &src).unwrap_or_else(|| fallback.clone());
+                        let load = md.full_load(dir.as_deref(), &src);
                         let natural = md.natural_size(dir.as_deref(), &src);
                         viewer::open(
                             s,
                             Viewing {
                                 id: id.clone(),
                                 name: name.clone(),
-                                resolution: viewer::Resolution::new(full, fallback.clone()),
+                                resolution: viewer::Resolution::from_load(load, fallback.clone()),
                                 natural,
                                 dragged: dragged.clone(),
                                 strip,
