@@ -127,9 +127,9 @@ pub fn sync_tables(k: &Knobs) {
     sync_table_knobs(look, width, hug, fade);
 }
 
-/// Composer chrome (`rune-chrome-live`): the model button's provider icon, path and Go badge, the
-/// session header's crumb and the context ring's spacing to its cost. Every default but the Go
-/// badge is `dev`'s look.
+/// Composer chrome (`rune-chrome-live`): the model button's provider icon, path, caret and Go
+/// badge, the session header's crumb and the context ring's spacing to its cost. Every default
+/// but the Go badge is `dev`'s look.
 /// The provider's glyph before the model's name: none (C0), bare (C1), or in a 20 pt box (C2–C7).
 pub const PROVIDER_ICON: Knob = Knob::choice("Provider icon", &["None", "Bare", "Whisper", "Hairline", "Dome", "Well", "Chip", "Tint"], 0)
     .about("Provider glyph before the model name")
@@ -172,6 +172,38 @@ pub const USAGE_SPACING: Knob = Knob::choice("Ring and cost", &["Dot", "Airy", "
         "12 pt of breathing room (X3)",
         "The cost in a faint pill (X4)",
     ]);
+/// How the down chevron after the composer's model and agent picker labels shows.
+pub const CARET: Knob = Knob::choice("Caret", &["Always", "On hover", "Never"], 0)
+    .about("Down chevron on model and agent pickers")
+    .hints(&[
+        "Always shown after the label, as today",
+        "Hidden at rest; appears on hover without shifting",
+        "No chevron; width collapses",
+    ]);
+
+/// Choice for [`CARET`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caret {
+    Always,
+    Hover,
+    Never,
+}
+
+impl Caret {
+    pub fn from_knob(v: f32) -> Self {
+        match v.round() as u8 {
+            1 => Self::Hover,
+            2 => Self::Never,
+            _ => Self::Always,
+        }
+    }
+
+    /// Whether the trigger reserves the chevron's width (`Always` and `Hover`).
+    pub const fn takes_room(self) -> bool {
+        !matches!(self, Self::Never)
+    }
+}
+
 /// The OpenCode Go nameplate after a Go model's name (`pickers::go_badge`), on by default.
 pub const GO_BADGE: Knob = Knob::choice("Go badge", &["Off", "On"], 1)
     .about("GO nameplate after Go model names")
@@ -181,12 +213,7 @@ const CHROME_LEAN: rune_knobs::Preset = rune_knobs::Preset {
     name: "C2 H2 X1",
     values: &[("Provider icon", 2.0), ("Model path", 1.0), ("Header crumb", 2.0), ("Ring and cost", 1.0)],
 };
-pub const CHROME: Group = Group::new("Composer chrome", "composer-dock", &[PROVIDER_ICON, MODEL_PATH, GO_BADGE, HEADER_CRUMB, USAGE_SPACING]).presets(&[CHROME_LEAN]);
-
-/// The Composer chrome choices, for regions that cache on their inputs.
-pub fn chrome_stamp(k: &Knobs) -> [u8; 5] {
-    [PROVIDER_ICON, MODEL_PATH, GO_BADGE, HEADER_CRUMB, USAGE_SPACING].map(|knob| k.get(&knob).round() as u8)
-}
+pub const CHROME: Group = Group::new("Composer chrome", "composer-dock", &[PROVIDER_ICON, MODEL_PATH, CARET, GO_BADGE, HEADER_CRUMB, USAGE_SPACING]).presets(&[CHROME_LEAN]);
 
 /// The Working row's sweep (`working.rs`): a wide soft band at a steady speed.
 /// Seconds per pass in "Fixed period".

@@ -14,8 +14,11 @@ const RIM: f32 = 0.75;
 /// 6 after the name; the chevron's box sits 1 after it, its 4 of air making 5 to its ink.
 pub const BEFORE: f32 = 6.0;
 const AFTER: f32 = 1.0;
-/// What the badge adds to the model button's width beside the ghost's 4 pt gap.
-pub const ROOM: f32 = BEFORE + W + AFTER - 4.0;
+/// What the badge adds to the model button's width: pulled 3 pt into the ghost's 4 pt gap when a
+/// `chevron` follows, full width when none does.
+pub const fn room(chevron: bool) -> f32 {
+    BEFORE + W + if chevron { AFTER - 4.0 } else { 0.0 }
+}
 
 /// GO on a 1.6 pt grid (14.4 × 8): the G (`M19.4 21H5V3H19.4V6.6H8.6V17.4H15.8V13.8H12.2V10.2H19.4V21Z`
 /// with its 3.6 unit divided out), a one-unit gap, the O with its hole, then the recessed blocks

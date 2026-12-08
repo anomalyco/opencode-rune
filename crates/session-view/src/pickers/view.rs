@@ -83,11 +83,23 @@ pub fn model_trigger_badge<S: PickerHost>(s: &S, model_key: &str) -> Option<(Str
     }
 }
 
+/// Effective [`Caret`](crate::knobs::Caret) for `kind` when the toolbar's `chevron` step holds.
+pub fn caret_for(k: &rune_knobs::Knobs, kind: Kind, chevron: bool) -> crate::knobs::Caret {
+    if !chevron {
+        return crate::knobs::Caret::Never;
+    }
+    match kind {
+        Kind::Agent | Kind::Model => crate::knobs::Caret::from_knob(k.get(&crate::knobs::CARET)),
+        Kind::Effort | Kind::Project => crate::knobs::Caret::Always,
+    }
+}
+
 /// A toolbar button that opens the `kind` list, labelled with what's picked.
 pub fn trigger<S: PickerHost>(s: &S, p: &Pal, kind: Kind, label: &str, color: Color, chevron: bool) -> El {
     let open = s.pickers().open() == Some(kind);
+    let caret = caret_for(s.knobs(), kind, chevron);
     let label = text(label.to_owned()).font(BUTTON).color(if open { p.text } else { color }).truncate_fade();
-    wrap(s, p, kind, crate::composer::ghost_with(p, kind.key(), label, chevron, open))
+    wrap(s, p, kind, crate::composer::ghost_caret(p, kind.key(), label, caret, open))
 }
 
 /// The model's button, as Desktop's chip (`composer.tsx:158-204`, `opencode#66845`): its provider
@@ -132,8 +144,9 @@ pub fn model_trigger<S: PickerHost>(s: &S, p: &Pal, m: &ModelRef, provider: Opti
         }
         None => label,
     };
-    let body = if go_badge(s.knobs(), m) { row().key("model-go").shrink().min_w(0.0).center_y().child(body).child(super::go_badge::badge(p, chevron)) } else { body };
-    let button = crate::composer::ghost_with(p, Kind::Model.key(), body, chevron, false);
+    let caret = caret_for(s.knobs(), Kind::Model, chevron);
+    let body = if go_badge(s.knobs(), m) { row().key("model-go").shrink().min_w(0.0).center_y().child(body).child(super::go_badge::badge(p, caret.takes_room())) } else { body };
+    let button = crate::composer::ghost_caret(p, Kind::Model.key(), body, caret, false);
     // A box sits 4 in, as far from the button's edge as a bare label's ink.
     let button = if look.boxed() { button.pl(BOXED_IN) } else { button };
     wrap(s, p, Kind::Model, button)
@@ -157,9 +170,10 @@ fn maker_name(provider: &str) -> &str {
     provider.rsplit(" / ").next().unwrap_or(provider)
 }
 
-/// How wide the model button's label is, from `measure` for words in its font: the words, their
-/// slash or chevron, the glyph with its gap less the inset a box saves, and the GO nameplate.
-pub fn model_label_w(k: &rune_knobs::Knobs, m: &ModelRef, provider: Option<&str>, model: &str, measure: impl Fn(&str) -> f32) -> f32 {
+/// How wide the model button's label is (`[no_chevron, chevron]`), from `measure` for words in its
+/// font: the words, their slash or chevron, the glyph with its gap less the inset a box saves, and
+/// the GO nameplate (`go_badge::room`).
+pub fn model_label_w(k: &rune_knobs::Knobs, m: &ModelRef, provider: Option<&str>, model: &str, measure: impl Fn(&str) -> f32) -> [f32; 2] {
     let (look, path) = chrome(k);
     let words = match (path, provider) {
         // The slash takes its 6 pt either side, a little more than the spaces measured.
@@ -173,8 +187,9 @@ pub fn model_label_w(k: &rune_knobs::Knobs, m: &ModelRef, provider: Option<&str>
         Look::Bare => super::provider_box::BARE + 4.0,
         _ => super::provider_box::BOX + 6.0 - (11.0 - BOXED_IN),
     };
-    let go = if go_badge(k, m) { super::go_badge::ROOM } else { 0.0 };
-    words + mark + go
+    let base = words + mark;
+    let go = |chevron: bool| if go_badge(k, m) { super::go_badge::room(chevron) } else { 0.0 };
+    [base + go(false), base + go(true)]
 }
 
 /// A trigger's states: pressed while its list is open (the

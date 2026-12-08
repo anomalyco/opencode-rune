@@ -139,57 +139,57 @@ indicator.header = function (env, view, props) {
         const toggle = () => {
             env.Layout.TogglePanel("main");
         };
-        if (spacing !== "dot") {
-            // The count in `text-muted`, 5 after the ring (6 when wide), and the cost faint after it.
-            const tight = [
-                circle,
-                figure(`ctx-${sid}`, tokens, usage.total, { color: "text-muted", ml: spacing === "wide" ? 6 : 5 }),
-            ];
-            if (usage.showCost) {
-                const money = (extra) => figure(`cost-${sid}`, cost, Math.round(usage.cost * 100), extra);
-                if (spacing === "airy") {
-                    tight.push(money({ ml: 10 }));
-                } else if (spacing === "wide") {
-                    tight.push(money({ ml: 12 }));
-                } else if (spacing === "hairline") {
-                    tight.push(ui.box({ w: 1, h: 12, mx: 8, fill: "border-base" }, []));
-                    tight.push(money());
-                } else {
-                    tight.push(
-                        ui.row(
-                            {
-                                h: 18,
-                                px: 6,
-                                ml: 8,
-                                radius: 5,
-                                fill: "surface-2",
-                                border: "border-weak",
-                                borderWidth: 0.5,
-                                align: "center",
-                            },
-                            [money({ size: 12, weight: 440, lineHeight: 16, tracking: -0.02 })]
-                        )
-                    );
-                }
-            }
-            return ui.row({}, [button(label, tight, toggle, false, spacing)]);
-        }
-        const children = [circle, figure(`ctx-${sid}`, tokens, usage.total)];
+        const tuned = spacing !== "dot";
+        // Tuned spacings set the count in `text-muted`, 5 after the ring (6 when wide).
+        const children = [
+            circle,
+            figure(
+                `ctx-${sid}`,
+                tokens,
+                usage.total,
+                tuned ? { color: "text-muted", ml: spacing === "wide" ? 6 : 5 } : null
+            ),
+        ];
         if (usage.showCost) {
-            children.push(
-                ui.box({ w: 6, center: true }, [
-                    ui.text("\u00b7", {
-                        size: 13,
-                        weight: "regular",
-                        lineHeight: 20,
-                        tracking: -0.04,
-                        color: "text-faint",
-                    }),
-                ])
-            );
-            children.push(figure(`cost-${sid}`, cost, Math.round(usage.cost * 100)));
+            const money = (extra) => figure(`cost-${sid}`, cost, Math.round(usage.cost * 100), extra);
+            if (!tuned) {
+                children.push(
+                    ui.box({ w: 6, center: true }, [
+                        ui.text("\u00b7", {
+                            size: 13,
+                            weight: "regular",
+                            lineHeight: 20,
+                            tracking: -0.04,
+                            color: "text-faint",
+                        }),
+                    ]),
+                    money()
+                );
+            } else if (spacing === "airy") {
+                children.push(money({ ml: 10 }));
+            } else if (spacing === "wide") {
+                children.push(money({ ml: 12 }));
+            } else if (spacing === "hairline") {
+                children.push(ui.box({ w: 1, h: 12, mx: 8, fill: "border-base" }, []), money());
+            } else {
+                children.push(
+                    ui.row(
+                        {
+                            h: 18,
+                            px: 6,
+                            ml: 8,
+                            radius: 5,
+                            fill: "surface-2",
+                            border: "border-weak",
+                            borderWidth: 0.5,
+                            align: "center",
+                        },
+                        [money({ size: 12, lineHeight: 16, tracking: -0.02 })]
+                    )
+                );
+            }
         }
-        return ui.row({}, [button(label, children, toggle, false)]);
+        return ui.row({}, [button(label, children, toggle, false, tuned ? spacing : null)]);
     });
 };
 

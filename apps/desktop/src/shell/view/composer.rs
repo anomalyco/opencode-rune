@@ -47,7 +47,7 @@ pub(super) fn composer_dock_hash(
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_ver, is_child, session_view::knobs::chrome_stamp(rune::Tracked::<Box<rune_knobs::Knobs>>::untracked(&s.diag.knobs))),
+        (session_ver, is_child),
         rune::Tracked::untracked(&s.composer),
     );
     let mut h = std::hash::DefaultHasher::new();
@@ -618,8 +618,8 @@ fn folds(
     s: &App,
     scope: &str,
     agent: Option<&str>,
-    // The model's label's width (`model_label_w`).
-    model_w: f32,
+    // The model's label's `[no_chevron, chevron]` widths (`model_label_w`).
+    model_w: [f32; 2],
     badge: Option<&str>,
     effort: Option<&str>,
     mic: bool,
@@ -633,12 +633,14 @@ fn folds(
     });
     let agent_w = agent.map(|name| narrow::text_w(name, UI));
     let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
-    let model_w = model_w + badge_w;
+    let model_w = model_w.map(|w| w + badge_w);
     let effort_w = effort.map(|e| narrow::text_w(e, UI));
+    let picker_chevrons = session_view::pickers::view::caret_for(&s.diag.knobs, Kind::Model, true).takes_room();
     // A ghost button: 11 in, then the chevron 4 after the label and 7 from the end, or 11.
     let chip = |text_w: f32, chevron: bool| 11.0 + text_w + if chevron { 27.0 } else { 11.0 };
     let need = |k: usize| {
         let t = narrow::Toolbar::after(k);
+        let picker_chev = t.chevrons && picker_chevrons;
         // The add button and its 2 pt margin, the room, and Send.
         let (mut sum, mut count) = (30.0 + 0.0 + 28.0_f32, 3usize);
         let mut push = |w: f32| {
@@ -652,11 +654,11 @@ fn folds(
             push(28.0);
         }
         match (agent_w, t.agent) {
-            (Some(w), Agent::Name) => push(chip(w, t.chevrons)),
+            (Some(w), Agent::Name) => push(chip(w, picker_chev)),
             (Some(_), Agent::Icon) => push(28.0),
             _ => {}
         }
-        let whole = chip(model_w, t.chevrons);
+        let whole = chip(model_w[usize::from(picker_chev)], picker_chev);
         push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
         if let Some(w) = effort_w.filter(|_| t.effort) {
             push(chip(w, t.chevrons));

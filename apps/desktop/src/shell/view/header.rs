@@ -58,7 +58,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
             let generating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &i.id);
             (i.id.clone(), i.parent.clone(), i.title.clone(), dir.to_owned(), i.project.clone(), trail, crate::plugin_host::services::session_version(s, &i.id), generating)
         }),
-        (toggle_in_strip, session_view::knobs::chrome_stamp(rune::Tracked::<Box<rune_knobs::Knobs>>::untracked(&s.diag.knobs))),
+        toggle_in_strip,
         crate::plugin_host::header_surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
     );
@@ -89,8 +89,15 @@ fn header_in_with_toggle(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Optio
     let mut title_box = row().key("header-title").gap(TITLE_GAP).center_y().grow(1.0).min_w(0.0);
     if let Some(info) = info {
         let trigger = super::location::trigger(s, p, project, &proj, worktree.as_deref(), fit.collapse());
-        // H5: the location in a whisper badge, 4 in and 8 out, its badge 6 from its name.
-        let trigger = if joint == Crumb::Badge { trigger.h(24.0).pl(4.0).pr(8.0).gap(6.0).fill(p.hover).hover(p.pressed) } else { trigger };
+        // H5: the location in a whisper badge, 4 in and 8 out (4 all round when collapsed to its
+        // icon alone), its badge 6 from its name, holding `pressed` while its card is open.
+        let trigger = if joint == Crumb::Badge {
+            let trigger = trigger.h(24.0).gap(6.0);
+            let trigger = if fit.collapse() == 2 && worktree.is_none() { trigger.px(4.0) } else { trigger.pl(4.0).pr(8.0) };
+            if s.popup.open_at(super::location::TRIGGER) { trigger.fill(p.pressed) } else { trigger.fill(p.hover).hover(p.pressed) }
+        } else {
+            trigger
+        };
         location = location.child(trigger);
         location = location.child(separator(p, joint, !trail.is_empty()));
         if !trail.is_empty() {
@@ -337,24 +344,23 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo, menu: bool) -> Vec<El> {
     }
     let target = Target::on(crate::servers::runtime::active(s), &info.id, Spot::Header);
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
-    let dots_target = target.clone();
+    let dots_target = (!menu).then(|| target.clone());
     let title = match crate::session_menu_view::field(s, p, &target, CRUMB) {
         // Done or cancelled, the rename hands focus back to the title's button (`message-timeline.tsx`).
         Some(field) => row().key("title").h(28.0).px(4.0).center_y().min_w(0.0).shrink().child(field.focus_return("title-button")),
         None => {
-            let begin = target.clone();
+            let action = target.clone();
             // The title in its own direction (`session-identity-header.tsx:263`): the `h1` holds a
             // button that renames, a Tab stop with the shared ring (`message-timeline.tsx`,
             // `.session-title-rename > button`).
             let b = row().key("title-button").role("button").dir(rune::Direction::Auto).label(title_of(info)).h(28.0).px(4.0).center_y().min_w(0.0).shrink().radius(6.0).focus_default(p).hover_motion(INSTANT, INSTANT);
             let b = if menu {
-                let open = target.clone();
-                let b = b.gap(2.0).expanded(marked).menu_button("title-button", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, open.clone(), "title-button", tx));
+                let b = b.gap(2.0).expanded(marked).menu_button("title-button", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, action.clone(), "title-button", tx));
                 if marked { b.fill(p.pressed) } else { b.hover(p.hover).press(p.pressed) }
             } else {
                 b.hover(p.hover).press(p.pressed).on_press_tx(move |s: &mut App, tx: &mut Tx| {
                     tx.instant();
-                    s.begin_rename(&begin);
+                    s.begin_rename(&action);
                 })
             };
             let b = b
@@ -369,11 +375,12 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo, menu: bool) -> Vec<El> {
             crate::session_menu::on(t, target)
         }
     };
+    let Some(dots_target) = dots_target else { return vec![title] };
     // While its menu is open the `…` keeps its pressed wash and base ink (`[data-expanded]`,
     // `icon-button.css`), dropping hover; the title takes none.
     let dots = el().key("header-more").role("button").label_static(t!("common.moreOptions")).expanded(marked).size(28.0, 28.0).radius(6.0).center().focus_default(p).hover_motion(INSTANT, INSTANT)
         .menu_button("header-more", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, dots_target.clone(), "header-more", tx))
         .child(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }));
     let dots = if marked { dots.fill(p.pressed) } else { dots.hover(p.hover).press(p.pressed) };
-    if menu { vec![title] } else { vec![title, dots] }
+    vec![title, dots]
 }
