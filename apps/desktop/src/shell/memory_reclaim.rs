@@ -69,7 +69,8 @@ const PERIODIC_PURGE_SWEEPS: u8 = 4;
 /// `baseline_retained` stores OS private footprint/commit sampled right after a forced purge (or
 /// on the first active sweep after start/rest) so static driver/VRAM mappings do not permanently
 /// pin the 60 s high-overhead branch. Windows `HeapCompact(GetProcessHeap(), 0)` stays strictly on
-/// `App::on_rest` and tab close so active frames never lock the process heap (see PR #2496).
+/// `App::on_rest` so active frames and tab closes never stall on `SegmentHeap` scavenging
+/// (1.2-6.8 ms vs ~4 us no-op on the legacy NT heap; see PR #2496 and #2685).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PurgeTracker {
@@ -572,7 +573,12 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        crate::purge_free_pages();
+        // Under Windows `SegmentHeap`, `HeapCompact(GetProcessHeap(), 0)` performs real
+        // scavenging work (1.2-6.8 ms vs ~4 us no-op on NT heap). Skip `HeapCompact` on tab close
+        // so closing a tab never stalls the UI thread; `App::on_rest` (10 s idle) still runs
+        // `purge_free_pages()`. On macOS/Linux, `collect_thread_heap()` executes `mi_collect(true)`,
+        // identical to `purge_free_pages()`.
+        crate::collect_thread_heap();
         note_external_purge();
     }
 }
