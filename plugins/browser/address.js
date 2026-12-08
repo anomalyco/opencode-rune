@@ -50,6 +50,41 @@ address.loopback = function (host) {
     );
 };
 
+// Mirrors `App::external_url_allowed_for_tab`: prefers the authoritative native tab policy when
+// available, falling back to strict HTTP(S) without credentials and gating local/loopback hosts
+// on a local server (`about:blank`, previews, app schemes, and invalid authorities stay false).
+address.canOpenExternal = function (url, tab, isLocalServer) {
+    if (tab != null && typeof tab.CanOpenExternally === "function") {
+        return tab.CanOpenExternally() === true;
+    }
+    if (typeof url !== "string") {
+        return false;
+    }
+    const trimmed = url.trim();
+    if (trimmed === "" || /[\s\x00-\x1F\x7F]/.test(trimmed)) {
+        return false;
+    }
+    const [scheme, host] = address.parts(trimmed);
+    const lower = scheme.toLowerCase();
+    if ((lower !== "http://" && lower !== "https://") || host === "" || host.includes("@")) {
+        return false;
+    }
+    const bracketMatch = host.match(/^\[[^\]]*\]/);
+    const colonMatch = host.match(/^[^:]*/);
+    let name = bracketMatch ? bracketMatch[0] : (colonMatch ? colonMatch[0] : host);
+    name = name.replace(/\.+$/, "");
+    if (name === "") {
+        return false;
+    }
+    const lowerName = name.toLowerCase();
+    const isLocalHost =
+        address.loopback(lowerName) ||
+        lowerName === "[::]" ||
+        lowerName === "::" ||
+        /^0\.\d+\.\d+\.\d+$/.test(lowerName);
+    return Boolean(isLocalServer) || !isLocalHost;
+};
+
 address.searches = function (input) {
     const value = input.trim();
     const lower = value.toLowerCase();

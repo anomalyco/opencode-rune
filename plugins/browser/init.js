@@ -781,22 +781,7 @@ module.exports = plugin.defineWindow((ctx) => {
     // A loopback address opens on the machine that runs the server; the system browser here
     // reaches it only when the server runs here too (authoritative Rust policy via CanOpenExternally).
     function reachable(url, tab) {
-        if (tab != null && typeof tab.CanOpenExternally === "function") {
-            return tab.CanOpenExternally() === true;
-        }
-        const [scheme, host] = address.parts(url);
-        const lower = scheme.toLowerCase();
-        if (lower !== "http://" && lower !== "https://") {
-            return false;
-        }
-        if (host.includes("@")) {
-            return false;
-        }
-        const bracketMatch = host.match(/^\[[^\]]*\]/);
-        const colonMatch = host.match(/^[^:]*/);
-        let name = bracketMatch ? bracketMatch[0] : (colonMatch ? colonMatch[0] : host);
-        name = name.replace(/\.+$/, "");
-        return Server.IsLocal() || !address.loopback(name);
+        return address.canOpenExternal(url, tab, Server.IsLocal());
     }
 
     // Where the keyboard goes when a new blank tab opens ("address" | "kept").
@@ -932,6 +917,9 @@ module.exports = plugin.defineWindow((ctx) => {
             return null;
         },
         canClearCache: () => engineHas("clearCache"),
+        openSettings: () => {
+            act("settings", null, "settings-browser-sites");
+        },
     };
 
     if (Browser.SiteBack != null) {
@@ -954,7 +942,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function act(what, tab, arg) {
         if (what === "settings") {
             Popover.Close();
-            Layout.OpenSettings("browser");
+            Layout.OpenSettings(typeof arg === "string" && arg !== "" ? `browser#${arg}` : "browser");
             return;
         }
         if (tab == null) {
@@ -999,7 +987,11 @@ module.exports = plugin.defineWindow((ctx) => {
             Popover.Close();
             const url = pageUrl(tab);
             if (reachable(url, tab)) {
-                System.OpenExternal(url);
+                if (typeof tab.OpenExternally === "function") {
+                    tab.OpenExternally();
+                } else {
+                    System.OpenExternal(url);
+                }
             } else {
                 Toast.Error(I18n.T("menu.failed"));
             }
