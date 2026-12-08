@@ -41,6 +41,10 @@ impl RemoteTunnelManager {
     pub(super) fn has_server(&self, key: &ServerKey) -> bool {
         self.tunnels.contains_key(key)
     }
+
+    pub(super) fn owns_connection(&self, key: &ServerKey, connection_id: &str) -> bool {
+        self.tunnels.get(key).is_some_and(|active| active.connection_id == connection_id)
+    }
 }
 
 struct DesiredTunnel {

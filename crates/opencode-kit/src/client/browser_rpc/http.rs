@@ -33,21 +33,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct AbortInner {
-    aborted: bool,
-    agent: Option<ureq::Agent>,
+enum AbortState {
+    #[default]
+    Armed,
+    Registered(ureq::Agent),
+    Aborted,
 }
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
-struct AbortInner {
-    aborted: bool,
+enum AbortState {
+    #[default]
+    Armed,
+    Aborted,
 }
 
 /// Cancellation handle for one held `attach` or `tunnel.read` HTTP exchange.
 #[derive(Clone, Default)]
 pub struct AbortHandle {
-    inner: Arc<Mutex<AbortInner>>,
+    inner: Arc<Mutex<AbortState>>,
 }
 
 impl AbortHandle {
@@ -56,7 +60,10 @@ impl AbortHandle {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).aborted
+        matches!(
+            *self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            AbortState::Aborted
+        )
     }
 
     /// Cancels the in-flight request immediately via `ureq::Agent::shutdown`, interrupting any
@@ -65,8 +72,10 @@ impl AbortHandle {
         #[cfg(not(target_arch = "wasm32"))]
         let agent = {
             let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            g.aborted = true;
-            g.agent.take()
+            match std::mem::replace(&mut *g, AbortState::Aborted) {
+                AbortState::Registered(agent) => Some(agent),
+                AbortState::Armed | AbortState::Aborted => None,
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(a) = agent {
@@ -74,23 +83,26 @@ impl AbortHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner.lock().unwrap_or_else(PoisonError::into_inner).aborted = true;
+            *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = AbortState::Aborted;
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn register_agent(&self, agent: &ureq::Agent) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.aborted {
+        if matches!(*g, AbortState::Aborted) {
             return false;
         }
-        g.agent = Some(agent.clone());
+        *g = AbortState::Registered(agent.clone());
         true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn clear_agent(&self) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).agent = None;
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*g, AbortState::Registered(_)) {
+            *g = AbortState::Armed;
+        }
     }
 }
 
@@ -621,6 +633,7 @@ impl Server {
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(0)
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
             .timeout_connect(Some(CONNECT_TIMEOUT));
         if let Some(t) = timeout {
             config_builder = config_builder.timeout_global(Some(t));
@@ -661,6 +674,9 @@ impl Server {
                     path,
                     WireKind::Dropped(e.to_string()),
                 )));
+            }
+            if abort.is_aborted() {
+                return Err(RpcCallError::Aborted);
             }
             if body.len() as u64 > limit {
                 return Err(RpcCallError::InvalidInput(format!(

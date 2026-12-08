@@ -50,6 +50,11 @@ use rune::Waker;
 use super::WorkerMsg;
 use super::session::SessionAttachment;
 
+/// Stack reservation for each held `browser-rpc-attach` blocking HTTP thread (1 MiB instead of
+/// the desktop binary's 8 MiB `/STACK:8388608` default — an 8x VA reduction with ample headroom
+/// for `ureq` + `rustls` + OS certificate verification).
+const ATTACH_STACK_BYTES: usize = 1024 * 1024;
+
 /// Starts the held `attach` call for `attempt`, ending any earlier one.
 pub(super) fn attach(att: &mut SessionAttachment, attempt: u64, connection_id: String, tx: Sender<WorkerMsg>, wake: Option<Waker>) {
     if let Some((_, prev_abort)) = att.attach_abort.take() {
@@ -61,16 +66,20 @@ pub(super) fn attach(att: &mut SessionAttachment, attempt: u64, connection_id: S
     let location = att.location.clone();
     let session_id = att.session_id.clone();
     let server_key = att.server_key.clone();
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("browser-rpc-attach".into())
+        .stack_size(ATTACH_STACK_BYTES)
         .spawn(move || {
             let outcome = server.browser_rpc_attach(&location, &session_id, &connection_id, &abort);
-            let _ = tx.send(WorkerMsg::AttachEnded { server_key, session_id, attempt, outcome });
+            drop(tx.send(WorkerMsg::AttachEnded { server_key, session_id, attempt, outcome }));
             if let Some(w) = wake {
                 w();
             }
         })
-        .ok();
+        .is_err()
+    {
+        att.attach_abort = None;
+    }
 }
 
 /// Asks the session's Location for its plugins and answers the attach machine with
@@ -80,16 +89,13 @@ pub(super) fn list_plugins(att: &SessionAttachment, attempt: u64, tx: Sender<Wor
     let directory = att.location.directory.clone();
     let session_id = att.session_id.clone();
     let server_key = att.server_key.clone();
-    std::thread::Builder::new()
-        .name("browser-rpc-plugins".into())
-        .spawn(move || {
-            let any = matches!(server.list_plugins(Some(&directory)), Ok(PluginEndpoint::Supported(plugins)) if !plugins.is_empty());
-            let _ = tx.send(WorkerMsg::PluginsListed { server_key, session_id, attempt, any });
-            if let Some(w) = wake {
-                w();
-            }
-        })
-        .ok();
+    drop(rune::task::spawn("browser-rpc-plugins", move || {
+        let any = matches!(server.list_plugins(Some(&directory)), Ok(PluginEndpoint::Supported(plugins)) if !plugins.is_empty());
+        drop(tx.send(WorkerMsg::PluginsListed { server_key, session_id, attempt, any }));
+        if let Some(w) = wake {
+            w();
+        }
+    }));
 }
 
 /// Fetches one command payload (`experimental.browser/command`) off the UI thread.
@@ -101,25 +107,27 @@ pub(super) fn fetch_command(
     wake: Option<Waker>,
 ) {
     let abort = AbortHandle::new();
-    att.fetch_aborts.insert(request_id.clone(), abort.clone());
+    let req_key = request_id.clone();
+    att.fetch_aborts.insert(req_key.clone(), abort.clone());
     let server = att.server.clone();
     let location = att.location.clone();
     let sid = att.session_id.clone();
     let skey = att.server_key.clone();
-    std::thread::Builder::new()
-        .name("browser-rpc-cmd".into())
-        .spawn(move || {
-            let result = server.browser_rpc_command_abortable(&location, &sid, &connection_id, &request_id, &abort);
-            let _ = tx.send(WorkerMsg::CommandFetched {
-                server_key: skey,
-                session_id: sid,
-                connection_id,
-                request_id,
-                result,
-            });
-            if let Some(w) = wake {
-                w();
-            }
-        })
-        .ok();
+    if rune::task::spawn("browser-rpc-cmd", move || {
+        let result = server.browser_rpc_command_abortable(&location, &sid, &connection_id, &request_id, &abort);
+        drop(tx.send(WorkerMsg::CommandFetched {
+            server_key: skey,
+            session_id: sid,
+            connection_id,
+            request_id,
+            result,
+        }));
+        if let Some(w) = wake {
+            w();
+        }
+    })
+    .is_err()
+    {
+        att.fetch_aborts.remove(&req_key);
+    }
 }

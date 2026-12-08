@@ -138,7 +138,7 @@ pub(super) fn step4_quiet(app: &App, st: &BrowserRpcState, now: Instant, tabs_st
     let tabs_synced = st.tabs_sync_stamp.get() == Some(tabs_stamp);
     let mut earliest_wake: Option<Instant> = None;
     let mut capture_bytes: usize = 0;
-    for att in st.sessions.values() {
+    for (key, att) in &st.sessions {
         if !att.bootstrap_frame_reqs.is_empty()
             || !att.pending_close_tabs.is_empty()
             || !att.active_commands.is_empty()
@@ -150,6 +150,22 @@ pub(super) fn step4_quiet(app: &App, st: &BrowserRpcState, now: Instant, tabs_st
             || (att.attach.is_attached() && !tabs_synced)
         {
             return None;
+        }
+        let pinned = super::reconcile::is_attachment_pinned(
+            app,
+            &st.tunnels,
+            &st.start_waiters,
+            key,
+            att,
+        );
+        if pinned != att.idle_detach.is_pinned() {
+            return None;
+        }
+        if let super::session::IdleDetachState::Cooling { detach_at } = att.idle_detach {
+            if now >= detach_at {
+                return None;
+            }
+            earliest_wake = Some(earliest_wake.map_or(detach_at, |cur| cur.min(detach_at)));
         }
         if let Some(deadline) = att.attach.next_deadline() {
             if now >= deadline {

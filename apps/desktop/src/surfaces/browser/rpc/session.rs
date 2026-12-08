@@ -1,17 +1,14 @@
 //! Per-session `experimental.browser` v4 attachment state, bijective `tab_<uuid> <-> host_id`
 //! isolation, per-tab element refs (with OOPIF session tracking), diagnostics, bounded captures,
-//! and bounded ordered FIFO outbound worker.
+//! explicit idle off-screen detachment, and shared-pool ordered FIFO outbound dispatch.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use browser_pane::tools::diagnostics::TabDiagnostics;
 use opencode_kit::browser_rpc::{
-    AbortHandle, AttachMachine, BrowserState, LocationRef, Outcome, RpcCallError, Tab,
-    failure_code, new_file_id, new_tab_id,
+    AbortHandle, AttachMachine, BrowserState, LocationRef, Outcome, Tab, new_file_id, new_tab_id,
 };
 use opencode_kit::client::Server;
 use opencode_kit::servers::ServerKey;
@@ -22,22 +19,60 @@ use super::exec::ActiveCommand;
 use super::frames::TabFrameState;
 use crate::App;
 
-const STATE_RETRY_MIN_MS: u64 = 250;
-const STATE_RETRY_MAX_MS: u64 = 10_000;
-const MAX_OUTBOUND_QUEUE: usize = 128;
-const MAX_CANCELLED_IDS: usize = 256;
 const MAX_SESSION_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Messages sent from the UI thread to one attachment's ordered FIFO HTTP worker.
-pub(super) enum OutboundMsg {
-    State(BrowserState),
-    Result { request_id: String, outcome: Outcome },
-    Stop,
+/// Grace period before an off-screen, idle session with no open browser tabs releases its held
+/// `browser-rpc-attach` thread (matching `hold::COOLDOWN` and `tunnel::pool` idle timeout).
+pub(super) const IDLE_DETACH_GRACE: Duration = Duration::from_secs(30);
+
+/// Explicit off-screen idle residency state for one attachment so idle tabs release their held
+/// `browser-rpc-attach` blocking HTTP thread after [`IDLE_DETACH_GRACE`] instead of growing
+/// monotonically across every visited tab (re-attaches automatically on route, `person_came`,
+/// or background run via `comes_back::unopened`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum IdleDetachState {
+    #[default]
+    Pinned,
+    Cooling { detach_at: Instant },
+}
+
+pub(super) enum IdleDetachOutcome {
+    Keep,
+    WaitUntil(Instant),
+    Detach,
+}
+
+impl IdleDetachState {
+    pub(super) fn is_pinned(self) -> bool {
+        matches!(self, Self::Pinned)
+    }
+
+    pub(super) fn pin(&mut self) {
+        *self = Self::Pinned;
+    }
+
+    pub(super) fn step(&mut self, pinned: bool, now: Instant, grace: Duration) -> IdleDetachOutcome {
+        if pinned {
+            *self = Self::Pinned;
+            return IdleDetachOutcome::Keep;
+        }
+        match *self {
+            Self::Pinned => {
+                let detach_at = now + grace;
+                *self = Self::Cooling { detach_at };
+                IdleDetachOutcome::WaitUntil(detach_at)
+            }
+            Self::Cooling { detach_at } if now >= detach_at => IdleDetachOutcome::Detach,
+            Self::Cooling { detach_at } => IdleDetachOutcome::WaitUntil(detach_at),
+        }
+    }
 }
 
 mod captures;
+mod outbound;
 mod refs;
 pub(super) use captures::prune_idle_captures;
+use outbound::{OutboundMsg, OutboundWorker};
 pub(super) use refs::TabRefs;
 
 
@@ -104,8 +139,9 @@ pub(super) struct SessionAttachment {
     pub location: LocationRef,
     pub server: Server,
     pub attach: AttachMachine,
+    pub idle_detach: IdleDetachState,
     pub attach_abort: Option<(u64, AbortHandle)>,
-    pub outbound: Option<(String, SyncSender<OutboundMsg>, AbortHandle, Arc<Mutex<VecDeque<String>>>)>,
+    pub outbound: Option<OutboundWorker>,
     pub fetch_aborts: HashMap<String, AbortHandle>,
     pub wire_to_host: BTreeMap<String, u64>,
     pub host_to_wire: BTreeMap<u64, String>,
@@ -146,6 +182,7 @@ impl SessionAttachment {
             location,
             server,
             attach: AttachMachine::new(),
+            idle_detach: IdleDetachState::Pinned,
             attach_abort: None,
             outbound: None,
             fetch_aborts: HashMap::new(),
@@ -176,9 +213,8 @@ impl SessionAttachment {
     }
 
     pub fn stop_outbound(&mut self) {
-        if let Some((_, tx, abort, _)) = self.outbound.take() {
-            abort.abort();
-            let _ = tx.try_send(OutboundMsg::Stop);
+        if let Some(worker) = self.outbound.take() {
+            worker.stop();
         }
         for (_, abort) in self.fetch_aborts.drain() {
             abort.abort();
@@ -216,23 +252,16 @@ impl SessionAttachment {
     }
 
     pub fn ensure_outbound(&mut self, connection_id: &str) {
-        if self.outbound.as_ref().is_some_and(|(cid, _, _, _)| cid == connection_id) {
+        if self.outbound.as_ref().is_some_and(|w| w.connection_id() == connection_id) {
             return;
         }
         self.stop_outbound();
-        let (tx, rx) = mpsc::sync_channel(MAX_OUTBOUND_QUEUE);
-        let abort = AbortHandle::new();
-        let cancelled = Arc::new(Mutex::new(VecDeque::new()));
-        spawn_outbound_worker(
+        self.outbound = Some(OutboundWorker::new(
             self.server.clone(),
             self.location.clone(),
             self.session_id.clone(),
             connection_id.to_owned(),
-            rx,
-            abort.clone(),
-            cancelled.clone(),
-        );
-        self.outbound = Some((connection_id.to_owned(), tx, abort, cancelled));
+        ));
     }
 
     /// FIFO-evicting cancellation tracker so a 256th cancel never clears the 255th entry.
@@ -240,29 +269,23 @@ impl SessionAttachment {
         if let Some(abort) = self.fetch_aborts.remove(request_id) {
             abort.abort();
         }
-        if let Some((_, _, _, cancelled)) = &self.outbound {
-            let mut ring = cancelled.lock().unwrap_or_else(PoisonError::into_inner);
-            if !ring.iter().any(|r| r == request_id) {
-                if ring.len() >= MAX_CANCELLED_IDS {
-                    ring.pop_front();
-                }
-                ring.push_back(request_id.to_owned());
-            }
+        if let Some(worker) = &self.outbound {
+            worker.mark_cancelled(request_id);
         }
     }
 
     pub fn enqueue_state(&mut self, connection_id: &str, state: BrowserState, hash: u64) {
         self.ensure_outbound(connection_id);
         self.attach.mark_state_published(hash);
-        if let Some((_, tx, _, _)) = &self.outbound {
-            let _ = tx.try_send(OutboundMsg::State(state));
+        if let Some(worker) = &self.outbound {
+            worker.enqueue(OutboundMsg::State(state));
         }
     }
 
     pub fn enqueue_result(&mut self, connection_id: &str, request_id: String, outcome: Outcome) {
         self.ensure_outbound(connection_id);
-        if let Some((_, tx, _, _)) = &self.outbound {
-            let _ = tx.try_send(OutboundMsg::Result { request_id, outcome });
+        if let Some(worker) = &self.outbound {
+            worker.enqueue(OutboundMsg::Result { request_id, outcome });
         }
     }
 
@@ -669,105 +692,4 @@ pub(super) fn hash_state(state: &BrowserState) -> u64 {
         t.generation.hash(&mut h);
     }
     h.finish()
-}
-
-fn spawn_outbound_worker(
-    server: Server,
-    location: LocationRef,
-    session_id: String,
-    connection_id: String,
-    rx: Receiver<OutboundMsg>,
-    abort: AbortHandle,
-    cancelled: Arc<Mutex<VecDeque<String>>>,
-) {
-    let is_cancelled = move |req_id: &str| {
-        cancelled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|r| r == req_id)
-    };
-    std::thread::Builder::new()
-        .name("browser-rpc-out".into())
-        .spawn(move || {
-            while let Ok(msg) = rx.recv() {
-                if abort.is_aborted() {
-                    break;
-                }
-                match msg {
-                    OutboundMsg::Stop => break,
-                    OutboundMsg::State(mut state) => {
-                        let mut deferred: Option<OutboundMsg> = None;
-                        while let Ok(next) = rx.try_recv() {
-                            match next {
-                                OutboundMsg::State(newer) => state = newer,
-                                other => {
-                                    deferred = Some(other);
-                                    break;
-                                }
-                            }
-                        }
-                        send_state_with_retry(&server, &location, &session_id, &connection_id, &state, &abort);
-                        if let Some(d) = deferred {
-                            match d {
-                                OutboundMsg::Stop => break,
-                                OutboundMsg::Result { request_id, outcome } => {
-                                    if !abort.is_aborted() && !is_cancelled(&request_id) {
-                                        send_result(&server, &location, &session_id, &connection_id, &request_id, &outcome);
-                                    }
-                                }
-                                OutboundMsg::State(_) => {}
-                            }
-                        }
-                    }
-                    OutboundMsg::Result { request_id, outcome } => {
-                        if !abort.is_aborted() && !is_cancelled(&request_id) {
-                            send_result(&server, &location, &session_id, &connection_id, &request_id, &outcome);
-                        }
-                    }
-                }
-            }
-        })
-        .ok();
-}
-
-fn send_state_with_retry(
-    server: &Server,
-    location: &LocationRef,
-    session_id: &str,
-    connection_id: &str,
-    state: &BrowserState,
-    abort: &AbortHandle,
-) {
-    let mut delay_ms = STATE_RETRY_MIN_MS;
-    loop {
-        if abort.is_aborted() {
-            return;
-        }
-        match server.browser_rpc_state(location, session_id, connection_id, state) {
-            Ok(()) => return,
-            Err(RpcCallError::Unavailable(_) | RpcCallError::Unsupported(_) | RpcCallError::InvalidInput(_)) => return,
-            Err(RpcCallError::Aborted) => return,
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                delay_ms = (delay_ms * 2).min(STATE_RETRY_MAX_MS);
-            }
-        }
-    }
-}
-
-fn send_result(
-    server: &Server,
-    location: &LocationRef,
-    session_id: &str,
-    connection_id: &str,
-    request_id: &str,
-    outcome: &Outcome,
-) {
-    let outcome = match server.browser_rpc_result(location, session_id, connection_id, request_id, outcome) {
-        Ok(()) => return,
-        Err(RpcCallError::InvalidInput(msg)) => Outcome::fail(failure_code::OPERATION_FAILED, msg),
-        Err(_) => return,
-    };
-    let _ = server.browser_rpc_result(location, session_id, connection_id, request_id, &outcome);
 }

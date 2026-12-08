@@ -113,21 +113,18 @@ pub(super) fn maybe_start_capability_probe(app: &mut App) {
         (st.worker_tx.clone(), st.waker.clone(), generation)
     };
     let location = LocationRef::new(probe_dir, None);
-    std::thread::Builder::new()
-        .name("browser-rpc-probe".into())
-        .spawn(move || {
-            let supported = server.browser_rpc_probe(&location);
-            let _ = worker_tx.send(WorkerMsg::ProbeEnded {
-                server_key: active_server,
-                server,
-                generation,
-                supported,
-            });
-            if let Some(w) = waker {
-                w();
-            }
-        })
-        .ok();
+    drop(rune::task::spawn("browser-rpc-probe", move || {
+        let supported = server.browser_rpc_probe(&location);
+        drop(worker_tx.send(WorkerMsg::ProbeEnded {
+            server_key: active_server,
+            server,
+            generation,
+            supported,
+        }));
+        if let Some(w) = waker {
+            w();
+        }
+    }));
 }
 
 pub(super) fn sync_mcp_suppression(app: &mut App) {

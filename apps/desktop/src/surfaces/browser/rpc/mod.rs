@@ -34,9 +34,11 @@ use serde_json::Value;
 
 pub use self::comes_back::{on_location_shutdown, person_came};
 pub use self::exec::wake::{is_tab_or_session_busy, on_tab_hibernated};
-use self::reconcile::{reconcile_sessions, resolve_server, same_handle, session_running_on};
+use self::reconcile::{
+    is_attachment_pinned, reconcile_sessions, resolve_server, same_handle, session_running_on,
+};
 pub use self::reconcile::{dispose_all, on_server_replaced};
-use self::session::SessionAttachment;
+use self::session::{IDLE_DETACH_GRACE, IdleDetachOutcome, SessionAttachment};
 pub use self::tunnel::grant_remote_navigation;
 pub use self::start_gate::hold_start_gate;
 use self::start_gate::{StartWaiter, drain_start_waiters};
@@ -357,7 +359,13 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 let key = (server_key, session_id);
                 let st = app.kernel.slots.get_mut(&BROWSER_RPC);
                 if let Some(att) = st.sessions.get_mut(&key) {
+                    if att.attach_abort.as_ref().is_some_and(|(a, _)| *a == attempt) {
+                        att.attach_abort = None;
+                    }
                     let effs = att.attach.step(AttachEvent::AttachEnded { attempt, outcome }, now);
+                    if !att.attach.is_attached() {
+                        att.stop_outbound();
+                    }
                     if !effs.is_empty() {
                         pending_effects.push((key, effs));
                     }
@@ -385,6 +393,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 let st = app.kernel.slots.get_mut(&BROWSER_RPC);
                 if let Some(att) = st.sessions.get_mut(&key) {
                     let effs = att.attach.step(AttachEvent::StreamEnded { attempt, replaced, reason }, now);
+                    if !att.attach.is_attached() {
+                        att.stop_outbound();
+                    }
                     if !effs.is_empty() {
                         pending_effects.push((key, effs));
                     }
@@ -532,6 +543,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
 
     let mut tick_effects = Vec::new();
+    let mut idle_detach_keys = Vec::new();
     let mut earliest_wake: Option<Instant> = None;
     for (key, att) in &mut sessions {
         if att.drain_bootstrap_frames(app) {
@@ -567,6 +579,22 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                 att.enqueue_state(&cid, inv, hash);
             }
         }
+        // Release idle, off-screen attachments with no open browser tabs after IDLE_DETACH_GRACE
+        // so held `browser-rpc-attach` threads do not accumulate across every visited tab.
+        let pinned = {
+            let st = app.kernel.slots.untracked(&BROWSER_RPC);
+            is_attachment_pinned(app, &st.tunnels, &st.start_waiters, key, att)
+        };
+        match att.idle_detach.step(pinned, now, IDLE_DETACH_GRACE) {
+            IdleDetachOutcome::Keep => {}
+            IdleDetachOutcome::WaitUntil(at) => {
+                earliest_wake = Some(earliest_wake.map_or(at, |cur| cur.min(at)));
+            }
+            IdleDetachOutcome::Detach => {
+                idle_detach_keys.push(key.clone());
+                continue;
+            }
+        }
         // Step attachment deadline / backoff timers.
         if let Some(deadline) = att.attach.next_deadline() {
             if now >= deadline {
@@ -589,11 +617,33 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
     });
     if let Some(w) = holds.sync(app, &mut sessions, now) { earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w))); }
+    let mut idle_disposed = Vec::new();
     {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         st.sessions = sessions;
         st.holds = holds;
         st.ref_counter = ref_counter;
+        for key in idle_detach_keys {
+            st.routed_sessions.remove(&key);
+            if let Some(mut old) = st.sessions.remove(&key) {
+                let _ = old.attach.step(AttachEvent::Dispose, now);
+                idle_disposed.push(old);
+            }
+        }
+        if !idle_disposed.is_empty() {
+            st.reconcile_stamp.set(None);
+        }
+    }
+    let had_idle_disposed = !idle_disposed.is_empty();
+    for mut old in idle_disposed {
+        old.dispose_cleanup(app);
+    }
+    if had_idle_disposed {
+        changed = true;
+        step4_mutated_state = true;
+        sync_mcp_suppression(app);
+        tunnel::sync_remote_tunnels(app);
+        drain_start_waiters(app);
     }
     let had_tick_effects = !tick_effects.is_empty();
     apply_batch_effects(app, tick_effects, Some(tx));
