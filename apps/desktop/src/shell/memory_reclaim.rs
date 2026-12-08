@@ -2,7 +2,12 @@
 //! tab close / tab switch, and on a quiet 30-second periodic sweep while active so animations
 //! (such as the Thinking spinner or blinking caret) never block reclamation indefinitely.
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod c_heap;
 mod keep;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use self::c_heap::bound_glibc_arenas;
 
 use std::collections::HashSet;
 
@@ -290,13 +295,13 @@ fn sample_live_bytes() -> Option<u64> {
     procwatch::alloc::live_bytes().map(|b| u64::try_from(b).unwrap_or(0))
 }
 
-/// Private process memory sample: prefers macOS physical footprint, then Windows private commit,
-/// falling back to resident only when neither private counter is exposed (avoiding inflation from
-/// shared DLL working sets).
+/// Private process memory sample: prefers macOS physical footprint, Windows private commit, then
+/// Linux anonymous resident (`RssAnon`, excluding shared `.so`/font page cache), falling back to
+/// total resident only when no private counter is exposed.
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
 fn sample_os_retained() -> Option<u64> {
     let u = procwatch::usage();
-    u.footprint.or(u.private_commit).or(u.resident)
+    u.footprint.or(u.private_commit).or(u.anonymous_resident).or(u.resident)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
@@ -337,6 +342,10 @@ fn run_active_purge(kind: SweepKind) {
                 let _ = step_purge(&mut cur, PurgeEvent::AfterForcePurge { live: post_live, os_retained: post_os });
                 cell.set(cur);
             });
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if kind == SweepKind::Periodic {
+                c_heap::maybe_trim_active();
+            }
         }
         PurgeAction::Soft => crate::purge_free_pages_soft(),
         PurgeAction::None => {}
@@ -362,6 +371,8 @@ fn note_full_rest() {
         let _ = step_purge(&mut cur, PurgeEvent::FullRest);
         cell.set(cur);
     });
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    c_heap::note_rest();
 }
 
 /// Process-wide (UI-thread) gate for Windows `SegmentHeap` compaction on all-windows idle.
@@ -770,28 +781,5 @@ fn sweep_current_server(
         s.composer_ext.attach.store.rest();
     } else {
         s.composer_ext.attach.store.trim_active();
-    }
-}
-
-/// Bounds glibc's per-thread C-library arenas at startup on Linux/glibc before worker threads
-/// spawn, unless the caller explicitly configured `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`.
-/// Four arenas accommodate concurrent Mesa/Vulkan shader-compile, GLib/GIO, and fontconfig
-/// threads without letting 30+ app threads allocate unbounded 64 MiB glibc arenas.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[allow(unsafe_code)]
-pub(crate) fn bound_glibc_arenas() {
-    const MAX_ARENAS: libc::c_int = 4;
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
-        return;
-    }
-    if std::env::var_os("GLIBC_TUNABLES")
-        .is_some_and(|v| v.to_string_lossy().contains("glibc.malloc.arena_max"))
-    {
-        return;
-    }
-    // SAFETY: `mallopt(M_ARENA_MAX, 4)` is a standard glibc tuning call invoked once at startup
-    // before worker threads spawn; failure is harmless and ignored.
-    unsafe {
-        let _ = libc::mallopt(libc::M_ARENA_MAX, MAX_ARENAS);
     }
 }
