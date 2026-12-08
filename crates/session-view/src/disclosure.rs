@@ -435,7 +435,7 @@ fn pinned_tail_skip<S: TimelineHost>(s: &S, rows: usize) -> Option<usize> {
     let id = s.active_session_id().filter(|id| s.ends().at_end(id))?;
     let vh = s.ends().recall.marks(id).viewport_height()?;
     let keep = ((vh + STICK_BUFFER) / ROW_MIN_H).ceil().max(1.0) as usize;
-    Some(rows.saturating_sub(keep))
+    rows.checked_sub(keep).filter(|&skip| skip > 0)
 }
 
 /// A press handler that opens or shuts `key` on the fold's spring (`Timeline disclosures`),
@@ -656,9 +656,8 @@ pub fn toggle_group_with<S: TimelineHost>(key: String, hint: f32) -> impl Fn(&mu
 pub fn toggle_group_rows<S: TimelineHost>(key: String, hint: f32, rows: usize) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         let open = s.expanded().contains(&key);
-        if springing(s) && !open && let Some(skip) = pinned_tail_skip(s, rows) {
-            let secs = if skip > 0 { open_tail_secs(s.knobs()) } else { shut_secs(s.knobs()) };
-            let until = s.clock() + secs;
+        if springing(s) && !open && let Some(skip) = pinned_tail_skip(s, rows).filter(|&skip| skip > 0) {
+            let until = s.clock() + open_tail_secs(s.knobs());
             let _ = s.expanded_mut().step(&key, Event::OpenTail { until, skip });
             // Land the sticky header's opaque `bg_base` fill immediately so steps rising under it
             // never bleed through if it sticks on the first frame.
