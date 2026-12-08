@@ -35,7 +35,7 @@ use machines::{HOLD, Histories, HistoryEffect, HistoryEvent, Stall};
 #[derive(Default)]
 pub struct State {
     pub(crate) sync: sync::Transcripts,
-    pool: Option<Pages>,
+    pub(crate) pool: Option<Pages>,
     /// Each session's history, by (server, session) (`machines::History`).
     histories: Histories,
     /// The session whose timeline stands near its top, told by its scroll viewport.
@@ -196,21 +196,27 @@ pub struct Page {
     pub read: crate::telemetry::Read,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Lane {
+    Speculative,
+    Resident,
+    Foreground,
+}
+
 #[derive(Clone)]
 struct Job {
     epoch: u64,
     key: Key,
     cursor: Option<String>,
     limit: usize,
-    foreground: bool,
-    resident: bool,
+    lane: Lane,
     one: bool,
     preloaded: Option<(WireMessagePage, Instant, Instant)>,
 }
 
 impl Job {
     fn explicit_open(&self) -> bool {
-        self.foreground || self.resident || self.cursor.is_some()
+        self.lane != Lane::Speculative || self.cursor.is_some()
     }
 }
 
@@ -351,12 +357,12 @@ impl Pages {
         }
         q.active_session = id.map(str::to_owned);
         for j in &mut q.jobs {
-            if j.foreground && id != Some(j.key.id.as_str()) {
-                j.foreground = false;
+            if j.lane == Lane::Foreground && id != Some(j.key.id.as_str()) {
+                j.lane = if j.preloaded.is_some() { Lane::Resident } else { Lane::Speculative };
             }
         }
-        while q.jobs.iter().filter(|j| !j.foreground && !j.resident && j.cursor.is_none()).count() > ENTRIES
-            && let Some(i) = q.jobs.iter().position(|j| !j.foreground && !j.resident && j.cursor.is_none())
+        while q.jobs.iter().filter(|j| !j.explicit_open()).count() > ENTRIES
+            && let Some(i) = q.jobs.iter().position(|j| !j.explicit_open())
         {
             q.jobs.remove(i);
         }
@@ -406,18 +412,19 @@ impl Pages {
     fn take_for_open(&self, id: &str) -> ready::OpenCache { match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::take_for_open(&mut q.ready, id), QueueState::Stopped => ready::OpenCache::Miss } }
 
     pub fn request(&self, key: Key, foreground: bool) {
-        self.enqueue(Job { epoch: 0, key, foreground, resident: false, cursor: None, limit: LATEST, one: false, preloaded: None });
+        let lane = if foreground { Lane::Foreground } else { Lane::Speculative };
+        self.enqueue(Job { epoch: 0, key, lane, cursor: None, limit: LATEST, one: false, preloaded: None });
     }
 
     /// Background refresh of a resident inactive transcript (`P2`): keeps `explicit_open` without
     /// starving `P0`/`P1` foreground opens.
     pub fn request_resident(&self, key: Key) {
-        self.enqueue(Job { epoch: 0, key, foreground: false, resident: true, cursor: None, limit: LATEST, one: false, preloaded: None });
+        self.enqueue(Job { epoch: 0, key, lane: Lane::Resident, cursor: None, limit: LATEST, one: false, preloaded: None });
     }
 
     /// The `limit` messages before `cursor`.
     pub fn history(&self, key: Key, cursor: String, limit: usize) {
-        self.enqueue(Job { epoch: 0, key, foreground: false, resident: false, cursor: Some(cursor), limit, one: false, preloaded: None });
+        self.enqueue(Job { epoch: 0, key, lane: Lane::Speculative, cursor: Some(cursor), limit, one: false, preloaded: None });
     }
 
     fn enqueue(&self, mut job: Job) {
@@ -433,7 +440,7 @@ impl Pages {
         // swallow the foreground read when the reader selects its session.
         if q.active.contains(&(q.epoch, job.key.clone(), job.cursor.clone(), true))
             || (!explicit && q.active.contains(&(q.epoch, job.key.clone(), job.cursor.clone(), false))) { return; }
-        if job.foreground
+        if job.lane == Lane::Foreground
             && job.cursor.is_none()
             && !job.one
             && let (Some(early), Some((fetch, out, wake, images))) = (&self.early, &self.io)
@@ -464,9 +471,8 @@ impl Pages {
         }
         if let Some(i) = q.jobs.iter().position(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
             if let Some(mut old) = q.jobs.remove(i) {
-                let promote = job.foreground;
-                old.foreground |= job.foreground;
-                old.resident |= job.resident;
+                let promote = job.lane == Lane::Foreground;
+                old.lane = old.lane.max(job.lane);
                 old.limit = old.limit.max(job.limit);
                 if job.key.updated > old.key.updated { old.key = job.key; }
                 if job.preloaded.is_some() { old.preloaded = job.preloaded; }

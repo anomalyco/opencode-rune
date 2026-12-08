@@ -241,7 +241,7 @@ fn flush_open_tab_previews(host: &mut dyn RestoreHost, skip_id: Option<&str>) {
             if t.messages.is_empty() || host.is_cold_transcript(&tab.id) || host.has_pages_gap(&tab.id) {
                 continue;
             }
-            let msg_stamp = stamp(&t.messages);
+            let msg_stamp = stamp(&t.messages, host.transcript_version(&tab.id));
             let turn = place_turn(host, &tab.id, &t.messages);
             (host.restore().previews.0.get(&tab.id) != Some(&(msg_stamp, turn))).then_some((msg_stamp, turn))
         };

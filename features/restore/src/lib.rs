@@ -140,14 +140,6 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
     let own = ServerKey::sidecar();
     let waiting = host.sidecar_launch_waiting();
     host.restore_mut().boot_previews.clear();
-    if let Some(RestoreRoute::Session { server: on, id }) = &saved
-        && (waiting || *on != own)
-    {
-        preview::stash_boot_preview(host, on, id);
-    }
-    for tab in tabs.iter().filter(|t| !t.is_draft && (waiting || t.server != own)) {
-        preview::stash_boot_preview(host, &tab.server, &tab.id);
-    }
 
     let mut skipped_session = false;
     if let Some(route) = saved {
@@ -176,9 +168,8 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
                 }
             }
             if !skipped_session {
-                if waiting
-                    && let RestoreRoute::Session { server: on, id } = &route
-                    && *on == own
+                if let RestoreRoute::Session { server: on, id } = &route
+                    && (waiting || *on != own)
                     && !host.has_transcript(id)
                     && preview::take_boot_preview(host, on, id)
                 {
@@ -188,6 +179,10 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
                 host.set_route(route);
             }
         }
+    }
+
+    for tab in tabs.iter().filter(|t| !t.is_draft && (waiting || t.server != own)) {
+        preview::stash_boot_preview(host, &tab.server, &tab.id);
     }
 
     let sidebar = &layout_v["sidebar"];

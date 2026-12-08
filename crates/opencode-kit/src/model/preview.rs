@@ -10,8 +10,6 @@
 
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
-
 use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
@@ -145,7 +143,7 @@ fn supported(version: u8) -> bool {
 
 /// How many messages [`encode`]'s bytes hold, read from their head. None for other bytes.
 pub fn count(bytes: &[u8]) -> Option<usize> {
-    let mut r = R { b: bytes, at: 0 };
+    let mut r = R::new(bytes);
     if !supported(r.u8()?) {
         return None;
     }
@@ -156,7 +154,7 @@ pub fn count(bytes: &[u8]) -> Option<usize> {
 enum Extras { Restore, Skip }
 
 fn read(bytes: &[u8], extras: Extras) -> Option<Vec<Message>> {
-    let mut r = R { b: bytes, at: 0 };
+    let mut r = R::new(bytes);
     let version = r.u8()?;
     if !supported(version) {
         return None;
@@ -196,10 +194,10 @@ impl W {
     pub(super) fn oi(&mut self, v: Option<i64>) { self.b(v.is_some()); if let Some(v) = v { self.i(v); } }
 }
 
-pub(super) struct R<'a> { b: &'a [u8], at: usize }
+pub(super) struct R<'a> { b: &'a [u8], at: usize, scratch: Vec<u8> }
 
 impl<'a> R<'a> {
-    pub(super) fn new(b: &'a [u8]) -> Self { Self { b, at: 0 } }
+    pub(super) fn new(b: &'a [u8]) -> Self { Self { b, at: 0, scratch: Vec::new() } }
     pub(super) fn is_eof(&self) -> bool { self.at == self.b.len() }
     pub(super) fn u8(&mut self) -> Option<u8> { let v = *self.b.get(self.at)?; self.at += 1; Some(v) }
     pub(super) fn u64(&mut self) -> Option<u64> {
@@ -527,10 +525,7 @@ fn read_part(r: &mut R<'_>, version: u8) -> Option<Part> {
             };
             let title = r.s()?;
             if version < 6 {
-                let input = read_legacy_value(r, 0)?;
-                let files = read_files(r)?;
-                let metadata = read_legacy_value(r, 0)?;
-                let payload = ToolPayload::new(&name, input, metadata);
+                let (files, payload) = read_legacy_tool_payload(r, &name)?;
                 return Some(Part::Tool { id, name, status, title, files, payload });
             }
             let files = read_files(r)?;
@@ -547,29 +542,61 @@ fn read_part(r: &mut R<'_>, version: u8) -> Option<Part> {
     })
 }
 
-fn read_legacy_value(r: &mut R<'_>, depth: usize) -> Option<Value> {
+fn read_legacy_tool_payload(r: &mut R<'_>, name: &str) -> Option<(Vec<Attachment>, ToolPayload)> {
+    let mut buf = std::mem::take(&mut r.scratch);
+    buf.clear();
+    read_legacy_json(r, &mut buf, 0)?;
+    let split = buf.len();
+    let files = read_files(r)?;
+    read_legacy_json(r, &mut buf, 0)?;
+    let in_raw = std::str::from_utf8(&buf[..split]).ok()?;
+    let meta_raw = std::str::from_utf8(&buf[split..]).ok()?;
+    let (_, payload) = ToolPayload::from_preview(name, in_raw, meta_raw, None, None, None, None);
+    r.scratch = buf;
+    Some((files, payload))
+}
+
+fn read_legacy_json(r: &mut R<'_>, buf: &mut Vec<u8>, depth: usize) -> Option<()> {
     if depth > 128 {
         return None;
     }
-    Some(match r.u8()? {
-        0 => Value::Null,
-        1 => Value::Bool(false),
-        2 => Value::Bool(true),
-        3 => Value::from(r.i()?),
-        4 => serde_json::Number::from_f64(r.f()?).map_or(Value::Null, Value::Number),
-        5 => Value::String(r.s()?),
-        6 => Value::Array((0..r.n()?).map(|_| read_legacy_value(r, depth + 1)).collect::<Option<Vec<_>>>()?),
+    match r.u8()? {
+        0 => buf.extend_from_slice(b"null"),
+        1 => buf.extend_from_slice(b"false"),
+        2 => buf.extend_from_slice(b"true"),
+        3 => serde_json::to_writer(&mut *buf, &r.i()?).ok()?,
+        4 => match serde_json::Number::from_f64(r.f()?) {
+            Some(n) => serde_json::to_writer(&mut *buf, &n).ok()?,
+            None => buf.extend_from_slice(b"null"),
+        },
+        5 => serde_json::to_writer(&mut *buf, r.str_slice()?).ok()?,
+        6 => {
+            let n = r.n()?;
+            buf.push(b'[');
+            for i in 0..n {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                read_legacy_json(r, buf, depth + 1)?;
+            }
+            buf.push(b']');
+        }
         7 => {
             let n = r.n()?;
-            let mut m = Map::new();
-            for _ in 0..n {
-                let k = r.s()?;
-                m.insert(k, read_legacy_value(r, depth + 1)?);
+            buf.push(b'{');
+            for i in 0..n {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                serde_json::to_writer(&mut *buf, r.str_slice()?).ok()?;
+                buf.push(b':');
+                read_legacy_json(r, buf, depth + 1)?;
             }
-            Value::Object(m)
+            buf.push(b'}');
         }
         _ => return None,
-    })
+    }
+    Some(())
 }
 
 fn notice(w: &mut W, n: &Notice) {

@@ -8,7 +8,7 @@ use opencode_kit::model::WireMessagePage;
 use rune::Waker;
 use rune::time::Instant;
 
-use super::{ENTRIES, Fetch, FetchOpts, Job, LaneHealthEvent, MEMORY_BYTES, Page, PageResult, QueueEvent, QueueState, Shared, bridge, now};
+use super::{ENTRIES, Fetch, FetchOpts, Job, Lane, LaneHealthEvent, MEMORY_BYTES, Page, PageResult, QueueEvent, QueueState, Shared, bridge, now};
 
 /// Selects the next job for `foreground`'s lane:
 /// - Foreground (`P0` -> `P1`): active routed session's newest page first (`P0`), then most-recent
@@ -20,15 +20,15 @@ fn pick_job(q: &super::Queue, foreground: bool) -> Option<usize> {
     let jobs = &q.jobs;
     if foreground {
         jobs.iter()
-            .rposition(|j| j.foreground && j.cursor.is_none() && active == Some(j.key.id.as_str()))
-            .or_else(|| jobs.iter().rposition(|j| j.foreground))
+            .rposition(|j| j.lane == Lane::Foreground && j.cursor.is_none() && active == Some(j.key.id.as_str()))
+            .or_else(|| jobs.iter().rposition(|j| j.lane == Lane::Foreground))
     } else {
         jobs.iter()
-            .position(|j| !j.foreground && j.cursor.is_some() && !j.one && active == Some(j.key.id.as_str()))
-            .or_else(|| jobs.iter().position(|j| !j.foreground && j.cursor.is_some() && active == Some(j.key.id.as_str())))
-            .or_else(|| jobs.iter().position(|j| !j.foreground && j.cursor.is_some() && !j.one))
-            .or_else(|| jobs.iter().position(|j| !j.foreground && (j.cursor.is_some() || j.resident)))
-            .or_else(|| jobs.iter().rposition(|j| !j.foreground))
+            .position(|j| j.lane != Lane::Foreground && j.cursor.is_some() && !j.one && active == Some(j.key.id.as_str()))
+            .or_else(|| jobs.iter().position(|j| j.lane != Lane::Foreground && j.cursor.is_some() && active == Some(j.key.id.as_str())))
+            .or_else(|| jobs.iter().position(|j| j.lane != Lane::Foreground && j.cursor.is_some() && !j.one))
+            .or_else(|| jobs.iter().position(|j| j.lane != Lane::Foreground && (j.cursor.is_some() || j.lane == Lane::Resident)))
+            .or_else(|| jobs.iter().rposition(|j| j.lane != Lane::Foreground))
     }
 }
 
