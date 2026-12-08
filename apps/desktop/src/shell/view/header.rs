@@ -81,9 +81,9 @@ fn header_in_with_toggle(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Optio
     let proj = dir.map(|d| super::project_or_dir(project, d)).unwrap_or_default();
     let trail = info.map(|i| ancestors(s, i)).unwrap_or_default();
     let worktree = info.filter(|i| i.parent.is_none()).and(dir).and_then(|d| super::location::worktree_name(s, project, d));
-    let fit = fit(s, info, &proj, worktree.as_deref(), scope);
-    let compact = fit.compact();
     let joint = crumb(s);
+    let fit = fit(s, info, &proj, worktree.as_deref(), joint, scope);
+    let compact = fit.compact();
 
     let mut location = row().key("header-location").gap(0.0).center_y();
     let mut title_box = row().key("header-title").gap(TITLE_GAP).center_y().grow(1.0).min_w(0.0);
@@ -238,7 +238,7 @@ fn keep_rect(key: &str) {
 
 /// The header's fit for the width its pieces had at the last layout (`fit.ts`): the routed
 /// header keeps its machine's state from one layout to the next; a copy on a stage starts full.
-fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, scope: &str) -> HeaderFit {
+fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, joint: Crumb, scope: &str) -> HeaderFit {
     let Some(info) = info else { return HeaderFit::Full };
     let prev = if scope.is_empty() { FIT.get() } else { HeaderFit::Full };
     let settling = matches!(prev, HeaderFit::Compact { expanded: Some(_), .. });
@@ -257,12 +257,14 @@ fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, 
     let actions = if settling { rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0) } else { 0.0 };
     let state = prev.settled(actions);
     let label = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+    let badge = joint == Crumb::Badge;
+    let gap = if badge { 6.0 } else { 8.0 };
     let base = Measured {
         location: 0.0,
         title_box: 0.0,
-        title: title_width(s, info),
-        project: text_w(proj, label) + 8.0,
-        worktree: worktree.map(|w| text_w(w, label) + 8.0),
+        title: title_width(s, info, joint),
+        project: text_w(proj, label) + gap + if badge && worktree.is_none() { 4.0 } else { 0.0 },
+        worktree: worktree.map(|w| text_w(w, label) + gap),
         limit: f32::INFINITY,
         actions,
     };
@@ -310,11 +312,11 @@ fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, 
 /// What the title section's content needs with the title whole (`measureTitleWidth`): the title
 /// and its 4 padding each side, the ⋯ button, a subagent's working ring, and the section's gaps
 /// (the header gap after them counts as one).
-fn title_width(s: &App, info: &SessionInfo) -> f32 {
+fn title_width(s: &App, info: &SessionInfo, joint: Crumb) -> f32 {
     let title = text_w(&title_of(info), CRUMB) + 8.0;
     let root = info.parent.is_none();
     // H2's title carries its chevron (2 + 16 - 2) in place of the ⋯ button and its gap.
-    let menu = root && crumb(s) == Crumb::TitleMenu;
+    let menu = root && joint == Crumb::TitleMenu;
     let more = if menu { 16.0 } else if root { 28.0 } else { 0.0 };
     let working = if !root && s.subtree_running(&info.id) { 16.0 + 4.0 + 2.0 } else { 0.0 };
     let count = 2 + usize::from(root && !menu) + usize::from(working > 0.0);
