@@ -629,16 +629,19 @@ impl Server {
         if abort.is_aborted() {
             return Err(RpcCallError::Aborted);
         }
+        let is_loopback = http::loopback(&self.base);
         let mut config_builder = net_trust::agent_config_for(&self.base)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(0)
-            .timeout_resolve(Some(CONNECT_TIMEOUT))
             .timeout_connect(Some(CONNECT_TIMEOUT));
+        if !is_loopback {
+            config_builder = config_builder.timeout_resolve(Some(CONNECT_TIMEOUT));
+        }
         if let Some(t) = timeout {
             config_builder = config_builder.timeout_global(Some(t));
         }
-        let agent: ureq::Agent = if http::loopback(&self.base) {
+        let agent: ureq::Agent = if is_loopback {
             config_builder.proxy(None).build().into()
         } else {
             config_builder.build().into()
@@ -704,6 +707,9 @@ impl Server {
         let ans = self
             .exchange("POST", path, Some(payload), timeout.or(Some(SHORT_TIMEOUT)), &[])
             .map_err(RpcCallError::Transport)?;
+        if abort.is_aborted() {
+            return Err(RpcCallError::Aborted);
+        }
         if ans.status < 300 && ans.body.len() as u64 > ok_limit {
             return Err(RpcCallError::InvalidInput(format!(
                 "Response from {path} exceeded {ok_limit} byte cap."

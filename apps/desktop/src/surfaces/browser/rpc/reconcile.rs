@@ -16,7 +16,7 @@ use rune::Tracked;
 use rune::time::Instant;
 
 use super::session::SessionAttachment;
-use super::start_gate::{StartWaiter, drain_start_waiters, release_start_waiters};
+use super::start_gate::{drain_start_waiters, release_start_waiters};
 use super::suppression::{maybe_start_capability_probe, sync_mcp_suppression};
 use super::workers::{clear_base_connected, is_base_connected};
 use super::{BROWSER_RPC, apply_batch_effects, comes_back, stamp, tunnel};
@@ -96,74 +96,6 @@ pub(super) fn session_browser_grant_on(app: &App, server_key: &ServerKey, sid: &
         })
         .flatten()
     }
-}
-
-/// Whether `att` must keep its held `experimental.browser` v4 attachment alive instead of
-/// entering the off-screen idle detach countdown (`IDLE_DETACH_GRACE`).
-///
-/// Always keeps:
-/// - The currently routed on-screen session (`Route::Session`).
-/// - Any busy session (`session_busy` / `family_busy` on the checked-out server, `running` on
-///   parked servers) so running agents across active and parked servers never lose browser tools.
-/// - Any session with active commands, trace/CPU/heap profiling, queued file previews, unthrottle
-///   touches, or an active new-session prompt-gate waiter.
-/// - Any session owning an open non-private in-app browser tab (`session_tabs` or mapped
-///   `host_to_wire`) so live and hibernated browser panes keep wire IDs, element refs,
-///   diagnostics, captures, and isolated contexts intact.
-/// - The remote attachment anchoring a live `TunnelProxy` while that remote server has any open
-///   `ContextKind::RemoteServer` browser tab (avoids rotating the loopback proxy port).
-pub(super) fn is_attachment_pinned(
-    app: &App,
-    tunnels: &tunnel::RemoteTunnelManager,
-    start_waiters: &[StartWaiter],
-    key: &Key,
-    att: &SessionAttachment,
-) -> bool {
-    let (server_key, sid) = key;
-    if matches!(Tracked::untracked(&app.route), Route::Session { server, id } if server == server_key && id == sid) {
-        return true;
-    }
-    if !att.active_commands.is_empty()
-        || !att.host_to_wire.is_empty()
-        || !att.hold_touched.is_empty()
-        || !att.heap_chunks.is_empty()
-        || att.pending_previews.has_queued()
-        || att.trace_recording.as_ref().is_some_and(|r| r.auto_stopped.is_none())
-        || att.cpu_started.values().any(|r| r.auto_stopped.is_none())
-        || start_waiters.iter().any(|w| w.matches(server_key, sid))
-    {
-        return true;
-    }
-    let active_server = crate::servers::runtime::active(app);
-    if server_key == active_server {
-        if app.session_busy(sid) || app.family_busy(sid) {
-            return true;
-        }
-    } else if session_running_on(app, server_key, sid) {
-        return true;
-    }
-    let browser = Tracked::untracked(&app.workspace_panes.browser);
-    if browser.session_tabs.get(sid).is_some_and(|ids| {
-        ids.iter().any(|&id| {
-            browser
-                .host
-                .tab(id)
-                .is_some_and(|t| !matches!(t.context, browser_pane::ContextKind::Private))
-        })
-    }) {
-        return true;
-    }
-    !(server_key.is_sidecar() && att.server.is_local())
-        && att
-            .attach
-            .connection_id()
-            .is_some_and(|cid| tunnels.owns_connection(server_key, cid))
-        && browser.host.tabs().iter().any(|t| {
-            matches!(
-                &t.context,
-                browser_pane::ContextKind::RemoteServer { server_id, .. } if server_id == server_key.as_str()
-            )
-        })
 }
 
 /// Root session ID for `sid` on `server_key` when that root has an open non-draft tab on

@@ -111,34 +111,15 @@ pub(super) fn came_on_screen(st: &mut BrowserRpcState, routed_now: Option<&Key>)
 pub fn person_came(app: &mut App, session_id: &str) {
     let now = Instant::now();
     let active = crate::servers::runtime::active(app).clone();
-    let target = (active.clone(), session_id.to_owned());
-    let on_route = match &*app.route {
-        crate::Route::Session { server, id } if id == session_id => Some((server.clone(), id.clone())),
-        _ => None,
-    };
-    let tab_key = app
-        .tabs
-        .iter()
-        .find(|t| !t.is_draft() && t.server == active && t.id == session_id)
-        .or_else(|| app.tabs.iter().find(|t| !t.is_draft() && t.id == session_id))
-        .map(|t| (t.server.clone(), t.id.clone()));
     let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+    let target = (active, session_id.to_owned());
     let found = if st.sessions.contains_key(&target) {
         Some(target)
     } else {
         st.sessions.keys().find(|(_, sid)| sid == session_id).cloned()
     };
-    let Some(key) = found else {
-        // Re-admit an open session that released its attachment after `IDLE_DETACH_GRACE` so
-        // `reconcile_sessions` re-attaches it immediately (`model.ts` `ready`, `open`).
-        if let Some(key) = on_route.or(tab_key) {
-            st.routed_sessions.insert(key);
-            st.reconcile_stamp.set(None);
-        }
-        return;
-    };
+    let Some(key) = found else { return };
     let Some(att) = st.sessions.get_mut(&key) else { return };
-    att.idle_detach.pin();
     let effects = att.attach.step(AttachEvent::Take, now);
     if !effects.is_empty() {
         let batch = vec![(key.clone(), effects)];

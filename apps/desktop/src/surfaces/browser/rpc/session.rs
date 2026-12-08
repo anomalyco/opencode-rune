@@ -1,10 +1,10 @@
 //! Per-session `experimental.browser` v4 attachment state, bijective `tab_<uuid> <-> host_id`
 //! isolation, per-tab element refs (with OOPIF session tracking), diagnostics, bounded captures,
-//! explicit idle off-screen detachment, and shared-pool ordered FIFO outbound dispatch.
+//! and shared-pool ordered FIFO outbound dispatch.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use browser_pane::tools::diagnostics::TabDiagnostics;
 use opencode_kit::browser_rpc::{
@@ -21,52 +21,10 @@ use crate::App;
 
 const MAX_SESSION_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Grace period before an off-screen, idle session with no open browser tabs releases its held
-/// `browser-rpc-attach` thread (matching `hold::COOLDOWN` and `tunnel::pool` idle timeout).
-pub(super) const IDLE_DETACH_GRACE: Duration = Duration::from_secs(30);
-
-/// Explicit off-screen idle residency state for one attachment so idle tabs release their held
-/// `browser-rpc-attach` blocking HTTP thread after [`IDLE_DETACH_GRACE`] instead of growing
-/// monotonically across every visited tab (re-attaches automatically on route, `person_came`,
-/// or background run via `comes_back::unopened`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum IdleDetachState {
-    #[default]
-    Pinned,
-    Cooling { detach_at: Instant },
-}
-
-pub(super) enum IdleDetachOutcome {
-    Keep,
-    WaitUntil(Instant),
-    Detach,
-}
-
-impl IdleDetachState {
-    pub(super) fn is_pinned(self) -> bool {
-        matches!(self, Self::Pinned)
-    }
-
-    pub(super) fn pin(&mut self) {
-        *self = Self::Pinned;
-    }
-
-    pub(super) fn step(&mut self, pinned: bool, now: Instant, grace: Duration) -> IdleDetachOutcome {
-        if pinned {
-            *self = Self::Pinned;
-            return IdleDetachOutcome::Keep;
-        }
-        match *self {
-            Self::Pinned => {
-                let detach_at = now + grace;
-                *self = Self::Cooling { detach_at };
-                IdleDetachOutcome::WaitUntil(detach_at)
-            }
-            Self::Cooling { detach_at } if now >= detach_at => IdleDetachOutcome::Detach,
-            Self::Cooling { detach_at } => IdleDetachOutcome::WaitUntil(detach_at),
-        }
-    }
-}
+/// Process-wide monotonic identifier assigned to each [`SessionAttachment`] so a late
+/// `WorkerMsg::AttachEnded` / `PluginsListed` from a disposed attachment cannot affect its
+/// replacement's `attach_abort` handle or push it into `Backoff`.
+static NEXT_ATTACHMENT_GEN: AtomicU64 = AtomicU64::new(1);
 
 mod captures;
 mod outbound;
@@ -138,8 +96,8 @@ pub(super) struct SessionAttachment {
     pub session_id: String,
     pub location: LocationRef,
     pub server: Server,
+    pub generation: u64,
     pub attach: AttachMachine,
-    pub idle_detach: IdleDetachState,
     pub attach_abort: Option<(u64, AbortHandle)>,
     pub outbound: Option<OutboundWorker>,
     pub fetch_aborts: HashMap<String, AbortHandle>,
@@ -181,8 +139,8 @@ impl SessionAttachment {
             session_id,
             location,
             server,
+            generation: NEXT_ATTACHMENT_GEN.fetch_add(1, Ordering::Relaxed),
             attach: AttachMachine::new(),
-            idle_detach: IdleDetachState::Pinned,
             attach_abort: None,
             outbound: None,
             fetch_aborts: HashMap::new(),
@@ -252,7 +210,7 @@ impl SessionAttachment {
     }
 
     pub fn ensure_outbound(&mut self, connection_id: &str) {
-        if self.outbound.as_ref().is_some_and(|w| w.connection_id() == connection_id) {
+        if self.outbound.as_ref().is_some_and(|w| w.connection_id() == connection_id && !w.is_stopped()) {
             return;
         }
         self.stop_outbound();
