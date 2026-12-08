@@ -11,12 +11,15 @@ use rune_perf_monitor::{Capture, ProcessHistory};
 
 use super::snapshot::{PerfActivity, PerfProcess, PerfSnapshot};
 
-/// Maximum publication rate to JS (`4 Hz` ceiling, never a repeating clock).
-const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum scalar publication rate to JS (`1 Hz` ceiling, never a repeating clock).
+/// Live GPU bar charts (`ui.perfChart` via `El::shape_with_rev`) keep animating at full display
+/// rate inside paint via passive `drawn_gen`, while user control actions and upward ceiling
+/// step-ups still flush immediately.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// One-shot trailing flush delay matching [`PUBLISH_INTERVAL`] so a burst ending mid-cooldown
-/// flushes its final bar and 4 Hz numbers once without spinning.
-const TRAILING_FLUSH_SECS: f64 = 0.25;
+/// flushes its final settled 1 Hz scalar numbers once without spinning.
+const TRAILING_FLUSH_SECS: f64 = 1.0;
 
 /// Single non-rearming settle delay so moving activity transitions to `Idle` once drawing stops.
 const IDLE_SETTLE_SECS: f64 = 2.15;
@@ -109,7 +112,7 @@ impl PublishedView {
     }
 }
 
-/// Reason a visible monitor must publish on the next poll even within the 250 ms ceiling.
+/// Reason a visible monitor must publish on the next poll even within the 1000 ms ceiling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ControlSync {
     #[default]
