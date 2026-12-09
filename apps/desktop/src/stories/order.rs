@@ -69,6 +69,7 @@ pub(crate) const ORDER: &[&str] = &[
     "Timeline/Steered subagent",
     "Timeline/Subagent starting",
     "Timeline/Images",
+    "Timeline/Markdown image retry",
     "Timeline/Image gallery",
     "Timeline/Jump to latest",
     "Timeline/History prepend",

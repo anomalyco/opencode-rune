@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{Cx, El, Image, Key, KeyEvent, Spring, SpringPair, SurfaceFit, Transition, Tx, el};
+use rune::{Cx, El, Image, Key, KeyEvent, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, text};
 use rune_kit::{ImageZoom, Preview};
 
 use opencode_kit::model::Attachment;
@@ -16,12 +16,13 @@ use crate::palette::Pal;
 // (rune-kit's `Preview`: zoom, pan, keys); Escape, the close button or a click on the backdrop
 // shrinks it back into its thumbnail.
 
-/// Explicit promotion state from the already-ready thumbnail to the on-demand full-res image.
+/// Explicit promotion state from an optional inline thumbnail to the on-demand full-res image.
 pub(crate) enum Resolution {
-    /// Encoded bytes were evicted while off-screen/parked; awaiting background refetch completion.
-    Fetching { fallback: Image },
-    Decoding { full: Image, fallback: Image },
+    /// Awaiting background fetch completion (after eviction or independent of a failed inline slot).
+    Fetching { fallback: Option<Image> },
+    Decoding { full: Image, fallback: Option<Image> },
     Ready(Image),
+    Failed,
 }
 
 enum ResolutionEvent {
@@ -30,50 +31,64 @@ enum ResolutionEvent {
 }
 
 impl Resolution {
-    pub(crate) fn new(full: Image, fallback: Image) -> Self {
+    pub(crate) fn new(full: Image, fallback: Option<Image>) -> Self {
         if full.is_ready() {
-            if full.error().is_none() { Self::Ready(full) } else { Self::Ready(fallback) }
+            if full.error().is_none() {
+                Self::Ready(full)
+            } else {
+                fallback.map_or(Self::Failed, Self::Ready)
+            }
         } else {
             Self::Decoding { full, fallback }
         }
     }
 
-    pub(crate) fn from_load(load: super::FullLoad, fallback: Image) -> Self {
+    pub(crate) fn from_load(load: super::FullLoad, fallback: Option<Image>) -> Self {
         match load {
             super::FullLoad::Image(full) => Self::new(full, fallback),
             super::FullLoad::Fetching => Self::Fetching { fallback },
-            super::FullLoad::Unavailable => Self::Ready(fallback),
+            super::FullLoad::Unavailable => fallback.map_or(Self::Failed, Self::Ready),
         }
     }
 
-    /// Steps the promotion state machine. Returns `true` when the displayed image changed.
+    /// Steps the promotion state machine. Returns `true` when the displayed state changed.
     fn step(&mut self, event: ResolutionEvent) -> bool {
         match (self, event) {
             (slot @ Self::Fetching { .. }, ResolutionEvent::Refetched(load)) => {
                 let Self::Fetching { fallback } = slot else { return false };
-                let is_image = matches!(load, super::FullLoad::Image(_));
                 let next = Self::from_load(load, fallback.clone());
-                let promoted = is_image && matches!(next, Self::Ready(_));
+                let changed = !matches!(next, Self::Fetching { .. });
                 *slot = next;
-                promoted
+                changed
+            }
+            (slot @ Self::Failed, ResolutionEvent::Refetched(load @ super::FullLoad::Image(_))) => {
+                let next = Self::from_load(load, None);
+                let changed = !matches!(next, Self::Failed);
+                *slot = next;
+                changed
             }
             (slot @ Self::Decoding { .. }, ResolutionEvent::DecodeSettled) => {
                 let Self::Decoding { full, fallback } = slot else { return false };
                 if !full.is_ready() {
                     return false;
                 }
-                let next = if full.error().is_none() { full.clone() } else { fallback.clone() };
-                *slot = Self::Ready(next);
+                let next = if full.error().is_none() {
+                    Self::Ready(full.clone())
+                } else {
+                    fallback.clone().map_or(Self::Failed, Self::Ready)
+                };
+                *slot = next;
                 true
             }
             _ => false,
         }
     }
 
-    fn shown(&self) -> &Image {
+    fn shown(&self) -> Option<&Image> {
         match self {
-            Self::Fetching { fallback } | Self::Decoding { fallback, .. } => fallback,
-            Self::Ready(img) => img,
+            Self::Fetching { fallback } | Self::Decoding { fallback, .. } => fallback.as_ref(),
+            Self::Ready(img) => Some(img),
+            Self::Failed => None,
         }
     }
 }
@@ -196,7 +211,7 @@ pub fn opens<S: TimelineHost>(s: &S, thumb: El, held: El, strip: Strip, image: I
             Viewing {
                 id: id.clone(),
                 name: name.clone(),
-                resolution: Resolution::from_load(load, image.clone()),
+                resolution: Resolution::from_load(load, Some(image.clone())),
                 natural,
                 dragged: dragged.clone(),
                 strip: Some(gallery),
@@ -215,6 +230,66 @@ pub fn view_image<S: TimelineHost>(s: &mut S, key: &str, files: &[Attachment], i
     let Some(v) = viewing(s, gallery) else { return false };
     open(s, v, tx);
     true
+}
+
+fn markdown_viewing<S: TimelineHost>(
+    s: &S,
+    id: &str,
+    name: &str,
+    directory: Option<&str>,
+    src: &str,
+    fallback: Option<Image>,
+    strip: Option<GalleryStrip>,
+) -> Option<Viewing> {
+    let md = &s.media_store().markdown;
+    if !md.is_loadable(directory, src) {
+        return None;
+    }
+    let fallback = fallback.or_else(|| md.image(directory, src));
+    let load = md.open_full_load(directory, src);
+    let natural = md.natural_size(directory, src);
+    Some(Viewing {
+        id: id.to_owned(),
+        name: if name.is_empty() {
+            opencode_i18n::t!("ui.imagePreview.alt").to_owned()
+        } else {
+            name.to_owned()
+        },
+        resolution: Resolution::from_load(load, fallback),
+        natural,
+        dragged: Dragged::Markdown { directory: directory.map(str::to_owned), src: src.to_owned() },
+        strip,
+    })
+}
+
+pub(super) fn open_markdown_image<S: TimelineHost>(
+    s: &mut S,
+    id: &str,
+    name: &str,
+    directory: Option<&str>,
+    src: &str,
+    fallback: Option<Image>,
+    tx: &mut Tx,
+) -> bool {
+    let strip = reply_strip(s, id);
+    let Some(v) = markdown_viewing(s, id, name, directory, src, fallback, strip) else {
+        return false;
+    };
+    open(s, v, tx);
+    true
+}
+
+/// Opens the viewer on a reply's Markdown image independently of whether its inline thumbnail
+/// loaded or failed.
+pub fn view_markdown_image<S: TimelineHost>(
+    s: &mut S,
+    id: &str,
+    name: &str,
+    directory: Option<&str>,
+    src: &str,
+    tx: &mut Tx,
+) -> bool {
+    open_markdown_image(s, id, name, directory, src, None, tx)
 }
 
 /// Collects all previewable images (markdown images and tool-result galleries) in the agent reply
@@ -372,7 +447,8 @@ fn markdown_images(scope: &str, directory: Option<&str>, body: &str, out: &mut V
     }
 }
 
-/// The viewer on the strip's open image, when it's loaded.
+/// The viewer on the strip's open image; Markdown images open and fetch independently even if
+/// their inline thumbnail slot failed.
 fn viewing<S: TimelineHost>(s: &S, strip: GalleryStrip) -> Option<Viewing> {
     match strip.items.get(strip.at)?.clone() {
         GalleryItem::Attachment { id, file } => {
@@ -383,25 +459,14 @@ fn viewing<S: TimelineHost>(s: &S, strip: GalleryStrip) -> Option<Viewing> {
             Some(Viewing {
                 id,
                 name: file.name.clone(),
-                resolution: Resolution::from_load(load, fallback),
+                resolution: Resolution::from_load(load, Some(fallback)),
                 natural,
                 dragged: Dragged::File(file),
                 strip: Some(strip),
             })
         }
         GalleryItem::Markdown { id, name, directory, src } => {
-            let md = &s.media_store().markdown;
-            let fallback = md.image(directory.as_deref(), &src).filter(|img| img.error().is_none())?;
-            let load = md.full_load(directory.as_deref(), &src);
-            let natural = md.natural_size(directory.as_deref(), &src);
-            Some(Viewing {
-                id,
-                name,
-                resolution: Resolution::from_load(load, fallback),
-                natural,
-                dragged: Dragged::Markdown { directory, src },
-                strip: Some(strip),
-            })
+            markdown_viewing(s, &id, &name, directory.as_deref(), &src, None, Some(strip))
         }
     }
 }
@@ -449,8 +514,11 @@ pub fn shown(size: Option<[u32; 2]>, w: f32, h: f32) -> [f32; 4] {
 
 fn natural_of(v: &Viewing) -> Option<[u32; 2]> {
     match &v.resolution {
-        Resolution::Fetching { fallback } | Resolution::Decoding { fallback, .. } => v.natural.or_else(|| fallback.size()),
+        Resolution::Fetching { fallback } | Resolution::Decoding { fallback, .. } => {
+            v.natural.or_else(|| fallback.as_ref().and_then(Image::size))
+        }
         Resolution::Ready(img) => img.size().or(v.natural),
+        Resolution::Failed => v.natural,
     }
 }
 
@@ -459,7 +527,8 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     // Touch the tracked host store only when a clip changes, a full-res lightbox fetch/decode
     // transitions state, or a zoom glide is running.
     let clips = s.media_store().videos.poll(s.active_session_id(), tx);
-    if clips { let _ = s.media_store_mut(); }
+    let md_retries = s.media_store().markdown.poll_retries(now, tx);
+    if clips || md_retries { let _ = s.media_store_mut(); }
     let event = {
         let store = s.media_store();
         match store.viewing.as_ref().map(|v| (&v.resolution, &v.dragged)) {
@@ -467,13 +536,22 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                 let (load, nat) = match dragged {
                     Dragged::File(f) => (store.full_load(f), store.natural_size(f)),
                     Dragged::Markdown { directory, src } => (
-                        store.markdown.full_load(directory.as_deref(), src),
+                        store.markdown.poll_full_load(directory.as_deref(), src),
                         store.markdown.natural_size(directory.as_deref(), src),
                     ),
                 };
                 match load {
                     super::FullLoad::Fetching => None,
                     settled => Some((ResolutionEvent::Refetched(settled), nat)),
+                }
+            }
+            Some((Resolution::Failed, Dragged::Markdown { directory, src })) => {
+                match store.markdown.poll_full_load(directory.as_deref(), src) {
+                    load @ super::FullLoad::Image(_) => Some((
+                        ResolutionEvent::Refetched(load),
+                        store.markdown.natural_size(directory.as_deref(), src),
+                    )),
+                    super::FullLoad::Fetching | super::FullLoad::Unavailable => None,
                 }
             }
             Some((Resolution::Decoding { full, .. }, _)) if full.is_ready() => Some((ResolutionEvent::DecodeSettled, None)),
@@ -497,7 +575,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     if size_changed && !s.reduced_motion() {
         tx.animated();
     }
-    clips | promoted | (s.media_store().zoom.gliding() && s.media_store_mut().zoom.poll(now, tx))
+    clips | md_retries | promoted | (s.media_store().zoom.gliding() && s.media_store_mut().zoom.poll(now, tx))
 }
 
 fn close<S: TimelineHost>(s: &mut S, tx: &mut Tx) {
@@ -535,23 +613,50 @@ pub fn viewer<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     let window = cx.layout_size(rune_kit::image_zoom::KEY).or_else(|| cx.layout_size("zoomed")).or_else(|| cx.layout_size("window")).unwrap_or([1280.0, 820.0]);
     let fade = SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.12, 0.0));
     let scrim = el().key("image-viewer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(Transition::opacity().springs(fade));
-    let shown = v.resolution.shown();
-    let natural = natural_of(v).map_or([1.0, 1.0], |[w, h]| [w as f32, h as f32]);
+    let natural = natural_of(v).map_or([640.0, 400.0], |[w, h]| [w as f32, h as f32]);
     let store = s.media_store();
     let kit = crate::palette::kit(p);
     // `PreviewCore::build` sets `.instant_changes()` on `self.image` for zoom glides, which would
     // otherwise abort airborne matched flights on unprompted `poll` commits. Isolate `.matched` on
     // `image-viewer-picture` with `.animated_changes()` while not gliding.
     let arrive = Transition::scale(0.96).springs(fade);
-    let picture = el()
-        .key("image-viewer-picture")
-        .w_full()
-        .h_full()
-        .radius(kit.radius.md * store.zoom.view().scale)
-        .matched(v.id.clone())
-        .token_motion(flight(s))
-        .pixels_fit(shown.pixels(), SurfaceFit::Fill)
-        .transition(arrive);
+    let radius = kit.radius.md * store.zoom.view().scale;
+    let picture = match v.resolution.shown() {
+        Some(shown) => el()
+            .key("image-viewer-picture")
+            .w_full()
+            .h_full()
+            .radius(radius)
+            .matched(v.id.clone())
+            .token_motion(flight(s))
+            .pixels_fit(shown.pixels(), SurfaceFit::Fill)
+            .transition(arrive),
+        None => {
+            let mut card = el()
+                .key("image-viewer-placeholder")
+                .w_full()
+                .h_full()
+                .radius(radius)
+                .fill(p.layer2)
+                .box_shadow(Pal::ring_in(p.border))
+                .center()
+                .transition(arrive);
+            if matches!(v.resolution, Resolution::Failed) {
+                let err_label = opencode_i18n::t!(
+                    "ui.fileMedia.state.error",
+                    kind = opencode_i18n::t!("ui.fileMedia.kind.image"),
+                );
+                card = card.child(
+                    col()
+                        .gap(6.0)
+                        .items_center()
+                        .child(rune::icon(&super::OUTLINE_PHOTO, 20.0).color(p.icon_faint))
+                        .child(text(err_label).font(super::SMALL).color(p.muted)),
+                );
+            }
+            card
+        }
+    };
     let picture = if store.zoom.gliding() { picture } else { picture.animated_changes() };
     let image = super::menu::on_image::<S>(el(), v.dragged.clone(), None)
         .key("image-viewer")

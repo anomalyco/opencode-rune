@@ -10,7 +10,6 @@ pub mod menu;
 pub mod viewer;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,7 +19,6 @@ use rune::{Color, El, Image, ImageCache, SurfaceFit, TextStyle, Waker, col, el, 
 use opencode_kit::model::{Attachment, Message, Transcript};
 
 use crate::TimelineHost;
-use crate::focus::FocusExt;
 use crate::palette::Pal;
 
 use budget::{
@@ -36,12 +34,12 @@ use cache::{
     load_thumb, prune_orphan_inline, scaled_weight, slice_max_pt, target_px,
 };
 pub use drag::{Dragged, draggable};
-pub use viewer::{Strip, Viewing, opens, poll, shown, view_image, viewer};
+pub use viewer::{Strip, Viewing, opens, poll, shown, view_image, view_markdown_image, viewer};
 
 /// Newest message window checked by `transcript_ready` (matches `session_pages::LATEST`).
 pub const LATEST: usize = 12;
 
-const SMALL: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
+pub(super) const SMALL: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 
 /// `outline-photo` (`icons/catalog.ts`), shown inside a failed image tile
 /// (`packages/session-ui/src/tools/tool-result-images.tsx:86-93`, `message-content.tsx`).
@@ -609,69 +607,7 @@ pub fn md_media<S: TimelineHost>(s: &S) -> markdown::MdMedia {
     }
 }
 
-/// `md` showing its images and link favicons from `m`, an image opening the viewer on a press
-/// as Desktop's markdown images do (`image-preview.tsx`): a button named by its alt text that
-/// flies into the viewer and back. Unreadable local images keep their inline alt text without
-/// appending an error line below the reply (`markdown-image.ts:81-86`).
-pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: markdown::MdMedia) -> rune_kit::Markdown {
-    let pal = *p;
-    let (images, favicons) = (m.clone(), m.store.clone());
-    let seen = RefCell::new(HashMap::<String, usize>::new());
-    md.images(move |src| images.store.read_image(images.directory.as_deref(), src).ok().flatten())
-        .link_favicon(move |url| favicons.favicon(url))
-        .image_frame(move |img, f| {
-            let place = format!("{}:{}:{}", m.scope.as_deref().or(m.message.as_deref()).unwrap_or(""), f.src, f.alt);
-            let nth = {
-                let mut seen = seen.borrow_mut();
-                let n = seen.entry(place.clone()).or_insert(0);
-                *n += 1;
-                *n - 1
-            };
-            let id = format!("md-image:{place}:{nth}");
-            let dir = m.directory.as_deref().map(str::to_owned);
-            let src = f.src.to_owned();
-            let img = match m.store.natural_size(dir.as_deref(), &src) {
-                Some([natural_w, _]) if natural_w > 0 => img.max_w(natural_w as f32),
-                _ => img,
-            };
-            if m.viewing.as_deref() == Some(id.as_str()) {
-                return el().w_full().child(img.key(viewer::HELD).opacity(0.0));
-            }
-            let name = if f.alt.is_empty() { opencode_i18n::t!("ui.imagePreview.alt").to_owned() } else { f.alt.to_owned() };
-            let (fallback, retain) = (f.image.clone(), m.store.retain_pin(dir.as_deref(), &src));
-            let dragged = Dragged::Markdown { directory: dir.clone(), src: src.clone() };
-            let img = menu::on_image::<S>(draggable::<S>(img, dragged.clone()), dragged.clone(), m.message.as_deref());
-            el().w_full().child(
-                img.key("img")
-                    .matched(id.clone())
-                    .token_motion(m.flight)
-                    .role("button")
-                    .label(name.clone())
-                    .focusable(true)
-                    .focus_default(&pal)
-                    .cursor(rune::Cursor::ZoomIn)
-                    .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
-                        let _ = &retain;
-                        let strip = viewer::reply_strip(s, &id);
-                        let md = &s.media_store().markdown;
-                        let load = md.full_load(dir.as_deref(), &src);
-                        let natural = md.natural_size(dir.as_deref(), &src);
-                        viewer::open(
-                            s,
-                            Viewing {
-                                id: id.clone(),
-                                name: name.clone(),
-                                resolution: viewer::Resolution::from_load(load, fallback.clone()),
-                                natural,
-                                dragged: dragged.clone(),
-                                strip,
-                            },
-                            tx,
-                        );
-                    }),
-            )
-        })
-}
+pub use markdown::markdown_pictures;
 
 /// Whether `gallery` shows anything for `files`, without loading them.
 pub fn shows(files: &[Attachment]) -> bool {

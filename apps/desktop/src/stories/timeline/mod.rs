@@ -6,6 +6,7 @@ pub(crate) mod find;
 pub(crate) mod gallery;
 pub(crate) mod fold;
 pub(crate) mod history_prepend;
+pub(crate) mod markdown_image_retry;
 pub(crate) mod motion_audit;
 pub(crate) mod odometer;
 pub(crate) mod question;
