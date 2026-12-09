@@ -87,7 +87,8 @@ impl ParsedCache {
     }
 }
 
-fn rest_parsed_caches() {
+/// Clears and shrinks all live per-store parsed JSON caches on this UI thread.
+pub(crate) fn rest_parsed_caches() {
     PARSED_CACHES.with_borrow_mut(|list| {
         list.retain(|weak| {
             let Some(rc) = weak.upgrade() else { return false };

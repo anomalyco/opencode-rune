@@ -172,8 +172,10 @@ mod imp {
             }));
         };
         let mut guard = FinishOnDrop(Some(finish));
+        let embedded = matches!(origin, Origin::Embedded { .. });
         tasks::run(move || {
-            let compiled = origin.own_scripts(&folder, &entry).compile().ok();
+            let sources = origin.own_scripts(&folder, &entry);
+            let compiled = if embedded { sources.compile_lazy() } else { sources.compile() }.ok();
             if let Some(f) = guard.0.take() {
                 f(compiled);
             }

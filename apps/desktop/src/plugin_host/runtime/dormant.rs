@@ -408,7 +408,11 @@ pub fn wake_kind(app: &mut App, kind: &str, fns: &[&str]) -> bool {
 pub fn wake_settings(app: &mut App) -> bool {
     super::boot::doze_owed(app);
     let adopted = super::boot::adopt_later_kinds(app, &["Command", "Setting", "SettingsPage"]);
-    let woke = wake_owners(app, |c| !c.settings.is_empty() || !c.settings_pages.is_empty());
+    let woke = wake_owners(app, |c| {
+        !c.settings.is_empty()
+            || !c.settings_pages.is_empty()
+            || c.server_sources.iter().any(|s| super::dormant_sweep::source_active(&s.spec.id))
+    });
     let retried = retry_timed_out_settings(app);
     adopted || woke || retried
 }
