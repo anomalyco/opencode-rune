@@ -439,20 +439,19 @@ pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>,
     }
 }
 
+use crate::shell::tick_cadence::{VM_POLL_TABLE, next_vm_poll_state, step_vm_should_poll};
+
 /// Runs what is due in every plugin: finished work, timers, process output, server events,
 /// store and contract changes, saved files, and steps their servers' sign-ins. At rest it enters
-/// no VM.
-/// `fresh`: the app's state may have moved since the last poll (`App::poll_panels`); only then
-/// are the plugins' watched signals compared again.
+/// no VM; on quiet animation ticks idle VMs defer `script.poll` to the next full poll pass.
 pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> bool {
     let entry_epoch = epoch();
     let entry_store_gen = services::store::generation();
     servers::poll_actions(app, tx);
     let now = *app.clock;
+    let prev_clock = app.plugins.clock.get();
+    let quiet_tick = crate::tick::is_quiet_poll(app);
     mark(&app.plugins, now);
-    // Set and taken through a cell: a hover or visible-rows entry that asked for nothing writes
-    // no host state, so the regions showing plugin surfaces keep (the poll that carries out what
-    // it asked writes what that changes).
     let asked = app.plugins.asked.replace(false);
     let mut changed = false;
     let focused_pill = tx.focused().and_then(|k| k.strip_prefix("plugin-titlebar-"));
@@ -467,15 +466,15 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     );
     changed |= dormant_woke | poll_restarts(app, tx);
     if app.plugins.boot.later().is_empty() { dormant::save(app); }
-    changed |= crate::shell::perf::spans::record_opt(
-        perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_VM, Some("plugin:app_half"),
-        || app_half::poll(app, now, tx),
-    );
+    if now.to_bits() != prev_clock.to_bits() {
+        changed |= crate::shell::perf::spans::record_opt(
+            perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_VM, Some("plugin:app_half"),
+            || app_half::poll(app, now, tx),
+        );
+    }
     #[cfg(feature = "alloc-sites")]
     super::memory::publish_vms(app);
     project_request::poll(app, tx);
-    // In non-realtime headless `--snap` runs only, settle pending async SVG decodes with a
-    // bounded barrier before polling (without holding the image-store borrow across yields).
     #[cfg(not(target_arch = "wasm32"))]
     if crate::headless() && !crate::realtime() {
         let pending = app.plugins.shared.images.borrow().pending_decodes();
@@ -486,49 +485,38 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
             }
         }
     }
-    // Images, videos, and audio clips that landed or settled: dependent surfaces read them again.
     let changed_before_images = changed;
     let (img_changed, media_changed, post_img_changed, audio_levels, video_changes, embed_messages) =
         crate::shell::perf::spans::record_opt(
             perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.media"),
             || {
                 let img_c = app.plugins.shared.images.borrow_mut().poll();
-                let media_c = app.plugins.shared.videos.borrow_mut().poll()
-                    | app.plugins.shared.audio.borrow_mut().poll();
-                let audio_lv = app.plugins.shared.audio.borrow_mut().take_level_updates();
-                let video_c = app.plugins.shared.videos.borrow_mut().take_changed();
-                let mut post_c = crate::plugin_host::ui::tooltip::poll(app, tx);
-                post_c |= crate::plugin_host::native::embeds::poll(app, tx);
+                let (vid_c, video_c) = { let mut v = app.plugins.shared.videos.borrow_mut(); (v.poll(), v.take_changed()) };
+                let (aud_c, audio_lv) = { let mut a = app.plugins.shared.audio.borrow_mut(); (a.poll(), a.take_level_updates()) };
+                let mut post_c = crate::plugin_host::ui::tooltip::poll(app, tx)
+                    | crate::plugin_host::native::embeds::poll(app, tx)
+                    | crate::plugin_host::services::timeline::poll(app, tx)
+                    | crate::plugin_host::services::composer_state::poll_route(app);
                 let embed_m = crate::plugin_host::native::embeds::take_messages(app);
-                post_c |= crate::plugin_host::services::timeline::poll(app, tx);
-                post_c |= crate::plugin_host::services::composer_state::poll_route(app);
-                // A flyout row's aim came due: the row under the resting pointer takes over.
                 if let Overlay::Popover { flyout, .. } = &app.plugins.overlay
-                    && let Some((attempt, due)) = flyout.due()
-                    && now + 1e-9 >= due
+                    && let Some((attempt, due)) = flyout.due() && now + 1e-9 >= due
                 {
                     requests::step_flyout(app, None, FlyoutEvent::AimDue { attempt }, tx);
                     post_c = true;
                 }
-                let saves = app.plugins.watcher.as_ref().map(hot::Watcher::take).unwrap_or_default();
-                for (i, event) in saves {
-                    let hot = std::mem::replace(&mut app.plugins.list[i].hot, Hot::Idle);
-                    let (hot, effects) = hot.step(event);
+                for (i, event) in app.plugins.watcher.as_ref().map(hot::Watcher::take).unwrap_or_default() {
+                    let (hot, effects) = std::mem::replace(&mut app.plugins.list[i].hot, Hot::Idle).step(event);
                     app.plugins.list[i].hot = hot;
                     for effect in effects {
                         match effect {
-                            HotEffect::Prewarm => {
-                                if let Some(script) = app.plugins.list[i].script() {
-                                    cx::enter(app, || script.prewarm());
-                                }
-                            }
+                            HotEffect::Prewarm => if let Some(s) = app.plugins.list[i].script() { cx::enter(app, || s.prewarm()); },
                             HotEffect::Swap(prepared) => reload(app, i, Some(*prepared)),
                             HotEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, LogLevel::Error, &e),
                         }
                         post_c = true;
                     }
                 }
-                (img_c, media_c, post_c, audio_lv, video_c, embed_m)
+                (img_c, vid_c | aud_c, post_c, audio_lv, video_c, embed_m)
             },
         );
     changed |= img_changed | media_changed | post_img_changed;
@@ -536,14 +524,11 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     let bounded = !crate::headless() || crate::harness_writes();
     let events = {
         let mut q = app.plugins.events.borrow_mut();
-        if bounded && q.len() > MAX_DRAIN_PER_POLL {
-            tx.wake_after(std::time::Duration::ZERO);
-            q.drain(..MAX_DRAIN_PER_POLL).collect()
-        } else {
-            std::mem::take(&mut *q)
-        }
+        if bounded && q.len() > MAX_DRAIN_PER_POLL { tx.wake_after(std::time::Duration::ZERO); q.drain(..MAX_DRAIN_PER_POLL).collect() }
+        else { std::mem::take(&mut *q) }
     };
-    let active_srv = (!events.is_empty() || !app.plugins.dormant.catch_up.is_empty())
+    let has_any_catch_up = !app.plugins.dormant.catch_up.is_empty();
+    let active_srv = (!events.is_empty() || has_any_catch_up)
         .then(|| services::session::server_id(crate::servers::runtime::active(app)));
     let proc_limit = bounded.then_some(MAX_DRAIN_PER_POLL);
     let pre_loop_dirty = changed_before_images || post_img_changed;
@@ -551,27 +536,28 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     let loop_entry_store_gen = services::store::generation();
     let cur_closed_seq = services::app_meta::host_window_closed_seq();
     let cur_removed_seq = services::app_meta::workspace_removed_seq();
+    let has_watcher = app.plugins.watcher.is_some();
     for i in 0..app.plugins.list.len() {
-        let p = &app.plugins.list[i];
-        let Some(vm) = p.script().and_then(Script::vm_id) else { continue };
-        let half = p.half.clone();
-        let before = half.epoch.get();
-        let label = perf_spans.as_ref().map(|_| crate::shell::perf::spans::bundled_plugin_label(p.tier, &p.manifest.id));
-        let broadcast_pending = half.host_window_closed_seq.get() != cur_closed_seq
-            || half.workspace_removed_seq.get() != cur_removed_seq;
-        let run_watches = !half.signals.borrow().is_empty()
-            && (fresh || (transcript_fresh && half.watches_transcript()) || pre_loop_dirty || epoch() != loop_entry_epoch || services::store::generation() != entry_store_gen || broadcast_pending);
-        let has_catch_up = app.plugins.dormant.catch_up.contains_key(&*half.id);
-        let has_work = run_watches
-            || half.procs.has_pending()
-            || half.watchers.has_pending()
-            || half.sockets.has_pending()
-            || has_catch_up
-            || (!events.is_empty() && !half.events.borrow().is_empty())
-            || video_changes.iter().any(|(id, _)| *id == *half.id)
-            || audio_levels.iter().any(|lv| lv.plugin == *half.id && lv.vm == Some(vm))
-            || embed_messages.iter().any(|(id, mvm, _, _)| *id == half.id && *mvm == Some(vm));
+        let (vm, before, label, broadcast_pending, run_watches, has_catch_up, has_work) = {
+            let p = &app.plugins.list[i];
+            let Some(vm) = p.script().and_then(Script::vm_id) else { continue };
+            let half = &p.half;
+            let label = perf_spans.as_ref().map(|_| crate::shell::perf::spans::bundled_plugin_label(p.tier, &p.manifest.id));
+            let broadcast_pending = half.host_window_closed_seq.get() != cur_closed_seq
+                || half.workspace_removed_seq.get() != cur_removed_seq;
+            let run_watches = !half.signals.borrow().is_empty()
+                && (fresh || (transcript_fresh && half.watches_transcript()) || pre_loop_dirty || epoch() != loop_entry_epoch || services::store::generation() != entry_store_gen || broadcast_pending);
+            let has_catch_up = has_any_catch_up && app.plugins.dormant.catch_up.contains_key(&*half.id);
+            let has_work = run_watches || half.procs.has_pending() || half.watchers.has_pending()
+                || half.sockets.has_pending() || has_catch_up
+                || (!events.is_empty() && !half.events.borrow().is_empty())
+                || video_changes.iter().any(|(id, _)| *id == *half.id)
+                || audio_levels.iter().any(|lv| lv.plugin == *half.id && lv.vm == Some(vm))
+                || embed_messages.iter().any(|(id, mvm, _, _)| *id == half.id && *mvm == Some(vm));
+            (vm, half.epoch.get(), label, broadcast_pending, run_watches, has_catch_up, has_work)
+        };
         let mut ran = if has_work {
+            let half = app.plugins.list[i].half.clone();
             crate::shell::perf::spans::record_opt(perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_EVENTS, label, || {
                 let mut ran = false;
                 let (proc_events, proc_more) = services::process::drain_bounded(&half, vm, proc_limit);
@@ -582,7 +568,6 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
                 for (signal, payload) in ws_events { ran |= fire_ws(app, i, signal, payload); }
                 if proc_more { tx.wake_after(std::time::Duration::ZERO); }
                 if (watch_more || ws_more) && let Some(w) = &app.plugins.waker { w(); }
-                // Taken only when there is some: a write to the host rebuilds every region showing it.
                 let caught = if has_catch_up { app.plugins.dormant.catch_up.remove(&*half.id).unwrap_or_default() } else { Vec::new() };
                 if !half.events.borrow().is_empty() && (!caught.is_empty() || !events.is_empty()) {
                     for (srv, ty, data) in caught.iter().chain(&events) {
@@ -620,18 +605,38 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
         } else {
             false
         };
-        // Always advance watermarks even for unsubscribed plugins so broadcast_pending never spins.
         if broadcast_pending {
+            let half = &app.plugins.list[i].half;
             half.host_window_closed_seq.set(cur_closed_seq);
             half.workspace_removed_seq.set(cur_removed_seq);
         }
-        let p = &app.plugins.list[i];
-        let Some(script) = p.script() else { continue };
-        ran |= crate::shell::perf::spans::record_opt(
-            perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_VM, label,
-            || cx::enter(app, || script.poll(now, tx)),
-        );
+        let (in_flight, sig) = {
+            let p = &app.plugins.list[i];
+            let Some(s) = p.script() else { continue };
+            let m = s.metrics();
+            let infl = p.half.in_flight_async.borrow().get(&vm)
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire) > 0);
+            (infl, (m.vm_calls, m.renders, s.version()))
+        };
+        let prev_vm = app.kernel.slots.get_or_default_untracked(&VM_POLL_TABLE).0.borrow().get(&vm).copied();
+        let busy = has_work || ran || asked || in_flight || has_watcher;
+        if step_vm_should_poll(prev_vm, quiet_tick, busy, sig) {
+            let Some(script) = app.plugins.list[i].script() else { continue };
+            let polled = crate::shell::perf::spans::record_opt(
+                perf_spans.as_ref(), crate::shell::perf::spans::POLL_PLUGINS_VM, label,
+                || cx::enter(app, || script.poll(now, tx)),
+            );
+            ran |= polled;
+            let after_sig = app.plugins.list[i].script().map_or(sig, |s| { let m = s.metrics(); (m.vm_calls, m.renders, s.version()) });
+            app.kernel.slots.get_or_default_untracked(&VM_POLL_TABLE).0.borrow_mut()
+                .insert(vm, next_vm_poll_state(prev_vm, now, busy || polled || after_sig != sig, after_sig));
+        }
+        let half = &app.plugins.list[i].half;
         changed |= half.epoch.get() != before || (!half.owns_redraw && ran);
+    }
+    if !quiet_tick && app.kernel.slots.get_or_default_untracked(&VM_POLL_TABLE).0.borrow().len() > app.plugins.list.len().saturating_add(8) {
+        let live: Vec<u64> = app.plugins.list.iter().filter_map(|p| p.script().and_then(Script::vm_id)).collect();
+        app.kernel.slots.get_or_default_untracked(&VM_POLL_TABLE).0.borrow_mut().retain(|k, _| live.contains(k));
     }
     if services::store::generation() != loop_entry_store_gen {
         tx.wake_after(std::time::Duration::ZERO);

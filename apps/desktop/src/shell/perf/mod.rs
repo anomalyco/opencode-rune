@@ -73,11 +73,9 @@ enum CacheBaseline {
 
 /// Deferred `tx.cancel_wake(PERF_WAKE_KEY)` for lifecycle hooks without `&mut Tx`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum WakeSlot {
-    #[default]
-    Synced,
-    CancelPending,
-}
+enum WakeSlot { #[default] Synced, CancelPending }
+
+use crate::shell::tick_cadence::{PERF_INGEST_COOLDOWN as INGEST_COOLDOWN, PerfIngestGate as IngestGate};
 
 /// Per-window slot holding this window's isolated native performance monitor state.
 pub static PERF: Slot<WindowPerf> = Slot::new();
@@ -232,6 +230,7 @@ pub struct WindowPerf {
     needs_root_rebuild: Cell<bool>,
     /// Live host sub-spans sampled once per `pub_rev` for `RightFull` (zero per-frame busting).
     cached_spans: RefCell<panel::SpanCache>,
+    ingest_gate: Cell<IngestGate>,
     budget_ms: f32,
 }
 
@@ -256,6 +255,7 @@ impl Default for WindowPerf {
             right_region: RetainedRegion::default(),
             needs_root_rebuild: Cell::new(false),
             cached_spans: RefCell::new(panel::SpanCache::default()),
+            ingest_gate: Cell::new(IngestGate::Due),
             budget_ms,
         }
     }
@@ -315,6 +315,7 @@ impl WindowPerf {
         self.state.observer().set_waker(waker);
         self.state.set_export_recording(true);
         self.cache_baseline = CacheBaseline::Synced { hits, renders };
+        self.ingest_gate.set(IngestGate::Due);
         process::ingest_outside_lock();
         let outcome = process::with_feed(|shared| {
             let out = self.state.show(&mut shared.feed, now, clock);
@@ -353,6 +354,7 @@ impl WindowPerf {
             self.frozen_allocator = None;
         }
         self.cache_baseline = CacheBaseline::Unset;
+        self.ingest_gate.set(IngestGate::Due);
         let _ = self.apply_outcome(outcome, tx);
         self.cancel_wake_now(Some(tx));
     }
@@ -426,14 +428,11 @@ pub fn active_span_handle(app: &App) -> Option<HostSpanHandle> {
 /// Returns the edge currently displaying the native panel, or `None` while closed / on a fixture stage.
 #[inline]
 pub fn active_edge(app: &App) -> Option<SlotEdge> {
-    if app.fixture_run.stage.is_some() {
-        return None;
-    }
+    if app.fixture_run.stage.is_some() { return None; }
     let slot = app.kernel.slots.try_untracked(&PERF)?;
-    if !slot.state.is_visible() {
-        return None;
-    }
-    Some(if slot.state.layout().is_bottom() { SlotEdge::Bottom } else { SlotEdge::Right })
+    slot.state.is_visible().then(|| {
+        if slot.state.layout().is_bottom() { SlotEdge::Bottom } else { SlotEdge::Right }
+    })
 }
 
 /// Returns the native panel's mounted [`RetainedRegion`] for `edge` when an isolated
@@ -441,13 +440,8 @@ pub fn active_edge(app: &App) -> Option<SlotEdge> {
 /// was pushed or the region is not yet mounted).
 pub(crate) fn try_mounted_region(app: &App, edge: SlotEdge) -> Option<&RetainedRegion> {
     let slot = app.kernel.slots.try_untracked(&PERF)?;
-    if slot.needs_root_rebuild.replace(false) {
-        return None;
-    }
-    let region = match edge {
-        SlotEdge::Bottom => &slot.bottom_region,
-        SlotEdge::Right => &slot.right_region,
-    };
+    if slot.needs_root_rebuild.replace(false) { return None; }
+    let region = match edge { SlotEdge::Bottom => &slot.bottom_region, SlotEdge::Right => &slot.right_region };
     region.is_mounted().then_some(region)
 }
 
@@ -461,25 +455,17 @@ fn hide_panel(app: &mut App, tx: &mut Tx) {
     let needs_hide = app.kernel.slots.try_untracked(&PERF).is_some_and(|s| {
         s.mode != PanelMode::Seeded && (s.mode != PanelMode::Closed || s.state.is_visible())
     });
-    if !needs_hide {
-        return;
-    }
+    if !needs_hide { return; }
     let (now, clock) = (rune::time::now(), *app.clock);
-    if let Some(slot) = app.kernel.slots.try_get_mut(&PERF) {
-        slot.hide_capture(now, clock, tx);
-    }
+    if let Some(slot) = app.kernel.slots.try_get_mut(&PERF) { slot.hide_capture(now, clock, tx); }
     tx.instant();
 }
 
 /// Built-in `perf.toggle` (`Ctrl/Cmd+Shift+F3`) command handler. Isolated to `app`'s window.
 pub fn toggle(app: &mut App, tx: &mut Tx) {
-    let mode = app.kernel.slots.try_untracked(&PERF).map_or(PanelMode::Closed, |s| s.mode);
-    match mode {
+    match app.kernel.slots.try_untracked(&PERF).map_or(PanelMode::Closed, |s| s.mode) {
         PanelMode::Seeded => return,
-        PanelMode::Open => {
-            hide_panel(app, tx);
-            return;
-        }
+        PanelMode::Open => { hide_panel(app, tx); return; }
         PanelMode::Closed => {}
     }
     let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
@@ -502,23 +488,13 @@ pub fn toggle(app: &mut App, tx: &mut Tx) {
 pub fn on_visibility(app: &mut App, shown: bool, tx: &mut Tx) {
     let on_fixture = app.fixture_run.stage.is_some();
     let action_needed = app.kernel.slots.try_untracked(&PERF).is_some_and(|slot| {
-        if slot.mode == PanelMode::Seeded {
-            return false;
-        }
-        if !shown {
-            slot.state.is_visible()
-        } else {
-            slot.mode == PanelMode::Open && !on_fixture && !slot.state.is_visible()
-        }
+        slot.mode != PanelMode::Seeded
+            && if !shown { slot.state.is_visible() } else { slot.mode == PanelMode::Open && !on_fixture && !slot.state.is_visible() }
     });
-    if !action_needed {
-        return;
-    }
+    if !action_needed { return; }
     let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
     let (hits, renders) = (app.plugins.hits.get(), app.plugins.renders.get());
-    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
-        return;
-    };
+    let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else { return };
     if !shown {
         slot.pause_capture(now, clock, tx);
     } else {
@@ -530,17 +506,10 @@ pub fn on_visibility(app: &mut App, shown: bool, tx: &mut Tx) {
 /// Immediately closes the monitor, releases any `SamplingLease`, drops the export frame ring and
 /// idle span scratch, and disables `FrameGate` on window teardown. Zero `Tracked` touches if idle.
 pub fn on_close(app: &mut App) {
-    let skip = app
-        .kernel
-        .slots
-        .try_untracked(&PERF)
-        .is_none_or(|s| s.mode == PanelMode::Seeded || s.is_idle_closed());
-    if skip {
+    if app.kernel.slots.try_untracked(&PERF).is_none_or(|s| s.mode == PanelMode::Seeded || s.is_idle_closed()) {
         return;
     }
-    if let Some(slot) = app.kernel.slots.try_get_mut(&PERF) {
-        slot.close_capture(None);
-    }
+    if let Some(slot) = app.kernel.slots.try_get_mut(&PERF) { slot.close_capture(None); }
 }
 
 /// Forwards real lifecycle rest (`App::on_rest`) and brackets an asynchronous post-rest OS memory
@@ -561,6 +530,7 @@ pub fn on_rest(app: &mut App) {
     };
     let has_lease = slot.state.has_active_lease();
     slot.state.on_rest(now, None);
+    slot.ingest_gate.set(IngestGate::Due);
     slot.wake_slot.set(WakeSlot::CancelPending);
     process::note_rest(has_lease, now);
 }
@@ -579,9 +549,8 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
         slot.state.observer().set_waker(waker);
     }
     let was_frozen = slot.state.is_frozen();
-    if visible {
-        process::ingest_outside_lock();
-    }
+    slot.ingest_gate.set(IngestGate::Due);
+    if visible { process::ingest_outside_lock(); }
     let outcome = process::with_feed(|shared| {
         if visible && !was_frozen && matches!(control, Control::Freeze) {
             slot.frozen_allocator = shared.latest_allocator_for_history();
@@ -657,8 +626,19 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         return toast_changed;
     }
 
-    let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
+    let clock = *app.clock;
     let (hits, renders) = (app.plugins.hits.get(), app.plugins.renders.get());
+    if displayed && state_visible && !app_changed
+        && let Some(slot) = app.kernel.slots.try_untracked(&PERF)
+        && let IngestGate::Settled { last_clock_bits, last_drawn_seq, .. } = slot.ingest_gate.get()
+        && clock.to_bits() == last_clock_bits
+        && slot.drawn_seq.get() == last_drawn_seq
+        && (slot.state.is_frozen() || slot.cache_baseline == CacheBaseline::Synced { hits, renders })
+    {
+        return toast_changed;
+    }
+    let now = rune::time::now();
+    let waker = (displayed && !state_visible).then(|| (*app.waker).clone()).flatten();
     let slot = app.kernel.slots.get_or_default(&PERF);
     if !displayed {
         slot.pause_capture(now, clock, tx);
@@ -668,20 +648,23 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         return slot.open_capture(waker, now, clock, hits, renders, tx) || toast_changed;
     }
 
-    process::ingest_outside_lock();
+    let next_ingest_at = match slot.ingest_gate.get() {
+        IngestGate::Settled { next_ingest_at, .. } if slot.state.is_frozen() || now < next_ingest_at => next_ingest_at,
+        _ => {
+            if !slot.state.is_frozen() { process::ingest_outside_lock(); }
+            now + INGEST_COOLDOWN
+        }
+    };
     if !slot.state.is_frozen() {
         match slot.cache_baseline {
             CacheBaseline::Unset => slot.cache_baseline = CacheBaseline::Synced { hits, renders },
             CacheBaseline::Synced { hits: prev_h, renders: prev_r } => {
                 let (dh, dr) = (hits.saturating_sub(prev_h), renders.saturating_sub(prev_r));
                 slot.cache_baseline = CacheBaseline::Synced { hits, renders };
-                if dh > 0 || dr > 0 {
-                    slot.state.record_cache(0, CacheCounts::new(dh, dr));
-                }
+                if dh > 0 || dr > 0 { slot.state.record_cache(0, CacheCounts::new(dh, dr)); }
             }
         }
     }
-
     let outcome = process::with_feed(|shared| {
         if slot.state.is_frozen() && slot.frozen_allocator.is_none() {
             slot.frozen_allocator = shared.latest_allocator_for_history();
@@ -692,6 +675,9 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         }
         shared.sync_lease_state();
         out
+    });
+    slot.ingest_gate.set(IngestGate::Settled {
+        last_clock_bits: clock.to_bits(), last_drawn_seq: slot.drawn_seq.get(), next_ingest_at,
     });
     let changed = slot.apply_outcome(outcome, tx);
     slot.sync_plugin_live(changed);

@@ -246,3 +246,44 @@ pub(crate) fn menu(app: &mut App, href: &str, press: PointerPress, tx: &mut Tx) 
     });
     true
 }
+
+/// Lightweight untracked structural stamp covering every host input read by `poll_files`
+/// visibility checks (`active_session_id`, `side_open`, `active_file_tab`,
+/// `files_tree_shown_session`, `visible_file_tabs`, `live_server`, `session_directory`).
+pub(crate) fn visibility_stamp(app: &App) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use rune::Tracked;
+
+    let slots = &app.kernel.slots;
+    let side_ver = slots.try_tracked(&crate::panels::SIDE).map_or((0, 0), |t| (Tracked::id(t), Tracked::version(t)));
+    let files_ver = slots.try_tracked(&super::FILES).map_or((0, 0), |t| (Tracked::id(t), Tracked::version(t)));
+    let sess_ver = crate::session_cost::sessions_structural_version(app);
+    let mut h = DefaultHasher::new();
+    [
+        (Tracked::id(&app.route), Tracked::version(&app.route)),
+        (Tracked::id(&app.tabs), Tracked::version(&app.tabs)),
+        side_ver,
+        files_ver,
+        (Tracked::id(&app.workspace_panes.panel_sidebar), Tracked::version(&app.workspace_panes.panel_sidebar)),
+        (Tracked::id(&app.layout), Tracked::version(&app.layout)),
+        (Tracked::id(&app.plugins), Tracked::version(&app.plugins)),
+        (crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()),
+        (Tracked::id(&app.source), Tracked::version(&app.source)),
+        sess_ver,
+        (Tracked::id(&app.settings), Tracked::version(&app.settings)),
+    ]
+        .hash(&mut h);
+    (
+        app.checkout.version(),
+        app.narrow(),
+        app.narrow_view(),
+        app.fixture_run.stage.is_some(),
+        !app.fixture_run.fixture.is_null(),
+        app.plugins.panel_width.get().to_bits(),
+        app.plugins.last_sidebar_panel_w.get().to_bits(),
+        slots.try_untracked(&crate::panels::SIDE).map_or(0, |s| s.laid_w.get().to_bits()),
+    )
+        .hash(&mut h);
+    Some(h.finish())
+}
