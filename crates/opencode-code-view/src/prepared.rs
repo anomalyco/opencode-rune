@@ -104,7 +104,9 @@ fn next_line_id_base(count: u32) -> u32 {
 
 /// Fresh monotonic identities for `count` logical lines.
 pub fn fresh_line_ids(count: usize) -> Arc<[u32]> {
-    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    // Reserve `0` as the missing-line sentinel, so a document holds at most `u32::MAX - 1` lines.
+    debug_assert!(count < u32::MAX as usize, "line count exceeds u32 line-id space");
+    let count = u32::try_from(count).unwrap_or(u32::MAX - 1).min(u32::MAX - 1);
     if count == 0 {
         return Arc::from([]);
     }
@@ -300,6 +302,7 @@ fn reuse_line_ids(
         suffix += 1;
     }
     let mid = new_rows - prefix - suffix;
+    debug_assert!(mid < u32::MAX, "inserted line count exceeds u32 line-id space");
     let fresh_base = if mid > 0 { next_line_id_base(mid) } else { 0 };
     let mut out = Vec::with_capacity(new_rows as usize);
     out.extend_from_slice(&prior.line_ids[..prefix as usize]);

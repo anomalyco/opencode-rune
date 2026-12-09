@@ -463,20 +463,24 @@ impl SourceLines {
 
     /// `new` for text read on a worker, kept rather than copied.
     pub fn from_string(mut src: String) -> Self {
+        debug_assert!(src.len() <= u32::MAX as usize, "SourceLines text exceeds u32 byte index");
         shrink_string_slack(&mut src, 1024);
         let mut starts = Vec::new();
         let mut max_cols = 0u32;
         let mut start = 0usize;
         for (i, _) in src.match_indices('\n') {
+            let Ok(start_u32) = u32::try_from(start) else { break };
             let end = if src[..i].ends_with('\r') { i - 1 } else { i };
             max_cols = max_cols.max(visual_columns(&src[start..end]));
-            starts.push(start as u32);
+            starts.push(start_u32);
             start = i + 1;
         }
-        if start < src.len() {
+        if start < src.len()
+            && let Ok(start_u32) = u32::try_from(start)
+        {
             let end = if src.ends_with('\r') { src.len() - 1 } else { src.len() };
             max_cols = max_cols.max(visual_columns(&src[start..end]));
-            starts.push(start as u32);
+            starts.push(start_u32);
         }
         Self {
             text: std::sync::Arc::new(src),
