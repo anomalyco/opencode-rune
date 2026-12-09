@@ -8,8 +8,8 @@ use rune_kit::diff::Side;
 use super::state::{DiffDocState, hunk_end, hunk_first};
 use crate::highlight::{
     ChunkQuery, RefreshOutcome, SessionKey, has_any_diff_job, has_job_for, next_content_id,
-    prewarm_diff_chunk, remove_diff_doc, request_settle, settled_epoch, try_refresh_chunk,
-    ui_chunk, worker_available,
+    prewarm_diff_chunk, queue_has_capacity, remove_diff_doc, request_recovery, request_settle,
+    settled_epoch, try_refresh_chunk, ui_chunk, worker_available,
 };
 use crate::{CHUNK_LINES, HighlightChunk, lang_for_path};
 
@@ -255,7 +255,9 @@ impl DiffDocState {
         let doc_id = self.syntax_doc.id();
         let content_id = self.content_id;
         let epoch = settled_epoch();
-        if epoch == self.last_hl_epoch.get() && has_any_diff_job(doc_id, content_id) {
+        if epoch == self.last_hl_epoch.get()
+            && (has_any_diff_job(doc_id, content_id) || !queue_has_capacity())
+        {
             return false;
         }
         let pending_keys: Vec<(u32, Side, u32)> = self
@@ -293,7 +295,8 @@ impl DiffDocState {
                 let last_n = (c + 1) * CHUNK_LINES;
                 let skey = SessionKey::Diff { doc: doc_id, file: f, side };
                 let job_live = has_job_for(skey, content_id);
-                match try_refresh_chunk(skey, lang, content_id, base, first_n, last_n) {
+                let prev = cache.get(&key).map(Arc::as_ref);
+                match try_refresh_chunk(skey, lang, content_id, base, first_n, last_n, prev) {
                     RefreshOutcome::Chunk(fresh) => {
                         let next_pending = fresh.is_pending();
                         if next_pending && !job_live {
@@ -302,11 +305,13 @@ impl DiffDocState {
                                     cache.insert(key, fresh);
                                     changed = true;
                                 }
-                                let capped = last_n.min(end);
-                                if let Some(slot) = re_enqueue.iter_mut().find(|r| r.0 == fi && r.1 == side) {
-                                    slot.5 = slot.5.max(capped);
-                                } else {
-                                    re_enqueue.push((fi, side, lang, base, end, capped));
+                                if queue_has_capacity() {
+                                    let capped = last_n.min(end);
+                                    if let Some(slot) = re_enqueue.iter_mut().find(|r| r.0 == fi && r.1 == side) {
+                                        slot.5 = slot.5.max(capped);
+                                    } else {
+                                        re_enqueue.push((fi, side, lang, base, end, capped));
+                                    }
                                 }
                                 still_pending = true;
                             } else {
@@ -328,12 +333,16 @@ impl DiffDocState {
                         still_pending = true;
                     }
                     RefreshOutcome::Evicted => {
-                        if self.is_chunk_near_viewport(f, c) && worker_available() {
-                            let capped = last_n.min(end);
-                            if let Some(slot) = re_enqueue.iter_mut().find(|r| r.0 == fi && r.1 == side) {
-                                slot.5 = slot.5.max(capped);
-                            } else {
-                                re_enqueue.push((fi, side, lang, base, end, capped));
+                        if job_live {
+                            still_pending = true;
+                        } else if self.is_chunk_near_viewport(f, c) && worker_available() {
+                            if queue_has_capacity() {
+                                let capped = last_n.min(end);
+                                if let Some(slot) = re_enqueue.iter_mut().find(|r| r.0 == fi && r.1 == side) {
+                                    slot.5 = slot.5.max(capped);
+                                } else {
+                                    re_enqueue.push((fi, side, lang, base, end, capped));
+                                }
                             }
                             still_pending = true;
                         } else {
@@ -347,8 +356,11 @@ impl DiffDocState {
             self.last_hl_epoch.set(epoch);
         }
         for (fi, side, lang, base, end, capped) in re_enqueue {
+            if !queue_has_capacity() {
+                break;
+            }
             let src = self.build_side_source(fi, side, base, end);
-            request_settle(
+            request_recovery(
                 SessionKey::Diff { doc: doc_id, file: fi as u32, side },
                 lang,
                 content_id,

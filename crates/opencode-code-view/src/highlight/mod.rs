@@ -29,10 +29,12 @@ pub use queue::register_syntax_waker;
 #[cfg(target_arch = "wasm32")]
 pub use worker::step_wasm_slice;
 pub(crate) use pool::{remove_diff_doc, remove_file_doc, remove_if_content};
-pub(crate) use queue::{has_any_diff_job, has_job_for, settled_epoch, worker_available};
+pub(crate) use queue::{
+    has_any_diff_job, has_job_for, queue_has_capacity, settled_epoch, worker_available,
+};
 pub(crate) use worker::{
     ChunkQuery, FilePrewarm, RefreshOutcome, prewarm_diff_chunk, prewarm_file_chunks,
-    request_settle, try_refresh_chunk, ui_chunk,
+    request_recovery, request_settle, try_refresh_chunk, ui_chunk,
 };
 
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
@@ -198,6 +200,19 @@ impl HighlightChunk {
         first: u32,
         last: u32,
     ) -> Arc<Self> {
+        Self::from_session_with_fallback(session, base_line, first, last, None)
+    }
+
+    /// Like [`Self::from_session_offset`], preserving colored spans from `fallback` on lines that
+    /// are still [`LineStatus::Pending`] with empty freshly-decoded tokens (preventing plain-text
+    /// flashes across `attach_file_text` and partial worker progress on deep hunks).
+    pub(crate) fn from_session_with_fallback(
+        session: &mut SyntaxSession,
+        base_line: u32,
+        first: u32,
+        last: u32,
+        fallback: Option<&Self>,
+    ) -> Arc<Self> {
         if last < first {
             return Self::empty(0, false);
         }
@@ -207,18 +222,27 @@ impl HighlightChunk {
         let mut line_hashes = Vec::with_capacity(count);
         let mut scratch = Vec::new();
         let mut pending = false;
-        for m in first..=last {
+        for (offset, m) in (first..=last).enumerate() {
             starts.push(u32::try_from(hl.len()).unwrap_or(u32::MAX));
             scratch.clear();
+            let mut use_fallback = false;
             if let Some(rel) = m.checked_sub(base_line)
                 && let Some(status) = session.line_highlights_into(rel as usize, &mut scratch)
+                && status == LineStatus::Pending
             {
-                if status == LineStatus::Pending {
-                    pending = true;
+                pending = true;
+                use_fallback = scratch.is_empty();
+            }
+            if use_fallback && let Some(prev) = fallback {
+                let prev_runs = prev.line_slice(offset);
+                if !prev_runs.is_empty() {
+                    hl.extend_from_slice(prev_runs);
+                    line_hashes.push(prev.line_hash(offset));
+                    continue;
                 }
-                if !scratch.is_empty() {
-                    hl.extend_from_slice(&scratch);
-                }
+            }
+            if !scratch.is_empty() {
+                hl.extend_from_slice(&scratch);
             }
             line_hashes.push(hash_line_runs(&scratch));
         }
@@ -229,6 +253,13 @@ impl HighlightChunk {
             line_hashes: line_hashes.into_boxed_slice(),
             pending,
         })
+    }
+
+    fn line_slice(&self, offset: usize) -> &[Highlight] {
+        let (Some(&a), Some(&b)) = (self.starts.get(offset), self.starts.get(offset + 1)) else {
+            return &[];
+        };
+        self.hl.get(a as usize..b as usize).unwrap_or(&[])
     }
 
     /// One-shot synchronous highlighting of 1-based lines `first..=last` of `src` using a transient
@@ -279,10 +310,7 @@ impl HighlightChunk {
 
     /// Token highlights within `offset` (`0..CHUNK_LINES`), already at line-local byte offsets.
     pub fn line_highlights(&self, offset: usize) -> Vec<Highlight> {
-        let (Some(&a), Some(&b)) = (self.starts.get(offset), self.starts.get(offset + 1)) else {
-            return Vec::new();
-        };
-        self.hl.get(a as usize..b as usize).map_or_else(Vec::new, <[Highlight]>::to_vec)
+        self.line_slice(offset).to_vec()
     }
 }
 

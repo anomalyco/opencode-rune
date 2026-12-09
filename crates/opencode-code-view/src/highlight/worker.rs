@@ -5,14 +5,14 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
-use rune_kit::syntax::{SessionPhase, StepBudget, SyntaxSession};
+use rune_kit::syntax::{StepBudget, SyntaxSession};
 
 use super::pool::{
     ensure_thread_rest_hook, lock_pool_drained, release_sessions_off_ui, try_lock_pool_drained,
 };
 use super::queue::{
-    ActiveGuard, StepRequest, begin_active, bump_settled_epoch, enqueue_raw, is_active_for,
-    pop_next_job, requeue, wake_all,
+    ActiveGuard, StepRequest, begin_active, bump_settled_epoch, enqueue_raw, enqueue_recovery_raw,
+    is_active_for, pop_next_job, requeue, wake_all,
 };
 #[cfg(target_arch = "wasm32")]
 use super::queue::finish_wasm_slice;
@@ -33,12 +33,16 @@ const PREWARM_STEP_BUDGET: StepBudget = StepBudget::new(8_192, 2 * 1024 * 1024);
 #[cfg(not(target_arch = "wasm32"))]
 const WORKER_STEP_BUDGET: StepBudget = StepBudget::new(512, 256 * 1024);
 
+fn dispatch_kick() {
+    #[cfg(not(target_arch = "wasm32"))]
+    kick_worker();
+    #[cfg(target_arch = "wasm32")]
+    wake_all();
+}
+
 fn enqueue_step(req: StepRequest) {
     if enqueue_raw(req) {
-        #[cfg(not(target_arch = "wasm32"))]
-        kick_worker();
-        #[cfg(target_arch = "wasm32")]
-        wake_all();
+        dispatch_kick();
     }
 }
 
@@ -214,9 +218,7 @@ pub(crate) fn ui_chunk(query: ChunkQuery<'_>, build_source: impl FnOnce() -> Arc
     };
 
     let is_live = state.matches(query.key, query.lang, query.content_id, query.base_line)
-        && state
-            .with_session_no_touch(query.key, |s| !matches!(s.phase(), SessionPhase::Evicted))
-            .unwrap_or(false);
+        && state.with_session_quiet(query.key, |s| !s.is_evicted()).unwrap_or(false);
     if !is_live {
         let src = build_source();
         if query.source_bytes_hint > UI_SYNC_OPEN_MAX_BYTES || src.len() > UI_SYNC_OPEN_MAX_BYTES {
@@ -241,7 +243,13 @@ pub(crate) fn ui_chunk(query: ChunkQuery<'_>, build_source: impl FnOnce() -> Arc
         if !session.is_viewport_ready(vp.clone()) && !session.is_faulted() {
             let _ = session.step(vp, UI_STEP_BUDGET);
         }
-        let chunk = HighlightChunk::from_session_offset(&mut session, query.base_line, query.first, query.last);
+        let chunk = HighlightChunk::from_session_with_fallback(
+            &mut session,
+            query.base_line,
+            query.first,
+            query.last,
+            query.fallback.map(Arc::as_ref),
+        );
         if let Some((mut state2, mut dropped2)) = try_lock_pool_drained() {
             if !state2.has_newer(query.key, query.content_id) {
                 state2.insert_session(query.key, query.lang, query.content_id, query.base_line, session, &mut dropped2);
@@ -274,7 +282,13 @@ pub(crate) fn ui_chunk(query: ChunkQuery<'_>, build_source: impl FnOnce() -> Arc
         if !s.is_viewport_ready(vp.clone()) && !s.is_faulted() {
             let _ = s.step(vp, UI_STEP_BUDGET);
         }
-        HighlightChunk::from_session_offset(s, query.base_line, query.first, query.last)
+        HighlightChunk::from_session_with_fallback(
+            s,
+            query.base_line,
+            query.first,
+            query.last,
+            query.fallback.map(Arc::as_ref),
+        )
     });
     drop(state);
     release_sessions_off_ui(dropped);
@@ -307,6 +321,7 @@ pub(crate) fn try_refresh_chunk(
     base_line: u32,
     first: u32,
     last: u32,
+    fallback: Option<&HighlightChunk>,
 ) -> RefreshOutcome {
     if is_active_for(key, content_id) {
         return RefreshOutcome::Busy;
@@ -317,8 +332,10 @@ pub(crate) fn try_refresh_chunk(
     let out = if !state.matches(key, lang, content_id, base_line) {
         RefreshOutcome::Evicted
     } else {
-        match state.with_session_no_touch(key, |s| {
-            (!s.is_evicted()).then(|| HighlightChunk::from_session_offset(s, base_line, first, last))
+        match state.with_session_quiet(key, |s| {
+            (!s.is_evicted()).then(|| {
+                HighlightChunk::from_session_with_fallback(s, base_line, first, last, fallback)
+            })
         }) {
             Some(Some(chunk)) => RefreshOutcome::Chunk(chunk),
             _ => RefreshOutcome::Evicted,
@@ -339,6 +356,21 @@ pub(crate) fn request_settle(
 ) {
     let target_end = last_line.saturating_sub(base_line).saturating_add(1) as usize;
     enqueue_step(StepRequest { key, lang, content_id, base_line, source, target_end, seq: 0 });
+}
+
+/// Non-evicting, lowest-priority (`seq = 0`) recovery enqueue for orphaned `Pending` chunks.
+pub(crate) fn request_recovery(
+    key: SessionKey,
+    lang: &'static str,
+    content_id: u64,
+    base_line: u32,
+    source: Option<Arc<String>>,
+    last_line: u32,
+) {
+    let target_end = last_line.saturating_sub(base_line).saturating_add(1) as usize;
+    if enqueue_recovery_raw(StepRequest { key, lang, content_id, base_line, source, target_end, seq: 0 }) {
+        dispatch_kick();
+    }
 }
 
 pub(crate) struct FilePrewarm<'a> {

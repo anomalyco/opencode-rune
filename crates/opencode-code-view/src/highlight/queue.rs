@@ -128,6 +128,8 @@ impl Drop for ActiveGuard {
 
 pub(super) enum QueueEvent {
     Enqueue(StepRequest),
+    /// Non-evicting, low-priority (`seq = 0`) recovery insert for orphaned `Pending` chunks.
+    EnqueueRecovery(StepRequest),
     Requeue(StepRequest),
     Cancel { filter: CancelFilter, record_removal: bool },
     PopNext,
@@ -167,6 +169,11 @@ fn push_removal(removals: &mut Vec<CancelFilter>, filter: CancelFilter) {
     HAS_REMOVALS.store(true, Ordering::Release);
 }
 
+fn has_free_slot(state: &JobQueue) -> bool {
+    let active = state.active.iter().filter(|a| !a.cancelled).count();
+    state.jobs.len().saturating_add(active) < MAX_PENDING_JOBS
+}
+
 fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
     match event {
         QueueEvent::Enqueue(mut req) => {
@@ -178,6 +185,28 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
                 }
             }
             upsert_job(&mut state.jobs, req);
+            if state.phase == WorkerPhase::Idle {
+                state.phase = WorkerPhase::Running;
+                QueueEffect::KickWorker
+            } else {
+                QueueEffect::None
+            }
+        }
+        QueueEvent::EnqueueRecovery(mut req) => {
+            let already_live = state
+                .jobs
+                .iter()
+                .any(|j| j.key == req.key && j.content_id >= req.content_id)
+                || state
+                    .active
+                    .iter()
+                    .any(|a| !a.cancelled && a.key == req.key && a.content_id >= req.content_id);
+            if already_live || !has_free_slot(state) {
+                return QueueEffect::None;
+            }
+            state.jobs.retain(|j| j.key != req.key);
+            req.seq = 0;
+            state.jobs.insert(0, req);
             if state.phase == WorkerPhase::Idle {
                 state.phase = WorkerPhase::Running;
                 QueueEffect::KickWorker
@@ -199,11 +228,10 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
                     cleared = true;
                 }
             }
-            if state.jobs.is_empty() && state.jobs.capacity() > MAX_PENDING_JOBS {
-                state.jobs.shrink_to_fit();
-            }
-            if filter == CancelFilter::All {
-                state.jobs.shrink_to_fit();
+            if state.jobs.is_empty() {
+                if state.jobs.capacity() > MAX_PENDING_JOBS || filter == CancelFilter::All {
+                    state.jobs.shrink_to_fit();
+                }
                 #[cfg(target_arch = "wasm32")]
                 {
                     state.phase = WorkerPhase::Idle;
@@ -294,6 +322,13 @@ pub(super) fn enqueue_raw(req: StepRequest) -> bool {
     )
 }
 
+pub(super) fn enqueue_recovery_raw(req: StepRequest) -> bool {
+    matches!(
+        step_queue(&mut lock_unpoison(queue()), QueueEvent::EnqueueRecovery(req)),
+        QueueEffect::KickWorker
+    )
+}
+
 pub(super) fn requeue(req: StepRequest) {
     let _ = step_queue(&mut lock_unpoison(queue()), QueueEvent::Requeue(req));
 }
@@ -313,14 +348,19 @@ pub(super) fn finish_wasm_slice() -> bool {
     )
 }
 
-pub(super) fn cancel_and_record_removal(filter: CancelFilter) -> bool {
+pub(super) fn cancel_jobs(filter: CancelFilter, record_removal: bool) -> bool {
     matches!(
         step_queue(
             &mut lock_unpoison(queue()),
-            QueueEvent::Cancel { filter, record_removal: true },
+            QueueEvent::Cancel { filter, record_removal },
         ),
         QueueEffect::Cancelled(true)
     )
+}
+
+/// Whether the queue has a free non-evicting slot (counting queued + active non-cancelled jobs).
+pub(crate) fn queue_has_capacity() -> bool {
+    QUEUE.get().map(lock_unpoison).is_none_or(|q| has_free_slot(&q))
 }
 
 pub(super) fn take_pending_removals() -> Vec<CancelFilter> {

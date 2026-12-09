@@ -9,9 +9,8 @@ use rune_kit::syntax::{SyntaxSession, SyntaxSessionPool};
 
 use super::SessionKey;
 use super::queue::{
-    CancelFilter, bump_settled_epoch, cancel_and_record_removal, has_pending_removals,
-    lock_unpoison, queue_overhead_bytes, restore_pending_removals, take_pending_removals,
-    try_lock_unpoison,
+    CancelFilter, bump_settled_epoch, cancel_jobs, has_pending_removals, lock_unpoison,
+    queue_overhead_bytes, restore_pending_removals, take_pending_removals, try_lock_unpoison,
 };
 
 /// Maximum live [`SyntaxSession`] instances retained simultaneously in the shared LRU pool.
@@ -115,7 +114,9 @@ impl PoolState {
         if let Some(old) = self.take(key) {
             dropped.push(old);
         }
-        while self.pool.len() >= SYNTAX_POOL_MAX_SESSIONS {
+        while self.pool.len() >= SYNTAX_POOL_MAX_SESSIONS
+            || (!self.pool.is_empty() && self.pool.total_bytes() > SYNTAX_POOL_MAX_BYTES)
+        {
             let Some(&oldest) = self.order.first() else { break };
             let Some(old) = self.take(oldest) else { break };
             dropped.push(old);
@@ -144,7 +145,9 @@ impl PoolState {
         Some(out)
     }
 
-    pub(super) fn with_session_no_touch<R>(
+    /// Runs `f` on `key`'s session without advancing `last_touch` (upstream
+    /// `SyntaxSessionPool::with_session` still promotes `key` to MRU, mirrored in `self.order`).
+    pub(super) fn with_session_quiet<R>(
         &mut self,
         key: SessionKey,
         f: impl FnOnce(&mut SyntaxSession) -> R,
@@ -215,7 +218,7 @@ impl PoolState {
         self.sync_evicted_lru();
         let keys: Vec<SessionKey> = self.order.clone();
         for key in keys {
-            let _ = self.with_session_no_touch(key, |s| {
+            let _ = self.with_session_quiet(key, |s| {
                 s.shrink_scratch();
                 let _ = s.compact_if_bloated();
             });
@@ -331,19 +334,19 @@ fn clear_pool_on_rest() {
 
 /// Non-blocking removal of a file document's pooled syntax session (never blocks the UI thread).
 pub(crate) fn remove_file_doc(doc_id: u64) {
-    let _ = cancel_and_record_removal(CancelFilter::File(doc_id));
+    let _ = cancel_jobs(CancelFilter::File(doc_id), POOL.get().is_some());
     try_flush_removals();
 }
 
 /// Non-blocking removal of all `(file, side)` pooled syntax sessions for `diff_doc_id`.
 pub(crate) fn remove_diff_doc(diff_doc_id: u64) {
-    let _ = cancel_and_record_removal(CancelFilter::DiffDoc(diff_doc_id));
+    let _ = cancel_jobs(CancelFilter::DiffDoc(diff_doc_id), POOL.get().is_some());
     try_flush_removals();
 }
 
 /// Non-blocking removal of an unapplied `Prepared` session lease matching `(key, content_id)`.
 pub(crate) fn remove_if_content(key: SessionKey, content_id: u64) {
-    let _ = cancel_and_record_removal(CancelFilter::Exact(key, content_id));
+    let _ = cancel_jobs(CancelFilter::Exact(key, content_id), POOL.get().is_some());
     try_flush_removals();
 }
 
@@ -353,7 +356,7 @@ pub(crate) fn remove_if_content(key: SessionKey, content_id: u64) {
 /// (without scheduling a wake during rest) so pending viewers recover cleanly on the next wake.
 pub fn sweep_syntax_pool(full_rest: bool) {
     if full_rest {
-        let cancelled = cancel_and_record_removal(CancelFilter::All);
+        let cancelled = cancel_jobs(CancelFilter::All, POOL.get().is_some());
         let mut had_sessions = false;
         let mut contended = false;
         if POOL.get().is_some() {

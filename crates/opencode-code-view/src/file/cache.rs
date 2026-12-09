@@ -11,7 +11,8 @@ use std::sync::Arc;
 use super::state::{CodeDocState, Content, Slab};
 use crate::highlight::{
     ChunkQuery, FileDocGuard, RefreshOutcome, SessionKey, has_job_for, next_content_id,
-    remove_file_doc, request_settle, settled_epoch, try_refresh_chunk, ui_chunk, worker_available,
+    queue_has_capacity, remove_file_doc, request_recovery, request_settle, settled_epoch,
+    try_refresh_chunk, ui_chunk, worker_available,
 };
 use crate::{CHUNK_LINES, HighlightChunk, Prepared, lang_for_path};
 
@@ -235,7 +236,8 @@ impl CodeDocState {
         let key = SessionKey::File(self.syntax_doc.id());
         let epoch = settled_epoch();
         let job_live = has_job_for(key, self.content_id);
-        if epoch == self.last_hl_epoch.get() && job_live {
+        let can_recover = !job_live && queue_has_capacity();
+        if epoch == self.last_hl_epoch.get() && !can_recover {
             return false;
         }
         let Some(lang) = lang_for_path(&self.path) else {
@@ -262,7 +264,8 @@ impl CodeDocState {
         for c in pending_keys {
             let first_n = c * CHUNK_LINES + 1;
             let last_n = ((c + 1) * CHUNK_LINES).min(total);
-            match try_refresh_chunk(key, lang, self.content_id, 1, first_n, last_n) {
+            let prev = cache.get(&c).map(Arc::as_ref);
+            match try_refresh_chunk(key, lang, self.content_id, 1, first_n, last_n, prev) {
                 RefreshOutcome::Chunk(fresh) => {
                     let next_pending = fresh.is_pending();
                     if next_pending && !job_live {
@@ -271,7 +274,9 @@ impl CodeDocState {
                                 cache.insert(c, fresh);
                                 changed = true;
                             }
-                            re_enqueue_last = Some(re_enqueue_last.map_or(last_n, |m| m.max(last_n)));
+                            if can_recover {
+                                re_enqueue_last = Some(re_enqueue_last.map_or(last_n, |m| m.max(last_n)));
+                            }
                             still_pending = true;
                         } else {
                             cache.remove(&c);
@@ -292,8 +297,12 @@ impl CodeDocState {
                     still_pending = true;
                 }
                 RefreshOutcome::Evicted => {
-                    if (vis_c0..=vis_c1).contains(&c) && worker_available() {
-                        re_enqueue_last = Some(re_enqueue_last.map_or(last_n, |m| m.max(last_n)));
+                    if job_live {
+                        still_pending = true;
+                    } else if (vis_c0..=vis_c1).contains(&c) && worker_available() {
+                        if can_recover {
+                            re_enqueue_last = Some(re_enqueue_last.map_or(last_n, |m| m.max(last_n)));
+                        }
                         still_pending = true;
                     } else {
                         cache.remove(&c);
@@ -306,7 +315,7 @@ impl CodeDocState {
             self.last_hl_epoch.set(epoch);
         }
         if let Some(last_line) = re_enqueue_last {
-            request_settle(key, lang, self.content_id, 1, Some(self.source.text_arc()), last_line);
+            request_recovery(key, lang, self.content_id, 1, Some(self.source.text_arc()), last_line);
         }
         self.has_pending.set(still_pending);
         if changed {
