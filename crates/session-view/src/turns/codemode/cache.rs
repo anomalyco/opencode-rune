@@ -91,12 +91,31 @@ fn ensure_rest_hook() {
 /// Retain at most this many call/flag combinations and total estimated bytes so cached
 /// `SyntheticTool` payloads and inline `Arc<[u8]>` image attachment handles stay strictly bounded.
 const KEPT: usize = 512;
-const MAX_BYTES: usize = 4 << 20;
+const MAX_BYTES: usize = 2 << 20;
 const MAX_ENTRY_BYTES: usize = 1 << 20;
 
+/// Approximate UI-thread heap bytes retained in the Code Mode flattening TLS cache.
+pub(crate) fn cache_bytes() -> usize {
+    CACHE.with(|cell| {
+        cell.try_borrow().map_or(0, |c| {
+            let map_bytes = c.parts.capacity().saturating_mul(std::mem::size_of::<(OwnedKey, Part)>());
+            let order_bytes = c.order.capacity().saturating_mul(std::mem::size_of::<OwnedKey>());
+            let key_bytes = c
+                .parts
+                .keys()
+                .fold(0usize, |a, k| a.saturating_add(k.0.capacity()))
+                .saturating_add(c.order.iter().fold(0usize, |a, k| a.saturating_add(k.0.capacity())));
+            c.total_bytes
+                .saturating_add(map_bytes)
+                .saturating_add(order_bytes)
+                .saturating_add(key_bytes)
+        })
+    })
+}
+
 /// Returns `(payload_bytes, attachment_bytes)`, counting each distinct non-empty `Arc<[u8]>` once
-/// within the entry so `1–4 MiB` active screenshots stay cached under `MAX_ENTRY_BYTES` while the
-/// combined weight enforces `MAX_BYTES` across closed/hibernated tabs.
+/// within the entry so active screenshots up to `MAX_BYTES` stay cached under `MAX_ENTRY_BYTES`
+/// while the combined weight enforces `MAX_BYTES` across closed/hibernated tabs.
 fn parts_weight(parts: &Parts) -> (usize, usize) {
     let Some(list) = parts else { return (64, 0) };
     let mut seen_arcs: Vec<usize> = Vec::new();

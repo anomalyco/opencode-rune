@@ -39,30 +39,30 @@ use super::{Fetched, InlineEntry};
 /// active. Keeps single-server `PIXEL_BUDGET` (`24 MiB`) unconstrained while bounding 4+ servers.
 pub(super) const GLOBAL_PIXEL_BUDGET: usize = 32 << 20;
 /// Global decoded CPU pixel ceiling enforced against the caller and `Parked` peers on idle rest.
-pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 12 << 20;
+pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Global encoded `media:` ref byte ceiling while active (hard across `Parked` peers; soft
 /// across simultaneously `Active` windows so another window's live bytes are never dropped).
 pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
 /// Global encoded `media:` ref byte ceiling enforced against the caller and `Parked` peers on rest.
-pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 8 << 20;
+pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 4 << 20;
 /// Global decoded markdown CPU pixel ceiling across all live `MdStore`s while active.
 pub(super) const GLOBAL_MD_PIXEL_BUDGET: usize = 16 << 20;
 /// Global decoded markdown CPU pixel ceiling enforced against the caller and `Parked` peers on rest.
-pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 8 << 20;
+pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Global encoded markdown byte ceiling while active (hard across `Parked` peers; soft across
 /// simultaneously `Active` windows so memoized `TurnText` rows keep live bytes).
 pub(super) const GLOBAL_MD_BYTES_BUDGET: usize = 24 << 20;
 /// Global encoded markdown byte ceiling enforced against the caller and `Parked` peers on rest.
-pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 8 << 20;
+pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 4 << 20;
 
-/// Warm decoded CPU pixel floor kept by a newly parked server store (`park()` / `trim_active()`).
-pub(super) const PARKED_PIXEL_BUDGET: usize = 4 << 20;
+/// Decoded CPU pixel floor for a parked server store (`0`: drop re-decodable RGBA8 tiles while keeping encoded bytes).
+pub(super) const PARKED_PIXEL_BUDGET: usize = 0;
 /// Warm encoded `media:` ref byte floor kept by a parked server store for instant switch-back.
-pub(super) const PARKED_REF_BYTES_BUDGET: usize = 8 << 20;
-/// Warm decoded markdown pixel floor kept by a parked server store (fits a single tile cleanly).
-pub(super) const MD_PARKED_PIXEL_BUDGET: usize = 4 << 20;
+pub(super) const PARKED_REF_BYTES_BUDGET: usize = 4 << 20;
+/// Decoded markdown pixel floor for a parked server store (`0`: drop re-decodable RGBA8 tiles while keeping encoded bytes).
+pub(super) const MD_PARKED_PIXEL_BUDGET: usize = 0;
 /// Warm encoded markdown byte floor kept by a parked server store.
-pub(super) const MD_PARKED_BYTES_BUDGET: usize = 8 << 20;
+pub(super) const MD_PARKED_BYTES_BUDGET: usize = 4 << 20;
 
 /// Whether a store is currently checked out for a visible view (`Active`) or swapped behind
 /// another server (`Parked`).
