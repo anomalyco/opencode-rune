@@ -22,6 +22,8 @@ use terminal::{CursorShape, TerminalSnapshot};
 
 pub(crate) use self::pointer::poll_edge_scroll;
 pub use self::quote::{QuotePlace, QuoteSource};
+pub use self::rows::{clear_idle_rows, trim_hidden_rows};
+pub(crate) use self::rows::{any_hidden_rows, estimated_bytes as grid_rows_estimated_bytes, evict_tab_rows, has_cached_rows, trim_hidden_rows_with_key};
 use self::pointer::{ViewportInput, attach_text_drag, attach_viewport_handlers, render_quote_bar, render_scrollbar};
 use self::rows::{build_rows, cell_fg_color};
 use crate::mount::TextDrag;

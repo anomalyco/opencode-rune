@@ -274,6 +274,29 @@ impl VtCore {
         }
     }
 
+    /// Approximate off-screen heap bytes held by `VtCore`'s row cache and metadata strings,
+    /// excluding rows already shared with `last_viewport_rows` (counted by `TerminalSnapshot`).
+    pub(crate) fn cached_row_bytes(&self) -> usize {
+        let mut total = self.title.capacity().saturating_add(self.pwd.capacity());
+        total = total.saturating_add(
+            self.row_cache
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u128, Arc<TerminalRow>)>() + 8),
+        );
+        total = total.saturating_add(self.row_lru.capacity().saturating_mul(std::mem::size_of::<u128>()));
+        total = total.saturating_add(
+            self.last_viewport_rows
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()),
+        );
+        for row in self.row_cache.values() {
+            if !self.last_viewport_rows.iter().any(|v| Arc::ptr_eq(v, row)) {
+                total = total.saturating_add(row.estimated_bytes());
+            }
+        }
+        total
+    }
+
     pub fn scroll(&mut self, op: ScrollOp) {
         self.term.scroll_viewport(op);
     }
@@ -286,5 +309,38 @@ impl VtCore {
 
     pub fn mode_enabled(&self, mode: GhosttyMode) -> bool {
         self.term.mode_enabled(mode)
+    }
+}
+
+impl crate::TerminalSession {
+    /// Approximate retained heap bytes for this session's published snapshot, off-screen
+    /// worker row cache, queued events, and selection/status strings (non-blocking).
+    pub fn estimated_bytes(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        let snap = self.shared.snapshot.lock().estimated_bytes();
+        let worker = self.shared.worker_cache_bytes.load(Ordering::Relaxed);
+        let selected = self.shared.selected_text.lock().as_ref().map_or(0, String::capacity);
+        let status = match &*self.shared.status.lock() {
+            crate::SessionStatus::Failed(msg) => msg.capacity(),
+            _ => 0,
+        };
+        let events = {
+            let evs = self.shared.events.lock();
+            let items = evs.capacity().saturating_mul(std::mem::size_of::<VtEvent>());
+            let strings = evs
+                .iter()
+                .map(|e| match e {
+                    VtEvent::TitleChanged(s) | VtEvent::PwdChanged(s) => s.capacity(),
+                    VtEvent::Bell | VtEvent::RenderHold(_) => 0,
+                })
+                .fold(0usize, usize::saturating_add);
+            items.saturating_add(strings)
+        };
+        std::mem::size_of::<Self>()
+            .saturating_add(snap)
+            .saturating_add(worker)
+            .saturating_add(selected)
+            .saturating_add(status)
+            .saturating_add(events)
     }
 }
