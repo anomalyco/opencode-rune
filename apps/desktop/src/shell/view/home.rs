@@ -435,7 +435,13 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
         .hover_group()
         .hover(p.hover)
         .press(p.pressed)
-        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| hover_session(s, &hover_id, inside, tx))
+        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+            if hover_session(s, &hover_id, inside, tx) {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
         .on_key(move |s: &mut App, ev, _: &mut Tx| s.prefetch_navigation(&nav, index, ev))
         .child(parts.avatar);
     if marked {
@@ -481,8 +487,8 @@ pub(super) fn opens_in_background(tx: &Tx) -> bool {
 /// The pointer on a session row or search result: it shows its worktree and branch, and its
 /// page starts loading after hover settles (suppressed while scrolling so trackpad flings do not
 /// rebuild Home or wake prefetches on every row passing under the cursor).
-pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) {
-    list::on_home_row_hover(s, id, inside, tx);
+pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) -> bool {
+    list::on_home_row_hover(s, id, inside, tx)
 }
 
 /// `createAltHold`: while Alt is held on Desktop, every Home row and search result shows its

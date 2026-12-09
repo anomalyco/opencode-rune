@@ -270,7 +270,7 @@ pub(super) fn on_home_wheel(s: &App, tx: &mut Tx) {
     }
 }
 
-pub(super) fn on_home_row_hover(s: &mut App, id: &str, inside: bool, tx: &mut Tx) {
+pub(super) fn on_home_row_hover(s: &mut App, id: &str, inside: bool, tx: &mut Tx) -> bool {
     let effect = {
         let mut st = s.kernel.slots.untracked(&HOME_HOVER).0.borrow_mut();
         step_home_hover(&mut st, HomeHoverEvent::RowHover { id, inside, now: tx.clock() })
@@ -278,28 +278,25 @@ pub(super) fn on_home_row_hover(s: &mut App, id: &str, inside: bool, tx: &mut Tx
     match effect {
         HomeHoverEffect::Defer { wake_at } => {
             tx.wake_at_key(HOME_HOVER_WAKE_KEY, wake_at);
-            tx.live_only();
+            false
         }
         HomeHoverEffect::Immediate => {
             s.hover_prefetch(id, inside, tx);
             if cfg!(target_arch = "wasm32") {
-                tx.live_only();
-                return;
+                return false;
             }
             if inside {
                 if s.kernel.slots.untracked(&crate::home_search::HOME_SEARCH).hovered.as_deref() != Some(id) {
                     s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).hovered = Some(id.to_owned());
-                    tx.instant();
-                    return;
+                    return true;
                 }
             } else if s.kernel.slots.untracked(&crate::home_search::HOME_SEARCH).hovered.as_deref() == Some(id) {
                 s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).hovered = None;
-                tx.instant();
-                return;
+                return true;
             }
-            tx.live_only();
+            false
         }
-        HomeHoverEffect::Settle { .. } | HomeHoverEffect::CancelWake | HomeHoverEffect::None => tx.live_only(),
+        HomeHoverEffect::Settle { .. } | HomeHoverEffect::CancelWake | HomeHoverEffect::None => false,
     }
 }
 
