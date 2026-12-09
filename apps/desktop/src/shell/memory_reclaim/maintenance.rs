@@ -66,10 +66,9 @@
 
 use std::collections::HashSet;
 
-#[cfg(not(target_arch = "wasm32"))]
 use rune::Tracked;
 
-use crate::App;
+use crate::{App, Route};
 
 /// Interval (in `App::clock` seconds) between quiet maintenance runs when `App::on_rest` has
 /// not fired (`5 minutes`).
@@ -290,6 +289,7 @@ pub(super) fn run_tail_hooks(
 ) {
     match mode {
         SweepMode::FullRest => {
+            trim_session_view_tls(s, true);
             #[cfg(not(target_arch = "wasm32"))]
             if let Ok(mut h) = Tracked::untracked(&s.workspace_panes.browser).history.try_borrow_mut()
                 && let Some(store) = h.as_mut()
@@ -302,6 +302,7 @@ pub(super) fn run_tail_hooks(
             }
         }
         SweepMode::Maintenance => {
+            trim_session_view_tls(s, false);
             run_quiet_cleanups(s);
             let _ = crate::plugin_host::PluginHostFeature::prune_caches_maintenance(
                 s,
@@ -341,4 +342,24 @@ fn run_quiet_cleanups(s: &mut App) {
     }
     crate::plugin_host::services::store::rest_parsed_caches();
     let _ = crate::plugin_host::PluginHostFeature::trim_images_maintenance(s);
+}
+
+/// Trims UI-thread `session-view` timeline and tool TLS caches to the active session(s) shown in
+/// this window (and any sibling windows) so cold tabs drop out while active sessions stay 100% warm.
+fn trim_session_view_tls(s: &App, full_rest: bool) {
+    let win_id = &Tracked::untracked(&s.window).id;
+    if crate::windows::any_other_window_unreported(win_id) {
+        return;
+    }
+    let mut active: Vec<String> = Vec::new();
+    if let Route::Session { id, .. } = Tracked::untracked(&s.route) {
+        active.push(id.clone());
+    }
+    for key in s.checkout.keys() {
+        active.extend(crate::windows::other_windows_shown(win_id, &key));
+    }
+    active.sort_unstable();
+    active.dedup();
+    let refs: Vec<&str> = active.iter().map(String::as_str).collect();
+    session_view::trim_caches_at_rest(Some(&refs), full_rest);
 }
