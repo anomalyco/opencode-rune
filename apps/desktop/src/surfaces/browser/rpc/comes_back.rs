@@ -16,30 +16,118 @@ use crate::App;
 
 type Key = (ServerKey, String);
 
+/// Whether `sid` currently owns at least one live non-private browser tab in `BrowserHost`
+/// (matching `SessionAttachment::sync_tabs`, which excludes `ContextKind::Private`).
+pub(super) fn has_live_browser_tab(app: &App, sid: &str) -> bool {
+    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
+    browser.session_tabs.get(sid).is_some_and(|ids| {
+        ids.iter().copied().any(|id| {
+            browser
+                .host
+                .tab(id)
+                .is_some_and(|t| !matches!(t.context, browser_pane::ContextKind::Private))
+        })
+    })
+}
+
 fn has_active_work(att: &SessionAttachment) -> bool {
     !att.active_commands.is_empty()
+        || !att.fetch_aborts.is_empty()
+        || !att.pending_close_tabs.is_empty()
         || att.trace_recording.is_some()
         || !att.cpu_started.is_empty()
         || !att.heap_chunks.is_empty()
 }
 
-/// A subagent routed before (or currently running under an open tab) stays candidate-eligible
-/// while its root's tab is open across both active and parked servers (`host-apis.tsx` `sessions`).
+/// Whether `att` owns live browser tabs, desktop captures, queued non-HTML file previews, or
+/// active RPC commands/profiling that must keep its attachment alive after a run ends.
+pub(super) fn has_attachment_pin(att: &SessionAttachment) -> bool {
+    !att.host_to_wire.is_empty()
+        || !att.captures.is_empty()
+        || att.pending_previews.has_queued()
+        || has_active_work(att)
+}
+
+fn subagent_busy_or_unsynced(
+    app: &App,
+    st: &BrowserRpcState,
+    key: &Key,
+    active_srv: &ServerKey,
+    active_synced: bool,
+) -> bool {
+    if key.0 == *active_srv {
+        if !active_synced {
+            return true;
+        }
+        let sid = key.1.as_str();
+        return rune::Tracked::untracked(&app.running).contains(sid)
+            || rune::Tracked::untracked(&app.queue.starts).has(sid)
+            || rune::Tracked::untracked(&app.inboxes)
+                .get(sid)
+                .is_some_and(|inbox| !inbox.items.is_empty() || inbox.compaction.is_some())
+            || rune::Tracked::untracked(&app.pending).iter().any(|p| p.session() == sid)
+            || rune::Tracked::untracked(&app.requests).iter().any(|(s, _)| s == sid);
+    }
+    if !st.sse_connected.get(&key.0).copied().unwrap_or(false) {
+        return true;
+    }
+    // Keep when the parked server's peer vault is not at home (`None`) so we never guess idle.
+    crate::servers::runtime::with_parked_session_data(app, &key.0, |_, running| {
+        running.contains(&key.1)
+    }) != Some(false)
+}
+
+/// Whether a non-open-tab subagent already in `routed_sessions` should stay attached.
+///
+/// Official `packages/app/src/runtime/plugin/host-apis.tsx` (`sessions`) keeps every visited
+/// subagent ref alive until its owning shell tab closes. Intentionally deviates here: because
+/// `keep_subagents` also attaches running background subagents via `unopened`, keeping finished
+/// text-only subagents indefinitely leaks one `browser-rpc-attach` OS thread and held TCP socket
+/// per completed subagent until root tab close. Releasing idle subagents with zero live browser
+/// tabs, captures, queued previews, or active RPC work avoids the unbounded leak; sibling windows
+/// own their own `BROWSER_RPC` slot, and a released subagent re-attaches lazily when opened
+/// (`app.route`) or resumed (`app.running`).
+fn should_keep_subagent(
+    app: &App,
+    st: &BrowserRpcState,
+    key: &Key,
+    active_srv: &ServerKey,
+    active_synced: bool,
+) -> bool {
+    if matches!(
+        rune::Tracked::untracked(&app.route),
+        crate::Route::Session { server, id } if *server == key.0 && *id == key.1
+    ) {
+        return true;
+    }
+    if subagent_busy_or_unsynced(app, st, key, active_srv, active_synced) {
+        return true;
+    }
+    if has_live_browser_tab(app, &key.1) {
+        return true;
+    }
+    st.sessions.get(key).is_some_and(has_attachment_pin)
+}
+
+/// Active or browser-owning subagents under an open root tab stay candidate-eligible across both
+/// active and parked servers, while completed text-only subagents are released once idle.
 pub(super) fn keep_subagents(app: &App, open_dirs: &mut BTreeMap<Key, String>) {
-    let mut candidates: Vec<Key> = app
-        .kernel
-        .slots
-        .untracked(&BROWSER_RPC)
+    let active_srv = crate::servers::runtime::active(app);
+    let active_synced = rune::Tracked::untracked(&app.stops).active_sync.synced();
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    let mut candidates: Vec<Key> = st
         .routed_sessions
         .iter()
-        .filter(|k| !open_dirs.contains_key(*k))
+        .filter(|k| {
+            !open_dirs.contains_key(*k)
+                && should_keep_subagent(app, st, k, active_srv, active_synced)
+        })
         .cloned()
         .collect();
-    if rune::Tracked::untracked(&app.stops).active_sync.synced() {
-        let active_srv = crate::servers::runtime::active(app);
+    if active_synced {
         for sid in rune::Tracked::untracked(&app.running) {
             let key = (active_srv.clone(), sid.clone());
-            if !open_dirs.contains_key(&key) && !candidates.contains(&key) {
+            if !open_dirs.contains_key(&key) && !st.routed_sessions.contains(&key) {
                 candidates.push(key);
             }
         }
@@ -47,16 +135,10 @@ pub(super) fn keep_subagents(app: &App, open_dirs: &mut BTreeMap<Key, String>) {
     for key in candidates {
         let root = session_root_on(app, &key.0, &key.1);
         if root != key.1 && open_dirs.contains_key(&(key.0.clone(), root.clone())) {
-            let fallback = app
-                .kernel
-                .slots
-                .untracked(&BROWSER_RPC)
-                .sessions
-                .get(&key)
-                .map_or_else(
-                    || open_dirs.get(&(key.0.clone(), root)).map_or("", String::as_str),
-                    |att| att.location.directory.as_str(),
-                );
+            let fallback = st.sessions.get(&key).map_or_else(
+                || open_dirs.get(&(key.0.clone(), root)).map_or("", String::as_str),
+                |att| att.location.directory.as_str(),
+            );
             let dir = session_directory_for(app, &key.0, &key.1, fallback);
             if !dir.is_empty() {
                 open_dirs.insert(key, dir);
@@ -221,9 +303,8 @@ pub(super) fn prune_offscreen(app: &mut App, server_key: &ServerKey) {
                 && !visible.contains(sid.as_str())
                 && !visible.contains(&root)
                 && !session_running_on(app, server_key, sid)
-                && att.host_to_wire.is_empty()
-                && att.captures.is_empty()
-                && !has_active_work(att)
+                && !has_attachment_pin(att)
+                && !has_live_browser_tab(app, sid)
         })
         .map(|(k, _)| k.clone())
         .collect();

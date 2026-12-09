@@ -2,7 +2,7 @@
 //! (`packages/app/src/runtime/plugin/host-apis.tsx` `sessions`,
 //! `packages/gui-plugins/src/browser/model.ts` `session.presence`).
 //!
-//! Keeps attachments alive for every open session tab, active route, and routed subagent across
+//! Keeps attachments alive for every open session tab, active route, and active or browser-owning subagent across
 //! both the checked-out server and every parked server in the window, binding each attachment to
 //! its own [`Server`] handle (never substituting `active_server`'s handle for a parked server).
 
