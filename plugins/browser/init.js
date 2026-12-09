@@ -26,6 +26,8 @@ const site = require("./site");
 const PANEL = "main";
 // How long an agent-revealed tab holds clicks on its bars/notices (ms).
 const REVEAL_GUARD_MS = 500;
+// Coalesce rapid navigation/title/favicon bursts into one `savedTabs` write (seconds).
+const SAVED_TABS_DELAY_S = 1.5;
 
 function utf8ByteLen(s) {
     let n = 0;
@@ -655,6 +657,144 @@ module.exports = plugin.defineWindow((ctx) => {
         };
     }
 
+    // Coalesce bursty `Browser.Changed` saves (URL, title, favicon) into a single
+    // `savedTabsStore.Set` call, omitting transient `loading` flags and unchanged writes.
+    let savedTabsTimer = null;
+    let savedTabsFlushWired = false;
+    const pendingSavedTabs = {};
+
+    function stripSavedTabsLoading(saved) {
+        const out = [];
+        for (const entry of saved.sessions) {
+            if (entry == null || !Array.isArray(entry.tabs)) {
+                continue;
+            }
+            const tabs = [];
+            for (const item of entry.tabs) {
+                if (item == null) {
+                    continue;
+                }
+                const clean = { id: item.id, url: item.url };
+                if (item.title != null && item.title !== "") {
+                    clean.title = item.title;
+                }
+                if (item.icon != null && item.icon !== "") {
+                    clean.icon = item.icon;
+                }
+                tabs.push(clean);
+            }
+            out.push({ session: entry.session, tabs });
+        }
+        return { sessions: out };
+    }
+
+    function hasSavedTabsLoading(saved) {
+        for (const entry of saved.sessions) {
+            if (entry == null || !Array.isArray(entry.tabs)) {
+                continue;
+            }
+            for (const item of entry.tabs) {
+                if (item != null && item.loading !== undefined) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function cancelSavedTabsTimer() {
+        if (savedTabsTimer != null) {
+            try {
+                task.cancel(savedTabsTimer);
+            } catch {
+                // Already settled.
+            }
+            savedTabsTimer = null;
+        }
+    }
+
+    function flushSavedTabs() {
+        cancelSavedTabsTimer();
+        const sids = Object.keys(pendingSavedTabs);
+        if (sids.length === 0) {
+            return;
+        }
+        const current = savedTabs.normalize(savedTabsStore.Get());
+        let cur = current;
+        let dirty = false;
+        for (const sid of sids) {
+            const pending = pendingSavedTabs[sid];
+            delete pendingSavedTabs[sid];
+            if (pending.reported != null) {
+                const next = savedTabs.save(cur, sid, pending.reported);
+                if (next != null) {
+                    cur = next;
+                    dirty = true;
+                }
+            }
+            for (const tid of Object.keys(pending.icons)) {
+                const withIcon = savedTabs.saveIcon(cur, sid, tid, pending.icons[tid]);
+                if (withIcon != null) {
+                    cur = withIcon;
+                    dirty = true;
+                }
+            }
+        }
+        if (!dirty) {
+            return;
+        }
+        const cleaned = stripSavedTabsLoading(cur);
+        if (!hasSavedTabsLoading(current) && JSON.stringify(cleaned) === JSON.stringify(stripSavedTabsLoading(current))) {
+            return;
+        }
+        savedTabsStore.Set(cleaned);
+    }
+
+    function wireSavedTabsFlush() {
+        if (savedTabsFlushWired) {
+            return;
+        }
+        savedTabsFlushWired = true;
+        if (App.VisibilityChanged != null) {
+            App.VisibilityChanged.Connect((visible) => {
+                if (!visible) {
+                    flushSavedTabs();
+                }
+            });
+        }
+        if (App.HostWindowClosed != null) {
+            App.HostWindowClosed.Connect(() => {
+                flushSavedTabs();
+            });
+        }
+    }
+
+    function queueSavedTabs(sid, reported, tabId, fav) {
+        let entry = pendingSavedTabs[sid];
+        if (entry == null) {
+            entry = { reported: null, icons: {} };
+            pendingSavedTabs[sid] = entry;
+        }
+        entry.reported = reported;
+        if (typeof fav === "string" && fav !== "") {
+            entry.icons[tabId] = fav;
+        } else {
+            delete entry.icons[tabId];
+        }
+        const liveIds = {};
+        for (const item of reported) {
+            liveIds[item.id] = true;
+        }
+        for (const tid of Object.keys(entry.icons)) {
+            if (!liveIds[tid]) {
+                delete entry.icons[tid];
+            }
+        }
+        wireSavedTabsFlush();
+        cancelSavedTabsTimer();
+        savedTabsTimer = task.delay(SAVED_TABS_DELAY_S, flushSavedTabs);
+    }
+
     // A page that moved: its counts, refusal notice, activity dot, history once loaded, and pane.
     Browser.Changed.Connect((id) => {
         const tab = Browser.Get(id);
@@ -671,6 +811,13 @@ module.exports = plugin.defineWindow((ctx) => {
             delete dismissedVideoNotices[id];
             delete unseenTabs[id];
             delete revealUntil[id];
+            for (const sid of Object.keys(pendingSavedTabs)) {
+                const pending = pendingSavedTabs[sid];
+                delete pending.icons[id];
+                if (pending.reported != null) {
+                    pending.reported = pending.reported.filter((item) => item.id !== id);
+                }
+            }
             if (activeFindTab === id) {
                 activeFindTab = null;
             }
@@ -741,7 +888,6 @@ module.exports = plugin.defineWindow((ctx) => {
         // Isolated tabs (`Preview`, `Artifact`, `Private`, `RemoteServer`) NEVER persist to disk.
         const routed = Sessions.Routed();
         if (routed != null) {
-            let curSaved = savedTabs.normalize(savedTabsStore.Get());
             const reported = [];
             for (const info of Browser.List(routed.id, [])) {
                 if (info.open && history.recordable(info.url)) {
@@ -753,25 +899,12 @@ module.exports = plugin.defineWindow((ctx) => {
                             id: info.id,
                             url: info.url,
                             title: live != null ? live.Title() : info.title,
-                            loading: live != null ? live.Loading() : false,
                         });
                     }
                 }
             }
-            const nextSaved = savedTabs.save(curSaved, routed.id, reported);
-            if (nextSaved != null) {
-                curSaved = nextSaved;
-                savedTabsStore.Set(curSaved);
-            }
-            if (!isPrivate && !previewTab) {
-                const fav = typeof tab.Favicon === "function" ? tab.Favicon() : null;
-                if (typeof fav === "string" && fav !== "") {
-                    const withIcon = savedTabs.saveIcon(curSaved, routed.id, id, fav);
-                    if (withIcon != null) {
-                        savedTabsStore.Set(withIcon);
-                    }
-                }
-            }
+            const fav = !isPrivate && !previewTab && typeof tab.Favicon === "function" ? tab.Favicon() : null;
+            queueSavedTabs(routed.id, reported, id, fav);
         }
         refresh();
     });
