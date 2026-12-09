@@ -144,7 +144,7 @@ impl Sidecar {
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Fault::Stopped { stderr: drain_stderr(&stderr_tail) });
             }
-        }
+        };
 
         let (req_tx, req_rx) = mpsc::channel::<(Request, Option<Arc<Vec<u8>>>)>();
         std::thread::Builder::new()

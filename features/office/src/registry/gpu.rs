@@ -8,7 +8,9 @@ use office_protocol::{GpuFrame, GridMeta, HyperlinkRegion, Request, Response};
 
 #[cfg(target_os = "windows")]
 use super::bitmaps::enforce_budget;
-use super::{Open, REGISTRY, Registry, State, Target};
+#[cfg(target_os = "windows")]
+use super::Target;
+use super::{Open, REGISTRY, Registry, State};
 use crate::engine;
 
 /// Pixel backing for a rendered Office page or spreadsheet viewport.
