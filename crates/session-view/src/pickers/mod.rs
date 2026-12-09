@@ -339,9 +339,7 @@ impl Pickers {
     }
 
     pub(crate) fn manage_search_mut(&mut self) -> Option<&mut TextEdit> {
-        if Tracked::untracked(&self.state).manage.is_none() {
-            return None;
-        }
+        Tracked::untracked(&self.state).manage.as_ref()?;
         self.state.manage.as_mut().map(|m| &mut m.search)
     }
 
