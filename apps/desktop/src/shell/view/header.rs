@@ -119,9 +119,10 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
 
 /// The session header (`SessionIdentityHeader`, `SessionHeaderLayout`), keyed `{scope}-header`
 /// when `scope` isn't empty (copies on one stage): the location, a subagent's parent, the title
-/// section, then the actions (the Find bar and plugins' `session.header` slots: the context ring,
-/// Session details). In a narrow window the location's worktree name hides, then its project
-/// name, then the actions drop their details; only then does the title truncate.
+/// section, then the actions (the Find bar, native triggers for the context ring and Session
+/// details, and any third-party `session.header` plugin slots). In a narrow window the location's
+/// worktree name hides, then its project name, then the actions drop their details; only then does
+/// the title truncate.
 pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Transcript>, scope: &str) -> El {
     header_in_with_toggle(s, p, info, t, scope, crate::panels::view::toggle_in_strip(s))
 }

@@ -7,20 +7,21 @@
 //! - Session details button, project gate, and `details.toggle` shortcut tooltip:
 //!   `packages/gui-plugins/src/details` (formerly `plugins/details/init.js`).
 
-use std::cell::RefCell;
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use opencode_kit::model::{SessionInfo, Transcript};
 use opencode_plugin_runtime::i18n::number as format_number;
 use opencode_plugin_runtime::icons as plugin_icons;
+use opencode_plugin_runtime::ui_nodes::ring_icons;
 use opencode_plugin_spec::{NumberFormat, NumberNotation, NumberStyle, SlotName};
 use opencode_ui::odometer::odometer_end;
-use rune::{Align, DynamicIconId, El, OwnedIcon, Side, TextStyle, Tx, el, icon, row, text};
+use rune::{Align, El, Side, TextStyle, Tx, el, icon, row, text};
 
 use crate::App;
 use crate::palette::Pal;
-use crate::plugin_host::{Overlay, Tier, commands, dormant, requests, sources};
+use crate::plugin_host::{Life, Overlay, Tier, commands, dormant, requests, sources};
 use crate::view::INSTANT;
 
 use super::scoped;
@@ -66,20 +67,21 @@ struct ContextUsage {
     show_cost: bool,
 }
 
-/// Whether the native header trigger should render for bundled plugin `id`.
+/// Whether the native header trigger should render for bundled (or `--plugin-dir` dev) plugin `id`.
 ///
 /// Returns `false` when the plugin is disabled, unavailable (`--no-plugins` or unbooted storybook
-/// stage), overridden by a non-bundled plugin (`Tier::Dev | Override | User`), or when the
-/// bundled plugin itself registered a live/recorded `session.header` JS slot (for example during
-/// local development hot-reload).
+/// stage), overridden by a non-dev user/override plugin (`Tier::Override | Tier::User`), errored
+/// or untrusted, or when the plugin itself registered a live/recorded `session.header` JS slot.
 fn native_enabled(s: &App, id: &str) -> bool {
     let plugins = rune::Tracked::untracked(&s.plugins);
     if plugins.is_disabled(id) {
         return false;
     }
     if let Some(p) = plugins.list.iter().find(|p| p.manifest.id == id) {
-        return p.tier == Tier::Bundled
-            && p.life.listed()
+        let eligible_tier = matches!(p.tier, Tier::Bundled | Tier::Dev);
+        let active_life = p.life.listed() || matches!(p.life, Life::Loading);
+        return eligible_tier
+            && active_life
             && !p
                 .half
                 .contribs
@@ -91,11 +93,34 @@ fn native_enabled(s: &App, id: &str) -> bool {
     plugins.plugin_available(id)
 }
 
-/// Untracked-on-`s.plugins` memo version covering everything the native `session.header` triggers
-/// depend on outside `session_version` / palette / locale. Included in both `header()` and
-/// `session_body()`'s `header_meta` so popover close (scrim/Escape), shortcut edits, knob
-/// changes, provider catalog updates, and plugin enable/disable immediately refresh the header
-/// without subscribing the timeline to unrelated `PluginHost` mutations.
+/// Reads localized message `key` for plugin `plugin_id` in `lang` (falling back to English, then
+/// `fallback`), preferring the plugin's already-loaded in-memory `Catalogs` (avoiding repeated
+/// directory reads in debug / `--plugin-dir` builds) before falling back to `sources::builtin_message`.
+fn plugin_message(
+    s: &App,
+    plugin_id: &str,
+    lang: &str,
+    key: &str,
+    fallback: &'static str,
+) -> Cow<'static, str> {
+    let plugins = rune::Tracked::untracked(&s.plugins);
+    if let Some(p) = plugins.list.iter().find(|p| p.manifest.id == plugin_id) {
+        let catalogs = p.half.catalogs.borrow();
+        if let Some(msg) = catalogs.get(lang, key).or_else(|| catalogs.get("en", key)) {
+            return msg;
+        }
+    }
+    sources::builtin_message(plugin_id, lang, key)
+        .map(Cow::Borrowed)
+        .unwrap_or(Cow::Borrowed(fallback))
+}
+
+/// Zero-allocation, untracked-on-`s.plugins` memo version covering everything the native
+/// `session.header` triggers depend on outside `session_version` / palette / locale. Included in
+/// both `header()` and `session_body()`'s `header_meta` (when `with_header` is true) so popover
+/// close (scrim/Escape), shortcut edits, knob changes, provider catalog updates, and plugin
+/// enable/disable immediately refresh the header without subscribing the timeline to unrelated
+/// `PluginHost` mutations.
 pub(crate) fn version(s: &App) -> u64 {
     let plugins = rune::Tracked::untracked(&s.plugins);
     let context_on = native_enabled(s, "context");
@@ -116,15 +141,26 @@ pub(crate) fn version(s: &App) -> u64 {
         spacing,
         cat_stamp,
         crate::keymap::overrides::version(),
-        details_on.then(|| details_keybind(s)),
     )
         .hash(&mut h);
+    if details_on {
+        let mut found_bind = false;
+        for (_, p) in plugins.listed() {
+            let c = p.half.contribs.borrow();
+            if let Some(cmd) = c.commands.iter().find(|c| c.key == "details.toggle") {
+                cmd.spec.bind.as_deref().hash(&mut h);
+                found_bind = true;
+                break;
+            }
+        }
+        found_bind.hash(&mut h);
+    }
     h.finish()
 }
 
 /// Builds all `session.header` action triggers for `info`, interleaving native `context` (order
 /// 10) and `details` (order 20) triggers with any third-party or overridden `session.header`
-/// plugin slots in exact `order`.
+/// plugin slots in exact declared `order`.
 pub(super) fn header_actions(
     s: &App,
     p: &Pal,
@@ -140,21 +176,11 @@ pub(super) fn header_actions(
         .then(|| details_button(s, p, info, scope))
         .flatten();
 
-    let (has_plugin_slot, running_orders) = third_party_slot_orders(s);
-    if !has_plugin_slot {
-        let mut out = Vec::with_capacity(usize::from(ctx_el.is_some()) + usize::from(det_el.is_some()));
-        if let Some(el) = ctx_el {
-            out.push(el);
-        }
-        if let Some(el) = det_el {
-            out.push(el);
-        }
-        return out;
-    }
-
-    let plugin_els = crate::plugin_host::slot_with(s, p, "session.header", &info.id, true, compact);
+    let plugin_els =
+        crate::plugin_host::slot_with_orders(s, p, "session.header", &info.id, true, compact);
     if plugin_els.is_empty() {
-        let mut out = Vec::with_capacity(usize::from(ctx_el.is_some()) + usize::from(det_el.is_some()));
+        let mut out =
+            Vec::with_capacity(usize::from(ctx_el.is_some()) + usize::from(det_el.is_some()));
         if let Some(el) = ctx_el {
             out.push(el);
         }
@@ -171,48 +197,9 @@ pub(super) fn header_actions(
     if let Some(el) = det_el {
         ordered.push((DETAILS_ORDER, el));
     }
-    if plugin_els.len() == running_orders.len() {
-        for (order, el) in running_orders.into_iter().zip(plugin_els) {
-            ordered.push((order, el));
-        }
-    } else {
-        // Fallback when one or more third-party `session.header` slots returned `null`: place
-        // rendered slots using the tightest order bound known from their declarations.
-        let fallback_order = if running_orders.iter().all(|&o| o < CONTEXT_ORDER) {
-            running_orders.first().copied().unwrap_or(0)
-        } else if running_orders.iter().all(|&o| o > CONTEXT_ORDER && o < DETAILS_ORDER) {
-            CONTEXT_ORDER + 1
-        } else {
-            running_orders.last().copied().unwrap_or(DETAILS_ORDER + 1)
-        };
-        for el in plugin_els {
-            ordered.push((fallback_order, el));
-        }
-    }
+    ordered.extend(plugin_els);
     ordered.sort_by_key(|(order, _)| *order);
     ordered.into_iter().map(|(_, el)| el).collect()
-}
-
-/// Returns `(any_listed, sorted_running_orders)` for plugins contributing `SlotName::SessionHeader`.
-fn third_party_slot_orders(s: &App) -> (bool, Vec<i64>) {
-    let plugins = rune::Tracked::untracked(&s.plugins);
-    let mut any_listed = false;
-    let mut orders = Vec::new();
-    for (_, p) in plugins.listed() {
-        let c = p.half.contribs.borrow();
-        let mut matched = false;
-        for sl in c.slots.iter().filter(|sl| sl.spec.at == SlotName::SessionHeader) {
-            matched = true;
-            if p.running() {
-                orders.push(sl.spec.order.unwrap_or(0));
-            }
-        }
-        any_listed |= matched;
-    }
-    if orders.len() > 1 {
-        orders.sort_unstable();
-    }
-    (any_listed, orders)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -285,7 +272,9 @@ fn context_button(
 
     let usage = context_usage(s, info, t);
     let spacing = UsageSpacing::from_knob(
-        s.diag.knobs.get(&session_view::knobs::USAGE_SPACING).round() as u8,
+        rune::Tracked::untracked(&s.diag.knobs)
+            .get(&session_view::knobs::USAGE_SPACING)
+            .round() as u8,
     );
     let lang = opencode_i18n::locale().id();
     let circle = compact_progress_circle(p, usage.percent.unwrap_or(0));
@@ -293,8 +282,7 @@ fn context_button(
 
     if compact {
         let open = rune::Tracked::untracked(&s.plugins).overlay.popover_open("context", "usage");
-        let label = sources::builtin_message("context", lang, "usage.view")
-            .unwrap_or("View context usage");
+        let label = plugin_message(s, "context", lang, "usage.view", "View context usage");
         let anchor_key = btn_key.clone();
         let mut btn = row()
             .key(btn_key)
@@ -304,12 +292,11 @@ fn context_button(
             .gap(8.0)
             .center_y()
             .radius(6.0)
-            .border_layout()
             .hover(p.hover)
             .press(p.pressed)
             .hover_motion(INSTANT, INSTANT)
-            .label(label)
-            .help(label)
+            .label(label.as_ref())
+            .help(label.as_ref())
             .on_press(move |s: &mut App, tx: &mut Tx| toggle_context_popover(s, &anchor_key, tx))
             .child(circle);
         if open {
@@ -318,8 +305,7 @@ fn context_button(
         return Some(btn);
     }
 
-    let label = sources::builtin_message("context", lang, "usage.toggle")
-        .unwrap_or("Toggle session context");
+    let label = plugin_message(s, "context", lang, "usage.toggle", "Toggle session context");
     let tokens_text = format_number(
         usage.total as f64,
         &NumberFormat { notation: Some(NumberNotation::Compact), ..Default::default() },
@@ -345,12 +331,11 @@ fn context_button(
         .mr(if spacing == UsageSpacing::Wide { 6.0 } else { 0.0 })
         .center_y()
         .radius(6.0)
-        .border_layout()
         .hover(p.hover)
         .press(p.pressed)
         .hover_motion(INSTANT, INSTANT)
-        .label(label)
-        .help(label)
+        .label(label.as_ref())
+        .help(label.as_ref())
         .on_press(toggle_context_panel)
         .child(circle);
 
@@ -410,7 +395,6 @@ fn context_button(
                         .radius(5.0)
                         .fill(p.layer2)
                         .border(0.5, p.border_muted)
-                        .border_layout()
                         .center_y()
                         .child(odometer_end(cost_key, cost_text, cost_val, pill_font, faint_digit)),
                 );
@@ -421,23 +405,30 @@ fn context_button(
     Some(btn)
 }
 
-/// Toggles the `context:main` side panel (waking the `context` VM via `ensure_panel_plugin`).
+/// Toggles the `context:main` side panel (waking and validating `context` before opening so a
+/// failed or deferred wake never opens an empty tab, and resolving `panel_root` for subagents).
 fn toggle_context_panel(app: &mut App, tx: &mut Tx) {
     let Some(session) = app.active_session_id().map(str::to_owned) else { return };
+    let root = app.panel_root(&session).to_owned();
     let key = "context:main";
     let covered_by_new_tab = app
         .kernel
         .slots
         .get(&crate::panels::SIDE)
         .sessions
-        .get(&session)
+        .get(&root)
         .is_some_and(|st| {
             let pane = crate::panels::tabs::session_tab_pane(&st.tab_state.tabs, key);
-            crate::panels::state::shown_new_tab(app, &session, pane, Some(key)).is_some()
+            crate::panels::state::shown_new_tab(app, &root, pane, Some(key)).is_some()
         });
     if app.tab_state(&session, key) == 3 && !covered_by_new_tab {
         app.close_side_tab(key, tx);
     } else {
+        if !crate::plugin_host::ensure_plugin_running(app, "context")
+            || crate::panels::find_panel(app, "context").is_none()
+        {
+            return;
+        }
         app.show_pane_tab(tx, |app| {
             crate::panels::open_side_tab_for_session(app, &session, key, None, false, false);
         });
@@ -473,9 +464,9 @@ fn toggle_context_popover(app: &mut App, anchor: &str, tx: &mut Tx) {
 }
 
 /// Compact 16 px `ProgressCircle` (`view: 14`, `stroke: 1.5`, `pal.q.layer4` track + `pal.icon`
-/// arc), matching `opencode_plugin_runtime::ui_nodes::progress_circle`.
+/// arc), sharing `opencode_plugin_runtime::ui_nodes::ring_icons`'s ephemeral icon cache.
 fn compact_progress_circle(p: &Pal, percent: u32) -> El {
-    let (track, arc) = compact_ring_icons(percent.min(100));
+    let (track, arc) = ring_icons(RING_VIEW, RING_STROKE, percent.min(100));
     let place = |e: El| e.pin(Some(0.0), Some(0.0), None, None);
     let mut out = el().size(RING_SIZE, RING_SIZE);
     if let Some(track) = track {
@@ -485,56 +476,6 @@ fn compact_progress_circle(p: &Pal, percent: u32) -> El {
         out = out.child(place(icon(arc, RING_SIZE).color(p.icon)));
     }
     out
-}
-
-/// Fixed-size zero-allocation TLS cache of `(track, arc)` ephemeral icon handles for percents
-/// `0..=100`, regenerated transparently if evicted from the dynamic icon pool.
-fn compact_ring_icons(percent: u32) -> (Option<OwnedIcon>, Option<OwnedIcon>) {
-    thread_local! {
-        static RINGS: RefCell<[Option<(DynamicIconId, Option<DynamicIconId>)>; 101]> =
-            const { RefCell::new([None; 101]) };
-    }
-    let idx = percent.min(100) as usize;
-    if let Some((tid, aid)) = RINGS.with_borrow(|r| r[idx])
-        && let Some(track) = plugin_icons::icon(tid)
-        && let Some(arc) = aid.map_or(Some(None), |id| plugin_icons::icon(id).map(Some))
-    {
-        return (Some(track), arc);
-    }
-    let (c, r) = (RING_VIEW / 2.0, RING_VIEW / 2.0 - RING_STROKE / 2.0);
-    let circle = format!(
-        r#"<circle cx="{c}" cy="{c}" r="{r}" stroke="currentColor" stroke-width="{RING_STROKE}"/>"#
-    );
-    let arc_body = match idx {
-        0 => None,
-        100 => Some(circle.clone()),
-        _ => {
-            let angle = idx as f32 / 100.0 * std::f32::consts::TAU;
-            let (x, y) = (c + r * angle.sin(), c - r * angle.cos());
-            Some(format!(
-                r#"<path d="M{c} {top}A{r} {r} 0 {large} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="{RING_STROKE}"/>"#,
-                top = c - r,
-                large = u8::from(idx > 50),
-            ))
-        }
-    };
-    let track = plugin_icons::register_ephemeral(
-        &format!("ring-track-{RING_VIEW}-{RING_STROKE}"),
-        RING_VIEW,
-        &circle,
-    );
-    let arc = arc_body.and_then(|a| {
-        plugin_icons::register_ephemeral(
-            &format!("ring-arc-{RING_VIEW}-{RING_STROKE}-{idx}"),
-            RING_VIEW,
-            &a,
-        )
-    });
-    if let Some((tid, _)) = &track {
-        let aid = arc.as_ref().map(|(id, _)| *id);
-        RINGS.with_borrow_mut(|r| r[idx] = Some((*tid, aid)));
-    }
-    (track.map(|(_, ic)| ic), arc.map(|(_, ic)| ic))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -547,27 +488,25 @@ fn details_button(s: &App, p: &Pal, info: &SessionInfo, scope: &str) -> Option<E
 
     let open = rune::Tracked::untracked(&s.plugins).overlay.popover_open("details", "main");
     let lang = opencode_i18n::locale().id();
-    let title = sources::builtin_message("details", lang, "title").unwrap_or("Session details");
-    let tooltip = sources::builtin_message("details", lang, "tooltip").unwrap_or("Session details");
+    let title = plugin_message(s, "details", lang, "title", "Session details");
+    let tooltip = plugin_message(s, "details", lang, "tooltip", "Session details");
     let tip = match details_keybind(s) {
         Some(keys) => format!("{tooltip}  {keys}"),
-        None => tooltip.to_owned(),
+        None => tooltip.into_owned(),
     };
 
     let mut btn = row()
         .key(scoped(scope, "details-trigger"))
         .role("button")
-        .label(title)
+        .label(title.as_ref())
         .help(tip)
         .size(28.0, 28.0)
         .center()
         .radius(6.0)
-        .border_layout()
         .hover(p.hover)
         .press(p.pressed)
         .hover_motion(INSTANT, INSTANT)
         .on_press(|s: &mut App, tx: &mut Tx| {
-            let _ = crate::plugin_host::ensure_plugin_running(s, "details");
             commands::run_command(s, "details.toggle", tx);
         })
         .child(
