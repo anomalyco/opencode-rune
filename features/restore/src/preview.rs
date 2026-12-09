@@ -28,10 +28,29 @@ const PLACE_BYTES: usize = 12 * 1024;
 /// Maximum open session tabs stashed from the boot packet for synchronous Frame-0 tab switches.
 const MAX_BOOT_PREVIEWS: usize = 16;
 
-/// What each session's preview was last written (or read) from: its messages' stamp, and the
-/// turn the place it starts from stood in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeptPreview {
+    stamp: u64,
+    turn: Option<usize>,
+    /// `(len, hash)` of the last v7 `session_preview` payload read from or written to storage,
+    /// avoiding disk rewrites when volatile `updated_at` / earlier-turn edits leave bytes identical.
+    bytes_sig: Option<(usize, u64)>,
+    /// Last persisted `rune.preview.older` flag for this session, when known.
+    older: Option<bool>,
+}
+
+/// What each session's preview was last written (or read) from: its messages' stamp, the turn the
+/// place it starts from stood in, and the payload signature for skipping byte-identical writes.
 #[derive(Default)]
-pub struct Previews(HashMap<String, (u64, Option<usize>)>);
+pub struct Previews(HashMap<String, KeptPreview>);
+
+/// Content signature `(byte_len, hash)` scoped by `server` for skipping byte-identical writes.
+pub(crate) fn payload_sig(server: &str, bytes: &[u8]) -> (usize, u64) {
+    let mut h = DefaultHasher::new();
+    server.hash(&mut h);
+    bytes.hash(&mut h);
+    (bytes.len(), h.finish())
+}
 
 /// What a session's preview depends on, cheap to take every poll: its transcript's version,
 /// which moves on any edit (a message that isn't the last one included), and its messages' stamp.
@@ -106,10 +125,16 @@ pub(crate) fn take_boot_preview(host: &mut dyn RestoreHost, server: &ServerKey, 
     if messages.is_empty() {
         return false;
     }
+    // Only seed `bytes_sig` for current-version rows so legacy v2..=v6 previews upgrade to
+    // compressed v7 on their first settled rewrite.
+    let bytes_sig = (bytes.first() == Some(&preview::VERSION)).then(|| payload_sig(server.as_str(), &bytes));
     rune::marks::mark("state.preview");
     host.insert_transcript(id.to_owned(), Transcript::new(id.to_owned(), messages));
     let msg_stamp = host.transcript(id).map(|t| stamp(&t.messages, host.transcript_version(id))).unwrap_or_default();
-    host.restore_mut().previews.0.insert(id.to_owned(), (msg_stamp, None));
+    host.restore_mut().previews.0.insert(
+        id.to_owned(),
+        KeptPreview { stamp: msg_stamp, turn: None, bytes_sig, older: None },
+    );
     true
 }
 
@@ -154,34 +179,48 @@ pub(crate) fn older(host: &dyn RestoreHost, id: &str) -> bool {
 }
 
 /// Writes the shown session's preview if what it would hold (`msg_stamp`, from `turn`) isn't
-/// what it holds.
+/// what it holds, skipping storage writes when the encoded bytes are identical (even if
+/// `session_updated` moved).
 fn write_preview(host: &mut dyn RestoreHost, server: &str, id: &str, msg_stamp: u64, turn: Option<usize>) {
-    if host.restore().previews.0.get(id) == Some(&(msg_stamp, turn)) {
+    let prev = host.restore().previews.0.get(id).copied();
+    if prev.is_some_and(|p| p.stamp == msg_stamp && p.turn == turn) {
         return;
     }
-    let (bytes, older): (Arc<[u8]>, bool) = {
+    let (bytes, older): (Vec<u8>, bool) = {
         let Some(t) = host.transcript(id) else { return };
         let bytes = encode(&t.messages, turn);
         // Before the preview's first message: what the transcript holds, or what its server still does.
         let older = preview::count(&bytes).is_none_or(|n| n < t.messages.len()) || host.more_above(id);
-        (Arc::from(bytes), older)
+        (bytes, older)
     };
-    let updated = host.session_updated(id).unwrap_or(0);
-    host.storage_set_preview(server, id, Some((updated, bytes)));
-    host.restore_mut().previews.0.insert(id.to_owned(), (msg_stamp, turn));
-    // Kept for the sessions that have a tab: a closed one's preview goes with it.
-    let tabs = host.session_tab_ids();
-    if host.restore().previews.0.len() > 64 {
-        host.restore_mut().previews.0.retain(|session, _| session == id || tabs.contains(session));
+    let sig = payload_sig(server, &bytes);
+    let bytes_changed = prev.and_then(|p| p.bytes_sig) != Some(sig);
+    let older_changed = prev.and_then(|p| p.older) != Some(older);
+    if bytes_changed {
+        let updated = host.session_updated(id).unwrap_or(0);
+        host.storage_set_preview(server, id, Some((updated, Arc::from(bytes))));
     }
-    host.storage_update_json(crate::GLOBAL, OLDER, &mut |map| {
-        map.retain(|session, _| session == id || tabs.contains(session));
-        if older {
-            map.insert(id.to_owned(), true.into());
-        } else {
-            map.remove(id);
+    host.restore_mut().previews.0.insert(
+        id.to_owned(),
+        KeptPreview { stamp: msg_stamp, turn, bytes_sig: Some(sig), older: Some(older) },
+    );
+    // Kept for the sessions that have a tab: a closed one's preview goes with it.
+    if bytes_changed || older_changed || host.restore().previews.0.len() > 64 {
+        let tabs = host.session_tab_ids();
+        if host.restore().previews.0.len() > 64 {
+            host.restore_mut().previews.0.retain(|session, _| session == id || tabs.contains(session));
         }
-    });
+        if bytes_changed || older_changed {
+            host.storage_update_json(crate::GLOBAL, OLDER, &mut |map| {
+                map.retain(|session, _| session == id || tabs.contains(session));
+                if older {
+                    map.insert(id.to_owned(), true.into());
+                } else {
+                    map.remove(id);
+                }
+            });
+        }
+    }
 }
 
 /// Whether session `id` is still actively running (between agent steps, running tools,
@@ -217,7 +256,7 @@ pub fn preview_place(host: &mut dyn RestoreHost) {
         }
         let msg_stamp = stamp(&t.messages, host.transcript_version(id));
         let turn = place_turn(host, id, &t.messages);
-        if host.restore().previews.0.get(id) == Some(&(msg_stamp, turn)) {
+        if host.restore().previews.0.get(id).is_some_and(|p| p.stamp == msg_stamp && p.turn == turn) {
             return;
         }
         (msg_stamp, turn)
@@ -226,9 +265,10 @@ pub fn preview_place(host: &mut dyn RestoreHost) {
     write_preview(host, server.as_str(), &id, msg_stamp, turn);
 }
 
-/// Keeps the shown session's preview current: when it settles, or (`now`) whatever it's doing,
-/// as the window hides, closes or quits.
-enum CopyWork {
+enum CopyAction {
+    None,
+    ClearDeferred,
+    Defer(f64),
     Sync(Vec<u8>),
     Async(Vec<Message>),
 }
@@ -243,7 +283,12 @@ fn flush_open_tab_previews(host: &mut dyn RestoreHost, skip_id: Option<&str>) {
             }
             let msg_stamp = stamp(&t.messages, host.transcript_version(&tab.id));
             let turn = place_turn(host, &tab.id, &t.messages);
-            (host.restore().previews.0.get(&tab.id) != Some(&(msg_stamp, turn))).then_some((msg_stamp, turn))
+            host.restore()
+                .previews
+                .0
+                .get(&tab.id)
+                .is_none_or(|p| p.stamp != msg_stamp || p.turn != turn)
+                .then_some((msg_stamp, turn))
         };
         if let Some((msg_stamp, turn)) = next {
             write_preview(host, tab.server.as_str(), &tab.id, msg_stamp, turn);
@@ -251,12 +296,100 @@ fn flush_open_tab_previews(host: &mut dyn RestoreHost, skip_id: Option<&str>) {
     }
 }
 
+/// Flushes session `id`'s settled copy immediately (bypassing the 120 s background cooldown).
+/// Uses an async worker on normal ticks so tab switching stays off the UI thread, and encodes
+/// synchronously when `sync` is true (window hide/close/quit).
+fn flush_session_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str, sync: bool) {
+    if *server != host.active_server() {
+        crate::copies::clear_deferred(host, id);
+        return;
+    }
+    let (msg_stamp, action) = match host.transcript(id) {
+        None => (0, CopyAction::ClearDeferred),
+        Some(t) if t.messages.is_empty() || host.has_pages_gap(id) => (0, CopyAction::ClearDeferred),
+        // Keep any existing deferred entry so it flushes once this background turn settles.
+        Some(t) if is_busy(host, id, &t.messages) => return,
+        Some(t) if host.is_cold_transcript(id) || (t.has_cold() && t.messages.len() < crate::copies::MESSAGES) => {
+            (0, CopyAction::ClearDeferred)
+        }
+        Some(t) => {
+            let msg_stamp = stamp(&t.messages, host.transcript_version(id));
+            let action = match crate::copies::copy_due(host, id, msg_stamp, sync, true, 0.0) {
+                crate::copies::CopyDue::Current => CopyAction::ClearDeferred,
+                crate::copies::CopyDue::Cooldown { .. } => return,
+                crate::copies::CopyDue::Now if sync => {
+                    rune::marks::mark("state.copy.encode");
+                    let bytes = crate::copies::encode(&t.messages);
+                    rune::marks::mark("state.copy.encoded");
+                    CopyAction::Sync(bytes)
+                }
+                crate::copies::CopyDue::Now => {
+                    CopyAction::Async(crate::copies::encode_slice(&t.messages).to_vec())
+                }
+            };
+            (msg_stamp, action)
+        }
+    };
+    match action {
+        CopyAction::Sync(bytes) => crate::copies::store_copy(host, server, id, msg_stamp, bytes),
+        CopyAction::Async(messages) => crate::copies::queue_encode(host, server.clone(), id.to_owned(), msg_stamp, messages),
+        CopyAction::ClearDeferred => crate::copies::clear_deferred(host, id),
+        CopyAction::None | CopyAction::Defer(_) => {}
+    }
+}
+
+/// Flushes non-active deferred copies (once settled in the background), plus any unlanded
+/// non-active background encodes when `sync` is true (window hide/close/quit).
+/// Zero heap allocation when nothing is ready to act on.
+fn flush_deferred_copies(host: &mut dyn RestoreHost, active_id: Option<&str>, sync: bool) {
+    let copies = &host.restore().copies;
+    if !copies.has_deferred() && !(sync && copies.has_pending()) {
+        return;
+    }
+    let active_server = host.active_server();
+    let mut ready: Vec<(ServerKey, String)> = Vec::new();
+    for (id, srv) in copies.deferred_iter() {
+        if active_id == Some(id) {
+            continue;
+        }
+        let actionable = *srv != active_server
+            || host.transcript(id).is_none_or(|t| t.messages.is_empty() || host.has_pages_gap(id) || !is_busy(host, id, &t.messages));
+        if actionable {
+            ready.push((srv.clone(), id.to_owned()));
+        }
+    }
+    if sync {
+        for (id, srv) in copies.pending_iter() {
+            if active_id == Some(id) || ready.iter().any(|(_, existing)| existing == id) {
+                continue;
+            }
+            ready.push((srv.clone(), id.to_owned()));
+        }
+    }
+    for (srv, id) in ready {
+        flush_session_copy(host, &srv, &id, sync);
+    }
+}
+
+/// Keeps the shown session's preview current: when it settles, or (`now`) whatever it's doing,
+/// as the window hides, closes or quits. Also manages offline `rune.copy` writes with a 120 s
+/// per-session background cooldown and immediate flush on tab switch away, tab close, or `now`.
 pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
     crate::copies::flush_encoded(host);
+    let current_route = match host.route() {
+        RestoreRoute::Session { server, id } => Some((server, id)),
+        _ => None,
+    };
+    if let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref()) {
+        flush_session_copy(host, &prev_server, &prev_id, now);
+    }
+    let active_id = current_route.as_ref().map(|(_, id)| id.as_str());
+    flush_deferred_copies(host, active_id, now);
     if now {
         let active = host.active_session_id().map(str::to_owned);
         flush_open_tab_previews(host, active.as_deref());
     }
+
     let (msg_stamp, turn, needs_preview, copy) = {
         let Some(id) = host.active_session_id() else { return };
         let Some(t) = host.transcript(id) else { return };
@@ -269,26 +402,35 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         // The session's copy for reading it later (`copies`), once it has settled.
         // A transcript that's still the boot record's two turns would overwrite a fuller copy.
         let cold = host.is_cold_transcript(id) || (t.has_cold() && t.messages.len() < crate::copies::MESSAGES);
-        let copy = (!busy && !cold && crate::copies::copy_due(host, id, msg_stamp, now)).then(|| {
-            if now {
-                rune::marks::mark("state.copy.encode");
-                let bytes = crate::copies::encode(&t.messages);
-                rune::marks::mark("state.copy.encoded");
-                CopyWork::Sync(bytes)
-            } else {
-                CopyWork::Async(crate::copies::encode_slice(&t.messages).to_vec())
+        let copy = if !busy && !cold {
+            let clock = host.clock();
+            match crate::copies::copy_due(host, id, msg_stamp, now, now, clock) {
+                crate::copies::CopyDue::Current if host.restore().copies.is_deferred(id) => CopyAction::ClearDeferred,
+                crate::copies::CopyDue::Current => CopyAction::None,
+                crate::copies::CopyDue::Cooldown { until } => CopyAction::Defer(until),
+                crate::copies::CopyDue::Now if now => {
+                    rune::marks::mark("state.copy.encode");
+                    let bytes = crate::copies::encode(&t.messages);
+                    rune::marks::mark("state.copy.encoded");
+                    CopyAction::Sync(bytes)
+                }
+                crate::copies::CopyDue::Now => {
+                    CopyAction::Async(crate::copies::encode_slice(&t.messages).to_vec())
+                }
             }
-        });
+        } else {
+            CopyAction::None
+        };
         // The place is read as the messages change and as the window hides, closes or quits; as
         // it moves, `preview_place` keeps up.
         let kept = host.restore().previews.0.get(id).copied();
-        let turn = if now || kept.is_none_or(|(s, _)| s != msg_stamp) {
+        let turn = if now || kept.is_none_or(|k| k.stamp != msg_stamp) {
             place_turn(host, id, &t.messages)
         } else {
-            kept.and_then(|(_, turn)| turn)
+            kept.and_then(|k| k.turn)
         };
-        let needs_preview = kept != Some((msg_stamp, turn));
-        if !needs_preview && copy.is_none() {
+        let needs_preview = kept.is_none_or(|k| k.stamp != msg_stamp || k.turn != turn);
+        if !needs_preview && matches!(copy, CopyAction::None) {
             return;
         }
         (msg_stamp, turn, needs_preview, copy)
@@ -298,8 +440,10 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         write_preview(host, server.as_str(), &id, msg_stamp, turn);
     }
     match copy {
-        Some(CopyWork::Sync(bytes)) => crate::copies::store_copy(host, &server, &id, msg_stamp, bytes),
-        Some(CopyWork::Async(messages)) => crate::copies::queue_encode(host, server, id, msg_stamp, messages),
-        None => {}
+        CopyAction::Sync(bytes) => crate::copies::store_copy(host, &server, &id, msg_stamp, bytes),
+        CopyAction::Async(messages) => crate::copies::queue_encode(host, server, id, msg_stamp, messages),
+        CopyAction::Defer(until) => crate::copies::note_deferred(host, &server, &id, until),
+        CopyAction::ClearDeferred => crate::copies::clear_deferred(host, &id),
+        CopyAction::None => {}
     }
 }
