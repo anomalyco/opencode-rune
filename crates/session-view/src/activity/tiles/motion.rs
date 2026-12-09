@@ -142,7 +142,7 @@ pub(super) fn corner_badge(p: &Pal, opts: TileOpts, kind: TileKind, state: TileS
             TileRunning::CornerSpinner => {
                 let mut arc = icon(&RUN_ARC, PIP).key("arc").absolute(0.0, 0.0).color(p.icon);
                 if !opts.reduced_motion {
-                    arc = arc.looping(LoopSpec::rotation(0.9));
+                    arc = arc.looping(LoopSpec::rotation(0.9).fps(CYCLE_FPS));
                 }
                 let inner = el()
                     .size(PIP, PIP)
@@ -197,7 +197,8 @@ pub(super) fn sheen_layer(p: &Pal, opts: TileOpts) -> El {
         p.text.alpha(0.11)
     };
     let mut spec = LoopSpec::slide(SHEEN_PERIOD, [-1.0, 0.0], [SIZE / SHEEN_BAND, 0.0])
-        .easing(Easing::Piecewise(SHEEN_TRAVEL));
+        .easing(Easing::Piecewise(SHEEN_TRAVEL))
+        .fps(CYCLE_FPS);
     spec.delay = (opts.stagger % 4) as f64 * SHEEN_STAGGER_S;
     el().key("sheen")
         .absolute(0.0, 0.0)

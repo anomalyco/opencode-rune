@@ -771,11 +771,14 @@ fn sweep(run: Run, words: &str, font: TextStyle, base: El, lit: Color, b: Band) 
     rune::row().child(base).child(sheen(run, words, font, lit, b))
 }
 
+/// Nominal sample rate for the text shimmer sweep (matches Soft Radar and `AnimRate::DEFAULT_ICON_FPS`).
+const SHEEN_FPS: f32 = rune::AnimRate::DEFAULT_ICON_FPS;
+
 /// The sweep's window over a label laid out at its parent's start.
 fn sheen(run: Run, words: &str, font: TextStyle, lit: Color, b: Band) -> El {
     let w = b.width;
     let delay = run.delay(b.period);
-    let spec = |a: f32, c: f32| LoopSpec { delay, ..LoopSpec::slide(b.period, [a, 0.0], [c, 0.0]).easing(Easing::LINEAR) };
+    let spec = |a: f32, c: f32| LoopSpec { delay, ..LoopSpec::slide(b.period, [a, 0.0], [c, 0.0]).easing(Easing::LINEAR).fps(SHEEN_FPS) };
     let copy = el().key("lit").absolute(0.0, 0.0).w(w).h_full().looping(spec(-b.x0 / w, -b.x1 / w))
         .child(text(words.to_owned()).font(font).color(lit).absolute(0.0, 0.0));
     el().key("sheen").absolute(0.0, 0.0).w(w).h_full().clip_fade_x(b.soft).looping(spec(b.x0 / w, b.x1 / w)).child(copy)
