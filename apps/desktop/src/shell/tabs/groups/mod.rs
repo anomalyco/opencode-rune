@@ -13,6 +13,10 @@ use opencode_kernel::{Feature, KernelBuilder, Slot};
 use rune::Tx;
 use rune_kit::shell::{TabTearMove, TabTearOut};
 
+mod history;
+pub use history::{closed_membership, on_tab_closed, reopen_tab_index, restore_closed, run_undo, undo_at};
+use history::{HISTORY, push_undo};
+
 use crate::App;
 use crate::tabs::Tab;
 
@@ -84,6 +88,7 @@ impl Feature<App> for TabGroupsFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&TAB_GROUPS);
         builder.register_slot(&LAYOUT);
+        builder.register_slot(&HISTORY);
         builder.schedule(crate::tick::stage::REACT_SHELL, "tab-groups.poll", |s, now, tx| poll(s, now, tx));
     }
 }
@@ -500,6 +505,7 @@ fn unnamed(n: usize) -> String {
 pub fn create(s: &mut App, seed: Option<&str>) {
     let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid));
     let Some(key) = uid.and_then(|uid| s.tab(&uid).map(tab_key)) else { return };
+    push_undo(s, true);
     let id = crate::windows::store::new_id();
     update(s, |d| {
         let color = model::next_manual_color(&d.manual_groups);
@@ -513,6 +519,7 @@ pub fn create(s: &mut App, seed: Option<&str>) {
 
 pub fn assign(s: &mut App, uid: &str, id: Option<&str>) {
     let Some(key) = s.tab(uid).map(tab_key) else { return };
+    push_undo(s, false);
     update(s, |d| {
         d.mode = Mode::None;
         match id {
@@ -525,6 +532,8 @@ pub fn assign(s: &mut App, uid: &str, id: Option<&str>) {
 }
 
 pub fn ungroup(s: &mut App, id: &str) {
+    if !state(s).doc.manual_groups.iter().any(|g| g.id == id) { return; }
+    push_undo(s, false);
     update(s, |d| {
         d.manual_groups.retain(|g| g.id != id);
         d.manual_assignments.retain(|_, g| g != id);
@@ -567,6 +576,10 @@ pub fn drag_step(s: &mut App, event: drag::Event, tx: &mut Tx) {
             tx.animated();
             let all: Vec<String> = s.tabs.iter().map(tab_key).collect();
             let c = drag::commit(&all, &state(s).doc, &blocks, &intent, &crate::windows::store::new_id, &unnamed);
+            let before_count = state(s).doc.manual_groups.len();
+            if c.manual_groups != state(s).doc.manual_groups || c.manual_assignments != state(s).doc.manual_assignments {
+                push_undo(s, c.manual_groups.len() > before_count);
+            }
             update(s, |d| {
                 d.mode = c.mode;
                 d.group_order = c.group_order;

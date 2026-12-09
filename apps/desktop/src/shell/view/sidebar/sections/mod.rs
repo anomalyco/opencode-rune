@@ -42,6 +42,26 @@ pub(super) fn fold() -> rune::Transition {
     t.combined(rune::Transition::opacity())
 }
 
+/// A side tab entering (⇧⌘T reopen) or closing: smoothly collapses height in lockstep with
+/// siblings gliding up (0 bounce, quick fade + subtle 0.96 scale), or instant under Reduce Motion.
+pub(super) fn tab_transition(reduced_motion: bool) -> rune::Transition {
+    if reduced_motion {
+        rune::Transition::none()
+    } else {
+        rune::Transition::scale(0.96)
+            .springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.20, 0.0)))
+            .hold_layout()
+    }
+}
+
+fn block_transition(reduced_motion: bool) -> rune::Transition {
+    if reduced_motion {
+        rune::Transition::none()
+    } else {
+        rune::Transition::opacity().springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.18, 0.0)))
+    }
+}
+
 /// The side tabs in sections, with `lead` (Consolidated's pinned area) above them.
 pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
     let laid = sec::laid(s);
@@ -109,7 +129,12 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
                 let use_pill_head = style.pill_header() && !editing_this;
                 let frame_style = if style.pill_header() && !use_pill_head { SectionStyle::SoftTray } else { style };
                 let mut block = look::style_block(
-                    col().key(format!("sec-block-{}", section.id)).w_full().mt(above).motion(GLIDE),
+                    col()
+                        .key(format!("sec-block-{}", section.id))
+                        .w_full()
+                        .mt(above)
+                        .motion(GLIDE)
+                        .transition(block_transition(*s.appearance_state.reduced_motion)),
                     p,
                     frame_style,
                     section.collapsed,

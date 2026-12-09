@@ -6,6 +6,7 @@
 //! list's (`model`): a closed tab leaves its section, and a section left empty goes.
 
 pub mod drag;
+pub(crate) mod history;
 pub mod model;
 pub mod naming;
 mod ops;
@@ -31,6 +32,7 @@ pub struct SectionsState {
     pub selection: select::Selection,
     pub naming: naming::Naming,
     pub drag: drag::DragState,
+    pub(crate) history: history::History,
     /// The tabs open when last looked (`Tab::uid`): one gone leaves its section.
     seen: Vec<String>,
     /// `Tracked::version(&s.tabs)` when `seen` was last synced (skips `Vec<String>` alloc on idle frames).
@@ -240,6 +242,15 @@ fn save(s: &App) {
 pub(crate) fn update(s: &mut App, f: impl FnOnce(&mut Doc)) {
     f(&mut state_mut(s).doc);
     save(s);
+}
+
+pub(crate) fn sync_seen(s: &mut App) {
+    let uids: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
+    let tabs_ver = rune::Tracked::version(&s.tabs);
+    let st = state_mut(s);
+    st.selection.step(select::Event::Retain(&uids));
+    st.seen = uids;
+    st.seen_tabs_ver.set(Some(tabs_ver));
 }
 
 /// Clears any non-idle drag or tear-out state when the window loses focus.

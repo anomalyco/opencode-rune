@@ -77,7 +77,7 @@ impl App {
             return;
         }
         match close_key(self.current_tab(), !self.tabs.is_empty(), self.other_windows()) {
-            CloseKey::Tab(id) => self.close_tab(&id, tx),
+            CloseKey::Tab(id) => self.close_tab_animated(&id, tx),
             CloseKey::Window => self.close_window(tx),
             CloseKey::Nothing => {}
         }

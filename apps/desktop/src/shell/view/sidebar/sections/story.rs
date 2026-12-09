@@ -25,6 +25,17 @@ const KEYS: &[Trigger] = &[
             sec::toggle(s, &id, tx);
         }
     } },
+    Trigger { key: 'z', label: "Undo section edit", run: |s, tx| {
+        sec::run_undo(s, false, tx);
+    } },
+    Trigger { key: 'c', label: "Close a grouped tab", run: |s, tx| {
+        if let Some(u) = sec::state(s).doc.sections.first().and_then(|x| x.members.first()).cloned() {
+            s.close_tab_animated(&u, tx);
+        }
+    } },
+    Trigger { key: 't', label: "Reopen closed tab", run: |s, tx| {
+        s.reopen_tab(tx);
+    } },
 ];
 
 const TABS: [(&str, &str); 8] = [

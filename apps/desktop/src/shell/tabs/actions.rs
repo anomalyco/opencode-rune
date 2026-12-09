@@ -438,13 +438,15 @@ impl App {
 
     /// Closes tab `key` (`tab_at`).
     pub fn close_tab(&mut self, key: &str, tx: &mut Tx) {
-        tx.instant();
         let Some(i) = self.tab_at(key) else { return };
         crate::tabs::groups::remember_auto(self);
         let uid = self.tabs[i].uid();
         let shown = self.current_tab().as_deref() == Some(uid.as_str());
+        if !shown && self.animate_sidebar_tabs() { tx.animated(); } else { tx.instant(); }
         let next = if shown { self.next_tab_after_closing(&uid) } else { None };
+        let group = self.closed_tab_group(&self.tabs[i]);
         let tab = self.tabs.remove(i);
+        self.notify_tab_closed_groups(&tab);
         let (id, server, closed_session) = (tab.id.clone(), tab.server.clone(), tab.kind == TabKind::Session);
         match tab.kind {
             TabKind::Session => {
@@ -452,7 +454,7 @@ impl App {
                 // while it works against that server.
                 crate::servers::runtime::with_server(self, &server, |s| s.forget_history(|s, x| s.root_of(x) == id));
                 let prompted = crate::servers::runtime::with_server(self, &server, |s| s.prompted(&id)).unwrap_or(false);
-                self.gestures.closed.push(ClosedTab { tab, index: i, prompted });
+                self.gestures.closed.push(ClosedTab { tab, index: i, prompted, group });
                 *self.gestures.tab_closed_ms = Some(*self.now_ms);
             }
             // A draft with something in it is kept, words, files and all, and can be reopened
@@ -463,7 +465,7 @@ impl App {
                     self.park_shown_draft();
                 }
                 let now = *self.now_ms;
-                self.gestures.closed.push_draft(ClosedTab { tab, index: i, prompted: false }, now);
+                self.gestures.closed.push_draft(ClosedTab { tab, index: i, prompted: false, group }, now);
                 *self.gestures.tab_closed_ms = Some(now);
                 crate::undo::offer(self, opencode_i18n::t!("rune.undo.draftClosed"), crate::undo::Undoable::DraftTab { draft: id.clone() });
             }
@@ -535,9 +537,12 @@ impl App {
         let next = (!remaining_uids.is_empty())
             .then(|| remaining_uids[first_idx.min(remaining_uids.len() - 1)].clone());
 
+        if !shown && self.animate_sidebar_tabs() { tx.animated(); }
+        let groups: Vec<_> = indices.iter().map(|&i| self.closed_tab_group(&self.tabs[i])).collect();
         let mut closed_sessions: Vec<(opencode_kit::servers::ServerKey, String)> = Vec::new();
-        for i in indices.into_iter().rev() {
+        for (i, group) in indices.into_iter().zip(groups).rev() {
             let tab = self.tabs.remove(i);
+            self.notify_tab_closed_groups(&tab);
             let uid = tab.uid();
             let was_shown = current.as_deref() == Some(uid.as_str());
             let (id, server) = (tab.id.clone(), tab.server.clone());
@@ -545,7 +550,7 @@ impl App {
                 TabKind::Session => {
                     crate::servers::runtime::with_server(self, &server, |s| s.forget_history(|s, x| s.root_of(x) == id));
                     let prompted = crate::servers::runtime::with_server(self, &server, |s| s.prompted(&id)).unwrap_or(false);
-                    self.gestures.closed.push(ClosedTab { tab, index: i, prompted });
+                    self.gestures.closed.push(ClosedTab { tab, index: i, prompted, group });
                     *self.gestures.tab_closed_ms = Some(*self.now_ms);
                     closed_sessions.push((server, id));
                 }
@@ -555,7 +560,7 @@ impl App {
                         self.park_shown_draft();
                     }
                     let now = *self.now_ms;
-                    self.gestures.closed.push_draft(ClosedTab { tab, index: i, prompted: false }, now);
+                    self.gestures.closed.push_draft(ClosedTab { tab, index: i, prompted: false, group }, now);
                     *self.gestures.tab_closed_ms = Some(now);
                     crate::undo::offer(self, opencode_i18n::t!("rune.undo.draftClosed"), crate::undo::Undoable::DraftTab { draft: id });
                 }
@@ -604,6 +609,9 @@ impl App {
         if self.tab_layout() == crate::layout_state::TabLayout::Inbox {
             return;
         }
+        if crate::tabs::strip_motion::cancel_closing_tab(self, tx) {
+            return;
+        }
         self.reopen_closed(None, false, tx);
     }
 
@@ -613,10 +621,13 @@ impl App {
         let visible: std::collections::BTreeSet<_> = crate::servers::registry::visible(self).into_iter().map(|e| e.key()).collect();
         let hidden = crate::projects::home::hidden();
         let Some(entry) = self.gestures.closed.take_skip(&self.tabs, target, |e| hidden.contains(&e.tab.server) && !visible.contains(&e.tab.server)) else { return };
-        let at = if append { self.tabs.len() } else { entry.index.min(self.tabs.len()) };
-        let (id, uid, draft) = (entry.tab.id.clone(), entry.tab.uid(), entry.tab.is_draft());
-        crate::servers::runtime::switch(self, &entry.tab.server);
-        self.tabs.insert(at, entry.tab);
+        let at = self.reopen_insert_index(&entry, append);
+        let (tab, group) = (entry.tab, entry.group);
+        let (id, uid, draft) = (tab.id.clone(), tab.uid(), tab.is_draft());
+        crate::servers::runtime::switch(self, &tab.server);
+        self.tabs.insert(at, tab.clone());
+        if !append { self.restore_closed_tab_group(&tab, group.as_ref(), true); }
+        if !append && self.animate_sidebar_tabs() { crate::tabs::strip_motion::mark_coming(self, &uid, tx); }
         // A draft comes back with what it held (its words and the rest stayed parked).
         if draft { self.select_tab(&uid, tx) } else { self.open(&id, tx) }
         self.save_tabs();
@@ -626,9 +637,11 @@ impl App {
     /// it is. Its uid, if it was kept.
     pub(crate) fn put_back_closed(&mut self, target: &str) -> Option<String> {
         let entry = self.gestures.closed.take(&self.tabs, Some(target))?;
-        let at = entry.index.min(self.tabs.len());
-        let uid = entry.tab.uid();
-        self.tabs.insert(at, entry.tab);
+        let at = self.reopen_insert_index(&entry, false);
+        let (tab, group) = (entry.tab, entry.group);
+        let uid = tab.uid();
+        self.tabs.insert(at, tab.clone());
+        self.restore_closed_tab_group(&tab, group.as_ref(), false);
         self.save_tabs();
         Some(uid)
     }

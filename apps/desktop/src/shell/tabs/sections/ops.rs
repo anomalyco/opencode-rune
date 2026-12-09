@@ -8,10 +8,11 @@ use opencode_i18n::t;
 use opencode_kit::servers::ServerKey;
 use rune::{Drag, Phase, PointerButton, Tx};
 
+use super::history::{Kind as UndoKind, Snapshot};
 use super::model::{self, Doc, Drop, Item, Section};
-use super::{FIELD, LIVE, SCROLL_KEY, arrange_tabs, drag, items_window_box, listed_uids, naming, select, shown, state, state_mut, update, visible_uids};
+use super::{FIELD, LIVE, SCROLL_KEY, arrange_tabs, drag, items_window_box, listed_uids, naming, select, shown, state, state_mut, sync_seen, update, visible_uids};
 use crate::App;
-use crate::tabs::Tab;
+use crate::tabs::{ClosedGroup, Tab};
 
 pub fn clear_selection(s: &mut App) {
     if !state(s).selection.is_empty() {
@@ -51,6 +52,16 @@ fn shared_name(s: &App, uids: &[String]) -> Option<String> {
     naming::suggest(&titles.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+fn capture_snapshot(s: &App, kind: UndoKind, toast: Option<u64>) -> Snapshot {
+    Snapshot {
+        doc: state(s).doc.clone(),
+        order: s.tabs.iter().map(Tab::uid).collect(),
+        at: *s.clock,
+        kind,
+        toast,
+    }
+}
+
 /// A new section of `uids` in place where the first of them stands, its name field open on the
 /// name their titles share, or empty (an empty ⏎ keeps "New section").
 pub fn create(s: &mut App, uids: &[String], tx: &mut Tx) {
@@ -58,6 +69,8 @@ pub fn create(s: &mut App, uids: &[String], tx: &mut Tx) {
     if uids.is_empty() {
         return;
     }
+    let before = capture_snapshot(s, UndoKind::Created, None);
+    state_mut(s).history.push(before);
     let guess = shared_name(s, &uids);
     let id = crate::windows::store::new_id();
     let name = state(s).doc.unique_name(guess.as_deref().unwrap_or(t!("rune.sections.new")), &id);
@@ -83,6 +96,8 @@ pub fn move_to(s: &mut App, uids: &[String], id: &str) {
 
 /// `uids` out of their sections, each just below the one it left.
 pub fn ungroup(s: &mut App, uids: &[String]) {
+    let before = capture_snapshot(s, UndoKind::Changed, None);
+    state_mut(s).history.push(before);
     rearrange(s, |items| model::ungroup(items, uids));
     clear_selection(s);
 }
@@ -112,16 +127,18 @@ pub fn toggle(s: &mut App, id: &str, tx: &mut Tx) {
 }
 
 /// Section `id` goes, its tabs left where they are, none closed: only its header fades. The
-/// toast's Undo puts it back.
+/// toast's Undo (or ⌘Z) puts it back.
 pub fn remove_section(s: &mut App, id: &str, tx: &mut Tx) {
     let before = state(s).doc.clone();
     if before.get(id).is_none() {
         return;
     }
+    let mut snap = capture_snapshot(s, UndoKind::Changed, None);
     tx.animated();
     naming_step(s, naming::Event::Gone(id), tx);
     rearrange(s, |items| model::dissolve(items, id));
-    crate::undo::offer(s, t!("rune.sections.removed"), crate::undo::Undoable::Sections(Box::new(before)));
+    snap.toast = crate::undo::offer_tracked(s, t!("rune.sections.removed"), crate::undo::Undoable::Sections(Box::new(before)));
+    state_mut(s).history.push(snap);
 }
 
 /// A press on section `id`'s header (its click): it folds, unless it ended a drag.
@@ -276,11 +293,122 @@ pub fn reorder_section(s: &mut App, id: &str, to: usize) {
 }
 
 /// Undo on a removed section's toast: the sections as they were, less tabs closed since.
-pub fn put_back(s: &mut App, mut doc: Doc) {
+pub fn put_back(s: &mut App, mut doc: Doc, toast: u64) {
+    state_mut(s).history.forget_toast(toast);
     let open: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
     doc.retain_open(&open);
     update(s, |d| *d = doc);
     rearrange(s, |_| {});
+    sync_seen(s);
+}
+
+/// Clock timestamp of the newest undoable (or redoable) section edit while sections are active.
+pub fn undo_at(s: &App, redo: bool) -> Option<f64> {
+    if !super::on(s) {
+        return None;
+    }
+    state(s).history.latest_at(redo)
+}
+
+/// Runs ⌘Z (`redo = false`) or ⇧⌘Z (`redo = true`) on the sidebar section undo stack.
+pub fn run_undo(s: &mut App, redo: bool, tx: &mut Tx) -> bool {
+    if !super::on(s) {
+        return false;
+    }
+    let current = capture_snapshot(s, UndoKind::Changed, None);
+    let Some(mut snap) = state_mut(s).history.take(redo, current) else {
+        return false;
+    };
+    if state(s).naming.editing().is_some() {
+        state_mut(s).naming = naming::Naming::Idle;
+        tx.blur();
+    }
+    clear_selection(s);
+    if let Some(toast) = snap.toast {
+        crate::undo::dismiss_offer(s, toast);
+    }
+    let open: Vec<String> = s.tabs.iter().map(Tab::uid).collect();
+    snap.doc.retain_open(&open);
+    update(s, |d| *d = snap.doc);
+    arrange_tabs(s, &snap.order, true);
+    sync_seen(s);
+    if *s.appearance_state.reduced_motion {
+        tx.instant();
+    } else {
+        tx.animated();
+    }
+    let title = match (snap.kind, redo) {
+        (UndoKind::Created, false) => t!("rune.undo.sectionUndone"),
+        _ => t!("rune.undo.sectionRestored"),
+    };
+    crate::status_toast::say(s, title, "");
+    true
+}
+
+/// Captures tab `uid`'s section membership immediately before closing it so ⇧⌘T can restore it.
+pub fn closed_membership(s: &App, uid: &str) -> Option<ClosedGroup> {
+    let sec = state(s).doc.section_of(uid)?;
+    let member_index = sec.members.iter().position(|m| m == uid)?;
+    Some(ClosedGroup::Section {
+        id: sec.id.clone(),
+        name: sec.name.clone(),
+        member_index,
+        collapsed: sec.collapsed,
+    })
+}
+
+/// Pulls closed tab `uid` out of its section immediately so same-frame close + reopen stays exact.
+pub fn on_tab_closed(s: &mut App, uid: &str) {
+    if state(s).doc.section_of(uid).is_some() {
+        let gone = [uid.to_owned()];
+        update(s, |d| d.pull(&gone));
+    }
+    sync_seen(s);
+}
+
+/// Computes where a reopened section member should be inserted in `s.tabs` so an existing section
+/// stays at its current position instead of jumping back to a stale `fallback_index`.
+pub fn reopen_tab_index(s: &App, section_id: &str, member_index: usize, fallback_index: usize) -> usize {
+    let Some(sec) = state(s).doc.get(section_id) else {
+        return fallback_index.min(s.tabs.len());
+    };
+    let open_indices: Vec<usize> = sec.members.iter().filter_map(|m| s.tab_at(m)).collect();
+    if open_indices.is_empty() {
+        return fallback_index.min(s.tabs.len());
+    }
+    if member_index == 0 {
+        open_indices[0]
+    } else if let Some(&prev) = open_indices.get(member_index - 1) {
+        (prev + 1).min(s.tabs.len())
+    } else {
+        (open_indices.last().copied().unwrap_or(0) + 1).min(s.tabs.len())
+    }
+}
+
+/// Restores reopened tab `uid` back into its original sidebar section (or recreates a 1-tab
+/// section that dissolved when its last tab closed), persisting both `sidebar.sections` and tabs.
+pub fn restore_closed(s: &mut App, uid: &str, id: &str, name: &str, member_index: usize, collapsed: bool, activate: bool) {
+    let uid_owned = uid.to_owned();
+    update(s, |d| {
+        d.pull(std::slice::from_ref(&uid_owned));
+        if let Some(sec) = d.get_mut(id) {
+            let at = member_index.min(sec.members.len());
+            sec.members.insert(at, uid_owned.clone());
+            if activate {
+                sec.collapsed = false;
+            }
+        } else {
+            let unique = d.unique_name(name, id);
+            d.sections.push(Section {
+                id: id.to_owned(),
+                name: unique,
+                collapsed: if activate { false } else { collapsed },
+                members: vec![uid_owned.clone()],
+            });
+        }
+    });
+    rearrange(s, |_| {});
+    sync_seen(s);
 }
 
 pub fn close_tabs(s: &mut App, uids: &[String], tx: &mut Tx) {
