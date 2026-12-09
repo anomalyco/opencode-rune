@@ -243,6 +243,11 @@ pub struct ToolSummary {
 }
 
 impl ToolSummary {
+    /// Derived single-line tool title from `(name, self.input)`.
+    pub fn title(&self, name: &str) -> String {
+        tool_title_from_scan(name, &self.input)
+    }
+
     pub fn error(&self) -> Option<&str> {
         match &self.meta {
             MetaDetail::Error(e) => Some(e),
