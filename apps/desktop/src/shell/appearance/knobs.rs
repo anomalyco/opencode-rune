@@ -644,48 +644,56 @@ pub fn toggle(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 fn plain_escape(ev: &KeyEvent) -> bool {
-    ev.key == rune::Key::Escape
-        && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift)
+    ev.key == rune::Key::Escape && ev.mods == rune::Mods::default()
 }
 
-/// Closes an open knobs dropdown/picker menu first, then the tuning layer itself, on unmodified
-/// `Escape`.
-pub fn escape(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !cfg!(feature = "knobs") || !s.diag.knobs.open || !plain_escape(ev) {
+/// What an open tuning layer takes besides its own panel: unmodified `Escape` closes an open
+/// knobs menu first, then the layer, and `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+Shift+[` /
+/// `Ctrl+Alt+Shift+]` on Windows and Linux) cycles through visible groups. Focused inputs own
+/// their keys, so they call this too.
+pub fn open_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !cfg!(feature = "knobs") || !s.diag.knobs.open {
         return false;
     }
-    if !rune_knobs::key(&mut s.diag.knobs, ev) {
+    // `rune_knobs::key` closes the menu or the layer; its slide motion is not wanted here.
+    if plain_escape(ev) {
+        if !rune_knobs::key(&mut s.diag.knobs, ev) {
+            return false;
+        }
+        tx.instant();
+        return true;
+    }
+    if !(ev.mods.ctrl || ev.mods.cmd) || !ev.mods.alt || tx.key_modifier_state().alt_graph() {
         return false;
     }
-    tx.instant();
-    true
+    // A focused host input's IME composition owns these chords: `[` and `]` are text there.
+    if (s.composer.focused && s.composer.is_composing())
+        || (s.search.focused && s.search.is_composing())
+    {
+        return false;
+    }
+    static KEYBINDS: std::sync::OnceLock<(rune::Keybind, rune::Keybind, rune::Keybind)> =
+        std::sync::OnceLock::new();
+    let (prev, next, toggle) = KEYBINDS.get_or_init(|| {
+        (rune_knobs::prev_group_keybind(), rune_knobs::next_group_keybind(), rune_knobs::keybind())
+    });
+    if toggle.matches_tx(ev, tx) || !(prev.matches_tx(ev, tx) || next.matches_tx(ev, tx)) {
+        return false;
+    }
+    let groups = visible_groups(s);
+    rune_knobs::key_groups(&mut s.diag.knobs, groups, ev, tx)
 }
 
-/// ⌥⇧⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) toggles the layer; while open, Esc closes an
-/// open knobs menu first, then the layer, and `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+Shift+[` /
-/// `Ctrl+Alt+Shift+]` on Windows and Linux) cycles through visible groups.
+/// ⌥⇧⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) toggles the layer; while open it also takes
+/// the keys [`open_key`] handles.
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !cfg!(feature = "knobs") {
         return false;
     }
-    if crate::keymap::Bind::Knobs.matches_tx(ev, tx) {
+    if !tx.key_modifier_state().alt_graph() && crate::keymap::Bind::Knobs.matches_tx(ev, tx) {
         return toggle(s, tx);
     }
-    let group_step = !tx.key_modifier_state().alt_graph()
-        && (rune_knobs::prev_group_keybind().matches_tx(ev, tx)
-            || rune_knobs::next_group_keybind().matches_tx(ev, tx));
-    if !s.diag.knobs.open
-        || !(plain_escape(ev) || group_step)
-        || rune_knobs::keybind().matches_tx(ev, tx)
-    {
-        return false;
-    }
-    let groups = visible_groups(s);
-    if !rune_knobs::key_groups(&mut s.diag.knobs, groups, ev, tx) {
-        return false;
-    }
-    tx.instant();
-    true
+    open_key(s, ev, tx)
 }
 
 pub fn layer(s: &App, dark: bool) -> El {
