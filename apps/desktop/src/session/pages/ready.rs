@@ -4,7 +4,7 @@
 //! metadata stub needed for `open_page` freshness checks and `schedule_history`.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use opencode_kit::model::Message;
 
@@ -18,13 +18,15 @@ pub(super) enum ReadyEntry {
     /// Full prefetched newest page not yet adopted into `App::transcripts`.
     Loaded(Arc<Page>),
     /// Metadata-only stub after `messages` and `images` moved into `App::transcripts`.
-    Adopted(Arc<Page>),
+    /// `taken` records the original `Arc<Page>` identity only when `take_for_open` raced an
+    /// undrained `pool.results` delivery (`strong_count > 1`), so `poll_pages` skips merging it twice.
+    Adopted { stub: Arc<Page>, taken: Option<Weak<Page>> },
 }
 
 impl ReadyEntry {
     pub(super) fn page(&self) -> &Arc<Page> {
         match self {
-            Self::Loaded(p) | Self::Adopted(p) => p,
+            Self::Loaded(p) | Self::Adopted { stub: p, .. } => p,
         }
     }
 
@@ -35,7 +37,7 @@ impl ReadyEntry {
     pub(super) fn loaded_bytes(&self) -> usize {
         match self {
             Self::Loaded(p) => p.bytes,
-            Self::Adopted(_) => 0,
+            Self::Adopted { .. } => 0,
         }
     }
 }
@@ -127,20 +129,20 @@ pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
         return;
     }
     if let Some(entry) = ready.iter_mut().find(|e| matches!(e, ReadyEntry::Loaded(s) if Arc::ptr_eq(s, page))) {
-        *entry = ReadyEntry::Adopted(meta_stub(page));
+        *entry = ReadyEntry::Adopted { stub: meta_stub(page), taken: None };
         return;
     }
     if !should_store(ready, page) {
         return;
     }
     if let Some(existing) = ready.iter_mut().find(|e| e.page().key.id == page.key.id) {
-        let same_stub = matches!(existing, ReadyEntry::Adopted(s) if s.epoch == page.epoch && s.key == page.key && s.explicit_open == page.explicit_open && s.cursor == page.cursor);
+        let same_stub = matches!(existing, ReadyEntry::Adopted { stub: s, .. } if s.epoch == page.epoch && s.key == page.key && s.explicit_open == page.explicit_open && s.cursor == page.cursor);
         if !same_stub {
-            *existing = ReadyEntry::Adopted(meta_stub(page));
+            *existing = ReadyEntry::Adopted { stub: meta_stub(page), taken: None };
         }
         return;
     }
-    ready.push_back(ReadyEntry::Adopted(meta_stub(page)));
+    ready.push_back(ReadyEntry::Adopted { stub: meta_stub(page), taken: None });
     trim_meta(ready);
 }
 
@@ -154,14 +156,31 @@ pub(super) fn take_for_open(ready: &mut VecDeque<ReadyEntry>, id: &str) -> OpenC
     };
     match entry {
         ReadyEntry::Loaded(page) => {
-            ready.push_back(ReadyEntry::Adopted(meta_stub(&page)));
+            let taken = (Arc::strong_count(&page) > 1).then(|| Arc::downgrade(&page));
+            ready.push_back(ReadyEntry::Adopted { stub: meta_stub(&page), taken });
             OpenCache::Loaded(page)
         }
-        ReadyEntry::Adopted(stub) => {
-            ready.push_back(ReadyEntry::Adopted(stub.clone()));
-            OpenCache::Adopted(stub)
+        ReadyEntry::Adopted { stub, taken } => {
+            let out = stub.clone();
+            ready.push_back(ReadyEntry::Adopted { stub, taken });
+            OpenCache::Adopted(out)
         }
     }
+}
+
+/// Returns `true` once if `page` was already handed to `open_page` via `take_for_open` while
+/// this duplicate `Arc<Page>` waited in `pool.results`, clearing the weak marker.
+pub(super) fn consume_taken(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) -> bool {
+    let ptr = Arc::as_ptr(page);
+    for entry in ready.iter_mut() {
+        if let ReadyEntry::Adopted { taken, .. } = entry
+            && taken.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), ptr))
+        {
+            *taken = None;
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn peek(ready: &mut VecDeque<ReadyEntry>, id: &str) -> Option<Arc<Page>> {
@@ -183,7 +202,7 @@ pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {
         .iter()
         .filter_map(|e| match e {
             ReadyEntry::Loaded(p) => Some(p),
-            ReadyEntry::Adopted(_) => None,
+            ReadyEntry::Adopted { .. } => None,
         })
         .flat_map(|p| p.messages.iter())
         .filter_map(|m| match m {

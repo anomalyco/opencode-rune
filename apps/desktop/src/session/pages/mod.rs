@@ -432,6 +432,7 @@ impl Pages {
         match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::peek(&mut q.ready, id), QueueState::Stopped => None }
     }
     pub(super) fn adopt(&self, page: &Arc<Page>) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { ready::adopt_arc(&mut q.ready, page); } }
+    pub(super) fn consume_taken(&self, page: &Arc<Page>) -> bool { match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::consume_taken(&mut q.ready, page), QueueState::Stopped => false } }
     pub(super) fn set_bridge_users(&self, id: String, uids: Vec<String>) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { if uids.is_empty() { q.bridge_users.remove(&id); } else { q.bridge_users.insert(id, uids); } } }
     pub(super) fn remove_bridge_users(&self, id: &str) { if let QueueState::Running(q) = &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { q.bridge_users.remove(id); } }
     fn take_for_open(&self, id: &str) -> ready::OpenCache { match &mut *self.shared.0.lock().unwrap_or_else(PoisonError::into_inner) { QueueState::Running(q) => ready::take_for_open(&mut q.ready, id), QueueState::Stopped => ready::OpenCache::Miss } }
@@ -675,10 +676,11 @@ impl crate::App {
             pool.set_active(active_route);
         }
         let current_epoch = self.pages.pool.as_ref().map_or(0, Pages::epoch);
-        let mut changed = self.read_shown_session(tx);
+        let mut changed = false;
         let (bounded, started, mut shown, mut seen) = (!crate::headless() || crate::harness_writes(), Instant::now(), 0usize, 0usize);
         loop {
-            if bounded && (shown >= 2 || seen >= 32 || (shown >= 1 && started.elapsed() >= Duration::from_millis(3))) { tx.wake_after(Duration::ZERO); break; }
+            // Cap adoption to 1 page per frame and wake immediately so multi-page landings slice cleanly.
+            if bounded && (shown >= 1 || seen >= 32 || (seen > 0 && started.elapsed() >= Duration::from_millis(3))) { tx.wake_after(Duration::ZERO); break; }
             let Some((epoch, result)) = self.pages.pool.as_ref().and_then(|p| p.results.try_recv().ok()) else { break };
             seen += 1;
             if epoch != current_epoch { changed |= self.discard_obsolete_page(result, tx); continue; }
@@ -690,9 +692,15 @@ impl crate::App {
                 // below, so a later tab visit can reuse it without reading again.
                 changed |= self.judge_sends_by_page(&page.key.id, &page.messages);
                 self.check_sends();
+                if self.pages.pool.as_ref().is_some_and(|p| p.consume_taken(page)) { continue; }
             }
             match result {
-                Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || self.transcripts.contains_key(&page.key.id) => { self.show_page_arc(page, tx); shown += 1; changed = true; }
+                Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || self.transcripts.contains_key(&page.key.id) => {
+                    let upgrade = (!page.explicit_open && !page.history && self.route == crate::Route::here(page.key.id.clone())).then(|| page.key.id.clone());
+                    self.show_page_arc(page, tx);
+                    if let Some(id) = upgrade && self.live() && !self.queue.starts.has(&id) && !self.pages.sync.live(&id) && !self.pages.is_fetching_newest(&id) && let Some(pool) = &self.pages.pool { pool.request(self.page_key(&id), true); }
+                    shown += 1; changed = true;
+                }
                 Ok(page) if !page.history && self.page_key(&page.key.id).updated <= page.key.updated => {
                     changed |= crate::subagents::marks::note_messages(self, &page.key.id, &page.messages);
                 }
@@ -739,6 +747,8 @@ impl crate::App {
                 _ => {}
             }
         }
+        // Run after draining `pool.results` so a ready page in the channel unwraps uniquely instead of cloning.
+        if !bounded || shown == 0 { changed |= self.read_shown_session(tx); }
         changed |= self.poll_open(tx);
         changed |= self.tell_stall();
         // Each timed history (the first page's wait, a slow or stuck older page).
