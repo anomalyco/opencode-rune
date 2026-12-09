@@ -26,6 +26,8 @@ pub struct Event {
     pub verb: Verb,
     pub kind: Kind,
     pub failed: bool,
+    /// True while the originating tool call itself is still executing (`ToolStatus::Running`).
+    pub running: bool,
     /// What opening the row lists: a subagent's task or a shell's command.
     pub title: Option<String>,
     pub agent: Option<String>,
@@ -48,25 +50,27 @@ pub fn tool_event_summary(
     }
     let subagent = kind == Kind::Subagent;
     let follow_up = subagent && summary.input_session_id().is_some();
+    let running = *status == ToolStatus::Running;
     let non_empty = |s: Option<&str>| s.filter(|x| !x.is_empty()).map(str::to_owned);
     let item = |verb, failed| Event {
         verb,
         kind,
         failed,
-        title: non_empty(if subagent { summary.input.description.as_deref() } else { summary.input.command.as_deref() })
+        running,
+        title: non_empty(if subagent { summary.input.description() } else { summary.input.command() })
             .or_else(|| (subagent && !title.is_empty()).then(|| title.to_owned())),
         agent: if subagent { summary.agent_non_empty().map(str::to_owned) } else { None },
         session: if subagent { summary.subagent_session().map(str::to_owned) } else { None },
-        shell: if subagent { None } else { non_empty(summary.shell_id.as_deref()) },
-        count: summary.repeat_count,
+        shell: if subagent { None } else { non_empty(summary.shell_id()) },
+        count: summary.repeat_count(),
     };
     if *status == ToolStatus::Running {
         return Some(item(if follow_up { Verb::Updated } else { Verb::Started }, false));
     }
     let background = if subagent {
-        summary.meta_status.as_deref() != Some("completed")
+        summary.meta_status() != Some("completed")
     } else {
-        summary.meta_status.as_deref() == Some("running") || summary.input.input_background == Some(true)
+        summary.meta_status() == Some("running") || summary.input.input_background == Some(true)
     };
     let verb = if background { Verb::Started } else { Verb::Ran };
     if *status == ToolStatus::Error {
@@ -93,6 +97,7 @@ pub fn notice_event(n: &Notice) -> Option<Event> {
         verb,
         kind: if f.subagent { Kind::Subagent } else { Kind::Shell },
         failed,
+        running: false,
         title: f.data.clone().filter(|t| !t.is_empty()),
         agent: f.agent.clone(),
         session: f.child.clone(),

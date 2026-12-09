@@ -59,7 +59,7 @@ pub fn script_output_text(c: &Call) -> String {
 
 /// Whether a flat `execute` block under `full_codemode` renders rows below its title line.
 pub(super) fn shows_flat_body(c: &Call, after_changes: bool) -> bool {
-    let any_calls = c.summary().execute.as_deref().is_some_and(|e| e.has_any_tool_str);
+    let any_calls = c.summary().execute().is_some_and(|e| e.has_any_tool_str);
     let has_err = has_error(c);
     let has_out = !has_err && !after_changes && !script_output_cow(c).is_empty();
     any_calls || has_err || has_out
@@ -70,7 +70,7 @@ pub(super) fn shows_flat_body(c: &Call, after_changes: bool) -> bool {
 /// title locked open over flush-left calls in the UI sans face, with `Output` moving after the
 /// script's file changes when `after_changes` is true.
 pub fn execute<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes: bool) -> El {
-    let any_calls = c.summary().execute.as_deref().is_some_and(|e| e.has_any_tool_str);
+    let any_calls = c.summary().execute().is_some_and(|e| e.has_any_tool_str);
     let error = error(c);
     let out = if error.is_some() || after_changes { std::borrow::Cow::Borrowed("") } else { script_output_cow(c) };
     let output_here = !out.is_empty();
@@ -127,6 +127,17 @@ struct FlatCallsPlan {
     visible: Box<[FlatCall]>,
 }
 
+impl FlatCallsPlan {
+    fn retained_bytes(&self) -> usize {
+        self.visible.iter().fold(std::mem::size_of::<Self>(), |acc, fc| {
+            acc.saturating_add(std::mem::size_of::<FlatCall>())
+                .saturating_add(fc.tool.len())
+                .saturating_add(fc.raw_input.as_deref().map_or(0, str::len))
+                .saturating_add(fc.args_summary.as_deref().map_or(0, str::len))
+        })
+    }
+}
+
 fn build_flat_calls_plan(raw_meta: &str, limit: usize) -> FlatCallsPlan {
     #[derive(serde::Deserialize)]
     struct Meta<'a> {
@@ -180,17 +191,37 @@ fn build_flat_calls_plan(raw_meta: &str, limit: usize) -> FlatCallsPlan {
     FlatCallsPlan { total, hidden, last_error, visible }
 }
 
+const FLAT_CALLS_CAP: usize = 8;
+const FLAT_CALLS_MAX_BYTES: usize = 4 << 20;
+type PlanKey = (Box<str>, u64, usize);
+
+thread_local! {
+    static FLAT_CALLS_CACHE: RefCell<Vec<(PlanKey, usize, Rc<FlatCallsPlan>)>> = const { RefCell::new(Vec::new()) };
+    static FLAT_CALLS_REST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rest_flat_calls_cache() {
+    FLAT_CALLS_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        cache.clear();
+        cache.shrink_to_fit();
+    });
+}
+
 fn flat_calls_plan(id: &str, payload: &ToolPayload, limit: usize) -> Rc<FlatCallsPlan> {
-    type PlanKey = (Box<str>, u64, usize);
-    thread_local! {
-        static CACHE: RefCell<Vec<(PlanKey, Rc<FlatCallsPlan>)>> = const { RefCell::new(Vec::new()) };
-    }
     let hash = payload.summary().metadata_hash;
-    super::fifo_cache(
-        &CACHE,
-        8,
+    super::byte_lru_cache(
+        &FLAT_CALLS_CACHE,
+        &FLAT_CALLS_REST,
+        rest_flat_calls_cache,
+        FLAT_CALLS_CAP,
+        FLAT_CALLS_MAX_BYTES,
         |(cid, h, lim)| *h == hash && *lim == limit && cid.as_ref() == id,
-        || ((id.into(), hash, limit), Rc::new(build_flat_calls_plan(payload.raw_metadata(), limit))),
+        || {
+            let plan = build_flat_calls_plan(payload.raw_metadata(), limit);
+            let bytes = id.len().saturating_add(plan.retained_bytes());
+            ((id.into(), hash, limit), bytes, Rc::new(plan))
+        },
     )
 }
 
@@ -240,8 +271,7 @@ pub fn error(c: &Call) -> Option<String> {
     has_error(c).then(|| {
         let raw = c
             .summary()
-            .error
-            .as_deref()
+            .error()
             .filter(|e| !e.is_empty() && *c.status == ToolStatus::Error)
             .unwrap_or(output(c));
         let text = strip_ansi(raw);

@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use opencode_kit::client::{DEFAULT_SERVER, Incoming, Request, Server, Write};
 use opencode_kit::model::{Inbox, Pending, Project, SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
-use rune::{KeyEvent, TextEdit, Tx, Waker};
+use rune::{KeyEvent, TextEdit, Tracked, Tx, Waker};
 
 use crate::pickers::PickerHost as _;
 use crate::shell::app_state::{
@@ -469,6 +469,21 @@ impl App {
         if !is_settings {
             tabs::navigation_switch::sync(self, &mut Tx::default());
         }
+        if let Route::Session { server: ref srv, ref id } = *self.route
+            && !srv.is_sidecar()
+            && Tracked::untracked(&self.launch).cold_transcripts.contains_key(id)
+            && let Some(t) = Tracked::untracked(&self.transcripts).get(id).cloned()
+        {
+            let id = id.clone();
+            self.transcript_edits.remove(&mut self.transcripts, &id);
+            windows::peer::in_turn(self, |s| {
+                if s.transcripts.contains_key(&id) {
+                    s.launch.cold_transcripts.remove(&id);
+                } else {
+                    s.transcript_edits.edit_or_insert(&mut s.transcripts, &id, |dst, _| { *dst = t; (Some(0), ()) });
+                }
+            });
+        }
         *self.diag.status = self.live_status();
         self.resume_settings_page();
         true
@@ -638,10 +653,21 @@ impl App {
         if self.stops.pending(id) {
             return false;
         }
+        if !self.running.is_empty() && self.running.iter().any(|x| x != id && self.descends(x, id)) {
+            return true;
+        }
+        if !self.inboxes.is_empty()
+            && self.inboxes.iter().any(|(x, inbox)| {
+                x != id && (!inbox.items.is_empty() || inbox.compaction.is_some()) && self.descends(x, id)
+            })
+        {
+            return true;
+        }
+        if !self.pending.iter().any(|p| matches!(p, Pending::Permission { .. })) {
+            return false;
+        }
         let root = self.root_of(id);
-        self.running.iter().any(|x| x != id && self.descends(x, id))
-            || self.inboxes.iter().any(|(x, inbox)| x != id && (!inbox.items.is_empty() || inbox.compaction.is_some()) && self.descends(x, id))
-            || self.pending.iter().any(|p| matches!(p, Pending::Permission { .. }) && self.root_of(p.session()) == root)
+        self.pending.iter().any(|p| matches!(p, Pending::Permission { .. }) && self.root_of(p.session()) == root)
     }
 
     /// The composer's own session, as Desktop's session status (`sessionBusy` for `id`, plus

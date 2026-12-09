@@ -25,7 +25,6 @@ use super::{
     turn_of, turn_tail, user_bubble,
 };
 use crate::TimelineHost;
-use crate::activity::label::step_event;
 use crate::detail::Category;
 use crate::palette::Pal;
 use crate::run_state::{LiveActivity, TurnTailState};
@@ -214,6 +213,10 @@ impl RowSpec {
                                 } else {
                                     group_hash::of(s, t, range.clone(), group.is_some(), &detail, script_diffs, flatten_cm)
                                 };
+                                let tile_ver = group
+                                    .as_ref()
+                                    .filter(|_| disclosure.contains(":events:"))
+                                    .and_then(|at| group_hash::events_tile_stamp(s, at, &t.messages[*start..range.end], script_diffs));
                                 let ver = (
                                     turn_cx,
                                     slice_hash,
@@ -221,7 +224,7 @@ impl RowSpec {
                                     (group.is_none().then_some(*block), group),
                                     ([live, open, shutting, after], s.expanded().opening_tail_skip(&disclosure)),
                                     [pt.to_bits(), fade.to_bits()],
-                                    open_aux,
+                                    (open_aux, tile_ver),
                                 );
                                 return self.memo_row(p, shell, ver, || {
                                     if let Some(at) = group
@@ -230,7 +233,7 @@ impl RowSpec {
                                         let extra_after = extra_after_for(&steps, after);
                                         return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, at, *start..range.end, live, fade, &extra_after).pt(*pt));
                                     }
-                                    let blocks = turns::fold_with_flags(&entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
+                                    let blocks = turns::fold_with_flags((&t.session, *start), &entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
                                     self.wrap_block(s, &t.session, &blocks, *block, live, flat_exec, turns::block_row(s, p, &t.session, &blocks, *block, *start..end, live, fade, *pt, flat_exec))
                                 });
                             }
@@ -242,12 +245,13 @@ impl RowSpec {
                                 let range = *start + first.entry as usize..*start + last.entry as usize + 1;
                                 let open = s.expanded().contains(&self.key);
                                 let shutting = !open && crate::disclosure::is_shutting(s, &self.key);
+                                let tile_ver = group_hash::events_tile_stamp(s, at, &t.messages[*start..range.end], script_diffs);
                                 let ver = (
                                     turn_cx,
                                     group_hash::of(s, t, range.clone(), true, &detail, script_diffs, flatten_cm),
                                     group,
                                     pt.to_bits(),
-                                    [open, shutting],
+                                    ([open, shutting], tile_ver),
                                 );
                                 return self.memo_row(p, shell, ver, || {
                                     let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else { return self.wrap(s, col()) };
@@ -259,17 +263,12 @@ impl RowSpec {
                             if let Some(at) = loc {
                                 let mi = *start + at.entry as usize;
                                 if let Some(step) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
-                                    let can_open = s.can_open_subagent();
-                                    let resolved = can_open
-                                        .then(|| step_event(&step))
-                                        .flatten()
-                                        .and_then(|e| s.resolve_subagent(&t.session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+                                    let sub_ver = group_hash::subagent_row_stamp(s, &t.session, &step);
                                     let ver = (
                                         turn_cx,
                                         group_hash::detail_of(s, t, mi..mi + 1, &detail, script_diffs, flatten_cm),
                                         *at,
-                                        resolved.as_deref(),
-                                        can_open,
+                                        sub_ver,
                                         pt.to_bits(),
                                     );
                                     return self.memo_row(p, shell, ver, || {
@@ -472,33 +471,33 @@ impl RowSpec {
                     let compacting = super::tail::live_compaction(t, s.session_revert(session));
                     let fades_mask = super::tail::sync_fades(s, session, &tk, tail_state, &detail, compacting, shown, interrupted, has_text);
                     let footer_vis = fades_mask.is_some_and(|m| m[2]);
-                    let words = crate::working::status(s, session, run_st);
+                    let words = crate::working::status(s, run_st);
                     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
                     let live_thought_ver = (is_thinking
                         && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped)
                         .then(|| {
                             let revert = s.session_revert(session);
-                            let lt = crate::working::live_thoughts(&t.messages[..t.visible_len(revert)], &detail)?;
+                            let lt = crate::working::live_thoughts(&t.messages[..t.visible_len(revert)], &detail);
                             let default_open = detail.expanded(Category::Thinking);
-                            let open = lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open);
-                            let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
-                            let async_ver = (open || closing).then(|| {
-                                let has_math = lt.parts.iter().any(|pt| rune_kit::math::may_have_math(pt.body));
-                                if has_math && let Some(m) = s.math_client() { m.hold(); }
-                                (
-                                    has_math.then(super::row_height::math_version_tracked),
-                                    lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(|| s.diagrams().open_id()),
-                                )
+                            let open = lt.as_ref().is_some_and(|lt| lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open));
+                            let heading = super::tail::thought_heading(s, session, lt.as_ref(), open);
+                            let details = lt.map(|lt| {
+                                let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
+                                let async_ver = (open || closing).then(|| {
+                                    let has_math = lt.parts.iter().any(|pt| rune_kit::math::may_have_math(pt.body));
+                                    if has_math && let Some(m) = s.math_client() { m.hold(); }
+                                    (has_math.then(super::row_height::math_version_tracked), lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(|| s.diagrams().open_id()))
+                                });
+                                let body_hash = (open || closing).then(|| {
+                                    let mut h = std::hash::DefaultHasher::new();
+                                    fade.to_bits().hash(&mut h);
+                                    for part in &lt.parts { (part.body, part.streaming).hash(&mut h); }
+                                    h.finish()
+                                });
+                                (lt.key, lt.has_details, open, closing, body_hash, async_ver)
                             });
-                            let body_hash = (open || closing).then(|| {
-                                let mut h = std::hash::DefaultHasher::new();
-                                fade.to_bits().hash(&mut h);
-                                for part in &lt.parts { (part.body, part.streaming).hash(&mut h); }
-                                h.finish()
-                            });
-                            Some((lt.key, lt.heading, lt.has_details, open, closing, body_hash, async_ver))
-                        })
-                        .flatten();
+                            (heading, details)
+                        });
                     {
                         let launch_ver = is_active.then(|| {
                             let f = &s.working_state().fades;
@@ -781,7 +780,7 @@ impl RowSpec {
                     }
                     TurnRowKind::Fallback => {}
                 }
-                let blocks = turns::fold_with_flags(&entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
+                let blocks = turns::fold_with_flags((&t.session, *start), &entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
                 return match blocks.get(*block) {
                     Some(Block::Text { body, live, msg, part, .. }) => {
                         let mi = start + msg;

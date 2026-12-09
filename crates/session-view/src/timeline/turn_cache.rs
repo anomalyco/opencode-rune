@@ -19,8 +19,9 @@ use crate::turns::Entry;
 
 const CHUNK: usize = 64;
 const KEPT: usize = 64;
+const REST_KEPT: usize = 16;
 
-type Flags = (Detail, bool, bool, bool, u32);
+type Flags = (Detail, bool, bool, bool, bool, u32);
 
 struct Chunk {
     end: usize,
@@ -90,8 +91,8 @@ thread_local! {
     static TURNS: RefCell<SessionLru<OwnedTurnKey, Turn, KEPT>> = RefCell::new(SessionLru::new());
 }
 
-fn flags_of(detail: &Detail, script_diffs: bool, flatten: bool, turn_diffs: bool) -> Flags {
-    (*detail, script_diffs, flatten, turn_diffs, crate::scroller::device_scale().to_bits())
+fn flags_of(detail: &Detail, script_diffs: bool, flatten: bool, turn_diffs: bool, tiles: bool) -> Flags {
+    (*detail, script_diffs, flatten, turn_diffs, tiles, crate::scroller::device_scale().to_bits())
 }
 
 /// Fast-forwards `span::project` past unchanged frozen prefix chunks starting at `start`.
@@ -113,10 +114,10 @@ pub(super) fn prefix<S: TimelineHost>(
     if detail.placement(Category::Commentary) != Placement::Separate {
         return None;
     }
-    let flags = flags_of(detail, script_diffs, flatten, turn_diffs);
+    let flags = flags_of(detail, script_diffs, flatten, turn_diffs, s.timeline_tiles());
     let lookup = (s.transcript_source_id(), t.session.as_str(), t.messages.get(start)?.id());
-    TURNS.with_borrow(|cache| {
-        let turn = cache.get(&lookup as &dyn TurnKey).filter(|k| k.start == start && k.flags == flags)?;
+    TURNS.with_borrow_mut(|cache| {
+        let turn = cache.get_mut(&lookup as &dyn TurnKey).filter(|k| k.start == start && k.flags == flags)?;
         let from = if turn.version == version {
             usize::MAX
         } else {
@@ -162,6 +163,7 @@ pub(super) fn rows<S: TimelineHost>(
     let total_len = (prefix_end - start) + steps.len();
     // With grouped/hidden commentary, future calls can change placement before the suffix.
     // The ordinary fold remains the authority for those turns and for unversioned hosts.
+    let tiles = s.timeline_tiles();
     let Some(version) = s.transcript_version(&t.session) else {
         let fallback;
         let all = if prefix_end > start {
@@ -170,7 +172,7 @@ pub(super) fn rows<S: TimelineHost>(
         } else {
             steps
         };
-        return super::turn_rows(&mut out.pending, all, start, end, live, detail, script_diffs, flatten);
+        return super::turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten, tiles);
     };
     if total_len < CHUNK || end - start != total_len || detail.placement(Category::Commentary) != Placement::Separate {
         let fallback;
@@ -180,12 +182,12 @@ pub(super) fn rows<S: TimelineHost>(
         } else {
             steps
         };
-        return super::turn_rows(&mut out.pending, all, start, end, live, detail, script_diffs, flatten);
+        return super::turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten, tiles);
     }
     let source_id = s.transcript_source_id();
     let msg_id = t.messages[start].id();
     let lookup = (source_id, t.session.as_str(), msg_id);
-    let flags = flags_of(detail, script_diffs, flatten, turn_diffs);
+    let flags = flags_of(detail, script_diffs, flatten, turn_diffs, tiles);
     let mut turn = TURNS
         .with_borrow_mut(|cache| cache.remove(&lookup as &dyn TurnKey))
         .filter(|k| k.start == start && k.flags == flags)
@@ -230,6 +232,7 @@ pub(super) fn rows<S: TimelineHost>(
             detail,
             script_diffs,
             flatten,
+            tiles,
         );
         blocks += chunk.blocks;
         cursor = next;
@@ -244,6 +247,7 @@ pub(super) fn rows<S: TimelineHost>(
         }
     }
     project_tail(
+        &t.session,
         &mut out.pending,
         &slice_entries[cursor - slice_base..end - slice_base],
         start,
@@ -254,11 +258,23 @@ pub(super) fn rows<S: TimelineHost>(
         detail,
         script_diffs,
         flatten,
+        tiles,
     );
     turn.version = version;
     let key = OwnedTurnKey(source_id, t.session.clone(), msg_id.to_owned());
+    super::lru::ensure_rest_hook();
     TURNS.with_borrow_mut(|cache| {
         cache.insert_or_evict(key, turn);
+    });
+}
+
+pub(super) fn rest_trim(kept: &[(u64, String)]) {
+    TURNS.with(|cell| {
+        let Ok(mut m) = cell.try_borrow_mut() else { return };
+        if !kept.is_empty() {
+            m.retain(|k, _| kept.iter().any(|(src, id)| *src == k.0 && id == &k.1));
+        }
+        m.trim_to(REST_KEPT);
     });
 }
 
@@ -322,11 +338,12 @@ fn project_chunk(
     detail: &Detail,
     script_diffs: bool,
     flatten: bool,
+    tiles: bool,
 ) -> Chunk {
     let mut rows = Vec::new();
-    super::turn_rows(&mut rows, steps, from, end, true, detail, script_diffs, flatten);
+    super::turn_rows(&t.session, &mut rows, steps, from, end, true, detail, script_diffs, flatten, tiles);
     let count = relocate_rows(&mut rows, start, from, blocks, true);
-    rhythm::space(t, &mut rows);
+    rhythm::space(t, tiles, &mut rows);
     let mut last_step = None;
     let mut last_reply = None;
     let mut aborted = false;
@@ -361,6 +378,7 @@ fn project_chunk(
 
 #[allow(clippy::too_many_arguments)]
 fn project_tail(
+    session: &str,
     out: &mut Vec<RowSpec>,
     steps: &[Entry],
     start: usize,
@@ -371,8 +389,9 @@ fn project_tail(
     detail: &Detail,
     script_diffs: bool,
     flatten: bool,
+    tiles: bool,
 ) {
     let base = out.len();
-    super::turn_rows(out, steps, from, end, live, detail, script_diffs, flatten);
+    super::turn_rows(session, out, steps, from, end, live, detail, script_diffs, flatten, tiles);
     relocate_rows(&mut out[base..], start, from, blocks, false);
 }

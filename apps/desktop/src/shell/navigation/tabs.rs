@@ -82,39 +82,57 @@ pub fn vertical(s: &App, p: &Pal) -> El {
         }
         let sec_id = format!("tabgroup:{}", g.id);
         let collapsed = nav.collapsed.contains(&sec_id);
-        let gid = g.id.clone();
-        let hdr = row()
-            .key(format!("nav-tabgrp-hdr-{}", g.id))
-            .role("button")
-            .label(g.name.clone())
-            .expanded(!collapsed)
-            .w_full()
-            .h(24.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(4.0)
-            .hover(p.hover)
-            .focus_inset(p)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                let c = &mut super::state_mut(s).collapsed;
-                if !c.remove(&sec_id) {
-                    c.insert(sec_id.clone());
-                }
-            })
-            .on_secondary_press(move |s: &mut App, press, tx| {
-                groups::open_group_options(s, &gid, press.into(), tx);
-            })
-            .child(
-                icon(&ic::CHEVRON_DOWN, 12.0)
-                    .color(p.icon_muted)
-                    .icon_rotation(if collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 })
-                    .mirror_in_rtl(),
-            )
-            .child(el().size(8.0, 8.0).radius(4.0).fill(groups::swatch_color(p, g.color)))
-            .child(text(g.name.clone()).font(GROUP_HEAD).color(p.muted).truncate())
-            .child(spacer());
+        let chevron = icon(&ic::CHEVRON_DOWN, 12.0)
+            .color(p.icon_muted)
+            .icon_rotation(if collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 })
+            .mirror_in_rtl();
+        let dot = el().size(8.0, 8.0).radius(4.0).fill(groups::swatch_color(p, g.color));
+        let hdr = if let Some(field) = groups::editing(s, &g.id) {
+            row()
+                .key(format!("nav-tabgrp-hdr-{}", g.id))
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(4.0)
+                .child(chevron)
+                .child(dot)
+                .child(groups::rename_field(p, field, GROUP_HEAD))
+        } else {
+            let gid = g.id.clone();
+            let rename_id = g.id.clone();
+            row()
+                .key(format!("nav-tabgrp-hdr-{}", g.id))
+                .role("button")
+                .label(g.name.clone())
+                .expanded(!collapsed)
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(4.0)
+                .hover(p.hover)
+                .focus_inset(p)
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    tx.instant();
+                    let c = &mut super::state_mut(s).collapsed;
+                    if !c.remove(&sec_id) {
+                        c.insert(sec_id.clone());
+                    }
+                })
+                .on_double_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    groups::start_rename(s, &rename_id, tx);
+                })
+                .on_secondary_press(move |s: &mut App, press, tx| {
+                    groups::open_group_options(s, &gid, press.into(), tx);
+                })
+                .child(chevron)
+                .child(dot)
+                .child(text(g.name.clone()).font(GROUP_HEAD).color(p.muted).truncate())
+                .child(spacer())
+        };
         let mut block = col().key(format!("nav-tabgrp-{}", g.id)).w_full().gap(2.0).child(hdr);
         if !collapsed {
             block = block.child(sized_strip(s, p, &format!("nav-tabgrp-strip-{}", g.id), &indices));
@@ -165,34 +183,6 @@ fn sized_strip(s: &App, p: &Pal, key: &str, indices: &[usize]) -> El {
         .w_full()
         .h(h)
         .child(tab_strip::section_strip(s, p, key, indices, false))
-}
-
-/// Ordered horizontal tab indices for New navigation top-tabs mode.
-pub fn horizontal_indices(s: &App) -> Vec<usize> {
-    let doc = &super::state(s).groups.doc;
-    let group_ids: HashSet<&str> = doc.groups.iter().map(|g| g.id.as_str()).collect();
-    let unpinned: Vec<(usize, &Tab)> = s
-        .tabs
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t))
-        .collect();
-    let mut shown = Vec::new();
-    for g in &doc.groups {
-        shown.extend(
-            unpinned
-                .iter()
-                .filter(|(_, t)| !t.is_draft() && doc.membership.get(&nav_key(&t.server, &t.id)).map(String::as_str) == Some(g.id.as_str()))
-                .map(|(i, _)| *i),
-        );
-    }
-    shown.extend(
-        unpinned
-            .iter()
-            .filter(|(_, t)| t.is_draft() || !doc.membership.get(&nav_key(&t.server, &t.id)).is_some_and(|gid| group_ids.contains(gid.as_str())))
-            .map(|(i, _)| *i),
-    );
-    shown
 }
 
 /// Ordered horizontal tab indices + divider breaks for New navigation top-tabs mode.

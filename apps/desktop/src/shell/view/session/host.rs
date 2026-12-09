@@ -43,6 +43,9 @@ impl session_view::TimelineHost for App {
     fn smooth_timeline(&self) -> bool {
         self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
     }
+    fn timeline_tiles(&self) -> bool {
+        self.settings.timeline_tiles()
+    }
     fn timeline_highlighted_row(&self, session: &str) -> Option<&str> {
         plugin_host::services::timeline::highlighted_row(self, session)
     }
@@ -115,6 +118,9 @@ impl session_view::TimelineHost for App {
             Route::Session { id, .. } => Some(id.as_str()),
             _ => None,
         }
+    }
+    fn is_timeline_visible(&self) -> bool {
+        super::super::session_timeline_visible(self)
     }
     fn transcript(&self, session: &str) -> Option<&Transcript> {
         rune::Tracked::untracked(&self.transcripts).get(session)
@@ -307,6 +313,19 @@ impl session_view::TimelineHost for App {
     fn subagent_run(&self, parent: &str, call: &str, child: Option<&str>, status: &opencode_kit::model::ToolStatus) -> agent_rows::Run {
         self.agent_run(parent, call, child, status)
     }
+    fn subagent_waiting(&self, child: &str) -> bool {
+        self.pending.iter().any(|p| self.descends(p.session(), child))
+    }
+    fn shell_running(&self, shell: &str) -> bool {
+        let shells = self.kernel.slots.untracked(&crate::subagents::SHELLS);
+        shells.running().iter().any(|sh| sh.id == shell)
+            || shells
+                .jobs
+                .get(opencode_feature_subagents::SubagentsHost::server_scope(self))
+                .into_iter()
+                .flat_map(opencode_kit::model::JobTracker::running)
+                .any(|j| matches!(&j.kind, opencode_kit::model::JobKind::Shell { shell_id, .. } if shell_id == shell))
+    }
     fn prefetch_subagent(&self, child: &str) {
         self.prefetch_session(child);
     }
@@ -348,7 +367,7 @@ impl session_view::TimelineHost for App {
         // its server answers, so it is drawn as it will stand under them from the first frame.
         self.pages.more_above(session)
             || self.transcripts.get(session).is_some_and(opencode_kit::model::Transcript::has_cold)
-            || self.launch.cold_transcript.as_ref().is_some_and(|cold| cold.id == session && cold.older)
+            || self.launch.cold_transcripts.get(session).copied().unwrap_or(false)
     }
     fn watch_scroll_top(&self, session: &str) -> Option<Box<dyn Fn(rune::ScrollPos)>> {
         // `watch()` only clones an internal `Rc<Cell<f32>>`; read untracked so layout updates to

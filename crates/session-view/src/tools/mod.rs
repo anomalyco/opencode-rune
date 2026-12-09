@@ -210,7 +210,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
     }
     match c.name {
         "shell" if is_shell_msg => {
-            let (st, exit) = (c.summary().meta_status.as_deref(), c.summary().exit);
+            let (st, exit) = (c.summary().meta_status(), c.summary().exit());
             let has_err = matches!(st, Some("timeout" | "killed"))
                 || (st == Some("exited") && exit.is_some_and(|e| e != 0));
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
@@ -233,7 +233,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
             let sum = c.summary();
-            let opens = codemode::mcp_expandable(s, cx.session, sum, name, sum.repeat_count);
+            let opens = codemode::mcp_expandable(s, cx.session, sum, name, sum.repeat_count());
             Display::of(s, cx, c, opens).open()
         }
         _ => false,
@@ -279,7 +279,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_LLM_TOOL => codemode::codemode_llm_tool(s, p, cx, c),
             "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::group(s, p, cx, &[*c]),
-            "read" if c.summary().repeat_count.is_some() => codemode::repeated_read_tool(s, p, cx, c),
+            "read" if c.summary().repeat_count().is_some() => codemode::repeated_read_tool(s, p, cx, c),
             "read" => lists::read(s, p, cx, c),
             "list" | "glob" | "grep" => lists::search(s, p, cx, c),
             "webfetch" => lists::webfetch(s, p, cx, c),
@@ -299,10 +299,10 @@ fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let call = if Display::of(s, cx, c, true).open() { call.self_start() } else { call.w_full() };
     let call = call.child(console::shell(s, p, cx, c));
     let sum = c.summary();
-    let error = match sum.meta_status.as_deref() {
+    let error = match sum.meta_status() {
         Some("timeout") => opencode_i18n::t!("ui.tool.shell.timeout").to_string(),
         Some("killed") => opencode_i18n::t!("ui.tool.shell.cancelled").to_string(),
-        Some("exited") => match sum.exit.filter(|&e| e != 0) {
+        Some("exited") => match sum.exit().filter(|&e| e != 0) {
             Some(code) => opencode_i18n::t!("ui.tool.shell.exit", code = code.to_string()).to_string(),
             None => return call,
         },
@@ -442,7 +442,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     if let Some((label, danger)) = t.tag {
         words = words.child(crate::activity::tag(p, &label, danger));
     }
-    if let Some(badge) = codemode::repeat_badge(p, c.summary().repeat_count) {
+    if let Some(badge) = codemode::repeat_badge(p, c.summary().repeat_count()) {
         words = words.child(badge);
     }
     let mut button = row().key(id.clone()).h(28.0).gap(if t.compact { 6.0 } else { 0.0 }).center_y().shrink().min_w(0.0).frame_motion(INSTANT).child(words);
@@ -600,6 +600,43 @@ pub(crate) fn fifo_cache<K, V: Clone>(
             cache.remove(0);
         }
         cache.push((k, v.clone()));
+        v
+    })
+}
+
+pub(crate) type ByteLruSlot<K, V> = std::thread::LocalKey<std::cell::RefCell<Vec<(K, usize, V)>>>;
+
+/// Bounded thread-local LRU lookup helper with both entry-count and byte budgets.
+/// Always preserves the single newest entry even when it alone exceeds `max_bytes`.
+pub(crate) fn byte_lru_cache<K, V: Clone>(
+    slot: &'static ByteLruSlot<K, V>,
+    registered: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+    on_rest: fn(),
+    cap: usize,
+    max_bytes: usize,
+    matches: impl Fn(&K) -> bool,
+    make: impl FnOnce() -> (K, usize, V),
+) -> V {
+    registered.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(on_rest);
+        }
+    });
+    slot.with_borrow_mut(|cache| {
+        if let Some(pos) = cache.iter().position(|(k, _, _)| matches(k)) {
+            let entry = cache.remove(pos);
+            let out = entry.2.clone();
+            cache.push(entry);
+            return out;
+        }
+        let (k, bytes, v) = make();
+        let mut total: usize = cache.iter().map(|(_, b, _)| *b).fold(0, usize::saturating_add);
+        while !cache.is_empty() && (cache.len() >= cap || total.saturating_add(bytes) > max_bytes) {
+            let (_, old_b, _) = cache.remove(0);
+            total = total.saturating_sub(old_b);
+        }
+        cache.push((k, bytes, v.clone()));
         v
     })
 }

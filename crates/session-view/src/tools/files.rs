@@ -9,7 +9,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::hash::{Hash, Hasher};
 
-use rune::{El, col, icon, row, rule, text};
+use rune::{El, Span, col, icon, rich, row, rule, text};
 use rune_kit::diff::{FileDiff, parse};
 use serde_json::Value;
 
@@ -79,12 +79,13 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn diff(&self, path: &str) -> FileDiff {
+    fn diff(&self, path: &str) -> std::rc::Rc<FileDiff> {
         match self {
-            Source::Patch(_) | Source::LazyPatch { .. } => self
-                .patch_cow()
-                .and_then(|p| parse(&p).into_iter().next())
-                .unwrap_or_else(|| FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
+            Source::Patch(_) | Source::LazyPatch { .. } => std::rc::Rc::new(
+                self.patch_cow()
+                    .and_then(|p| parse(&p).into_iter().next())
+                    .unwrap_or_else(|| FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
+            ),
             Source::LazyInput(call) => cached_open_input_diff(call, path),
         }
     }
@@ -122,15 +123,55 @@ fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
     })
 }
 
-fn cached_open_input_diff(c: &Call, path: &str) -> FileDiff {
-    type DiffKey = (Box<str>, u64, Box<str>);
-    thread_local! {
-        static OPEN_DIFFS: RefCell<Vec<(DiffKey, FileDiff)>> = const { RefCell::new(Vec::new()) };
-    }
+const OPEN_DIFFS_CAP: usize = 4;
+const OPEN_DIFFS_MAX_BYTES: usize = 4 << 20;
+type OpenDiffKey = (Box<str>, u64, Box<str>);
+
+thread_local! {
+    static OPEN_DIFFS: RefCell<Vec<(OpenDiffKey, usize, std::rc::Rc<FileDiff>)>> = const { RefCell::new(Vec::new()) };
+    static OPEN_DIFFS_REST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rest_open_diffs() {
+    OPEN_DIFFS.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        cache.clear();
+        cache.shrink_to_fit();
+    });
+}
+
+fn file_diff_bytes(fd: &FileDiff) -> usize {
+    let hunks = fd.hunks.iter().fold(0usize, |acc, hk| {
+        let lines = hk.lines.iter().fold(0usize, |a, l| {
+            a.saturating_add(std::mem::size_of_val(l))
+                .saturating_add(l.text.len())
+                .saturating_add(l.changes.len().saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()))
+        });
+        acc.saturating_add(std::mem::size_of_val(hk)).saturating_add(hk.section.len()).saturating_add(lines)
+    });
+    let side_bytes = |side: rune_kit::diff::Side| {
+        fd.text(side).map_or(0, |t| {
+            let lines = t.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!t.is_empty() && !t.ends_with('\n'));
+            t.len().saturating_add(lines.saturating_mul(std::mem::size_of::<(u32, u32)>()))
+        })
+    };
+    std::mem::size_of_val(fd)
+        .saturating_add(hunks)
+        .saturating_add(fd.old_path.as_ref().map_or(0, String::len))
+        .saturating_add(fd.new_path.as_ref().map_or(0, String::len))
+        .saturating_add(side_bytes(rune_kit::diff::Side::Old))
+        .saturating_add(side_bytes(rune_kit::diff::Side::New))
+}
+
+fn cached_open_input_diff(c: &Call, path: &str) -> std::rc::Rc<FileDiff> {
     let hash = c.summary().input.input_hash;
-    super::fifo_cache(
+    super::byte_lru_cache(
         &OPEN_DIFFS,
-        4,
+        &OPEN_DIFFS_REST,
+        rest_open_diffs,
+        OPEN_DIFFS_CAP,
+        OPEN_DIFFS_MAX_BYTES,
         |(id, h, p)| *h == hash && id.as_ref() == c.id && p.as_ref() == path,
         || {
             let inp = c.payload.input();
@@ -139,7 +180,9 @@ fn cached_open_input_diff(c: &Call, path: &str) -> FileDiff {
             } else {
                 (inp["oldString"].as_str().unwrap_or(""), inp["newString"].as_str().unwrap_or(""))
             };
-            ((c.id.into(), hash, path.into()), FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT))
+            let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
+            let bytes = c.id.len().saturating_add(path.len()).saturating_add(file_diff_bytes(&fd));
+            ((c.id.into(), hash, path.into()), bytes, std::rc::Rc::new(fd))
         },
     )
 }
@@ -202,9 +245,9 @@ impl Item<'_> {
         super::fifo_cache(&CHAINED_COUNTS, 16, |k| *k == key, || (key, self.counts(self.chained().as_ref())))
     }
 
-    fn diffs(&self, chained: Option<FileDiff>) -> Vec<FileDiff> {
+    fn diffs(&self, chained: Option<FileDiff>) -> Vec<std::rc::Rc<FileDiff>> {
         match chained {
-            Some(fd) => vec![fd],
+            Some(fd) => vec![std::rc::Rc::new(fd)],
             None => self.entries.iter().map(|e| e.source.diff(e.path)).collect(),
         }
     }
@@ -246,15 +289,15 @@ fn lazy_patch_entry<'a>(
 /// never re-parse `c.payload.input()` per frame).
 fn entries<'a>(c: &Call<'a>) -> Vec<Entry<'a>> {
     let sum = c.summary();
-    if sum.files_len.is_some_and(|n| n > 0) {
-        return sum.files.iter().filter_map(|f| lazy_patch_entry(*c, f, true)).collect();
+    if sum.files_len().is_some_and(|n| n > 0) {
+        return sum.files().iter().filter_map(|f| lazy_patch_entry(*c, f, true)).collect();
     }
     if !sum.input.input_draws_card {
         return Vec::new();
     }
     let Some(p) = sum.input.path() else { return Vec::new() };
     let counts = if c.name == "write" {
-        sum.input.write_lines.map(|lines| (lines, 0))
+        sum.input.write_lines().map(|lines| (lines, 0))
     } else if matches!(c.name, "edit" | "multiedit") {
         cached_edit_counts(c, p)
     } else {
@@ -452,7 +495,7 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let diag_file = owner_sum.input.path().unwrap_or(item.path);
     let errors = first_entry
         .check_diagnostics
-        .then(|| diagnostics(p, &owner_sum.diagnostics, diag_file))
+        .then(|| diagnostics(p, owner_sum.diagnostics(), diag_file))
         .flatten();
     // The card's bottom corners round whichever section ends it: the errors, the change or the row.
     let end = errors.is_none();
@@ -462,13 +505,7 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         Some(at) => (&shown[..=at], &shown[at + 1..]),
         None => ("", shown),
     };
-    // A path reads left to right in any window, beside its icon: `src/util/` keeps its slash
-    // last and `format.ts` stays after it.
-    let mut words = row().key("name").dir(rune::Direction::Ltr).shrink().min_w(0.0).center_y();
-    if !dir.is_empty() {
-        words = words.child(text(dir.to_owned()).key("dir").font(PATH).color(p.muted).truncate_head().shrink().min_w(0.0));
-    }
-    words = words.child(text(name.to_owned()).key("file").font(PATH).color(p.text).truncate_fade().shrink().min_w(0.0));
+    let words = file_path_label(p, shown, dir, name);
     let kind = item.kind();
     let (chained, counts) = if open {
         let ch = item.chained();
@@ -604,6 +641,25 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     out
 }
 
+/// A file row's path, reading left to right beside its icon: `dir/` muted and `name` bright.
+///
+/// One head-elided `rich` text element keeps `name` flush against `dir/` and prevents Taffy from
+/// shrinking `name` proportionally beside `+N -M` while directory segments remain visible. Root
+/// files with no directory fade their trailing edge instead.
+fn file_path_label(p: &Pal, shown: &str, dir: &str, name: &str) -> El {
+    let label = if dir.is_empty() {
+        text(name.to_owned()).font(PATH).color(p.text).truncate_fade()
+    } else {
+        let spans = if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::new(dir.len(), shown.len()).color(p.text)]
+        };
+        rich(shown.to_owned(), spans).font(PATH).color(p.muted).truncate_head()
+    };
+    label.key("name").dir(rune::Direction::Ltr).shrink().min_w(0.0)
+}
+
 /// "Created", "Deleted" (13 px medium) or `+N` / `-M`, showing only the side that changed
 /// (`[data-component="diff-changes"] [data-empty] { display: none }`, `timeline-next.css:99-101`).
 fn change_badge(p: &Pal, kind: Kind, counts: (u64, u64)) -> Option<El> {
@@ -643,11 +699,7 @@ pub(super) fn counts_row_summary<S: TimelineHost>(
         Some(at) => (&shown[..=at], &shown[at + 1..]),
         None => ("", shown),
     };
-    let mut words = row().key("name").dir(rune::Direction::Ltr).shrink().min_w(0.0).center_y();
-    if !dir.is_empty() {
-        words = words.child(text(dir.to_owned()).key("dir").font(PATH).color(p.muted).truncate_head().shrink().min_w(0.0));
-    }
-    words = words.child(text(name.to_owned()).key("file").font(PATH).color(p.text).truncate_fade().shrink().min_w(0.0));
+    let words = file_path_label(p, shown, dir, name);
     // Intentionally match `file_item`'s 13 px medium sans "Created"/"Deleted" badge rather than
     // official `ScriptChangeCounts` (`tool-renderer.tsx:1312-1320`), which reused the 14 px mono
     // `diff-changes-*` classes for the words and mismatched adjacent diff rows in the same card.

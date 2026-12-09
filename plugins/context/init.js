@@ -7,8 +7,9 @@ const tab = require("./tab");
 
 module.exports = plugin.defineWindow((ctx) => {
     const I18n = ctx.GetService("I18n");
-    let handle = null;
-    let rawDlgHandle = null;
+    // Plugin-scoped redraw signal: avoids Contribution.Refresh()'s global plugin_host::EPOCH bump,
+    // which otherwise invalidates every unrelated plugin surface and shell region on each hover.
+    const changed = ctx.CreateSignal();
     const state = tab.newState();
 
     const env = {
@@ -24,10 +25,11 @@ module.exports = plugin.defineWindow((ctx) => {
         Popover: ctx.GetService("Popover"),
         Dialog: ctx.GetService("Dialog"),
         System: ctx.GetService("System"),
+        // ⌘⇧K › Composer chrome › Ring and cost (`Diagnostics.Get("chrome.usage")`).
+        Diagnostics: ctx.GetService("Diagnostics"),
         state,
         refresh: () => {
-            if (handle) handle.Refresh();
-            if (rawDlgHandle) rawDlgHandle.Refresh();
+            changed.Fire();
         },
     };
 
@@ -54,7 +56,7 @@ module.exports = plugin.defineWindow((ctx) => {
         render: (view, props) => indicator.menu(env, view, props),
     });
 
-    rawDlgHandle = ctx.AddDialog({
+    ctx.AddDialog({
         id: "raw",
         title: "Raw context",
         size: "x-large",
@@ -64,7 +66,7 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    handle = ctx.AddPanel({
+    ctx.AddPanel({
         id: "main",
         title: I18n.T("tab.title"),
         description: I18n.T("mobile.title"),
