@@ -518,8 +518,8 @@ pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key
 }
 
 /// The label of a group with no calls and no work that runs on (`usedLabel`):
-/// `ui.messagePart.tools.used` ("Used {count} {title}") over its thoughts,
-/// `ui.messagePart.context.notice` ("{count} Notice(s)") over folded notices, or "Updates" for
+/// `ui.messagePart.context.notice` ("{count} Notice(s)") over folded notices,
+/// `ui.messagePart.tools.used` ("Used {count} {title}") over its thoughts, or "Updates" for
 /// commentary alone.
 #[derive(Debug, PartialEq)]
 pub struct Label {

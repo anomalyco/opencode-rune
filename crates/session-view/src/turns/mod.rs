@@ -175,6 +175,12 @@ pub enum Block<'a> {
     Calls { key: String, kind: Calls, steps: Vec<Step<'a>>, at: Vec<Loc> },
 }
 
+/// Whether every step is a thought: a notice never merges into a preceding run of thoughts
+/// alone (`projection.ts`'s `joins`), though thoughts after a notice still join it.
+fn all_thoughts(group: &[Step]) -> bool {
+    !group.is_empty() && group.iter().all(|s| matches!(s, Step::Thought { .. }))
+}
+
 /// The row key of a notice, delivered or still waiting ("`PendingNotice`"): a subagent's
 /// report on the row its call made, a background shell's in the events that report, else the
 /// notice's own, or the activity group's it opens when notices fold into one (`fold_with`). A
@@ -347,10 +353,14 @@ pub fn fold_with_flags<'a>(
                     }
                     continue;
                 }
-                // Unlike official's `joins` (`packages/session-ui/src/timeline-next/projection.ts:952-970`),
-                // adjacent grouped notices and settled grouped thoughts share one `N Notices` group
-                // so consecutive silent wakes don't alternate `1 Notice` and `Thought` rows.
-                if key.is_none() {
+                // Flush a preceding thought-only run so it stays its own `Thought` row. Once a
+                // notice opens the group, subsequent grouped thoughts join it (unlike official's
+                // `joins` in `packages/session-ui/src/timeline-next/projection.ts:952-970`) so
+                // consecutive silent wakes fold into one `N Notices` row.
+                if all_thoughts(&group) {
+                    flush_group(scope, &mut out, &mut group, &mut at, &mut key);
+                }
+                if group.is_empty() {
                     let loc = Loc { entry: mi as u32, part: 0, kind: LocKind::Notice };
                     let id = if n.id.is_empty() { fallback_step_id(scope, loc) } else { n.id.clone() };
                     key = Some(format!("c-{id}"));
@@ -415,20 +425,9 @@ pub fn fold_with_flags<'a>(
                     let grouped = detail.placement(Category::Thinking) == Placement::Grouped;
                     // A thought that ended with no words still ends the running turn: it reads as
                     // Thinking until the next part arrives, rather than leaving its row for a
-                    // moment before that part takes it.
-                    if is_last && (completed.is_none() || text.trim().is_empty()) {
-                        if grouped {
-                            // Grouped (default): the unified status lane (`WordMorph`) rolls
-                            // Working <-> Thinking (+ live heading) in one slot without mounting a
-                            // separate floating Thinking row above Working.
-                            if group.is_empty() && key.is_none() {
-                                key = Some(format!("c-{msg_stem}-{n}"));
-                            }
-                            if !text.trim().is_empty() {
-                                fold_in(&mut group, &mut at, &mut key, &|| format!("c-{msg_stem}-{n}"), step, LocKind::Thought(n as u32));
-                            }
-                            continue;
-                        }
+                    // moment before that part takes it. Grouped falls through and `take_tail`
+                    // peels trailing thoughts into `TurnTail`.
+                    if !grouped && is_last && (completed.is_none() || text.trim().is_empty()) {
                         let (mut steps, mut locs, _kept) = take_tail(&mut out, &mut group, &mut at, &mut key);
                         flush_group(scope, &mut out, &mut group, &mut at, &mut key);
                         steps.push(step);
