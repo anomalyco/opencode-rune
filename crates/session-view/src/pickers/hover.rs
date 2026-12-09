@@ -315,13 +315,26 @@ pub fn row<S: PickerHost + 'static>(e: El, key: &str) -> El {
 /// beside its row.
 pub fn scroll<S: PickerHost + 'static>(e: El) -> El {
     e.on_drawn_layout_tx(|s: &mut S, r, tx: &mut Tx| {
+        if s.pickers().hover.list == Some(r) {
+            tx.live_only();
+            return;
+        }
         let was = s.pickers_mut().hover.list.replace(r);
         if was.is_some_and(|w| w != r) {
+            let before = s.pickers().hover.flyout_model().map(str::to_owned);
             s.model_flyout_dismissed(tx);
+            if s.pickers().hover.flyout_model() == before.as_deref() {
+                tx.live_only();
+            }
+        } else {
+            tx.live_only();
         }
     })
     .on_wheel(|s: &mut S, _, tx: &mut Tx| {
-        s.model_list_wheeled(tx);
+        if matches!(s.pickers().hover.state, State::Closed { input: machine::Input::Keyboard, .. }) {
+            s.model_list_wheeled(tx);
+        }
+        tx.live_only();
         false
     })
 }
@@ -329,7 +342,9 @@ pub fn scroll<S: PickerHost + 'static>(e: El) -> El {
 /// The flyout: where it draws, and the pointer reaching it.
 pub fn flyout<S: PickerHost + 'static>(e: El) -> El {
     e.on_drawn_layout_tx(|s: &mut S, r, tx: &mut Tx| {
-        s.pickers_mut().hover.flyout = Some(r);
+        if s.pickers().hover.flyout != Some(r) {
+            s.pickers_mut().hover.flyout = Some(r);
+        }
         tx.live_only();
     })
     .on_hover_change(|s: &mut S, inside, tx: &mut Tx| {

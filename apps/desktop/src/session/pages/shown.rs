@@ -126,6 +126,34 @@ impl crate::App {
         self.prefetch_page(id);
     }
 
+    /// Debounced hover prefetch: avoids firing `prefetch_session` and dormant-plugin wakes on
+    /// every row passing under a stationary pointer during trackpad/wheel scrolling.
+    pub(crate) fn hover_prefetch(&self, key: &str, inside: bool, tx: &mut rune::Tx) {
+        let event = if inside {
+            if self.tab(key).is_some_and(|t| t.is_draft() || t.server != *crate::servers::runtime::active(self)) {
+                HoverPrefetchEvent::Clear
+            } else {
+                HoverPrefetchEvent::Enter { key, now: tx.clock() }
+            }
+        } else {
+            HoverPrefetchEvent::Leave { key }
+        };
+        let effect = {
+            let mut st = self.kernel.slots.untracked(&HOVER_PREFETCH).0.borrow_mut();
+            step_hover_prefetch(&mut st, event)
+        };
+        apply_hover_prefetch(self, effect, tx);
+    }
+
+    /// Cancels any pending hover prefetch (e.g. when scroll starts or window blurs).
+    pub(crate) fn clear_hover_prefetch(&self, tx: &mut rune::Tx) {
+        let effect = {
+            let mut st = self.kernel.slots.untracked(&HOVER_PREFETCH).0.borrow_mut();
+            step_hover_prefetch(&mut st, HoverPrefetchEvent::Clear)
+        };
+        apply_hover_prefetch(self, effect, tx);
+    }
+
     /// Reads session `id`'s newest page on the speculative lane, as launch warms the newest
     /// sessions: no one is near it, so nothing else starts for it.
     pub fn prefetch_page(&self, id: &str) {
@@ -358,4 +386,89 @@ impl crate::App {
             super::bridge::ReadOf::One => false,
         }
     }
+}
+
+/// How long the pointer must rest on a row before hover-triggered prefetch fires, so trackpad
+/// flings scrolling dozens of rows under a stationary cursor never trigger prefetch/plugin storms.
+const HOVER_PREFETCH_DELAY_SECS: f64 = 0.12;
+const HOVER_PREFETCH_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x686f_7670_7265_6674);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum HoverPrefetchState {
+    #[default]
+    Idle,
+    Pending { key: String, due: f64 },
+}
+
+enum HoverPrefetchEvent<'a> {
+    Enter { key: &'a str, now: f64 },
+    Leave { key: &'a str },
+    Clear,
+    Tick { now: f64 },
+}
+
+enum HoverPrefetchEffect {
+    None,
+    WakeAt(f64),
+    CancelWake,
+    Prefetch(String),
+}
+
+fn step_hover_prefetch(state: &mut HoverPrefetchState, event: HoverPrefetchEvent<'_>) -> HoverPrefetchEffect {
+    match event {
+        HoverPrefetchEvent::Enter { key, now } => {
+            let due = now + HOVER_PREFETCH_DELAY_SECS;
+            *state = HoverPrefetchState::Pending { key: key.to_owned(), due };
+            HoverPrefetchEffect::WakeAt(due)
+        }
+        HoverPrefetchEvent::Leave { key } => {
+            if matches!(state, HoverPrefetchState::Pending { key: pending, .. } if pending == key) {
+                *state = HoverPrefetchState::Idle;
+                HoverPrefetchEffect::CancelWake
+            } else {
+                HoverPrefetchEffect::None
+            }
+        }
+        HoverPrefetchEvent::Clear => {
+            if matches!(state, HoverPrefetchState::Pending { .. }) {
+                *state = HoverPrefetchState::Idle;
+                HoverPrefetchEffect::CancelWake
+            } else {
+                HoverPrefetchEffect::None
+            }
+        }
+        HoverPrefetchEvent::Tick { now } => match state {
+            HoverPrefetchState::Idle => HoverPrefetchEffect::None,
+            HoverPrefetchState::Pending { due, .. } if now + 1e-6 < *due => HoverPrefetchEffect::WakeAt(*due),
+            HoverPrefetchState::Pending { .. } => {
+                let HoverPrefetchState::Pending { key, .. } = std::mem::take(state) else { unreachable!() };
+                HoverPrefetchEffect::Prefetch(key)
+            }
+        },
+    }
+}
+
+/// Untracked debouncer for pointer-hover session prefetches (`RefCell` keeps transient hover
+/// enter/leave transitions from bumping `Tracked` or triggering view commits).
+#[derive(Default)]
+pub(crate) struct HoverPrefetch(std::cell::RefCell<HoverPrefetchState>);
+
+pub(crate) static HOVER_PREFETCH: opencode_kernel::Slot<HoverPrefetch> = opencode_kernel::Slot::new();
+
+fn apply_hover_prefetch(s: &crate::App, effect: HoverPrefetchEffect, tx: &mut rune::Tx) {
+    match effect {
+        HoverPrefetchEffect::None => {}
+        HoverPrefetchEffect::WakeAt(due) => tx.wake_at_key(HOVER_PREFETCH_WAKE_KEY, due),
+        HoverPrefetchEffect::CancelWake => tx.cancel_wake(HOVER_PREFETCH_WAKE_KEY),
+        HoverPrefetchEffect::Prefetch(key) => s.prefetch_session(&key),
+    }
+}
+
+pub(crate) fn poll_hover_prefetch(s: &mut crate::App, now: f64, tx: &mut rune::Tx) -> bool {
+    let effect = {
+        let mut st = s.kernel.slots.untracked(&HOVER_PREFETCH).0.borrow_mut();
+        step_hover_prefetch(&mut st, HoverPrefetchEvent::Tick { now })
+    };
+    apply_hover_prefetch(s, effect, tx);
+    false
 }
