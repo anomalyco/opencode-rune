@@ -46,7 +46,7 @@ pub fn default_user_menu<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str) 
     let glyph = crate::copied::glyph(s, &copy_key, 14.0, p.icon_muted);
     Some(
         user_menu_button(p, format!("copy-{id}"), opencode_i18n::t!("ui.message.copyMessage"), false)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.copy(copied.clone());
                 crate::copied::mark_copied(s, copy_key.clone(), tx);
             })
@@ -473,7 +473,7 @@ pub(super) fn reply_meta_stamp<S: TimelineHost>(s: &S, t: &Transcript, message: 
     });
     let end = t.messages[message..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| message + n);
     let done = t.messages[from..end].iter().rev().find_map(|m| match m {
-        Message::Assistant(a) => a.completed,
+        Message::Assistant(a) => a.completed.get(),
         _ => None,
     });
     if let (Some(done), Some(since)) = (done, started.or(first_step)) {
@@ -515,7 +515,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
     let from = prompt.map_or(0, |i| i + 1);
     let end = t.messages[message..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| message + n);
     let done = t.messages[from..end].iter().rev().find_map(|m| match m {
-        Message::Assistant(a) => a.completed,
+        Message::Assistant(a) => a.completed.get(),
         _ => None,
     });
     if let (Some(done), Some(from)) = (done, started.or(first_step)) {

@@ -26,13 +26,13 @@ pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
 struct PollStamp {
     shells: u64,
     route: u64,
-    running: (u32, u64),
-    sessions: (u32, u64),
-    transcripts: (u32, u64),
+    running: (u64, u64),
+    sessions: (u64, u64),
+    transcripts: (u64, u64),
     expanded: u64,
     settings: u64,
     checkout: u64,
-    source: (u32, u64),
+    source: (u64, u64),
     agent_rows: u64,
 }
 
@@ -67,7 +67,7 @@ impl SubagentsHost for App {
         self.kernel.slots.get_mut(&SHELLS)
     }
 
-    fn host_cache_id(&self) -> (u32, u32, u32) {
+    fn host_cache_id(&self) -> (u64, u64, u64) {
         (
             self.kernel.slots.cell_id(&SHELLS),
             rune::Tracked::id(&self.running),
@@ -139,7 +139,7 @@ impl SubagentsHost for App {
             // Fall back to the last assistant message's model (`region.tsx:565-568`).
             let t = rune::Tracked::untracked(&self.transcripts).get(id)?;
             t.messages.iter().rev().find_map(|msg| match msg {
-                opencode_kit::model::Message::Assistant(a) => a.model.as_ref().filter(|m| !m.id.is_empty()).cloned(),
+                opencode_kit::model::Message::Assistant(a) => a.model.as_deref().filter(|m| !m.id.is_empty()).cloned(),
                 _ => None,
             })?
         };
