@@ -1,8 +1,8 @@
 //! Opt-in CPU profile of the real numbered-tab shortcut and session-page path.
 //! Run with `--profile-tabs --snap unused.png --fixture FILE` in a frame-profile build.
 
+use rune::time::Instant;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
-use std::time::Instant;
 
 use crate::App;
 
