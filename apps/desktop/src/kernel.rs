@@ -522,7 +522,10 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     });
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
-    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx));
+    // Known: runs after `line_reveal.poll` so the frame Adaptive Drip drains its final bytes sees
+    // `draining == false` and transitions `Handoff::Active -> Settling` before `timeline.projection`.
+    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx))
+        .after("line_reveal.poll");
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
         session_view::dock::permission::sync(s);
         let asked = s.take_asked_dock_face();
@@ -534,11 +537,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     // Known: `subagents.shells::followed` reads `expanded` before `disclosure.poll` drops closed folds.
     b.schedule(stage::DERIVE_TIMELINE, "disclosure.poll", crate::disclosure::poll)
         .after("subagents.shells");
-    // Known: `projection.rs` reads `expanded` updated by `disclosure.poll`.
+    // Known: `projection.rs` reads `expanded` updated by `disclosure.poll` and `steady` from `working.sync`.
     b.schedule(stage::DERIVE_TIMELINE, "timeline.projection", |s, _, tx| {
         session_view::timeline::projection_poll(s, tx)
     })
-    .after("disclosure.poll");
+    .after_all(&["disclosure.poll", "working.sync"]);
     b.schedule(stage::DERIVE_TIMELINE, "line_reveal.poll", |s, now, tx| {
         let outcome = crate::line_reveal::poll_outcome(s, now, tx);
         if outcome.tail_stepped
@@ -563,7 +566,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     });
     b.schedule(stage::DERIVE_TIMELINE, "background.poll", |s, _, tx| {
         crate::background::poll(s, tx)
-    });
+    })
+    .after("working.sync");
 
     // ── Phase 3: React ───────────────────────────────────────────────────────────────────────────
     // Precaution: `browser.poll` fires `Browser.Picked` into plugins; run after review/files/terminal.

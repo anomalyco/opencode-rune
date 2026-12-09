@@ -98,6 +98,7 @@ pub struct Drum<'a> {
     font: TextStyle,
     color: Color,
     lead: f32,
+    pad_y: f32,
     edge_x: f32,
     delay: f32,
     extend: bool,
@@ -116,6 +117,7 @@ impl<'a> Drum<'a> {
             font,
             color,
             lead: 0.0,
+            pad_y: WORD_PAD,
             edge_x: EDGE_X,
             delay: 0.0,
             extend: false,
@@ -124,6 +126,14 @@ impl<'a> Drum<'a> {
             face: None,
             measure: None,
         }
+    }
+
+    /// Vertical top/bottom linear-fade ramp height in points (defaults to `WORD_PAD`).
+    /// Pass `4.0` inside a `24 pt` status lane so the drum stays strictly within its row box
+    /// and never bleeds into growing prose above it while keeping resting glyphs 100% clear.
+    pub fn pad_y(mut self, px: f32) -> Self {
+        self.pad_y = px.max(0.0);
+        self
     }
 
     /// Trailing horizontal linear-fade ramp width in points (defaults to `EDGE_X`; pass the
@@ -225,8 +235,9 @@ impl<'a> Drum<'a> {
         };
         // The window is the line with a feather above and below; faces sit a line and a feather
         // apart, so a resting neighbour lies wholly in the clear part outside the window.
-        let window = line + 2.0 * WORD_PAD;
-        let pitch = line + WORD_PAD;
+        let pad_y = self.pad_y;
+        let window = line + 2.0 * pad_y;
+        let pitch = line + pad_y;
         let edge_x = self.edge_x;
         let text_w = measure_words(&self.text);
         let content_w = if self.text.is_empty() { 0.0 } else { self.lead + text_w };
@@ -304,7 +315,7 @@ impl<'a> Drum<'a> {
                     row().key("label").w_full().min_w(0.0).h(line).center_y().child(t)
                 }
             };
-            let face_y = (*p - base) as f32 * pitch + WORD_PAD;
+            let face_y = (*p - base) as f32 * pitch + pad_y;
             let face_key = if is_live { format!("{}.live", self.key) } else { format!("{}.f{p}", self.key) };
             // Keep each face at its own natural width (`fw`) even when `slot` shrinks: `slot` owns
             // the trailing `clip_fade_linear` mask, so an outgoing wider face wipes smoothly as
@@ -330,8 +341,8 @@ impl<'a> Drum<'a> {
             .label(a11y_label)
             .w(slot_w)
             .h(window)
-            .mt(-WORD_PAD)
-            .mb(-WORD_PAD)
+            .mt(-pad_y)
+            .mb(-pad_y)
             .pl(1.0)
             .ml(-1.0)
             .pr(edge_x)
@@ -339,7 +350,7 @@ impl<'a> Drum<'a> {
             .motion(SLIDE)
             .width_leads()
             .animated_changes()
-            .clip_fade_linear(0.0, WORD_PAD, edge_x, WORD_PAD)
+            .clip_fade_linear(0.0, pad_y, edge_x, pad_y)
             .child(strip);
 
         if self.shrink {

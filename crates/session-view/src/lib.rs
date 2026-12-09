@@ -144,6 +144,10 @@ pub trait TimelineHost: Sized + 'static {
     fn reduced_motion(&self) -> bool {
         false
     }
+    /// Effective animation clock scale (`Cx::time_scale`, `1.0` by default, `0.25` under Slow motion).
+    fn time_scale(&self) -> f32 {
+        1.0
+    }
     /// Animate a live delivery's Pending label in addition to its row geometry.
     fn smooth_timeline(&self) -> bool {
         false
@@ -675,10 +679,10 @@ pub(crate) fn plain_click(tx: &Tx) -> bool {
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     changed |= turn_errors::poll(s, tx);
+    changed |= line_reveal::poll(s, now, tx);
     changed |= working::sync(s, tx);
     changed |= disclosure::poll(s, now, tx);
     changed |= timeline::projection_poll(s, tx);
-    changed |= line_reveal::poll(s, now, tx);
     changed |= copied::poll(s, now, tx);
     changed |= diagram::poll(s, now, tx);
     changed |= images::poll(s, now, tx);

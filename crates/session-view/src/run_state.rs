@@ -139,7 +139,10 @@ pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
             let separate = detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
             let holds = s.working_state().steady.borrow().holds_thinking(session, raw, separate);
             let thought_folded = holds && thought_folded_in_group(s, session, &detail);
-            SessionRunState::Running(s.working_state().steady.borrow().read(session, raw, separate, thought_folded))
+            let subagents_awaited = s.subagents_awaited(session) > 0;
+            SessionRunState::Running(
+                s.working_state().steady.borrow().read(session, raw, separate, thought_folded, subagents_awaited),
+            )
         }
         run => run,
     }
@@ -255,24 +258,25 @@ enum Call {
     Other,
 }
 
-/// Matches `isWaitingShell` (`packages/session-ui/src/timeline-next/status.ts:10-16`, `opencode#67350`).
+/// Matches `isWaitingShell` (`packages/session-ui/src/timeline-next/status.ts:10-16`, `opencode#67350`),
+/// gated on `ToolStatus::Running` so streaming tool-call JSON (`Pending`) stays `Working` until
+/// the shell process actually starts executing.
 fn is_waiting_shell(p: &Part) -> bool {
     let Part::Tool(t) = p else { return false };
-    if !matches!(t.status, ToolStatus::Running | ToolStatus::Pending) {
+    if t.status != ToolStatus::Running {
         return false;
     }
     if crate::activity::rules::current_name(&t.name) == "shell" {
         return true;
     }
     t.name == "execute"
-        && t.status == ToolStatus::Running
         && t.payload.summary().execute().is_some_and(|e| e.has_running_shell)
 }
 
 fn running(p: &Part) -> Option<Call> {
     let Part::Tool(t) = p else { return None };
-    if !matches!(t.status, ToolStatus::Running | ToolStatus::Pending) {
-        return None;
+    if t.status != ToolStatus::Running {
+        return matches!(t.status, ToolStatus::Pending).then_some(Call::Other);
     }
     let sum = t.payload.summary();
     Some(match crate::activity::rules::current_name(&t.name) {

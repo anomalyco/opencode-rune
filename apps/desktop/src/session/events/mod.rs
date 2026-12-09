@@ -216,7 +216,9 @@ impl App {
                             || ty.starts_with("session.compaction.")
                             || matches!(
                                 ty,
-                                "session.text.delta"
+                                "session.text.started"
+                                    | "session.text.delta"
+                                    | "session.text.ended"
                                     | "session.reasoning.delta"
                                     | "session.reasoning.started"
                                     | "session.reasoning.ended"
@@ -442,6 +444,9 @@ impl App {
                 // The run's start, as the server stamps `time.busy`: the inbox's Working age.
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     s.busy = opencode_kit::model::OptTimestamp::some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
+                }
+                if self.pending.iter().any(|p| p.session() == sid) || self.requests.iter().any(|(s, _)| s == sid) {
+                    self.reread_requests(sid);
                 }
                 self.running.insert(sid.to_owned())
             }

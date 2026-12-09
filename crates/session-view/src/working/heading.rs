@@ -24,6 +24,7 @@ pub fn heading_row_with<S: TimelineHost>(s: &S, p: &Pal, key: &str, heading: &st
 /// adjacent disclosure chevron (`ml(6.0)`) stays outside the ramp throughout open/close glides.
 pub fn heading_row_edge<S: TimelineHost>(s: &S, p: &Pal, key: &str, heading: &str, lead: f32, delay: f32, edge_x: f32) -> El {
     Drum::new(format!("heading/{key}"), heading, UI, p.muted)
+        .pad_y((super::H - super::LINE) / 2.0)
         .lead(lead)
         .edge_x(edge_x)
         .delay(delay)

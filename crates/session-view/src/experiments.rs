@@ -36,7 +36,9 @@ pub fn stream_edge(k: &Knobs) -> StreamEdge {
         clip: true,
         overflow: false,
         word_fade: fade,
-        line_lag: true,
+        // Keep opened lines full-height under `clip: true` (`StreamEdge::line_lag`) so a 1-line
+        // reply with top rhythm padding never parks at `pt` of empty space while clipping its text.
+        line_lag: false,
         ..edge::FEATHER
     }
 }

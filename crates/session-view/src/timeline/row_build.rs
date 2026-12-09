@@ -80,22 +80,23 @@ impl RowSpec {
     /// (`reply_hover`), the tail being a row of its own under it.
     #[allow(clippy::too_many_arguments)]
     fn text_row<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, mi: usize, part: usize, body: &str, fade: f32, live: bool, pt: f32, footer: bool, scan: Option<TextScan>) -> El {
-        let message = t.messages[mi].id();
-        let prompt = prompt_dir(t, mi);
-        let full_len = body.len();
+        let (message, prompt, full_len) = (t.messages[mi].id(), prompt_dir(t, mi), body.len());
         let paced = s.line_hold().paced(&t.session, message, part);
         let body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
+        let (non_empty, streaming) = (!body.trim().is_empty(), live || paced.is_some());
         let body_scan = (body.len() == full_len).then_some(scan).flatten();
-        let streaming = live || paced.is_some();
+        let settling = !streaming && super::row_height::is_turn_text_settling(s, t, mi);
         let reveal = if streaming { fade } else { 0.0 };
-        let trim_bottom = rhythm::prose_bottom_trim(body);
+        let trim_bottom = if non_empty { rhythm::prose_bottom_trim(body) } else { 0.0 };
         let media_skip = (!streaming && s.transcript_media() && body.contains('`')
             && crate::media::Config::read(true, s.knobs()).dedupe == crate::media::Dedupe::Tools)
             .then(|| crate::media::turn::turn_tool_media(&t.messages[crate::media::turn::turn_range(t, mi)], s.timeline_detail()))
             .unwrap_or_default();
         let (md_el, max_w, pl) = super::markdown_view_top(s, p, &self.key, body, reveal, streaming, Some(message), prompt, body_scan, &media_skip);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
-        let row = self.wrap_at(s, max_w, pl, col().w_full().pt(pt).child(md_el));
+        let inner = if non_empty && pt > 0.0 { col().w_full().pt(pt) } else { col().w_full() };
+        let fold_line = (streaming || settling) && super::wrap::is_plain_first_line(body, max_w, pl);
+        let row = self.wrap_text_at(s, max_w, pl, streaming, fold_line, inner.child(md_el));
         match reply_hover(t, mi, part, live, footer) {
             Some(group) => row.hover_group_shared(group).hover_motion(crate::style::INSTANT, crate::style::INSTANT),
             None => row,
@@ -155,9 +156,7 @@ impl RowSpec {
                         let copied = has_fence.then(|| crate::copied::stamp(s));
                         let wrap = has_fence.then(|| (ctx.wrap_code, group_hash::code_wrap_stamp(s.code_wrap_overrides(), &self.key)));
                         let has_math = scan.has(FLAG_MATH);
-                        if has_math && let Some(m) = s.math_client() {
-                            m.hold();
-                        }
+                        if has_math && let Some(m) = s.math_client() { m.hold(); }
                         let math_gen = has_math.then(|| rune_kit::math::version(&self.key));
                         let footer = ctx.last_text_part == Some((*message, *part));
                         let pictures = (scan.has(FLAG_IMG) || scan.has(FLAG_LINK)).then(|| {
@@ -169,18 +168,17 @@ impl RowSpec {
                         let chips = scan.has(FLAG_SES).then(|| crate::session_chips::version(s, body));
                         let code = (!*live && scan.has(FLAG_TICK)).then(|| s.code_links_version());
                         let videos = (!*live && scan.has(FLAG_VIDEO)).then(|| {
-                            (
-                                s.media_store().videos.version(),
-                                s.active_session_id().and_then(|id| s.session_directory(id)),
-                            )
+                            (s.media_store().videos.version(), s.active_session_id().and_then(|id| s.session_directory(id)))
                         });
                         let inline_media = (!*live && s.transcript_media() && scan.has(FLAG_TICK))
                             .then(|| crate::media::turn::text_media_stamp(s, t, *message, ctx.media_cfg, ctx.detail));
-                        let reveal = if *live || line.1.is_some() { fade } else { 0.0 };
+                        let streaming = *live || line.1.is_some();
+                        let settling = !streaming && super::row_height::is_turn_text_settling(s, t, *message);
+                        let reveal = if streaming { fade } else { 0.0 };
                         let ver = (
                             cx.base,
                             (scan.hash, body.len()),
-                            [*live, ui_on],
+                            [*live, ui_on, settling],
                             [pt.to_bits(), reveal.to_bits()],
                             dw,
                             scan.has(FLAG_FENCE).then(|| s.diagrams().hidden_in(body)).flatten(),
@@ -188,7 +186,7 @@ impl RowSpec {
                             (copied, wrap, math_gen, pictures, chips, own, (code, videos, inline_media)),
                         );
                         let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_TEXT, ver);
-                        if let Some(w) = cache && !*live && !scan.has(FLAG_UI) && !scan.has(FLAG_MERMAID) && !scan.has(FLAG_SES) {
+                        if let Some(w) = cache && !streaming && !settling && !scan.has(FLAG_UI) && !scan.has(FLAG_MERMAID) && !scan.has(FLAG_SES) {
                             stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, stamp_cache::turn_dep_end(t, *message), has_math, has_math, None, Box::new([]));
                         }
                         return self.memo_row_hashed(p, shell, ver_hash, || {
@@ -523,7 +521,7 @@ impl RowSpec {
                     let compacting = super::tail::live_compaction(t, s.session_revert(session));
                     let fades_mask = super::tail::sync_fades(s, session, tk, tail_state, &detail, compacting, shown, interrupted, has_text);
                     let footer_vis = fades_mask.is_some_and(|m| m[2]);
-                    let words = crate::working::status(s, run_st);
+                    let words = super::tail::tail_words(s, session, tail_state);
                     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
                     let live_thought_ver = (is_thinking
                         && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped)
@@ -584,7 +582,7 @@ impl RowSpec {
                             crate::knobs::working_knobs_stamp(k),
                         );
                         let working_ver = (
-                            s.working_state().since(session).map(f64::to_bits),
+                            s.working_state().shimmer_since(session).map(f64::to_bits),
                             s.working_state().label(),
                             is_active.then(|| s.working_state().transition_gen()),
                         );

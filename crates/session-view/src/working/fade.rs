@@ -67,15 +67,21 @@ impl Fades {
             self.footer.is_visible_for(key),
         ]
     }
-    /// Whether a fade has finished leaving by `now` and waits for [`Self::settle`].
+    /// Whether a fade has finished leaving by `now` (on the scaled animation clock) and waits for [`Self::settle`].
     pub fn due(&self, now: f64) -> bool {
-        self.leaving_until().is_some_and(|u| now >= u)
+        self.leaving_until().is_some_and(|u| now + 1e-6 >= u)
     }
     /// True when no fade is currently leaving.
     pub fn resting(&self) -> bool {
         self.leaving_until().is_none()
     }
-    /// When the first fade still leaving finishes, on the app clock.
+    /// True when every leaving fade has finished by `now` (post-[`Self::settle`] resting state).
+    pub fn resting_at(&self, now: f64) -> bool {
+        [&self.working, &self.interrupted, &self.footer]
+            .into_iter()
+            .all(|f| f.leaving_until().is_none_or(|u| now + 1e-6 >= u))
+    }
+    /// When the first fade still leaving finishes, on the scaled animation clock.
     pub fn leaving_until(&self) -> Option<f64> {
         [&self.working, &self.interrupted, &self.footer]
             .into_iter()
@@ -172,10 +178,13 @@ struct Effects {
     changed: bool,
 }
 
+fn key_session(key: &str) -> &str {
+    key.split('\u{0}').next().unwrap_or("")
+}
+
 fn same_session(a: &str, b: &str) -> bool {
-    let sa = a.split('\u{0}').next().unwrap_or("");
-    let sb = b.split('\u{0}').next().unwrap_or("");
-    !sa.is_empty() && sa == sb
+    let sa = key_session(a);
+    !sa.is_empty() && sa == key_session(b)
 }
 
 fn step(state: &mut State, event: Event) -> Effects {
@@ -188,7 +197,7 @@ fn step(state: &mut State, event: Event) -> Effects {
                 (_, true) => Phase::In,
                 _ if fresh || reduced => Phase::Out,
                 (Phase::In, false) => Phase::Leaving { until: now + f64::from(FADE_OUT) },
-                (Phase::Leaving { until }, false) if now < until => Phase::Leaving { until },
+                (Phase::Leaving { until }, false) if now + 1e-6 < until => Phase::Leaving { until },
                 _ => Phase::Out,
             };
             let publish = if smooth_fresh {
@@ -206,7 +215,7 @@ fn step(state: &mut State, event: Event) -> Effects {
             Effects { publish, changed }
         }
         Event::Tick { now } => match state.phase {
-            Phase::Leaving { until } if now >= until => {
+            Phase::Leaving { until } if now + 1e-6 >= until => {
                 state.phase = Phase::Out;
                 Effects { publish: None, changed: true }
             }
@@ -241,7 +250,24 @@ impl Fade {
         s.key == key && s.phase != Phase::Out
     }
 
+    pub(super) fn is_in_for(&self, session: &str) -> bool {
+        let s = self.state.borrow();
+        s.phase == Phase::In && !session.is_empty() && key_session(&s.key) == session
+    }
 
+    /// Drives an active `Phase::In` fade for `session` into `Phase::Leaving` (or snaps to
+    /// `Phase::Out` when `snap` is true), returning the lane key that exited.
+    pub(super) fn exit_in_for(&self, session: &str, now: f64, snap: bool) -> Option<String> {
+        let key = {
+            let s = self.state.borrow();
+            if s.phase != Phase::In || session.is_empty() || key_session(&s.key) != session {
+                return None;
+            }
+            s.key.clone()
+        };
+        self.show(&key, false, now, snap);
+        Some(key)
+    }
 
     pub fn binding(&self) -> rune::live::Binding<f32> {
         self.opacity.smooth_with(Curve::tween(FADE_IN, Easing::EASE_OUT)).rest_with(Curve::tween(FADE_OUT, Easing::EXIT))

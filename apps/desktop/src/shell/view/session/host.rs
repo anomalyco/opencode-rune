@@ -40,6 +40,9 @@ impl session_view::TimelineHost for App {
     fn reduced_motion(&self) -> bool {
         *self.appearance_state.reduced_motion
     }
+    fn time_scale(&self) -> f32 {
+        crate::knobs::time_scale(self)
+    }
     fn smooth_timeline(&self) -> bool {
         self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
     }
@@ -186,11 +189,18 @@ impl session_view::TimelineHost for App {
         }
     }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
+        // Match `message-timeline.tsx:510-514` and `dock::question::asking`: ignore location-wide
+        // `"global"` forms and external/empty forms that have no answer fields to block the turn.
         let family = self.pending_for(session);
-        if family.iter().any(|p| matches!(p, opencode_kit::model::Pending::Permission { .. })) {
+        if family.iter().any(|p| {
+            p.session() != "global" && matches!(p, opencode_kit::model::Pending::Permission { .. })
+        }) {
             return Some(session_view::working::Waiting::Approval);
         }
-        if family.iter().any(|p| matches!(p, opencode_kit::model::Pending::Form { .. })) {
+        if family.iter().any(|p| {
+            p.session() != "global"
+                && matches!(p, opencode_kit::model::Pending::Form { fields, .. } if !fields.is_empty())
+        }) {
             return Some(session_view::working::Waiting::Answer);
         }
         None

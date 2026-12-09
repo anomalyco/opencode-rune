@@ -355,9 +355,9 @@ pub const WORKING_PAUSE: Knob = Knob::new("Pause", 0.0, 3.0, 0.0).step(0.05).abo
 
 /// The status line's steadiness (`working::steady`): a new activity shows once it has read steady
 /// this long, so a 10 ms thought between two calls never flashes Thinking.
-pub const STATUS_SETTLE: Knob = Knob::new("Status settle", 0.0, 1.0, 0.25).step(0.05).about("Seconds a new status must hold first");
+pub const STATUS_SETTLE: Knob = Knob::new("Status settle", 0.0, 1.0, 0.45).step(0.05).about("Seconds a new status must hold first");
 /// The least a status shows before the next replaces it.
-pub const STATUS_DWELL: Knob = Knob::new("Status dwell", 0.0, 1.5, 0.5).step(0.05).about("Least seconds a status stays shown");
+pub const STATUS_DWELL: Knob = Knob::new("Status dwell", 0.0, 2.0, 0.90).step(0.05).about("Least seconds a status stays shown");
 
 pub const WORKING: Group = Group::new(
     "Working",

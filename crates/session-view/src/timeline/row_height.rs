@@ -188,7 +188,7 @@ fn quote_open_stamp(expanded: &crate::disclosure::Disclosures, id: &str) -> Opti
 #[inline]
 pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> bool {
     let w = s.working_state();
-    super::prompt_before(t, message).is_some_and(|id| w.is_settling(&t.session, id))
+    w.has_settling(&t.session) && super::prompt_before(t, message).is_some_and(|id| w.is_settling(&t.session, id))
 }
 
 pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
