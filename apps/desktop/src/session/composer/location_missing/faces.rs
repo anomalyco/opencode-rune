@@ -6,6 +6,7 @@
 //! failed one says why on the card. Today's card is `view.rs`; ⌘⇧K › Location dock picks.
 
 use opencode_i18n::t;
+use opencode_kit::path::{self, SEPARATORS};
 use opencode_ui::palette::Pal;
 use rune::{El, col, icon, row, text};
 use rune_knobs::{Group, Knob};
@@ -39,12 +40,30 @@ pub fn style(s: &App) -> Style {
     }
 }
 
-/// `~/…/last` for a path deeper than three parts, else the path as it is (home as `~`).
+/// `~/code/…/last` (or `/tmp/…/last`, `C:\Users\…\last`) once deeper than three folders past the
+/// root or `~`, else the path as it is (home as `~`).
 pub fn short(s: &App, dir: &str) -> String {
     let dir = s.tilde(crate::servers::runtime::active(s), dir);
-    let parts: Vec<&str> = dir.trim_end_matches('/').split('/').collect();
+    let trimmed = path::trim(&dir);
+    let sep = if trimmed.contains('\\') { '\\' } else { '/' };
+    let (lead, rest) = if trimmed.strip_prefix('~').is_some_and(|r| r.starts_with(SEPARATORS)) {
+        (&trimmed[..2], &trimmed[2..])
+    } else if trimmed.len() >= 3 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' && trimmed[2..].starts_with(SEPARATORS) {
+        (&trimmed[..3], &trimmed[3..])
+    } else if trimmed.len() > 2 && (trimmed.starts_with("\\\\") || trimmed.starts_with("//")) && !trimmed[2..].starts_with(SEPARATORS) {
+        let Some(s1) = trimmed[2..].find(SEPARATORS).map(|i| 2 + i) else { return dir };
+        let share = trimmed[s1..].trim_start_matches(SEPARATORS);
+        let s2 = trimmed.len() - share.len();
+        let Some(end) = share.find(SEPARATORS).map(|i| s2 + i + 1) else { return dir };
+        (&trimmed[..end], &trimmed[end..])
+    } else if trimmed.starts_with(SEPARATORS) {
+        (&trimmed[..1], &trimmed[1..])
+    } else {
+        ("", trimmed)
+    };
+    let parts: Vec<&str> = rest.split(SEPARATORS).filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
-        [first, .., last] if parts.len() > 3 => format!("{first}/…/{last}"),
+        [first, .., last] if parts.len() > 3 => format!("{lead}{first}{sep}…{sep}{last}"),
         _ => dir,
     }
 }
@@ -53,33 +72,55 @@ pub fn short(s: &App, dir: &str) -> String {
 /// checkout is another folder than the one that's gone.
 pub fn root(s: &App, subject: &Subject) -> Option<(String, String)> {
     let project = subject.project.as_deref().filter(|id| opencode_kit::model::project_git(id))?;
-    let dir = s.project(project).map(|p| p.directory.clone()).filter(|d| !d.is_empty() && d.trim_end_matches('/') != subject.directory.trim_end_matches('/'))?;
-    let name = dir.trim_end_matches('/').rsplit('/').next().unwrap_or(&dir).to_owned();
+    let dir = s
+        .project(project)
+        .map(|p| p.directory.clone())
+        .filter(|d| !d.is_empty() && !path::same(path::trim(d), path::trim(&subject.directory)))?;
+    let name = path::basename(&dir).to_owned();
     Some((dir, name))
 }
 
-/// What the card says: its ask, the line under it, and whether that line is the failure.
+/// What the card says: its ask, the line under it, each line's hover text when shortened, and
+/// whether that line is the failure.
 struct Words {
     ask: String,
+    ask_help: Option<String>,
     detail: String,
+    detail_help: Option<String>,
     failed: bool,
 }
 
 fn words(s: &App, subject: &Subject, card: &Card) -> Words {
     let gone = || t!("rune.location.gone").to_owned();
     match &card.state {
-        State::Creating { .. } => Words { ask: t!("rune.location.creating").to_owned(), detail: t!("rune.location.slow").to_owned(), failed: false },
-        State::Moving { target, .. } | State::Moved { target, .. } => {
-            Words { ask: t!("rune.location.opening", path = short(s, target)), detail: t!("rune.location.slow").to_owned(), failed: false }
-        }
+        State::Creating { .. } => Words {
+            ask: t!("rune.location.creating").to_owned(),
+            ask_help: None,
+            detail: t!("rune.location.slow").to_owned(),
+            detail_help: None,
+            failed: false,
+        },
+        State::Moving { target, .. } | State::Moved { target, .. } => Words {
+            ask: t!("rune.location.opening", path = short(s, target)),
+            ask_help: Some(target.clone()),
+            detail: t!("rune.location.slow").to_owned(),
+            detail_help: None,
+            failed: false,
+        },
         State::Failed { failure, .. } => {
             let detail = match failure {
                 Failure::Said(m) => t!("rune.location.failed", error = m),
                 Failure::NoReply => t!("rune.location.noReply").to_owned(),
             };
-            Words { ask: gone(), detail, failed: true }
+            Words { ask: gone(), ask_help: None, detail_help: Some(detail.clone()), detail, failed: true }
         }
-        State::Idle { .. } | State::Picking { .. } => Words { ask: gone(), detail: short(s, &subject.directory), failed: false },
+        State::Idle { .. } | State::Picking { .. } => Words {
+            ask: gone(),
+            ask_help: None,
+            detail: short(s, &subject.directory),
+            detail_help: Some(subject.directory.clone()),
+            failed: false,
+        },
     }
 }
 
@@ -96,7 +137,9 @@ fn buttons(s: &App, p: &Pal, subject: &Subject, card: &Card) -> El {
             _ => None,
         };
         let (key, label, look) = match card.pending() {
-            Some(Source::Worktree) if root.as_ref().is_some_and(|(dir, _)| Some(dir.as_str()) == target) => {
+            Some(Source::Worktree)
+                if target.is_some_and(|t| root.as_ref().is_some_and(|(dir, _)| path::same(path::trim(dir), path::trim(t)))) =>
+            {
                 let name = root.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
                 (ROOT, t!("rune.location.moveTo", name = name), Look::Raised)
             }
@@ -129,33 +172,25 @@ pub fn panel(s: &App, p: &Pal, subject: &Subject, card: &Card, style: Style) -> 
     let said = format!("{}. {}", w.ask, w.detail);
     let surface = compact::surface(p, "session-location-missing").role("group").label(w.ask.clone()).description(said);
     let buttons = buttons(s, p, subject, card);
-    // The line under the ask is shortened: its full text on hover (the folder's whole path, or the
-    // whole failure).
-    let full = if w.failed { w.detail.clone() } else { subject.directory.clone() };
+    let with_help = |el: El, help: Option<String>| match help {
+        Some(h) => el.help(h),
+        None => el,
+    };
+    let title = with_help(text(w.ask).key("location-title").role("status").font(STRONG).color(p.text).truncate(), w.ask_help);
     match style {
         Style::OneLine => {
             let glyph = rune::el().key("location-glyph").size(20.0, 20.0).center().child(icon(&ic::WARNING, 16.0).color(p.icon_muted));
-            let words = row()
-                .key("location-words")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(text(w.ask).key("location-title").role("status").font(STRONG).color(p.text).truncate())
-                .child(text(w.detail).key("location-detail").font(compact::BODY).color(detail_color).truncate().grow(1.0).shrink().min_w(0.0).help(full));
+            let detail = with_help(
+                text(w.detail).key("location-detail").font(compact::BODY).color(detail_color).truncate().grow(1.0).shrink().min_w(0.0),
+                w.detail_help,
+            );
+            let words = row().key("location-words").grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(title).child(detail);
             let line = row().key("location-row").w_full().pl(10.0).pr(8.0).py(8.0).gap(8.0).center_y().child(glyph).child(words).child(buttons);
             surface.child(line)
         }
         Style::Edge | Style::Today => {
-            let words = col()
-                .key("location-words")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(w.ask).key("location-title").role("status").font(STRONG).color(p.text).truncate())
-                .child(text(w.detail).key("location-detail").font(SMALL).color(detail_color).wrap().help(full));
+            let detail = with_help(text(w.detail).key("location-detail").font(SMALL).color(detail_color).wrap(), w.detail_help);
+            let words = col().key("location-words").grow(1.0).shrink().min_w(0.0).gap(2.0).child(title).child(detail);
             let line = row()
                 .key("location-row")
                 .w_full()

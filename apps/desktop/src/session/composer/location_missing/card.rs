@@ -56,7 +56,6 @@ pub enum State {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
-    issued: Seq,
     pub state: State,
 }
 
@@ -77,7 +76,7 @@ pub enum Event {
     DialogChanged { open: bool },
     /// The clock: a step's deadline, or the moved session's folder not arriving
     /// (`move.settle-timed-out`).
-    Tick { now: f64 },
+    Tick { now: f64, dialog_open: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,7 +92,7 @@ pub enum Effect {
 /// `createLocationMissingState`.
 impl Default for Card {
     fn default() -> Card {
-        Card { issued: Seq::default(), state: State::Idle { restore_focus: false } }
+        Card { state: State::Idle { restore_focus: false } }
     }
 }
 
@@ -126,22 +125,23 @@ impl Card {
     }
 }
 
-/// `transitionLocationMissing`.
-pub fn step(card: &mut Card, event: Event) -> Effects<Effect> {
+/// `transitionLocationMissing`. `issued` belongs to the window, so unmounting or switching sessions
+/// never reuses an attempt token.
+pub fn step(card: &mut Card, issued: &mut Seq, event: Event) -> Effects<Effect> {
     let ready = matches!(card.state, State::Idle { .. } | State::Failed { .. });
     match (&card.state, event) {
         (_, Event::ChooseRequested) if ready => {
-            let attempt = card.issued.next();
+            let attempt = issued.next();
             card.state = State::Picking { attempt };
             Effects::one(Effect::PickerOpen { attempt })
         }
         (State::Picking { attempt }, Event::PickerSettled { attempt: of, directory, dialog_open, now }) if *attempt == of => match directory {
-            Some(directory) => run(card, Source::Directory, directory, now),
+            Some(directory) => run(card, issued, Source::Directory, directory, now),
             None => cancelled(card, dialog_open),
         },
-        (_, Event::MoveWorktree { directory: Some(directory), now }) if ready => run(card, Source::Worktree, directory, now),
+        (_, Event::MoveWorktree { directory: Some(directory), now }) if ready => run(card, issued, Source::Worktree, directory, now),
         (_, Event::MoveWorktree { directory: None, now }) if ready => {
-            let attempt = card.issued.next();
+            let attempt = issued.next();
             let due = now + CREATE_TIMEOUT + GRACE;
             card.state = State::Creating { attempt, due };
             Effects::two(Effect::CreateWorktree { attempt }, Effect::WakeAt(due))
@@ -159,8 +159,10 @@ pub fn step(card: &mut Card, event: Event) -> Effects<Effect> {
         (State::Creating { attempt, .. } | State::Moving { attempt, .. }, Event::MoveFailed { attempt: of, failure, dialog_open }) if *attempt == of => {
             failed(card, failure, dialog_open)
         }
-        (State::Creating { due, .. } | State::Moving { due, .. }, Event::Tick { now }) if now >= *due => failed(card, Failure::NoReply, false),
-        (State::Moved { due, .. }, Event::Tick { now }) if now >= *due => {
+        (State::Creating { due, .. } | State::Moving { due, .. }, Event::Tick { now, dialog_open }) if now >= *due => {
+            failed(card, Failure::NoReply, dialog_open)
+        }
+        (State::Moved { due, .. }, Event::Tick { now, .. }) if now >= *due => {
             card.state = State::Idle { restore_focus: false };
             Effects::none()
         }
@@ -178,8 +180,8 @@ pub fn step(card: &mut Card, event: Event) -> Effects<Effect> {
     }
 }
 
-fn run(card: &mut Card, source: Source, directory: String, now: f64) -> Effects<Effect> {
-    let attempt = card.issued.next();
+fn run(card: &mut Card, issued: &mut Seq, source: Source, directory: String, now: f64) -> Effects<Effect> {
+    let attempt = issued.next();
     let due = now + MOVE_TIMEOUT + GRACE;
     card.state = State::Moving { attempt, source, target: directory.clone(), due };
     Effects::two(Effect::MoveRun { attempt, directory }, Effect::WakeAt(due))
