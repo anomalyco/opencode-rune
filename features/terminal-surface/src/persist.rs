@@ -273,12 +273,7 @@ impl WorkspaceMeta {
 struct CachedRow {
     meta: WorkspaceMeta,
     json: String,
-    hash: u64,
-}
-
-fn cached_row(meta: WorkspaceMeta, json: String) -> CachedRow {
-    let hash = json.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    CachedRow { meta, json, hash }
+    incomplete: bool,
 }
 
 #[derive(Default)]
@@ -298,37 +293,55 @@ fn with_cache<R>(f: impl FnOnce(&mut HashMap<String, ServerCache>) -> R) -> R {
     f(guard.get_or_insert_with(HashMap::new))
 }
 
-fn capture_tab(t: &PendingTabCapture, timeout: Duration) -> StoredPty {
-    let snap = t.handle.capture(timeout);
-    StoredPty {
-        id: t.id.clone(),
-        title: t.title.clone(),
-        title_number: t.title_number,
-        custom_title: t.custom_title,
-        cols: snap.as_ref().map(|p| p.cols),
-        rows: snap.as_ref().map(|p| p.rows),
-        scroll_y: snap.as_ref().map(|p| p.scroll_y as usize),
-        cursor: snap.as_ref().map(|p| p.cursor),
-        buffer: snap.as_ref().filter(|p| !p.buffer.is_empty()).map(|p| String::from_utf8_lossy(&p.buffer).into_owned()),
-    }
+fn load_cached_tabs(server: &str, key: &str) -> HashMap<String, StoredPty> {
+    let json = with_cache(|m| m.get(server).and_then(|s| s.rows.get(key)).map(|r| r.json.clone()));
+    json.and_then(|j| serde_json::from_str::<Value>(&j).ok())
+        .map(|v| StoredWorkspace::from_json(&v).all.into_iter().map(|p| (p.id.clone(), p)).collect())
+        .unwrap_or_default()
 }
 
-/// Builds a `StoredWorkspace`, either reusing cached VT buffers (when `cached_json` is `Some`)
-/// or capturing every tab live (when `None`). Tabs missing from cached JSON are captured live.
-fn materialize_workspace(ws: &PendingWorkspaceCapture, cached_json: Option<&str>, timeout: Duration) -> StoredWorkspace {
-    let mut prev: HashMap<String, StoredPty> = cached_json
-        .and_then(|j| serde_json::from_str::<Value>(j).ok())
-        .map(|v| StoredWorkspace::from_json(&v).all.into_iter().map(|p| (p.id.clone(), p)).collect())
-        .unwrap_or_default();
-    let all: Vec<StoredPty> = ws.tabs.iter().map(|t| match prev.remove(&t.id) {
-        Some(mut p) => {
-            (p.title, p.title_number, p.custom_title) = (t.title.clone(), t.title_number, t.custom_title);
-            p
+fn patch_tab(mut p: StoredPty, t: &PendingTabCapture) -> StoredPty {
+    (p.title, p.title_number, p.custom_title) = (t.title.clone(), t.title_number, t.custom_title);
+    p
+}
+
+/// Builds a `StoredWorkspace` and reports whether any native live capture timed out.
+/// When `patch_only` is `true`, cached VT buffers are reused without calling `capture()`.
+/// On a live capture timeout (`None`), any previously cached VT buffer is preserved lazily.
+fn materialize_workspace(
+    server: &str,
+    key: &str,
+    ws: &PendingWorkspaceCapture,
+    patch_only: bool,
+    timeout: Duration,
+) -> (StoredWorkspace, bool) {
+    let mut prev: Option<HashMap<String, StoredPty>> = patch_only.then(|| load_cached_tabs(server, key));
+    let mut had_timeout = false;
+    let all: Vec<StoredPty> = ws.tabs.iter().map(|t| {
+        if patch_only && let Some(p) = prev.as_mut().and_then(|m| m.remove(&t.id)) {
+            return patch_tab(p, t);
         }
-        None => capture_tab(t, timeout),
+        let snap = t.handle.capture(timeout);
+        if snap.is_none() {
+            had_timeout |= cfg!(not(target_arch = "wasm32"));
+            if let Some(p) = prev.get_or_insert_with(|| load_cached_tabs(server, key)).remove(&t.id) {
+                return patch_tab(p, t);
+            }
+        }
+        StoredPty {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            title_number: t.title_number,
+            custom_title: t.custom_title,
+            cols: snap.as_ref().map(|p| p.cols),
+            rows: snap.as_ref().map(|p| p.rows),
+            scroll_y: snap.as_ref().map(|p| p.scroll_y as usize),
+            cursor: snap.as_ref().map(|p| p.cursor),
+            buffer: snap.as_ref().filter(|p| !p.buffer.is_empty()).map(|p| String::from_utf8_lossy(&p.buffer).into_owned()),
+        }
     }).collect();
     let active = ws.active.as_ref().filter(|id| all.iter().any(|p| &p.id == *id)).cloned().or_else(|| all.first().map(|p| p.id.clone()));
-    StoredWorkspace { active, all }
+    (StoredWorkspace { active, all }, had_timeout)
 }
 
 /// One server's workspaces as a save found them: the ones not opened this run as they were
@@ -346,7 +359,7 @@ struct Snapshot {
 impl Snapshot {
     /// Captures dirty open terminals (or all on explicit close/quit `full_capture`) and writes
     /// only when serialized bytes or the row set changed. Returns `true` when `writer` ran.
-    fn write(self, full_capture: bool) -> bool {
+    fn write(&self, full_capture: bool) -> bool {
         let timeout = Duration::from_millis(100);
         let mut deleted: HashSet<String> = self.empty.iter().map(|d| row_key(&self.server, d)).collect();
         let live_keys: HashSet<String> =
@@ -355,39 +368,34 @@ impl Snapshot {
 
         with_cache(|map| {
             let prev = map.get(&self.server);
-            for (dir, sw) in self.unhydrated {
-                let key = row_key(&self.server, &dir);
+            for (dir, sw) in &self.unhydrated {
+                let key = row_key(&self.server, dir);
                 if deleted.contains(&key) || live_keys.contains(&key) { continue; }
-                let meta = WorkspaceMeta::from_stored(&sw);
-                if prev.and_then(|c| c.rows.get(&key)).is_some_and(|r| r.meta == meta) {
-                    reused.push(key);
-                } else {
-                    stale.push((key, meta, sw));
-                }
+                let meta = WorkspaceMeta::from_stored(sw);
+                if prev.and_then(|c| c.rows.get(&key)).is_some_and(|r| r.meta == meta) { reused.push(key); } else { stale.push((key, meta, sw)); }
             }
-            for pending in self.live {
+            for pending in &self.live {
                 let key = row_key(&self.server, &pending.directory);
                 if deleted.contains(&key) { continue; }
-                let meta = WorkspaceMeta::from_pending(&pending);
+                let meta = WorkspaceMeta::from_pending(pending);
                 if !full_capture && let Some(c) = prev.and_then(|s| s.rows.get(&key)) {
-                    if c.meta == meta {
-                        reused.push(key);
-                        continue;
-                    }
-                    if self.urgency == SaveUrgency::Title || c.meta.is_title_only_diff(&meta) {
-                        plan.push((key, Some(c.json.clone()), pending));
+                    if c.meta == meta && (!c.incomplete || self.urgency == SaveUrgency::Title) { reused.push(key); continue; }
+                    if self.urgency == SaveUrgency::Title || (!c.incomplete && c.meta.is_title_only_diff(&meta)) {
+                        plan.push((key, true, pending));
                         continue;
                     }
                 }
-                plan.push((key, None, pending));
+                plan.push((key, false, pending));
             }
         });
 
-        let mut updated: BTreeMap<String, Option<CachedRow>> =
-            stale.into_iter().map(|(k, m, sw)| (k, Some(cached_row(m, sw.to_json().to_string())))).collect();
-        for (key, cached_json, pending) in plan {
-            let sw = materialize_workspace(&pending, cached_json.as_deref(), timeout);
-            let row = (!sw.all.is_empty()).then(|| cached_row(WorkspaceMeta::from_stored(&sw), sw.to_json().to_string()));
+        let mut updated: BTreeMap<String, Option<CachedRow>> = stale
+            .into_iter()
+            .map(|(k, meta, sw)| (k, Some(CachedRow { meta, json: sw.to_json().to_string(), incomplete: false })))
+            .collect();
+        for (key, patch_only, pending) in plan {
+            let (sw, incomplete) = materialize_workspace(&self.server, &key, pending, patch_only, timeout);
+            let row = (!sw.all.is_empty()).then(|| CachedRow { meta: WorkspaceMeta::from_stored(&sw), json: sw.to_json().to_string(), incomplete });
             updated.insert(key, row);
         }
 
@@ -401,19 +409,22 @@ impl Snapshot {
                 || entry.rows.len() != kept.len()
                 || entry.rows.keys().any(|k| !kept.contains(k))
                 || updated.iter().any(|(k, opt)| match (opt, entry.rows.get(k)) {
-                    (Some(r), Some(p)) => r.hash != p.hash || r.json != p.json,
+                    (Some(r), Some(p)) => r.json != p.json,
                     (Some(_), None) | (None, Some(_)) => true,
                     (None, None) => false,
                 });
-            if !changed { return None; }
+            if !changed {
+                for (k, opt) in updated {
+                    if let (Some(r), Some(p)) = (opt, entry.rows.get_mut(&k)) { p.incomplete = r.incomplete; }
+                }
+                return None;
+            }
             entry.rows.retain(|k, _| kept.contains(k));
             for (k, opt) in updated {
                 if let Some(row) = opt { entry.rows.insert(k, row); } else { deleted.insert(k); }
             }
             entry.last_writer = Some(self.writer);
-            if self.storage_ready {
-                (entry.synced, entry.had_skipped_rows) = (true, false);
-            }
+            if self.storage_ready { (entry.synced, entry.had_skipped_rows) = (true, false); }
             // Keep non-evicted keys (`StorageBatchWriter` deletes omitted ones); identical JSON skips SQLite writes.
             let mut rows: Vec<_> = entry.rows.iter().map(|(k, r)| (k.clone(), Some(r.json.clone()))).collect();
             rows.extend(deleted.into_iter().map(|k| (k, None)));
@@ -451,16 +462,18 @@ struct PendingSaves {
     timer: SaveTimer,
     next_gen: u64,
     last_write: Option<rune::time::Instant>,
+    in_flight: bool,
+    flush_requested: bool,
 }
 
 impl PendingSaves {
     const fn new() -> Self {
-        Self { snapshots: Vec::new(), timer: SaveTimer::Idle, next_gen: 0, last_write: None }
+        Self { snapshots: Vec::new(), timer: SaveTimer::Idle, next_gen: 0, last_write: None, in_flight: false, flush_requested: false }
     }
 }
 
 /// The newest snapshot of each server waiting to be written, and its debounce schedule. Structural
-/// changes wait 1 s; passive OSC title updates coalesce over 30–60 s (close/quit flushes at once).
+/// changes wait 1 s; passive OSC title updates coalesce over 60–300 s (close/quit flushes at once).
 static PENDING: std::sync::Mutex<PendingSaves> = std::sync::Mutex::new(PendingSaves::new());
 /// Held across a take and its writes, so an older capture never lands after a newer one.
 static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -482,11 +495,12 @@ fn save(mut snapshot: Snapshot, urgency: SaveUrgency) {
     });
     snapshot.urgency = merged_urgency;
     p.snapshots.push(snapshot);
-    let delay = match (p.timer, merged_urgency) {
-        (SaveTimer::Armed { urgency: SaveUrgency::Normal, .. }, _) => return,
-        (SaveTimer::Armed { urgency: SaveUrgency::Title, .. }, SaveUrgency::Title) => return,
-        (_, SaveUrgency::Normal) => SAVE_DELAY,
-        (SaveTimer::Idle, SaveUrgency::Title) => {
+    let delay = match (p.timer, merged_urgency, urgency) {
+        (SaveTimer::Armed { urgency: SaveUrgency::Normal, .. }, _, SaveUrgency::Title) => return,
+        (SaveTimer::Armed { urgency: SaveUrgency::Title, .. }, SaveUrgency::Title, _) => return,
+        // Re-arm on `Normal` so an expiring timer cannot consume a close/quit snapshot as partial before `flush()`.
+        (_, SaveUrgency::Normal, _) => SAVE_DELAY,
+        (SaveTimer::Idle, SaveUrgency::Title, _) => {
             let now = rune::time::Instant::now();
             p.last_write
                 .map(|at| (at + TITLE_SAVE_COOLDOWN).saturating_duration_since(now).max(TITLE_SAVE_DELAY))
@@ -507,9 +521,8 @@ fn save(mut snapshot: Snapshot, urgency: SaveUrgency) {
 }
 
 fn write_pending(expected: Option<u64>) {
-    let full_capture = expected.is_none();
     let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let waiting = {
+    let (waiting, full_capture) = {
         let mut p = pending();
         if let Some(want) = expected
             && !matches!(p.timer, SaveTimer::Armed { generation, .. } if generation == want)
@@ -517,33 +530,42 @@ fn write_pending(expected: Option<u64>) {
             return;
         }
         p.timer = SaveTimer::Idle;
-        std::mem::take(&mut p.snapshots)
+        let full = expected.is_none() || p.flush_requested;
+        if full { p.flush_requested = false; }
+        let waiting = std::mem::take(&mut p.snapshots);
+        if waiting.is_empty() { return; }
+        p.in_flight = true;
+        (waiting, full)
     };
     let mut wrote_any = false;
-    for snap in waiting {
-        wrote_any |= snap.write(full_capture);
+    for snap in &waiting { wrote_any |= snap.write(full_capture); }
+    // If `flush()` entered during a partial timer save, upgrade non-superseded snapshots before releasing `WRITING`.
+    if !full_capture && std::mem::replace(&mut pending().flush_requested, false) {
+        for snap in &waiting {
+            if !pending().snapshots.iter().any(|s| s.server == snap.server) {
+                wrote_any |= snap.write(true);
+            }
+        }
     }
-    if wrote_any {
-        pending().last_write = Some(rune::time::Instant::now());
-    }
+    let mut p = pending();
+    p.in_flight = false;
+    if wrote_any { p.last_write = Some(rune::time::Instant::now()); }
 }
 
-/// A window closes or the app quits: the saves waiting land in the storage now (up to a second
-/// for the terminals' captures), before the storage's own flush. Nothing waiting: returns at once.
+/// A window closes or the app quits: the saves waiting (or currently in flight) land in storage
+/// with full VT scrollback capture (up to a second), before the storage's own flush.
 pub fn flush() {
-    if pending().snapshots.is_empty() {
-        return;
+    {
+        let mut p = pending();
+        if p.snapshots.is_empty() && !p.in_flight { return; }
+        (p.flush_requested, p.timer) = (true, SaveTimer::Idle);
     }
     #[cfg(target_arch = "wasm32")]
     write_pending(None);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (done, wait) = std::sync::mpsc::sync_channel(1);
-        let spawned = rune::task::spawn("terminal-saves", move || {
-            write_pending(None);
-            done.send(()).ok();
-        });
-        if spawned.is_ok() {
+        if rune::task::spawn("terminal-saves", move || { write_pending(None); done.send(()).ok(); }).is_ok() {
             wait.recv_timeout(Duration::from_secs(1)).ok();
         }
     }
@@ -580,22 +602,11 @@ fn take_stored_terminals(host: &mut dyn TerminalSurfaceHost) {
     let mut seeded = Vec::new();
     let mut had_skipped = false;
     for (key, value) in rows {
-        if !key.starts_with(&prefix) {
-            continue;
-        }
-        let Some(dir) = row_dir(&key, &server) else {
-            had_skipped = true;
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&value) else {
-            had_skipped = true;
-            continue;
-        };
+        if !key.starts_with(&prefix) { continue; }
+        let Some(dir) = row_dir(&key, &server) else { had_skipped = true; continue; };
+        let Ok(v) = serde_json::from_str::<Value>(&value) else { had_skipped = true; continue; };
         let sw = StoredWorkspace::from_json(&v);
-        if sw.all.is_empty() {
-            had_skipped = true;
-            continue;
-        }
+        if sw.all.is_empty() { had_skipped = true; continue; }
         seeded.push((key, WorkspaceMeta::from_stored(&sw), value));
         let ws_key = workspace_key(&server, &dir);
         if host.terminal().workspaces.contains_key(&ws_key) {
@@ -608,7 +619,7 @@ fn take_stored_terminals(host: &mut dyn TerminalSurfaceHost) {
     with_cache(|map| {
         let entry = map.entry(server).or_default();
         if entry.synced { return; }
-        for (key, meta, json) in seeded { entry.rows.entry(key).or_insert_with(|| cached_row(meta, json)); }
+        for (key, meta, json) in seeded { entry.rows.entry(key).or_insert(CachedRow { meta, json, incomplete: false }); }
         (entry.had_skipped_rows, entry.synced) = (entry.had_skipped_rows || had_skipped, true);
     });
 }
