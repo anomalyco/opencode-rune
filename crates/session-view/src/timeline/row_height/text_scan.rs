@@ -4,11 +4,11 @@
 //! every streamed token with:
 //! - One fused byte pass over `body` for cold/settled rows (cached in a 512-entry LRU keyed by
 //!   `Assistant::part_gen`), and
-//! - An explicit `LiveState` machine for the active streaming part that verifies an exact prefix
-//!   match (`starts_with`), advances a cloned SipHash state over only the newly appended delta
-//!   (bit-identical to full-body `Hasher::write`), scans only the overlap window
-//!   `prev_len.saturating_sub(MAX_OVERLAP)..`, and tracks line-level mermaid/indented-fence state
-//!   only across lines at or after the last seen `\n`.
+//! - An explicit `LiveState` machine (`step_live`) for the active streaming part that verifies an
+//!   exact prefix match (`starts_with`), advances a cloned SipHash state over only the newly
+//!   appended delta (terminating a clone with `0xff` so `TextScan.hash` is bit-identical to
+//!   `str::hash`), scans only the overlap window `prev_len.saturating_sub(MAX_OVERLAP)..`, and
+//!   tracks line-level mermaid/indented-fence state only across lines at or after the last `\n`.
 
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hasher};
@@ -49,6 +49,9 @@ const PUBLIC_MONO_MASK: u16 = FLAG_UI
 const MAX_OVERLAP: usize = 11;
 /// Hard byte cap on the single live streaming prefix buffer retained in TLS.
 const MAX_LIVE_PREFIX_BYTES: usize = 128 * 1024;
+/// Minimum prefix length required before a settled-row miss with a new `part_gen` can adopt and
+/// clear `LIVE_SCAN` (avoids evicting a live 1-word stream when scrolling past historical rows).
+const MIN_SETTLE_ADOPT_LEN: usize = 16;
 const TEXT_SCAN_KEPT: usize = 512;
 
 /// Cached content-flag bitmask and full-body hash for a `Part::Text`.
@@ -83,6 +86,18 @@ enum LiveState {
     },
 }
 
+enum LiveEvent<'a> {
+    Stream { g: NonZeroU64, body: &'a str },
+    Settle { g: NonZeroU64, body: &'a str },
+    Trim,
+}
+
+enum LiveEffect {
+    None,
+    EnsureRestHook,
+    Promote(NonZeroU64, TextScan),
+}
+
 impl LiveState {
     fn heap_bytes(&self) -> usize {
         match self {
@@ -95,6 +110,25 @@ impl LiveState {
 thread_local! {
     static TEXT_SCANS: RefCell<SessionLru<NonZeroU64, TextScan, TEXT_SCAN_KEPT>> = RefCell::new(SessionLru::new());
     static LIVE_SCAN: RefCell<LiveState> = const { RefCell::new(LiveState::Empty) };
+}
+
+/// Matches `str::hash` (`write(bytes)` followed by `0xff` terminator) without mutating the
+/// streaming `DefaultHasher` state used for future appends.
+#[inline]
+fn finish_str_hash(hasher: &DefaultHasher) -> u64 {
+    let mut done = hasher.clone();
+    done.write_u8(0xff);
+    done.finish()
+}
+
+/// Geometric growth capped at `cap` so `prefix.capacity()` never overshoots `MAX_LIVE_PREFIX_BYTES`.
+fn push_str_capped(buf: &mut String, s: &str, cap: usize) {
+    let needed = buf.len() + s.len();
+    if needed > buf.capacity() {
+        let target = buf.capacity().max(256).saturating_mul(2).max(needed).min(cap);
+        buf.reserve_exact(target - buf.len());
+    }
+    buf.push_str(s);
 }
 
 #[inline]
@@ -172,6 +206,15 @@ fn scan_mono_bytes(bytes: &[u8]) -> u16 {
             }
             b'w' => {
                 if i + 4 <= len && &bytes[i + 1..i + 4] == b"ww." {
+                    flags |= FLAG_LINK;
+                }
+            }
+            // HTML entity-encoded link schemes such as `[docs](https&#58;//...)` or `&colon;`.
+            b'&' => {
+                if flags & FLAG_LINK == 0
+                    && ((i + 2 <= len && bytes[i + 1] == b'#')
+                        || (i + 7 <= len && bytes[i + 1..i + 7].eq_ignore_ascii_case(b"colon;")))
+                {
                     flags |= FLAG_LINK;
                 }
             }
@@ -269,17 +312,18 @@ fn is_indented_fence_line(raw: &str) -> bool {
     }
 }
 
-/// Scans lines in `body[old_last_nl..]` for mermaid and indented fence openers, updating
-/// `settled_mermaid` on `\n`-terminated lines and returning `(new_last_nl, trailing_mermaid)`.
+/// Scans lines in `body[old_last_nl..]` for mermaid and indented fence openers, searching only the
+/// newly appended slice `body[prev_len..]` for the latest `\n`.
 fn scan_fence_lines(
     body: &str,
     old_last_nl: usize,
+    prev_len: usize,
     mono_flags: &mut u16,
     settled_mermaid: &mut bool,
 ) -> (usize, bool) {
-    let new_last_nl = body[old_last_nl..]
+    let new_last_nl = body[prev_len..]
         .rfind('\n')
-        .map_or(old_last_nl, |rel| old_last_nl + rel + 1);
+        .map_or(old_last_nl, |rel| prev_len + rel + 1);
     if *mono_flags & FLAG_FENCE == 0 {
         return (new_last_nl, false);
     }
@@ -316,81 +360,125 @@ fn scan_fence_lines(
 fn compute_full_parts(body: &str) -> (TextScan, DefaultHasher, u16, bool, usize) {
     let mut mono_flags = scan_mono_bytes(body.as_bytes());
     let mut settled_mermaid = false;
-    let (last_nl, trailing_mermaid) = scan_fence_lines(body, 0, &mut mono_flags, &mut settled_mermaid);
+    let (last_nl, trailing_mermaid) = scan_fence_lines(body, 0, 0, &mut mono_flags, &mut settled_mermaid);
     let mut hasher = DefaultHasher::new();
     hasher.write(body.as_bytes());
     let scan = TextScan {
         flags: finalize_flags(mono_flags, settled_mermaid || trailing_mermaid),
-        hash: hasher.clone().finish(),
+        hash: finish_str_hash(&hasher),
     };
     (scan, hasher, mono_flags, settled_mermaid, last_nl)
 }
 
+#[inline]
 fn compute_full(body: &str) -> TextScan {
-    let mut mono_flags = scan_mono_bytes(body.as_bytes());
-    let mut settled_mermaid = false;
-    let (_, trailing_mermaid) = scan_fence_lines(body, 0, &mut mono_flags, &mut settled_mermaid);
-    let mut hasher = DefaultHasher::new();
-    hasher.write(body.as_bytes());
+    compute_full_parts(body).0
+}
+
+/// Advances incremental state across `body[prev_len..]` and returns the updated `TextScan`.
+fn advance_incremental(
+    body: &str,
+    prev_len: usize,
+    hasher: &mut DefaultHasher,
+    mono_flags: &mut u16,
+    settled_mermaid: &mut bool,
+    last_nl: &mut usize,
+) -> TextScan {
+    let delta = &body[prev_len..];
+    if !delta.is_empty() {
+        hasher.write(delta.as_bytes());
+        let win_start = prev_len.saturating_sub(MAX_OVERLAP);
+        *mono_flags |= scan_mono_bytes(&body.as_bytes()[win_start..]);
+    }
+    let (new_last_nl, trailing_mermaid) =
+        scan_fence_lines(body, *last_nl, prev_len, mono_flags, settled_mermaid);
+    *last_nl = new_last_nl;
     TextScan {
-        flags: finalize_flags(mono_flags, settled_mermaid || trailing_mermaid),
-        hash: hasher.finish(),
+        flags: finalize_flags(*mono_flags, *settled_mermaid || trailing_mermaid),
+        hash: finish_str_hash(hasher),
     }
 }
 
-fn step_live(state: &mut LiveState, g: NonZeroU64, body: &str) -> TextScan {
-    match state {
-        LiveState::Incremental { part_gen, scan, .. } | LiveState::Oversized { part_gen, scan }
-            if *part_gen == g =>
-        {
-            return *scan;
+fn step_live(state: &mut LiveState, event: LiveEvent<'_>) -> (Option<TextScan>, LiveEffect) {
+    match event {
+        LiveEvent::Trim => {
+            *state = LiveState::Empty;
+            (None, LiveEffect::None)
         }
-        LiveState::Incremental { part_gen, prefix, hasher, mono_flags, settled_mermaid, last_nl, scan }
-            if body.len() >= prefix.len() && body.as_bytes().starts_with(prefix.as_bytes()) =>
-        {
-            let prev_len = prefix.len();
-            let delta = &body[prev_len..];
-            if !delta.is_empty() {
-                hasher.write(delta.as_bytes());
-                let win_start = prev_len.saturating_sub(MAX_OVERLAP);
-                *mono_flags |= scan_mono_bytes(&body.as_bytes()[win_start..]);
+        LiveEvent::Settle { g, body } => match state {
+            LiveState::Incremental { part_gen, scan, .. } | LiveState::Oversized { part_gen, scan }
+                if *part_gen == g =>
+            {
+                let out = *scan;
+                *state = LiveState::Empty;
+                (Some(out), LiveEffect::Promote(g, out))
             }
-            let (new_last_nl, trailing_mermaid) =
-                scan_fence_lines(body, *last_nl, mono_flags, settled_mermaid);
-            *last_nl = new_last_nl;
-            let next_scan = TextScan {
-                flags: finalize_flags(*mono_flags, *settled_mermaid || trailing_mermaid),
-                hash: hasher.clone().finish(),
-            };
+            LiveState::Incremental { prefix, hasher, mono_flags, settled_mermaid, last_nl, .. }
+                if !prefix.is_empty()
+                    && body.len() >= prefix.len()
+                    && (prefix.len() >= MIN_SETTLE_ADOPT_LEN || body == prefix.as_str())
+                    && body.as_bytes().starts_with(prefix.as_bytes()) =>
+            {
+                let prev_len = prefix.len();
+                let out = advance_incremental(body, prev_len, hasher, mono_flags, settled_mermaid, last_nl);
+                *state = LiveState::Empty;
+                (Some(out), LiveEffect::Promote(g, out))
+            }
+            _ => (None, LiveEffect::None),
+        },
+        LiveEvent::Stream { g, body } => {
+            match state {
+                LiveState::Incremental { part_gen, scan, .. } | LiveState::Oversized { part_gen, scan }
+                    if *part_gen == g =>
+                {
+                    return (Some(*scan), LiveEffect::None);
+                }
+                LiveState::Incremental { part_gen, prefix, hasher, mono_flags, settled_mermaid, last_nl, scan }
+                    if body.len() >= prefix.len() && body.as_bytes().starts_with(prefix.as_bytes()) =>
+                {
+                    let prev_len = prefix.len();
+                    let next_scan = advance_incremental(body, prev_len, hasher, mono_flags, settled_mermaid, last_nl);
+                    if body.len() <= MAX_LIVE_PREFIX_BYTES {
+                        push_str_capped(prefix, &body[prev_len..], MAX_LIVE_PREFIX_BYTES);
+                        *part_gen = g;
+                        *scan = next_scan;
+                    } else {
+                        *state = LiveState::Oversized { part_gen: g, scan: next_scan };
+                    }
+                    return (Some(next_scan), LiveEffect::None);
+                }
+                _ => {}
+            }
             if body.len() <= MAX_LIVE_PREFIX_BYTES {
-                prefix.push_str(delta);
-                *part_gen = g;
-                *scan = next_scan;
+                let (scan, hasher, mono_flags, settled_mermaid, last_nl) = compute_full_parts(body);
+                let mut prefix = String::new();
+                push_str_capped(&mut prefix, body, MAX_LIVE_PREFIX_BYTES);
+                *state = LiveState::Incremental {
+                    part_gen: g,
+                    prefix,
+                    hasher,
+                    mono_flags,
+                    settled_mermaid,
+                    last_nl,
+                    scan,
+                };
+                (Some(scan), LiveEffect::EnsureRestHook)
             } else {
-                *state = LiveState::Oversized { part_gen: g, scan: next_scan };
+                let scan = compute_full(body);
+                *state = LiveState::Oversized { part_gen: g, scan };
+                (Some(scan), LiveEffect::None)
             }
-            return next_scan;
         }
-        _ => {}
     }
+}
 
-    if body.len() <= MAX_LIVE_PREFIX_BYTES {
-        ensure_rest_hook();
-        let (scan, hasher, mono_flags, settled_mermaid, last_nl) = compute_full_parts(body);
-        *state = LiveState::Incremental {
-            part_gen: g,
-            prefix: body.to_owned(),
-            hasher,
-            mono_flags,
-            settled_mermaid,
-            last_nl,
-            scan,
-        };
-        scan
-    } else {
-        let scan = compute_full(body);
-        *state = LiveState::Oversized { part_gen: g, scan };
-        scan
+fn run_live_effect(effect: LiveEffect) {
+    match effect {
+        LiveEffect::None => {}
+        LiveEffect::EnsureRestHook => ensure_rest_hook(),
+        LiveEffect::Promote(g, scan) => {
+            TEXT_SCANS.with_borrow_mut(|m| { m.insert_or_evict(g, scan); });
+        }
     }
 }
 
@@ -400,20 +488,16 @@ fn step_live(state: &mut LiveState, g: NonZeroU64, body: &str) -> TextScan {
 pub(in crate::timeline) fn text_scan(part_gen: Option<NonZeroU64>, body: &str, live: bool) -> TextScan {
     let Some(g) = part_gen else { return compute_full(body) };
     if live {
-        return LIVE_SCAN.with_borrow_mut(|state| step_live(state, g, body));
+        let (scan, effect) = LIVE_SCAN.with_borrow_mut(|state| step_live(state, LiveEvent::Stream { g, body }));
+        run_live_effect(effect);
+        return scan.unwrap_or_else(|| compute_full(body));
     }
-    let promoted = LIVE_SCAN.with_borrow_mut(|state| match state {
-        LiveState::Incremental { part_gen, scan, .. } | LiveState::Oversized { part_gen, scan }
-            if *part_gen == g =>
-        {
-            let out = *scan;
-            *state = LiveState::Empty;
-            Some(out)
-        }
-        _ => None,
-    });
+    if let Some(hit) = TEXT_SCANS.with_borrow_mut(|m| m.get_mut(&g).copied()) {
+        return hit;
+    }
+    let (promoted, effect) = LIVE_SCAN.with_borrow_mut(|state| step_live(state, LiveEvent::Settle { g, body }));
+    run_live_effect(effect);
     if let Some(scan) = promoted {
-        TEXT_SCANS.with_borrow_mut(|m| { m.insert_or_evict(g, scan); });
         return scan;
     }
     TEXT_SCANS.with_borrow_mut(|m| *m.get_or_insert_with(g, || compute_full(body)).0)
@@ -427,7 +511,8 @@ pub(super) fn rest_trim(has_active: bool, full_rest: bool) {
     });
     LIVE_SCAN.with(|c| {
         if let Ok(mut s) = c.try_borrow_mut() {
-            *s = LiveState::Empty;
+            let (_, effect) = step_live(&mut s, LiveEvent::Trim);
+            run_live_effect(effect);
         }
     });
 }

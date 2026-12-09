@@ -731,7 +731,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &str
         (el, row_max_w, row_pl)
     };
     let video_el = if !streaming && scan.is_none_or(|sc| sc.has(FLAG_VIDEO)) {
-        let media = make_media();
+        let media = std::cell::OnceCell::new();
         crate::video::reply(s, p, row_key, src, streaming, |range, suffix| {
             let marks = crate::genui::hits_in(hits, &range);
             let active = marks.iter().position(|(_, _, on)| *on);
@@ -748,7 +748,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &str
                 .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
             crate::style::markdown_styled_wrap::<S, _>(
                 p, segment, fade, streaming, markdown_style(p, p.text, width), highlights,
-                crate::copied::current(s), media.clone(), &tips, prompt, links.clone(), wrap,
+                crate::copied::current(s), media.get_or_init(&make_media).clone(), &tips, prompt, links.clone(), wrap,
             )
         })
     } else {

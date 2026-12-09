@@ -177,7 +177,7 @@ impl RowSpec {
                             [*live, ui_on],
                             [pt.to_bits(), reveal.to_bits()],
                             dw,
-                            scan.has(FLAG_MERMAID).then(|| s.diagrams().hidden_in(body)).flatten(),
+                            scan.has(FLAG_FENCE).then(|| s.diagrams().hidden_in(body)).flatten(),
                             line,
                             (copied, wrap, math_gen, pictures, chips, own, (code, videos)),
                         );

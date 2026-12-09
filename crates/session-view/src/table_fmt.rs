@@ -151,6 +151,17 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
     let mut settled_cursor = start_cursor;
     let mut settled_fence = start_fence;
     let mut settled_edits_len = edits.len();
+    // Furthest byte offset inspected as lookahead (disqualifying separator or table terminator);
+    // `settled_cursor` only advances once `cursor >= validated_through` so replacing a lookahead
+    // line can never falsely match `settled_src`.
+    let mut validated_through = start_cursor;
+    let line_end_nl = |pos: usize| -> Option<usize> {
+        if pos >= src.len() {
+            return None;
+        }
+        let (start, _, next) = next_line(src, pos);
+        (next > start && src.as_bytes()[next - 1] == b'\n').then_some(next)
+    };
 
     while cursor < src.len() {
         let (h_start, h_end, h_next) = next_line(src, cursor);
@@ -166,12 +177,12 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
                 fence = next_fence;
                 cursor = h_next;
                 if settle == SettleGate::Open {
-                    if line_has_nl {
+                    if !line_has_nl {
+                        settle = SettleGate::Frozen;
+                    } else if cursor >= validated_through {
                         settled_cursor = cursor;
                         settled_fence = fence;
                         settled_edits_len = edits.len();
-                    } else {
-                        settle = SettleGate::Frozen;
                     }
                 }
                 continue;
@@ -181,12 +192,12 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
                 if h_prefix.is_empty() && h_indent >= 4 {
                     cursor = h_next;
                     if settle == SettleGate::Open {
-                        if line_has_nl {
+                        if !line_has_nl {
+                            settle = SettleGate::Frozen;
+                        } else if cursor >= validated_through {
                             settled_cursor = cursor;
                             settled_fence = fence;
                             settled_edits_len = edits.len();
-                        } else {
-                            settle = SettleGate::Frozen;
                         }
                     }
                     continue;
@@ -196,12 +207,12 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
                 if opened {
                     cursor = h_next;
                     if settle == SettleGate::Open {
-                        if line_has_nl {
+                        if !line_has_nl {
+                            settle = SettleGate::Frozen;
+                        } else if cursor >= validated_through {
                             settled_cursor = cursor;
                             settled_fence = fence;
                             settled_edits_len = edits.len();
-                        } else {
-                            settle = SettleGate::Frozen;
                         }
                     }
                     continue;
@@ -209,7 +220,7 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
             }
         }
 
-        let mut sep_may_gain_body = false;
+        let mut lookahead_pos: Option<usize> = None;
         if h_next < src.len() && h_rest.contains('|') {
             let (s_start, s_end, s_next) = next_line(src, h_next);
             let s_line = &src[s_start..s_end];
@@ -256,32 +267,36 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
                             edits[edits_before..].sort_by_key(|e| e.pos);
                             cursor = scan;
                             if settle == SettleGate::Open {
-                                // Only immutable once a `\n`-terminated non-table line follows.
-                                if scan < src.len() && src.as_bytes()[scan..].contains(&b'\n') {
-                                    settled_cursor = scan;
-                                    settled_fence = FenceState::Open;
-                                    settled_edits_len = edits.len();
+                                // Require the `\n`-terminated line closing this table to enter
+                                // `settled_src` before settling past this table.
+                                if let Some(term_end) = line_end_nl(scan) {
+                                    validated_through = validated_through.max(term_end);
                                 } else {
                                     settle = SettleGate::Frozen;
                                 }
                             }
                             continue;
                         }
-                        sep_may_gain_body = !src.as_bytes()[s_next..].contains(&b'\n');
+                        lookahead_pos = Some(s_next);
                     }
                 }
             }
         }
         cursor = h_next;
         if settle == SettleGate::Open {
-            let can_be_table_header = h_rest.contains('|')
-                && (sep_may_gain_body || !src.as_bytes()[h_next..].contains(&b'\n'));
-            if line_has_nl && !can_be_table_header {
+            if !line_has_nl {
+                settle = SettleGate::Frozen;
+            } else if h_rest.contains('|') {
+                let dep = lookahead_pos.unwrap_or(h_next);
+                if let Some(dep_end) = line_end_nl(dep) {
+                    validated_through = validated_through.max(dep_end);
+                } else {
+                    settle = SettleGate::Frozen;
+                }
+            } else if cursor >= validated_through {
                 settled_cursor = cursor;
                 settled_fence = FenceState::Open;
                 settled_edits_len = edits.len();
-            } else {
-                settle = SettleGate::Frozen;
             }
         }
     }

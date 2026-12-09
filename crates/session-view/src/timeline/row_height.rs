@@ -250,7 +250,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
     let Part::Text { text: body } = a.parts.get(*part)? else { return None };
     let scan = text_scan(a.part_gen(*part), body, false);
     let mut h = DefaultHasher::new();
-    let hidden_diagram = scan.has(FLAG_MERMAID).then(|| s.diagrams().hidden_in(body)).flatten();
+    let hidden_diagram = scan.has(FLAG_FENCE).then(|| s.diagrams().hidden_in(body)).flatten();
     (layout, &t.session, &r.key, &a.id, part, scan.hash, body.len(), pt.to_bits(),
         hidden_diagram, s.expanded().stamp(&r.key)).hash(&mut h);
     // Same row-local keys as the Markdown element memo, without sorting/copying strings.
