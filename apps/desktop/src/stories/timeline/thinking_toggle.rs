@@ -20,9 +20,7 @@ const CHILD_ID: &str = "ses_zzthink_child";
 const ROW_KEY: &str = "tail-msg_zzthink_u";
 const THOUGHT_KEY: &str = "r-msg_zzthink_a-0";
 const HOLD_KEY: &str = "tail-msg_zzthink_u/lane";
-const SILENT_ROW_KEY: &str = "c-msg_zzthink_a2-0";
-const SILENT_THOUGHT_KEY: &str = "r-msg_zzthink_a2-0";
-const SILENT_HOLD_KEY: &str = "r-msg_zzthink_a2-0/head";
+const SILENT_GROUP_KEY: &str = "c-msg_zzthink_notice";
 
 const VARIANTS: &[(&str, usize)] = &[
     ("Tall (pinned end)", 0),
@@ -189,13 +187,7 @@ fn setup(s: &mut App) {
 fn toggle(s: &mut App, tx: &mut Tx) {
     let default_open = s.timeline_detail().expanded(session_view::detail::Category::Thinking);
     if *s.fixture_run.variant == 2 {
-        crate::disclosure::set_in_row::<App>(
-            SILENT_THOUGHT_KEY.into(),
-            default_open,
-            SILENT_ROW_KEY.into(),
-            SILENT_HOLD_KEY.into(),
-            120.0,
-        )(s, tx);
+        crate::disclosure::toggle_group_rows(SILENT_GROUP_KEY.into(), 120.0, 2)(s, tx);
         return;
     }
     let hint = if *s.fixture_run.variant == 1 { 120.0 } else { 420.0 };
