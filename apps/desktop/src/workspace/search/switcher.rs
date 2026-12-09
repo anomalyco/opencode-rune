@@ -163,7 +163,7 @@ impl SwitcherHost for App {
                 let known: Vec<SessionInfo> = s.sessions.iter().filter(|i| i.parent.is_none()).cloned().collect();
                 let indexed: std::collections::HashMap<String, (i64, i64)> = known
                     .iter()
-                    .map(|i| (i.id.clone(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
+                    .map(|i| (i.id.to_string(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
                     .collect();
                 let used: Vec<Project> = s.used_projects().into_iter().cloned().collect();
                 let other: Vec<Project> = s.other_projects().into_iter().cloned().collect();

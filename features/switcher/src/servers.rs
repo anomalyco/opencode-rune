@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use opencode_kit::client::Server;
-use opencode_kit::model::{self, Project, SessionInfo};
+use opencode_kit::model::{self, OptTimestamp, Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use opencode_search::query::upsert_latest;
 use rune::{Latest, Tx};
@@ -70,7 +70,7 @@ impl Remote {
     /// Its copy of session `id` says `archived` now.
     pub(crate) fn set_archived(&mut self, id: &str, archived: Option<i64>) {
         for s in self.known.iter_mut().filter(|s| s.id == id) {
-            s.archived = archived;
+            s.archived = OptTimestamp::from_option(archived);
         }
     }
 
@@ -79,7 +79,7 @@ impl Remote {
     }
 
     fn active_ms(&self, s: &SessionInfo) -> i64 {
-        match self.indexed.get(&s.id) {
+        match self.indexed.get(s.id.as_str()) {
             Some(&(indexed_updated, indexed_idle)) if s.idle.unwrap_or(0) <= indexed_idle => indexed_updated,
             _ => s.active_ms(),
         }
@@ -166,7 +166,7 @@ pub(crate) fn remote_matches(host: &dyn SwitcherHost, q: &str, group: &'static s
             }
             out.push(Entry {
                 key: format!("session:{}:{}", r.server, ses.id),
-                action: Action::RemoteSession { server: r.server.clone(), id: ses.id.clone() },
+                action: Action::RemoteSession { server: r.server.clone(), id: ses.id.to_string() },
                 title,
                 project: project_id,
                 description: located(&project, r.tag.as_deref()),
@@ -211,7 +211,7 @@ pub(crate) fn poll_remotes(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -
                     for s in &roots {
                         let next_idle = s.idle.unwrap_or(0);
                         r.indexed
-                            .entry(s.id.clone())
+                            .entry(s.id.to_string())
                             .and_modify(|(t, idle)| {
                                 if next_idle > *idle {
                                     *t = s.active_ms();

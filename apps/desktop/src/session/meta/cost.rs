@@ -170,7 +170,7 @@ impl App {
             Some(idx) => rows[idx] = first_info,
             None => {
                 if track_pushed {
-                    pushed.insert(first_info.id.clone(), rows.len());
+                    pushed.insert(first_info.id.to_string(), rows.len());
                 }
                 rows.push(first_info);
             }
@@ -179,7 +179,7 @@ impl App {
             if rune::Tracked::untracked(&self.recent_page).would_record_info(&info) {
                 self.recent_page.record_info(&info);
             }
-            match existing.or_else(|| pushed.get(&info.id).copied()) {
+            match existing.or_else(|| pushed.get(info.id.as_str()).copied()) {
                 Some(idx) => {
                     let old = &rows[idx];
                     info.viewed = info.viewed.max(old.viewed);
@@ -188,7 +188,7 @@ impl App {
                     }
                 }
                 None => {
-                    pushed.insert(info.id.clone(), rows.len());
+                    pushed.insert(info.id.to_string(), rows.len());
                     rows.push(info);
                 }
             }
@@ -233,9 +233,9 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         agent,
         created,
         outcome,
-        revert,
         archived,
         metadata,
+        cold,
         browser,
     } = a;
     *id == b.id
@@ -252,8 +252,8 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && *agent == b.agent
         && *created == b.created
         && *outcome == b.outcome
-        && *revert == b.revert
         && *archived == b.archived
         && *metadata == b.metadata
+        && *cold == b.cold
         && *browser == b.browser
 }
