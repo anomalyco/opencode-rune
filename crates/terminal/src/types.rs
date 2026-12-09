@@ -1,5 +1,7 @@
 //! Shared snapshot, cell, cursor, scrollback, selection, and input types for `crates/terminal`.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::c_int;
 use std::sync::Arc;
 
