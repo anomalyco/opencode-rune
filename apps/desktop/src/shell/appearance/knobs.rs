@@ -5,6 +5,10 @@ use rune::{El, KeyEvent, Tx};
 use rune_knobs::{Group, Knob};
 
 use crate::App;
+use crate::settings::pages::experimental;
+use crate::settings::preferences::{
+    ChoiceControl, ChoiceCurrent, PreferenceControl, PreferenceRow, SwitchControl, SwitchWrite,
+};
 use crate::settings::{Choice as _, Organize, Settings};
 
 #[allow(unused_imports)]
@@ -23,263 +27,198 @@ pub const SLOW: Knob = Knob::choice("Slow motion (0.25x)", &["Off", "On"], 0).ab
     .hints(&["Use the selected speed", "Slow the selected speed fourfold"]);
 
 // ---- Settings › Experimental live mirrors -----------------------------------------------------
-// Single source of truth stays in `Settings` (`settings.json`): these knobs are skipped by
+// Single source of truth stays in `Settings` (`settings.json`), derived from
+// `experimental::PREFERENCES` plus the host developer `Rewind` row. These knobs are skipped by
 // `persists_knob` and kept in two-way sync via `sync` when `Tracked::version` changes.
 
-pub const EXP_NEW_NAVIGATION: Knob = Knob::choice("New navigation", &["Off", "On"], 0)
-    .about("Tabs or one customizable sessions list")
-    .hints(&["Off", "On"]);
-pub const EXP_TAB_GROUPS: Knob = Knob::choice("Tab groups", &["Off", "On"], 0)
-    .about("Group session tabs in vertical sidebar")
-    .hints(&["Off", "On"]);
-pub const EXP_SIDEBAR_SECTIONS: Knob = Knob::choice("Sidebar sections", &["Off", "On"], 0)
-    .about("Multi-select side tabs into collapsible headers")
-    .hints(&["Off", "On"]);
-pub const EXP_SIDEBAR_ORGANIZE: Knob = Knob::choice(
-    "Organize vertical sidebar",
-    &["One list", "Customize", "Recent", "Consolidated"],
-    0,
-)
-.label("Vertical sidebar")
-.about("How side tabs organize sessions")
-.hints(&["One list", "Customize", "Recent", "Consolidated"]);
-const EXP_SIDEBAR_ORGANIZE_BASIC: Knob = Knob::choice(
-    "Organize vertical sidebar",
-    &["One list", "Customize"],
-    0,
-)
-.label("Vertical sidebar")
-.about("How side tabs organize sessions")
-.hints(&["One list", "Customize"]);
-pub const EXP_QUESTION_COMPOSER: Knob = Knob::choice("New question UI", &["Off", "On"], 1)
-    .about("Answer questions inline inside the composer")
-    .hints(&["Off", "On"]);
-pub const EXP_NEW_CODE_MODE_TIMELINE: Knob = Knob::choice("New Code Mode timeline", &["Off", "On"], 0)
-    .about("Flatten Code Mode scripts into timeline rows")
-    .hints(&["Off", "On"]);
-pub const EXP_TIMELINE_TILES: Knob = Knob::choice("Timeline icon tiles", &["Off", "On"], 0)
-    .about("Show 22 pt outline timeline icon tiles")
-    .hints(&["Off", "On"]);
-pub const EXP_READABILITY: Knob = Knob::choice("High-readability timeline", &["Off", "On"], 0)
-    .about("Narrower prose measure and tuned typography")
-    .hints(&["Off", "On"]);
-pub const EXP_SNOOZE_TABS: Knob = Knob::choice("Snooze tabs", &["Off", "On"], 0)
-    .about("Temporarily hide tabs from their menu")
-    .hints(&["Off", "On"]);
-#[cfg(target_os = "macos")]
-pub const EXP_STYLED_MENUS: Knob = Knob::choice("Styled menus", &["Off", "On"], 1)
-    .about("Draw themed menus instead of native macOS")
-    .hints(&["Off", "On"]);
-pub const EXP_REWIND: Knob = Knob::choice("Rewind", &["Off", "On"], 1)
-    .about("Record the last minute for glitch rewind")
-    .hints(&["Off", "On"]);
+const EXPERIMENTAL_GROUP: &str = "Experimental";
+const ON_OFF: &[&str] = &["Off", "On"];
+const ORGANIZE_LABELS: &[&str] = &["One list", "Customize", "Recent", "Consolidated"];
+const ORGANIZE_LABELS_BASIC: &[&str] = &["One list", "Customize"];
 
-const ORGANIZE_ALL: &[Organize] = &[Organize::List, Organize::Customize, Organize::Recent, Organize::Consolidated];
+const fn exp_switch(name: &'static str, about: &'static str) -> Knob {
+    Knob::choice(name, ON_OFF, 0).about(about).hints(ON_OFF)
+}
+
+const EXP_REWIND: Knob = exp_switch("Rewind", "Record the last minute for glitch rewind");
+
+const MIRRORED_LEN: usize = experimental::PREFERENCES.len() + 1;
+const _: () = assert!(MIRRORED_LEN <= 64);
 
 struct Mirror {
-    knob: &'static Knob,
-    enabled: fn(&Settings) -> bool,
-    read: fn(&Settings) -> f32,
-    write: fn(&mut App, f32, &mut Tx),
-    write_cli: fn(&mut App, f32),
+    knob: Knob,
+    /// `None` for the host developer `Rewind` row (`record_glitches`), outside `PREFERENCES`.
+    row: Option<&'static PreferenceRow>,
 }
 
-const fn bool_f32(on: bool) -> f32 {
-    if on { 1.0 } else { 0.0 }
-}
-
-fn is_on(v: f32) -> bool {
-    v > 0.5
-}
-
-fn always(_: &Settings) -> bool {
-    true
-}
-
-fn legacy_sidebar(st: &Settings) -> bool {
-    !st.new_navigation_enabled()
-}
-
-fn new_nav_available(_: &Settings) -> bool {
-    crate::settings::new_navigation::available()
-}
-
-fn read_organize(st: &Settings) -> f32 {
-    let cur = st.sidebar_organize.effective();
-    ORGANIZE_ALL.iter().position(|o| *o == cur).unwrap_or(0) as f32
-}
+const fn bool_f32(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+fn is_on(v: f32) -> bool { v > 0.5 }
 
 fn resolve_organize(v: f32) -> Option<Organize> {
     let opts = Organize::options();
-    let idx = (v.round().max(0.0) as usize).min(opts.len().saturating_sub(1));
-    opts.get(idx).copied()
+    opts.get((v.round().max(0.0) as usize).min(opts.len().saturating_sub(1))).copied()
 }
 
-fn write_organize(s: &mut App, v: f32, tx: &mut Tx) {
-    if let Some(opt) = resolve_organize(v) {
-        crate::settings::pages::experimental::pick_organize(s, opt.name(), tx);
+fn read_pref(row: &PreferenceRow, st: &Settings) -> f32 {
+    match row.control {
+        PreferenceControl::Switch(sw) => bool_f32((sw.get)(st)),
+        PreferenceControl::Choice(ChoiceControl { current: ChoiceCurrent::Static(get), .. }) => {
+            Organize::options().iter().position(|o| o.name() == get(st)).unwrap_or(0) as f32
+        }
+        PreferenceControl::Choice(_) => 0.0,
     }
 }
 
-fn write_organize_cli(s: &mut App, v: f32) {
-    if let Some(opt) = resolve_organize(v) {
-        s.settings.sidebar_organize = opt;
-        *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
+fn pref_knob(row: &PreferenceRow) -> Knob {
+    match row.key.target {
+        "settings-new-navigation" => exp_switch("New navigation", "Tabs or one customizable sessions list"),
+        "settings-tab-groups" => exp_switch("Tab groups", "Group session tabs in vertical sidebar"),
+        "settings-sidebar-sections" => exp_switch("Sidebar sections", "Multi-select side tabs into collapsible headers"),
+        "settings-sidebar-organize" => {
+            let labels = if Organize::options().len() > 2 { ORGANIZE_LABELS } else { ORGANIZE_LABELS_BASIC };
+            Knob::choice("Organize vertical sidebar", labels, 0)
+                .label("Vertical sidebar")
+                .about("How side tabs organize sessions")
+                .hints(labels)
+        }
+        "settings-question-composer" => exp_switch("New question UI", "Answer questions inline inside the composer"),
+        "settings-new-code-mode-timeline" => exp_switch("New Code Mode timeline", "Flatten Code Mode scripts into timeline rows"),
+        "settings-timeline-tiles" => exp_switch("Timeline icon tiles", "Show 22 pt outline timeline icon tiles"),
+        "settings-readability" => exp_switch("High-readability timeline", "Narrower prose measure and tuned typography"),
+        "settings-snooze-tabs" => exp_switch("Snooze tabs", "Temporarily hide tabs from their menu"),
+        #[cfg(target_os = "macos")]
+        "settings-styled-menus" => exp_switch("Styled menus", "Draw themed menus instead of native macOS"),
+        _ => exp_switch(row.title_text(), ""),
     }
 }
 
-fn write_new_nav_cli(s: &mut App, v: f32) {
-    if !crate::settings::new_navigation::available() {
-        return;
-    }
-    let enable = is_on(v);
+fn write_new_nav_cli(s: &mut App, enable: bool) {
     if enable && !s.settings.new_navigation.seeded {
-        let seeded = crate::settings::new_navigation::seed(
+        s.settings.new_navigation = crate::settings::new_navigation::seed(
             s.settings.tab_layout,
             s.settings.sidebar_organize,
             s.settings.navigation,
             s.settings.tab_grouping,
             &s.settings.new_navigation,
         );
-        s.settings.new_navigation = seeded;
     } else {
         s.settings.new_navigation.enabled = enable;
     }
     *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
 }
 
-#[cfg(target_os = "macos")]
-const MIRRORED_LEN: usize = 11;
-#[cfg(not(target_os = "macos"))]
-const MIRRORED_LEN: usize = 10;
+impl Mirror {
+    fn is_visible(&self, s: &App) -> bool {
+        self.row.is_none_or(|row| row.is_visible(s))
+    }
 
-/// Order matters: `New navigation` runs before the legacy sidebar controls so turning it off in
-/// the same tick (e.g. Undo) unlocks them before their values are reconciled.
-const MIRRORED: [Mirror; MIRRORED_LEN] = [
-    Mirror {
-        knob: &EXP_NEW_NAVIGATION,
-        enabled: new_nav_available,
-        read: |st| bool_f32(st.new_navigation.enabled),
-        write: |s, v, tx| crate::settings::pages::experimental::set_new_navigation(s, is_on(v), tx),
-        write_cli: write_new_nav_cli,
-    },
-    Mirror {
-        knob: &EXP_TAB_GROUPS,
-        enabled: legacy_sidebar,
-        read: |st| bool_f32(st.tab_groups()),
-        write: |s, v, _| s.change_settings(|x| x.tab_groups = Some(is_on(v))),
-        write_cli: |s, v| s.settings.tab_groups = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_SIDEBAR_SECTIONS,
-        enabled: legacy_sidebar,
-        read: |st| bool_f32(st.sidebar_sections()),
-        write: |s, v, _| s.change_settings(|x| x.sidebar_sections = Some(is_on(v))),
-        write_cli: |s, v| s.settings.sidebar_sections = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_SIDEBAR_ORGANIZE,
-        enabled: legacy_sidebar,
-        read: read_organize,
-        write: write_organize,
-        write_cli: write_organize_cli,
-    },
-    Mirror {
-        knob: &EXP_QUESTION_COMPOSER,
-        enabled: |_| crate::settings::question_composer_available(),
-        read: |st| bool_f32(st.question_composer()),
-        write: |s, v, _| s.change_settings(|x| x.question_composer = Some(is_on(v))),
-        write_cli: |s, v| s.settings.question_composer = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_NEW_CODE_MODE_TIMELINE,
-        enabled: always,
-        read: |st| bool_f32(st.new_code_mode_timeline()),
-        write: |s, v, _| s.change_settings(|x| x.new_code_mode_timeline = Some(is_on(v))),
-        write_cli: |s, v| s.settings.new_code_mode_timeline = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_TIMELINE_TILES,
-        enabled: always,
-        read: |st| bool_f32(st.timeline_tiles()),
-        write: |s, v, _| s.change_settings(|x| x.timeline_tiles = Some(is_on(v))),
-        write_cli: |s, v| s.settings.timeline_tiles = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_READABILITY,
-        enabled: always,
-        read: |st| bool_f32(st.readability()),
-        write: |s, v, _| s.change_settings(|x| x.readability = Some(is_on(v))),
-        write_cli: |s, v| s.settings.readability = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_SNOOZE_TABS,
-        enabled: always,
-        read: |st| bool_f32(st.snooze_tabs()),
-        write: |s, v, _| s.change_settings(|x| x.snooze_tabs = Some(is_on(v))),
-        write_cli: |s, v| s.settings.snooze_tabs = Some(is_on(v)),
-    },
-    #[cfg(target_os = "macos")]
-    Mirror {
-        knob: &EXP_STYLED_MENUS,
-        enabled: always,
-        read: |st| bool_f32(st.styled_menus()),
-        write: |s, v, _| s.change_settings(|x| x.styled_menus = Some(is_on(v))),
-        write_cli: |s, v| s.settings.styled_menus = Some(is_on(v)),
-    },
-    Mirror {
-        knob: &EXP_REWIND,
-        enabled: always,
-        read: |st| bool_f32(st.record_glitches),
-        write: |s, v, _| s.change_settings(|x| x.record_glitches = is_on(v)),
-        write_cli: |s, v| s.settings.record_glitches = is_on(v),
-    },
-];
+    fn read(&self, st: &Settings) -> f32 {
+        self.row.map_or_else(|| bool_f32(st.record_glitches), |row| read_pref(row, st))
+    }
 
-fn find_mirror(knob: &Knob) -> Option<&'static Mirror> {
-    MIRRORED.iter().find(|m| m.knob.name == knob.name)
+    fn write(&self, s: &mut App, v: f32, tx: &mut Tx) {
+        let Some(row) = self.row else {
+            return s.change_settings(|x| x.record_glitches = is_on(v));
+        };
+        match row.control {
+            PreferenceControl::Switch(sw) => match sw.set {
+                SwitchWrite::Setting(write) => s.change_settings(|x| write(x, is_on(v))),
+                SwitchWrite::Host(write) => write(s, is_on(v)),
+                SwitchWrite::HostTx(write) => write(s, is_on(v), tx),
+            },
+            PreferenceControl::Choice(ch) => {
+                if let Some(opt) = resolve_organize(v) {
+                    ch.set.apply(s, opt.name(), tx);
+                }
+            }
+        }
+    }
+
+    fn write_cli(&self, s: &mut App, v: f32) {
+        let Some(row) = self.row else {
+            s.settings.record_glitches = is_on(v);
+            return;
+        };
+        match row.control {
+            PreferenceControl::Switch(SwitchControl { set: SwitchWrite::Setting(write), .. }) => write(&mut s.settings, is_on(v)),
+            PreferenceControl::Switch(_) if row.key.target == "settings-new-navigation" => write_new_nav_cli(s, is_on(v)),
+            PreferenceControl::Choice(_) if row.key.target == "settings-sidebar-organize" => {
+                if let Some(opt) = resolve_organize(v) {
+                    s.settings.sidebar_organize = opt;
+                    *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Mirror descriptors in `experimental::PREFERENCES` order (`New navigation` precedes legacy
+/// sidebar rows so disabling it unlocks them within the same tick), followed by `Rewind`.
+fn mirrors() -> &'static [Mirror] {
+    static ALL: std::sync::OnceLock<Vec<Mirror>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let defaults = Settings::default();
+        let mut out = Vec::with_capacity(MIRRORED_LEN);
+        for row in experimental::PREFERENCES {
+            let mut knob = pref_knob(row);
+            knob.default = read_pref(row, &defaults);
+            out.push(Mirror { knob, row: Some(row) });
+        }
+        let mut rewind = EXP_REWIND;
+        rewind.default = bool_f32(defaults.record_glitches);
+        out.push(Mirror { knob: rewind, row: None });
+        out
+    })
+}
+
+fn find_mirror(name: &str) -> Option<&'static Mirror> {
+    mirrors().iter().find(|m| m.knob.name == name)
+}
+
+fn other_knobs_hash(knobs: &rune_knobs::Knobs) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (name, val) in &knobs.values {
+        if name != SOURCES_ENABLED.name && name != SOURCES_ICONS.name && find_mirror(name).is_none() {
+            name.hash(&mut h);
+            (if *val == 0.0 { 0u32 } else { val.to_bits() }).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 fn experimental_group(legacy: bool) -> Group {
     let mut list = Vec::with_capacity(MIRRORED_LEN + 2);
-    if crate::settings::new_navigation::available() {
-        list.push(EXP_NEW_NAVIGATION);
+    for m in mirrors() {
+        let include = match m.row.map(|r| r.key.target) {
+            Some("settings-new-navigation") => crate::settings::new_navigation::available(),
+            Some("settings-tab-groups" | "settings-sidebar-sections" | "settings-sidebar-organize") => legacy,
+            Some("settings-question-composer") => crate::settings::question_composer_available(),
+            _ => true,
+        };
+        if include {
+            list.push(m.knob);
+        }
     }
-    if legacy {
-        list.push(EXP_TAB_GROUPS);
-        list.push(EXP_SIDEBAR_SECTIONS);
-        list.push(if Organize::options().len() > 2 {
-            EXP_SIDEBAR_ORGANIZE
-        } else {
-            EXP_SIDEBAR_ORGANIZE_BASIC
-        });
-    }
-    if crate::settings::question_composer_available() {
-        list.push(EXP_QUESTION_COMPOSER);
-    }
-    list.push(EXP_NEW_CODE_MODE_TIMELINE);
-    list.push(EXP_TIMELINE_TILES);
-    list.push(EXP_READABILITY);
-    list.push(EXP_SNOOZE_TABS);
-    #[cfg(target_os = "macos")]
-    list.push(EXP_STYLED_MENUS);
-    list.push(EXP_REWIND);
     // Merge `session_view::knobs::EXPERIMENTS` so the panel has one Experimental group.
     list.push(SOURCES_ENABLED);
     list.push(SOURCES_ICONS);
-    Group::new("Experimental", "window", Box::leak(list.into_boxed_slice()))
+    Group::new(EXPERIMENTAL_GROUP, "window", Box::leak(list.into_boxed_slice()))
 }
 
 /// Per-window persistence and settings-mirror state for `s.diag.knobs`: last synced
-/// `(cell_id, version)` stamps so idle frames do zero work, plus launch CLI overrides (`--knob`,
-/// `--preset`, `--table-look`) so one-shot launch flags never leak to disk unless the user moves
-/// a knob off its CLI value.
+/// `(cell_id, version)` stamps so idle frames do zero work, cross-group Undo guards, and launch
+/// CLI overrides (`--knob`, `--preset`, `--table-look`) so one-shot launch flags never leak to
+/// disk unless the user moves a knob off its CLI value.
 #[derive(Default)]
 pub(crate) struct SavedKnobs {
     synced: std::cell::Cell<(u32, u64)>,
     mirror_knobs: std::cell::Cell<(u32, u64)>,
     mirror_settings: std::cell::Cell<(u32, u64)>,
     mirrored: std::cell::Cell<Option<[f32; MIRRORED_LEN]>>,
+    other_hash: std::cell::Cell<u64>,
+    stale_undo: std::cell::Cell<u64>,
     cli: Vec<(&'static str, &'static str, f32)>,
 }
 
@@ -346,7 +285,7 @@ fn visible_groups(s: &App) -> &'static [Group] {
 }
 
 fn persists_knob(group: &Group, knob: &Knob) -> bool {
-    group.name != "Global" && knob.name != crate::terminal::TERM_FONT.name && find_mirror(knob).is_none()
+    group.name != "Global" && knob.name != crate::terminal::TERM_FONT.name && find_mirror(knob.name).is_none()
 }
 
 fn synced_mark(s: &App) -> (u32, u64) {
@@ -358,7 +297,8 @@ fn settings_mark(s: &App) -> (u32, u64) {
 }
 
 fn read_mirrored(st: &Settings) -> [f32; MIRRORED_LEN] {
-    std::array::from_fn(|i| (MIRRORED[i].read)(st))
+    let list = mirrors();
+    std::array::from_fn(|i| list[i].read(st))
 }
 
 fn mirror_set(s: &mut App, knob: &Knob, want: f32) -> bool {
@@ -381,8 +321,8 @@ pub fn pull_settings(s: &mut App) -> bool {
     }
     let vals = read_mirrored(rune::Tracked::untracked(&s.settings));
     let mut changed = false;
-    for (entry, val) in MIRRORED.iter().zip(vals) {
-        if mirror_set(s, entry.knob, val) {
+    for (entry, val) in mirrors().iter().zip(vals) {
+        if mirror_set(s, &entry.knob, val) {
             changed = true;
         }
     }
@@ -390,10 +330,28 @@ pub fn pull_settings(s: &mut App) -> bool {
 }
 
 fn mark_mirror_synced(s: &App) {
+    if !cfg!(feature = "knobs") {
+        return;
+    }
+    let knobs = rune::Tracked::untracked(&s.diag.knobs);
     let saved = s.kernel.slots.untracked(&SAVED_KNOBS);
     saved.mirror_knobs.set(synced_mark(s));
     saved.mirror_settings.set(settings_mark(s));
     saved.mirrored.set(Some(read_mirrored(rune::Tracked::untracked(&s.settings))));
+    saved.other_hash.set(other_knobs_hash(knobs));
+    saved.stale_undo.set(if knobs.can_undo() { u64::MAX } else { 0 });
+}
+
+/// Restores mirrored `Settings › Experimental` keys from `s.settings` and updates mirror tracking
+/// without advancing `saved.synced`, so non-mirrored knob edits (e.g. from the playground side
+/// column) still persist.
+pub fn reseed_mirrors(s: &mut App) -> bool {
+    if !cfg!(feature = "knobs") {
+        return false;
+    }
+    let changed = pull_settings(s);
+    mark_mirror_synced(s);
+    changed
 }
 
 /// Two-way sync between the `Experimental` knob group and `s.settings`. Zero idle-frame cost:
@@ -406,46 +364,64 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
     let sm = settings_mark(s);
     let saved = s.kernel.slots.untracked(&SAVED_KNOBS);
     let Some(mut prev) = saved.mirrored.get() else {
-        let changed = pull_settings(s);
-        mark_mirror_synced(s);
-        if changed {
-            tx.instant();
-        }
-        return changed;
+        return reseed_mirrors(s);
     };
+    if saved.mirror_knobs.get().0 != km.0 {
+        return reseed_mirrors(s);
+    }
     let knobs_dirty = saved.mirror_knobs.get() != km;
     let settings_dirty = saved.mirror_settings.get() != sm;
     if !knobs_dirty && !settings_dirty {
         return false;
     }
 
+    let (in_experimental, can_undo, can_redo, cur_other_hash) = {
+        let k = rune::Tracked::untracked(&s.diag.knobs);
+        (
+            k.open && !k.picking && k.group.as_deref() == Some(EXPERIMENTAL_GROUP),
+            k.can_undo(),
+            k.can_redo(),
+            if knobs_dirty { other_knobs_hash(k) } else { saved.other_hash.get() },
+        )
+    };
+    let other_group_moved = knobs_dirty && cur_other_hash != saved.other_hash.get();
+    let prev_stale_undo = saved.stale_undo.get();
+    let mut next_stale_undo = if can_undo { prev_stale_undo } else { 0 };
+    // `Knobs::undo` always leaves `can_redo() == true`, whereas forward edits (`change`, `step`,
+    // `reset`, `random`, `apply`, drag) call `checkpoint()` and clear `redo`.
+    let is_undo = knobs_dirty && can_redo;
+
     let mut changed = false;
     let persist_was_clean = saved.synced.get() == km;
     let mut only_pulled = true;
 
-    for (i, entry) in MIRRORED.iter().enumerate() {
-        let st_val = (entry.read)(rune::Tracked::untracked(&s.settings));
-        let k_val = rune::Tracked::untracked(&s.diag.knobs).get(entry.knob);
+    for (i, entry) in mirrors().iter().enumerate() {
+        let st_val = entry.read(rune::Tracked::untracked(&s.settings));
+        let k_val = rune::Tracked::untracked(&s.diag.knobs).get(&entry.knob);
         let st_moved = settings_dirty && (st_val - prev[i]).abs() > 1e-4;
         let k_moved = knobs_dirty && (k_val - prev[i]).abs() > 1e-4;
 
         if st_moved {
-            if mirror_set(s, entry.knob, st_val) {
+            if mirror_set(s, &entry.knob, st_val) {
                 changed = true;
+            }
+            if can_undo {
+                next_stale_undo |= 1u64 << i;
             }
             prev[i] = st_val;
         } else if k_moved {
             only_pulled = false;
-            if (entry.enabled)(rune::Tracked::untracked(&s.settings)) {
-                (entry.write)(s, k_val, tx);
-                let after = (entry.read)(rune::Tracked::untracked(&s.settings));
+            let stale = is_undo && (prev_stale_undo & (1u64 << i)) != 0;
+            if in_experimental && !other_group_moved && !stale && entry.is_visible(s) {
+                entry.write(s, k_val, tx);
+                let after = entry.read(rune::Tracked::untracked(&s.settings));
                 if (after - k_val).abs() > 1e-4 {
-                    mirror_set(s, entry.knob, after);
+                    mirror_set(s, &entry.knob, after);
                 }
                 prev[i] = after;
                 changed = true;
             } else {
-                if mirror_set(s, entry.knob, st_val) {
+                if mirror_set(s, &entry.knob, st_val) {
                     changed = true;
                 }
                 prev[i] = st_val;
@@ -459,11 +435,10 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
     saved.mirror_knobs.set(final_km);
     saved.mirror_settings.set(final_sm);
     saved.mirrored.set(Some(prev));
+    saved.other_hash.set(cur_other_hash);
+    saved.stale_undo.set(next_stale_undo);
     if persist_was_clean && only_pulled {
         saved.synced.set(final_km);
-    }
-    if changed {
-        tx.instant();
     }
     changed
 }
@@ -491,11 +466,11 @@ fn note_cli_override(s: &mut App, group: &Group, knob: &Knob) {
 }
 
 fn set_cli_knob(s: &mut App, group: &Group, knob: &Knob, value: f32) {
-    if let Some(entry) = find_mirror(knob) {
-        if (entry.enabled)(rune::Tracked::untracked(&s.settings)) {
-            (entry.write_cli)(s, value);
-            let after = (entry.read)(rune::Tracked::untracked(&s.settings));
-            mirror_set(s, entry.knob, after);
+    if let Some(entry) = find_mirror(knob.name) {
+        if cfg!(feature = "knobs") && entry.is_visible(s) {
+            entry.write_cli(s, value);
+            let after = entry.read(rune::Tracked::untracked(&s.settings));
+            mirror_set(s, &entry.knob, after);
         }
         return;
     }
@@ -660,6 +635,10 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn layer(s: &App, dark: bool) -> El {
+    if !cfg!(feature = "knobs") {
+        return rune::el().key("knobs-layer");
+    }
     let style = if dark { rune_knobs::Style::dark() } else { rune_knobs::Style::light() };
-    rune_knobs::layer(&s.diag.knobs, visible_groups(s), style, |s: &mut App| &mut s.diag.knobs)
+    let groups = if s.diag.knobs.open { visible_groups(s) } else { &[] };
+    rune_knobs::layer(&s.diag.knobs, groups, style, |s: &mut App| &mut s.diag.knobs)
 }

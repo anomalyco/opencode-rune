@@ -24,7 +24,7 @@ fn question_composer_visible(_: &Settings, _: &dyn SettingsHost) -> bool {
 }
 
 /// Handwritten one-time migration and seeding for the New navigation experiment (`opencode#67793`).
-pub fn set_new_navigation(s: &mut dyn SettingsHost, enable: bool, tx: &mut Tx) {
+fn set_new_navigation(s: &mut dyn SettingsHost, enable: bool, tx: &mut Tx) {
     if enable && !s.settings().new_navigation.seeded {
         s.migrate_new_navigation();
     }
@@ -44,13 +44,13 @@ pub fn set_new_navigation(s: &mut dyn SettingsHost, enable: bool, tx: &mut Tx) {
     s.sync_tab_layout(tx);
 }
 
-pub fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
+fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
     change_settings(s, |x| x.sidebar_organize = Organize::parse(Some(id)));
     s.sync_tab_layout(tx);
 }
 
 /// Static descriptors shared between the Experimental page and Settings search (`search::index`).
-pub(crate) const PREFERENCES: &[PreferenceRow] = &[
+pub const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::switch_host_tx(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-new-navigation", "new-navigation-switch"),
