@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus};
+use super::{Assistant, AssistantCold, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, OptTimestamp, Outcome, PackedTokens, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus, intern_agent, intern_model};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
@@ -480,54 +480,56 @@ fn model(w: &mut W, m: Option<&ModelRef>) {
     }
 }
 
-fn read_model(r: &mut R<'_>) -> Option<Option<ModelRef>> {
+fn read_model(r: &mut R<'_>) -> Option<Option<Arc<ModelRef>>> {
     if !r.b()? {
         return Some(None);
     }
-    Some(Some(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? }))
+    Some(Some(intern_model(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? })))
 }
 
 fn assistant(w: &mut W, a: &Assistant) {
     w.s(&a.id);
-    w.oi(a.completed);
+    w.oi(a.completed.get());
     w.n(a.parts.len());
     for p in &a.parts {
         part(w, p);
     }
     w.f(a.cost);
-    tokens(w, a.tokens.as_ref());
-    w.os(a.error.as_deref());
-    w.b(a.failure.is_some());
-    if let Some(e) = &a.failure {
+    let full_tokens = a.tokens();
+    tokens(w, full_tokens.as_ref());
+    w.os(a.error());
+    w.b(a.failure().is_some());
+    if let Some(e) = a.failure() {
         w.s(&e.kind);
         w.s(&e.message);
         w.oi(e.status.map(i64::from));
         w.oi(e.retry_after_ms);
         w.os(e.body.as_deref());
     }
-    w.b(a.retry.is_some());
-    if let Some(t) = &a.retry {
+    w.b(a.retry().is_some());
+    if let Some(t) = a.retry() {
         w.n(t.attempt as usize);
         w.i(t.at);
         w.s(&t.message);
     }
     w.i(a.created);
-    w.oi(a.first_token);
-    w.oi(a.streamed);
-    model(w, a.model.as_ref());
+    w.oi(a.first_token.get());
+    w.oi(a.streamed.get());
+    model(w, a.model.as_deref());
     w.os(a.agent.as_deref());
-    w.n(a.changed.len());
-    for c in &a.changed {
+    let changed = a.changed();
+    w.n(changed.len());
+    for c in changed {
         w.s(c);
     }
 }
 
 fn read_assistant(r: &mut R<'_>, version: u8) -> Option<Assistant> {
     let id = r.s()?;
-    let completed = r.oi()?;
+    let completed = OptTimestamp::from_option(r.oi()?);
     let parts = (0..r.n()?).map(|_| read_part(r, version)).collect::<Option<Vec<_>>>()?;
     let cost = r.f()?;
-    let tokens = read_tokens(r)?;
+    let raw_tokens = read_tokens(r)?;
     if version == 3 {
         r.oi()?;
     }
@@ -538,7 +540,17 @@ fn read_assistant(r: &mut R<'_>, version: u8) -> Option<Assistant> {
         None
     };
     let retry = if r.b()? { Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? }) } else { None };
-    Some(Assistant { id, completed, parts: parts.into(), text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
+    let (created, first_token, streamed, model, agent) = (
+        r.i()?,
+        OptTimestamp::from_option(r.oi()?),
+        OptTimestamp::from_option(r.oi()?),
+        read_model(r)?,
+        r.os()?.map(|s| intern_agent(&s)),
+    );
+    let changed = (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
+    let mut cold = AssistantCold { text_phases: Vec::new(), error, failure, retry, changed, tokens_overflow: None };
+    let tokens = PackedTokens::pack_with_cold(raw_tokens, &mut cold);
+    Some(Assistant { id, completed, parts: parts.into(), cost, tokens, created, first_token, streamed, model, agent, cold: Assistant::box_cold(cold) })
 }
 
 fn part(w: &mut W, p: &Part) {
@@ -670,7 +682,7 @@ fn notice(w: &mut W, n: &Notice) {
         NoticeKind::Model { model: m, previous } => {
             w.0.push(1);
             model(w, Some(m));
-            model(w, previous.as_ref());
+            model(w, previous.as_deref());
         }
         NoticeKind::Moved { directory, previous: None } => {
             w.0.push(2);

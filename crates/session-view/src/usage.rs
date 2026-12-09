@@ -7,14 +7,14 @@ use opencode_kit::model::{Assistant, CompactionStatus, Message, Tokens, Transcri
 /// Desktop's `lastAssistantWithUsage` (`client/src/solid/usage.ts:8-21`) over the messages Desktop
 /// holds (`held`): the last step that reported its tokens, after the last finished compaction and
 /// before a staged revert at `boundary`. A boundary Desktop doesn't hold finds nothing, as there.
-pub fn last_with_usage<'a>(t: &'a Transcript, boundary: Option<&str>, held: impl Fn(&str) -> bool) -> Option<(&'a Assistant, &'a Tokens)> {
+pub fn last_with_usage<'a>(t: &'a Transcript, boundary: Option<&str>, held: impl Fn(&str) -> bool) -> Option<(&'a Assistant, Tokens)> {
     at(t, last_with_usage_at(t, boundary, held)?)
 }
 
 /// The step [`last_with_usage`] finds, by its place in `t`'s messages.
-pub fn at(t: &Transcript, i: usize) -> Option<(&Assistant, &Tokens)> {
+pub fn at(t: &Transcript, i: usize) -> Option<(&Assistant, Tokens)> {
     match t.messages.get(i)? {
-        Message::Assistant(a) => a.tokens.as_ref().map(|tokens| (a, tokens)),
+        Message::Assistant(a) => a.tokens().map(|tokens| (a, tokens)),
         _ => None,
     }
 }
