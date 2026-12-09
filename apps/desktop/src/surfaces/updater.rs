@@ -18,6 +18,8 @@ pub fn shared_enabled() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kernel::{Feature, KernelBuilder};
+use opencode_plugin_runtime::bindings::EncodeData;
+use opencode_plugin_spec::{UpdaterPhase, UpdaterState};
 use rune_psychoscript::{Completer, Data};
 
 use crate::App;
@@ -26,46 +28,53 @@ use crate::App;
 const NO_UPDATER: &str = "No updater runs in this build";
 
 #[cfg(not(target_arch = "wasm32"))]
-fn state_to_data(view: StateView) -> Data {
-    let fields = [
-        ("phase", Data::String(view.phase.into())),
-        ("version", view.version.map_or(Data::Nil, Data::String)),
-        ("progress", view.progress.map_or(Data::Nil, Data::Number)),
-        ("error", view.error.map_or(Data::Nil, Data::String)),
-    ];
-    Data::Map(fields.into_iter().filter(|(_, v)| *v != Data::Nil).map(|(k, v)| (k.to_owned(), v)).collect())
+fn state_from_view(view: StateView) -> UpdaterState {
+    UpdaterState {
+        phase: UpdaterPhase::parse(view.phase).unwrap_or(UpdaterPhase::Error),
+        version: view.version,
+        progress: view.progress,
+        notes: None,
+        error: view.error,
+    }
 }
 
-/// Where the updater stands, as the `UpdaterState` plugin record (`Data::Nil` when unavailable).
-pub fn state_data(s: &App) -> Data {
+/// Where the updater stands, as a typed contract `UpdaterState` (`None` when unavailable).
+pub fn state_record(s: &App) -> Option<UpdaterState> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        opencode_feature_updater::state_view(s).map_or(Data::Nil, state_to_data)
+        opencode_feature_updater::state_view(s).map(state_from_view)
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        Data::Nil
+        None
     }
+}
+
+/// Where the updater stands, as the `UpdaterState` plugin record (`Data::Nil` when unavailable).
+pub fn state_data(s: &App) -> Data {
+    state_record(s).encode_data()
 }
 
 /// `Updater:CheckAsync()`: checks now and completes `done` with the `UpdaterState` record.
 pub fn check_async(s: &App, done: Completer) {
     #[cfg(not(target_arch = "wasm32"))]
     opencode_feature_updater::check_with(s, move |view| {
-        done.complete(view.map_or(Data::Nil, state_to_data));
+        done.complete(view.map(state_from_view).encode_data());
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(Data::Map(
-            [
-                ("phase".to_owned(), Data::String("error".into())),
-                ("error".to_owned(), Data::String(NO_UPDATER.into())),
-            ]
-            .into_iter()
-            .collect(),
-        ));
+        done.complete(
+            UpdaterState {
+                phase: UpdaterPhase::Error,
+                version: None,
+                progress: None,
+                notes: None,
+                error: Some(NO_UPDATER.into()),
+            }
+            .encode_data(),
+        );
     }
 }
 
