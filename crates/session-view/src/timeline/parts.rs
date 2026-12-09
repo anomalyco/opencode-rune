@@ -322,8 +322,6 @@ pub const REPLY_HOVER: &str = "reply-hover";
 /// The footer's "Model · 1s" (`text-part-meta`): 12/18 at weight 440 in `text-faint`.
 pub(super) const META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
 
-/// Whether part `part` of message `message` is the reply text the turn's footer copies: the
-/// last text of the last reply with any (`copyContentID`).
 /// The last non-empty assistant `(message, part)` in `t`, computed once per timeline build so
 /// `footer_text` checks on mounted rows stay `O(1)` instead of scanning `t.messages[message + 1..]`.
 pub(super) fn last_text_part(t: &Transcript) -> Option<(usize, usize)> {
@@ -334,6 +332,8 @@ pub(super) fn last_text_part(t: &Transcript) -> Option<(usize, usize)> {
     })
 }
 
+/// Whether part `part` of message `message` is the reply text the turn's footer copies: the
+/// last text of the last reply with any (`copyContentID`).
 pub fn footer_text(t: &Transcript, message: usize, part: usize) -> bool {
     let text = |p: &Part| matches!(p, Part::Text { text } if !text.trim().is_empty());
     let Some(Message::Assistant(a)) = t.messages.get(message) else { return false };

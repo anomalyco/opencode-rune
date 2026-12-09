@@ -12,9 +12,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroU64;
 
 use opencode_kit::model::{self, Message, Transcript};
+use opencode_ui::readability::{TableFade, TableLook, TableWidth};
 
 use super::group_hash::{BaseStamp, LookStamp, TurnStamp};
-use super::lru::{OwnedSessionKey, SessionKey, SessionLru};
+use super::lru::{OwnedSessionKey, SessionKey, SessionLru, sync_opt_str};
 use super::row_build::RowShell;
 use super::{Projection, RowContent, RowSpec, TurnRowKind};
 use crate::TimelineHost;
@@ -45,6 +46,47 @@ pub(super) const TAG_TURN_DIFF: u8 = 13;
 pub(super) const TAG_TURN_DIVIDER: u8 = 14;
 pub(super) const TAG_COMPACTION: u8 = 15;
 
+/// Snapshot of table and user-markdown thread-local knob settings captured once per `timeline()`
+/// call and re-applied before deferred row builds so concurrent timelines cannot cross-contaminate.
+#[derive(Clone, Copy)]
+pub(super) struct TableKnobs {
+    look: TableLook,
+    width: TableWidth,
+    hug: bool,
+    fade: TableFade,
+    user_markdown: bool,
+}
+
+impl TableKnobs {
+    fn read(k: &rune_knobs::Knobs) -> Self {
+        let look = match k.get(&crate::knobs::TABLE_SURFACE).round() as usize {
+            0 => TableLook::Flat,
+            2 => TableLook::TonalTray,
+            3 => TableLook::Hairline,
+            _ => TableLook::ConsoleV2,
+        };
+        let width = match k.get(&crate::knobs::TABLE_WIDTH).round() as usize {
+            1 => TableWidth::BleedRight,
+            2 => TableWidth::BleedSymmetric,
+            _ => TableWidth::Column,
+        };
+        let hug = k.get(&crate::knobs::TABLE_HUG) > 0.5;
+        let fade = match k.get(&crate::knobs::TABLE_FADE).round() as usize {
+            0 => TableFade::Pt16,
+            1 => TableFade::Pt36,
+            _ => TableFade::Pt56,
+        };
+        let user_markdown = k.get(&crate::knobs::USER_MARKDOWN) > 0.5;
+        Self { look, width, hug, fade, user_markdown }
+    }
+
+    #[inline]
+    pub(super) fn apply(self) {
+        opencode_ui::readability::sync_table_knobs(self.look, self.width, self.hug, self.fade);
+        opencode_ui::readability::set_user_markdown(self.user_markdown);
+    }
+}
+
 /// Per-timeline invariant memo inputs hoisted once per `timeline()` call.
 #[derive(Clone)]
 pub(super) struct TimelineRowCtx {
@@ -58,6 +100,7 @@ pub(super) struct TimelineRowCtx {
     pub(super) turn_flags: [bool; 6],
     pub(super) tile_knobs: u16,
     pub(super) experiments_ver: (bool, u32, u32),
+    pub(super) table_knobs: TableKnobs,
     pub(super) fold_user: bool,
     pub(super) smooth_timeline: bool,
     pub(super) reduced_motion: bool,
@@ -71,7 +114,6 @@ pub(super) struct TimelineRowCtx {
     pub(super) fade: f32,
     pub(super) latest_copy: Option<usize>,
     pub(super) last_text_part: Option<(usize, usize)>,
-    pub(super) settling_from: Option<usize>,
     pub(super) highlighted_row: Option<Box<str>>,
     pub(super) has_more_above: bool,
     pub(super) ctx_hash: u64,
@@ -88,7 +130,6 @@ impl TimelineRowCtx {
         layout: u64,
         fade: f32,
         latest_copy: Option<usize>,
-        settling_from: Option<usize>,
     ) -> Self {
         let k = s.knobs();
         let look: LookStamp = (
@@ -123,6 +164,7 @@ impl TimelineRowCtx {
         let tile_knobs = if tiles { crate::activity::tiles::knobs_stamp(k) } else { 0 };
         let turn_flags = [script_diffs, flatten_cm, wrap_code, reduced_motion, smooth_timeline, tiles];
         let experiments_ver = crate::experiments::version_key(k);
+        let table_knobs = TableKnobs::read(k);
         let fold_user = s.fold_user_messages();
         let assistive = s.assistive();
         let springing = crate::disclosure::springing(s);
@@ -133,6 +175,7 @@ impl TimelineRowCtx {
         let last_text_part = t.and_then(super::parts::last_text_part);
         let highlighted_row = s.timeline_highlighted_row(session).map(Box::from);
         let has_more_above = s.more_above(session);
+        let dynamic_hash = compute_dynamic_hash(s, session);
         let mut h = DefaultHasher::new();
         (
             look,
@@ -146,7 +189,7 @@ impl TimelineRowCtx {
             experiments_ver,
             [fold_user, assistive, springing, sources_enabled, sources_icons, narrow, has_more_above],
             [divider_gap_bits, fade.to_bits()],
-            (latest_copy, last_text_part, settling_from),
+            (latest_copy, last_text_part, dynamic_hash),
         )
             .hash(&mut h);
         Self {
@@ -160,6 +203,7 @@ impl TimelineRowCtx {
             turn_flags,
             tile_knobs,
             experiments_ver,
+            table_knobs,
             fold_user,
             smooth_timeline,
             reduced_motion,
@@ -173,7 +217,6 @@ impl TimelineRowCtx {
             fade,
             latest_copy,
             last_text_part,
-            settling_from,
             highlighted_row,
             has_more_above,
             ctx_hash: h.finish(),
@@ -196,33 +239,13 @@ impl TimelineRowCtx {
     }
 }
 
-/// Interactive/async host version fingerprint read inside `virtual_rows` so `VirtualList::row_reads`
-/// stays subscribed to every non-transcript cell a settled row can depend on.
-#[derive(Clone, Copy)]
-pub(super) struct DynamicStamp {
-    pub(super) hash: u64,
-}
-
-pub(super) fn compute_dynamic<S: TimelineHost>(s: &S, session: &str) -> DynamicStamp {
+/// Interactive/async host version fingerprint computed once per `timeline()` call.
+/// Omits `code_block_lang("ui")` (never wakes dormant UI plugins; UI-fence rows bypass the cache),
+/// `shell_output_version` (validated per-row on `Calls` / open `Group`), and `now_minute_ms`
+/// (validated per-row on `TurnFooter`).
+fn compute_dynamic_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    let expanded = s.expanded();
-    if !expanded.none_touched() {
-        let mut sum = 0u64;
-        let mut count = 0usize;
-        for (k, _) in expanded.touched() {
-            let Some(state) = expanded.get(k) else { continue };
-            let mut one = DefaultHasher::new();
-            (k, std::mem::discriminant(&state)).hash(&mut one);
-            if let crate::disclosure::Disclosure::OpeningTail { skip, .. } = state {
-                skip.hash(&mut one);
-            }
-            sum = sum.wrapping_add(one.finish());
-            count += 1;
-        }
-        (count, sum).hash(&mut h);
-    } else {
-        0usize.hash(&mut h);
-    }
+    s.expanded().all_stamp().hash(&mut h);
     if let Some(map) = s.code_wrap_overrides().filter(|m| !m.is_empty()) {
         let mut sum = 0u64;
         for pair in map {
@@ -239,24 +262,26 @@ pub(super) fn compute_dynamic<S: TimelineHost>(s: &S, session: &str) -> DynamicS
     let m = s.media_store();
     (m.markdown.version(), m.videos.version(), m.viewing.as_ref().map(|v| v.id.as_str())).hash(&mut h);
     super::row_height::math_version_tracked().hash(&mut h);
-    s.session_directory(session).hash(&mut h);
-    s.active_session_id().and_then(|aid| s.session_directory(aid)).hash(&mut h);
+    let session_dir = s.session_directory(session);
+    session_dir.hash(&mut h);
+    let active_dir = match s.active_session_id() {
+        Some(aid) if aid == session => session_dir,
+        Some(aid) => s.session_directory(aid),
+        None => None,
+    };
+    active_dir.hash(&mut h);
     (
         s.code_links_version(),
         s.message_footer_version(),
-        s.shell_output_version(),
-        s.code_block_lang("ui"),
         model::prompt_extras_generation(),
-        s.now_minute_ms(),
     )
         .hash(&mut h);
-    DynamicStamp { hash: h.finish() }
+    h.finish()
 }
 
 /// Write-back handle passed into `RowSpec::build_with` on a settled-row cache miss.
 #[derive(Clone, Copy)]
 pub(super) struct CacheWrite {
-    pub(super) dynamic: DynamicStamp,
     pub(super) shape: Option<u64>,
     pub(super) find_ver: u64,
 }
@@ -277,6 +302,7 @@ struct CachedRow {
     spec_sig: u64,
     find_ver: u64,
     action_stamp: u64,
+    shell_ver: Option<u64>,
     hold_math: bool,
     collect_math: bool,
     action_ids: Box<[Box<str>]>,
@@ -285,7 +311,6 @@ struct CachedRow {
 struct SessionRowCache {
     version: u64,
     ctx_hash: u64,
-    dynamic_hash: u64,
     len: usize,
     first_id: Option<String>,
     last_id: Option<String>,
@@ -293,11 +318,10 @@ struct SessionRowCache {
 }
 
 impl SessionRowCache {
-    fn new(version: u64, ctx_hash: u64, dynamic_hash: u64, t: &Transcript) -> Self {
+    fn new(version: u64, ctx_hash: u64, t: &Transcript) -> Self {
         Self {
             version,
             ctx_hash,
-            dynamic_hash,
             len: t.messages.len(),
             first_id: t.messages.first().map(|m| m.id().to_owned()),
             last_id: t.messages.last().map(|m| m.id().to_owned()),
@@ -305,10 +329,9 @@ impl SessionRowCache {
         }
     }
 
-    fn reset(&mut self, version: u64, ctx_hash: u64, dynamic_hash: u64, t: &Transcript) {
+    fn reset(&mut self, version: u64, ctx_hash: u64, t: &Transcript) {
         self.version = version;
         self.ctx_hash = ctx_hash;
-        self.dynamic_hash = dynamic_hash;
         self.len = t.messages.len();
         sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
         sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
@@ -321,16 +344,22 @@ impl SessionRowCache {
             && self.last_id.as_deref() == t.messages.last().map(Message::id)
     }
 
-    fn sync<S: TimelineHost>(&mut self, s: &S, t: &Transcript, version: u64, ctx_hash: u64, dynamic_hash: u64) {
-        if self.ctx_hash != ctx_hash || self.dynamic_hash != dynamic_hash {
-            self.reset(version, ctx_hash, dynamic_hash, t);
+    fn sync<S: TimelineHost>(&mut self, s: &S, t: &Transcript, version: u64, ctx_hash: u64) {
+        if self.ctx_hash != ctx_hash {
+            self.reset(version, ctx_hash, t);
             return;
         }
         if self.version == version && self.same_shape(t) {
             return;
         }
         match s.transcript_changed_from(&t.session, self.version) {
-            Some(usize::MAX) if self.same_shape(t) => self.version = version,
+            Some(usize::MAX) => {
+                if self.same_shape(t) {
+                    self.version = version;
+                } else {
+                    self.reset(version, ctx_hash, t);
+                }
+            }
             Some(at) if at == 0 || self.first_id.as_deref() == t.messages.first().map(Message::id) => {
                 self.rows.retain_and_shrink(|_, r| r.dep_end <= at);
                 self.version = version;
@@ -338,17 +367,8 @@ impl SessionRowCache {
                 sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
                 sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
             }
-            _ => self.reset(version, ctx_hash, dynamic_hash, t),
+            _ => self.reset(version, ctx_hash, t),
         }
-    }
-}
-
-fn sync_opt_str(slot: &mut Option<String>, next: Option<&str>) {
-    match (slot, next) {
-        (Some(cur), Some(val)) if cur == val => {}
-        (Some(cur), Some(val)) => { cur.clear(); cur.push_str(val); }
-        (slot, Some(val)) => *slot = Some(val.to_owned()),
-        (slot, None) => *slot = None,
     }
 }
 
@@ -373,12 +393,12 @@ pub(super) fn combine_shell_ver(ver_hash: u64, shell: Option<RowShell<'_>>) -> u
 }
 
 /// Exclusive message upper bound covering the turn containing `at` (through the following prompt
-/// boundary when present, so turn-end checks stay invalidated if messages append to that turn).
+/// boundary when present; `usize::MAX` for an open-ended final turn so any appended step evicts it).
 pub(super) fn turn_dep_end(t: &Transcript, at: usize) -> usize {
     t.messages
         .get(at + 1..)
         .and_then(|rest| rest.iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })))
-        .map_or(t.messages.len(), |n| at + 1 + n + 1)
+        .map_or(usize::MAX, |n| at + 1 + n + 1)
 }
 
 /// Collects every tool/change id whose `tool_row_action_version` enters a `Group` or `Calls` row.
@@ -405,6 +425,38 @@ pub(super) fn action_stamp<S: TimelineHost>(s: &S, ids: &[Box<str>]) -> u64 {
     h.finish()
 }
 
+/// Per-row dynamic footer signature (`now_minute_ms`, prompt `user_created`, and resolved
+/// `model_name`) so minute ticks and model/catalog updates only affect `TurnFooter` rows.
+fn footer_dynamic_sig<S: TimelineHost>(
+    s: &S,
+    t: &Transcript,
+    reply: Option<u32>,
+    narrow: bool,
+    h: &mut impl Hasher,
+) {
+    let Some(ri) = reply.map(|i| i as usize) else { return };
+    s.now_minute_ms().hash(h);
+    let started = t.messages[..ri]
+        .iter()
+        .rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }))
+        .and_then(|i| match &t.messages[i] {
+            Message::User { id, .. } => model::user_created(id),
+            _ => None,
+        });
+    started.hash(h);
+    if !narrow {
+        let model = t.messages[..=ri].iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => a.model.as_ref(),
+            _ => None,
+        });
+        if let Some(m) = model.filter(|m| !m.id.is_empty() || !m.provider.is_empty()) {
+            (true, s.model_name(m), &m.variant).hash(h);
+        } else {
+            false.hash(h);
+        }
+    }
+}
+
 /// Computes the fast per-row structural signature for settled-row cache validation.
 /// Returns `None` for row kinds that bypass the settled cache (live rows, subagents, diffs, etc.).
 pub(super) fn spec_sig<S: TimelineHost>(
@@ -417,7 +469,7 @@ pub(super) fn spec_sig<S: TimelineHost>(
     let mut h = DefaultHasher::new();
     match &r.content {
         RowContent::TurnText { message, part, live: false, pt } => {
-            if ctx.settling_from.is_some_and(|from| *message > from) {
+            if super::row_height::is_turn_text_settling(s, t, *message) {
                 return None;
             }
             let Message::Assistant(a) = t.messages.get(*message)? else { return None };
@@ -434,7 +486,10 @@ pub(super) fn spec_sig<S: TimelineHost>(
                 return None;
             }
             let Message::User { id, .. } = t.messages.get(*message)? else { return None };
-            if s.user_glow_at(id).is_some() || s.user_menu_open_on(id) {
+            if s.user_glow_at(id).is_some()
+                || s.user_menu_open_on(id)
+                || !opencode_kit::mention::user_mentions(id).is_empty()
+            {
                 return None;
             }
             (TAG_USER, *message, *above, *below, top.to_bits(), s.user_status_version(id)).hash(&mut h);
@@ -450,21 +505,21 @@ pub(super) fn spec_sig<S: TimelineHost>(
                     if group.is_empty() || (ctx.tiles() && r.disclosure().contains(":events:")) {
                         return None;
                     }
-                    (TAG_GROUP, *start, pt.to_bits(), *after_changes, group.as_ptr() as usize, group.len()).hash(&mut h);
+                    (TAG_GROUP, *start, pt.to_bits(), *after_changes, group.as_ref()).hash(&mut h);
                     Some(h.finish())
                 }
                 TurnRowKind::Thought { thinking, group } => {
                     if group.is_empty() {
                         return None;
                     }
-                    (TAG_THOUGHT, *start, pt.to_bits(), *thinking, group.as_ptr() as usize, group.len()).hash(&mut h);
+                    (TAG_THOUGHT, *start, pt.to_bits(), *thinking, group.as_ref()).hash(&mut h);
                     Some(h.finish())
                 }
                 TurnRowKind::Calls { kind, after_changes, script_loc, group } => {
                     if group.is_empty() {
                         return None;
                     }
-                    (TAG_CALLS, *start, pt.to_bits(), *kind, *after_changes, *script_loc, group.as_ptr() as usize, group.len()).hash(&mut h);
+                    (TAG_CALLS, *start, pt.to_bits(), *kind, *after_changes, *script_loc, group.as_ref()).hash(&mut h);
                     Some(h.finish())
                 }
                 TurnRowKind::Question { loc } => {
@@ -472,7 +527,7 @@ pub(super) fn spec_sig<S: TimelineHost>(
                     Some(h.finish())
                 }
                 TurnRowKind::Events { group } if !ctx.tiles() && !group.is_empty() => {
-                    (TAG_EVENTS, *start, pt.to_bits(), group.as_ptr() as usize, group.len()).hash(&mut h);
+                    (TAG_EVENTS, *start, pt.to_bits(), group.as_ref()).hash(&mut h);
                     Some(h.finish())
                 }
                 _ => None,
@@ -480,6 +535,7 @@ pub(super) fn spec_sig<S: TimelineHost>(
         }
         RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
             (TAG_TURN_FOOTER, *reply, *anchor, *interrupted, *sources).hash(&mut h);
+            footer_dynamic_sig(s, t, *reply, ctx.narrow, &mut h);
             Some(h.finish())
         }
         _ => None,
@@ -493,7 +549,6 @@ pub(super) fn lookup<S: TimelineHost>(
     r: &RowSpec,
     proj: &Projection,
     ctx: &TimelineRowCtx,
-    dynamic: DynamicStamp,
     find_ver: u64,
 ) -> Option<CacheHit> {
     let version = s.transcript_version(&t.session)?;
@@ -501,9 +556,12 @@ pub(super) fn lookup<S: TimelineHost>(
     let lookup_key = (s.transcript_source_id(), t.session.as_str());
     CACHE.with_borrow_mut(|cache| {
         let entry = cache.get_mut(&lookup_key as &dyn SessionKey)?;
-        entry.sync(s, t, version, ctx.ctx_hash, dynamic.hash);
+        entry.sync(s, t, version, ctx.ctx_hash);
         let row = entry.rows.get_mut(r.key.as_str())?;
         if row.spec_sig != sig || row.find_ver != find_ver {
+            return None;
+        }
+        if let Some(sv) = row.shell_ver && s.shell_output_version() != sv {
             return None;
         }
         if !row.action_ids.is_empty() && action_stamp(s, &row.action_ids) != row.action_stamp {
@@ -531,6 +589,7 @@ pub(super) fn store<S: TimelineHost>(
     dep_end: usize,
     hold_math: bool,
     collect_math: bool,
+    shell_ver: Option<u64>,
     action_ids: Box<[Box<str>]>,
 ) {
     let Some(version) = s.transcript_version(&t.session) else { return };
@@ -545,6 +604,7 @@ pub(super) fn store<S: TimelineHost>(
         spec_sig: sig,
         find_ver: write.find_ver,
         action_stamp: action_st,
+        shell_ver,
         hold_math,
         collect_math,
         action_ids,
@@ -552,11 +612,11 @@ pub(super) fn store<S: TimelineHost>(
     super::lru::ensure_rest_hook();
     CACHE.with_borrow_mut(|cache| {
         if let Some(entry) = cache.get_mut(&lookup_key as &dyn SessionKey) {
-            entry.sync(s, t, version, ctx.ctx_hash, write.dynamic.hash);
+            entry.sync(s, t, version, ctx.ctx_hash);
             entry.rows.insert_or_evict(r.key.clone(), cached);
             return;
         }
-        let mut entry = SessionRowCache::new(version, ctx.ctx_hash, write.dynamic.hash, t);
+        let mut entry = SessionRowCache::new(version, ctx.ctx_hash, t);
         entry.rows.insert_or_evict(r.key.clone(), cached);
         cache.insert_or_evict(OwnedSessionKey(source_id, t.session.clone()), entry);
     });

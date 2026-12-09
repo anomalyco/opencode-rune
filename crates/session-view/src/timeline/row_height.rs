@@ -246,16 +246,24 @@ fn quote_open_stamp(expanded: &crate::disclosure::Disclosures, id: &str) -> Opti
     Some(sum)
 }
 
-pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, settling_from: Option<Option<usize>>) -> Option<u64> {
-    shape_inner(s, t, r, layout, false, settling_from)
+/// Whether the nearest preceding prompt before `message` is still in `Handoff::Settling`.
+/// Reads `working_state` tracked so `VirtualList::row_reads` invalidates on `Settling -> Settled`.
+#[inline]
+pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> bool {
+    let w = s.working_state();
+    super::prompt_before(t, message).is_some_and(|id| w.is_settling(&t.session, id))
+}
+
+pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
+    shape_inner(s, t, r, layout, false)
 }
 
 /// Prefix edits have their own revision; pause reveal/working reads to keep the suffix cache hot.
 pub(super) fn prefix_shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
-    shape_inner(s, t, r, layout, true, None)
+    shape_inner(s, t, r, layout, true)
 }
 
-fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, prefix: bool, settling_from: Option<Option<usize>>) -> Option<u64> {
+fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, prefix: bool) -> Option<u64> {
     if let RowContent::User { message, above, below, top } = &r.content {
         let Message::User { id, text, .. } = t.messages.get(*message)? else { return None };
         if s.user_glow_at(id).is_some()
@@ -300,13 +308,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
     {
         let _paused = prefix.then(rune::tracked::Paused::new);
         if !s.line_hold().is_empty() && s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
-        // Refuse measurements caught mid-motion; use precomputed `settling_from` when supplied.
-        let settling = match settling_from {
-            Some(Some(from)) => *message > from && s.working_state().settling_activity(&t.session).is_some(),
-            Some(None) => false,
-            None => t.messages[..*message].iter().rev().find(|m| matches!(m, Message::User { .. })).is_some_and(|p| s.working_state().is_settling(&t.session, p.id())),
-        };
-        if settling { return None; }
+        if is_turn_text_settling(s, t, *message) { return None; }
     }
     let Part::Text { text: body } = a.parts.get(*part)? else { return None };
     let scan = text_scan(a.part_gen(*part), body, false);

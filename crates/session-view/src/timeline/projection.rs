@@ -347,15 +347,6 @@ fn first<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, global: Global, v
 /// change keep their rows, the newest projects again, and new prompts start spans of their own.
 /// A page landing above moves the spans down; messages gone or replaced under them (`Err`)
 /// project the transcript afresh.
-fn sync_opt_str(slot: &mut Option<String>, next: Option<&str>) {
-    match (slot, next) {
-        (Some(cur), Some(val)) if cur == val => {}
-        (Some(cur), Some(val)) => { cur.clear(); cur.push_str(val); }
-        (slot, Some(val)) => *slot = Some(val.to_owned()),
-        (slot, None) => *slot = None,
-    }
-}
-
 fn update<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, mut k: Session, version: u64, tail: Tail) -> Result<Session, Global> {
     let messages = &t.messages[..inp.shown];
     let mut dirty = usize::MAX;
@@ -412,7 +403,7 @@ fn update<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, mut k: Session, 
             }
         }
         let next_top = messages.get(k.top()).map(Message::id);
-        sync_opt_str(&mut k.top, next_top);
+        super::lru::sync_opt_str(&mut k.top, next_top);
     }
     // Whether older messages remain above is the transcript's first span's to read (its first
     // row starts the session, or stands under what is still to land): it projects again when
@@ -460,7 +451,7 @@ fn update<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, mut k: Session, 
     k.version = version;
     k.tail = tail;
     if k.spans.is_empty() {
-        sync_opt_str(&mut k.top, messages.get(start).map(Message::id));
+        super::lru::sync_opt_str(&mut k.top, messages.get(start).map(Message::id));
     }
     let older = inp.older || k.top() > 0;
     if !structure_dirty && k.rows.heights_generation == k.heights_generation && k.rows.older == older {

@@ -19,7 +19,7 @@ pub mod parts;
 mod projection;
 pub mod rhythm;
 mod row_build;
-mod row_cache;
+mod stamp_cache;
 mod row_height;
 mod span;
 mod tls;
@@ -280,7 +280,7 @@ pub(super) fn turn_of_cache_bytes() -> usize {
     })
 }
 
-pub fn turn_of(t: &Transcript, message: usize) -> (usize, usize) {
+fn with_prompt_indices<R>(t: &Transcript, f: impl FnOnce(&[usize]) -> R) -> R {
     let last = t.messages.last().map(|m| m.id());
     TURN_OF.with(|c| {
         let mut c = c.borrow_mut();
@@ -290,8 +290,18 @@ pub fn turn_of(t: &Transcript, message: usize) -> (usize, usize) {
             c.1.extend(t.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::User { .. })).map(|(i, _)| i));
             c.0 = Some((t.session.clone(), t.messages.len(), last.map(str::to_owned)));
         }
-        (c.1.partition_point(|&i| i < message) + 1, c.1.len())
+        f(&c.1)
     })
+}
+
+pub fn turn_of(t: &Transcript, message: usize) -> (usize, usize) {
+    with_prompt_indices(t, |ps| (ps.partition_point(|&i| i < message) + 1, ps.len()))
+}
+
+/// Nearest `Message::User` ID strictly before `message`, in `O(log prompts)` via `TURN_OF`.
+pub(super) fn prompt_before<'a>(t: &'a Transcript, message: usize) -> Option<&'a str> {
+    let idx = with_prompt_indices(t, |ps| ps.partition_point(|&i| i < message).checked_sub(1).map(|k| ps[k]))?;
+    t.messages.get(idx).map(Message::id)
 }
 
 
@@ -377,8 +387,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         let focus_key = scroll_key.clone();
         let height_id = id.to_owned();
         let (height_marks, height_keys) = (marks.clone(), specs.clone());
-        let settling_from = t.and_then(|t| row_height::settling_from(s, t));
-        let row_ctx = row_cache::TimelineRowCtx::new(s, p, id, t, sticky, layout, e.word_fade, latest_copy, settling_from);
+        let row_ctx = stamp_cache::TimelineRowCtx::new(s, p, id, t, sticky, layout, e.word_fade, latest_copy);
         let est_setup = layout_info.col_w.map(|col_w| {
             (
                 col_w,
@@ -386,7 +395,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 specs.clone(),
                 row_ctx.fold_user,
                 row_ctx.wrap_code,
-                settling_from,
+                t.and_then(|t| row_height::settling_from(s, t)),
             )
         });
         let keys = specs.clone();
@@ -413,6 +422,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             move |s: &S, i| {
                 // Rows build after this returns, maybe beside another timeline's.
                 crate::style::set_sticky_top(sticky);
+                row_ctx.table_knobs.apply();
                 let Some(r) = specs.get(i) else { return col() };
                 if matches!(r.content, RowContent::Gap { .. }) {
                     return s
@@ -427,9 +437,8 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 s.with_transcript(&id, |t| {
                     let settle_eligible = i < specs.stable_rows && !r.streaming && !EAGER_ROWS.get();
                     if settle_eligible {
-                        let dynamic = row_cache::compute_dynamic(s, &id);
                         let find_ver = s.find_row_version(&r.key);
-                        if let Some(hit) = row_cache::lookup(s, t, r, &specs, &row_ctx, dynamic, find_ver) {
+                        if let Some(hit) = stamp_cache::lookup(s, t, r, &specs, &row_ctx, find_ver) {
                             if hit.hold_math && let Some(m) = s.math_client() {
                                 m.hold();
                             }
@@ -441,14 +450,14 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                                 mark_id,
                                 focus_key: &focus_key,
                             };
-                            let combined = row_cache::combine_shell_ver(hit.ver_hash, Some(shell));
+                            let combined = stamp_cache::combine_shell_ver(hit.ver_hash, Some(shell));
                             return rune::memo(r.key.as_str(), combined, || {
                                 let build = || r.build_unmemoized(s, &p, t, &specs, row_ctx.fade, row_ctx.latest_copy);
                                 let el = if hit.collect_math { rune_kit::math::collect(&r.key, build) } else { build() };
                                 r.apply_shell(&p, Some(shell), el)
                             });
                         }
-                        let shape = row_height::shape(s, t, r, layout, Some(row_ctx.settling_from));
+                        let shape = row_height::shape(s, t, r, layout);
                         let mark_id = marks.prepare_row(&r.key, shape);
                         let shell = row_build::RowShell {
                             highlighted,
@@ -457,10 +466,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                             mark_id,
                             focus_key: &focus_key,
                         };
-                        let write = row_cache::CacheWrite { dynamic, shape, find_ver };
+                        let write = stamp_cache::CacheWrite { shape, find_ver };
                         return r.build_with(s, &p, t, &specs, &row_ctx, Some(shell), Some(write));
                     }
-                    let shape = row_height::shape(s, t, r, layout, Some(row_ctx.settling_from));
+                    let shape = row_height::shape(s, t, r, layout);
                     let mark_id = marks.prepare_row(&r.key, shape);
                     let shell = row_build::RowShell {
                         highlighted,
@@ -494,7 +503,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 }
                 s.with_transcript(&height_id, |t| {
                     height_marks.height_for(&r.key, || {
-                        if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout, None) }
+                        if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout) }
                         else { row_height::prefix_shape(s, t, r, layout) }
                     })
                 }).flatten()

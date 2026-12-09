@@ -6,7 +6,7 @@ use rune::{El, col};
 
 use super::RowShell;
 use super::super::group_hash::RowMemoContext;
-use super::super::row_cache::{self, CacheWrite, TimelineRowCtx};
+use super::super::stamp_cache::{self, CacheWrite, TimelineRowCtx};
 use super::super::{Place, Projection, RowSpec, parts, turn_of, user_bubble};
 use crate::TimelineHost;
 use crate::palette::Pal;
@@ -133,9 +133,9 @@ impl RowSpec {
             (s.user_status_version(id), md_aux),
             (turn, more),
         );
-        let ver_hash = row_cache::hash_content_ver(row_cache::TAG_USER, ver);
+        let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_USER, ver);
         if let Some(w) = cache && !ctx.assistive && !pf.flags[3] && !needs_vp {
-            row_cache::store(s, t, self, proj, ctx, w, ver_hash, message + 1, has_math, false, Box::new([]));
+            stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, message + 1, has_math, false, None, Box::new([]));
         }
         Some(self.memo_row_hashed(p, shell, ver_hash, || {
             let run = Place { above, below, top, fold: pf.fold };
@@ -180,7 +180,7 @@ impl RowSpec {
             [pf.fold.viewport.to_bits(), top.to_bits()],
             (s.user_status_version(id), md_aux),
         );
-        Some(self.memo_row(p, shell, row_cache::TAG_PENDING, ver, || {
+        Some(self.memo_row(p, shell, stamp_cache::TAG_PENDING, ver, || {
             let run = Place { above, below, top, fold: pf.fold };
             self.wrap(s, user_bubble(s, p, &t.session, id, &label, run, 0.0, true, None))
         }))
@@ -195,7 +195,7 @@ impl RowSpec {
         shell: Option<RowShell<'_>>,
     ) -> El {
         let ver = (cx.base, ctx.reduced_motion);
-        self.memo_row(p, shell, row_cache::TAG_PENDING_FOOTER, ver, || self.wrap(s, parts::pending_footer_row(s, p)))
+        self.memo_row(p, shell, stamp_cache::TAG_PENDING_FOOTER, ver, || self.wrap(s, parts::pending_footer_row(s, p)))
     }
 
     pub(super) fn build_user_unmemoized<S: TimelineHost>(

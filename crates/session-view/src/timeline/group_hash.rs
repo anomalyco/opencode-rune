@@ -88,8 +88,8 @@ impl SessionCache {
         self.detail_ranges.retain(|&(_, end), _| end <= at);
         self.version = version;
         self.len = n;
-        sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
-        sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
+        super::lru::sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
+        super::lru::sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
     }
 
     fn same_shape(&self, t: &Transcript) -> bool {
@@ -100,18 +100,6 @@ impl SessionCache {
 
     fn get_range(&self, range: &Range<usize>, group: bool) -> Option<u64> {
         self.ranges.get(&(range.start, range.end, group)).copied()
-    }
-}
-
-fn sync_opt_str(slot: &mut Option<String>, next: Option<&str>) {
-    match (slot, next) {
-        (Some(cur), Some(val)) if cur == val => {}
-        (Some(cur), Some(val)) => {
-            cur.clear();
-            cur.push_str(val);
-        }
-        (slot, Some(val)) => *slot = Some(val.to_owned()),
-        (slot, None) => *slot = None,
     }
 }
 
