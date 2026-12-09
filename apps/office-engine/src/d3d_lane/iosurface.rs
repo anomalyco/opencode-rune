@@ -138,7 +138,9 @@ impl Drop for OwnedMachSendPort {
 
 /// Keeps the producer's `IOSurfaceRef` retained inside `wgpu`'s Metal texture drop callback until
 /// every submitted command buffer referencing the texture has retired.
-struct RetainedIoSurface(CFRetained<IOSurfaceRef>);
+struct RetainedIoSurface {
+    _surface: CFRetained<IOSurfaceRef>,
+}
 
 // SAFETY: CoreFoundation retain/release (`CFRetain`/`CFRelease`) on `IOSurfaceRef` is atomic and
 // thread-safe per Apple documentation; `Drop` only releases this owned reference.
@@ -392,7 +394,7 @@ pub(super) fn create_shared_texture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     };
-    let keep = RetainedIoSurface(surface.clone());
+    let keep = RetainedIoSurface { _surface: surface.clone() };
     // SAFETY: `mtl_tex` is a 2D single-mip single-sample `BGRA8Unorm` texture on `device` backed
     // by `surface`, and `keep` retains `surface` until `wgpu` drops the HAL texture after GPU use.
     let hal_tex = unsafe {
