@@ -8,16 +8,15 @@
 //! [`mount::Mount::Unmounted`] while retaining full tab metadata so returning to the workspace
 //! re-attaches and replays scrollback seamlessly from the server.
 
-use std::sync::Arc;
+mod session;
+
 use std::time::Duration;
 
 use rune::Tx;
 use rune::machine::Effects;
-use terminal::{
-    KeyInput, MouseInput, ScrollOp, SelectionOp, SessionPersistHandle, SessionStatus,
-    TerminalSession, TerminalSnapshot, TerminalTheme, VtEvent,
-};
+use terminal::SessionStatus;
 
+pub use self::session::{DemandEvent, DetachedDemand, DetachedSession, TabSession};
 use crate::{
     HoverLink, TabBackend, TerminalPane, TerminalSurfaceHost, TerminalTab, calls, grid, mount, ops,
     panel_key, persist, side_ops,
@@ -38,243 +37,6 @@ const FLUSH_TIMEOUT_SECS: f64 = 5.0;
 /// Poll cadence while waiting for an in-flight metadata save to land in `persist::CACHE`.
 const FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Saved geometry and lightweight counters for a detached server-backed
-/// [`TabBackend::PersistentPty`] tab: holds zero worker threads, zero Ghostty VT pages, and zero
-/// `TerminalSnapshot` row allocations while hidden.
-#[derive(Clone, Debug)]
-pub struct DetachedSession {
-    pub cols: u16,
-    pub rows: u16,
-    pub generation: u64,
-    pub cursor_offset: i64,
-    pub theme: TerminalTheme,
-}
-
-/// Explicit local attachment storage for a [`TerminalTab`].
-pub enum TabSession {
-    /// Live local `TerminalSession` + worker thread + Ghostty `VtCore` + `TerminalSnapshot`.
-    Attached(TerminalSession),
-    /// Detached server-backed persistent PTY: local worker thread and VT emulator dropped;
-    /// re-attaching restores the screen and scrollback from the server.
-    Detached(DetachedSession),
-}
-
-impl TabSession {
-    pub fn attached(session: TerminalSession) -> Self {
-        Self::Attached(session)
-    }
-
-    pub fn is_attached(&self) -> bool {
-        matches!(self, Self::Attached(_))
-    }
-
-    /// Releases the local `TerminalSession` (shutting down its worker thread and dropping its
-    /// Ghostty `VtCore` + `TerminalSnapshot`), preserving its last grid size and theme.
-    pub fn detach(&mut self, theme: TerminalTheme) -> bool {
-        let Self::Attached(session) = self else {
-            return false;
-        };
-        let snap = session.peek();
-        let meta = DetachedSession {
-            cols: snap.cols.max(1),
-            rows: snap.rows.max(1),
-            generation: session.generation().wrapping_add(1),
-            cursor_offset: session.cursor_offset(),
-            theme,
-        };
-        *self = Self::Detached(meta);
-        true
-    }
-
-    /// Replaces the slot with a freshly spawned `TerminalSession`.
-    pub fn reattach(&mut self, session: TerminalSession) {
-        *self = Self::Attached(session);
-    }
-
-    /// Last known `(cols, rows)` for re-attaching a tab at its previous grid size.
-    pub fn grid_size(&self) -> (u16, u16) {
-        match self {
-            Self::Attached(s) => {
-                let snap = s.peek();
-                (snap.cols.max(1), snap.rows.max(1))
-            }
-            Self::Detached(d) => (d.cols.max(1), d.rows.max(1)),
-        }
-    }
-
-    /// Saved `(cols, rows)` only when detached (`None` while attached), avoiding a snapshot lock
-    /// on live tabs during save-queue collection.
-    pub(crate) fn detached_grid_size(&self) -> Option<(u16, u16)> {
-        match self {
-            Self::Attached(_) => None,
-            Self::Detached(d) => Some((d.cols.max(1), d.rows.max(1))),
-        }
-    }
-
-    pub fn snapshot(&self) -> Arc<TerminalSnapshot> {
-        match self {
-            Self::Attached(s) => s.snapshot(),
-            Self::Detached(d) => Arc::new(TerminalSnapshot::blank(d.cols.max(1), d.rows.max(1), &d.theme)),
-        }
-    }
-
-    pub fn peek(&self) -> Arc<TerminalSnapshot> {
-        match self {
-            Self::Attached(s) => s.peek(),
-            Self::Detached(d) => Arc::new(TerminalSnapshot::blank(d.cols.max(1), d.rows.max(1), &d.theme)),
-        }
-    }
-
-    pub fn generation(&self) -> u64 {
-        match self {
-            Self::Attached(s) => s.generation(),
-            Self::Detached(d) => d.generation,
-        }
-    }
-
-    pub fn status(&self) -> SessionStatus {
-        match self {
-            Self::Attached(s) => s.status(),
-            Self::Detached(_) => SessionStatus::Connecting,
-        }
-    }
-
-    pub fn revealed(&self) -> bool {
-        match self {
-            Self::Attached(s) => s.revealed(),
-            Self::Detached(_) => false,
-        }
-    }
-
-    pub fn cursor_offset(&self) -> i64 {
-        match self {
-            Self::Attached(s) => s.cursor_offset(),
-            Self::Detached(d) => d.cursor_offset,
-        }
-    }
-
-    pub fn selected_text(&self) -> Option<String> {
-        match self {
-            Self::Attached(s) => s.selected_text(),
-            Self::Detached(_) => None,
-        }
-    }
-
-    pub fn drain_events(&self) -> Vec<VtEvent> {
-        match self {
-            Self::Attached(s) => s.drain_events(),
-            Self::Detached(_) => Vec::new(),
-        }
-    }
-
-    pub fn write_bytes(&self, bytes: impl Into<Vec<u8>>) {
-        if let Self::Attached(s) = self {
-            s.write_bytes(bytes);
-        }
-    }
-
-    pub fn send_key(&self, key: KeyInput) {
-        if let Self::Attached(s) = self {
-            s.send_key(key);
-        }
-    }
-
-    pub fn send_mouse(&self, mouse: MouseInput) {
-        if let Self::Attached(s) = self {
-            s.send_mouse(mouse);
-        }
-    }
-
-    pub fn paste(&self, text: impl Into<String>) {
-        if let Self::Attached(s) = self {
-            s.paste(text);
-        }
-    }
-
-    pub fn scroll(&self, op: ScrollOp) {
-        if let Self::Attached(s) = self {
-            s.scroll(op);
-        }
-    }
-
-    pub fn resize(&self, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) {
-        if let Self::Attached(s) = self {
-            s.resize(cols, rows, cell_w_px, cell_h_px);
-        }
-    }
-
-    pub fn select(&self, op: SelectionOp) {
-        if let Self::Attached(s) = self {
-            s.select(op);
-        }
-    }
-
-    pub fn interact(&self) {
-        if let Self::Attached(s) = self {
-            s.interact();
-        }
-    }
-
-    pub fn send_break(&self) {
-        if let Self::Attached(s) = self {
-            s.send_break();
-        }
-    }
-
-    pub fn find(&self, needle: Option<String>) {
-        if let Self::Attached(s) = self {
-            s.find(needle);
-        }
-    }
-
-    pub fn find_step(&self, older: bool) {
-        if let Self::Attached(s) = self {
-            s.find_step(older);
-        }
-    }
-
-    pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<String> {
-        match self {
-            Self::Attached(s) => s.hyperlink_at(col, row),
-            Self::Detached(_) => None,
-        }
-    }
-
-    pub fn clear_scrollback(&self) {
-        if let Self::Attached(s) = self {
-            s.clear_scrollback();
-        }
-    }
-
-    pub fn selected_html(&self) -> Option<String> {
-        match self {
-            Self::Attached(s) => s.selected_html(),
-            Self::Detached(_) => None,
-        }
-    }
-
-    pub fn set_theme(&mut self, theme: TerminalTheme) {
-        match self {
-            Self::Attached(s) => s.set_theme(theme),
-            Self::Detached(d) => d.theme = theme,
-        }
-    }
-
-    pub fn persist_handle(&self) -> Option<SessionPersistHandle> {
-        match self {
-            Self::Attached(s) => Some(s.persist_handle()),
-            Self::Detached(_) => None,
-        }
-    }
-
-    pub fn estimated_bytes(&self) -> usize {
-        match self {
-            Self::Attached(s) => s.estimated_bytes(),
-            Self::Detached(_) => 0,
-        }
-    }
-}
-
 /// Explicit active/hidden residency of a [`crate::TerminalWorkspace`] on `host.clock()` (`f64`
 /// seconds, `wasm32`-safe).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -288,15 +50,17 @@ pub enum WorkspaceActivity {
 pub enum ActivityEvent {
     Activated,
     HiddenAt { now: f64 },
+    RefreshedHidden { now: f64 },
 }
 
 impl WorkspaceActivity {
     pub fn step(&mut self, event: ActivityEvent) -> bool {
         let next = match (*self, event) {
-            (Self::Active, ActivityEvent::Activated) => return false,
+            (Self::Active, ActivityEvent::Activated | ActivityEvent::RefreshedHidden { .. }) => return false,
             (Self::Hidden { .. }, ActivityEvent::Activated) => Self::Active,
             (Self::Active, ActivityEvent::HiddenAt { now }) => Self::Hidden { since: now },
             (Self::Hidden { .. }, ActivityEvent::HiddenAt { .. }) => return false,
+            (Self::Hidden { .. }, ActivityEvent::RefreshedHidden { now }) => Self::Hidden { since: now },
         };
         *self = next;
         true
@@ -327,8 +91,8 @@ pub enum IdleDetach {
     /// eligibility deadline on `host.clock()` is `due_at`.
     Waiting { due_at: f64 },
     /// A cold workspace reached [`IDLE_DETACH_SECS`] with unsaved metadata in `persist::CACHE`;
-    /// queued an async save while its sessions remain attached and waits until synced or `deadline`.
-    Flushing { ws_key: String, deadline: f64 },
+    /// queued an async save while its sessions remain attached and checks again at `next_check`.
+    Flushing { ws_key: String, next_check: f64, deadline: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -378,16 +142,18 @@ impl IdleDetach {
                 if same { Effects::none() } else { Effects::one(IdleDetachEffect::Wake(wake_delay(due_at, now))) }
             }
             (
-                Self::Flushing { ws_key: flushing, deadline },
+                Self::Flushing { ws_key: flushing, deadline, .. },
                 IdleDetachEvent::Tick { now, ready: Some(ready), more_ready, next_due },
             ) => {
                 if ready.ws_key == flushing && ready.needs_persist && now < deadline {
-                    *self = Self::Flushing { ws_key: flushing, deadline };
-                    let wait = FLUSH_POLL_INTERVAL.min(wake_delay(deadline, now));
-                    return Effects::one(IdleDetachEffect::Wake(wait));
+                    let next_check = (now + FLUSH_POLL_INTERVAL.as_secs_f64()).min(deadline);
+                    *self = Self::Flushing { ws_key: flushing, next_check, deadline };
+                    return Effects::one(IdleDetachEffect::Wake(wake_delay(next_check, now)));
                 }
                 if ready.ws_key != flushing && ready.needs_persist {
-                    *self = Self::Flushing { ws_key: ready.ws_key, deadline: now + FLUSH_TIMEOUT_SECS };
+                    let deadline = now + FLUSH_TIMEOUT_SECS;
+                    let next_check = (now + FLUSH_POLL_INTERVAL.as_secs_f64()).min(deadline);
+                    *self = Self::Flushing { ws_key: ready.ws_key, next_check, deadline };
                     return Effects::two(IdleDetachEffect::QueueSave, IdleDetachEffect::Wake(FLUSH_POLL_INTERVAL));
                 }
                 self.finish_detach(ready.ws_key, more_ready, next_due, now)
@@ -397,7 +163,9 @@ impl IdleDetach {
                 IdleDetachEvent::Tick { now, ready: Some(ready), more_ready, next_due },
             ) => {
                 if ready.needs_persist {
-                    *self = Self::Flushing { ws_key: ready.ws_key, deadline: now + FLUSH_TIMEOUT_SECS };
+                    let deadline = now + FLUSH_TIMEOUT_SECS;
+                    let next_check = (now + FLUSH_POLL_INTERVAL.as_secs_f64()).min(deadline);
+                    *self = Self::Flushing { ws_key: ready.ws_key, next_check, deadline };
                     Effects::two(IdleDetachEffect::QueueSave, IdleDetachEffect::Wake(FLUSH_POLL_INTERVAL))
                 } else {
                     self.finish_detach(ready.ws_key, more_ready, next_due, now)
@@ -532,7 +300,7 @@ fn is_tab_detachable(
     if tab.session.status() != SessionStatus::Connected || tab.session.generation() == 0 {
         return false;
     }
-    tab.session.selected_text().is_none()
+    !tab.session.has_selection()
 }
 
 /// Zero-allocation scan over `lru_order` (newest to oldest) for cold background `PersistentPty`
@@ -641,22 +409,36 @@ pub(crate) fn poll_idle_detach(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) 
     let now = host.clock();
     sync_workspace_activity(host, now);
 
-    if ops::live_terminals(host).is_none() || host.terminal().workspaces.len() <= MAX_MOUNTED_BG_WORKSPACES {
+    let is_live = !host.is_story_stage() && host.live_server().is_some();
+    let min_for_cold = MAX_MOUNTED_BG_WORKSPACES + usize::from(active_workspace_key_ref(host).is_some());
+    if !is_live || host.terminal().workspaces.len() <= min_for_cold {
         if host.terminal().idle_detach != IdleDetach::Idle {
             drop(host.terminal_mut().idle_detach.step(IdleDetachEvent::Clear));
         }
         return false;
     }
 
-    let (ready, more_ready, next_due) = scan_cold_workspaces(host, now);
-    let steady = ready.is_none()
-        && match (&host.terminal().idle_detach, next_due) {
-            (IdleDetach::Idle, None) => true,
-            (IdleDetach::Waiting { due_at }, Some(next)) if *due_at == next => true,
-            _ => false,
-        };
-    if steady {
+    // While waiting on an in-flight async save, skip intervening frames until `next_check`.
+    if let IdleDetach::Flushing { next_check, deadline, .. } = &host.terminal().idle_detach
+        && now < *next_check
+        && now < *deadline
+    {
         return false;
+    }
+
+    let (ready, more_ready, next_due) = scan_cold_workspaces(host, now);
+    if ready.is_none() {
+        match (&host.terminal().idle_detach, next_due) {
+            (IdleDetach::Idle, None) => return false,
+            (IdleDetach::Waiting { due_at }, Some(next)) if *due_at == next => {
+                // Re-arm the wake if the window woke early (`now < due_at`) without dirtying state.
+                if now < *due_at {
+                    tx.wake_after(wake_delay(*due_at, now));
+                }
+                return false;
+            }
+            _ => {}
+        }
     }
 
     let effects = host

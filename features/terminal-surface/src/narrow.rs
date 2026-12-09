@@ -14,6 +14,9 @@ use crate::{TerminalSurfaceHost, grid, ops, side_ops};
 
 fn pick_tab(host: &mut dyn TerminalSurfaceHost, wk: &str, id: &str, tx: &mut Tx) {
     tx.instant();
+    if let Some(tab) = ops::terminal_tab_mut(host, wk, id) {
+        tab.session.request_reattach();
+    }
     ops::select_terminal_tab(host, wk, id);
     ops::focus_terminal_surface(host);
 }

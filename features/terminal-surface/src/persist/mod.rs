@@ -171,11 +171,9 @@ pub(crate) fn cache_estimated_bytes() -> usize {
     cache_bytes.saturating_add(pending_bytes)
 }
 
-fn read_prev_tabs(reader: Option<StorageRowReader>, key: &str) -> HashMap<String, StoredPty> {
-    reader
-        .and_then(|r| r(NAMESPACE, key))
-        .map(|v| StoredWorkspace::from_json(&v).all.into_iter().map(|p| (p.id.clone(), p)).collect())
-        .unwrap_or_default()
+fn read_prev_tabs(reader: Option<StorageRowReader>, key: &str) -> Option<HashMap<String, StoredPty>> {
+    let v = reader?(NAMESPACE, key)?;
+    Some(StoredWorkspace::from_json(&v).all.into_iter().map(|p| (p.id.clone(), p)).collect())
 }
 
 fn patch_tab(mut p: StoredPty, t: &PendingTabCapture) -> StoredPty {
@@ -187,8 +185,9 @@ fn patch_tab(mut p: StoredPty, t: &PendingTabCapture) -> StoredPty {
 /// (for example after `remove_exited_pty` removes a single exited tab from `pane.stored`).
 fn hydrate_unhydrated_buffers(reader: Option<StorageRowReader>, key: &str, sw: &StoredWorkspace) -> StoredWorkspace {
     let mut merged = sw.clone();
-    if merged.all.iter().any(|p| p.buffer.is_none()) {
-        let mut prev = read_prev_tabs(reader, key);
+    if merged.all.iter().any(|p| p.buffer.is_none())
+        && let Some(mut prev) = read_prev_tabs(reader, key)
+    {
         for item in &mut merged.all {
             if item.buffer.is_none()
                 && let Some(old) = prev.remove(&item.id)
@@ -201,62 +200,65 @@ fn hydrate_unhydrated_buffers(reader: Option<StorageRowReader>, key: &str, sw: &
 }
 
 /// Builds a `StoredWorkspace` from live terminal tabs and reports whether any native capture timed out.
-/// When `patch_only` is `true` or `capture()` returns `None` (timeout / `wasm32`), previously stored
-/// tab scrollback and geometry are read lazily via `reader` instead of clobbering them with `None`.
+/// Returns `None` when a workspace with detached tabs cannot read its prior row via `reader`,
+/// signaling the caller to emit `BatchRow::Keep` instead of overwriting on-disk VT buffers.
 fn materialize_workspace(
     reader: Option<StorageRowReader>,
     key: &str,
     ws: &PendingWorkspaceCapture,
     patch_only: bool,
     timeout: Duration,
-) -> (StoredWorkspace, bool) {
-    let mut prev: Option<HashMap<String, StoredPty>> = patch_only.then(|| read_prev_tabs(reader, key));
+) -> Option<(StoredWorkspace, bool)> {
+    let mut prev: Option<Option<HashMap<String, StoredPty>>> = patch_only.then(|| read_prev_tabs(reader, key));
     let mut had_timeout = false;
-    let all: Vec<StoredPty> = ws
-        .tabs
-        .iter()
-        .map(|t| {
-            if patch_only && let Some(p) = prev.as_mut().and_then(|m| m.remove(&t.id)) {
-                return patch_tab(p, t);
-            }
-            let snap = match &t.handle {
-                Some(handle) => {
-                    let snap = handle.capture(timeout);
-                    if snap.is_none() {
-                        had_timeout |= cfg!(not(target_arch = "wasm32"));
-                    }
-                    snap
+    let mut all = Vec::with_capacity(ws.tabs.len());
+    for t in &ws.tabs {
+        if patch_only && let Some(p) = prev.as_mut().and_then(|o| o.as_mut()?.remove(&t.id)) {
+            all.push(patch_tab(p, t));
+            continue;
+        }
+        let snap = match &t.handle {
+            Some(handle) => {
+                let snap = handle.capture(timeout);
+                if snap.is_none() {
+                    had_timeout |= cfg!(not(target_arch = "wasm32"));
                 }
-                None => None,
-            };
-            if snap.is_none()
-                && let Some(p) = prev.get_or_insert_with(|| read_prev_tabs(reader, key)).remove(&t.id)
-            {
-                return patch_tab(p, t);
+                snap
             }
-            StoredPty {
-                id: t.id.clone(),
-                title: t.title.clone(),
-                title_number: t.title_number,
-                custom_title: t.custom_title,
-                cols: snap.as_ref().map(|p| p.cols).or_else(|| t.detached_size.map(|s| s.0)),
-                rows: snap.as_ref().map(|p| p.rows).or_else(|| t.detached_size.map(|s| s.1)),
-                scroll_y: snap.as_ref().map(|p| p.scroll_y as usize),
-                cursor: snap.as_ref().map(|p| p.cursor),
-                buffer: snap
-                    .as_ref()
-                    .filter(|p| !p.buffer.is_empty())
-                    .map(|p| String::from_utf8_lossy(&p.buffer).into_owned()),
+            None => None,
+        };
+        if snap.is_none() {
+            let loaded = prev.get_or_insert_with(|| read_prev_tabs(reader, key));
+            if let Some(p) = loaded.as_mut().and_then(|m| m.remove(&t.id)) {
+                all.push(patch_tab(p, t));
+                continue;
             }
-        })
-        .collect();
+            if t.handle.is_none() && loaded.is_none() {
+                return None;
+            }
+        }
+        all.push(StoredPty {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            title_number: t.title_number,
+            custom_title: t.custom_title,
+            cols: snap.as_ref().map(|p| p.cols).or_else(|| t.detached_size.map(|s| s.0)),
+            rows: snap.as_ref().map(|p| p.rows).or_else(|| t.detached_size.map(|s| s.1)),
+            scroll_y: snap.as_ref().map(|p| p.scroll_y as usize),
+            cursor: snap.as_ref().map(|p| p.cursor),
+            buffer: snap
+                .as_ref()
+                .filter(|p| !p.buffer.is_empty())
+                .map(|p| String::from_utf8_lossy(&p.buffer).into_owned()),
+        });
+    }
     let active = ws
         .active
         .as_ref()
         .filter(|id| all.iter().any(|p| &p.id == *id))
         .cloned()
         .or_else(|| all.first().map(|p| p.id.clone()));
-    (StoredWorkspace { active, all }, had_timeout)
+    Some((StoredWorkspace { active, all }, had_timeout))
 }
 
 /// One server's workspaces as a save found them: the ones not opened this run as they were
@@ -348,8 +350,12 @@ impl Snapshot {
                 (k, Some((CachedRow { meta, digest, incomplete: false }, json)))
             })
             .collect();
+        let mut preserved = Vec::new();
         for (key, patch_only, was_incomplete, pending) in plan {
-            let (sw, had_timeout) = materialize_workspace(self.reader, &key, pending, patch_only, timeout);
+            let Some((sw, had_timeout)) = materialize_workspace(self.reader, &key, pending, patch_only, timeout) else {
+                preserved.push(key);
+                continue;
+            };
             let incomplete = had_timeout || (patch_only && was_incomplete);
             let row = (!sw.all.is_empty()).then(|| {
                 let json = sw.to_json().to_string();
@@ -361,13 +367,17 @@ impl Snapshot {
 
         let rows_to_write = with_cache(|map| {
             let entry = map.entry(self.server.clone()).or_default();
-            let reused_kept: Vec<String> = reused.into_iter().filter(|k| entry.rows.contains_key(k)).collect();
+            let mut reused_kept: Vec<String> = reused.into_iter().filter(|k| entry.rows.contains_key(k)).collect();
+            for k in preserved {
+                if !reused_kept.contains(&k) {
+                    reused_kept.push(k);
+                }
+            }
             let mut kept: HashSet<String> = reused_kept.iter().cloned().collect();
             kept.extend(updated.iter().filter_map(|(k, v)| v.as_ref().map(|_| k.clone())));
             let changed = !entry.synced
                 || entry.had_skipped_rows
                 || entry.last_writer.is_some_and(|w| !std::ptr::fn_addr_eq(w, self.writer))
-                || entry.rows.len() != kept.len()
                 || entry.rows.keys().any(|k| !kept.contains(k))
                 || updated.iter().any(|(k, opt)| match (opt, entry.rows.get(k)) {
                     (Some((r, _)), Some(p)) => r.digest != p.digest,
@@ -599,7 +609,7 @@ pub(crate) fn workspace_needs_save(host: &dyn TerminalSurfaceHost, ws_key: &str)
         return false;
     }
     let Some(server) = host.live_server() else { return false };
-    let Some((srv, dir)) = ws_key.split_once(' ') else { return false };
+    let Some((srv, dir)) = ws_key.split_once('\0') else { return false };
     if srv != server.base {
         return false;
     }
