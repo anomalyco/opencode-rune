@@ -3,9 +3,10 @@
 //! late, and the rest start after it (`super::boot::first_frame`). Each plugin's contributions come from
 //! its source at build time (`sources::contributions`).
 //!
-//! - **Every route:** a server source whose servers were listed at the last run (the sidebar and
-//!   Home show their rows; the plugin's state for them would change after the frame otherwise),
-//!   and the debug plugin while its bar (a `window.bottom` slot) is shown.
+//! - **Every route:** a server source whose servers were listed at the last run starts its `app_half`
+//!   before the first frame so live server states publish immediately, while its `window_half` stays
+//!   dormant (when a cached dormant record exists) unless Settings or a non-`Ready` tab cover on
+//!   frame 0 needs it; plus the debug plugin while its bar (a `window.bottom` slot) is shown.
 //! - **Not before the frame on any route:** the updater's titlebar pill shows only once the
 //!   updater's worker, started after the first frame, has an update ready, so it's hidden in the
 //!   first frame and the second either way.
@@ -37,11 +38,85 @@ use super::sources;
 /// exceeding this budget returns conservative `true` so huge transcripts never stall the UI thread.
 pub(super) const CODE_BLOCK_SCAN_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 
-/// The built-in plugins `app`'s first screen shows. `record` is a built-in's record of this build
-/// in this language, when the boot record has one.
-pub fn plugins(app: &App, record: impl Fn(&str) -> Option<opencode_plugin_runtime::dormant::Record>) -> Vec<&'static str> {
+/// Whether remembered `ServerSource` plugin `id` should boot `app_half`-only at launch (leaving
+/// its `window_half` dormant until Settings › Servers, a non-`Ready` tab cover, or an action
+/// needs it). First-ever launches (no cached dormant `Record` yet) and `--plugins-eager` boot
+/// both halves normally so contributions are recorded first.
+fn app_half_only_server_source(app: &App, id: &str, has_app: bool, has_record: bool) -> bool {
+    !crate::flag("--plugins-eager")
+        && has_app
+        && has_record
+        && sources::contributions(id).contains(&"ServerSource")
+        && crate::plugin_host::server_sources::remembers(id)
+        && !app.settings_open()
+        && !super::dormant_sweep::route_on_non_ready_server(app, id)
+}
+
+/// Pulls remembered `ServerSource` plugins with cached records out of `boot.later`, adopts them
+/// into `Life::Dormant`, and starts only their `app_half` before frame 0 so live server states
+/// publish immediately without booting `window_half` VMs.
+pub(super) fn boot_server_app_halves(app: &mut App) {
+    if crate::flag("--plugins-eager") {
+        return;
+    }
+    for found in app.plugins.boot.take_later() {
+        let id = found.manifest.id.clone();
+        let record = (found.tier == crate::plugin_host::Tier::Bundled
+            && found.manifest.app.is_some()
+            && sources::contributions(&id).contains(&"ServerSource")
+            && crate::plugin_host::server_sources::remembers(&id))
+        .then(|| sources::files_hash(&id, &found.origin, found.tier))
+        .flatten()
+        .and_then(|h| app.plugins.dormant.record(&id, &h));
+        match record {
+            Some(rec) => super::boot::adopt_one(app, found, Some(rec), None),
+            None => app.plugins.boot.push_later(found),
+        }
+    }
+    start_dormant_server_app_halves(app);
+}
+
+/// Starts `app_half` only (leaving `window_half` dormant) for any dormant bundled `ServerSource`
+/// plugin with remembered servers whose store values are ready. Wakes `window_half` as well if
+/// the active route currently views a non-`Ready` server of that plugin.
+pub(super) fn start_dormant_server_app_halves(app: &mut App) {
+    let ids: Vec<String> = app
+        .plugins
+        .list
+        .iter()
+        .filter(|p| {
+            p.tier == crate::plugin_host::Tier::Bundled
+                && matches!(p.life, crate::plugin_host::Life::Dormant)
+                && p.manifest.app.is_some()
+                && sources::contributions(&p.manifest.id).contains(&"ServerSource")
+                && crate::plugin_host::server_sources::remembers(&p.manifest.id)
+        })
+        .map(|p| p.manifest.id.clone())
+        .collect();
+    for id in ids {
+        super::lifecycle::start_app_half(app, &id);
+        if super::dormant_sweep::route_on_non_ready_server(app, &id) {
+            super::dormant::wake(app, &id, super::dormant::Why::Use);
+        }
+    }
+}
+
+/// The built-in plugins `app`'s first screen shows (full window-half boot).
+pub fn plugins(app: &App, builtins: &[sources::Found]) -> Vec<&'static str> {
+    let record = |id: &str| {
+        let found = builtins.iter().find(|f| f.manifest.id == id)?;
+        let hash = sources::files_hash(id, &found.origin, found.tier)?;
+        app.plugins.dormant.kept(id, &hash).cloned()
+    };
+    let has_app = |id: &str| builtins.iter().any(|f| f.manifest.id == id && f.manifest.app.is_some());
     let has = |id: &str, kinds: &[&str]| sources::contributions(id).iter().any(|k| kinds.contains(k));
-    let mut out: Vec<&'static str> = sources::builtin_ids().filter(|id| has(id, &["ServerSource"]) && crate::plugin_host::server_sources::remembers(id)).collect();
+    let mut out: Vec<&'static str> = sources::builtin_ids()
+        .filter(|id| {
+            has(id, &["ServerSource"])
+                && crate::plugin_host::server_sources::remembers(id)
+                && !app_half_only_server_source(app, id, has_app(id), record(id).is_some())
+        })
+        .collect();
     if debug_bar_shown() {
         out.push("debug");
     }
