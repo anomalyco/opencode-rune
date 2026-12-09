@@ -99,13 +99,16 @@ impl<'a> Parts<'a> {
         }
     }
 
-    /// Anything to keep beside `text`: pills and a caret only mean something with words.
+    /// Anything to keep beside `text`: pills only mean something with words.
+    /// Volatile `caret` is excluded from persisted draft documents so arrow-key and click
+    /// moves never append to the mmap draft journal or wake FTS5; in-memory `Parked::caret`
+    /// and `Restore::edits` still preserve caret position across tab switches.
     pub fn any(&self, text: &str) -> bool {
         !self.files.is_empty()
             || !self.paths.is_empty()
             || !self.context.is_empty()
             || !self.quotes.is_empty()
-            || (!text.trim().is_empty() && (!self.pills.is_empty() || self.caret.is_some_and(|c| c != text.len())))
+            || (!text.trim().is_empty() && !self.pills.is_empty())
     }
 }
 
@@ -115,8 +118,6 @@ struct Doc<'a> {
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    caret: Option<usize>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pills: &'a [(usize, usize, &'a str)],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -155,7 +156,6 @@ pub fn encode(text: &str, shell: bool, parts: Option<Parts<'_>>, blobs: &Blobs, 
     let doc = Doc {
         text,
         mode: shell.then_some("shell"),
-        caret: p.caret.filter(|&c| c != text.len()),
         pills: &p.pills,
         paths: p.paths,
         context: p.context.iter().map(|c| json!({ "path": c.path, "start": c.start, "end": c.end })).collect(),
