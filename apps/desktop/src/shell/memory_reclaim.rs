@@ -562,6 +562,7 @@ pub(crate) fn rest_all(s: &mut App, _: &mut rune::Tx) -> bool {
     #[cfg(target_os = "windows")]
     if win_compact::on_event(&Tracked::untracked(&s.window).id, true) {
         crate::purge_free_pages();
+        maintenance::on_windows_full_rest();
     }
     crate::shell::perf::on_rest(s);
     false

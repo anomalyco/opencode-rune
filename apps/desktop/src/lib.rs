@@ -80,33 +80,25 @@ pub(crate) fn purge_free_pages_soft() {
     unsafe { mi_collect(false) }
 }
 
-/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): both scavenge
-/// during active streaming (Windows `HeapOptimizeResources` and `HeapCompact` stay strictly on
-/// all-windows-idle `on_rest`).
+/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): Windows
+/// decommits freed `SegmentHeap` / NT-heap LFH & VS caches on quiet active sweeps via
+/// [`optimize_windows_heaps`] (without `HeapCompact`) and runs full compaction strictly on
+/// all-windows-idle `on_rest`.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn purge_free_pages_soft() {}
 
-/// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
-/// Windows, `HeapSetInformation(NULL, HeapOptimizeResources, ...)` trims front-end allocation
-/// caches on eligible process heaps before `HeapCompact(GetProcessHeap(), 0)` compacts the
-/// process heap (coalescing any subsegments just flushed back to the backend across Rust
-/// allocations plus UI Automation, COM, and the D3D runtime). Omitted on macOS where `libmalloc` /
-/// `xzone_malloc` auto-scavenges 16 KiB magazines without risking `malloc_zone_pressure_relief`
-/// stalls across animating sibling windows or Metal zones. (On Linux/glibc, Rune's own rest trim
-/// reclaims C-library arenas off the UI thread via `App::trim_c_heap_at_rest(true)`.)
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-pub(crate) fn purge_free_pages() {
-    collect_thread_heap();
-    #[cfg(windows)]
-    #[allow(unsafe_code)]
+/// Trims front-end LFH/VS allocation caches and decommits already-freed pages across eligible
+/// Windows process heaps via `HeapSetInformation(NULL, HeapOptimizeResources, ...)` without
+/// calling `HeapCompact` (which takes the process heap lock). Safe on quiet active sweeps when
+/// `!input_waiting`, never paging out live allocations.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub(crate) fn optimize_windows_heaps() {
     // SAFETY: a null handle with `HeapOptimizeResources` is the documented form to trim front-end
     // allocation caches on eligible heaps in the process; `info` is initialized with
-    // `HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION` and its exact byte size. The process heap lives as
-    // long as the process and `HeapCompact` takes its lock.
+    // `HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION` and its exact byte size.
     unsafe {
-        use windows_sys::Win32::System::Memory::{
-            GetProcessHeap, HeapCompact, HeapOptimizeResources, HeapSetInformation,
-        };
+        use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
         use windows_sys::Win32::System::SystemServices::{
             HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
         };
@@ -120,7 +112,29 @@ pub(crate) fn purge_free_pages() {
             std::ptr::from_ref(&info).cast(),
             std::mem::size_of::<HEAP_OPTIMIZE_RESOURCES_INFORMATION>(),
         );
-        HeapCompact(GetProcessHeap(), 0);
+    }
+}
+
+/// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
+/// Windows, [`optimize_windows_heaps`] trims front-end allocation caches on eligible process heaps
+/// before `HeapCompact(GetProcessHeap(), 0)` compacts the process heap (coalescing any subsegments
+/// just flushed back to the backend across Rust allocations plus UI Automation, COM, and the D3D
+/// runtime). Omitted on macOS where `libmalloc` / `xzone_malloc` auto-scavenges 16 KiB magazines
+/// without risking `malloc_zone_pressure_relief` stalls across animating sibling windows or Metal
+/// zones. (On Linux/glibc, Rune's own rest trim reclaims C-library arenas off the UI thread via
+/// `App::trim_c_heap_at_rest(true)`.)
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+pub(crate) fn purge_free_pages() {
+    collect_thread_heap();
+    #[cfg(windows)]
+    {
+        optimize_windows_heaps();
+        #[allow(unsafe_code)]
+        // SAFETY: the process heap lives as long as the process and `HeapCompact` takes its lock.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+            HeapCompact(GetProcessHeap(), 0);
+        }
     }
 }
 

@@ -32,8 +32,8 @@ mod imp {
     /// network/health jobs sharing `tasks::run` cannot starve hover/surface wakes.
     const NEXT_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 
-    struct FinishOnDrop<F: FnOnce(Option<Compiled>)>(Option<F>);
-    impl<F: FnOnce(Option<Compiled>)> Drop for FinishOnDrop<F> {
+    struct FinishOnDrop<F: FnOnce(Option<(Compiled, usize)>)>(Option<F>);
+    impl<F: FnOnce(Option<(Compiled, usize)>)> Drop for FinishOnDrop<F> {
         fn drop(&mut self) {
             if let Some(f) = self.0.take() {
                 f(None);
@@ -43,8 +43,51 @@ mod imp {
 
     enum State {
         InFlight { token: u64, started: Instant },
-        Ready(OriginKey, Compiled),
+        Ready { key: OriginKey, bundle: Compiled, bytes: usize },
         Failed,
+    }
+
+    /// Estimates retained heap bytes for a precompiled `Compiled` bundle (decoded bytecode,
+    /// retained source strings, JSON assets, and module slot metadata).
+    fn estimate_compiled_bytes(origin: &Origin, entry: &str, compiled: &Compiled) -> usize {
+        let entry_norm = entry.replace('\\', "/");
+        let entry_norm = entry_norm.trim_start_matches("./").trim_start_matches('/');
+        match origin {
+            Origin::Embedded { files, psbc, .. } => {
+                let psbc_bytes: usize = psbc
+                    .iter()
+                    .filter(|(p, _)| *p == entry_norm)
+                    .map(|(_, b)| b.len().saturating_mul(2))
+                    .sum();
+                let json_bytes: usize = files
+                    .iter()
+                    .filter(|(p, _)| p.ends_with(".json"))
+                    .map(|(p, body)| p.len().saturating_add(body.len()))
+                    .sum();
+                let slots = psbc.len().max(compiled.compiled_module_count()).saturating_mul(128);
+                psbc_bytes.saturating_add(json_bytes).saturating_add(slots)
+            }
+            Origin::Dir { files, .. } => {
+                let mut total = 0usize;
+                for (path, body) in files.iter() {
+                    let mult = if path.ends_with(".js")
+                        || path.ends_with(".ts")
+                        || path.ends_with(".mjs")
+                        || path.ends_with(".cjs")
+                    {
+                        3
+                    } else if path.ends_with(".json") {
+                        1
+                    } else {
+                        0
+                    };
+                    total = total
+                        .saturating_add(path.len())
+                        .saturating_add(body.len().saturating_mul(mult));
+                }
+                total.saturating_add(files.len().saturating_mul(128))
+            }
+        }
     }
 
     #[derive(Default)]
@@ -97,16 +140,25 @@ mod imp {
 
         pub(in crate::plugin_host::runtime) fn peek(&self, id: &str, origin: &Origin) -> Option<Compiled> {
             self.states.borrow().get(id).and_then(|s| match s {
-                State::Ready(key, bundle) if key.matches(origin) => Some(bundle.clone()),
+                State::Ready { key, bundle, .. } if key.matches(origin) => Some(bundle.clone()),
                 _ => None,
             })
         }
 
         pub(in crate::plugin_host::runtime) fn take(&self, id: &str, origin: &Origin) -> Option<Compiled> {
             match self.states.borrow_mut().remove(id) {
-                Some(State::Ready(key, bundle)) if key.matches(origin) => Some(bundle),
+                Some(State::Ready { key, bundle, .. }) if key.matches(origin) => Some(bundle),
                 _ => None,
             }
+        }
+
+        /// Drops `State::Ready` compiled bundles for plugins not matched by `keep`, preserving
+        /// active `InFlight` worker tokens and `Failed` markers.
+        pub(in crate::plugin_host::runtime) fn evict_ready(&self, keep: impl Fn(&str) -> bool) -> usize {
+            let mut states = self.states.borrow_mut();
+            let before = states.len();
+            states.retain(|id, state| !matches!(state, State::Ready { .. }) || keep(id));
+            before.saturating_sub(states.len())
         }
 
         pub(in crate::plugin_host::runtime) fn estimated_bytes(&self) -> usize {
@@ -114,8 +166,11 @@ mod imp {
             let mut total = states
                 .len()
                 .saturating_mul(std::mem::size_of::<(String, State)>());
-            for id in states.keys() {
+            for (id, state) in states.iter() {
                 total = total.saturating_add(id.capacity());
+                if let State::Ready { bytes, .. } = state {
+                    total = total.saturating_add(*bytes);
+                }
             }
             total
         }
@@ -134,7 +189,7 @@ mod imp {
             return false;
         }
         match plugins.dormant.precompile.states.borrow().get(id) {
-            Some(State::Ready(key, _)) => !key.matches(&p.origin),
+            Some(State::Ready { key, .. }) => !key.matches(&p.origin),
             Some(State::InFlight { .. } | State::Failed) => false,
             None => true,
         }
@@ -160,7 +215,7 @@ mod imp {
         let folder = lifecycle::plugin_folder(&origin, id);
         let id_owned = id.to_owned();
         let deliver = app.deliverer();
-        let finish = move |compiled: Option<Compiled>| {
+        let finish = move |compiled: Option<(Compiled, usize)>| {
             deliver(Box::new(move |app: &mut App, tx: &mut Tx| {
                 let plugins = rune::Tracked::untracked(&app.plugins);
                 let mut map = plugins.dormant.precompile.states.borrow_mut();
@@ -176,7 +231,7 @@ mod imp {
                     return;
                 }
                 let next = match compiled {
-                    Some(bundle) => State::Ready(origin_key, bundle),
+                    Some((bundle, bytes)) => State::Ready { key: origin_key, bundle, bytes },
                     None => State::Failed,
                 };
                 map.insert(id_owned, next);
@@ -187,7 +242,12 @@ mod imp {
         let embedded = matches!(origin, Origin::Embedded { .. });
         tasks::run(move || {
             let sources = origin.own_scripts(&folder, &entry);
-            let compiled = if embedded { sources.compile_lazy() } else { sources.compile() }.ok();
+            let compiled = if embedded { sources.compile_lazy() } else { sources.compile() }
+                .ok()
+                .map(|bundle| {
+                    let bytes = estimate_compiled_bytes(&origin, &entry, &bundle);
+                    (bundle, bytes)
+                });
             if let Some(f) = guard.0.take() {
                 f(compiled);
             }
@@ -217,6 +277,7 @@ mod imp {
         pub(in crate::plugin_host::runtime) fn pool_wait(&self, _now: Instant) -> Option<Duration> { None }
         pub(in crate::plugin_host::runtime) fn peek(&self, _id: &str, _origin: &Origin) -> Option<Compiled> { None }
         pub(in crate::plugin_host::runtime) fn take(&self, _id: &str, _origin: &Origin) -> Option<Compiled> { None }
+        pub(in crate::plugin_host::runtime) fn evict_ready(&self, _keep: impl Fn(&str) -> bool) -> usize { 0 }
         pub(in crate::plugin_host::runtime) fn estimated_bytes(&self) -> usize { 0 }
     }
 
@@ -260,4 +321,38 @@ pub(super) fn needs(app: &App, id: &str) -> bool {
 
 pub(super) fn start(app: &App, id: &str, now: rune::time::Instant) {
     imp::start(app, id, now);
+}
+
+/// Drops `State::Ready` compiled bundles whose plugin has already loaded/booted (no longer
+/// `Life::Dormant`).
+pub(super) fn evict_loaded(app: &App) -> usize {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    plugins.dormant.precompile.evict_ready(|id| {
+        plugins
+            .find(id)
+            .map(|i| &plugins.list[i])
+            .is_some_and(|p| matches!(p.life, crate::plugin_host::Life::Dormant))
+    })
+}
+
+/// Drops unused `State::Ready` compiled bundles during `SweepMode::Maintenance` (retaining only
+/// dormant plugins actively queued as `Wait::Next`) or `SweepMode::FullRest` (evicting all ready
+/// bytecode so resting windows retain zero speculative precompile buffers).
+pub(crate) fn evict_unused_ready(app: &App, full_rest: bool) -> usize {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    plugins.dormant.precompile.evict_ready(|id| {
+        if full_rest {
+            return false;
+        }
+        let dormant = plugins
+            .find(id)
+            .map(|i| &plugins.list[i])
+            .is_some_and(|p| matches!(p.life, crate::plugin_host::Life::Dormant));
+        dormant
+            && plugins
+                .dormant
+                .asleep
+                .get(id)
+                .is_some_and(|a| a.wait == opencode_plugin_runtime::dormant::Wait::Next)
+    })
 }

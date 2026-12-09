@@ -34,11 +34,12 @@
 //!    while pinning `viewing`, visible composer attachments, and current-frame tiles; encoded
 //!    `ref_bytes` and `md_bytes` stay intact and mounted rows retain strong `Pixels`/`Image`
 //!    handles, so Copy/Save/drag/lightbox and visible tiles never regress or flicker.
-//! 5. **`review.prune_cache`** — Guard: runs after `collect_all_kept(s, &keys, true)` and checks
-//!    `has_prunable_cache` untracked first so clean windows avoid bumping `REVIEW`. Reclaims
-//!    `cache` snapshots (up to `4 MiB`), `vcs_cache` entries, orphaned `waiting` keys, and unkept
-//!    `full_texts` left behind after `on_tab_closed` / `evict_inactive_sessions`, dropping evicted
-//!    `CachedReview` off the UI thread while keeping every open sidebar tab instant (`0 ms` switch).
+//! 5. **`review.prune_cache` + `review.trim_maintenance`** — Guard: runs after
+//!    `collect_all_kept(s, &keys, true)` and checks `has_prunable_cache` / `has_prunable_maintenance`
+//!    untracked first so clean windows avoid bumping `REVIEW`. Reclaims stale `cache` snapshots,
+//!    `vcs_cache` entries, orphaned `waiting` keys, cold `full_texts`, and excess inactive
+//!    `SessionReview` diff caches down to `2` (panel open) or `1` (panel closed) while never
+//!    disturbing the active session or an open Review panel.
 //! 6. **`plugin_host` closed message-menu `reads`** (`CachePruneMode::QuietMaintenance`) — drops
 //!    `slot:session.message.menu:` entries from `reads` when more than 256 menu entries exist and
 //!    `!s.popup.is_open()`, preserving `failed` (suppresses failing renderers until reload) and
@@ -53,6 +54,11 @@
 //!    every live `ImageId` handle and dimension intact for transparent on-demand re-decode while
 //!    pinning currently visible surfaces (active-session panels/slots, open aux windows, dialogs,
 //!    popovers, flyouts, pill menus, active Settings page, and visible window-edge slots).
+//! 9. **`plugin_host::runtime::precompile::evict_unused_ready`** — drops unused `State::Ready`
+//!    precompiled bytecode bundles (retaining only `Wait::Next` on maintenance; all on `FullRest`).
+//! 10. **Windows `optimize_windows_heaps`** (`#[cfg(target_os = "windows")]`) — calls lock-free
+//!     `HeapSetInformation(NULL, HeapOptimizeResources, ...)` (without `HeapCompact`) on quiet
+//!     active sweeps (~90 s cadence) and at the end of `SweepMode::Maintenance` when `!input_waiting`.
 //!
 //! Intentionally kept strictly `full_rest`-only:
 //! - Active-server `composer_ext.attach.store.rest()` encoded-byte eviction (`is_initial`):
@@ -176,9 +182,9 @@ pub(super) fn step_maintenance(
     }
 }
 
-/// Removes evicted review sessions and runs `review.prune_cache` on `FullRest`, when any session
-/// became stale (`!review_gone.is_empty()`), or on `Maintenance` when `has_prunable_cache` is true
-/// (checked untracked first so clean windows do not bump the `REVIEW` slot).
+/// Removes evicted review sessions and runs `review.prune_cache` + `review.trim_maintenance` on
+/// `FullRest`, when any session became stale (`!review_gone.is_empty()`), or on `Maintenance` when
+/// prunable state exists (checked untracked first so clean windows do not bump the `REVIEW` slot).
 pub(super) fn prune_review(
     s: &mut App,
     review_gone: &[String],
@@ -190,13 +196,18 @@ pub(super) fn prune_review(
     if !force && mode != SweepMode::Maintenance {
         return;
     }
+    let active_session = match Tracked::untracked(&s.route) {
+        Route::Session { id, .. } => Some(id.clone()),
+        _ => None,
+    };
+    let review_shown = s.review_shown();
+    let trim_inactive = matches!(mode, SweepMode::Maintenance | SweepMode::FullRest);
     let shown_refs: HashSet<&str> = kept_ids.iter().map(String::as_str).collect();
     if !force
-        && !s
-            .kernel
-            .slots
-            .try_untracked(&crate::review::REVIEW)
-            .is_some_and(|r| r.has_prunable_cache(&shown_refs, keep_dirs))
+        && !s.kernel.slots.try_untracked(&crate::review::REVIEW).is_some_and(|r| {
+            r.has_prunable_cache(&shown_refs, keep_dirs)
+                || (trim_inactive && r.has_prunable_maintenance(active_session.as_deref(), review_shown))
+        })
     {
         return;
     }
@@ -205,6 +216,9 @@ pub(super) fn prune_review(
         review.sessions.remove(id);
     }
     review.prune_cache(&shown_refs, keep_dirs);
+    if trim_inactive {
+        review.trim_maintenance(active_session.as_deref(), review_shown);
+    }
 }
 
 /// Updates the `SWEEP` phase when it changed, arming the 5-minute maintenance clock on the
@@ -296,6 +310,7 @@ pub(super) fn run_tail_hooks(
     match mode {
         SweepMode::FullRest => {
             trim_session_view_tls(s, true);
+            let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
             #[cfg(not(target_arch = "wasm32"))]
             if let Ok(mut h) = Tracked::untracked(&s.workspace_panes.browser).history.try_borrow_mut()
                 && let Some(store) = h.as_mut()
@@ -315,6 +330,8 @@ pub(super) fn run_tail_hooks(
                 &|id| kept_ids.contains(id),
             );
             let _ = crate::plugin_host::PluginHostFeature::step_active_gc(s, input_waiting);
+            #[cfg(target_os = "windows")]
+            win_optimize::on_sweep(true, input_waiting);
         }
         SweepMode::Active => {
             let _ = crate::plugin_host::PluginHostFeature::trim_source_images_active(s);
@@ -324,6 +341,8 @@ pub(super) fn run_tail_hooks(
                 false,
             );
             let _ = crate::plugin_host::PluginHostFeature::step_active_gc(s, input_waiting);
+            #[cfg(target_os = "windows")]
+            win_optimize::on_sweep(false, input_waiting);
         }
     }
 }
@@ -348,7 +367,109 @@ fn run_quiet_cleanups(s: &mut App) {
         let _ = crate::office::on_rest();
     }
     crate::plugin_host::services::store::rest_parsed_caches();
+    let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, false);
     let _ = crate::plugin_host::PluginHostFeature::trim_images_maintenance(s);
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn on_windows_full_rest() {
+    win_optimize::on_full_rest();
+}
+
+/// Process-wide (UI-thread) explicit state machine pacing quiet-active Windows
+/// `HeapOptimizeResources` calls (without `HeapCompact`) across all open windows.
+#[cfg(target_os = "windows")]
+mod win_optimize {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use rune::time::Instant;
+
+    /// Initial delay after the first active 30 s sweep (55 s -> fires cleanly on the ~90 s sweep).
+    const FIRST_DELAY: Duration = Duration::from_secs(55);
+    /// Steady interval between active `HeapOptimizeResources` passes (85 s -> every ~90 s sweep).
+    const ACTIVE_INTERVAL: Duration = Duration::from_secs(85);
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum State {
+        #[default]
+        Idle,
+        Armed { due: Instant },
+        Deferred,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        ActiveSweep { now: Instant, input_waiting: bool },
+        Maintenance { now: Instant, input_waiting: bool },
+        FullRest,
+    }
+
+    fn step(state: &mut State, event: Event) -> bool {
+        match (*state, event) {
+            (_, Event::FullRest) => {
+                *state = State::Idle;
+                false
+            }
+            (_, Event::Maintenance { input_waiting: true, .. }) => {
+                *state = State::Deferred;
+                false
+            }
+            (_, Event::Maintenance { now, input_waiting: false }) => {
+                *state = State::Armed { due: now + ACTIVE_INTERVAL };
+                true
+            }
+            (State::Idle, Event::ActiveSweep { now, .. }) => {
+                *state = State::Armed { due: now + FIRST_DELAY };
+                false
+            }
+            (State::Armed { due }, Event::ActiveSweep { now, input_waiting }) if now >= due => {
+                if input_waiting {
+                    *state = State::Deferred;
+                    false
+                } else {
+                    *state = State::Armed { due: now + ACTIVE_INTERVAL };
+                    true
+                }
+            }
+            (State::Armed { .. }, Event::ActiveSweep { .. }) => false,
+            (State::Deferred, Event::ActiveSweep { now, input_waiting: false }) => {
+                *state = State::Armed { due: now + ACTIVE_INTERVAL };
+                true
+            }
+            (State::Deferred, Event::ActiveSweep { input_waiting: true, .. }) => false,
+        }
+    }
+
+    thread_local! {
+        static GATE: Cell<State> = const { Cell::new(State::Idle) };
+    }
+
+    pub(super) fn on_sweep(maintenance: bool, input_waiting: bool) {
+        let now = rune::time::now();
+        let ev = if maintenance {
+            Event::Maintenance { now, input_waiting }
+        } else {
+            Event::ActiveSweep { now, input_waiting }
+        };
+        let run = GATE.with(|c| {
+            let mut s = c.get();
+            let run = step(&mut s, ev);
+            c.set(s);
+            run
+        });
+        if run {
+            crate::optimize_windows_heaps();
+        }
+    }
+
+    pub(super) fn on_full_rest() {
+        GATE.with(|c| {
+            let mut s = c.get();
+            let _ = step(&mut s, Event::FullRest);
+            c.set(s);
+        });
+    }
 }
 
 /// Trims UI-thread `session-view` timeline and tool TLS caches to the active session(s) shown in
