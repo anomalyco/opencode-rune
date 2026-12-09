@@ -61,8 +61,8 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
             CARD_H + 2.0,
             move |_: &App, i| keys[i].key(&key_order, &key_drafts, &epoch).into(),
             move |s: &App, i| {
-                let item = &built[i];
-                el().w_full().pt(space_above(&built, i)).child(item.build(s, &pal, &built_order, &built_drafts, &built_epoch))
+                let row = el().w_full().pt(space_above(&built, i)).child(built[i].build(s, &pal, &built_order, &built_drafts, &built_epoch));
+                if matches!(built[i], Line::Card { .. }) { row.transition(super::tab_strip::place_change()) } else { row }
             },
         )
         .virtual_rows_version(version)
@@ -305,7 +305,7 @@ impl Line {
                 })
             }
             Line::Toggle(_) => working_header(s, p, s.kernel.slots.get(&crate::restore::RESTORE).inbox.working_expanded),
-            Line::Card { g, at, pos, size } => match s.inbox_entry_of(&order.rows[at]) {
+            Line::Card { g, at, pos, size } => match s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) {
                 Some(e) => card(s, p, &e, false, g, current_epoch).position_in_set(pos, size),
                 // Gone since the rows were read: the next reading drops it.
                 None => el().key(self.element_key(order, drafts)).h(CARD_H),
@@ -389,7 +389,8 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
             .key("content")
             .w_full()
             .gap(2.0)
-            .children(shown.into_iter().filter_map(|at| s.inbox_entry_of(&order.rows[at])).map(|e| card(s, p, &e, true, Group::Working, "")));
+            .growth(rune::GrowthSpec::default())
+            .children(shown.into_iter().filter_map(|at| s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id)).map(|e| card(s, p, &e, true, Group::Working, "").transition(super::tab_strip::place_change())));
         shelf = shelf.child(scroller(p, "inbox-working-rows", rows));
     }
     shelf
@@ -614,10 +615,10 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
                 .children(pin),
         )
         .child(row().key("sub").w_full().h(16.0).pl(24.0).gap(8.0).center_y().children(server).child(place).child(end));
-    // The routed session's tab becomes this card as the layout switches, Settings open over it or
-    // not (`shell-active-{id}`): 28 tall in Side tabs, 54 here, on SETTLE; GLIDE from Top tabs.
+    // The routed session's tab becomes this card as the layout switches, Settings open or not
+    // (`tab_strip::active_flight`): 28 tall in Side tabs, 54 here; SETTLE, or GLIDE from Top tabs.
     if matches!(&*s.route, Route::Session { id: r, server } if server == e.server && s.root_of(r) == info.id) {
-        card = card.matched(format!("{}-{key}", super::tab_strip::ACTIVE)).matched_crop();
+        card = card.matched(super::tab_strip::active_flight(&key, in_shelf)).matched_crop();
         if let Some(spring) = s.switch_spring() {
             card = card.motion(spring);
         }
