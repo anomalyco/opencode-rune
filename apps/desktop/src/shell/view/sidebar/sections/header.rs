@@ -6,6 +6,7 @@
 //! A tab dragged over it lights it: an accent wash and ring, its label bright.
 
 use super::*;
+use crate::tabs::sections::model::{PILL_HEAD_H, PILL_HEAD_RISE, SectionStyle, TRAY_INNER_RADIUS, TRAY_PAD_X};
 use crate::tabs::sections::{self as sec, Drop, FIELD, LIVE, SECTIONS, Section, naming};
 use opencode_i18n::t;
 use rune::{Drag, Key};
@@ -13,6 +14,8 @@ use rune_kit::shell::TabItemStatus;
 
 /// `text-[11.5px] font-medium`, a touch open: quieter than a tab's title.
 const LABEL: TextStyle = TextStyle::new(11.5, 520.0).lh(16.0).tracking(0.12);
+/// Crisp uppercase mono legend pill straddling `TrayPill`'s top edge.
+const PILL_LABEL: TextStyle = TextStyle::new(9.5, 580.0).mono().lh(12.0).tracking(0.75);
 /// A folded section's count, in even figures.
 const COUNT: TextStyle = TextStyle::new(11.5, 500.0).lh(16.0).features("\"tnum\"");
 /// The disclosure triangle's quarter turn.
@@ -30,9 +33,18 @@ fn mark(s: &App, tabs: &[usize]) -> Option<TabItemStatus> {
     [TabItemStatus::Busy, TabItemStatus::Attention].into_iter().find(|m| statuses.contains(m)).or_else(|| (!statuses.is_empty()).then_some(TabItemStatus::Unread))
 }
 
+fn header_inset(in_tray: bool) -> (f32, f32, f32) {
+    if in_tray {
+        (8.0 - TRAY_PAD_X, -(HANG + TRAY_PAD_X), TRAY_INNER_RADIUS)
+    } else {
+        (8.0, -HANG, 6.0)
+    }
+}
+
 /// Visual-only Whisper header for the floating section drag preview in `preview.rs`.
-pub(super) fn preview_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], lifted: bool) -> El {
+pub(super) fn preview_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], style: SectionStyle, lifted: bool) -> El {
     let collapsed = section.collapsed;
+    let (pad_l, hang_x, radius) = header_inset(style.has_tray());
     let triangle = icon(&ic::FILL_TRIANGLE_DOWN, 12.0)
         .key("triangle")
         .color(p.icon_faint)
@@ -40,7 +52,7 @@ pub(super) fn preview_header(s: &App, p: &Pal, section: &Section, tabs: &[usize]
         .mirror_in_rtl();
     let disclosure = el()
         .key("disclosure")
-        .pin(Some(-HANG), Some((H - 12.0) / 2.0), None, None)
+        .pin(Some(hang_x), Some((H - 12.0) / 2.0), None, None)
         .size(12.0, 12.0)
         .center()
         .opacity(if collapsed && !lifted { 1.0 } else { 0.0 })
@@ -71,20 +83,118 @@ pub(super) fn preview_header(s: &App, p: &Pal, section: &Section, tabs: &[usize]
         .key("head")
         .w_full()
         .h(H)
-        .pl(8.0)
+        .pl(pad_l)
         .pr(4.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(radius)
         .motion(super::GLIDE)
         .child(disclosure)
         .child(label)
         .child(row().key("tail").gap(3.0).center_y().children(beside).child(slot))
 }
 
-pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden_sec: bool) -> El {
+/// Visual-only mono legend pill for floating `TrayPill` section drag previews in `preview.rs`.
+pub(super) fn preview_pill_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], lifted: bool) -> El {
+    let title = pill_title(section, tabs.len());
+    let edge = if p.forced { p.text } else { p.text.alpha(if p.dark { 0.11 } else { 0.115 }) };
+    row()
+        .key("head-pill")
+        .pin(Some(8.0), Some(-PILL_HEAD_RISE), None, None)
+        .h(PILL_HEAD_H)
+        .max_w(pill_max_w(s))
+        .px(5.5)
+        .center_y()
+        .radius(4.5)
+        .fill(p.bg_deep)
+        .box_shadow(Pal::ring_in(edge))
+        .child(text(title).key("name").font(PILL_LABEL).color(if lifted { p.text } else { p.muted }).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto))
+        .raise()
+}
+
+/// Crisp uppercase mono legend pill straddling the top edge of a borderless `TrayPill` section.
+pub(super) fn pill_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden_sec: bool) -> El {
     let st = sec::state(s);
     let collapsed = section.collapsed;
+    let direct_target = matches!(st.drag.drop(), Some(Drop::Into { id, .. }) if *id == section.id);
+    let member_target = !direct_target && st.drag.joining_section(&section.members);
+    let target = direct_target || member_target;
+    let dissolving = st.drag.head_dissolving(&section.id);
+    let head_shift = st.drag.head_shift(&section.id);
+    let (toggle_id, rename_id, menu_id, drag_id, layout_key) = (
+        section.id.clone(),
+        section.id.clone(),
+        section.id.clone(),
+        section.id.clone(),
+        format!("head:{}", section.id),
+    );
+    let edge = if direct_target {
+        p.accent.alpha(0.32)
+    } else if member_target {
+        p.accent.alpha(0.18)
+    } else if p.forced {
+        p.text
+    } else {
+        p.text.alpha(if p.dark { 0.11 } else { 0.115 })
+    };
+    let wash = if direct_target {
+        Some(p.accent.alpha(if p.dark { 0.16 } else { 0.12 }))
+    } else if member_target {
+        Some(p.accent.alpha(if p.dark { 0.08 } else { 0.06 }))
+    } else {
+        None
+    };
+    let title = pill_title(section, tabs.len());
+    row()
+        .key(format!("sec-head-{}", section.id))
+        .role("button")
+        .label(if collapsed { format!("{} ({})", section.name, tabs.len()) } else { section.name.clone() })
+        .expanded(!collapsed)
+        .pin(Some(8.0), Some(-PILL_HEAD_RISE), None, None)
+        .h(PILL_HEAD_H)
+        .max_w(pill_max_w(s))
+        .px(5.5)
+        .center_y()
+        .radius(4.5)
+        .fill(p.bg_deep)
+        .box_shadow(Pal::ring_in(edge))
+        .hover(if target || hidden_sec { Color::TRANSPARENT } else { p.hover })
+        .hover_group_focus()
+        .hover_motion(INSTANT, INSTANT)
+        .focus_inset(p)
+        .motion(super::GLIDE)
+        .offset(0.0, head_shift)
+        .opacity(if hidden_sec { 0.0 } else if dissolving { 0.28 } else { 1.0 })
+        .children(wash.map(|c| el().key("wash").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(4.5).fill(c).a11y_hidden()))
+        .child(text(title).key("name").font(PILL_LABEL).color(if target { p.text } else { p.muted }).group_color(p.text).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto))
+        .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            s.kernel.slots.untracked(&LIVE).rects.borrow_mut().insert(layout_key.clone(), r);
+        })
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| sec::header_press(s, &toggle_id, tx))
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| sec::header_drag(s, &drag_id, d, tx))
+        .on_double_press(move |s: &mut App, tx: &mut Tx| sec::start_rename(s, &rename_id, tx))
+        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| super::menu::header(s, &menu_id, press.into(), tx))
+        .raise()
+}
+
+fn pill_title(section: &Section, count: usize) -> String {
+    if section.collapsed {
+        format!("{} · {count}", section.name.to_uppercase())
+    } else {
+        section.name.to_uppercase()
+    }
+}
+
+fn pill_max_w(s: &App) -> f32 {
+    (*s.sidebar_w - INSET_START - INSET_END - 16.0).max(48.0)
+}
+
+pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], style: SectionStyle, hidden_sec: bool) -> El {
+    let st = sec::state(s);
+    let collapsed = section.collapsed;
+    let in_tray = style.has_tray();
+    let (pad_l, hang_x, radius) = header_inset(in_tray);
     let editing = st.naming.editing().filter(|(id, _)| *id == section.id).map(|(_, field)| field);
     let direct_target = matches!(st.drag.drop(), Some(Drop::Into { id, .. }) if *id == section.id);
     let member_target = !direct_target && st.drag.joining_section(&section.members);
@@ -108,7 +218,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden
         .w_full()
         .h(H)
         .center_y()
-        .radius(6.0)
+        .radius(radius)
         .focus_inset(p)
         .hover(if target || hidden_sec || editing.is_some() { Color::TRANSPARENT } else { p.hover })
         .hover_group_focus()
@@ -122,7 +232,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden
         })
         .transition(rune::Transition::opacity().springs(rune::SpringPair::new(super::GLIDE, Spring::new(0.16, 0.0))));
     if let Some(field) = editing {
-        return head.child(name_field(p, field));
+        return head.child(name_field(p, field, pad_l, radius));
     }
     let triangle = icon(&ic::FILL_TRIANGLE_DOWN, 12.0)
         .key("triangle")
@@ -131,7 +241,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden
         .icon_rotation(if collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 })
         .motion(TURN)
         .mirror_in_rtl();
-    let disclosure = el().key("disclosure").pin(Some(-HANG), Some((H - 12.0) / 2.0), None, None).size(12.0, 12.0).center().a11y_hidden().child(triangle);
+    let disclosure = el().key("disclosure").pin(Some(hang_x), Some((H - 12.0) / 2.0), None, None).size(12.0, 12.0).center().a11y_hidden().child(triangle);
     let disclosure = if hidden_sec {
         disclosure.opacity(0.0)
     } else if collapsed {
@@ -192,7 +302,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden
         0.0
     };
     head = head
-        .pl(8.0)
+        .pl(pad_l)
         .pr(4.0)
         .gap(8.0)
         .child(disclosure)
@@ -211,7 +321,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden
 
 /// The name field: a quiet well the width of a tab's pill under a hairline accent ring, the name
 /// selected so typing replaces it, its text on the label's spine.
-fn name_field(p: &Pal, field: &rune::TextEdit) -> El {
+fn name_field(p: &Pal, field: &rune::TextEdit, pad_x: f32, radius: f32) -> El {
     let input = session_view::style::field(field, LABEL)
         .key(FIELD)
         .label(t!("rune.sections.name"))
@@ -242,9 +352,9 @@ fn name_field(p: &Pal, field: &rune::TextEdit) -> El {
         .shrink()
         .min_w(0.0)
         .h(FIELD_H)
-        .px(8.0)
+        .px(pad_x)
         .center_y()
-        .radius(6.0)
+        .radius(radius)
         .fill(p.hover)
         .box_shadow(Pal::ring_in(p.accent.alpha(0.5)))
         .child(input)

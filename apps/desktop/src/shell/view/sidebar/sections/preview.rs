@@ -107,7 +107,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
         DragState::DraggingSection { id, items, end, dy, .. } => {
             let before = model::measure(items, *end);
             let Some(span) = before.block_span(id) else { return Vec::new() };
-            if let Some(card) = section_card(s, p, id, &nav_order, show_hints, true, None) {
+            if let Some(card) = section_card(s, p, id, &nav_order, show_hints, *end, true, None) {
                 cards.push(
                     card.key(format!("sec-preview-sec-{id}"))
                         .absolute(x, 0.0)
@@ -120,8 +120,8 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
             }
         }
         DragState::Dropped { settling: Some(settling), .. } | DragState::Landed { settling, .. } => {
-            let end = super::look::section_end(s);
-            let current = model::measure(&sec::shown_items(s), end);
+            let style = super::look::section_style(s);
+            let current = model::measure(&sec::shown_items(s), style);
             let joins = super::look::joins(s, &sec::laid(s).entries);
             match settling {
                 Settling::Tabs { lead, uids } => {
@@ -133,32 +133,47 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                             continue;
                         }
                         let Some(tab) = s.tabs.get(tab_idx) else { continue };
+                        let in_section = current.in_section(u);
+                        let in_tray = in_section && style.has_tray();
+                        let inset = if in_tray { model::TRAY_PAD_X } else { 0.0 };
                         let place = super::look::Place {
+                            in_section,
                             joins: joins.get(&tab_idx).copied().unwrap_or_default(),
                             ..Default::default()
                         };
                         let card = super::row::preview_tab(s, p, tab, &nav_order, show_hints, false, None, place);
-                        cards.push(
-                            el().key(format!("sec-preview-tab-{u}"))
-                                .absolute(x, 0.0)
-                                .unmirrored()
-                                .w(items_w)
-                                .h(super::ROW_H)
-                                .opacity(1.0)
-                                .opacity_motion(Spring::NONE)
-                                .offset(0.0, origin_y + pos.pill[0])
-                                .offset_motion(super::GLIDE)
-                                .motion_intent(rune::MotionIntent::CUT)
-                                .child(card),
-                        );
+                        let mut wrap = el()
+                            .key(format!("sec-preview-tab-{u}"))
+                            .absolute(x + inset, 0.0)
+                            .unmirrored()
+                            .w(items_w - inset * 2.0)
+                            .h(super::ROW_H)
+                            .opacity(1.0)
+                            .opacity_motion(Spring::NONE)
+                            .offset(0.0, origin_y + pos.pill[0])
+                            .offset_motion(super::GLIDE)
+                            .motion_intent(rune::MotionIntent::CUT);
+                        if in_tray {
+                            wrap = wrap
+                                .radius(model::TRAY_INNER_RADIUS)
+                                .fill(p.bg_deep)
+                                .child(
+                                    el().key("tray-tint")
+                                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                        .radius(model::TRAY_INNER_RADIUS)
+                                        .fill(super::look::tray_fill(p))
+                                        .a11y_hidden(),
+                                );
+                        }
+                        cards.push(wrap.child(card));
                     }
                 }
                 Settling::Section { id } => {
                     let Some(span) = current.block_span(id) else { return Vec::new() };
-                    if !in_viewport(span, viewport) {
+                    if !in_viewport([span[0] - style.top_overhang(), span[1]], viewport) {
                         return Vec::new();
                     }
-                    if let Some(card) = section_card(s, p, id, &nav_order, show_hints, false, Some(&joins)) {
+                    if let Some(card) = section_card(s, p, id, &nav_order, show_hints, style, false, Some(&joins)) {
                         cards.push(
                             card.key(format!("sec-preview-sec-{id}"))
                                 .absolute(x, 0.0)
@@ -188,12 +203,14 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn section_card(
     s: &App,
     p: &Pal,
     id: &str,
     nav_order: &[String],
     show_hints: bool,
+    style: model::SectionStyle,
     lifted: bool,
     joins: Option<&HashMap<usize, (bool, bool)>>,
 ) -> Option<El> {
@@ -204,15 +221,28 @@ fn section_card(
         .iter()
         .filter_map(|m| shown.iter().find(|(_, u)| u == m).map(|(i, _)| *i))
         .collect();
-    let mut block = col()
-        .radius(6.0)
-        .fill(p.bg_deep)
-        .motion(super::GLIDE)
-        .child(super::header::preview_header(s, p, section, &tab_indices, lifted));
+    let mut block = col().fill(p.bg_deep).motion(super::GLIDE);
+    if style.has_tray() {
+        let (pt, pb) = style.pad_y(section.collapsed);
+        block = block
+            .px(model::TRAY_PAD_X)
+            .pt(pt)
+            .pb(pb)
+            .radius(model::TRAY_RADIUS)
+            .child(super::look::tray_bg(p, 0.0, 0.0, false));
+    } else {
+        block = block.radius(6.0);
+    }
+    block = if style.pill_header() {
+        block.child(super::header::preview_pill_header(s, p, section, &tab_indices, lifted))
+    } else {
+        block.child(super::header::preview_header(s, p, section, &tab_indices, style, lifted))
+    };
     if !section.collapsed {
         let rows = tab_indices.iter().filter_map(|&i| {
             let tab = s.tabs.get(i)?;
             let place = super::look::Place {
+                in_section: true,
                 joins: joins.and_then(|j| j.get(&i).copied()).unwrap_or_default(),
                 ..Default::default()
             };
@@ -224,7 +254,11 @@ fn section_card(
                     .child(super::row::preview_tab(s, p, tab, nav_order, show_hints, false, None, place)),
             )
         });
-        block = block.child(col().key("rows").w_full().pt(super::REACH).children(rows));
+        let mut group = col().key("rows").w_full().children(rows);
+        if !style.pill_header() {
+            group = group.pt(super::REACH);
+        }
+        block = block.child(group);
     }
     if lifted {
         block = block.elevate(p.floating);
