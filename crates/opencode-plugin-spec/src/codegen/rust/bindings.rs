@@ -1,169 +1,15 @@
-//! Generates static service metadata (`crates/opencode-plugin-spec/src/generated/services.rs`)
-//! for every service in `contract.json`, plus concrete, `App`-independent PsychoScript record
-//! codecs and typed service traits/registrars (`crates/opencode-plugin-runtime/src/generated/`).
+//! Generates concrete, `App`-independent PsychoScript record codecs and typed service
+//! traits/registrars (`crates/opencode-plugin-runtime/src/generated/`) from `contract.json`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
+use super::super::Out;
 use super::super::model::{Contract, Member, MemberKind, Service, TypeDef, TypeKind};
 use super::super::sig::{self, Param};
-use super::super::{GENERATED, Out};
-use super::types::{pascal, snake};
+use super::service_meta::{halves_expr, head, quote_list, signal_names_for, upper};
+use super::types::snake;
 
-fn head(o: &mut Out, doc: &str) {
-    o.line(&format!("//! {doc}"));
-    o.line(&format!("//! {GENERATED}"));
-    o.blank();
-}
-
-fn upper(name: &str) -> String {
-    snake(name).trim_start_matches("r#").to_ascii_uppercase()
-}
-
-fn halves_expr(list: &[String], prefix: &str) -> String {
-    let items: Vec<String> = list.iter().map(|h| format!("{prefix}::{}", pascal(h))).collect();
-    format!("&[{}]", items.join(", "))
-}
-
-fn escape_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Static `ServiceSpec` tables for all services in `contract.json` (`opencode-plugin-spec`).
-pub fn service_meta(c: &Contract) -> Result<String, String> {
-    let mut o = Out::default();
-    head(&mut o, "Static service, method, signal, and field descriptors for every contract service.");
-    o.line("use crate::{FieldSpec, Half, MethodSpec, ParamSpec, ServiceName, ServiceSpec, SignalSpec};");
-    o.blank();
-    for s in &c.services {
-        let fields: Vec<String> = s
-            .members
-            .iter()
-            .filter(|m| m.kind == MemberKind::Field)
-            .map(|m| {
-                let ty = escape_str(m.ty.as_deref().unwrap_or("any"));
-                format!("FieldSpec {{ name: \"{}\", ty: \"{ty}\" }}", m.name)
-            })
-            .collect();
-        let signals: Vec<String> = s
-            .members
-            .iter()
-            .filter(|m| m.kind == MemberKind::Signal)
-            .map(|m| format!("SignalSpec {{ name: \"{}\", halves: {} }}", m.name, halves_expr(&m.halves, "Half")))
-            .collect();
-        let mut methods = Vec::new();
-        for m in s.members.iter().filter(|m| m.kind == MemberKind::Method) {
-            let raw_sig = m.sig.as_deref().ok_or_else(|| format!("{}.{}: method missing sig", s.name, m.name))?;
-            let parsed = sig::parse_sig(raw_sig).map_err(|e| format!("{}.{}: {e}", s.name, m.name))?;
-            let params: Vec<String> = parsed
-                .params
-                .iter()
-                .map(|p| {
-                    let (inner, optional) = sig::strip_optional(&p.ty);
-                    let pname = p.name.as_deref().unwrap_or("");
-                    format!("ParamSpec {{ name: \"{pname}\", ty: \"{}\", optional: {optional} }}", escape_str(inner))
-                })
-                .collect();
-            methods.push(format!(
-                "MethodSpec {{ name: \"{}\", yields: {}, halves: {}, params: &[{}], ret: \"{}\" }}",
-                m.name,
-                m.yields,
-                halves_expr(&m.halves, "Half"),
-                params.join(", "),
-                escape_str(&parsed.ret),
-            ));
-        }
-        o.line(&format!("/// Static contract descriptor for the `{}` service.", s.name));
-        o.line(&format!("pub static {}_SERVICE: ServiceSpec = ServiceSpec {{", upper(&s.name)));
-        o.line(&format!("    name: \"{}\",", s.name));
-        o.line(&format!("    halves: {},", halves_expr(&s.halves, "Half")));
-        o.line(&format!("    fields: &[{}],", fields.join(", ")));
-        if methods.is_empty() {
-            o.line("    methods: &[],");
-        } else {
-            o.line("    methods: &[");
-            for line in methods {
-                o.line(&format!("        {line},"));
-            }
-            o.line("    ],");
-        }
-        o.line(&format!("    signals: &[{}],", signals.join(", ")));
-        o.line("};");
-        o.blank();
-    }
-    o.line("impl ServiceName {");
-    o.line("    /// Static contract descriptor for this service.");
-    o.line("    pub fn spec(self) -> &'static ServiceSpec {");
-    o.line("        match self {");
-    for s in &c.services {
-        o.line(&format!("            Self::{} => &{}_SERVICE,", s.name, upper(&s.name)));
-    }
-    o.line("        }");
-    o.line("    }");
-    o.blank();
-    o.line("    /// Returns the canonical contract error when this service is requested in a disallowed `half`.");
-    o.line("    pub fn check_half(self, half: Half) -> Result<(), String> {");
-    o.line("        self.spec().check_half(half)");
-    o.line("    }");
-    o.blank();
-    o.line("    /// Static signal property names available on this service in `half`.");
-    o.line("    pub fn signals_for(self, half: Half) -> &'static [&'static str] {");
-    o.line("        match self {");
-    for s in &c.services {
-        let win = signal_names_for(s, "window");
-        let app = signal_names_for(s, "app");
-        if win == app {
-            o.line(&format!("            Self::{} => &[{}],", s.name, quote_list(&win)));
-        } else {
-            o.line(&format!("            Self::{} => match half {{", s.name));
-            o.line(&format!("                Half::Window => &[{}],", quote_list(&win)));
-            o.line(&format!("                Half::App => &[{}],", quote_list(&app)));
-            o.line("            },");
-        }
-    }
-    o.line("        }");
-    o.line("    }");
-    o.blank();
-    o.line("    /// Static read-only field property names on this service.");
-    o.line("    pub fn fields(self) -> &'static [&'static str] {");
-    o.line("        match self {");
-    for s in &c.services {
-        let names: Vec<&str> = s.members.iter().filter(|m| m.kind == MemberKind::Field).map(|m| m.name.as_str()).collect();
-        o.line(&format!("            Self::{} => &[{}],", s.name, quote_list(&names)));
-    }
-    o.line("        }");
-    o.line("    }");
-    o.line("}");
-    Ok(o.finish())
-}
-
-fn signal_names_for<'a>(s: &'a Service, half: &str) -> Vec<&'a str> {
-    s.members
-        .iter()
-        .filter(|m| m.kind == MemberKind::Signal)
-        .filter(|m| {
-            let allowed = if m.halves.is_empty() { &s.halves } else { &m.halves };
-            allowed.iter().any(|h| h == half)
-        })
-        .map(|m| m.name.as_str())
-        .collect()
-}
-
-fn quote_list(items: &[&str]) -> String {
-    items.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ")
-}
-
-/// Validates `"fieldDecode": true` records in `contract.json`.
+/// Validates `"fieldDecode": true` records and their usage on `rust: true` services in `contract.json`.
 pub fn validate_field_decode(c: &Contract, t: &TypeDef, errors: &mut Vec<String>) {
     if !t.field_decode {
         return;
@@ -185,6 +31,26 @@ pub fn validate_field_decode(c: &Contract, t: &TypeDef, errors: &mut Vec<String>
     }
 }
 
+/// Rejects required (`!optional`) uses of `fieldDecode: true` records on `rust: true` service
+/// methods so bindings never silently fall back to serde `arg_decode`.
+pub fn validate_service_bindings(c: &Contract, errors: &mut Vec<String>) {
+    for s in c.services.iter().filter(|s| s.rust) {
+        for m in s.members.iter().filter(|m| m.kind == MemberKind::Method) {
+            let Some(raw) = &m.sig else { continue };
+            let Ok(parsed) = sig::parse_sig(raw) else { continue };
+            for p in &parsed.params {
+                let (inner, optional) = sig::strip_optional(sig::unwrap_parens(&p.ty));
+                if !optional && c.type_def(inner).is_some_and(|t| t.field_decode) {
+                    errors.push(format!(
+                        "{}.{}: `fieldDecode` record `{inner}` must be optional (`{inner}?`)",
+                        s.name, m.name
+                    ));
+                }
+            }
+        }
+    }
+}
+
 /// Concrete PsychoScript record codecs and typed service bindings for `opencode-plugin-runtime`.
 pub fn runtime_files(c: &Contract) -> Result<Vec<(String, String)>, String> {
     let services: Vec<&Service> = c.services.iter().filter(|s| s.rust).collect();
@@ -202,70 +68,62 @@ pub fn runtime_files(c: &Contract) -> Result<Vec<(String, String)>, String> {
     ])
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 struct TypeSet {
-    input_records: BTreeSet<String>,
-    output_records: BTreeSet<String>,
-    output_enums: BTreeSet<String>,
+    field_decode_records: BTreeSet<String>,
+    sync_records: BTreeSet<String>,
+    async_records: BTreeSet<String>,
+    sync_enums: BTreeSet<String>,
+    async_enums: BTreeSet<String>,
 }
 
 fn collect_types(c: &Contract, services: &[&Service]) -> Result<TypeSet, String> {
-    let mut set = TypeSet {
-        input_records: BTreeSet::new(),
-        output_records: BTreeSet::new(),
-        output_enums: BTreeSet::new(),
-    };
+    let mut set = TypeSet::default();
     for s in services {
-        for m in &s.members {
-            if m.kind == MemberKind::Method {
-                let raw = m.sig.as_deref().ok_or_else(|| format!("{}.{}: missing sig", s.name, m.name))?;
-                let parsed = sig::parse_sig(raw).map_err(|e| format!("{}.{}: {e}", s.name, m.name))?;
-                for p in &parsed.params {
-                    let (inner, _) = sig::strip_optional(&p.ty);
-                    if let Some(t) = c.type_def(inner)
-                        && t.rust
-                        && t.kind == TypeKind::Record
-                    {
-                        set.input_records.insert(t.name.clone());
-                    }
+        for m in s.members.iter().filter(|m| m.kind == MemberKind::Method) {
+            let raw = m.sig.as_deref().ok_or_else(|| format!("{}.{}: missing sig", s.name, m.name))?;
+            let parsed = sig::parse_sig(raw).map_err(|e| format!("{}.{}: {e}", s.name, m.name))?;
+            for p in &parsed.params {
+                let (inner, _) = sig::strip_optional(sig::unwrap_parens(&p.ty));
+                if let Some(t) = c.type_def(inner)
+                    && t.rust
+                    && t.field_decode
+                    && t.kind == TypeKind::Record
+                {
+                    set.field_decode_records.insert(t.name.clone());
                 }
-                collect_output_type(c, &parsed.ret, &mut set);
-            } else if m.kind == MemberKind::Signal
-                && let Some(payload) = &m.payload
-            {
-                for part in sig::split_top(payload, ',') {
-                    collect_output_type(c, &part, &mut set);
-                }
+            }
+            if m.yields {
+                collect_output(c, &parsed.ret, &mut set.async_records, &mut set.async_enums);
+            } else {
+                collect_output(c, &parsed.ret, &mut set.sync_records, &mut set.sync_enums);
             }
         }
     }
     Ok(set)
 }
 
-fn collect_output_type(c: &Contract, ty: &str, set: &mut TypeSet) {
+fn collect_output(c: &Contract, ty: &str, records: &mut BTreeSet<String>, enums: &mut BTreeSet<String>) {
     let (inner, _) = sig::strip_optional(sig::unwrap_parens(ty));
     if let Some(body) = inner.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
         let body = body.trim();
-        if let Some(val) = body.strip_prefix("[string]:") {
-            collect_output_type(c, val.trim(), set);
-        } else {
-            collect_output_type(c, body, set);
-        }
+        let elem = body.strip_prefix("[string]:").map(str::trim).unwrap_or(body);
+        collect_output(c, elem, records, enums);
         return;
     }
     if let Some(e) = c.enum_def(inner)
         && e.rust
     {
-        set.output_enums.insert(e.name.clone());
+        enums.insert(e.name.clone());
         return;
     }
     if let Some(t) = c.type_def(inner)
         && t.rust
         && t.kind == TypeKind::Record
-        && set.output_records.insert(t.name.clone())
+        && records.insert(t.name.clone())
     {
         for f in c.fields_of(t) {
-            collect_output_type(c, &f.ty, set);
+            collect_output(c, &f.ty, records, enums);
         }
     }
 }
@@ -273,7 +131,7 @@ fn collect_output_type(c: &Contract, ty: &str, set: &mut TypeSet) {
 fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String> {
     let types = collect_types(c, services)?;
     let mut o = Out::default();
-    head(&mut o, "Static property keys, field decoders, and encoders for bound contract records and enums.");
+    head(&mut o, "Static property keys, field decoders, and directional encoders for bound contract records and enums.");
     o.line("#![forbid(unsafe_code)]");
     o.line("#![allow(dead_code, unused_imports)]");
     o.blank();
@@ -286,31 +144,37 @@ fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String
     o.line("use crate::bindings::{EncodeData, EncodeVal};");
     o.line("use crate::js::record;");
 
-    for ename in &types.output_enums {
-        o.blank();
-        o.line(&format!("impl EncodeVal for spec::{ename} {{"));
-        o.line("    #[inline]");
-        o.line("    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {");
-        o.line("        ctx.new_str(self.as_str())");
-        o.line("    }");
-        o.line("}");
-        o.blank();
-        o.line(&format!("impl EncodeData for spec::{ename} {{"));
-        o.line("    #[inline]");
-        o.line("    fn encode_data(self) -> Data {");
-        o.line("        Data::String(self.as_str().to_owned())");
-        o.line("    }");
-        o.line("}");
+    let all_enums: BTreeSet<&str> = types.sync_enums.iter().chain(&types.async_enums).map(String::as_str).collect();
+    for ename in all_enums {
+        if types.sync_enums.contains(ename) {
+            o.blank();
+            o.line(&format!("impl EncodeVal for spec::{ename} {{"));
+            o.line("    #[inline]");
+            o.line("    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {");
+            o.line("        ctx.new_str(self.as_str())");
+            o.line("    }");
+            o.line("}");
+        }
+        if types.async_enums.contains(ename) {
+            o.blank();
+            o.line(&format!("impl EncodeData for spec::{ename} {{"));
+            o.line("    #[inline]");
+            o.line("    fn encode_data(self) -> Data {");
+            o.line("        Data::String(self.as_str().to_owned())");
+            o.line("    }");
+            o.line("}");
+        }
     }
 
-    let all_records: BTreeSet<&str> = types
-        .input_records
+    let emitted_records: BTreeSet<&str> = types
+        .field_decode_records
         .iter()
-        .chain(&types.output_records)
+        .chain(&types.sync_records)
+        .chain(&types.async_records)
         .map(String::as_str)
         .collect();
 
-    for rname in all_records {
+    for rname in emitted_records {
         let Some(t) = c.type_def(rname) else { continue };
         let fields = c.fields_of(t);
         let mod_name = snake(&t.name);
@@ -325,9 +189,7 @@ fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String
             o.line("    use rune_psychoscript::bridge::Key;");
         }
         for f in &fields {
-            let u = upper(&f.name);
-            o.line(&format!("    pub const FIELD_{u}: &str = \"{}\";", f.name));
-            o.line(&format!("    pub const KEY_{u}: Key = Key::new(\"{}\");", f.name));
+            o.line(&format!("    pub const KEY_{}: Key = Key::new(\"{}\");", upper(&f.name), f.name));
         }
         if t.field_decode {
             o.blank();
@@ -369,7 +231,7 @@ fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String
         }
         o.line("}");
 
-        if types.output_records.contains(rname) {
+        if types.sync_records.contains(rname) {
             o.blank();
             o.line(&format!("impl EncodeVal for spec::{} {{", t.name));
             o.line("    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {");
@@ -398,6 +260,8 @@ fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String
             o.line("        })");
             o.line("    }");
             o.line("}");
+        }
+        if types.async_records.contains(rname) {
             o.blank();
             o.line(&format!("impl EncodeData for spec::{} {{", t.name));
             o.line("    fn encode_data(self) -> Data {");
@@ -405,7 +269,7 @@ fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String
             for f in &fields {
                 let (_, optional) = sig::strip_optional(&f.ty);
                 let field_rs = snake(&f.name);
-                let key = format!("{mod_name}::FIELD_{}", upper(&f.name));
+                let key = format!("{mod_name}::KEY_{}.as_str()", upper(&f.name));
                 if optional {
                     o.line(&format!("        if let Some(v) = self.{field_rs} {{ out.insert({key}.to_owned(), v.encode_data()); }}"));
                 } else {
@@ -420,8 +284,9 @@ fn runtime_records(c: &Contract, services: &[&Service]) -> Result<String, String
     Ok(o.finish())
 }
 
-enum ParamCodec {
-    Direct { rust_ty: String, decode_expr: String },
+struct ParamCodec {
+    rust_ty: String,
+    decode_expr: String,
 }
 
 fn map_param(c: &Contract, owner: &str, index: usize, p: &Param) -> Result<ParamCodec, String> {
@@ -429,13 +294,13 @@ fn map_param(c: &Contract, owner: &str, index: usize, p: &Param) -> Result<Param
     if let Some(body) = inner.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
         let body = body.trim();
         if body == "[string]: any" && optional {
-            return Ok(ParamCodec::Direct {
+            return Ok(ParamCodec {
                 rust_ty: "Option<Val>".to_owned(),
                 decode_expr: format!("arg_opt_val(args, {index})"),
             });
         }
         if body == "string" && !optional {
-            return Ok(ParamCodec::Direct {
+            return Ok(ParamCodec {
                 rust_ty: "Vec<String>".to_owned(),
                 decode_expr: format!("arg_str_vec(ctx, args, {index})?"),
             });
@@ -470,18 +335,23 @@ fn map_param(c: &Contract, owner: &str, index: usize, p: &Param) -> Result<Param
                 && t.rust
                 && t.kind == TypeKind::Record
             {
-                if opt && t.field_decode {
+                if t.field_decode {
+                    if !opt {
+                        return Err(format!(
+                            "{owner}: `fieldDecode` record `{name}` must be optional (`{name}?`)"
+                        ));
+                    }
                     let mod_name = snake(name);
                     (
-                        format!("spec::{name}"),
+                        format!("Option<spec::{name}>"),
                         format!(
-                            "match arg_opt_val(args, {index}) {{ Some(v) => records::{mod_name}::decode_fields(ctx, v)?, None => spec::{name}::default() }}"
+                            "arg_opt_val(args, {index}).map(|v| records::{mod_name}::decode_fields(ctx, v)).transpose()?"
                         ),
                     )
                 } else if opt {
                     (
-                        format!("spec::{name}"),
-                        format!("arg_opt_decode::<spec::{name}>(ctx, args, {index}, \"{name}\")?"),
+                        format!("Option<spec::{name}>"),
+                        format!("arg_opt_record::<spec::{name}>(ctx, args, {index}, \"{name}\")?"),
                     )
                 } else {
                     (
@@ -497,7 +367,7 @@ fn map_param(c: &Contract, owner: &str, index: usize, p: &Param) -> Result<Param
             }
         }
     };
-    Ok(ParamCodec::Direct { rust_ty, decode_expr })
+    Ok(ParamCodec { rust_ty, decode_expr })
 }
 
 struct SyncReturn {
@@ -545,6 +415,23 @@ fn map_sync_return(c: &Contract, owner: &str, ret: &str) -> Result<SyncReturn, S
     }
 }
 
+/// True only when `name` is an opaque/object host handle or a record containing one (or `buffer`).
+/// Plain data records missing `rust: true` return `false` so codegen errors instead of silently falling back to `Data`.
+fn contains_opaque_handle<'a>(c: &'a Contract, name: &'a str, seen: &mut HashSet<&'a str>) -> bool {
+    if !seen.insert(name) {
+        return false;
+    }
+    let Some(t) = c.type_def(name) else { return false };
+    match t.kind {
+        TypeKind::Opaque | TypeKind::Object => true,
+        TypeKind::Record => c.fields_of(t).iter().any(|f| {
+            let (inner, _) = sig::strip_optional(sig::unwrap_parens(&f.ty));
+            inner == "buffer" || c.type_def(inner).is_some_and(|sub| contains_opaque_handle(c, sub.name.as_str(), seen))
+        }),
+        _ => false,
+    }
+}
+
 fn map_async_return(c: &Contract, owner: &str, ret: &str) -> Result<String, String> {
     let ret = ret.trim();
     if ret.is_empty() || ret == "()" {
@@ -558,8 +445,7 @@ fn map_async_return(c: &Contract, owner: &str, ret: &str) -> Result<String, Stri
     }
     match map_plain_value_type(c, owner, inner) {
         Ok(ty) => Ok(if optional { format!("Option<{ty}>") } else { ty }),
-        // Non-`rust` records holding opaque host handles (e.g. `ClipboardImageResult`) complete via `Data`.
-        Err(_) if c.type_def(inner).is_some() => Ok("Data".to_owned()),
+        Err(_) if contains_opaque_handle(c, inner, &mut HashSet::new()) => Ok("Data".to_owned()),
         Err(e) => Err(e),
     }
 }
@@ -589,13 +475,13 @@ fn runtime_services(c: &Contract, services: &[&Service]) -> Result<String, Strin
     o.line("use rune_psychoscript::{Data, JsResult};");
     o.blank();
     o.line("use crate::bindings::{");
-    o.line("    EncodeVal, Encoded, TypedCompleter, arg_enum, arg_opt_enum, arg_opt_val, async_method_key,");
-    o.line("    check_method_half, check_service_half, method_key,");
+    o.line("    EncodeVal, Encoded, TypedCompleter, arg_enum, arg_opt_enum, arg_opt_record, arg_opt_val,");
+    o.line("    check_method_half, check_service_half,");
     o.line("};");
     o.line("use crate::generated::records;");
     o.line("use crate::js::{");
-    o.line("    arg_bool, arg_decode, arg_f64, arg_i64, arg_opt_bool, arg_opt_decode, arg_opt_f64,");
-    o.line("    arg_opt_i64, arg_opt_str, arg_str, arg_str_vec,");
+    o.line("    arg_bool, arg_decode, arg_f64, arg_i64, arg_opt_bool, arg_opt_f64, arg_opt_i64,");
+    o.line("    arg_opt_str, arg_str, arg_str_vec, async_method, method,");
     o.line("};");
 
     for s in services {
@@ -608,8 +494,8 @@ fn emit_service_mod(o: &mut Out, c: &Contract, s: &Service) -> Result<(), String
     let mod_name = snake(&s.name);
     let methods: Vec<&Member> = s.members.iter().filter(|m| m.kind == MemberKind::Method).collect();
     let fields: Vec<&Member> = s.members.iter().filter(|m| m.kind == MemberKind::Field).collect();
-    let signals_win = signal_names_for(s, "window");
-    let signals_app = signal_names_for(s, "app");
+    let per_half: Vec<Vec<&str>> = s.halves.iter().map(|h| signal_names_for(s, h)).collect();
+    let uniform_signals = per_half.windows(2).all(|w| w[0] == w[1]);
 
     o.blank();
     o.line(&format!("/// Typed host bindings for the `{}` service.", s.name));
@@ -618,13 +504,14 @@ fn emit_service_mod(o: &mut Out, c: &Contract, s: &Service) -> Result<(), String
     o.blank();
     o.line(&format!("    pub const SERVICE: &str = \"{}\";", s.name));
     o.line(&format!("    pub const HALVES: &[spec::Half] = {};", halves_expr(&s.halves, "spec::Half")));
-    if signals_win == signals_app {
-        o.line(&format!("    pub const SIGNALS: &[&str] = &[{}];", quote_list(&signals_win)));
+    if uniform_signals {
+        let sigs = per_half.first().map(Vec::as_slice).unwrap_or(&[]);
+        o.line(&format!("    pub const SIGNALS: &[&str] = &[{}];", quote_list(sigs)));
     } else {
         o.line("    pub const fn signals(half: spec::Half) -> &'static [&'static str] {");
         o.line("        match half {");
-        o.line(&format!("            spec::Half::Window => &[{}],", quote_list(&signals_win)));
-        o.line(&format!("            spec::Half::App => &[{}],", quote_list(&signals_app)));
+        o.line(&format!("            spec::Half::Window => &[{}],", quote_list(&signal_names_for(s, "window"))));
+        o.line(&format!("            spec::Half::App => &[{}],", quote_list(&signal_names_for(s, "app"))));
         o.line("        }");
         o.line("    }");
     }
@@ -666,8 +553,8 @@ fn emit_service_mod(o: &mut Out, c: &Contract, s: &Service) -> Result<(), String
         }
         let rs_name = snake(&m.name);
         let mut sig_args = vec!["&self".to_owned(), "ctx: &mut HostCtx<'_>".to_owned()];
-        for (pname, ParamCodec::Direct { rust_ty, .. }) in &params {
-            sig_args.push(format!("{pname}: {rust_ty}"));
+        for (pname, codec) in &params {
+            sig_args.push(format!("{pname}: {}", codec.rust_ty));
         }
         o.line(&format!("        /// {}", m.doc));
         if m.yields {
@@ -718,13 +605,13 @@ fn emit_service_mod(o: &mut Out, c: &Contract, s: &Service) -> Result<(), String
             .chain(locals.iter().map(String::as_str))
             .collect();
         if pm.async_ret.is_some() {
-            o.line(&format!("        async_method_key(ctx, obj, {key}, move |ctx, {args_ident}, done| {{"));
+            o.line(&format!("        async_method(ctx, obj, {key}.as_str(), move |ctx, {args_ident}, done| {{"));
             if !pm.member.halves.is_empty() {
                 let mh = format!("HALVES_{}", upper(&pm.member.name));
                 o.line(&format!("            check_method_half(SERVICE, {key}.as_str(), HALVES, {mh}, half)?;"));
             }
-            for (i, (_, ParamCodec::Direct { decode_expr, .. })) in pm.params.iter().enumerate() {
-                o.line(&format!("            let p{i} = {decode_expr};"));
+            for (i, (_, codec)) in pm.params.iter().enumerate() {
+                o.line(&format!("            let p{i} = {};", codec.decode_expr));
             }
             o.line(&format!(
                 "            {handle}.{}({}, TypedCompleter::new(done))",
@@ -733,13 +620,13 @@ fn emit_service_mod(o: &mut Out, c: &Contract, s: &Service) -> Result<(), String
             ));
             o.line("        })?;");
         } else if let Some(sr) = &pm.sync_ret {
-            o.line(&format!("        method_key(ctx, obj, {key}, move |ctx, {args_ident}| {{"));
+            o.line(&format!("        method(ctx, obj, {key}.as_str(), move |ctx, {args_ident}| {{"));
             if !pm.member.halves.is_empty() {
                 let mh = format!("HALVES_{}", upper(&pm.member.name));
                 o.line(&format!("            check_method_half(SERVICE, {key}.as_str(), HALVES, {mh}, half)?;"));
             }
-            for (i, (_, ParamCodec::Direct { decode_expr, .. })) in pm.params.iter().enumerate() {
-                o.line(&format!("            let p{i} = {decode_expr};"));
+            for (i, (_, codec)) in pm.params.iter().enumerate() {
+                o.line(&format!("            let p{i} = {};", codec.decode_expr));
             }
             let call = format!("{handle}.{}({})?", pm.rs_name, call_args.join(", "));
             if sr.uses_encoded {

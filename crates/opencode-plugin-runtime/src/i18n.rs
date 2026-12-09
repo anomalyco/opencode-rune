@@ -70,9 +70,10 @@ impl binding::Service for I18nHost {
         &self,
         ctx: &mut HostCtx<'_>,
         value: f64,
-        format: spec::NumberFormat,
+        format: Option<spec::NumberFormat>,
     ) -> JsResult<Encoded<String>> {
         (self.on_read_locale)();
+        let format = format.unwrap_or_default();
         Ok(self
             .texts
             .borrow_mut()

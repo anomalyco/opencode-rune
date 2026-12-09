@@ -18,9 +18,9 @@ pub fn shared_enabled() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kernel::{Feature, KernelBuilder};
-use opencode_plugin_runtime::bindings::EncodeData;
+use opencode_plugin_runtime::bindings::{EncodeData, TypedCompleter};
 use opencode_plugin_spec::{UpdaterPhase, UpdaterState};
-use rune_psychoscript::{Completer, Data};
+use rune_psychoscript::Data;
 
 use crate::App;
 
@@ -57,38 +57,37 @@ pub fn state_data(s: &App) -> Data {
 }
 
 /// `Updater:CheckAsync()`: checks now and completes `done` with the `UpdaterState` record.
-pub fn check_async(s: &App, done: Completer) {
+pub fn check_async(s: &App, done: TypedCompleter<UpdaterState>) {
     #[cfg(not(target_arch = "wasm32"))]
-    opencode_feature_updater::check_with(s, move |view| {
-        done.complete(view.map(state_from_view).encode_data());
+    opencode_feature_updater::check_with(s, move |view| match view {
+        Some(v) => done.resolve(state_from_view(v)),
+        // Preserve legacy `null` settlement if `features/updater` drops a waiting check ticket.
+        None => done.into_raw().complete(Data::Nil),
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(
-            UpdaterState {
-                phase: UpdaterPhase::Error,
-                version: None,
-                progress: None,
-                notes: None,
-                error: Some(NO_UPDATER.into()),
-            }
-            .encode_data(),
-        );
+        done.resolve(UpdaterState {
+            phase: UpdaterPhase::Error,
+            version: None,
+            progress: None,
+            notes: None,
+            error: Some(NO_UPDATER.into()),
+        });
     }
 }
 
 /// `Updater:InstallAsync()`: restarts into the ready version or opens a required download;
-/// completes `done` with `Data::Nil` on hand-off or an error string.
-pub fn install_async(s: &App, done: Completer) {
+/// resolves `done` with `None` (`null`) on hand-off or an error string.
+pub fn install_async(s: &App, done: TypedCompleter<Option<String>>) {
     #[cfg(not(target_arch = "wasm32"))]
     opencode_feature_updater::install_with(s, move |err| {
-        done.complete(err.map_or(Data::Nil, Data::String));
+        done.resolve(err);
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(Data::String(NO_UPDATER.into()));
+        done.resolve(Some(NO_UPDATER.into()));
     }
 }
 

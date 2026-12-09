@@ -11,13 +11,13 @@ use rune_psychoscript::bridge::{HostCtx, Key, Val};
 use rune_psychoscript::{Data, JsResult};
 
 use crate::bindings::{
-    EncodeVal, Encoded, TypedCompleter, arg_enum, arg_opt_enum, arg_opt_val, async_method_key,
-    check_method_half, check_service_half, method_key,
+    EncodeVal, Encoded, TypedCompleter, arg_enum, arg_opt_enum, arg_opt_record, arg_opt_val,
+    check_method_half, check_service_half,
 };
 use crate::generated::records;
 use crate::js::{
-    arg_bool, arg_decode, arg_f64, arg_i64, arg_opt_bool, arg_opt_decode, arg_opt_f64,
-    arg_opt_i64, arg_opt_str, arg_str, arg_str_vec,
+    arg_bool, arg_decode, arg_f64, arg_i64, arg_opt_bool, arg_opt_f64, arg_opt_i64,
+    arg_opt_str, arg_str, arg_str_vec, async_method, method,
 };
 
 /// Typed host bindings for the `Popover` service.
@@ -48,20 +48,20 @@ pub mod popover {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_OPEN, move |ctx, args| {
+        method(ctx, obj, KEY_OPEN.as_str(), move |ctx, args| {
             let p0 = arg_decode::<spec::PopoverOpenSpec>(ctx, args, 0, "PopoverOpenSpec")?;
             Ok(svc_0.open(ctx, p0)?.encode_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_TOGGLE, move |ctx, args| {
+        method(ctx, obj, KEY_TOGGLE.as_str(), move |ctx, args| {
             let p0 = arg_decode::<spec::PopoverOpenSpec>(ctx, args, 0, "PopoverOpenSpec")?;
             Ok(svc_1.toggle(ctx, p0)?.encode_val(ctx))
         });
         let svc_2 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_CLOSE, move |ctx, _args| {
+        method(ctx, obj, KEY_CLOSE.as_str(), move |ctx, _args| {
             Ok(svc_2.close(ctx)?.encode_val(ctx))
         });
-        method_key(ctx, obj, KEY_IS_OPEN, move |ctx, args| {
+        method(ctx, obj, KEY_IS_OPEN.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc.is_open(ctx, p0)?.encode_val(ctx))
         });
@@ -91,11 +91,11 @@ pub mod links {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_OPEN, move |ctx, args| {
+        method(ctx, obj, KEY_OPEN.as_str(), move |ctx, args| {
             let p0 = arg_decode::<spec::Link>(ctx, args, 0, "Link")?;
             Ok(svc_0.open(ctx, p0)?.encode_val(ctx))
         });
-        method_key(ctx, obj, KEY_EXISTS, move |ctx, args| {
+        method(ctx, obj, KEY_EXISTS.as_str(), move |ctx, args| {
             let p0 = arg_decode::<spec::Link>(ctx, args, 0, "Link")?;
             Ok(svc.exists(ctx, p0)?.encode_val(ctx))
         });
@@ -125,12 +125,12 @@ pub mod commands {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_RUN, move |ctx, args| {
+        method(ctx, obj, KEY_RUN.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             let p1 = arg_opt_str(ctx, args, 1)?;
             Ok(svc_0.run(ctx, p0, p1)?.encode_val(ctx))
         });
-        method_key(ctx, obj, KEY_KEYBIND, move |ctx, args| {
+        method(ctx, obj, KEY_KEYBIND.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc.keybind(ctx, p0)?.encode_val(ctx))
         });
@@ -182,43 +182,43 @@ pub mod system {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_COPY_TEXT, move |ctx, args| {
+        method(ctx, obj, KEY_COPY_TEXT.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc_0.copy_text(ctx, p0)?.encode_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        async_method_key(ctx, obj, KEY_CLIPBOARD_IMAGE_ASYNC, move |ctx, _args, done| {
+        async_method(ctx, obj, KEY_CLIPBOARD_IMAGE_ASYNC.as_str(), move |ctx, _args, done| {
             check_method_half(SERVICE, KEY_CLIPBOARD_IMAGE_ASYNC.as_str(), HALVES, HALVES_CLIPBOARD_IMAGE_ASYNC, half)?;
             svc_1.clipboard_image_async(ctx, TypedCompleter::new(done))
         })?;
         let svc_2 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_OPEN_EXTERNAL, move |ctx, args| {
+        method(ctx, obj, KEY_OPEN_EXTERNAL.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc_2.open_external(ctx, p0)?.encode_val(ctx))
         });
         let svc_3 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_REVEAL, move |ctx, args| {
+        method(ctx, obj, KEY_REVEAL.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc_3.reveal(ctx, p0)?.encode_val(ctx))
         });
         let svc_4 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_NOW, move |ctx, _args| {
+        method(ctx, obj, KEY_NOW.as_str(), move |ctx, _args| {
             Ok(svc_4.now(ctx)?.encode_val(ctx))
         });
         let svc_5 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_UTC_OFFSET, move |ctx, args| {
+        method(ctx, obj, KEY_UTC_OFFSET.as_str(), move |ctx, args| {
             let p0 = arg_f64(args, 0)?;
             Ok(svc_5.utc_offset(ctx, p0)?.encode_val(ctx))
         });
         let svc_6 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_FREE_PORT, move |ctx, _args| {
+        method(ctx, obj, KEY_FREE_PORT.as_str(), move |ctx, _args| {
             Ok(svc_6.free_port(ctx)?.encode_val(ctx))
         });
         let svc_7 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_RANDOM_ID, move |ctx, _args| {
+        method(ctx, obj, KEY_RANDOM_ID.as_str(), move |ctx, _args| {
             Ok(svc_7.random_id(ctx)?.into_val(ctx))
         });
-        method_key(ctx, obj, KEY_OPEN_PATH, move |ctx, args| {
+        method(ctx, obj, KEY_OPEN_PATH.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc.open_path(ctx, p0)?.encode_val(ctx))
         });
@@ -251,14 +251,14 @@ pub mod updater {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_STATE, move |ctx, _args| {
+        method(ctx, obj, KEY_STATE.as_str(), move |ctx, _args| {
             Ok(svc_0.state(ctx)?.into_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        async_method_key(ctx, obj, KEY_CHECK_ASYNC, move |ctx, _args, done| {
+        async_method(ctx, obj, KEY_CHECK_ASYNC.as_str(), move |ctx, _args, done| {
             svc_1.check_async(ctx, TypedCompleter::new(done))
         })?;
-        async_method_key(ctx, obj, KEY_INSTALL_ASYNC, move |ctx, _args, done| {
+        async_method(ctx, obj, KEY_INSTALL_ASYNC.as_str(), move |ctx, _args, done| {
             svc.install_async(ctx, TypedCompleter::new(done))
         })?;
         Ok(())
@@ -283,7 +283,7 @@ pub mod qr {
     /// Registers all `Qr` methods on `obj` using static keys after checking `half`.
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
-        method_key(ctx, obj, KEY_ENCODE, move |ctx, args| {
+        method(ctx, obj, KEY_ENCODE.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc.encode(ctx, p0)?.into_val(ctx))
         });
@@ -322,7 +322,7 @@ pub mod i18n {
         /// The plural category the interface language uses for `count`.
         fn plural(&self, ctx: &mut HostCtx<'_>, count: f64) -> JsResult<spec::PluralCategory>;
         /// `value` with the language's digits, separators and signs.
-        fn number(&self, ctx: &mut HostCtx<'_>, value: f64, format: spec::NumberFormat) -> JsResult<Encoded<String>>;
+        fn number(&self, ctx: &mut HostCtx<'_>, value: f64, format: Option<spec::NumberFormat>) -> JsResult<Encoded<String>>;
         /// The moment `ms` (milliseconds since the Unix epoch) in local time, in `style`.
         fn date(&self, ctx: &mut HostCtx<'_>, ms: f64, style: spec::DateStyle) -> JsResult<Encoded<String>>;
         /// A relative time: `-3, "day"` reads "3 days ago", `2, "hour"` "in 2 hours".
@@ -337,53 +337,53 @@ pub mod i18n {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_T, move |ctx, args| {
+        method(ctx, obj, KEY_T.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             let p1 = arg_opt_val(args, 1);
             Ok(svc_0.t(ctx, p0, p1)?.into_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_HAS, move |ctx, args| {
+        method(ctx, obj, KEY_HAS.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc_1.has(ctx, p0)?.encode_val(ctx))
         });
         let svc_2 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_LOCALE, move |ctx, _args| {
+        method(ctx, obj, KEY_LOCALE.as_str(), move |ctx, _args| {
             Ok(svc_2.locale(ctx)?.into_val(ctx))
         });
         let svc_3 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_DIRECTION, move |ctx, _args| {
+        method(ctx, obj, KEY_DIRECTION.as_str(), move |ctx, _args| {
             Ok(svc_3.direction(ctx)?.encode_val(ctx))
         });
         let svc_4 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_PLURAL, move |ctx, args| {
+        method(ctx, obj, KEY_PLURAL.as_str(), move |ctx, args| {
             let p0 = arg_f64(args, 0)?;
             Ok(svc_4.plural(ctx, p0)?.encode_val(ctx))
         });
         let svc_5 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_NUMBER, move |ctx, args| {
+        method(ctx, obj, KEY_NUMBER.as_str(), move |ctx, args| {
             let p0 = arg_f64(args, 0)?;
-            let p1 = match arg_opt_val(args, 1) { Some(v) => records::number_format::decode_fields(ctx, v)?, None => spec::NumberFormat::default() };
+            let p1 = arg_opt_val(args, 1).map(|v| records::number_format::decode_fields(ctx, v)).transpose()?;
             Ok(svc_5.number(ctx, p0, p1)?.into_val(ctx))
         });
         let svc_6 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_DATE, move |ctx, args| {
+        method(ctx, obj, KEY_DATE.as_str(), move |ctx, args| {
             let p0 = arg_f64(args, 0)?;
             let p1 = arg_enum(ctx, args, 1, "DateStyle", spec::DateStyle::parse)?;
             Ok(svc_6.date(ctx, p0, p1)?.into_val(ctx))
         });
         let svc_7 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_RELATIVE_TIME, move |ctx, args| {
+        method(ctx, obj, KEY_RELATIVE_TIME.as_str(), move |ctx, args| {
             let p0 = arg_f64(args, 0)?;
             let p1 = arg_enum(ctx, args, 1, "TimeUnit", spec::TimeUnit::parse)?;
             Ok(svc_7.relative_time(ctx, p0, p1)?.into_val(ctx))
         });
         let svc_8 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_RELATIVE_DAY, move |ctx, args| {
+        method(ctx, obj, KEY_RELATIVE_DAY.as_str(), move |ctx, args| {
             let p0 = arg_f64(args, 0)?;
             Ok(svc_8.relative_day(ctx, p0)?.encode_val(ctx))
         });
-        method_key(ctx, obj, KEY_LIST, move |ctx, args| {
+        method(ctx, obj, KEY_LIST.as_str(), move |ctx, args| {
             let p0 = arg_str_vec(ctx, args, 0)?;
             Ok(svc.list(ctx, p0)?.into_val(ctx))
         });
@@ -416,16 +416,16 @@ pub mod plugins {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        async_method_key(ctx, obj, KEY_LIST_ASYNC, move |ctx, args, done| {
+        async_method(ctx, obj, KEY_LIST_ASYNC.as_str(), move |ctx, args, done| {
             let p0 = arg_opt_str(ctx, args, 0)?;
             svc_0.list_async(ctx, p0, TypedCompleter::new(done))
         })?;
         let svc_1 = Rc::clone(&svc);
-        async_method_key(ctx, obj, KEY_CHECK_UPDATES_ASYNC, move |ctx, args, done| {
+        async_method(ctx, obj, KEY_CHECK_UPDATES_ASYNC.as_str(), move |ctx, args, done| {
             let p0 = arg_opt_str(ctx, args, 0)?;
             svc_1.check_updates_async(ctx, p0, TypedCompleter::new(done))
         })?;
-        async_method_key(ctx, obj, KEY_UPDATE_ASYNC, move |ctx, args, done| {
+        async_method(ctx, obj, KEY_UPDATE_ASYNC.as_str(), move |ctx, args, done| {
             let p0 = arg_str_vec(ctx, args, 0)?;
             svc.update_async(ctx, p0, TypedCompleter::new(done))
         })?;
@@ -439,12 +439,7 @@ pub mod timeline {
 
     pub const SERVICE: &str = "Timeline";
     pub const HALVES: &[spec::Half] = &[spec::Half::Window];
-    pub const fn signals(half: spec::Half) -> &'static [&'static str] {
-        match half {
-            spec::Half::Window => &["Changed", "ActiveMessageChanged"],
-            spec::Half::App => &[],
-        }
-    }
+    pub const SIGNALS: &[&str] = &["Changed", "ActiveMessageChanged"];
     pub const KEY_TURNS: Key = Key::new("Turns");
     pub const KEY_ACTIVE_MESSAGE: Key = Key::new("ActiveMessage");
     pub const KEY_SCROLL_TO_MESSAGE: Key = Key::new("ScrollToMessage");
@@ -456,25 +451,25 @@ pub mod timeline {
         /// Returns the message id currently anchored or visible at the top of the active session timeline.
         fn active_message(&self, ctx: &mut HostCtx<'_>) -> JsResult<Option<String>>;
         /// Scrolls the session timeline to `messageId` (switching to `sessionId` when known, paging older history, and applying sticky-header clearance and optional pulse highlight). Returns false when `messageId` is empty or `sessionId` is unknown.
-        fn scroll_to_message(&self, ctx: &mut HostCtx<'_>, session_id: String, message_id: String, opts: spec::TimelineScrollOptions) -> JsResult<bool>;
+        fn scroll_to_message(&self, ctx: &mut HostCtx<'_>, session_id: String, message_id: String, opts: Option<spec::TimelineScrollOptions>) -> JsResult<bool>;
     }
 
     /// Registers all `Timeline` methods on `obj` using static keys after checking `half`.
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_TURNS, move |ctx, args| {
+        method(ctx, obj, KEY_TURNS.as_str(), move |ctx, args| {
             let p0 = arg_opt_str(ctx, args, 0)?;
             Ok(svc_0.turns(ctx, p0)?.into_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_ACTIVE_MESSAGE, move |ctx, _args| {
+        method(ctx, obj, KEY_ACTIVE_MESSAGE.as_str(), move |ctx, _args| {
             Ok(svc_1.active_message(ctx)?.encode_val(ctx))
         });
-        method_key(ctx, obj, KEY_SCROLL_TO_MESSAGE, move |ctx, args| {
+        method(ctx, obj, KEY_SCROLL_TO_MESSAGE.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             let p1 = arg_str(ctx, args, 1)?;
-            let p2 = arg_opt_decode::<spec::TimelineScrollOptions>(ctx, args, 2, "TimelineScrollOptions")?;
+            let p2 = arg_opt_record::<spec::TimelineScrollOptions>(ctx, args, 2, "TimelineScrollOptions")?;
             Ok(svc.scroll_to_message(ctx, p0, p1, p2)?.encode_val(ctx))
         });
         Ok(())
@@ -487,12 +482,7 @@ pub mod comments {
 
     pub const SERVICE: &str = "Comments";
     pub const HALVES: &[spec::Half] = &[spec::Half::Window];
-    pub const fn signals(half: spec::Half) -> &'static [&'static str] {
-        match half {
-            spec::Half::Window => &["Changed"],
-            spec::Half::App => &[],
-        }
-    }
+    pub const SIGNALS: &[&str] = &["Changed"];
     pub const KEY_LIST: Key = Key::new("List");
     pub const KEY_ADD: Key = Key::new("Add");
     pub const KEY_UPDATE: Key = Key::new("Update");
@@ -520,31 +510,31 @@ pub mod comments {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_LIST, move |ctx, args| {
+        method(ctx, obj, KEY_LIST.as_str(), move |ctx, args| {
             let p0 = arg_opt_str(ctx, args, 0)?;
             Ok(svc_0.list(ctx, p0)?.into_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_ADD, move |ctx, args| {
+        method(ctx, obj, KEY_ADD.as_str(), move |ctx, args| {
             let p0 = arg_decode::<spec::DraftCommentSpec>(ctx, args, 0, "DraftCommentSpec")?;
             Ok(svc_1.add(ctx, p0)?.encode_val(ctx))
         });
         let svc_2 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_UPDATE, move |ctx, args| {
+        method(ctx, obj, KEY_UPDATE.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             let p1 = arg_str(ctx, args, 1)?;
             Ok(svc_2.update(ctx, p0, p1)?.encode_val(ctx))
         });
         let svc_3 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_REMOVE, move |ctx, args| {
+        method(ctx, obj, KEY_REMOVE.as_str(), move |ctx, args| {
             let p0 = arg_str(ctx, args, 0)?;
             Ok(svc_3.remove(ctx, p0)?.encode_val(ctx))
         });
         let svc_4 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_FOCUSED, move |ctx, _args| {
+        method(ctx, obj, KEY_FOCUSED.as_str(), move |ctx, _args| {
             Ok(svc_4.focused(ctx)?.encode_val(ctx))
         });
-        method_key(ctx, obj, KEY_SET_FOCUSED, move |ctx, args| {
+        method(ctx, obj, KEY_SET_FOCUSED.as_str(), move |ctx, args| {
             let p0 = arg_opt_str(ctx, args, 0)?;
             Ok(svc.set_focused(ctx, p0)?.encode_val(ctx))
         });
@@ -580,21 +570,21 @@ pub mod secrets {
     pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
         check_service_half(SERVICE, HALVES, half)?;
         let svc_0 = Rc::clone(&svc);
-        method_key(ctx, obj, KEY_AVAILABLE, move |ctx, _args| {
+        method(ctx, obj, KEY_AVAILABLE.as_str(), move |ctx, _args| {
             Ok(svc_0.available(ctx)?.encode_val(ctx))
         });
         let svc_1 = Rc::clone(&svc);
-        async_method_key(ctx, obj, KEY_GET_ASYNC, move |ctx, args, done| {
+        async_method(ctx, obj, KEY_GET_ASYNC.as_str(), move |ctx, args, done| {
             let p0 = arg_str(ctx, args, 0)?;
             svc_1.get_async(ctx, p0, TypedCompleter::new(done))
         })?;
         let svc_2 = Rc::clone(&svc);
-        async_method_key(ctx, obj, KEY_SET_ASYNC, move |ctx, args, done| {
+        async_method(ctx, obj, KEY_SET_ASYNC.as_str(), move |ctx, args, done| {
             let p0 = arg_str(ctx, args, 0)?;
             let p1 = arg_str(ctx, args, 1)?;
             svc_2.set_async(ctx, p0, p1, TypedCompleter::new(done))
         })?;
-        async_method_key(ctx, obj, KEY_DELETE_ASYNC, move |ctx, args, done| {
+        async_method(ctx, obj, KEY_DELETE_ASYNC.as_str(), move |ctx, args, done| {
             let p0 = arg_str(ctx, args, 0)?;
             svc.delete_async(ctx, p0, TypedCompleter::new(done))
         })?;

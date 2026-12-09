@@ -3,9 +3,10 @@
 //! tables let the host read `ui.*` props by key without building intermediate values.
 
 mod bindings;
+mod service_meta;
 mod types;
 
-pub use bindings::{runtime_files, validate_field_decode};
+pub use bindings::{runtime_files, validate_field_decode, validate_service_bindings};
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -29,7 +30,7 @@ pub fn files(c: &Contract) -> Result<Vec<(String, String)>, String> {
         ("data_ext.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 2).", data_b, true)?),
         ("nodes.rs".to_owned(), nodes(c)),
         ("registry.rs".to_owned(), registry(c)),
-        ("services.rs".to_owned(), bindings::service_meta(c)?),
+        ("services.rs".to_owned(), service_meta::service_meta(c)?),
         ("manifest.rs".to_owned(), manifest(c)?),
     ])
 }

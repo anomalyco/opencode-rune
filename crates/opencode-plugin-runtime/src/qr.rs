@@ -47,13 +47,8 @@ impl binding::Service for QrHost {
 }
 
 /// Populates the JS `Qr` service object (`Qr.Encode(text)`) for the given plugin `half`.
-pub fn build_for(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half) -> JsResult<()> {
+pub fn build(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half) -> JsResult<()> {
     binding::register(ctx, obj, half, Rc::new(QrHost))
-}
-
-/// Populates the JS `Qr` service object (`Qr.Encode(text)`).
-pub fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
-    build_for(ctx, obj, spec::Half::Window)
 }
 
 /// Encodes `text`'s UTF-8 bytes in byte mode at error correction level L, returning its `size × size`

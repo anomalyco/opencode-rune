@@ -764,8 +764,13 @@ impl ServiceName {
     }
 
     /// Returns the canonical contract error when this service is requested in a disallowed `half`.
+    /// Checks `ServiceName::halves()` directly so callers do not pull unused `*_SERVICE` tables into the binary.
     pub fn check_half(self, half: Half) -> Result<(), String> {
-        self.spec().check_half(half)
+        if self.halves().contains(&half) {
+            Ok(())
+        } else {
+            Err(crate::service_half_error(self.as_str(), half))
+        }
     }
 
     /// Static signal property names available on this service in `half`.

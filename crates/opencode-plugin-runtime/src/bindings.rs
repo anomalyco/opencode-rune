@@ -3,51 +3,22 @@
 //! `crates/opencode-plugin-runtime/src/generated/` is emitted directly from
 //! `crates/opencode-plugin-spec/contract.json` by `cargo run -p opencode-plugin-spec -- --write`.
 //! This module supplies the small, `App`-independent runtime primitives those bindings call:
-//! static-key method registration (zero dynamic `Key::intern`), half availability checks,
-//! checked enum/optional argument extractors preserving exact error messages, [`EncodeVal`] /
-//! [`EncodeData`] traits, type-tagged cached JS values ([`TypedVal`], [`TypedPin`], [`Encoded`]),
-//! and compile-time typed async Promise completion ([`TypedCompleter`]).
+//! half availability checks, checked enum/optional argument extractors preserving exact error
+//! messages, [`EncodeVal`] / [`EncodeData`] traits, type-tagged cached JS values ([`TypedVal`],
+//! [`TypedPin`], [`Encoded`]), and compile-time typed async Promise completion ([`TypedCompleter`]).
 
 #![forbid(unsafe_code)]
 
 use std::marker::PhantomData;
 
 use opencode_plugin_spec as spec;
-use rune_psychoscript::bridge::{DirectArgs, HostCtx, Key, Val};
+use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Completer, Data, JsError, JsResult, JsVal};
+use serde::de::DeserializeOwned;
 
-use crate::js::{JsArgs, arg_opt_str, arg_str, tracked_async_fn};
+use crate::js::{JsArgs, arg_opt_str, arg_str};
 
 pub use crate::generated::{records, services};
-
-// ---- Static-key method registration -----------------------------------------------------------
-
-/// Attaches synchronous host method `key` to JS object `obj` using a compile-time static [`Key`]
-/// (zero `Key::intern` locking or heap allocation).
-#[inline]
-pub fn method_key(
-    ctx: &mut HostCtx<'_>,
-    obj: Val,
-    key: Key,
-    f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> JsResult<Val> + 'static,
-) {
-    let func = ctx.new_local_fn(key.as_str(), move |ctx, args| f(ctx, args).map_err(|e| e.to_val(ctx)));
-    ctx.obj_set(obj, key, func);
-}
-
-/// Attaches an async Promise-returning host method `key` to JS object `obj` using a compile-time
-/// static [`Key`], wrapped in the VM's in-flight Promise tracker when installed.
-#[inline]
-pub fn async_method_key(
-    ctx: &mut HostCtx<'_>,
-    obj: Val,
-    key: Key,
-    f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>, Completer) -> JsResult<()> + 'static,
-) -> JsResult<()> {
-    let func = tracked_async_fn(ctx, key.as_str(), f)?;
-    ctx.obj_set(obj, key, func);
-    Ok(())
-}
 
 // ---- Half availability checks -----------------------------------------------------------------
 
@@ -85,6 +56,24 @@ pub fn check_method_half(
 pub fn arg_opt_val(args: impl JsArgs, index: usize) -> Option<Val> {
     let v = args.arg(index);
     (!v.is_nullish()).then_some(v)
+}
+
+/// Reads an optional contract record at `index`, returning `None` for `null`, `undefined`, or
+/// omitted arguments (distinguishing absent/null from `{}` while preserving `"{label}: {err}"`).
+pub fn arg_opt_record<T: DeserializeOwned>(
+    ctx: &HostCtx<'_>,
+    args: impl JsArgs,
+    index: usize,
+    label: &str,
+) -> JsResult<Option<T>> {
+    let v = args.arg(index);
+    if v.is_nullish() {
+        return Ok(None);
+    }
+    Data::from_val(ctx, v)
+        .decode()
+        .map(Some)
+        .map_err(|e| JsError::runtime(format!("{label}: {e}")))
 }
 
 /// Reads a required contract string enum at `index`, preserving `"unknown {name} {raw:?}"`.

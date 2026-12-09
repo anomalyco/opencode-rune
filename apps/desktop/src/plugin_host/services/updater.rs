@@ -24,7 +24,7 @@ impl binding::Service for UpdaterHost {
         done: TypedCompleter<spec::UpdaterState>,
     ) -> JsResult<()> {
         with_app("Updater.CheckAsync", |app| {
-            crate::updater::check_async(app, done.into_raw());
+            crate::updater::check_async(app, done);
             Ok(())
         })
     }
@@ -35,7 +35,7 @@ impl binding::Service for UpdaterHost {
         done: TypedCompleter<Option<String>>,
     ) -> JsResult<()> {
         with_app("Updater.InstallAsync", |app| {
-            crate::updater::install_async(app, done.into_raw());
+            crate::updater::install_async(app, done);
             Ok(())
         })
     }

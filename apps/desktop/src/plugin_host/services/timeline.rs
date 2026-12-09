@@ -160,7 +160,6 @@ pub struct TimelineNavSlot {
 /// Kernel-registered slot owning plugin timeline scroll paging and pulse highlight state.
 pub(crate) static TIMELINE_NAV: Slot<TimelineNavSlot> = Slot::new();
 
-/// Builds the `Timeline` JS service object.
 struct TimelineHost {
     plugin: Rc<str>,
 }
@@ -197,9 +196,9 @@ impl binding::Service for TimelineHost {
         _ctx: &mut HostCtx<'_>,
         session_id: String,
         message_id: String,
-        opts: spec::TimelineScrollOptions,
+        opts: Option<spec::TimelineScrollOptions>,
     ) -> JsResult<bool> {
-        let highlight = opts.highlight.unwrap_or(false);
+        let highlight = opts.and_then(|o| o.highlight).unwrap_or(false);
         if message_id.is_empty() {
             return Ok(false);
         }
@@ -226,6 +225,7 @@ impl binding::Service for TimelineHost {
     }
 }
 
+/// Builds the `Timeline` JS service object.
 pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     binding::register(
         ctx,

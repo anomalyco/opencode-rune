@@ -29,6 +29,7 @@ pub mod store;
 pub(crate) mod tabs;
 pub mod timeline;
 pub(crate) mod ui;
+mod ui_bindings;
 mod updater;
 pub mod video;
 mod watch;
