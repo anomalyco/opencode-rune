@@ -1,51 +1,70 @@
 //! A tab keeps one frame handle for its lifetime. The socket reader and the retained Rune
 //! element share it, including when a reconnect paints before the UI has read the tab list.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rune::{El, NativeSurface, SurfaceFit, Waker};
 
-pub use rune::NativeSurface as TabSurface;
-
-/// Tracks the last CPU `ByteFrame` `(frame_id, vec_capacity)` pushed into a `TabSurface` by
-/// software-paint fallback (`push_bgra` / `preview`) so `BrowserHost::estimated_bytes` accounts
-/// for retained CPU frame buffers accurately while reporting `0` for GPU-backed surfaces
-/// (`SharedTexture`, `PixelBuffer`, `Dmabuf`) and cleared surfaces.
-static CPU_FRAMES: OnceLock<Mutex<HashMap<usize, (u64, usize)>>> = OnceLock::new();
-
-fn record_cpu_frame(surface: &TabSurface, frame_id: u64, capacity: usize) {
-    let mut map = CPU_FRAMES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    map.insert(surface.key(), (frame_id, capacity));
+/// Per-tab surface handle wrapping [`rune::NativeSurface`] with lock-free tracking of the last
+/// software-fallback CPU `ByteFrame` `(frame_id, vec_capacity)`.
+///
+/// Storing the pair per surface instance eliminates any process-global map, avoids pointer ABA
+/// reuse, drops automatically on tab close, and incurs zero locks on the paint path.
+#[derive(Clone, Default)]
+pub struct TabSurface {
+    surface: NativeSurface,
+    cpu_frame: Arc<(AtomicU64, AtomicUsize)>,
 }
 
-pub(crate) fn cpu_frame_bytes(surface: &TabSurface) -> usize {
-    let Some(lock) = CPU_FRAMES.get() else {
-        return 0;
-    };
-    let latest_id = surface.latest().map(|f| f.id);
-    let mut map = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = surface.key();
-    match (latest_id, map.get(&key).copied()) {
-        (Some(cur_id), Some((rec_id, cap))) if cur_id == rec_id => cap,
-        (_, Some(_)) => {
-            map.remove(&key);
+impl TabSurface {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_cpu_frame(&self, frame_id: u64, capacity: usize) {
+        self.cpu_frame.1.store(capacity, Ordering::Relaxed);
+        self.cpu_frame.0.store(frame_id, Ordering::Release);
+    }
+
+    /// Retained CPU `ByteFrame` heap capacity when the surface's current latest frame is the
+    /// recorded software-fallback frame; returns `0` for GPU-backed surfaces (`SharedTexture`,
+    /// `IOSurface`, `dmabuf`) and cleared surfaces.
+    pub(crate) fn cpu_frame_bytes(&self) -> usize {
+        let Some(latest) = self.surface.latest() else {
+            return 0;
+        };
+        let rec_id = self.cpu_frame.0.load(Ordering::Acquire);
+        if rec_id != 0 && rec_id == latest.id {
+            self.cpu_frame.1.load(Ordering::Relaxed)
+        } else {
             0
         }
-        (_, None) => 0,
+    }
+}
+
+impl Deref for TabSurface {
+    type Target = NativeSurface;
+
+    fn deref(&self) -> &Self::Target {
+        &self.surface
+    }
+}
+
+impl fmt::Debug for TabSurface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.surface.fmt(f)
     }
 }
 
 pub(crate) fn preview() -> TabSurface {
-    let surface = NativeSurface::new();
+    let surface = TabSurface::new();
     let frame = rune::native_surface::synthetic(640, 360, 0);
     let cap = frame.planes[0].capacity().saturating_add(frame.planes[1].capacity());
-    if surface.push_bytes(frame, 1).is_ok() {
-        record_cpu_frame(&surface, 1, cap);
-    }
+    surface.record_cpu_frame(1, cap);
+    surface.push_bytes(frame, 1).ok();
     surface
 }
 
@@ -62,7 +81,6 @@ pub(crate) fn push_bgra(surface: &TabSurface, width: u32, height: u32, bgra: Vec
     use rune::native_surface::{ByteFrame, ColorInfo, Format};
     let cap = bgra.capacity();
     let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [bgra, Vec::new()] };
-    if surface.push_bytes(frame, frame_id).is_ok() {
-        record_cpu_frame(surface, frame_id, cap);
-    }
+    surface.record_cpu_frame(frame_id, cap);
+    surface.push_bytes(frame, frame_id).ok();
 }

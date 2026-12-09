@@ -186,13 +186,13 @@ pub fn build_agent(config: ureq_web::Config) -> ureq_web::Agent {
     config.into()
 }
 
-/// ureq's shared-TLS sentinel configuration recognized by [`build_agent`] and [`connector_for`].
+/// Private ureq shared-TLS sentinel configuration recognized by [`build_agent`] and
+/// [`connector_for`].
 ///
-/// Carries an empty `Arc` pointer sentinel (`SHARED_MARKER`, 0 bytes of retained DER) instead of
-/// keeping a duplicate raw `Vec<Certificate>` alongside [`rustls_client_config`]. Fail-closed if
-/// passed to an unshared `ureq::unversioned::transport::DefaultConnector`.
+/// Kept private so external callers cannot pass the zero-cert sentinel (`SHARED_MARKER`) to an
+/// unshared `ureq::unversioned::transport::DefaultConnector`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn tls_config() -> ureq::tls::TlsConfig {
+fn tls_config() -> ureq::tls::TlsConfig {
     static TLS_CONFIG: OnceLock<ureq::tls::TlsConfig> = OnceLock::new();
     TLS_CONFIG
         .get_or_init(|| ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::Specific(shared_marker())).build())
@@ -223,19 +223,24 @@ fn shared_marker() -> Arc<Vec<ureq::tls::Certificate<'static>>> {
 static SHARED_RUSTLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
 /// Loads the OS trust store and parses all roots once on a default-stack helper thread (falling
-/// back inline only if thread spawn fails) so small-stack workers (e.g. `256 KiB`
-/// `browser-rpc-attach`) never execute OS CryptoAPI / Security.framework or X.509 parsing on
-/// their own stack. Temporary OS DER buffers are dropped immediately after building the store.
+/// back inline only if spawning the helper thread fails; panics inside initialization propagate
+/// instead of re-running inline) so smaller-stack worker threads never execute OS CryptoAPI /
+/// Security.framework or X.509 parsing on their own stack. Temporary OS DER buffers are dropped
+/// immediately after building the store.
 #[cfg(not(target_arch = "wasm32"))]
 fn shared_rustls_config() -> Arc<rustls::ClientConfig> {
     SHARED_RUSTLS
         .get_or_init(|| {
-            std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("net-trust-init".into())
                 .spawn(build_rustls_client_config)
-                .ok()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_else(build_rustls_client_config)
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(cfg) => cfg,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                },
+                Err(_) => build_rustls_client_config(),
+            }
         })
         .clone()
 }
@@ -249,7 +254,16 @@ fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
     let count = system.len();
     store.add_parsable_certificates(system);
     eprintln!("net-trust: read {count} roots from the system store in {} us", started.elapsed().as_micros());
-    Arc::new(rustls::ClientConfig::builder().with_root_certificates(store).with_no_client_auth())
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocol versions")
+            .with_root_certificates(store)
+            .with_no_client_auth(),
+    )
 }
 
 // Enumerates all 6 `ureq::tls::TlsConfig` fields in `ureq 3.5.0` (`provider`, `client_cert`,

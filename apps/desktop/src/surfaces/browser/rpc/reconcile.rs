@@ -2,7 +2,9 @@
 //! (`packages/app/src/runtime/plugin/host-apis.tsx` `sessions`,
 //! `packages/gui-plugins/src/browser/model.ts` `session.presence`).
 //!
-//! Keeps attachments alive for every open session tab, active route, and active or browser-owning subagent across
+//! Keeps attachments alive for every active route, browser-owning tab, and active/busy session across
+//! active and parked servers, while idle text-only offscreen tabs are pruned after 5 min (`idle_prune`)
+//! and lazily re-attached on focus or background resume; binds each attachment across
 //! both the checked-out server and every parked server in the window, binding each attachment to
 //! its own [`Server`] handle (never substituting `active_server`'s handle for a parked server).
 

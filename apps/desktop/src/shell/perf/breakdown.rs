@@ -15,7 +15,7 @@
 //! - **Frozen captures:** `app.*` and `native.*` entries are sampled live at export time even when
 //!   exporting a frozen capture, whereas `rune.*` procwatch gauges retain their freeze-time values.
 //! - **Scope mix:** `app.media.*`, `app.session_view.tls`, `app.session_view.timeline_tls`, `app.storage.cache`,
-//!   `native.storage.sqlite`, `app.plugins.vm_app`, `app.model.interners`, and `PickerReads`'s
+//!   `native.storage.sqlite`, `app.plugins.vm_app`, `app.model.interners`, `app.model.user_files`, and `PickerReads`'s
 //!   `GLOBAL_INTERN` pool are process-wide (or UI-thread-wide); `app.terminal` combines window-owned
 //!   terminal workspaces with process-wide `persist::CACHE` and UI-thread-wide `GRID_ROWS`; the
 //!   remaining `app.*` keys reflect the exporting window (including its active and parked server

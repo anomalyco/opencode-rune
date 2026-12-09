@@ -5,8 +5,10 @@ use std::mem::size_of;
 use serde_json::Value;
 
 use crate::extensions::PopupState;
-use crate::frame::cpu_frame_bytes;
-use crate::protocol::{DownloadFile, EngineMsg, PageContextMenu, PickedElement};
+use crate::protocol::{
+    DownloadFile, EngineMsg, ExtensionActionSnapshot, PageContextMenu, PickedElement,
+    RemoteProxyConfig, TabSnapshot,
+};
 
 use super::{BrowserHost, BrowserTab, CdpEvent};
 
@@ -55,11 +57,73 @@ fn download_bytes(f: &DownloadFile) -> usize {
         .saturating_add(opt_str_cap(&f.source_url))
 }
 
+fn tab_snapshot_bytes(t: &TabSnapshot) -> usize {
+    t.url
+        .capacity()
+        .saturating_add(t.title.capacity())
+        .saturating_add(opt_str_cap(&t.load_error))
+        .saturating_add(opt_str_cap(&t.favicon))
+}
+
+fn extension_action_bytes(a: &ExtensionActionSnapshot) -> usize {
+    a.ext_id
+        .capacity()
+        .saturating_add(a.name.capacity())
+        .saturating_add(a.version.capacity())
+        .saturating_add(a.title.capacity())
+        .saturating_add(opt_str_cap(&a.popup))
+        .saturating_add(opt_str_cap(&a.options))
+        .saturating_add(opt_str_cap(&a.icon))
+        .saturating_add(a.badge_text.capacity())
+        .saturating_add(opt_str_cap(&a.badge_color))
+        .saturating_add(opt_str_cap(&a.badge_text_color))
+}
+
+fn engine_msg_heap_bytes(msg: &EngineMsg) -> usize {
+    match msg {
+        EngineMsg::CopiedImage { png_b64, .. } => png_b64.capacity(),
+        EngineMsg::CopiedText { text, .. } => text.capacity(),
+        EngineMsg::CpuFrame { bgra_b64, .. } => bgra_b64.capacity(),
+        EngineMsg::CdpResponse { result, .. } => json_bytes(result),
+        EngineMsg::CdpEvent { method, params, session_id, .. } => method
+            .capacity()
+            .saturating_add(opt_str_cap(session_id))
+            .saturating_add(json_bytes(params)),
+        EngineMsg::PageDiagnostic { level, event, fields, .. } => level
+            .capacity()
+            .saturating_add(event.capacity())
+            .saturating_add(json_bytes(fields)),
+        EngineMsg::TabList { tabs } => tabs
+            .capacity()
+            .saturating_mul(size_of::<TabSnapshot>())
+            .saturating_add(tabs.iter().fold(0usize, |a, t| a.saturating_add(tab_snapshot_bytes(t)))),
+        EngineMsg::TabUpdate { tab } => tab_snapshot_bytes(tab),
+        EngineMsg::Download { file, .. } => download_bytes(file),
+        EngineMsg::ExtensionsState { extensions, .. } => extensions
+            .capacity()
+            .saturating_mul(size_of::<ExtensionActionSnapshot>())
+            .saturating_add(extensions.iter().fold(0usize, |a, e| a.saturating_add(extension_action_bytes(e)))),
+        EngineMsg::ExtensionAction { action } => extension_action_bytes(action),
+        EngineMsg::PreviewFetch { path, method, range, .. } => {
+            path.capacity().saturating_add(method.capacity()).saturating_add(opt_str_cap(range))
+        }
+        EngineMsg::Refused { reason, .. } | EngineMsg::CopyImageFailed { reason, .. } => reason.capacity(),
+        EngineMsg::PopupOpen { url, .. }
+        | EngineMsg::PopupBlocked { url, .. }
+        | EngineMsg::AppLinkBlocked { url, .. } => url.capacity(),
+        EngineMsg::SharedFrame { texture, release_fence, .. } => {
+            texture.capacity().saturating_add(release_fence.capacity())
+        }
+        _ => 0,
+    }
+}
+
 impl BrowserHost {
-    /// Approximate heap bytes retained by [`BrowserHost`] (open/hibernated tab metadata,
-    /// software-fallback CPU `ByteFrame`s, favicon caches, queued CDP/IPC payloads, and
-    /// extension/site state). Excludes GPU-backed shared textures (`SharedTexture`, `IOSurface`,
-    /// `dmabuf`) which live outside Rust `GlobalAlloc`.
+    /// Approximate heap bytes retained by [`BrowserHost`]: open/hibernated tab metadata,
+    /// software-fallback CPU `ByteFrame`s, favicon caches, queued CDP/IPC payloads (`held`),
+    /// site permissions & zoom tables, remote proxy configs, and extension action snapshots.
+    /// Excludes GPU-backed shared textures (`SharedTexture`, `IOSurface`, `dmabuf`) which live
+    /// outside Rust `GlobalAlloc`.
     pub fn estimated_bytes(&self) -> usize {
         let mut total = self
             .tabs
@@ -67,7 +131,9 @@ impl BrowserHost {
             .saturating_mul(size_of::<BrowserTab>())
             .saturating_add(self.visible_tabs.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.unthrottled_tabs.capacity().saturating_mul(size_of::<u64>() + 1))
-            .saturating_add(self.retained_hidden.capacity().saturating_mul(size_of::<u64>()));
+            .saturating_add(self.retained_hidden.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.site_permissions.estimated_bytes())
+            .saturating_add(self.site_zoom.estimated_bytes());
 
         for t in &self.tabs {
             total = total
@@ -81,14 +147,54 @@ impl BrowserHost {
                 .saturating_add(t.files.iter().fold(0usize, |a, f| a.saturating_add(download_bytes(f))))
                 .saturating_add(t.file_roots.capacity().saturating_mul(size_of::<String>()))
                 .saturating_add(t.file_roots.iter().fold(0usize, |a, s| a.saturating_add(s.capacity())))
-                .saturating_add(cpu_frame_bytes(&t.surface));
+                .saturating_add(t.surface.cpu_frame_bytes());
         }
+
+        total = total
+            .saturating_add(
+                self.extensions
+                    .actions
+                    .capacity()
+                    .saturating_mul(size_of::<ExtensionActionSnapshot>()),
+            )
+            .saturating_add(
+                self.extensions
+                    .actions
+                    .iter()
+                    .fold(0usize, |a, act| a.saturating_add(extension_action_bytes(act))),
+            )
+            .saturating_add(
+                self.extensions
+                    .launched_ext_ids
+                    .capacity()
+                    .saturating_mul(size_of::<String>() + 1),
+            )
+            .saturating_add(
+                self.extensions
+                    .launched_ext_ids
+                    .iter()
+                    .fold(0usize, |a, id| a.saturating_add(id.capacity())),
+            );
 
         if let PopupState::Open { ext_id, url, surface, .. } = &self.extensions.popup {
             total = total
                 .saturating_add(ext_id.capacity())
                 .saturating_add(url.capacity())
-                .saturating_add(cpu_frame_bytes(surface));
+                .saturating_add(surface.cpu_frame_bytes());
+        }
+
+        total = total.saturating_add(
+            self.remote_proxies
+                .capacity()
+                .saturating_mul(size_of::<String>() + size_of::<RemoteProxyConfig>() + 1),
+        );
+        for (k, cfg) in &self.remote_proxies {
+            total = total
+                .saturating_add(k.capacity())
+                .saturating_add(cfg.host.capacity())
+                .saturating_add(opt_str_cap(&cfg.username))
+                .saturating_add(opt_str_cap(&cfg.password))
+                .saturating_add(opt_str_cap(&cfg.realm));
         }
 
         total = total.saturating_add(
@@ -148,6 +254,9 @@ impl BrowserHost {
         }
         if let Ok(held) = self.held.try_borrow() {
             total = total.saturating_add(held.capacity().saturating_mul(size_of::<EngineMsg>()));
+            for msg in held.iter() {
+                total = total.saturating_add(engine_msg_heap_bytes(msg));
+            }
         }
         total
     }
