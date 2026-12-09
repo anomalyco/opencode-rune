@@ -7,6 +7,22 @@ use std::ptr::NonNull;
 
 use super::{OwnedRaw, OwnedTerminal};
 use crate::ffi::{self, *};
+use crate::types::GridPoint;
+
+/// Converts the closed [`GridPoint`] enum into a tagged C `GhosttyPoint` so no invalid tag
+/// discriminant can cross into `libghostty-vt` (`ReleaseFast`).
+#[inline]
+fn grid_point_to_ffi(point: GridPoint) -> GhosttyPoint {
+    match point {
+        GridPoint::Viewport { col, row } => {
+            GhosttyPoint::new(GHOSTTY_POINT_TAG_VIEWPORT, col, u32::from(row))
+        }
+        GridPoint::Screen { col, row } => GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, col, row),
+        GridPoint::Active { col, row } => {
+            GhosttyPoint::new(GHOSTTY_POINT_TAG_ACTIVE, col, u32::from(row))
+        }
+    }
+}
 
 /// Owned byte allocation produced by a `libghostty-vt` `*_alloc` API using the default (`NULL`)
 /// allocator, released once on drop via `ghostty_free(NULL, ptr, len)`.
@@ -149,15 +165,17 @@ impl<'term> OwnedFormatter<'term> {
 }
 
 impl OwnedTerminal {
-    fn grid_ref_raw(&self, point: GhosttyPoint) -> Option<GhosttyGridRef> {
+    fn grid_ref_raw(&self, point: GridPoint) -> Option<GhosttyGridRef> {
+        let raw_point = grid_point_to_ffi(point);
         let mut gref = GhosttyGridRef::default();
-        // SAFETY: `self` is live and `gref` has `size` initialized via `Default`.
+        // SAFETY: `self` is live, `raw_point` is mapped from the closed `GridPoint` enum, and
+        // `gref` has `size` initialized via `Default`.
         #[allow(unsafe_code)]
-        let rc = unsafe { ffi::ghostty_terminal_grid_ref(self.as_ptr(), point, &mut gref) };
+        let rc = unsafe { ffi::ghostty_terminal_grid_ref(self.as_ptr(), raw_point, &mut gref) };
         (rc == GHOSTTY_SUCCESS).then_some(gref)
     }
 
-    pub(crate) fn grid_ref(&self, point: GhosttyPoint) -> Option<GridRef<'_>> {
+    pub(crate) fn grid_ref(&self, point: GridPoint) -> Option<GridRef<'_>> {
         self.grid_ref_raw(point)
             .map(|raw| GridRef { term: self, raw })
     }
@@ -182,8 +200,8 @@ impl OwnedTerminal {
 
     pub(crate) fn selection_from_points(
         &self,
-        start: GhosttyPoint,
-        end: GhosttyPoint,
+        start: GridPoint,
+        end: GridPoint,
         rectangle: bool,
     ) -> Option<SelectionRef<'_>> {
         let start = self.grid_ref_raw(start)?;
@@ -230,24 +248,36 @@ impl OwnedTerminal {
         }
     }
 
-    pub(crate) fn select_word(&mut self, point: GhosttyPoint, boundaries: &[u32]) -> bool {
+    pub(crate) fn select_word(&mut self, point: GridPoint, boundaries: &[char]) -> bool {
         let Some(grid_ref) = self.grid_ref_raw(point) else {
             return false;
+        };
+        let mut stack = [0u32; 32];
+        let heap;
+        let codepoints: &[u32] = if boundaries.len() <= stack.len() {
+            for (dst, &ch) in stack.iter_mut().zip(boundaries) {
+                *dst = u32::from(ch);
+            }
+            &stack[..boundaries.len()]
+        } else {
+            heap = boundaries.iter().copied().map(u32::from).collect::<Vec<u32>>();
+            &heap
         };
         let opts = GhosttyTerminalSelectWordOptions {
             size: std::mem::size_of::<GhosttyTerminalSelectWordOptions>(),
             grid_ref,
-            boundary_codepoints: if boundaries.is_empty() {
+            boundary_codepoints: if codepoints.is_empty() {
                 std::ptr::null()
             } else {
-                boundaries.as_ptr()
+                codepoints.as_ptr()
             },
-            boundary_codepoints_len: boundaries.len(),
+            boundary_codepoints_len: codepoints.len(),
         };
         let mut sel = GhosttySelection::default();
         // SAFETY: `self` is live, `opts.grid_ref` was just obtained from `self` with no
-        // intervening mutation, `boundaries` is valid for its length, and `opts`/`sel` are sized;
-        // on success `sel` is immediately copied into tracked state.
+        // intervening mutation, `codepoints` holds only valid Unicode scalars converted from
+        // `&[char]` (guaranteed within Zig `u21` range) and stays live across the call, and
+        // `opts`/`sel` are sized; on success `sel` is immediately copied into tracked state.
         #[allow(unsafe_code)]
         unsafe {
             if ffi::ghostty_terminal_select_word(self.as_ptr(), &opts, &mut sel) == GHOSTTY_SUCCESS
@@ -264,7 +294,7 @@ impl OwnedTerminal {
         }
     }
 
-    pub(crate) fn select_line(&mut self, point: GhosttyPoint) -> bool {
+    pub(crate) fn select_line(&mut self, point: GridPoint) -> bool {
         let Some(grid_ref) = self.grid_ref_raw(point) else {
             return false;
         };
@@ -297,8 +327,8 @@ impl OwnedTerminal {
 
     pub(crate) fn select_range(
         &mut self,
-        start: GhosttyPoint,
-        end: GhosttyPoint,
+        start: GridPoint,
+        end: GridPoint,
         rectangle: bool,
     ) -> bool {
         let (Some(start), Some(end)) = (self.grid_ref_raw(start), self.grid_ref_raw(end)) else {

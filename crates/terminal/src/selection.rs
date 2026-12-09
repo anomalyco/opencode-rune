@@ -26,18 +26,16 @@ impl VtCore {
                 }
             }
             SelectionOp::Word(pt) => {
-                const WORD_BOUNDARIES: &[u32] = &[
-                    ' ' as u32, '\t' as u32, '\'' as u32, '"' as u32, ';' as u32, ':' as u32,
-                    ',' as u32, '(' as u32, ')' as u32, '[' as u32, ']' as u32, '{' as u32,
-                    '}' as u32, '<' as u32, '>' as u32, '|' as u32, '&' as u32, '!' as u32,
-                    '?' as u32, '`' as u32, '$' as u32,
+                const WORD_BOUNDARIES: &[char] = &[
+                    ' ', '\t', '\'', '"', ';', ':', ',', '(', ')', '[', ']', '{', '}', '<', '>',
+                    '|', '&', '!', '?', '`', '$',
                 ];
-                if self.term.select_word(pt.to_ffi(), WORD_BOUNDARIES) {
+                if self.term.select_word(pt, WORD_BOUNDARIES) {
                     self.has_selection = true;
                 }
             }
             SelectionOp::Line(pt) => {
-                if self.term.select_line(pt.to_ffi()) {
+                if self.term.select_line(pt) {
                     self.has_selection = true;
                 }
             }
@@ -46,10 +44,7 @@ impl VtCore {
                 end,
                 rectangular,
             } => {
-                if self
-                    .term
-                    .select_range(start.to_ffi(), end.to_ffi(), rectangular)
-                {
+                if self.term.select_range(start, end, rectangular) {
                     self.has_selection = true;
                 }
             }
@@ -118,7 +113,7 @@ impl VtCore {
     }
 
     fn screen_point(&self, p: GridPoint) -> Option<(u16, u32)> {
-        let coord = self.term.grid_ref(p.to_ffi())?.point(PointCoordSpace::Screen)?;
+        let coord = self.term.grid_ref(p)?.point(PointCoordSpace::Screen)?;
         Some((coord.x, coord.y))
     }
 

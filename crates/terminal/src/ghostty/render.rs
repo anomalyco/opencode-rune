@@ -6,7 +6,6 @@
 
 use std::ffi::c_int;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
 
 use super::{OwnedRaw, OwnedTerminal};
 use crate::ffi::{self, *};
@@ -148,24 +147,22 @@ impl RenderFrame<'_> {
 
     /// Populates the reusable row iterator and borrows `self` exclusively until dropped.
     pub(crate) fn rows_iter(&mut self) -> RowCursor<'_> {
-        let mut iter_ptr = self.scratch.row_iter.as_ptr();
-        // SAFETY: `self.scratch.state` and `iter_ptr` are live handles; `&mut self` forbids
-        // updating or cleaning `state` while the returned `RowCursor` lives.
+        let orig_iter = self.scratch.row_iter.as_ptr();
+        let mut iter_ptr = orig_iter;
+        // SAFETY: `self.scratch.state` and `iter_ptr` are live pre-allocated handles (Ghostty
+        // populates a non-null iterator in place without reassigning the slot); `&mut self`
+        // forbids updating or cleaning `state` while the returned `RowCursor` lives.
         #[allow(unsafe_code)]
         let rc = unsafe {
-            let rc = ffi::ghostty_render_state_get(
+            ffi::ghostty_render_state_get(
                 self.scratch.state.as_ptr(),
                 GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
                 (&mut iter_ptr as *mut GhosttyRenderStateRowIterator).cast(),
-            );
-            if let Some(nn) = NonNull::new(iter_ptr) {
-                self.scratch.row_iter.set_ptr(nn);
-            }
-            rc
+            )
         };
         RowCursor {
             scratch: self.scratch,
-            ready: rc == GHOSTTY_SUCCESS,
+            ready: rc == GHOSTTY_SUCCESS && iter_ptr == orig_iter,
         }
     }
 
@@ -254,10 +251,11 @@ impl RowView<'_> {
             end_x: 0,
         };
         let iter = self.scratch.row_iter.as_ptr();
-        let mut cells_ptr = self.scratch.row_cells.as_ptr();
+        let orig_cells = self.scratch.row_cells.as_ptr();
+        let mut cells_ptr = orig_cells;
         // SAFETY: `RowView` guarantees `iter` is positioned on a live row of the active render
-        // state, `cells_ptr` is a live pre-allocated handle, `sel_raw.size` is initialized, and
-        // each out-pointer matches its key's C type.
+        // state, `cells_ptr` is a live pre-allocated handle populated in place by Ghostty,
+        // `sel_raw.size` is initialized, and each out-pointer matches its key's C type.
         #[allow(unsafe_code)]
         let (cells_rc, has_sel) = unsafe {
             if ffi::ghostty_render_state_row_get(
@@ -282,9 +280,6 @@ impl RowView<'_> {
                 GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION,
                 (&mut sel_raw as *mut RowSelectionRaw).cast(),
             ) == GHOSTTY_SUCCESS;
-            if let Some(nn) = NonNull::new(cells_ptr) {
-                self.scratch.row_cells.set_ptr(nn);
-            }
             (cells_rc, has_sel)
         };
         (
@@ -294,7 +289,7 @@ impl RowView<'_> {
             },
             CellCursor {
                 cells: &mut self.scratch.row_cells,
-                ready: cells_rc == GHOSTTY_SUCCESS,
+                ready: cells_rc == GHOSTTY_SUCCESS && cells_ptr == orig_cells,
             },
         )
     }

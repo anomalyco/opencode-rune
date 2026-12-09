@@ -8,15 +8,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::compress::StepOutcome;
-use crate::ffi::{
-    GHOSTTY_MODE_COLOR_SCHEME_REPORT, GHOSTTY_POINT_TAG_VIEWPORT, GhosttyMode, GhosttyPoint,
-    GhosttySizeReportSize, GhosttyTerminalScrollViewport,
-};
+use crate::ffi::{GHOSTTY_MODE_COLOR_SCHEME_REPORT, GhosttyMode, GhosttySizeReportSize};
 use crate::ghostty::encode::{KeyEncoder, MouseEncoder};
 use crate::ghostty::render::RenderScratch;
 use crate::ghostty::{self, CallbackState, OwnedTerminal, TerminalString};
 use crate::theme::TerminalTheme;
-use crate::types::{ScrollOp, TerminalRow, VtEvent};
+use crate::types::{GridPoint, ScrollOp, TerminalRow, VtEvent};
 
 /// Standard `libghostty-vt` page size (`Page.layout(std_capacity).total_size` = 392 KiB).
 const GHOSTTY_STD_PAGE_BYTES: usize = 392 * 1024;
@@ -278,19 +275,13 @@ impl VtCore {
     }
 
     pub fn scroll(&mut self, op: ScrollOp) {
-        let sv = match op {
-            ScrollOp::Top => GhosttyTerminalScrollViewport::top(),
-            ScrollOp::Bottom => GhosttyTerminalScrollViewport::bottom(),
-            ScrollOp::Delta(delta) => GhosttyTerminalScrollViewport::delta(delta),
-            ScrollOp::Row(row) => GhosttyTerminalScrollViewport::row(row),
-            ScrollOp::Prompt(delta) => GhosttyTerminalScrollViewport::delta_prompt(delta),
-        };
-        self.term.scroll_viewport(sv);
+        self.term.scroll_viewport(op);
     }
 
     pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<String> {
-        let pt = GhosttyPoint::new(GHOSTTY_POINT_TAG_VIEWPORT, col, u32::from(row));
-        self.term.grid_ref(pt)?.hyperlink_uri()
+        self.term
+            .grid_ref(GridPoint::Viewport { col, row })?
+            .hyperlink_uri()
     }
 
     pub fn mode_enabled(&self, mode: GhosttyMode) -> bool {

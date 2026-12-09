@@ -86,10 +86,10 @@ impl SearchState {
     ) -> SearchEffect<'a> {
         let prev = std::mem::replace(self, Self::Uninit);
         let (next, effect) = match (prev, event) {
-            (Self::Uninit, SearchEvent::Clear) => (Self::Uninit, SearchEffect::None),
-            (Self::Idle(h) | Self::Active(h), SearchEvent::Clear) => {
-                (Self::Idle(h), SearchEffect::ClearNeedle)
+            (state @ (Self::Uninit | Self::Idle(_)), SearchEvent::Clear) => {
+                (state, SearchEffect::None)
             }
+            (Self::Active(h), SearchEvent::Clear) => (Self::Idle(h), SearchEffect::ClearNeedle),
             (Self::Uninit, SearchEvent::SetNeedle(needle)) => match new_handle {
                 Some(h) => (Self::Active(h), SearchEffect::ApplyNeedle(needle)),
                 None => (Self::Uninit, SearchEffect::None),

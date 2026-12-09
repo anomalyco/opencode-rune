@@ -22,6 +22,7 @@ use self::callbacks::{
 use self::search::SearchState;
 use crate::compress::StepOutcome;
 use crate::ffi::{self, *};
+use crate::types::ScrollOp;
 
 pub(crate) use self::callbacks::CallbackState;
 pub(crate) use self::refs::{PointCoordSpace, SelectionFormat, SelectionRef, TerminalFormat};
@@ -73,16 +74,6 @@ impl OwnedRaw {
     #[inline]
     pub(super) fn as_ptr(&self) -> *mut c_void {
         self.ptr.as_ptr()
-    }
-
-    /// Updates the stored pointer after an in-place C getter that accepts `*mut Handle`.
-    ///
-    /// # Safety
-    /// `ptr` must be a live handle uniquely owned by `self` and valid to pass to `self.free`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(super) unsafe fn set_ptr(&mut self, ptr: NonNull<c_void>) {
-        self.ptr = ptr;
     }
 }
 
@@ -332,11 +323,12 @@ impl OwnedTerminal {
     }
 
     pub(crate) fn resize(&mut self, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) {
-        // SAFETY: `self.raw` is live, `&mut self` serializes access and guarantees no Rust
-        // reference to `self.cb` is live during synchronous callbacks.
+        let (cols, rows, cw, ch) = (cols.max(1), rows.max(1), cell_w_px.max(1), cell_h_px.max(1));
+        // SAFETY: `self.raw` is live, dimensions are clamped `>= 1`, and `&mut self` serializes
+        // access so no Rust reference to `self.cb` is live during synchronous callbacks.
         #[allow(unsafe_code)]
         unsafe {
-            let _ = ffi::ghostty_terminal_resize(self.raw.as_ptr(), cols, rows, cell_w_px, cell_h_px);
+            let _ = ffi::ghostty_terminal_resize(self.raw.as_ptr(), cols, rows, cw, ch);
         }
     }
 
@@ -372,9 +364,16 @@ impl OwnedTerminal {
         }
     }
 
-    pub(crate) fn scroll_viewport(&mut self, sv: GhosttyTerminalScrollViewport) {
-        // SAFETY: `self.raw` is live, `&mut self` serializes mutation, and `sv` was built with a
-        // matching tag and zero-padded union payload.
+    pub(crate) fn scroll_viewport(&mut self, op: ScrollOp) {
+        let sv = match op {
+            ScrollOp::Top => GhosttyTerminalScrollViewport::top(),
+            ScrollOp::Bottom => GhosttyTerminalScrollViewport::bottom(),
+            ScrollOp::Delta(delta) => GhosttyTerminalScrollViewport::delta(delta),
+            ScrollOp::Row(row) => GhosttyTerminalScrollViewport::row(row),
+            ScrollOp::Prompt(delta) => GhosttyTerminalScrollViewport::delta_prompt(delta),
+        };
+        // SAFETY: `self.raw` is live, `&mut self` serializes mutation, and `sv` is constructed
+        // directly from the closed `ScrollOp` enum with a matching tag and zero-padded union.
         #[allow(unsafe_code)]
         unsafe {
             ffi::ghostty_terminal_scroll_viewport(self.raw.as_ptr(), sv);

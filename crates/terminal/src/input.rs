@@ -2,21 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::c_int;
-
 use crate::core::VtCore;
 use crate::ffi::{
-    GHOSTTY_KEY_ACTION_PRESS, GHOSTTY_KEY_ACTION_RELEASE, GHOSTTY_KEY_ACTION_REPEAT,
     GHOSTTY_MODE_BRACKETED_PASTE, GHOSTTY_MODS_ALT, GHOSTTY_MODS_CTRL, GHOSTTY_MODS_SHIFT,
-    GHOSTTY_MODS_SUPER, GHOSTTY_MOUSE_ACTION_MOTION, GHOSTTY_MOUSE_ACTION_PRESS,
-    GHOSTTY_MOUSE_ACTION_RELEASE, GHOSTTY_MOUSE_BUTTON_FIVE, GHOSTTY_MOUSE_BUTTON_FOUR,
-    GHOSTTY_MOUSE_BUTTON_LEFT, GHOSTTY_MOUSE_BUTTON_MIDDLE, GHOSTTY_MOUSE_BUTTON_RIGHT,
-    GHOSTTY_MOUSE_BUTTON_SEVEN, GHOSTTY_MOUSE_BUTTON_SIX, GHOSTTY_POINT_TAG_SCREEN, GhosttyKey,
-    GhosttyMods, GhosttyMouseEncoderSize, GhosttyMousePosition, GhosttyPoint,
+    GHOSTTY_MODS_SUPER, GhosttyKey, GhosttyMods,
 };
 use crate::ghostty::TerminalFormat;
 use crate::ghostty::encode::{self, KeyEncodeParams, MouseEncodeParams};
-use crate::types::{KeyAction, KeyInput, MouseBtn, MouseInput, MouseKind};
+use crate::types::{GridPoint, KeyAction, KeyInput, MouseBtn, MouseInput};
 
 impl VtCore {
     pub fn encode_key(&mut self, input: &KeyInput) -> Vec<u8> {
@@ -42,11 +35,6 @@ impl VtCore {
         if input.cmd {
             mods |= GHOSTTY_MODS_SUPER;
         }
-        let action: c_int = match input.action {
-            KeyAction::Release => GHOSTTY_KEY_ACTION_RELEASE,
-            KeyAction::Press => GHOSTTY_KEY_ACTION_PRESS,
-            KeyAction::Repeat => GHOSTTY_KEY_ACTION_REPEAT,
-        };
         let text = input.text.as_deref().unwrap_or("");
         // Mark Shift as consumed when it produces printable UTF-8 text (e.g. Shift+P -> "P",
         // Shift+1 -> "!", Shift+Space -> " ") so Kitty `disambiguate` mode emits the text
@@ -59,19 +47,18 @@ impl VtCore {
             } else {
                 0
             };
-        let unshifted = input.unshifted_codepoint.unwrap_or_else(|| {
-            text.chars()
-                .next()
-                .map_or(0, |c| c.to_ascii_lowercase() as u32)
-        });
+        let unshifted = match input.unshifted_codepoint {
+            Some(cp) => char::from_u32(cp),
+            None => text.chars().next().map(|c| c.to_ascii_lowercase()),
+        };
         self.key.encode(
             &self.term,
             KeyEncodeParams {
-                action,
+                action: input.action,
                 key: input.key,
                 mods,
                 consumed_mods,
-                utf8: text.as_bytes(),
+                utf8: text,
                 unshifted_codepoint: unshifted,
             },
         )
@@ -91,44 +78,20 @@ impl VtCore {
         if input.cmd {
             mods |= GHOSTTY_MODS_SUPER;
         }
-        let action = match input.kind {
-            MouseKind::Press => GHOSTTY_MOUSE_ACTION_PRESS,
-            MouseKind::Release => GHOSTTY_MOUSE_ACTION_RELEASE,
-            MouseKind::Move => GHOSTTY_MOUSE_ACTION_MOTION,
-        };
-        let button = match input.button {
-            MouseBtn::None => None,
-            MouseBtn::Left => Some(GHOSTTY_MOUSE_BUTTON_LEFT),
-            MouseBtn::Right => Some(GHOSTTY_MOUSE_BUTTON_RIGHT),
-            MouseBtn::Middle => Some(GHOSTTY_MOUSE_BUTTON_MIDDLE),
-            MouseBtn::WheelUp => Some(GHOSTTY_MOUSE_BUTTON_FOUR),
-            MouseBtn::WheelDown => Some(GHOSTTY_MOUSE_BUTTON_FIVE),
-            MouseBtn::WheelLeft => Some(GHOSTTY_MOUSE_BUTTON_SIX),
-            MouseBtn::WheelRight => Some(GHOSTTY_MOUSE_BUTTON_SEVEN),
-        };
+        let button = (input.button != MouseBtn::None).then_some(input.button);
         let cb_size = self.cb().size;
-        let size = GhosttyMouseEncoderSize {
-            size: std::mem::size_of::<GhosttyMouseEncoderSize>(),
-            screen_width: u32::from(cb_size.columns) * cb_size.cell_width.max(1),
-            screen_height: u32::from(cb_size.rows) * cb_size.cell_height.max(1),
-            cell_width: cb_size.cell_width.max(1),
-            cell_height: cb_size.cell_height.max(1),
-            padding_top: 0,
-            padding_bottom: 0,
-            padding_right: 0,
-            padding_left: 0,
-        };
         self.mouse.encode(
             &self.term,
             MouseEncodeParams {
-                size,
-                action,
+                columns: cb_size.columns,
+                rows: cb_size.rows,
+                cell_width: cb_size.cell_width,
+                cell_height: cb_size.cell_height,
+                action: input.kind,
                 button,
                 mods,
-                position: GhosttyMousePosition {
-                    x: input.x_px.max(0.0),
-                    y: input.y_px.max(0.0),
-                },
+                x_px: input.x_px,
+                y_px: input.y_px,
             },
         )
     }
@@ -168,12 +131,14 @@ impl VtCore {
             if sb.total > keep {
                 let start_row = sb.total.saturating_sub(keep) as u32;
                 let end_row = sb.total.saturating_sub(1) as u32;
-                let start = GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, 0, start_row);
-                let end = GhosttyPoint::new(
-                    GHOSTTY_POINT_TAG_SCREEN,
-                    cols.saturating_sub(1),
-                    end_row,
-                );
+                let start = GridPoint::Screen {
+                    col: 0,
+                    row: start_row,
+                };
+                let end = GridPoint::Screen {
+                    col: cols.saturating_sub(1),
+                    row: end_row,
+                };
                 if let Some(sel) = self.term.selection_from_points(start, end, false) {
                     let capped = sel.format_terminal(TerminalFormat::VtFull);
                     if !capped.is_empty() {

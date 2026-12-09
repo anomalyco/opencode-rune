@@ -246,20 +246,6 @@ pub enum GridPoint {
     Active { col: u16, row: u16 },
 }
 
-impl GridPoint {
-    pub(crate) fn to_ffi(self) -> GhosttyPoint {
-        match self {
-            Self::Viewport { col, row } => {
-                GhosttyPoint::new(GHOSTTY_POINT_TAG_VIEWPORT, col, u32::from(row))
-            }
-            Self::Screen { col, row } => GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, col, row),
-            Self::Active { col, row } => {
-                GhosttyPoint::new(GHOSTTY_POINT_TAG_ACTIVE, col, u32::from(row))
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionOp {
     Range {
