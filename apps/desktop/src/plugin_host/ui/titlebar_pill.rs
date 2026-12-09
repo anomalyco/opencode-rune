@@ -152,8 +152,9 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let tint = if p.dark { p.v2.icon_accent } else { p.bg_accent };
     let rest_fill = mix_srgb(tint, p.bg_deep, if p.dark { 0.20 } else { 0.10 });
     let hover_fill = mix_srgb(tint, p.bg_deep, if p.dark { 0.25 } else { 0.14 });
-    // `El::offset` is physical (not mirrored by `Flow::Rtl`), so flip the 4 pt slide with RTL.
+    // `El::offset` and `El::ride_trailing` are physical (not mirrored by `Flow::Rtl`).
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let ride_trailing = !vertical && !rtl;
     let closed_x = if vertical == rtl { 4.0 } else { -4.0 };
     let key = pill.key;
     // Read untracked so unrelated `app.plugins` mutations never subscribe the enclosing titlebar
@@ -192,7 +193,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let trim = if vertical { 7.0 } else { 3.0 };
     let glyph_w = if busy { 12.0 } else { 14.0 };
     let pad = (side - glyph_w) / 2.0;
-    let cell = row().w(side - trim).h(side).center_y();
+    let cell = row().key("glyph").w(side - trim).h(side).center_y();
     let cell = if vertical { cell.pl(pad) } else { cell.justify_end().pr(pad) };
     let glyph = cell.child(glyph);
     let (gap, end) = if vertical { (2.0, 10.0) } else { (2.0, 5.5) };
@@ -207,6 +208,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         (fade.into(), Spring::new(k.get(if open { &OPEN } else { &CLOSE }), 0.0).into())
     };
     let label = text(pill.label.clone())
+        .key("label")
         .font(rune::TextStyle::new(11.0, 530.0).lh(16.0))
         .color(label_color)
         .opacity(if open { 1.0 } else { 0.0 })
@@ -214,7 +216,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .offset(if open { 0.0 } else { closed_x }, 0.0)
         .offset_motion(offset_anim);
     let label = if vertical { label.ml(gap).mr(end) } else { label.ml(end).mr(gap) };
-    let inner = match cue.inside(p, side, tint, icon_color) {
+    let inner = match cue.inside(p, side, tint, icon_color, ride_trailing) {
         Some(layer) => row().child(layer),
         None => row(),
     };
@@ -257,8 +259,6 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         .fill(p.bg_deep)
         .clip_rounded(side / 2.0)
         .no_window_drag()
-        .motion(spring)
-        .motion_intent(MotionIntent::OVERSHOOT)
         .on_hover_change(move |s: &mut App, inside: bool, tx: &mut Tx| hover(s, key, inside, tx))
         .child(button);
     if !open {
@@ -267,6 +267,9 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let mut wrap = attention::halo(key, side, vertical, cue.ring(side, icon_color), group)
         .motion(spring)
         .motion_intent(MotionIntent::OVERSHOOT);
+    if ride_trailing {
+        wrap = wrap.ride_trailing();
+    }
     if !open {
         wrap = wrap.w(side);
     }

@@ -697,7 +697,9 @@ impl Cue {
     }
 
     /// A layer under the glyph, clipped by the pill: the breathing fill, or the sweeping light.
-    pub fn inside(self, p: &Pal, side: f32, tint: Color, ink: Color) -> Option<El> {
+    /// When `ride_trailing` is true (LTR horizontal titlebar), `Style::Glow` rides the button's
+    /// physical right edge so an exiting glow circle stays centred on the arrow while expanding.
+    pub fn inside(self, p: &Pal, side: f32, tint: Color, ink: Color, ride_trailing: bool) -> Option<El> {
         let (style, mode) = self.0?;
         match style {
             Style::Glow => {
@@ -706,10 +708,9 @@ impl Cue {
                     Mode::Burst { burst } => (format!("attention-glow-{burst}"), Sequence::new(GLOW_3X).fps(AMBIENT_FPS)),
                     Mode::Forever => ("attention-glow".to_owned(), Sequence::new(GLOW).repeating().fps(AMBIENT_FPS)),
                 };
-                Some(
-                    el().key(key).absolute(0.0, 0.0).size(side, side).radius(side / 2.0).fill(peak)
-                        .sequence(seq).inert().a11y_hidden(),
-                )
+                let glow = el().key(key).absolute(0.0, 0.0).size(side, side).radius(side / 2.0).fill(peak)
+                    .sequence(seq).inert().a11y_hidden();
+                Some(if ride_trailing { glow.ride_trailing() } else { glow })
             }
             Style::Shimmer => {
                 // Dark: the accent ink, faint. Light: white, as the tinted fill is already light.
