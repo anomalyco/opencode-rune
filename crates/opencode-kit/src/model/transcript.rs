@@ -467,6 +467,7 @@ impl Transcript {
                 // The run ends, as the idle message the server records says (a shutdown resumes it).
                 let before = self.messages.len();
                 clear_streaming_transcript(&self.messages);
+                self.append_proofs.step(AppendEvent::ClearAll);
                 let ending = !(ty == "session.execution.interrupted" && d["reason"] == "shutdown");
                 let idle = ending && self.apply_idle(d);
                 let mut low = idle.then_some(before);

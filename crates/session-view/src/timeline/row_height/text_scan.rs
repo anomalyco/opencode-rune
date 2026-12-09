@@ -493,7 +493,8 @@ pub(in crate::timeline) fn text_scan(
 }
 
 /// Resolves a sound `TextScan` for an Adaptive Drip paced prefix `body` (`body.len() <= full_len`)
-/// without discarding full-body hints on catch-up or thrashing `LIVE_SCAN`.
+/// without discarding full-body hints on catch-up or thrashing `LIVE_SCAN`. On the
+/// `safe_for_prefix()` fast path, `TextScan.hash` retains the full-body hash (unused by paced callers).
 pub(in crate::timeline) fn text_scan_prefix(
     full_scan: Option<TextScan>,
     proof: Option<TextAppendProof>,

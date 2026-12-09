@@ -11,9 +11,9 @@
 //! - Any non-append mutation (initial part creation, overwrite, `session.text.ended` replacement,
 //!   snapshot `merge_from` replacement, step retry/restamp, revert, cold-chunk packing, or
 //!   `Transcript` clone) assigns a fresh monotonic `epoch` or drops the sidecar entry.
-//! - Any out-of-band `Parts` mutation (`update`/`set`/`restamp`/`retain`) assigns a fresh
-//!   `NonZeroU64` `part_gen` (or shifts slot indices), so the `part_gen` + `len` check on lookup
-//!   automatically fails and returns `None`.
+//! - Any out-of-band `Parts` mutation (`update`/`set`/`restamp`/`retain`; `Parts::update_each`
+//!   callers must return `true` when mutating text) assigns a fresh `NonZeroU64` `part_gen` (or
+//!   shifts slot indices), so the `part_gen` + `len` check on lookup fails and returns `None`.
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
