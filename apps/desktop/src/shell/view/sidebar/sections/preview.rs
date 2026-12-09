@@ -28,28 +28,33 @@ pub(super) fn in_viewport([top, bot]: [f32; 2], viewport: Option<[f32; 2]>) -> b
     }
 }
 
-pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
-    if !surface_open(s) {
-        return Vec::new();
-    }
-    let st = sec::state(s);
-    if !st.drag.shows_preview() {
-        return Vec::new();
-    }
-    // Active drags already commit via `tx.animated()`; subscribe to `window_layout_with` only while settling.
-    let win_layout = (!st.drag.is_active())
+/// Resolves `sidebar-sections-items`'s window box `[x, y, w, h]` (requiring `w > 0`) paired with
+/// its scroll viewport `[vis_top, vis_bot]` in `ITEMS_KEY` space while `settling`.
+/// Active drags already commit via `tx.animated()`; only settling subscribes to
+/// `rune::memo::window_layout_with` so `preview::overlay` and `sections::list` stay in lockstep.
+pub(super) fn items_box_and_viewport(s: &App, settling: bool) -> Option<([f32; 4], Option<[f32; 2]>)> {
+    let win_layout = settling
         .then(|| {
-            cx.window_layout_with(sec::ITEMS_KEY, |r| {
+            rune::memo::window_layout_with(sec::ITEMS_KEY, |r| {
                 [(r[0] * 2.0).round() * 0.5, (r[1] * 2.0).round() * 0.5, r[2], r[3]]
             })
         })
         .flatten();
-    let Some([items_x, items_y, items_w, _]) = win_layout.or_else(|| sec::items_window_box(s)) else {
-        return Vec::new();
-    };
-    if items_w <= 0.0 {
+    let rect = win_layout.or_else(|| sec::items_window_box(s)).filter(|r| r[2] > 0.0)?;
+    let viewport = settling.then(|| sec::viewport_bounds_from_items_y(s, rect[1])).flatten();
+    Some((rect, viewport))
+}
+
+pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
+    let st = sec::state(s);
+    if !st.drag.shows_preview() || !surface_open(s) {
         return Vec::new();
     }
+    let Some(([items_x, items_y, items_w, _], viewport)) =
+        items_box_and_viewport(s, st.drag.settling().is_some())
+    else {
+        return Vec::new();
+    };
     let [zx, zy, _, _] = cx.layout("zoomed").unwrap_or([0.0; 4]);
     let (x, origin_y) = (items_x - zx, items_y - zy);
     let p = &pal(s.dark(cx));
@@ -115,8 +120,6 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
             }
         }
         DragState::Dropped { settling: Some(settling), .. } | DragState::Landed { settling, .. } => {
-            let [_, sy, _, sh] = s.kernel.slots.untracked(&sec::LIVE).scroll_rect.get();
-            let viewport = (sh > 0.0).then_some([sy - items_y, sy + sh - items_y]);
             let end = super::look::section_end(s);
             let current = model::measure(&sec::shown_items(s), end);
             let joins = super::look::joins(s, &sec::laid(s).entries);

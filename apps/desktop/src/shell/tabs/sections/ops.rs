@@ -207,10 +207,14 @@ fn scroll_offset(s: &App) -> f32 {
     s.kernel.slots.untracked(&LIVE).scroll_pos.get().offset[1]
 }
 
-pub(crate) fn viewport_bounds(s: &App) -> Option<[f32; 2]> {
-    let [_, items_y, _, _] = items_window_box(s)?;
+pub(crate) fn viewport_bounds_from_items_y(s: &App, items_y: f32) -> Option<[f32; 2]> {
     let [_, sy, _, sh] = s.kernel.slots.untracked(&LIVE).scroll_rect.get();
     (sh > 0.0).then_some([sy - items_y, sy + sh - items_y])
+}
+
+pub(crate) fn viewport_bounds(s: &App) -> Option<[f32; 2]> {
+    let [_, items_y, _, _] = items_window_box(s)?;
+    viewport_bounds_from_items_y(s, items_y)
 }
 
 fn reset_auto_scroll(s: &App) {

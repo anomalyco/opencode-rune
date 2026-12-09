@@ -50,27 +50,29 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
     let show_hints = crate::tab_hints::shown(s);
     let end = look::section_end(s);
     let joins = look::joins(s, &laid.entries);
-    let preview_on = preview::surface_open(s) && st.drag.shows_preview();
-    let has_box = preview_on && sec::items_window_box(s).is_some();
-    let settle_view = (preview_on && st.drag.settling().is_some()).then(|| {
-        (
-            crate::tabs::sections::model::measure(&sec::shown_items(s), end),
-            sec::viewport_bounds(s),
-        )
-    });
+    let preview_on = st.drag.shows_preview() && preview::surface_open(s);
+    let settling = st.drag.settling().is_some();
+    let preview_frame = preview_on.then(|| preview::items_box_and_viewport(s, settling)).flatten();
+    let settle_view = if settling {
+        preview_frame.map(|(_, viewport)| {
+            (crate::tabs::sections::model::measure(&sec::shown_items(s), end), viewport)
+        })
+    } else {
+        None
+    };
     let tab_hidden = |uid: &str| match &settle_view {
         Some((current, viewport)) => {
             st.drag.hides_tab(uid)
                 && current.tab(uid).is_some_and(|pos| preview::in_viewport(pos.pill, *viewport))
         }
-        None => has_box && st.drag.hides_tab(uid),
+        None => preview_frame.is_some() && st.drag.hides_tab(uid),
     };
     let sec_hidden = |id: &str| match &settle_view {
         Some((current, viewport)) => {
             st.drag.hides_section(id)
                 && current.block_span(id).is_some_and(|span| preview::in_viewport(span, *viewport))
         }
-        None => has_box && st.drag.hides_section(id),
+        None => preview_frame.is_some() && st.drag.hides_section(id),
     };
     let place = |i: usize, uid: &str, over: bool| look::Place {
         over,
