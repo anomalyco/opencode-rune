@@ -28,19 +28,19 @@ pub enum TurnDiffStatus {
 
 /// Compact typed `FileDiff.Info` storing only the five fields read by [`crate::turn_diff`] and
 /// `tools::files::shut_files` (`file`, `status`, `additions`, `deletions`, `patch`), replacing
-/// per-file `serde_json::Value` `IndexMap` maps (`~1,050 B` -> `48 B` inline).
+/// per-file `serde_json::Value` `IndexMap` maps (`~1,050 B` -> `56 B` inline).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TurnDiffFile {
     pub file: Option<Box<str>>,
     pub patch: Option<Box<str>>,
-    pub additions: u32,
-    pub deletions: u32,
+    pub additions: u64,
+    pub deletions: u64,
     pub status: Option<TurnDiffStatus>,
     flags: u8,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<TurnDiffFile>() == 48);
+const _: () = assert!(size_of::<TurnDiffFile>() <= 56);
 
 impl TurnDiffFile {
     /// Parses a single `FileDiff.Info` JSON object, taking ownership of `file` and `patch`
@@ -67,7 +67,7 @@ impl TurnDiffFile {
                 if v.as_u64().is_some() {
                     flags |= FLAG_ADD_U64;
                 }
-                u32::try_from(crate::activity::rules::count(v)).unwrap_or(u32::MAX)
+                crate::activity::rules::count(v)
             }
             _ => 0,
         };
@@ -77,7 +77,7 @@ impl TurnDiffFile {
                 if v.as_u64().is_some() {
                     flags |= FLAG_DEL_U64;
                 }
-                u32::try_from(crate::activity::rules::count(v)).unwrap_or(u32::MAX)
+                crate::activity::rules::count(v)
             }
             _ => 0,
         };
@@ -95,25 +95,25 @@ impl TurnDiffFile {
     /// Numeric `additions` count when present in JSON (`rules::count`, matching `changedFileDiff`).
     #[inline]
     pub fn additions_count(&self) -> Option<u64> {
-        (self.flags & FLAG_ADD_NUM != 0).then_some(u64::from(self.additions))
+        (self.flags & FLAG_ADD_NUM != 0).then_some(self.additions)
     }
 
     /// Numeric `deletions` count when present in JSON (`rules::count`, matching `changedFileDiff`).
     #[inline]
     pub fn deletions_count(&self) -> Option<u64> {
-        (self.flags & FLAG_DEL_NUM != 0).then_some(u64::from(self.deletions))
+        (self.flags & FLAG_DEL_NUM != 0).then_some(self.deletions)
     }
 
     /// Unsigned integer `additions` used in the run header sum (`f["additions"].as_u64().unwrap_or(0)`).
     #[inline]
     pub fn header_additions(&self) -> u64 {
-        if self.flags & FLAG_ADD_U64 != 0 { u64::from(self.additions) } else { 0 }
+        if self.flags & FLAG_ADD_U64 != 0 { self.additions } else { 0 }
     }
 
     /// Unsigned integer `deletions` used in the run header sum (`f["deletions"].as_u64().unwrap_or(0)`).
     #[inline]
     pub fn header_deletions(&self) -> u64 {
-        if self.flags & FLAG_DEL_U64 != 0 { u64::from(self.deletions) } else { 0 }
+        if self.flags & FLAG_DEL_U64 != 0 { self.deletions } else { 0 }
     }
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn state_stamp(state: &State<'_>, all_or_shutting: bool) -> u64 {
             (2u8, d.len()).hash(&mut h);
             // The header totals additions and deletions across all files even when collapsed.
             let (adds, dels) = d.iter().fold((0u64, 0u64), |(a, r), f| {
-                (a + f.header_additions(), r + f.header_deletions())
+                (a.saturating_add(f.header_additions()), r.saturating_add(f.header_deletions()))
             });
             (adds, dels).hash(&mut h);
             let shown = if all_or_shutting { *d } else { &d[..d.len().min(LIMIT)] };
@@ -194,11 +194,11 @@ pub(crate) fn view_state<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &st
     let all = s.expanded().contains(&show_all);
     let failed = matches!(state, State::Failed);
     let (adds, dels) = diffs.into_iter().flatten().fold((0u64, 0u64), |(a, d), f| {
-        (a + f.header_additions(), d + f.header_deletions())
+        (a.saturating_add(f.header_additions()), d.saturating_add(f.header_deletions()))
     });
     let mut head = row().key("turn-diff-head").w_full().h(24.0).gap(8.0).center_y()
         .child(text(opencode_i18n::plural!("ui.sessionTurn.diffs.changed", count)).font(TITLE.features("'tnum' 1")).color(p.text));
-    if adds + dels > 0 {
+    if adds > 0 || dels > 0 {
         head = head.child(row().key("changes").gap(8.0).center_y()
             .child(text(format!("+{adds}")).dir(rune::Direction::Ltr).font(COUNT).color(p.success))
             .child(text(format!("-{dels}")).dir(rune::Direction::Ltr).font(COUNT).color(p.danger)));

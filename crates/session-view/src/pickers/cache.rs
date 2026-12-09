@@ -247,11 +247,7 @@ impl PickerCatalog {
     /// Mutates the active model list copy-on-write and marks it uncached (used by preview scenes).
     pub fn mutate_models(&mut self, f: impl FnOnce(&mut Vec<Model>)) {
         let mut arc = self.take_models_arc();
-        let inner = Arc::make_mut(&mut arc);
-        f(&mut inner.models);
-        inner.models.shrink_to_fit();
-        inner.providers_cid = 0;
-        inner.rebuild_index();
+        Arc::make_mut(&mut arc).mutate_models(f);
         self.set_models_arc(arc);
         self.cache.active_models = 0;
         self.cache.active_models_providers = 0;

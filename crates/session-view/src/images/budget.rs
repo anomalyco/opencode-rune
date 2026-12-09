@@ -3,8 +3,8 @@
 //!
 //! Multiple connected servers (and multiple desktop windows) each own a `MediaStore` on the UI
 //! thread. Without coordination, `N` connected servers multiply the per-store active ceiling
-//! (`88 MiB`) to `N × 88 MiB` (`352 MiB` on 4 servers) and mounted-rest ceiling (`28 MiB`) to
-//! `N × 28 MiB` (`112 MiB` on 4 servers), while each parked server's frozen per-store `frame`
+//! (`88 MiB`) to `N × 88 MiB` (`352 MiB` on 4 servers) and mounted-rest ceiling (`16 MiB`) to
+//! `N × 16 MiB` (`64 MiB` on 4 servers), while each parked server's frozen per-store `frame`
 //! counter kept its last visible thumbnails permanently pinned.
 //!
 //! This module keeps `session-view` app-agnostic (standalone examples work with zero registration
@@ -86,7 +86,7 @@ pub(super) enum ResidencyEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ResidencyEffect {
     None,
-    /// Close any open lightbox, sync `MdStore`, and trim to the parked warm floor without frame pins.
+    /// Close any open lightbox, sync `MdStore`, and trim decoded pixels to `0` and encoded bytes to the parked warm floor without frame pins.
     ParkTrim,
 }
 

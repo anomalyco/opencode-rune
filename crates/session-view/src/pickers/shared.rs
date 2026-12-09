@@ -104,7 +104,7 @@ impl ParsedModels {
             paid_len: 0,
             providers_cid,
         };
-        out.rebuild_index();
+        out.rebuild_index(None);
         out
     }
 
@@ -114,11 +114,55 @@ impl ParsedModels {
         out
     }
 
-    pub(super) fn rebuild_index(&mut self) {
+    pub(super) fn mutate_models(&mut self, f: impl FnOnce(&mut Vec<Model>)) {
+        let mut prev_meta: HashMap<Box<str>, ModelMeta> = HashMap::new();
+        for (m, &meta) in self.models.iter().zip(self.meta.iter()) {
+            if meta.flags != 0 {
+                prev_meta.entry(m.key.clone()).or_insert(meta);
+            }
+        }
+        f(&mut self.models);
+        self.models.shrink_to_fit();
+        self.providers_cid = 0;
+        self.rebuild_index(Some(&prev_meta));
+    }
+
+    pub(super) fn rebuild_index(&mut self, prev_meta: Option<&HashMap<Box<str>, ModelMeta>>) {
         let mut by_key: Vec<u32> = (0..self.models.len()).filter_map(|i| u32::try_from(i).ok()).collect();
         by_key.sort_by(|&a, &b| self.models[a as usize].key.as_ref().cmp(self.models[b as usize].key.as_ref()));
         self.by_key = by_key.into_boxed_slice();
-        if self.meta.len() != self.models.len() {
+        if let Some(prev) = prev_meta {
+            let mut next_meta = vec![ModelMeta::default(); self.models.len()].into_boxed_slice();
+            for (i, m) in self.models.iter_mut().enumerate() {
+                if let Some(&saved) = prev.get(m.key.as_ref()).or_else(|| {
+                    self.extra_meta
+                        .binary_search_by(|(k, _)| k.as_ref().cmp(m.key.as_ref()))
+                        .ok()
+                        .map(|pos| &self.extra_meta[pos].1)
+                }) {
+                    next_meta[i] = saved;
+                }
+                if m.paid {
+                    next_meta[i].flags |= META_PAID;
+                } else if next_meta[i].flags & META_PAID != 0 {
+                    m.paid = true;
+                }
+            }
+            self.meta = next_meta;
+            if !self.extra_meta.is_empty() {
+                let extra = std::mem::take(&mut self.extra_meta);
+                let kept: Vec<_> = extra
+                    .into_vec()
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        self.by_key
+                            .binary_search_by(|&idx| self.models[idx as usize].key.as_ref().cmp(k.as_ref()))
+                            .is_err()
+                    })
+                    .collect();
+                self.extra_meta = kept.into_boxed_slice();
+            }
+        } else if self.meta.len() != self.models.len() {
             let mut next_meta = vec![ModelMeta::default(); self.models.len()].into_boxed_slice();
             for (i, m) in self.models.iter().enumerate() {
                 if m.paid {
