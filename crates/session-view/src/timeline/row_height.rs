@@ -133,13 +133,9 @@ fn col_width_from_bucket(bucket: Option<u32>, max_w: f32) -> Option<f32> {
 
 pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> LayoutInfo {
     let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
-    // Read the held `"timeline"` growth stack (`.hold_landing_width()`) so side-panel springs and
-    // tab switches resolve the landing column width on Frame 0 without 4 pt seed churn; fall back
-    // to `timeline_frame` or `scroll-{id}` only before `"timeline"` has laid out once.
-    let bucket = rune::memo::layout_with("timeline", col_bucket).or_else(|| match s.timeline_frame() {
-        Some(frame) => rune::memo::layout_with(frame, col_bucket),
-        None => rune::memo::layout_with(scroll_key, col_bucket),
-    });
+    // Read held `"timeline"` landing width first so side-panel springs avoid 4 pt seed churn.
+    let bucket = rune::memo::layout_with("timeline", col_bucket)
+        .or_else(|| rune::memo::layout_with(s.timeline_frame().unwrap_or(scroll_key), col_bucket));
     let mut h = DefaultHasher::new();
     (
         s.transcript_source_id(),
@@ -250,17 +246,16 @@ fn quote_open_stamp(expanded: &crate::disclosure::Disclosures, id: &str) -> Opti
     Some(sum)
 }
 
-pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
-    shape_inner(s, t, r, layout, false)
+pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, settling_from: Option<Option<usize>>) -> Option<u64> {
+    shape_inner(s, t, r, layout, false, settling_from)
 }
 
-/// Prefix edits have their own revision. Reading the active reveal/working cells here would
-/// otherwise subscribe every historical height to each tail token, defeating the suffix cache.
+/// Prefix edits have their own revision; pause reveal/working reads to keep the suffix cache hot.
 pub(super) fn prefix_shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
-    shape_inner(s, t, r, layout, true)
+    shape_inner(s, t, r, layout, true, None)
 }
 
-fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, prefix: bool) -> Option<u64> {
+fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, prefix: bool, settling_from: Option<Option<usize>>) -> Option<u64> {
     if let RowContent::User { message, above, below, top } = &r.content {
         let Message::User { id, text, .. } = t.messages.get(*message)? else { return None };
         if s.user_glow_at(id).is_some()
@@ -304,11 +299,14 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
     let Message::Assistant(a) = t.messages.get(*message)? else { return None };
     {
         let _paused = prefix.then(rune::tracked::Paused::new);
-        if s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
-        // Still refuse a measurement caught mid-motion. The mutable newest span never supplies
-        // known heights; a historical edit advances the prefix revision before it can use one.
-        if let Some(prompt) = t.messages[..*message].iter().rev().find(|m| matches!(m, Message::User { .. }))
-            && s.working_state().is_settling(&t.session, prompt.id()) { return None; }
+        if !s.line_hold().is_empty() && s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
+        // Refuse measurements caught mid-motion; use precomputed `settling_from` when supplied.
+        let settling = match settling_from {
+            Some(Some(from)) => *message > from && s.working_state().settling_activity(&t.session).is_some(),
+            Some(None) => false,
+            None => t.messages[..*message].iter().rev().find(|m| matches!(m, Message::User { .. })).is_some_and(|p| s.working_state().is_settling(&t.session, p.id())),
+        };
+        if settling { return None; }
     }
     let Part::Text { text: body } = a.parts.get(*part)? else { return None };
     let scan = text_scan(a.part_gen(*part), body, false);

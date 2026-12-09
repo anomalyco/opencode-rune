@@ -19,6 +19,7 @@ pub mod parts;
 mod projection;
 pub mod rhythm;
 mod row_build;
+mod row_cache;
 mod row_height;
 mod span;
 mod tls;
@@ -376,14 +377,16 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         let focus_key = scroll_key.clone();
         let height_id = id.to_owned();
         let (height_marks, height_keys) = (marks.clone(), specs.clone());
+        let settling_from = t.and_then(|t| row_height::settling_from(s, t));
+        let row_ctx = row_cache::TimelineRowCtx::new(s, p, id, t, sticky, layout, e.word_fade, latest_copy, settling_from);
         let est_setup = layout_info.col_w.map(|col_w| {
             (
                 col_w,
                 id.to_owned(),
                 specs.clone(),
-                s.fold_user_messages(),
-                s.wrap_code_blocks(),
-                t.and_then(|t| row_height::settling_from(s, t)),
+                row_ctx.fold_user,
+                row_ctx.wrap_code,
+                settling_from,
             )
         });
         let keys = specs.clone();
@@ -410,20 +413,54 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             move |s: &S, i| {
                 // Rows build after this returns, maybe beside another timeline's.
                 crate::style::set_sticky_top(sticky);
-                crate::knobs::sync_tables(s.knobs());
                 let Some(r) = specs.get(i) else { return col() };
                 if matches!(r.content, RowContent::Gap { .. }) {
                     return s
-                        .with_transcript(&id, |t| r.build_with(s, &p, t, &specs, e.word_fade, latest_copy, None))
+                        .with_transcript(&id, |t| r.build_with(s, &p, t, &specs, &row_ctx, None, None))
                         .unwrap_or_else(el);
                 }
                 // A row that leaves the mounted range takes its focused control with it: the
                 // viewport takes focus then, without scrolling, so the scroll keys keep working
                 // (official `session/timeline/virtualizer.tsx`, opencode#65921), not a control
                 // somewhere else.
-                let highlighted = s.timeline_highlighted_row(&id) == Some(r.key.as_str());
+                let highlighted = row_ctx.highlighted_row.as_deref() == Some(r.key.as_str());
                 s.with_transcript(&id, |t| {
-                    let shape = row_height::shape(s, t, r, layout);
+                    let settle_eligible = i < specs.stable_rows && !r.streaming && !EAGER_ROWS.get();
+                    if settle_eligible {
+                        let dynamic = row_cache::compute_dynamic(s, &id);
+                        let find_ver = s.find_row_version(&r.key);
+                        if let Some(hit) = row_cache::lookup(s, t, r, &specs, &row_ctx, dynamic, find_ver) {
+                            if hit.hold_math && let Some(m) = s.math_client() {
+                                m.hold();
+                            }
+                            let mark_id = marks.prepare_row(&r.key, hit.shape);
+                            let shell = row_build::RowShell {
+                                highlighted,
+                                marks: &marks,
+                                shaped: hit.shape.is_some(),
+                                mark_id,
+                                focus_key: &focus_key,
+                            };
+                            let combined = row_cache::combine_shell_ver(hit.ver_hash, Some(shell));
+                            return rune::memo(r.key.as_str(), combined, || {
+                                let build = || r.build_unmemoized(s, &p, t, &specs, row_ctx.fade, row_ctx.latest_copy);
+                                let el = if hit.collect_math { rune_kit::math::collect(&r.key, build) } else { build() };
+                                r.apply_shell(&p, Some(shell), el)
+                            });
+                        }
+                        let shape = row_height::shape(s, t, r, layout, Some(row_ctx.settling_from));
+                        let mark_id = marks.prepare_row(&r.key, shape);
+                        let shell = row_build::RowShell {
+                            highlighted,
+                            marks: &marks,
+                            shaped: shape.is_some(),
+                            mark_id,
+                            focus_key: &focus_key,
+                        };
+                        let write = row_cache::CacheWrite { dynamic, shape, find_ver };
+                        return r.build_with(s, &p, t, &specs, &row_ctx, Some(shell), Some(write));
+                    }
+                    let shape = row_height::shape(s, t, r, layout, Some(row_ctx.settling_from));
                     let mark_id = marks.prepare_row(&r.key, shape);
                     let shell = row_build::RowShell {
                         highlighted,
@@ -432,7 +469,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                         mark_id,
                         focus_key: &focus_key,
                     };
-                    r.build_with(s, &p, t, &specs, e.word_fade, latest_copy, Some(shell))
+                    r.build_with(s, &p, t, &specs, &row_ctx, Some(shell), None)
                 }).unwrap_or_else(|| {
                     let row_el = if highlighted { col().fill(p.accent.alpha(0.12)).radius(8.0) } else { col() };
                     marks.row_shaped(&r.key, row_el, None).focus_return(focus_key.clone())
@@ -457,7 +494,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 }
                 s.with_transcript(&height_id, |t| {
                     height_marks.height_for(&r.key, || {
-                        if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout) }
+                        if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout, None) }
                         else { row_height::prefix_shape(s, t, r, layout) }
                     })
                 }).flatten()

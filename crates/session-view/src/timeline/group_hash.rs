@@ -637,49 +637,6 @@ pub(super) struct RowMemoContext<'a> {
 }
 
 impl<'a> RowMemoContext<'a> {
-    pub(super) fn new<S: TimelineHost>(
-        row: &super::RowSpec,
-        s: &S,
-        p: &crate::palette::Pal,
-        t: &'a Transcript,
-    ) -> Self {
-        let look: LookStamp = (
-            p.theme,
-            p.generation,
-            p.dark,
-            p.forced,
-            p.readable,
-            opencode_ui::readability::stamp(),
-            opencode_i18n::locale().id(),
-            crate::style::hover_none(),
-            s.transcript_source_id(),
-        );
-        let geom = [
-            crate::style::content_w().to_bits(),
-            crate::scroller::device_scale().to_bits(),
-        ];
-        Self { base: (&t.session, look, s.find_row_version(&row.key), geom, row.streaming) }
-    }
-
-    pub(super) fn turn<S: TimelineHost>(
-        self,
-        s: &S,
-        detail: crate::detail::Detail,
-        script_diffs: bool,
-        flatten_cm: bool,
-    ) -> TurnStamp<'a> {
-        let k = s.knobs();
-        let fold = [
-            crate::style::sticky_top().to_bits(),
-            crate::disclosure::fold(k).duration.to_bits(),
-            k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
-        ];
-        let tiles = s.timeline_tiles();
-        let tile_knobs = if tiles { crate::activity::tiles::knobs_stamp(k) } else { 0 };
-        let flags = [script_diffs, flatten_cm, s.wrap_code_blocks(), s.reduced_motion(), s.smooth_timeline(), tiles];
-        (self.base, fold, detail, flags, tile_knobs)
-    }
-
     pub(super) fn tools_aux<'s, S: TimelineHost>(
         self,
         s: &'s S,
