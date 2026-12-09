@@ -201,6 +201,7 @@ fn encode_paint(paint: Paint, extra: &mut Vec<Paint>) -> u32 {
     if let Some(pos) = extra.iter().position(|&p| paint_bit_eq(p, paint)) {
         return EXTRA_PAINT_BIT | (pos as u32);
     }
+    debug_assert!(extra.len() < EXTRA_PAINT_BIT as usize);
     let idx = extra.len() as u32;
     extra.push(paint);
     EXTRA_PAINT_BIT | idx

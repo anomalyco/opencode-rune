@@ -103,8 +103,11 @@ pub(super) fn is_file_monotonic(file: &FileDiff, side_lines: &[[Box<[u32]>; 2]])
         }
         let len = h.lines.len();
         if !h.lines.iter().enumerate().all(|(i, l)| match (l.kind, l.pair) {
-            (LineKind::Added, Some(del)) if del < len => {
-                h.lines[del].kind == LineKind::Removed && h.lines[del].pair == Some(i)
+            (LineKind::Added, Some(del)) => {
+                del < len && h.lines[del].kind == LineKind::Removed && h.lines[del].pair == Some(i)
+            }
+            (LineKind::Removed, Some(add)) => {
+                add < len && h.lines[add].kind == LineKind::Added && h.lines[add].pair == Some(i)
             }
             _ => true,
         }) {
@@ -170,8 +173,9 @@ fn row_of_line_in(
         return (row_line_in(files, rows[row_idx], side) == Some(line)).then_some(row_idx as u32);
     }
     let g = *gaps.get(file)?.get(h)?;
+    let g_len = g.len?;
     let g_first = if side == Side::Old { g.old } else { g.new };
-    if line < g_first || g.len.is_some_and(|n| line >= g_first.saturating_add(n)) {
+    if line < g_first || line >= g_first.saturating_add(g_len) {
         return None;
     }
     let (top, _) = ui[file].folds[h].shown(g.len);

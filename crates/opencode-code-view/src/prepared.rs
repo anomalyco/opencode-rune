@@ -398,6 +398,8 @@ impl SentFileDiff {
             && self.old_mode == other.old_mode
             && self.new_mode == other.new_mode
             && self.binary == other.binary
+            && other.text(rune_kit::diff::Side::Old).is_none_or(str::is_empty)
+            && other.text(rune_kit::diff::Side::New).is_none_or(str::is_empty)
             && self.hunks == other.hunks
     }
 }
@@ -501,7 +503,7 @@ impl PreparedDiffDoc {
         Self::from_state_with_files(s, files)
     }
 
-    pub(crate) fn from_state_drop(mut s: DiffDocState) -> Self {
+    pub(crate) fn from_state_drop(mut s: DiffDocState) -> impl Send + 'static {
         let raw = std::mem::replace(&mut s.files, empty_shared_files());
         let files = into_send_files(raw).unwrap_or_default();
         Self::from_state_with_files(s, files)

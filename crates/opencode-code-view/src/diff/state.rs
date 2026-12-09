@@ -224,9 +224,9 @@ impl DiffDocState {
         PreparedDiffDoc::from_state(self)
     }
 
-    /// Converts `self` into a `Send` payload for off-thread disposal without cloning shared
+    /// Converts `self` into an opaque `Send` payload for off-thread disposal without cloning shared
     /// `files` that are still referenced by another viewer or cache entry.
-    pub fn into_send_drop(self) -> PreparedDiffDoc {
+    pub fn into_send_drop(self) -> impl Send + 'static {
         PreparedDiffDoc::from_state_drop(self)
     }
 
@@ -272,7 +272,8 @@ impl DiffDocState {
     }
 
     /// Transfer the patches when extending a listing. Unwraps in O(1) when uniquely owned, and
-    /// clones only when another viewer or cache snapshot still shares the `Rc`.
+    /// clones only when another viewer or cache snapshot still shares the `Rc` (bounded by the
+    /// review cache cap: 4 MiB / 20k lines).
     pub fn take_files(&mut self) -> Vec<FileDiff> {
         Rc::unwrap_or_clone(std::mem::replace(&mut self.files, empty_shared_files()))
     }
@@ -729,7 +730,7 @@ impl DiffDocState {
                 let (top, bottom) = self.ui[f].folds[gap].shown(g.len);
                 let ctx = |k: u32| DiffRow::Ctx { f: fu, old: g.old + k, new: g.new + k };
                 rows.extend((0..top).map(ctx));
-                let hidden = g.len.map(|n| n.saturating_sub(top + bottom));
+                let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
                 let first_row = rows.len() as u32;
                 if hidden.is_some_and(|n| n > 0) {
                     rows.push(DiffRow::Gap { f: fu, gap: gap as u32 });
