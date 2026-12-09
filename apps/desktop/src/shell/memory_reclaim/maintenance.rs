@@ -370,3 +370,31 @@ fn trim_session_view_tls(s: &App, full_rest: bool) {
     let refs: Vec<&str> = active.iter().map(String::as_str).collect();
     session_view::trim_caches_at_rest(Some(&refs), full_rest);
 }
+
+/// Trims `MediaStore` after `on_tab_closed` forgets the closed tab's pages and transcripts so
+/// `prune_orphan_inline` reclaims its inline images immediately without evicting a sibling tab
+/// freshly prepared by `select_tab`.
+pub(super) fn trim_media_after_tab_close(s: &mut App, was_shown: bool, dropped_any: bool) {
+    if was_shown && matches!(&*s.route, Route::Home) {
+        if Tracked::untracked(&s.composer_ext.attach.store).viewing.is_some() {
+            s.composer_ext.attach.store.viewing = None;
+        }
+        s.composer_ext.attach.store.rest();
+    } else if dropped_any || was_shown {
+        s.composer_ext.attach.store.trim_active();
+    }
+}
+
+/// Applies the appropriate `MediaStore` trim policy for one server during `sweep_current_server`.
+pub(super) fn sweep_media_store(s: &mut App, mode: SweepMode, is_initial: bool, has_surface: bool) {
+    if !has_surface {
+        s.composer_ext.attach.store.rest_pixels();
+    } else if mode == SweepMode::FullRest || (mode == SweepMode::Maintenance && !is_initial) {
+        s.composer_ext.attach.store.rest();
+    } else if mode == SweepMode::Maintenance {
+        let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
+        s.composer_ext.attach.store.trim_pixels_maintenance(pinned);
+    } else {
+        s.composer_ext.attach.store.trim_active();
+    }
+}

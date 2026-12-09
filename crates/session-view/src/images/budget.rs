@@ -3,8 +3,8 @@
 //!
 //! Multiple connected servers (and multiple desktop windows) each own a `MediaStore` on the UI
 //! thread. Without coordination, `N` connected servers multiply the per-store active ceiling
-//! (`76 MiB`) to `N × 76 MiB` (`304 MiB` on 4 servers) and mounted-rest ceiling (`14 MiB`) to
-//! `N × 14 MiB` (`56 MiB` on 4 servers), while each parked server's frozen per-store `frame`
+//! (`76 MiB`) to `N × 76 MiB` (`304 MiB` on 4 servers) and mounted-rest ceiling (`16 MiB`) to
+//! `N × 16 MiB` (`64 MiB` on 4 servers), while each parked server's frozen per-store `frame`
 //! counter kept its last visible thumbnails permanently pinned.
 //!
 //! This module keeps `session-view` app-agnostic (standalone examples work with zero registration
@@ -38,11 +38,12 @@ use super::markdown::{self, MdStore};
 use super::{Fetched, InlineEntry};
 
 /// Global decoded CPU pixel ceiling (inline + `media:` refs) across all live `MediaStore`s while
-/// active. Keeps single-server `PIXEL_BUDGET` (`12 MiB`) unconstrained while bounding 4+ servers.
-pub(super) const GLOBAL_PIXEL_BUDGET: usize = 16 << 20;
-/// Global decoded CPU pixel ceiling enforced against the caller and `Parked` peers on idle rest,
-/// tab switch, and active-server quiet maintenance.
-pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 2 << 20;
+/// active. Keeps single-server `PIXEL_BUDGET` (`12 MiB`) unconstrained and avoids two active
+/// windows thrashing each other while bounding 4+ servers.
+pub(super) const GLOBAL_PIXEL_BUDGET: usize = 20 << 20;
+/// Global decoded CPU pixel ceiling enforced against the caller and `Parked` peers on idle rest
+/// and active-server quiet maintenance.
+pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Global encoded `media:` ref byte ceiling while active (hard across `Parked` peers; soft
 /// across simultaneously `Active` windows so another window's live bytes are never dropped).
 pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
@@ -107,29 +108,47 @@ pub(super) fn step_residency(state: &mut Residency, event: ResidencyEvent) -> Re
     }
 }
 
-/// Open lightbox pins extracted from `MediaStore::viewing`.
+/// Open lightbox pin extracted from `MediaStore::viewing` (mutually exclusive variants).
 #[derive(Clone, Copy, Default)]
-pub(super) struct ViewingPins<'a> {
-    pub(super) inline: Option<(usize, usize)>,
-    pub(super) ref_hash: Option<&'a str>,
-    pub(super) md: Option<(Option<&'a str>, &'a str)>,
+pub(super) enum ViewingPin<'a> {
+    #[default]
+    None,
+    Inline((usize, usize)),
+    Ref(&'a str),
+    Markdown { directory: Option<&'a str>, src: &'a str },
 }
 
-impl<'a> ViewingPins<'a> {
+impl<'a> ViewingPin<'a> {
     fn pin(self) -> Pin<'a> {
-        match (self.inline, self.ref_hash) {
-            (None, None) => Pin::None,
-            (Some(k), None) => Pin::Inline(k),
-            (None, Some(r)) => Pin::Ref(r),
-            (inline, ref_hash) => Pin::Set { inline, ref_hash, attachments: &[] },
+        match self {
+            Self::Inline(k) => Pin::Inline(k),
+            Self::Ref(r) => Pin::Ref(r),
+            Self::None | Self::Markdown { .. } => Pin::None,
+        }
+    }
+
+    fn ref_hash(self) -> Option<&'a str> {
+        match self {
+            Self::Ref(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn md(self) -> Option<(Option<&'a str>, &'a str)> {
+        match self {
+            Self::Markdown { directory, src } => Some((directory, src)),
+            _ => None,
         }
     }
 
     fn with_attachments(self, attachments: &'a [Attachment]) -> Pin<'a> {
         if attachments.is_empty() {
-            self.pin()
-        } else {
-            Pin::Set { inline: self.inline, ref_hash: self.ref_hash, attachments }
+            return self.pin();
+        }
+        match self {
+            Self::Inline(k) => Pin::Set { inline: Some(k), ref_hash: None, attachments },
+            Self::Ref(r) => Pin::Set { inline: None, ref_hash: Some(r), attachments },
+            Self::None | Self::Markdown { .. } => Pin::Set { inline: None, ref_hash: None, attachments },
         }
     }
 }
@@ -145,7 +164,6 @@ pub(crate) enum Pin<'a> {
 }
 
 impl Pin<'_> {
-
     pub(crate) fn matches_inline(self, key: (usize, usize)) -> bool {
         match self {
             Self::Inline(pk) => pk == key,
@@ -330,36 +348,44 @@ impl StoreSlot {
         }
     }
 
-    pub(super) fn trim_active(&self, media: &cache::Media, viewing: ViewingPins<'_>) {
-        if self.is_parked() { self.trim_parked(media); return; }
+    pub(super) fn trim_active(&self, media: &cache::Media, viewing: ViewingPin<'_>) {
+        if self.is_parked() {
+            self.trim_parked(media);
+            return;
+        }
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
         self.evict_local_and_global_pixels(cache::PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, viewing.pin(), true, PeerScope::ParkedThenActive);
-        self.evict_local_and_global_ref_bytes(cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET, viewing.ref_hash, true);
-        media.prune_orphaned_ready(&self.refs.borrow(), viewing.ref_hash);
-        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, viewing.md, PeerScope::ParkedThenActive);
+        self.evict_local_and_global_ref_bytes(cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET, viewing.ref_hash(), true);
+        media.prune_orphaned_ready(&self.refs.borrow(), viewing.pin());
+        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, viewing.md(), PeerScope::ParkedThenActive);
         self.shrink_tables(16);
     }
 
-    pub(super) fn trim_rest(&self, media: &cache::Media, viewing: ViewingPins<'_>) {
+    pub(super) fn trim_rest(&self, media: &cache::Media, viewing: ViewingPin<'_>) {
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
         // Rest ceilings apply only to `self` and `Parked` peers — never trim an `Active` peer.
         self.evict_local_and_global_pixels(cache::REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, viewing.pin(), true, PeerScope::ParkedOnly);
-        self.evict_local_and_global_ref_bytes(cache::REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, viewing.ref_hash, true);
-        media.prune_orphaned_ready(&self.refs.borrow(), viewing.ref_hash);
-        self.markdown.trim_rest(viewing.md);
+        self.evict_local_and_global_ref_bytes(cache::REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, viewing.ref_hash(), true);
+        media.prune_orphaned_ready(&self.refs.borrow(), viewing.pin());
+        self.markdown.trim_rest(viewing.md());
         self.shrink_tables(0);
     }
 
-    /// Dehydrates decoded pixels on tab switch/close down to rest pixel budgets without
-    /// frame-epoch protection (since `self.frame` still reflects the outgoing tab's last frame),
-    /// while keeping encoded `ref_bytes` and `md_bytes` within active ceilings for fast re-decode.
+    /// Non-disruptive tab-switch cleanup: prunes orphaned inline entries, drains parked peer
+    /// decoded pixels to `0`, and enforces tightened active ceilings (`PIXEL_BUDGET` /
+    /// `GLOBAL_PIXEL_BUDGET` / `REF_BYTES_BUDGET` / `MD_BYTES_BUDGET`) with frame protection so
+    /// the incoming tab's warm thumbnails stay ready without pop-in.
     pub(super) fn trim_on_tab_switch(&self, media: &cache::Media) {
-        if self.is_parked() { self.trim_parked(media); return; }
+        if self.is_parked() {
+            self.trim_parked(media);
+            return;
+        }
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
-        self.evict_local_and_global_pixels(cache::REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET, Pin::None, false, PeerScope::ParkedOnly);
+        let _ = trim_peer_pixels(self.id, usize::MAX, PeerScope::ParkedOnly);
+        self.evict_local_and_global_pixels(cache::PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, Pin::None, true, PeerScope::ParkedOnly);
         self.evict_local_and_global_ref_bytes(cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET, None, true);
-        media.prune_orphaned_ready(&self.refs.borrow(), None);
-        self.markdown.trim_pixels(markdown::MD_REST_PIXEL_BUDGET, GLOBAL_MD_REST_PIXEL_BUDGET, None, false, PeerScope::ParkedOnly);
+        media.prune_orphaned_ready(&self.refs.borrow(), Pin::None);
+        self.markdown.trim(markdown::MD_PIXEL_BUDGET, markdown::MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, None, PeerScope::ParkedOnly);
         self.shrink_tables(16);
     }
 
@@ -367,16 +393,17 @@ impl StoreSlot {
     /// to `RefSlot::Held`, evicts cold `InlineEntry`s, and demotes cold markdown pixels down to rest
     /// pixel budgets while pinning `viewing`, visible composer attachments, and current-frame tiles.
     /// Never evicts `ref_bytes` or `md_bytes` so Copy/Save/drag/lightbox stay intact on static rows.
-    pub(super) fn trim_pixels_maintenance(&self, media: &cache::Media, viewing: ViewingPins<'_>, pinned: &[Attachment]) {
+    pub(super) fn trim_pixels_maintenance(&self, media: &cache::Media, viewing: ViewingPin<'_>, pinned: &[Attachment]) {
         let (px_budget, md_budget) = if self.is_parked() {
             (PARKED_PIXEL_BUDGET, MD_PARKED_PIXEL_BUDGET)
         } else {
             (cache::REST_PIXEL_BUDGET, markdown::MD_REST_PIXEL_BUDGET)
         };
+        let pin = viewing.with_attachments(pinned);
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
-        self.evict_local_and_global_pixels(px_budget, GLOBAL_REST_PIXEL_BUDGET, viewing.with_attachments(pinned), true, PeerScope::ParkedOnly);
-        media.prune_orphaned_ready(&self.refs.borrow(), viewing.ref_hash);
-        self.markdown.trim_pixels(md_budget, GLOBAL_MD_REST_PIXEL_BUDGET, viewing.md, true, PeerScope::ParkedOnly);
+        self.evict_local_and_global_pixels(px_budget, GLOBAL_REST_PIXEL_BUDGET, pin, true, PeerScope::ParkedOnly);
+        media.prune_orphaned_ready(&self.refs.borrow(), pin);
+        self.markdown.trim_pixels(md_budget, GLOBAL_MD_REST_PIXEL_BUDGET, viewing.md(), true, PeerScope::ParkedOnly);
         self.shrink_tables(16);
     }
 
@@ -384,7 +411,7 @@ impl StoreSlot {
         cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state);
         self.evict_local_and_global_pixels(PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET, Pin::None, false, PeerScope::ParkedOnly);
         self.evict_local_and_global_ref_bytes(PARKED_REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET, None, false);
-        media.prune_orphaned_ready(&self.refs.borrow(), None);
+        media.prune_orphaned_ready(&self.refs.borrow(), Pin::None);
         self.markdown.trim(MD_PARKED_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET, None, PeerScope::ParkedOnly);
         self.shrink_tables(0);
     }

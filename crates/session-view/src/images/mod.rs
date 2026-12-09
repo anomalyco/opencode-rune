@@ -26,7 +26,7 @@ use crate::palette::Pal;
 use budget::{
     GLOBAL_PIXEL_BUDGET, GLOBAL_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET,
     PARKED_PIXEL_BUDGET, PeerScope, Pin, Residency, ResidencyEffect, ResidencyEvent, StoreSlot,
-    ViewingPins, step_residency,
+    ViewingPin, step_residency,
 };
 pub use budget::{MediaBytes, total_bytes};
 pub use cache::Media;
@@ -136,7 +136,7 @@ pub fn prepare_images(messages: &[Message], cache: &ImageCache) -> Vec<PreparedI
             }
             let size = dimensions(&f.bytes);
             let w = scaled_weight(size, max_px);
-            if weight + w > cache::PREPARE_PIXEL_BUDGET { continue; }
+            if !prepared.is_empty() && weight + w > cache::PREPARE_PIXEL_BUDGET { continue; }
             weight += w;
             prepared.push(PreparedImage::with_size(cache, f.bytes.clone(), &f.mime, size, max_pt, scale));
         }
@@ -296,7 +296,7 @@ impl MediaStore {
                     continue;
                 }
                 let w = scaled_weight(self.natural_size(f), max_px);
-                if weight + w > cache::PREPARE_PIXEL_BUDGET { continue; }
+                if checked > 0 && weight + w > cache::PREPARE_PIXEL_BUDGET { continue; }
                 checked += 1;
                 weight += w;
                 ready &= self.image_sized(f, max_pt).is_some_and(|i| i.is_ready())
@@ -325,34 +325,34 @@ impl MediaStore {
         inline.into_iter().chain(refs).collect()
     }
 
-    fn viewing_pins(&self) -> ViewingPins<'_> {
+    fn viewing_pin(&self) -> ViewingPin<'_> {
         match self.viewing.as_ref().map(|v| &v.dragged) {
-            Some(Dragged::File(f)) => ViewingPins {
-                inline: (f.media.is_none() && !f.bytes.is_empty()).then(|| (f.bytes.as_ptr() as usize, f.bytes.len())),
-                ref_hash: f.media.as_deref(),
-                md: None,
+            Some(Dragged::File(f)) => match f.media.as_deref() {
+                Some(hash) => ViewingPin::Ref(hash),
+                None if !f.bytes.is_empty() => ViewingPin::Inline((f.bytes.as_ptr() as usize, f.bytes.len())),
+                None => ViewingPin::None,
             },
             Some(Dragged::Markdown { directory, src }) => {
-                ViewingPins { md: Some((directory.as_deref(), src.as_str())), ..ViewingPins::default() }
+                ViewingPin::Markdown { directory: directory.as_deref(), src: src.as_str() }
             }
-            None => ViewingPins::default(),
+            None => ViewingPin::None,
         }
     }
 
     /// Enforces active-session LRU budgets (or parked warm floor for parked background servers).
     pub fn trim_active(&self) {
-        self.slot.trim_active(&self.media, self.viewing_pins());
+        self.slot.trim_active(&self.media, self.viewing_pin());
     }
 
     /// Trims decoded pixels + offscreen refetchable encoded bytes down to rest budgets (keeping
     /// recent-frame tiles, mounted memoized rows, inline/`data:`, offline fixtures, and open lightbox pinned).
     pub fn rest(&self) {
         if self.slot.residency.get() == Residency::Parked { self.rest_pixels(); return; }
-        self.slot.trim_rest(&self.media, self.viewing_pins());
+        self.slot.trim_rest(&self.media, self.viewing_pin());
     }
 
-    /// Closes any open lightbox on tab switch/close and dehydrates background decoded pixels down
-    /// to rest budgets while keeping encoded bytes warm for fast off-thread re-decode.
+    /// Closes any open lightbox on tab switch, prunes orphaned inline entries + parked peer pixels,
+    /// and enforces active ceilings without evicting the incoming tab's warm thumbnails.
     pub fn on_tab_switch(&mut self) {
         self.viewing = None;
         self.slot.trim_on_tab_switch(&self.media);
@@ -360,7 +360,7 @@ impl MediaStore {
 
     /// Pixels-only dehydration for active-server quiet maintenance (pins lightbox, `pinned`, and active frame).
     pub fn trim_pixels_maintenance(&self, pinned: &[Attachment]) {
-        self.slot.trim_pixels_maintenance(&self.media, self.viewing_pins(), pinned);
+        self.slot.trim_pixels_maintenance(&self.media, self.viewing_pin(), pinned);
     }
 
     /// Drops all decoded CPU pixels across inline attachments, `media:` refs, and markdown
@@ -377,7 +377,7 @@ impl MediaStore {
         }
         drop((state, refs));
         self.slot.evict_local_and_global_ref_bytes(REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET, None, false);
-        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), None);
+        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), Pin::None);
         self.markdown.rest();
         self.slot.shrink_tables(0);
     }
