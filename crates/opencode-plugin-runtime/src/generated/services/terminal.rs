@@ -40,6 +40,7 @@ pub trait Service: 'static {
     /// This window can start terminals: its server has them and the window isn't read-only.
     fn available(&self, ctx: &mut HostCtx<'_>) -> JsResult<bool>;
     /// Starts a terminal in the session (the routed one by default) and opens its tab beside its others, or where Settings place a first one; it takes the keyboard.
+    #[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)]
     fn new(&self, ctx: &mut HostCtx<'_>, session_id: Option<String>) -> JsResult<()>;
     /// `terminal.toggle`: a new terminal when the routed session has none; the active terminal's pane hides while its tab shows; otherwise its tab opens and takes the keyboard.
     fn toggle(&self, ctx: &mut HostCtx<'_>) -> JsResult<()>;

@@ -50,7 +50,6 @@ pub fn on_open_picker(app: &mut App, sid: &str, background: bool) {
     ws.narrow = ws.narrow.step(crate::files::narrow::NarrowFilesEvent::AllFiles);
 }
 
-/// `Workspace.OpenTree`, `Workspace.OpenDocument`, `Workspace.OpenFile`, and `Workspace.OpenFileSource`.
 /// Contract-bound body of `Workspace.OpenFile(sessionId, path, options?)`.
 pub(crate) fn open_file_spec(
     ctx: &mut HostCtx<'_>,
@@ -175,6 +174,8 @@ pub(crate) fn open_file_spec(
     })
 }
 
+/// `Workspace.OpenTree`, `Workspace.OpenDocument`, and `Workspace.OpenFileSource`
+/// (`Workspace.OpenFile` is registered by `services::workspace`).
 pub fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
     method(ctx, obj, "OpenTree", |ctx, args| {
         let directory = arg_str(ctx, args, 0)?;

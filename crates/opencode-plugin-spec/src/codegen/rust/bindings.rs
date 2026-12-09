@@ -456,6 +456,9 @@ fn emit_service_file(c: &Contract, s: &Service) -> Result<String, String> {
             sig_args.push(format!("{pname}: {}", codec.rust_ty));
         }
         o.line(&format!("    /// {}", m.doc));
+        if rs_name == "new" {
+            o.line("    #[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)]");
+        }
         if m.yields {
             let async_ty = map_async_return(c, &owner, &parsed.ret)?;
             sig_args.push(format!("done: TypedCompleter<{async_ty}>"));

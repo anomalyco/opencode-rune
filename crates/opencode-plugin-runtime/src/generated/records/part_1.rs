@@ -39,6 +39,7 @@ pub mod audio_play_options {
     pub const KEY_VOLUME: Key = Key::new("volume");
 
     /// Reads `AudioPlayOptions` directly from a JS object using static keys.
+    #[allow(clippy::field_reassign_with_default)]
     pub fn decode_fields(ctx: &HostCtx<'_>, obj: Val) -> JsResult<spec::AudioPlayOptions> {
         let mut out = spec::AudioPlayOptions::default();
         out.volume = ctx.obj_get_f64(obj, KEY_VOLUME);
@@ -55,6 +56,7 @@ pub mod audio_speak_options {
     pub const KEY_RATE: Key = Key::new("rate");
 
     /// Reads `AudioSpeakOptions` directly from a JS object using static keys.
+    #[allow(clippy::field_reassign_with_default)]
     pub fn decode_fields(ctx: &HostCtx<'_>, obj: Val) -> JsResult<spec::AudioSpeakOptions> {
         let mut out = spec::AudioSpeakOptions::default();
         out.voice = ctx.obj_get(obj, KEY_VOICE).and_then(|v| ctx.as_str(v));
@@ -382,6 +384,7 @@ pub mod number_format {
     pub const KEY_LOCALE_PATTERN: Key = Key::new("localePattern");
 
     /// Reads `NumberFormat` directly from a JS object using static keys.
+    #[allow(clippy::field_reassign_with_default)]
     pub fn decode_fields(ctx: &HostCtx<'_>, obj: Val) -> JsResult<spec::NumberFormat> {
         let mut out = spec::NumberFormat::default();
         if let Some(raw) = ctx.obj_get(obj, KEY_STYLE).and_then(|v| ctx.as_str(v)) {

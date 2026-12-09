@@ -25,7 +25,7 @@ pub const SERVICE: &str = "Models";
 pub const HALVES: &[spec::Half] = &[spec::Half::Window, spec::Half::App];
 pub const SIGNALS: &[&str] = &["Changed"];
 /// Methods opted out with `"rust": false` in `contract.json` (registered manually alongside [`register`]).
-pub const HANDWRITTEN: &[&str] = &["SetBadges"];
+pub const HANDWRITTEN: &[&str] = &["SetBadges", "SetGoUsage"];
 pub const KEY_GET: Key = Key::new("Get");
 pub const KEY_LIST: Key = Key::new("List");
 pub const KEY_SET_BADGES: Key = Key::new("SetBadges");
@@ -37,12 +37,10 @@ pub trait Service: 'static {
     fn get(&self, ctx: &mut HostCtx<'_>, provider_id: String, model_id: String) -> JsResult<Encoded<spec::ModelInfo>>;
     /// Every model currently in the host's catalog.
     fn list(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::ModelEntry>>>;
-    /// Replaces this plugin's OpenCode Go usage meter in the model picker header. Pass `null | undefined` to clear it. Window halves only.
-    fn set_go_usage(&self, ctx: &mut HostCtx<'_>, go: Option<spec::GoUsage>) -> JsResult<()>;
 }
 
 /// Registers the contract-bound `Models` methods on `obj` using static keys after checking `half`.
-/// Handwritten opt-outs (attach separately): "SetBadges".
+/// Handwritten opt-outs (attach separately): "SetBadges", "SetGoUsage".
 pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, svc: Rc<S>) -> JsResult<()> {
     check_service_half(SERVICE, HALVES, half)?;
     let svc_0 = Rc::clone(&svc);
@@ -51,13 +49,8 @@ pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, s
         let p1 = arg_str(ctx, args, 1)?;
         Ok(svc_0.get(ctx, p0, p1)?.into_val(ctx))
     });
-    let svc_1 = Rc::clone(&svc);
     method(ctx, obj, KEY_LIST.as_str(), move |ctx, _args| {
-        Ok(svc_1.list(ctx)?.into_val(ctx))
-    });
-    method(ctx, obj, KEY_SET_GO_USAGE.as_str(), move |ctx, args| {
-        let p0 = arg_opt_record::<spec::GoUsage>(ctx, args, 0, "GoUsage")?;
-        Ok(svc.set_go_usage(ctx, p0)?.encode_val(ctx))
+        Ok(svc.list(ctx)?.into_val(ctx))
     });
     Ok(())
 }

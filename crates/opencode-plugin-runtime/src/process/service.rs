@@ -322,8 +322,8 @@ fn run(
 ) {
     let spec = spec_from_contract(raw_spec, true);
     let detached = spec.detached;
-    let out: Arc<Mutex<(String, String, Option<TypedCompleter<spec::ProcessOutput>>)>> =
-        Arc::new(Mutex::new((String::new(), String::new(), Some(done))));
+    type RunOutput = Arc<Mutex<(String, String, Option<TypedCompleter<spec::ProcessOutput>>)>>;
+    let out: RunOutput = Arc::new(Mutex::new((String::new(), String::new(), Some(done))));
     let control: Arc<Mutex<Option<Control>>> = Arc::default();
     let held = control.clone();
     let launched = launch(spec, move |event| {

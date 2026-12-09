@@ -331,7 +331,7 @@ impl svc_bindings::layout::Service for LayoutHost {
                 .get(&crate::panels::SIDE)
                 .sessions
                 .get(root)
-                .map(|st| st.tab_state.tabs.all.iter().cloned().collect())
+                .map(|st| st.tab_state.tabs.all.clone())
                 .unwrap_or_default();
             Ok(list.into())
         })

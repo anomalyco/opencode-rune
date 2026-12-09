@@ -17,7 +17,6 @@ const MAX_GHOST_CHARS: usize = 200;
 
 pub use opencode_plugin_spec::{
     ComposerAttachmentPatch, ComposerFileAttachmentSpec, ComposerNoteAttachmentSpec,
-    GhostTextOptions,
 };
 
 /// Monotonic id generator for plugin-created composer attachments.

@@ -573,12 +573,10 @@ pub fn model_version(app: &App, provider: &str, model: &str) -> u64 {
     h.finish()
 }
 
-struct ModelsHost {
-    window: bool,
-    vmx: Rc<Vmx>,
-}
+struct ModelsHost;
 
 impl models_binding::Service for ModelsHost {
+
     fn get(
         &self,
         ctx: &mut HostCtx<'_>,
@@ -660,35 +658,11 @@ impl models_binding::Service for ModelsHost {
         Ok(Encoded::Ready(list))
     }
 
-    fn set_go_usage(&self, _ctx: &mut HostCtx<'_>, go: Option<spec::GoUsage>) -> JsResult<()> {
-        if !self.window {
-            return Err(JsError::runtime("Models.SetGoUsage is only available in the window half"));
-        }
-        let parsed = go.map(|g| {
-            let win = |w: spec::GoUsageWindow| session_view::pickers::GoWindow {
-                percent: w.percent,
-                limited: w.limited,
-                resets_at: w.resets_at,
-            };
-            session_view::pickers::GoUsage {
-                rolling: win(g.rolling),
-                weekly: win(g.weekly),
-                monthly: win(g.monthly),
-            }
-        });
-        cx::ask(&self.vmx.half.id, cx::Request::SetGoUsage { vm: self.vmx.vm.get(), go: parsed });
-        Ok(())
-    }
 }
 
 pub(super) fn build_models(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
-    models_binding::register(
-        ctx,
-        obj,
-        spec_half(vmx.half.kind),
-        Rc::new(ModelsHost { window, vmx: vmx.clone() }),
-    )?;
+    models_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(ModelsHost))?;
     let v = vmx.clone();
     method(ctx, obj, models_binding::KEY_SET_BADGES.as_str(), move |ctx, args| {
         const KEY_PROV: Key = Key::new("providerId");
@@ -728,6 +702,53 @@ pub(super) fn build_models(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> Js
             }
         }
         cx::ask(&v.half.id, cx::Request::SetModelBadges { vm: v.vm.get(), badges: map });
+        Ok(Val::UNDEFINED)
+    });
+    // Handwritten opt-out (`rust: false`): floors fractional `resetsAt` floats, checks window half
+    // before decoding, and preserves legacy `"Models.SetGoUsage..."` error messages.
+    let v = vmx.clone();
+    method(ctx, obj, models_binding::KEY_SET_GO_USAGE.as_str(), move |ctx, args| {
+        const KEY_ROLLING: Key = Key::new("rolling");
+        const KEY_WEEKLY: Key = Key::new("weekly");
+        const KEY_MONTHLY: Key = Key::new("monthly");
+        const KEY_PERCENT: Key = Key::new("percent");
+        const KEY_LIMITED: Key = Key::new("limited");
+        const KEY_RESETS_AT: Key = Key::new("resetsAt");
+        if !window {
+            return Err(JsError::runtime("Models.SetGoUsage is only available in the window half"));
+        }
+        let go_val = arg_val(args, 0);
+        let parsed = if go_val.is_nullish() {
+            None
+        } else {
+            if !ctx.is_object(go_val) {
+                return Err(JsError::type_error("Models.SetGoUsage expects an object or null"));
+            }
+            let window_of = |key: Key, name: &str| -> JsResult<session_view::pickers::GoWindow> {
+                let w = ctx
+                    .obj_get(go_val, key)
+                    .filter(|v| ctx.is_object(*v))
+                    .ok_or_else(|| JsError::type_error(format!("Models.SetGoUsage: missing {name}")))?;
+                let percent = ctx
+                    .obj_get_f64(w, KEY_PERCENT)
+                    .ok_or_else(|| JsError::type_error(format!("Models.SetGoUsage.{name}: missing percent")))?;
+                let limited = ctx
+                    .obj_get(w, KEY_LIMITED)
+                    .and_then(Val::as_bool)
+                    .ok_or_else(|| JsError::type_error(format!("Models.SetGoUsage.{name}: missing limited")))?;
+                let resets_at = ctx
+                    .obj_get_f64(w, KEY_RESETS_AT)
+                    .ok_or_else(|| JsError::type_error(format!("Models.SetGoUsage.{name}: missing resetsAt")))?
+                    .floor() as i64;
+                Ok(session_view::pickers::GoWindow { percent, limited, resets_at })
+            };
+            Some(session_view::pickers::GoUsage {
+                rolling: window_of(KEY_ROLLING, "rolling")?,
+                weekly: window_of(KEY_WEEKLY, "weekly")?,
+                monthly: window_of(KEY_MONTHLY, "monthly")?,
+            })
+        };
+        cx::ask(&v.half.id, cx::Request::SetGoUsage { vm: v.vm.get(), go: parsed });
         Ok(Val::UNDEFINED)
     });
     lazy_signals(ctx, vmx, obj, models_binding::SERVICE, models_binding::SIGNALS)

@@ -229,6 +229,7 @@ fn render_record_block(c: &Contract, t: &TypeDef, sync: bool, async_out: bool) -
     if t.field_decode {
         o.blank();
         o.line(&format!("    /// Reads `{}` directly from a JS object using static keys.", t.name));
+        o.line("    #[allow(clippy::field_reassign_with_default)]");
         o.line(&format!("    pub fn decode_fields(ctx: &HostCtx<'_>, obj: Val) -> JsResult<spec::{}> {{", t.name));
         o.line(&format!("        let mut out = spec::{}::default();", t.name));
         for f in &fields {
