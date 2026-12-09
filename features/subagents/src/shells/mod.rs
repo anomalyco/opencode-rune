@@ -264,15 +264,15 @@ pub fn held(host: &dyn SubagentsHost) -> bool {
     activity::held(&host.shells().activity, &work(host))
 }
 
+pub(crate) fn held_counts(host: &dyn SubagentsHost) -> (usize, usize) {
+    let (a, w) = (&host.shells().activity, work(host));
+    (usize::from(activity::held_script(a, &w)), usize::from(activity::held(a, &w)))
+}
+
 /// Reuses already-computed capsule slices for the active session without building `Work` twice.
-pub(crate) fn held_for(
-    host: &dyn SubagentsHost,
-    subagents: &[crate::Running],
-    scripts: &[jobs::Script],
-    shells: &[&Shell],
-) -> bool {
-    if host.shells().activity.shown().is_none() {
-        return false;
+pub(crate) fn held_for(host: &dyn SubagentsHost, subagents: &[crate::Running], scripts: &[jobs::Script], shells: &[&Shell]) -> (usize, usize) {
+    if !host.shells().activity.is_detail() {
+        return (0, 0);
     }
     let w = Work {
         enabled: host.background_activity_enabled(),
@@ -280,7 +280,8 @@ pub(crate) fn held_for(
         scripts: scripts.iter().map(|s| s.id.clone()).collect(),
         shells: shells.iter().map(|sh| sh.id.clone()).collect(),
     };
-    activity::held(&host.shells().activity, &w)
+    let a = &host.shells().activity;
+    (usize::from(activity::held_script(a, &w)), usize::from(activity::held(a, &w)))
 }
 
 /// Tells the list's machine `event` and runs what it asks for.
@@ -505,7 +506,7 @@ pub fn sync_capsule(host: &dyn SubagentsHost, active_session: Option<&str>) -> b
         match active_session {
             Some(id) if host.active_session_id() == Some(id) => {
                 let w = &sh.work;
-                (w.subagents.len(), w.scripts.len(), w.shells.len() + usize::from(activity::held(&sh.activity, w)))
+                (w.subagents.len(), w.scripts.len() + usize::from(activity::held_script(&sh.activity, w)), w.shells.len() + usize::from(activity::held(&sh.activity, w)))
             }
             Some(id) => crate::counts(host, id),
             None => (0, 0, 0),
@@ -557,7 +558,7 @@ pub fn poll(host: &mut dyn SubagentsHost, tx: &mut Tx) -> bool {
     }
     let current_work = work(host);
     if current_work != host.shells().work {
-        dispatch_with_work(host, Event::WorkSynced, current_work);
+        dispatch_with_work(host, Event::WorkSynced { now }, current_work);
     }
     let shown = followed(host);
     if !shown.is_empty() || host.shells().follow.shows_any() {

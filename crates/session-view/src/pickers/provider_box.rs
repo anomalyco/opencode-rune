@@ -61,7 +61,8 @@ fn b(a: f32) -> Color {
 /// A maker's hue for the tinted box: terracotta Claude, emerald OpenAI, indigo DeepSeek, else
 /// slate blue, each in a dark and a light reading.
 fn hue(provider: &str, model: &str, dark: bool) -> Color {
-    let has = |words: &[&str]| words.iter().any(|w| provider.contains(w) || model.contains(w));
+    let maker = opencode_ui::provider_mark::downstream_maker(model).unwrap_or("");
+    let has = |words: &[&str]| words.iter().any(|w| provider.contains(w) || model.contains(w) || maker == *w);
     let (d, l) = if has(&["anthropic", "claude"]) {
         ("#D98A6C", "#B25F3E")
     } else if has(&["openai", "gpt"]) {
@@ -79,12 +80,9 @@ fn tile_ink(p: &Pal) -> Color {
     if p.dark { w(0.80) } else { b(0.66) }
 }
 
-/// The provider's own glyph: by the model's vendor prefix, the provider's id, or its id less
-/// `console-` (`provider_mark::icon_for`).
+/// The provider's own glyph: by the model's vendor prefix or downstream maker, the provider's id,
+/// or its id less `console-` (`provider_mark::icon_for`).
 fn named(provider: &str, model: &str) -> Option<&'static rune::Icon> {
-    if provider == "opencode" {
-        return rune_theme_opencode::provider_icons::named("opencode");
-    }
     opencode_ui::provider_mark::icon_for(provider, None, Some(model))
 }
 
