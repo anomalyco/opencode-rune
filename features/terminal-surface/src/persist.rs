@@ -381,11 +381,11 @@ impl Snapshot {
                 if !full_capture && let Some(c) = prev.and_then(|s| s.rows.get(&key)) {
                     if c.meta == meta && (!c.incomplete || self.urgency == SaveUrgency::Title) { reused.push(key); continue; }
                     if self.urgency == SaveUrgency::Title || (!c.incomplete && c.meta.is_title_only_diff(&meta)) {
-                        plan.push((key, true, pending));
+                        plan.push((key, true, c.incomplete, pending));
                         continue;
                     }
                 }
-                plan.push((key, false, pending));
+                plan.push((key, false, false, pending));
             }
         });
 
@@ -393,8 +393,9 @@ impl Snapshot {
             .into_iter()
             .map(|(k, meta, sw)| (k, Some(CachedRow { meta, json: sw.to_json().to_string(), incomplete: false })))
             .collect();
-        for (key, patch_only, pending) in plan {
-            let (sw, incomplete) = materialize_workspace(&self.server, &key, pending, patch_only, timeout);
+        for (key, patch_only, was_incomplete, pending) in plan {
+            let (sw, had_timeout) = materialize_workspace(&self.server, &key, pending, patch_only, timeout);
+            let incomplete = had_timeout || (patch_only && was_incomplete);
             let row = (!sw.all.is_empty()).then(|| CachedRow { meta: WorkspaceMeta::from_stored(&sw), json: sw.to_json().to_string(), incomplete });
             updated.insert(key, row);
         }
@@ -495,12 +496,11 @@ fn save(mut snapshot: Snapshot, urgency: SaveUrgency) {
     });
     snapshot.urgency = merged_urgency;
     p.snapshots.push(snapshot);
-    let delay = match (p.timer, merged_urgency, urgency) {
-        (SaveTimer::Armed { urgency: SaveUrgency::Normal, .. }, _, SaveUrgency::Title) => return,
-        (SaveTimer::Armed { urgency: SaveUrgency::Title, .. }, SaveUrgency::Title, _) => return,
-        // Re-arm on `Normal` so an expiring timer cannot consume a close/quit snapshot as partial before `flush()`.
-        (_, SaveUrgency::Normal, _) => SAVE_DELAY,
-        (SaveTimer::Idle, SaveUrgency::Title, _) => {
+    let delay = match (p.timer, merged_urgency) {
+        (SaveTimer::Armed { urgency: SaveUrgency::Normal, .. }, _) => return,
+        (SaveTimer::Armed { urgency: SaveUrgency::Title, .. }, SaveUrgency::Title) => return,
+        (_, SaveUrgency::Normal) => SAVE_DELAY,
+        (SaveTimer::Idle, SaveUrgency::Title) => {
             let now = rune::time::Instant::now();
             p.last_write
                 .map(|at| (at + TITLE_SAVE_COOLDOWN).saturating_duration_since(now).max(TITLE_SAVE_DELAY))
