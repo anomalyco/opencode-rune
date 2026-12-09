@@ -59,6 +59,18 @@ pub struct Row {
     pub pending: bool,
 }
 
+impl Row {
+    /// Timeline destination key when this queued row promotes to a pending/delivered steer:
+    /// attachment-only rows mount `ui-{id}/attachments` without a `u-{id}/bubble` text bubble.
+    pub fn steer_target_key(&self) -> String {
+        if self.text.is_empty() && self.preview.is_none() && self.quotes == 0 && self.files > 0 {
+            format!("ui-{}/attachments", self.id)
+        } else {
+            format!("u-{}/bubble", self.id)
+        }
+    }
+}
+
 type QueueRow = Row;
 
 /// Extracted display fields for one queued prompt row (`queuedPromptRows`, `opencode#67544`).
@@ -502,7 +514,7 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
     let busy = st.busy;
     let counts = counts_label(r);
     let label = row_a11y_label(r, &counts);
-    let (ss, is, from) = (session.to_owned(), r.id.clone(), st.key.clone());
+    let (ss, is, from, target) = (session.to_owned(), r.id.clone(), st.key.clone(), r.steer_target_key());
     let (su, iu) = (session.to_owned(), r.id.clone());
     let (sr, ir) = (session.to_owned(), r.id.clone());
     let (se, ie) = (session.to_owned(), r.id.clone());
@@ -537,14 +549,17 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
             // Smooth timeline flies the row into its bubble from the key it shows under, its
             // prompt's as first queued (`row_key`), so a row edited since still launches.
             if s.queue_flights(&ss) {
+                tx.animated();
                 tx.motion(opencode_ui::roll::SLIDE);
                 tx.follow_edge();
                 tx.unclipped_flights();
                 if let Some(gate) = s.pending_launch_gate(&is) {
-                    tx.launch_gated(from.clone(), format!("u-{is}/bubble"), gate);
+                    tx.launch_gated(from.clone(), target.clone(), gate);
                 } else {
-                    tx.launch(from.clone(), format!("u-{is}/bubble"));
+                    tx.launch(from.clone(), target.clone());
                 }
+            } else {
+                tx.instant();
             }
             super::steer_queued(s, &ss, &is);
         })
@@ -564,7 +579,8 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
         dim,
         &counts,
         row()
-            .key("edit")
+            .key(if st.editing { "edit-open" } else { "edit" })
+            .transition(rune::Transition::none())
             .role("button")
             .label(label)
             .self_start()

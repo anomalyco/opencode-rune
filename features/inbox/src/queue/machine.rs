@@ -94,6 +94,7 @@ impl Operation {
     /// The strip hides its row while it runs or waits.
     fn hides(&self) -> bool {
         matches!(self, Operation::Steer { .. } | Operation::Remove { .. })
+            || matches!(self, Operation::Edit(e) if e.delivery == Delivery::Steer)
     }
 
     /// Leaves the composer free, so a row can be edited while it runs (`isConcurrent`).
@@ -342,11 +343,8 @@ impl Queue {
             .filter_map(|item| {
                 let id = item.id.as_str();
                 // A re-admitted copy stays hidden while the row it replaces is listed, so the strip
-                // keeps its order; a steered edit leaves the strip once the server admits it.
+                // keeps its order; a steered edit's original is hidden immediately by `Operation::hides`.
                 if moves.iter().any(|(old, next)| next == id && listed(old)) {
-                    return None;
-                }
-                if edits.iter().any(|e| e.original == id && e.admitted && e.delivery == Delivery::Steer) {
                     return None;
                 }
                 let edit = edits.iter().rev().find(|e| e.original == id || e.moved.iter().any(|(o, n)| *o == e.original && n == id));

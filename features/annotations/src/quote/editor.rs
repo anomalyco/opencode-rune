@@ -136,10 +136,11 @@ fn send(host: &mut dyn QuoteHost, tx: &mut Tx) {
     };
     for effect in effects {
         let comment::Effect::Send { attempt, key, comment } = effect;
+        let from = if comment.trim().is_empty() { "quote-comment" } else { "quote-comment-field" };
         if let Some(quote) = host.quotes_mut().items.iter_mut().find(|q| q.key == key).and_then(|q| q.comment.quote_mut()) {
             quote.comment = Some(comment);
         }
-        let result = match host.send_quote(key, tx) {
+        let result = match host.send_quote(key, Some(from), tx) {
             None => Some(SendResult::Failed),
             Some(None) => Some(SendResult::Accepted),
             Some(Some(id)) => {

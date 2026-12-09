@@ -298,6 +298,8 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             )
         });
         let keys = specs.clone();
+        let near_tail_launch = s.active_session_id() == Some(id)
+            && s.working_state().fades.near_tail(id, s.clock());
         let id = id.to_owned();
         let p = *p;
         let n = specs.len();
@@ -349,8 +351,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             // session/timeline/virtualizer.tsx`, `defaultRangeExtractor` with overscan: 2).
             // Rune's generic pinned-list default forces at least 32 rows to mount. A chat
             // row can be many screens of Markdown, making every tab visit shape and lay out
-            // dozens of invisible replies. Use a viewport budget instead, including at end.
-            .virtual_overscan(0.5, 0.25)
+            // dozens of invisible replies. Use a viewport budget instead, including at end;
+            // widen the bottom overscan on the single commit frame of a near-bottom (`!far`)
+            // submit so `u-{local}` / `ui-{local}` mounts before `scroll_to_y` jumps to `max`.
+            .virtual_overscan(0.5, if near_tail_launch { 2.0 } else { 0.25 })
             // Switching back starts from the heights this tab already drew, rather than
             // mounting a screenful of 80 pt estimates that may each be 2,000 pt replies.
             .virtual_row_heights(move |s: &S, i| s.with_transcript(&height_id, |t| {

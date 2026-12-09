@@ -65,7 +65,9 @@ impl QueueHost for App {
     }
 
     fn queue_flights(&self, session: &str) -> bool {
-        session_view::TimelineHost::smooth_timeline(self) && self.timeline_fx.ends.at_end(session)
+        session_view::TimelineHost::smooth_timeline(self)
+            && !session_view::TimelineHost::reduced_motion(self)
+            && self.timeline_fx.ends.at_end(session)
     }
     fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
         Some(session_view::TimelineHost::working_state(self).fades.launch(prompt))
@@ -377,8 +379,8 @@ impl App {
         edit_queued(self, session, id)
     }
 
-    pub fn confirm_queue_edit(&mut self, alternate: bool) {
-        confirm_edit(self, alternate);
+    pub fn confirm_queue_edit(&mut self, alternate: bool) -> ConfirmedEdit {
+        confirm_edit(self, alternate)
     }
 
     pub(crate) fn park_queue_edit(&mut self, session: &str) {

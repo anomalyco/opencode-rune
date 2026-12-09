@@ -27,33 +27,37 @@ pub const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 /// Shell mode's editor (`editor.tsx:322`): the prompt's 13/20 at 440 in the mono face, -0.04 tracking.
 pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
-/// Where sent prompt `local` shows up. When the timeline shows its end, every prompt — short,
-/// wrapped, or scrolled past `COMPOSER_MAX_H` — rises cleanly out of the editor slot on one
-/// unified `SLIDE` spring (Rune's slot-clipped `Tx::launch_gated` masks the bottom edge at the
-/// composer toolbar and holds `Pending` invisible until landing). Read further up, nothing flies:
-/// the timeline cuts to its end, where the message already stands.
+/// Where sent prompt `local` shows up. Near the timeline's end (`at_end`, or detached within the
+/// Jump-to-latest threshold), every prompt — short, wrapped, attachment-only, or scrolled past
+/// `COMPOSER_MAX_H` — rises cleanly out of the composer on one unified `SLIDE` spring while
+/// `scroll_to_y(..., f32::MAX)` re-attaches `stick_bottom` (remounting any culled virtual rows
+/// under `Commit::Instant` inside Rune's `scroll_to_offsets`). Read past the Jump-to-latest
+/// threshold (`far`), the timeline cuts straight to its end while the composer shrinks smoothly.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
-    if s.ends().at_end(session) {
-        if s.smooth_timeline() && !s.reduced_motion() {
-            // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
-            // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
-            tx.animated();
-            tx.unclipped_flights();
-        }
+    let at_end = s.ends().at_end(session);
+    let was_far = !at_end && s.ends().far(session);
+    if !at_end {
+        s.ends_mut().set_at_end(session, true);
+        tx.scroll_to_y(format!("scroll-{session}"), f32::MAX);
+    }
+    if s.smooth_timeline() && !s.reduced_motion() {
+        // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
+        // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
+        tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
         tx.follow_edge();
-        let gate = s.working_state().fades.launch(local);
-        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
+        if was_far {
+            s.working_state().fades.cut();
+        } else {
+            if !at_end {
+                s.working_state().fades.note_near_tail(session, s.clock());
+            }
+            tx.unclipped_flights();
+            attachments::launch_prompt(s, session, local, from, tx);
+        }
     } else {
-        // Re-attach follow immediately alongside an instant jump to the end (`interaction.ts:183-199`).
-        // `scroll_to_y(..., f32::MAX)` under `tx.instant()` clamps to `st.max`, pins `stick_bottom`,
-        // and remounts culled tail rows under `Commit::Instant`, whereas `scroll_to_bottom_instant`
-        // remounts with `Tx::default()` (`cut = false`) while `keys_fresh` is set and would re-grow
-        // offscreen settled rows from 0.
-        s.ends_mut().set_at_end(session, true);
         s.working_state().fades.cut();
         tx.instant();
-        tx.scroll_to_y(format!("scroll-{session}"), f32::MAX);
     }
 }
 
@@ -63,11 +67,13 @@ pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, fro
         if s.smooth_timeline() && !s.reduced_motion() {
             tx.animated();
             tx.unclipped_flights();
+            tx.motion(opencode_ui::roll::SLIDE);
+            tx.follow_edge();
+            attachments::launch_prompt(s, session, local, from, tx);
+        } else {
+            s.working_state().fades.cut();
+            tx.instant();
         }
-        tx.motion(opencode_ui::roll::SLIDE);
-        tx.follow_edge();
-        let gate = s.working_state().fades.launch(local);
-        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     } else if s.smooth_timeline() && !s.reduced_motion() {
         s.working_state().fades.cut();
         tx.animated();

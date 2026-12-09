@@ -475,7 +475,7 @@ fn add_line_comment(host: &mut dyn LineCommentsHost, spot: &Spot, selection: Ran
         origin: Some(spot.surface.origin()),
         id: Some(id.clone()),
     });
-    if send && host.send_comment(key, tx).is_some() {
+    if send && host.send_comment(key, Some("line-comment-field"), tx).is_some() {
         remove_line_comment(host, &spot.session, &id);
     }
 }
@@ -503,7 +503,7 @@ fn update_line_comment(host: &mut dyn LineCommentsHost, spot: &Spot, id: &str, s
             key = Some(item.key);
         }
     }
-    if send && let Some(key) = key && host.send_comment(key, tx).is_some() {
+    if send && let Some(key) = key && host.send_comment(key, Some("line-comment-field"), tx).is_some() {
         remove_line_comment(host, &spot.session, id);
     }
 }
