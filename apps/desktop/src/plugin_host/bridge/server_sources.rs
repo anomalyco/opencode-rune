@@ -103,7 +103,6 @@ pub fn call(app: &mut App, key: &str, name: &str, settle: Option<Settle>, tx: &m
     let Some((plugin, rec)) = all().into_iter().find(|(plugin, _, r)| format!("{plugin}:{}", r.id) == key).map(|(p, _, r)| (p, r)) else { return false };
     let is_running = app.plugins.find(&plugin).is_some_and(|i| app.plugins.list[i].running());
     if !is_running {
-        crate::plugin_host::doze_owed(app);
         let source_key = format!("{plugin}.{}", rec.source);
         let recorded = crate::plugin_host::dormant::recorded_fn(app, &plugin, "server_sources", &source_key, name);
         let deferred_action = name != "reconnect"

@@ -62,10 +62,10 @@ pub fn setup(app: &mut App, waker: Waker) {
     // (`first_screen`); a headless run (no first-frame hook) starts them all.
     let builtins = sources::builtins();
     app.plugins.dormant.ensure_read();
-    let first = (!crate::headless()).then(|| first_screen::plugins(app, &builtins));
+    let first = (!crate::headless()).then(|| first_screen::plan(app, &builtins));
     let (now, later): (Vec<_>, Vec<_>) = builtins
         .into_iter()
-        .partition(|f| first.as_ref().is_none_or(|ids| ids.contains(&f.manifest.id.as_str())));
+        .partition(|f| first.as_ref().is_none_or(|p| p.full.contains(&f.manifest.id.as_str())));
     let start_now = known && stores::answers();
     // The ones with a record of this build go to sleep with it just after the first frame
     // (`doze_owed`): nothing they contribute draws in it (`first_screen`).
@@ -81,8 +81,8 @@ pub fn setup(app: &mut App, waker: Waker) {
     if !adopt_now.is_empty() {
         adopt(app, adopt_now);
     }
-    if start_now && first.is_some() {
-        first_screen::boot_server_app_halves(app);
+    if start_now && let Some(plan) = first {
+        first_screen::boot_server_app_halves(app, plan.app_only);
     }
     // A side panel open on New tab lists the sleeping built-ins' entries from their records
     // (`first_screen`): those go to sleep before this frame, not after it.

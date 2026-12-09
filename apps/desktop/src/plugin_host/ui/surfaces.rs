@@ -363,7 +363,7 @@ pub fn server_cover(app: &App, p: &Pal, key: &str, rec: &crate::plugin_host::Ser
         if crate::plugin_host::dormant::recorded_fn(app, plugin, "server_sources", &format!("{plugin}.{}", rec.source), "cover") {
             crate::plugin_host::dormant::want_now(app, plugin);
             // Keep the tab covered with the same base fill while the dormant window VM wakes on
-            // the next turn, preventing a one-frame flash of the disconnected tab underneath.
+            // the next available host turn, preventing a flash of the disconnected tab underneath.
             return Some(col().key(format!("plugin-server-cover-{key}")).fill(p.bg_base).on_press(|_: &mut App| {}));
         }
         return None;

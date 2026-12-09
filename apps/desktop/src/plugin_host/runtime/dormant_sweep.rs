@@ -579,9 +579,22 @@ pub(super) fn source_active(id: &str) -> bool {
         || crate::plugin_host::server_sources::pending_sources().iter().any(|(p, _)| p == id)
 }
 
+/// Whether plugin `id`'s source `source` registers a `cover` handler (live, asleep, or via `record`).
+fn source_has_cover(app: &App, id: &str, source: &str, record: Option<&Record>) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if let Some(p) = plugins.find(id).map(|i| &plugins.list[i]) && p.running() {
+        return p.half.contribs.borrow().server_sources.iter().any(|c| c.spec.id == source && c.f("cover").is_some());
+    }
+    let key = format!("{id}.{source}");
+    let rec = record.or_else(|| plugins.dormant.asleep.get(id).map(|a| &a.record));
+    rec.and_then(|r| r.window.get("server_sources"))
+        .is_some_and(|es| es.iter().any(|e| e.key == key && e.fns.iter().any(|f| f == "cover")))
+}
+
 /// Whether the active route (`Route::Session` / `Route::Draft`) is currently viewing a non-`Ready`
-/// server owned by plugin `id` (keeping a server cover and its per-visit `offered` state live).
-pub(super) fn route_on_non_ready_server(app: &App, id: &str) -> bool {
+/// server owned by plugin `id` whose source registers a `cover` renderer (keeping the cover and
+/// its per-visit `offered` state live without waking or pinning cover-less plugins such as `wsl`).
+pub(super) fn route_on_non_ready_server_cover(app: &App, id: &str, record: Option<&Record>) -> bool {
     let server_key = match rune::Tracked::untracked(&app.route) {
         crate::Route::Session { server, .. } => Some(server.as_str()),
         crate::Route::Draft(tab_id) => rune::Tracked::untracked(&app.tabs)
@@ -598,6 +611,7 @@ pub(super) fn route_on_non_ready_server(app: &App, id: &str) -> bool {
             plugin == id
                 && rec.id == server_id
                 && rec.state != opencode_plugin_spec::ServerState::Ready
+                && source_has_cover(app, id, &rec.source, record)
         })
 }
 
@@ -726,16 +740,20 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
     };
     drop(calls);
     // `server_sources::call` and `surfaces::server_cover` wake dormant window halves on demand, so
-    // a server-source plugin's window half stays awake only while Settings › Servers is open for
-    // it, while the active route views a non-`Ready` server of its own (cover + per-visit `offered`
-    // state), while `app_half` has transient async work in flight (not long-lived `Process.Spawn`
-    // tunnels/sidecars in `procs`), or while any entry is `Starting`.
+    // a dual-half server-source plugin's window half stays awake only while Settings › Servers is
+    // open, the active route views a non-`Ready` server with a `cover` renderer, `app_half` has
+    // transient async work (not long-lived `Process.Spawn` tunnels/sidecars), or any entry is
+    // `Starting`. Window-only server-source plugins stay pinned whenever `source_active(id)`.
     let has_server_source = !half.contribs.borrow().server_sources.is_empty();
     let source_busy = has_server_source
-        && ((app.settings_open() && source_active(id))
-            || route_on_non_ready_server(app, id)
-            || app_async_busy(id)
-            || source_starting(id));
+        && if plugins.list[i].manifest.app.is_some() {
+            (app.settings_open() && source_active(id))
+                || route_on_non_ready_server_cover(app, id, None)
+                || app_async_busy(id)
+                || source_starting(id)
+        } else {
+            source_active(id)
+        };
     // `opencode_plugin_runtime::contracts::CONTRACTS` is thread-local: if this window's VM is the
     // active provider of any `Kind::Window` contract (e.g. `review.*`, `browser.chrome`), keep it
     // awake while another live window exists so sleeping it cannot withdraw a sibling window's
