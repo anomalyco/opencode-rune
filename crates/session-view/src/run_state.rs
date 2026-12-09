@@ -135,11 +135,79 @@ pub fn open_retry<'a>(t: &'a Transcript, revert: Option<&str>) -> Option<&'a Ret
 pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
     match derive_raw(s, session) {
         SessionRunState::Running(raw) => {
-            let separate = s.timeline_detail().placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
-            SessionRunState::Running(s.working_state().steady.borrow().read(session, raw, separate))
+            let detail = s.timeline_detail();
+            let separate = detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
+            let thought_folded = !separate && (raw == LiveActivity::Thinking || thought_folded_in_group(s, session, &detail));
+            SessionRunState::Running(s.working_state().steady.borrow().read(session, raw, separate, thought_folded))
         }
         run => run,
     }
+}
+
+/// Whether the active unended run's latest thought folded into an activity group (`Explored ...`)
+/// rather than settling onto its own visible `Thought` row (`turns::view::group`).
+pub(crate) fn thought_folded_in_group<S: TimelineHost>(s: &S, session: &str, detail: &crate::detail::Detail) -> bool {
+    use crate::activity::rules::{self, Layout};
+    use crate::detail::{Category, Placement, notice_placement};
+    use opencode_kit::model::{NoticeKind, TextPhase};
+    if detail.placement(Category::Thinking) != Placement::Grouped
+        || s.session_revert(session).is_some()
+        || s.subagents_awaited(session) > 0
+    {
+        return false;
+    }
+    let executing = s.is_session_executing(session);
+    s.with_transcript(session, |t| {
+        let mut saw_grouped_after = false;
+        let mut saw_tool_after = false;
+        for m in t.messages.iter().rev() {
+            let a = match m {
+                Message::Assistant(a) => a,
+                Message::Notice(n) if n.kind != NoticeKind::Idle && notice_placement(n, detail) == Placement::Hidden => continue,
+                _ => return false,
+            };
+            if a.error.is_some()
+                || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind))
+                || (a.completed.is_some() && !executing)
+            {
+                return false;
+            }
+            for (pi, part) in a.parts.iter().enumerate().rev() {
+                match part {
+                    Part::Text { text } if text.trim().is_empty() => {}
+                    Part::Text { .. } => {
+                        let phase = a.text_phase(pi);
+                        let is_commentary = phase == Some(TextPhase::Commentary) || (phase != Some(TextPhase::FinalAnswer) && saw_tool_after);
+                        if is_commentary && detail.placement(Category::Commentary) == Placement::Grouped {
+                            saw_grouped_after = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Part::Tool { name, status, payload, .. } => {
+                        saw_tool_after = true;
+                        let sum = payload.summary();
+                        let rule = rules::rule_summary(name, sum);
+                        if rule.hidden || (rules::stopped_summary(status, sum) && sum.input.empty_input) {
+                            continue;
+                        }
+                        if rule.alone || rule.category == Category::Subagents {
+                            return false;
+                        }
+                        let failed = rules::failed_summary(name, status, sum);
+                        if detail.placement(rule.category) == Placement::Grouped && (rule.layout != Layout::Event || !failed) {
+                            saw_grouped_after = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Part::Reasoning { text, .. } if !text.trim().is_empty() => return saw_grouped_after,
+                    Part::Reasoning { .. } => {}
+                }
+            }
+        }
+        false
+    }) == Some(true)
 }
 
 /// [`derive`] as the run reads this instant, before the status line holds it steady.
@@ -173,6 +241,12 @@ fn activity<S: TimelineHost>(s: &S, session: &str) -> LiveActivity {
     // shows its countdown beside Working.
     if s.with_transcript(session, |t| open_retry(t, revert).is_some()) == Some(true) {
         return LiveActivity::Retrying;
+    }
+    // Once the session's own run has ended and only background subagents keep the subtree busy,
+    // its own steps are settled (`TimelineHost::subagents_awaited`).
+    let awaited = s.subagents_awaited(session);
+    if awaited > 0 {
+        return LiveActivity::WaitingSubagents { count: awaited };
     }
     if crate::working::thinking(s, session) {
         return LiveActivity::Thinking;

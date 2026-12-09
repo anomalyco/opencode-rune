@@ -224,17 +224,24 @@ pub fn live_thinking_shows(detail: &Detail) -> bool {
     detail.placement(Category::Thinking) != Placement::Hidden
 }
 
-/// Whether the turn `messages` end on ends in thoughts: its last part that shows is a thought,
-/// with only empty words, hidden calls or a run's end after it. A read of the last parts, not
-/// a fold of the turn, for the status line each poll asks about (`working::thinking`).
-pub fn ends_in_thought(messages: &[opencode_kit::model::Message], detail: &Detail) -> bool {
+/// Whether the active run at the end of `messages` ends in thoughts (`projection.ts`'s `quietTail`
+/// and `trailingThoughts`): its last part since the last `Idle` marker is a thought, with only empty
+/// words or hidden notices/calls after it.
+pub fn ends_in_thought(messages: &[opencode_kit::model::Message], detail: &Detail, executing: bool) -> bool {
     use opencode_kit::model::{Message, NoticeKind};
     for m in messages.iter().rev() {
         let a = match m {
             Message::Assistant(a) => a,
-            Message::Notice(n) if n.kind == NoticeKind::Idle || crate::detail::notice_placement(n, detail) == Placement::Hidden => continue,
+            Message::Notice(n) if n.kind != NoticeKind::Idle && crate::detail::notice_placement(n, detail) == Placement::Hidden => continue,
             _ => return false,
         };
+        if a.error.is_some()
+            || a.retry.is_some()
+            || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind))
+            || (a.completed.is_some() && !executing)
+        {
+            return false;
+        }
         for part in a.parts.iter().rev() {
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
@@ -331,9 +338,11 @@ pub fn fold_with_flags<'a>(
         }
     };
     let last = entries.iter().rposition(|e| matches!(e, Entry::Step(_)));
+    let mut ends_on_thought = false;
     for (mi, e) in entries.iter().enumerate() {
         let a = match e {
             Entry::Notice(n) => {
+                ends_on_thought = false;
                 // Background work reporting back (`groupNotices`): a subagent's report is a row of
                 // its own; a shell's, right after the group that started it, finishes there, else
                 // it is an event of its own.
@@ -369,10 +378,12 @@ pub fn fold_with_flags<'a>(
                 at.push(Loc { entry: mi as u32, part: 0, kind: LocKind::Notice });
                 continue;
             }
-            Entry::Skip | Entry::Idle => continue,
+            Entry::Skip => continue,
+            Entry::Idle => { ends_on_thought = false; continue; }
             Entry::Step(a) => *a,
         };
-        let live_msg = live && Some(mi) == last && a.completed.is_none();
+        let step_halted = a.error.is_some() || a.retry.is_some() || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind));
+        let live_msg = live && !step_halted && Some(mi) == last && a.completed.is_none();
         // Keys count each kind apart, as the server's ordinals do: a thought arriving or
         // showing up in a refetched copy doesn't re-key the answer beside it.
         let (mut texts, mut thoughts) = (0, 0);
@@ -395,6 +406,7 @@ pub fn fold_with_flags<'a>(
                     if text.trim().is_empty() {
                         continue;
                     }
+                    ends_on_thought = false;
                     let msg_stem = if a.id.is_empty() {
                         fallback_step_id(scope, Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Direct })
                     } else {
@@ -413,7 +425,8 @@ pub fn fold_with_flags<'a>(
                 Part::Reasoning { text, started, completed } => {
                     let n = thoughts;
                     thoughts += 1;
-                    if detail.placement(Category::Thinking) == Placement::Hidden {
+                    ends_on_thought = live_thinking_shows(detail);
+                    if !ends_on_thought {
                         continue;
                     }
                     let loc = Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Thought(n as u32) };
@@ -462,6 +475,7 @@ pub fn fold_with_flags<'a>(
                 }
                 Part::Tool { id, name, title, status, files, payload } => {
                     if name == "execute" && let Some(flat_parts) = codemode::shared_execute_parts(id, status, payload, files, script_diffs, execute_block) {
+                        ends_on_thought = false;
                         let (calls, errors): (Vec<_>, Vec<_>) = flat_parts.iter().cloned().partition(|p| !p.id.ends_with(":error"));
                         for p in calls {
                             let loc_kind = p.id.rsplit(":call:").next().and_then(|s| s.parse::<u32>().ok()).map_or(LocKind::Direct, LocKind::FlattenedCall);
@@ -486,6 +500,7 @@ pub fn fold_with_flags<'a>(
                         }
                         continue;
                     }
+                    ends_on_thought = false;
                     if rule.alone {
                         if !matches!(status, ToolStatus::Pending | ToolStatus::Running) {
                             flush_group(scope, &mut out, &mut group, &mut at, &mut key);
@@ -501,11 +516,14 @@ pub fn fold_with_flags<'a>(
                 }
             }
         }
+        if step_halted {
+            ends_on_thought = false;
+        }
     }
     // When Thinking stands apart (Separate), the trailing thoughts read as a live Thinking row.
     // When Grouped (default), the unified status lane (`TurnTail`) owns and expands the trailing
     // thoughts in place, so they never duplicate inside the activity group above it.
-    let live_thinking = live && live_thinking_shows(detail);
+    let live_thinking = live && ends_on_thought && live_thinking_shows(detail);
     let (tail, tail_at, _kept) = if live_thinking { take_tail(&mut out, &mut group, &mut at, &mut key) } else { (Vec::new(), Vec::new(), None) };
     flush_group(scope, &mut out, &mut group, &mut at, &mut key);
     if !tail.is_empty() && detail.placement(Category::Thinking) == Placement::Separate {
@@ -705,8 +723,6 @@ pub fn tool_title(name: &str) -> &str {
     }
 }
 
-
-
 /// How long something took, as Desktop counts it (`ui.message.duration.*`): "3s",
 /// "1m 5s", "1h 2m".
 pub fn elapsed(ms: i64) -> String {
@@ -739,34 +755,23 @@ fn grouped_read(st: &Step) -> bool {
 
 /// An edit, write or patch that didn't fail: it joins the file card of the steps beside it.
 fn file_tool(st: &Step) -> bool {
-    st.tool_ref().is_some_and(|t| {
-        *t.status != ToolStatus::Error
-            && matches!(t.name, "edit" | "multiedit" | "write" | "patch" | "apply_patch")
-    })
+    st.tool_ref().is_some_and(|t| *t.status != ToolStatus::Error && matches!(t.name, "edit" | "multiedit" | "write" | "patch" | "apply_patch"))
 }
 
 /// A change a script made, which shows with the files edited beside it.
-fn script_change(st: &Step) -> bool {
-    matches!(st, Step::Change { .. })
-}
+fn script_change(st: &Step) -> bool { matches!(st, Step::Change { .. }) }
 
 /// A file edit or a script's change: they share a row, in the order they happened (`fileRuns`).
-fn file_like(st: &Step) -> bool {
-    file_tool(st) || script_change(st)
-}
+fn file_like(st: &Step) -> bool { file_tool(st) || script_change(st) }
 
 fn named_skill(st: &Step) -> bool {
     st.tool_ref().is_some_and(|t| {
         let sum = t.summary();
-        t.name == "skill"
-            && *t.status != ToolStatus::Error
-            && sum.repeat_count().is_none()
-            && sum.skill_name().is_some()
+        t.name == "skill" && *t.status != ToolStatus::Error && sum.repeat_count().is_none() && sum.skill_name().is_some()
     })
 }
 
 fn source_call_id<'a>(st: &'a Step<'a>) -> Option<&'a str> {
     st.tool_ref().and_then(|t| t.summary().source_call_id())
 }
-
 
