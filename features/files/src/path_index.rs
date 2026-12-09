@@ -237,13 +237,15 @@ fn merge_into_sets(
     let mut files_changed = false;
     if files_diff || !removed_dirs.is_empty() {
         let dead_prefixes: Vec<String> = removed_dirs.iter().map(|d| format!("{d}/")).collect();
-        let keep = |f: &str| {
-            (parent_of(f) != rel_dir || listed_files.contains(f))
-                && !dead_prefixes.iter().any(|p| f.starts_with(p))
-        };
-        if let Some(next) = known_files.merge_sorted(keep, listed_files.iter().copied()) {
-            *known_files = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
-            files_changed = true;
+        if files_diff || dead_prefixes.iter().any(|p| known_files.has_prefix(p)) {
+            let keep = |f: &str| {
+                (parent_of(f) != rel_dir || listed_files.contains(f))
+                    && !dead_prefixes.iter().any(|p| f.starts_with(p))
+            };
+            if let Some(next) = known_files.merge_sorted(keep, listed_files.iter().copied()) {
+                *known_files = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
+                files_changed = true;
+            }
         }
     }
     (dirs_changed, files_changed, removed_dirs)

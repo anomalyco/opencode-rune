@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
-use crate::SearchArena;
+use crate::{MAX_PACKED_BYTES, SearchArena, checked_packed_end};
 
 /// Wake callback invoked when a background path-index build lands.
 /// Type-identical to `rune::Waker` without depending on Rune.
@@ -26,7 +26,7 @@ fn push_dedup(data: &mut String, ends: &mut Vec<u32>, s: &str) -> bool {
     {
         return false;
     }
-    let Some(end) = data.len().checked_add(s.len()).and_then(|n| u32::try_from(n).ok()) else {
+    let Some(end) = checked_packed_end(data.len(), s.len()) else {
         return false;
     };
     data.push_str(s);
@@ -34,10 +34,46 @@ fn push_dedup(data: &mut String, ends: &mut Vec<u32>, s: &str) -> bool {
     true
 }
 
+fn push_dedup_capped(data: &mut String, ends: &mut Vec<u32>, s: &str, headroom: &mut usize) -> bool {
+    if let Some(last) = ends.len().checked_sub(1)
+        && slice_at(data, ends, last) == s
+    {
+        return false;
+    }
+    if s.len() > *headroom {
+        return false;
+    }
+    let Some(end) = checked_packed_end(data.len(), s.len()) else {
+        return false;
+    };
+    *headroom -= s.len();
+    data.push_str(s);
+    ends.push(end);
+    true
+}
+
+#[cfg(debug_assertions)]
+fn assert_sorted<'a>(added: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut prev: Option<&str> = None;
+    added.into_iter().inspect(move |&a| {
+        debug_assert!(
+            prev.is_none_or(|p| p.cmp(a) != Ordering::Greater),
+            "PackedPaths::merge_sorted requires non-decreasing `added` entries"
+        );
+        prev = Some(a);
+    })
+}
+
+#[cfg(not(debug_assertions))]
+fn assert_sorted<'a>(added: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    added.into_iter()
+}
+
 /// Sorted, deduplicated workspace paths packed end-to-end into two exact-sized allocations
 /// (`data: Box<str>` + `ends: Box<[u32]>`): zero per-path heap allocations, O(1) drop,
 /// O(log N) binary-search membership, and zero-copy `Arc` sharing with [`PathIndex`].
-/// Total UTF-8 bytes are capped at `u32::MAX`; overflow entries are skipped without panicking.
+/// Total UTF-8 bytes are capped at `min(u32::MAX, isize::MAX)`; overflow entries are skipped
+/// without panicking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackedPaths {
     data: Box<str>,
@@ -57,7 +93,7 @@ impl PackedPaths {
             return Self::default();
         }
         let (cap, count) = set.iter().fold((0usize, 0usize), |(cap, n), p| {
-            match cap.checked_add(p.len()).filter(|&next| next <= u32::MAX as usize) {
+            match cap.checked_add(p.len()).filter(|&next| next <= MAX_PACKED_BYTES) {
                 Some(next) => (next, n + 1),
                 None => (cap, n),
             }
@@ -65,7 +101,7 @@ impl PackedPaths {
         let mut data = String::with_capacity(cap);
         let mut ends = Vec::with_capacity(count);
         for p in set {
-            if let Some(end) = data.len().checked_add(p.len()).and_then(|n| u32::try_from(n).ok()) {
+            if let Some(end) = checked_packed_end(data.len(), p.len()) {
                 data.push_str(p);
                 ends.push(end);
             }
@@ -127,12 +163,11 @@ impl PackedPaths {
         (0..self.ends.len()).map(|i| self.at(i))
     }
 
-    /// Returns a new snapshot containing `path`, or `None` if already present or over `u32::MAX`.
+    /// Returns a new snapshot containing `path`, or `None` if already present or over the byte cap.
     pub fn with_inserted(&self, path: &str) -> Option<Self> {
         let Err(idx) = self.binary_search(path) else { return None };
-        let add = u32::try_from(path.len()).ok()?;
-        let new_len = self.data.len().checked_add(path.len())?;
-        u32::try_from(new_len).ok()?;
+        let new_len = checked_packed_end(self.data.len(), path.len())? as usize;
+        let add = path.len() as u32;
         let split = idx.checked_sub(1).map_or(0, |prev| self.ends[prev] as usize);
         let mut data = String::with_capacity(new_len);
         data.push_str(&self.data[..split]);
@@ -161,32 +196,41 @@ impl PackedPaths {
         Some(Self { data: data.into_boxed_str(), ends: ends.into_boxed_slice() })
     }
 
-    /// Single-pass sorted merge: retains entries matching `keep` and inserts sorted `added`
-    /// entries. Returns `None` when the resulting set equals `self`.
+    /// Sorted merge: retains entries matching `keep` and inserts non-decreasing `added`
+    /// entries without displacing retained paths at the byte cap. Returns `None` when the
+    /// resulting set equals `self`.
     pub fn merge_sorted<'a>(
         &self,
         keep: impl Fn(&str) -> bool,
         added: impl IntoIterator<Item = &'a str>,
     ) -> Option<Self> {
+        let (kept_bytes, kept_count) = self.iter().fold((0usize, 0usize), |(bytes, count), e| {
+            if keep(e) { (bytes + e.len(), count + 1) } else { (bytes, count) }
+        });
+        let mut headroom = MAX_PACKED_BYTES.saturating_sub(kept_bytes);
         let mut existing = self.iter().peekable();
-        let mut incoming = added.into_iter().peekable();
-        let mut data = String::with_capacity(self.data.len());
-        let mut ends = Vec::with_capacity(self.ends.len());
+        let mut incoming = assert_sorted(added).peekable();
+        let mut data = String::with_capacity(kept_bytes);
+        let mut ends = Vec::with_capacity(kept_count);
         let mut changed = false;
         loop {
             match (existing.peek().copied(), incoming.peek().copied()) {
                 (Some(e), Some(a)) if e == a => {
                     existing.next();
                     incoming.next();
-                    let _ = push_dedup(&mut data, &mut ends, e);
+                    if keep(e) {
+                        let _ = push_dedup(&mut data, &mut ends, e);
+                    } else if !push_dedup_capped(&mut data, &mut ends, a, &mut headroom) {
+                        changed = true;
+                    }
                 }
                 (Some(e), Some(a)) if e > a => {
                     incoming.next();
-                    changed |= push_dedup(&mut data, &mut ends, a);
+                    changed |= push_dedup_capped(&mut data, &mut ends, a, &mut headroom);
                 }
                 (None, Some(a)) => {
                     incoming.next();
-                    changed |= push_dedup(&mut data, &mut ends, a);
+                    changed |= push_dedup_capped(&mut data, &mut ends, a, &mut headroom);
                 }
                 (Some(e), _) => {
                     existing.next();
@@ -249,8 +293,7 @@ impl PathIndex {
         let mut data = String::new();
         let mut ends = Vec::with_capacity(lower);
         for p in paths {
-            let Some(end) = data.len().checked_add(p.len()).and_then(|n| u32::try_from(n).ok())
-            else {
+            let Some(end) = checked_packed_end(data.len(), p.len()) else {
                 continue;
             };
             arena.push(&p);

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use memchr::memmem::Finder;
 
-use crate::{Folded, SearchFold};
+use crate::{Folded, SearchFold, checked_packed_end};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SlabMatch {
@@ -16,7 +16,7 @@ pub struct SlabMatch {
 pub struct SlabFind {
     text: String,
     /// Byte end offset (including trailing `\n`) in `text` for each row.
-    /// Rows that would push `text` past `u32::MAX` bytes store an empty sentinel so row indices
+    /// Rows that would push `text` past `MAX_PACKED_BYTES` store an empty sentinel so row indices
     /// stay aligned without panicking or wrapping.
     ends: Vec<u32>,
     mapped: Vec<(usize, Box<str>, Folded)>,
@@ -26,10 +26,7 @@ impl SlabFind {
     pub fn push(&mut self, row: &str) {
         let start = self.text.len();
         if row.is_ascii() {
-            let end = start
-                .checked_add(row.len())
-                .and_then(|n| n.checked_add(1))
-                .and_then(|n| u32::try_from(n).ok());
+            let end = row.len().checked_add(1).and_then(|add| checked_packed_end(start, add));
             let Some(end) = end else {
                 self.ends.push(self.ends.last().copied().unwrap_or(0));
                 return;
@@ -40,10 +37,11 @@ impl SlabFind {
             self.ends.push(end);
         } else {
             let projection = SearchFold::default().fold_with_map(row);
-            let end = start
-                .checked_add(projection.text().len())
-                .and_then(|n| n.checked_add(1))
-                .and_then(|n| u32::try_from(n).ok());
+            let end = projection
+                .text()
+                .len()
+                .checked_add(1)
+                .and_then(|add| checked_packed_end(start, add));
             let Some(end) = end else {
                 self.ends.push(self.ends.last().copied().unwrap_or(0));
                 return;
@@ -82,7 +80,7 @@ impl SlabFind {
         let mut mapped = 0;
         let mut prev = None;
         for p in finder.find_iter(self.text.as_bytes()) {
-            // Invariant: `self.text.len() <= u32::MAX`, so every match offset fits in `u32`.
+            // Invariant: `self.text.len() <= MAX_PACKED_BYTES <= u32::MAX`, so match offsets fit in `u32`.
             let p_u32 = p as u32;
             if self.ends[row] <= p_u32 {
                 row += 1;

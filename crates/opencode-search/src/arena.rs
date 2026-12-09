@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use memchr::memmem::Finder;
 
-use crate::SearchFold;
+use crate::{MAX_PACKED_BYTES, SearchFold, checked_packed_end};
 
 /// The least score of a row that holds the query as a substring: a subsequence scores less.
 pub const SUBSTRING: i32 = 5_000;
@@ -14,7 +14,7 @@ pub const SUBSTRING: i32 = 5_000;
 pub struct SearchArena {
     data: String,
     /// Byte end offset in `data` for each row (`u32` halves end-offset memory and doubles
-    /// cache density; rows that would push `data` past `u32::MAX` bytes store an empty slice
+    /// cache density; rows that would push `data` past `MAX_PACKED_BYTES` store an empty slice
     /// so row IDs remain aligned without panicking or wrapping).
     ends: Vec<u32>,
     masks: Vec<[u64; 64]>,
@@ -41,7 +41,7 @@ fn boundary(c: u8) -> bool {
 impl SearchArena {
     pub(crate) fn with_capacity(rows: usize, bytes: usize) -> Self {
         Self {
-            data: String::with_capacity(bytes),
+            data: String::with_capacity(bytes.min(MAX_PACKED_BYTES)),
             ends: Vec::with_capacity(rows),
             masks: Vec::with_capacity(rows.div_ceil(64)),
             originals: Vec::new(),
@@ -57,7 +57,7 @@ impl SearchArena {
         }
         let start = self.data.len();
         let end = if text.is_ascii() {
-            let end = start.checked_add(text.len()).and_then(|n| u32::try_from(n).ok());
+            let end = checked_packed_end(start, text.len());
             if end.is_some() {
                 self.data.push_str(text);
                 self.data[start..].make_ascii_lowercase();
@@ -65,7 +65,7 @@ impl SearchArena {
             end
         } else {
             let folded = SearchFold::default().fold(text);
-            let end = start.checked_add(folded.len()).and_then(|n| u32::try_from(n).ok());
+            let end = checked_packed_end(start, folded.len());
             if end.is_some() {
                 self.data.push_str(&folded);
                 if SearchFold::for_query(text) != SearchFold::default() {
