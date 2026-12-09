@@ -57,7 +57,7 @@ pub fn turn_id(t: &Transcript, idx: usize) -> &str {
 
 fn assistant_texts<'a>(messages: &'a [Message]) -> impl Iterator<Item = &'a str> {
     messages.iter().flat_map(|m| match m {
-        Message::Assistant(a) => a.parts.as_slice(),
+        Message::Assistant(a) => &*a.parts,
         _ => &[],
     })
     .filter_map(|part| match part {
