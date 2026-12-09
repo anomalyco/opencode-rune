@@ -88,7 +88,7 @@ fn flush_switch_run(t: &Transcript, run: &[RowSpec], out: &mut Vec<RowSpec>) {
         ) => p == d,
         _ => false,
     });
-let make_row = |message: usize, alongside: Option<usize>, from: Option<usize>| -> RowSpec {
+    let make_row = |message: usize, alongside: Option<usize>, from: Option<usize>| -> RowSpec {
         let id = t.messages[message].id();
         RowSpec {
             key: format!("n-{id}"),

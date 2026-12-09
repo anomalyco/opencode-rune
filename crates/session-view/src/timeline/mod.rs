@@ -362,14 +362,21 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
             .virtual_overscan(0.5, 0.25)
             // Switching back starts from the heights this tab already drew, rather than
             // mounting a screenful of 80 pt estimates that may each be 2,000 pt replies.
-            .virtual_row_heights(move |s: &S, i| s.with_transcript(&height_id, |t| {
+            .virtual_row_heights(move |s: &S, i| {
                 if i >= height_keys.stable_rows { return None; }
                 let r = height_keys.get(i)?;
-                height_marks.height_for(&r.key, || {
-                    if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout) }
-                    else { row_height::prefix_shape(s, t, r, layout) }
-                })
-            }).flatten());
+                // A gap is fixed height, not measured: answer it exactly instead of letting the
+                // list fall back to its 80 pt uniform estimate for an unmounted row.
+                if let RowContent::Gap { height, divider } = &r.content {
+                    return Some(RowSpec::gap_height(s, *height, *divider));
+                }
+                s.with_transcript(&height_id, |t| {
+                    height_marks.height_for(&r.key, || {
+                        if height_keys.stable_rows >= height_keys.len() { row_height::shape(s, t, r, layout) }
+                        else { row_height::prefix_shape(s, t, r, layout) }
+                    })
+                }).flatten()
+            });
         if let Some(hv) = heights_ver {
             stack = stack.virtual_row_heights_version(hv);
         }
