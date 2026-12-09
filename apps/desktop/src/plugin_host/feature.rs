@@ -263,13 +263,8 @@ impl PluginHostFeature {
         Self::prune_caches_with_mode(s, keep, mode)
     }
 
-    /// Quiet 5-minute maintenance trim for `plugins.shared.images`: explicitly pins every
-    /// `Dep::Image` owned by currently visible surfaces (open aux windows, dialogs, popovers,
-    /// flyouts, pill menus, non-empty/non-failed window-edge/sidebar/home/draft slots, active
-    /// session panels/viewers/code/header/footer surfaces, and the currently active Settings page)
-    /// without falsely pinning hidden Settings pages or background sessions, then dehydrates
-    /// unpinned decoded pixels down to `16 MiB` (source-keyed) and `2 MiB`/plugin (idle VM-scoped)
-    /// while keeping every live `ImageId` handle intact for transparent on-demand re-decode.
+    /// Explicitly pins every `Dep::Image` owned by currently visible plugin surfaces without
+    /// falsely pinning hidden Settings pages or background sessions.
     fn pin_visible_images(
         s: &App,
         plugins: &crate::plugin_host::PluginHost,
@@ -405,6 +400,13 @@ impl PluginHostFeature {
         images.trim_active_sources()
     }
 
+    /// Quiet 5-minute maintenance trim for `plugins.shared.images`: pins every `Dep::Image`
+    /// owned by currently visible surfaces (open aux windows, dialogs, popovers, flyouts, pill
+    /// menus, non-empty/non-failed window-edge/sidebar/home/draft slots, active session
+    /// panels/viewers/code/header/footer surfaces, and the currently active Settings page)
+    /// without falsely pinning hidden Settings pages or background sessions, then dehydrates
+    /// unpinned decoded pixels down to `16 MiB` (source-keyed) and `2 MiB`/plugin (idle VM-scoped)
+    /// while keeping every live `ImageId` handle intact for transparent on-demand re-decode.
     pub(crate) fn trim_images_maintenance(s: &mut App) -> bool {
         let plugins = rune::Tracked::untracked(&s.plugins);
         let mut images = plugins.shared.images.borrow_mut();

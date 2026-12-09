@@ -167,6 +167,17 @@ pub struct WindowPerf {
     budget_ms: f32,
 }
 
+impl Drop for WindowPerf {
+    fn drop(&mut self) {
+        if self.state.has_active_lease() {
+            process::with_feed(|shared| {
+                self.state.close();
+                shared.sync_lease_state();
+            });
+        }
+    }
+}
+
 impl Default for WindowPerf {
     fn default() -> Self {
         let state = new_panel_state();
@@ -415,6 +426,16 @@ pub(crate) fn take_needs_root_rebuild(app: &App) -> bool {
     app.kernel.slots.try_untracked(&PERF).is_some_and(|s| s.needs_root_rebuild.replace(false))
 }
 
+/// Samples the window's residency handle only when already frozen without a captured snapshot.
+fn pending_frozen_residency(app: &App) -> Option<WindowResidency> {
+    let need = app
+        .kernel
+        .slots
+        .try_untracked(&PERF)
+        .is_some_and(|s| s.state.is_frozen() && s.frozen_residency.is_none());
+    need.then(|| residency::window_snapshot(app)).flatten()
+}
+
 /// Hides the native panel for `app`'s window while preserving any frozen capture trace.
 fn hide_panel(app: &mut App, tx: &mut Tx) {
     let needs_hide = app.kernel.slots.try_untracked(&PERF).is_some_and(|s| {
@@ -423,7 +444,7 @@ fn hide_panel(app: &mut App, tx: &mut Tx) {
     if !needs_hide {
         return;
     }
-    let (now, clock, res_snap) = (rune::time::now(), *app.clock, residency::window_snapshot(app));
+    let (now, clock, res_snap) = (rune::time::now(), *app.clock, pending_frozen_residency(app));
     if let Some(slot) = app.kernel.slots.try_get_mut(&PERF) {
         slot.hide_capture(now, clock, res_snap, tx);
     }
@@ -475,7 +496,7 @@ pub fn on_visibility(app: &mut App, shown: bool, tx: &mut Tx) {
     }
     let (now, clock, waker) = (rune::time::now(), *app.clock, (*app.waker).clone());
     let (hits, renders) = (app.plugins.hits.get(), app.plugins.renders.get());
-    let res_snap = (!shown).then(|| residency::window_snapshot(app)).flatten();
+    let res_snap = (!shown).then(|| pending_frozen_residency(app)).flatten();
     let Some(slot) = app.kernel.slots.try_get_mut(&PERF) else {
         return;
     };
@@ -635,10 +656,8 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     }
     let now = rune::time::now();
     let waker = (displayed && !state_visible).then(|| (*app.waker).clone()).flatten();
-    let res_snap = (!displayed
-        || app.kernel.slots.try_untracked(&PERF).is_some_and(|s| s.frozen_residency.is_none()))
-        .then(|| residency::window_snapshot(app))
-        .flatten();
+    // Skip TLS lookup + handle clone + mutex on live poll ticks; sample only if already frozen.
+    let res_snap = pending_frozen_residency(app);
     let slot = app.kernel.slots.get_or_default(&PERF);
     if !displayed { slot.pause_capture(now, clock, res_snap, tx); return true; }
     if !slot.state.is_visible() {
@@ -657,30 +676,25 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     }
     let outcome = process::with_feed(|shared| {
         if slot.state.is_frozen() {
-            if slot.frozen_allocator.is_none() {
-                slot.frozen_allocator = shared.latest_allocator_for_history();
-            }
-            if slot.frozen_residency.is_none() {
-                slot.frozen_residency = res_snap;
-            }
+            if slot.frozen_allocator.is_none() { slot.frozen_allocator = shared.latest_allocator_for_history(); }
+            if slot.frozen_residency.is_none() { slot.frozen_residency = res_snap; }
         }
         let out = slot.state.poll_with_clock(&mut shared.feed, now, clock, app_changed);
-        if slot.state.is_frozen() {
-            if slot.frozen_allocator.is_none() {
-                slot.frozen_allocator = shared.latest_allocator_for_history();
-            }
-            if slot.frozen_residency.is_none() {
-                slot.frozen_residency = res_snap;
-            }
+        if slot.state.is_frozen() && slot.frozen_allocator.is_none() {
+            slot.frozen_allocator = shared.latest_allocator_for_history();
         }
         shared.sync_lease_state();
         out
     });
+    let need_res_after = slot.state.is_frozen() && slot.frozen_residency.is_none();
     slot.poll_clock.set(PerfPollClock::Polled {
         last_clock_bits: clock.to_bits(), last_drawn_seq: slot.drawn_seq.get(),
     });
     let changed = slot.apply_outcome(outcome, tx);
     slot.sync_plugin_live(changed);
+    if need_res_after && let Some(snap) = residency::window_snapshot(app) {
+        app.kernel.slots.get_or_default(&PERF).frozen_residency = Some(snap);
+    }
     changed || toast_changed
 }
 

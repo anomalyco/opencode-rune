@@ -63,12 +63,6 @@ impl Images {
         dehydrated
     }
 
-    /// Quiet active-session 5-minute maintenance trim (100% lossless for live `ImageId` handles):
-    /// 1. Dehydrates unpinned source-keyed `Load::Loaded` images down to `MAX_REST_SOURCE_PIXELS`
-    ///    (`16 MiB`), dropping decoded RGBA8+mip pixels while keeping encoded bytes and dimensions.
-    /// 2. Dehydrates unpinned VM-scoped `Load::Loaded` images (`vm.is_some()` with encoded bytes,
-    ///    e.g. stale `Embeds:CaptureAsync` PNGs) idle `>= 5 min` above `MAX_REST_VM_IMAGE_BYTES`
-    ///    (`2 MiB`) per plugin, leaving live `Load::Surface`, raw RGBA, and `vm: None` untouched.
     /// Returns `true` when source-keyed plugin images currently hold more than `max_pixels`
     /// decoded pixel bytes (`Load::Loaded` / `Load::Decoding`), letting active 30 s sweeps skip
     /// visibility-pin walks completely when already under budget.
@@ -107,6 +101,12 @@ impl Images {
         trimmed
     }
 
+    /// Quiet active-session 5-minute maintenance trim (100% lossless for live `ImageId` handles):
+    /// 1. Dehydrates unpinned source-keyed `Load::Loaded` images down to `MAX_REST_SOURCE_PIXELS`
+    ///    (`16 MiB`), dropping decoded RGBA8+mip pixels while keeping encoded bytes and dimensions.
+    /// 2. Dehydrates unpinned VM-scoped `Load::Loaded` images (`vm.is_some()` with encoded bytes,
+    ///    e.g. stale `Embeds:CaptureAsync` PNGs) idle `>= 5 min` above `MAX_REST_VM_IMAGE_BYTES`
+    ///    (`2 MiB`) per plugin, leaving live `Load::Surface`, raw RGBA, and `vm: None` untouched.
     pub fn trim_maintenance(&mut self) -> bool {
         let mut trimmed = self.trim_sources_unpinned(MAX_REST_SOURCE_PIXELS);
         trimmed |= self.trim_idle_vm_images(IDLE_VM_IMAGE_TTL, MAX_REST_VM_IMAGE_BYTES);

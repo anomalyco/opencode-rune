@@ -1,8 +1,8 @@
 //! Per-window and process-wide CPU/GPU resource residency ledger integration (`rune#4987`).
 //!
 //! - Zero steady-state overhead invariant: [`rune::render::set_residency_tracking`] stays `false`
-//!   whenever zero perf panels hold an active sampling lease and zero perf trace exports are in
-//!   flight, keeping drawn frames on Rune's single relaxed `AtomicBool` fast path.
+//!   whenever zero perf panels hold an active sampling lease, keeping drawn frames on Rune's
+//!   single relaxed `AtomicBool` fast path.
 //! - Domain separation invariant: [`rune::render::MemoryDomain::GpuLogical`] bytes (logical GPU
 //!   textures and buffers) are strictly separated from OS `Private WS` / `RssAnon` /
 //!   `phys_footprint` and Rust `heapLive` (`memory.breakdown`), and never double-count
@@ -23,85 +23,46 @@ use crate::App;
 
 /// Explicit process-wide state machine governing [`rune::render::set_residency_tracking`].
 ///
-/// Guarantees tracking is enabled strictly while at least one perf panel holds an active sampling
-/// lease or an on-demand perf trace export is executing, and restored to `false` immediately once
-/// the last panel closes/hides/freezes and every export finishes.
+/// Guarantees per-frame GPU residency publishing is enabled strictly while at least one perf
+/// panel holds an active sampling lease, and restored to `false` immediately once the last panel
+/// closes, hides, minimizes, freezes, or drops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TrackingState {
-    /// Zero active panel leases and zero in-flight export scopes (`residency_tracking == false`).
+    /// Zero active perf panel leases (`residency_tracking == false`).
     #[default]
     Off,
-    /// At least one live panel lease or in-flight export scope (`residency_tracking == true`).
-    On {
-        panel_active: bool,
-        export_scopes: u32,
-    },
+    /// At least one live perf panel lease (`residency_tracking == true`).
+    On,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackingEvent {
     PanelLeases(bool),
-    ExportBegin,
-    ExportEnd,
 }
 
 fn step_tracking(state: &mut TrackingState, event: TrackingEvent) -> Option<bool> {
-    let was_on = !matches!(*state, TrackingState::Off);
-    let (mut panel_active, mut export_scopes) = match *state {
-        TrackingState::Off => (false, 0),
-        TrackingState::On {
-            panel_active,
-            export_scopes,
-        } => (panel_active, export_scopes),
-    };
-    match event {
-        TrackingEvent::PanelLeases(active) => panel_active = active,
-        TrackingEvent::ExportBegin => export_scopes = export_scopes.saturating_add(1),
-        TrackingEvent::ExportEnd => export_scopes = export_scopes.saturating_sub(1),
-    }
-    let now_on = panel_active || export_scopes > 0;
-    *state = if now_on {
-        TrackingState::On {
-            panel_active,
-            export_scopes,
+    match (*state, event) {
+        (TrackingState::Off, TrackingEvent::PanelLeases(true)) => {
+            *state = TrackingState::On;
+            Some(true)
         }
-    } else {
-        TrackingState::Off
-    };
-    (now_on != was_on).then_some(now_on)
-}
-
-fn apply_tracking(event: TrackingEvent) {
-    static STATE: OnceLock<Mutex<TrackingState>> = OnceLock::new();
-    let lock = STATE.get_or_init(|| Mutex::new(TrackingState::Off));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enabled) = step_tracking(&mut guard, event) {
-        // Store the atomic while holding the lock so concurrent Off <-> On edges stay serialized.
-        set_residency_tracking(enabled);
+        (TrackingState::On, TrackingEvent::PanelLeases(false)) => {
+            *state = TrackingState::Off;
+            Some(false)
+        }
+        _ => None,
     }
 }
 
 /// Synchronizes per-frame GPU residency publishing with active process-wide perf panel leases.
 pub(super) fn sync_panel_leases(active: bool) {
-    apply_tracking(TrackingEvent::PanelLeases(active));
-}
-
-/// RAII scope keeping residency tracking enabled strictly for the duration of an on-demand trace
-/// export, restoring `false` on drop when no perf panel holds a live lease.
-pub(super) struct ExportTrackingGuard {
-    _private: (),
-}
-
-impl Drop for ExportTrackingGuard {
-    fn drop(&mut self) {
-        apply_tracking(TrackingEvent::ExportEnd);
+    static STATE: OnceLock<Mutex<TrackingState>> = OnceLock::new();
+    let lock = STATE.get_or_init(|| Mutex::new(TrackingState::Off));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enabled) = step_tracking(&mut guard, TrackingEvent::PanelLeases(active)) {
+        // Store the atomic while holding the lock so concurrent Off <-> On edges stay serialized.
+        set_residency_tracking(enabled);
     }
-}
-
-/// Enters an export residency-tracking scope; dropping the returned guard restores prior state.
-pub(super) fn begin_export_scope() -> ExportTrackingGuard {
-    apply_tracking(TrackingEvent::ExportBegin);
-    ExportTrackingGuard { _private: () }
 }
 
 /// Reads the latest per-window CPU/GPU residency snapshot published by `app`'s native window host

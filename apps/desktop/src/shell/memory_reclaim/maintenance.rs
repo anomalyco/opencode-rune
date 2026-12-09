@@ -296,7 +296,6 @@ pub(super) fn run_tail_hooks(
     match mode {
         SweepMode::FullRest => {
             trim_session_view_tls(s, true);
-            let _ = crate::files::rest_hidden_images(s);
             #[cfg(not(target_arch = "wasm32"))]
             if let Ok(mut h) = Tracked::untracked(&s.workspace_panes.browser).history.try_borrow_mut()
                 && let Some(store) = h.as_mut()
@@ -388,12 +387,6 @@ pub(super) fn trim_media_after_tab_close(s: &mut App, was_shown: bool, dropped_a
 }
 
 /// Applies the appropriate `MediaStore` trim policy for one server during `sweep_current_server`.
-///
-/// On `SweepMode::Active` (`App::on_active_trim`, 30 s sustained drawing with quiet input), the
-/// active server enforces active encoded-byte ceilings and parked-peer limits (`trim_active`) and
-/// dehydrates cold unpinned decoded pixels (`trim_pixels_maintenance`) down to rest pixel floors
-/// while keeping lightbox, visible composer attachments, current-frame tiles, mounted rows, and all
-/// encoded `ref_bytes` / `md_bytes` intact.
 pub(super) fn sweep_media_store(s: &mut App, mode: SweepMode, is_initial: bool, has_surface: bool) {
     if !has_surface {
         s.composer_ext.attach.store.rest_pixels();
@@ -404,9 +397,5 @@ pub(super) fn sweep_media_store(s: &mut App, mode: SweepMode, is_initial: bool, 
         s.composer_ext.attach.store.trim_pixels_maintenance(pinned);
     } else {
         s.composer_ext.attach.store.trim_active();
-        if is_initial {
-            let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
-            s.composer_ext.attach.store.trim_pixels_maintenance(pinned);
-        }
     }
 }

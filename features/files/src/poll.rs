@@ -705,32 +705,12 @@ fn restore_evicted_image(host: &mut dyn FilesHost, sid: &str, path: &str) -> boo
     false
 }
 
-/// Reclaims unpinned hidden decoded file images at idle rest (`App::on_rest`), keeping every
-/// visible file tab and active mounted plugin `ui.codeView` pin untouched while preserving
-/// dimensions, zoom, and pan metadata in `EvictedImage`. Zero-cost when no decoded images exist.
-pub fn rest_hidden_images(host: &mut dyn FilesHost) -> bool {
-    if !host.is_live() || host.files().sessions.values().all(|ws| ws.images.is_empty()) {
-        return false;
-    }
-    let visible = host.visible_file_tabs();
-    evict_background_images_with_budget(host, &visible, 0)
-}
-
-/// Enforces `image::BG_IMAGE_PIXEL_BUDGET` across hidden open picture tabs while active.
-fn evict_background_images(host: &mut dyn FilesHost, visible: &[(String, String)]) -> bool {
-    evict_background_images_with_budget(host, visible, image::BG_IMAGE_PIXEL_BUDGET)
-}
-
-/// Enforces `budget` decoded pixel bytes across hidden open picture tabs: drops all decoded
+/// Enforces `image::BG_IMAGE_PIXEL_BUDGET` across hidden open picture tabs: drops all decoded
 /// pictures in non-active sessions and when the side panel is collapsed (protecting every visible
 /// `Side`/`Split`/`Bottom`/narrow file tab plus active non-tab plugin mounts), cancels abandoned
-/// hidden decodes, and evicts oldest landed hidden pictures in the active session above `budget`.
+/// hidden decodes, and evicts oldest landed hidden pictures in the active session above budget.
 /// Never writes `files_mut()` when within budget.
-fn evict_background_images_with_budget(
-    host: &mut dyn FilesHost,
-    visible: &[(String, String)],
-    budget: usize,
-) -> bool {
+fn evict_background_images(host: &mut dyn FilesHost, visible: &[(String, String)]) -> bool {
     let active_sid = host.active_session_id();
     let side_open = host.side_open();
     let mut victims: Vec<(String, String)> = Vec::new();
@@ -760,12 +740,12 @@ fn evict_background_images_with_budget(
                 }
             }
         }
-        if active_bg_bytes > budget
+        if active_bg_bytes > image::BG_IMAGE_PIXEL_BUDGET
             && let Some(sid) = active_sid
         {
             active_bg.sort_unstable_by_key(|(_, used, _)| *used);
             for (path, _, bytes) in active_bg {
-                if active_bg_bytes <= budget {
+                if active_bg_bytes <= image::BG_IMAGE_PIXEL_BUDGET {
                     break;
                 }
                 active_bg_bytes = active_bg_bytes.saturating_sub(bytes);
