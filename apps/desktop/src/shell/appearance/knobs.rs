@@ -43,6 +43,7 @@ const fn exp_switch(name: &'static str, about: &'static str) -> Knob {
 const EXP_REWIND: Knob = exp_switch("Rewind", "Record the last minute for glitch rewind");
 
 const MIRRORED_LEN: usize = experimental::PREFERENCES.len() + 1;
+const UNDO_STACK_CAP: usize = 100;
 const _: () = assert!(MIRRORED_LEN <= 64);
 
 struct Mirror {
@@ -62,7 +63,9 @@ fn resolve_organize(v: f32) -> Option<Organize> {
 fn read_pref(row: &PreferenceRow, st: &Settings) -> f32 {
     match row.control {
         PreferenceControl::Switch(sw) => bool_f32((sw.get)(st)),
-        PreferenceControl::Choice(ChoiceControl { current: ChoiceCurrent::Static(get), .. }) => {
+        PreferenceControl::Choice(ChoiceControl { current: ChoiceCurrent::Static(get), .. })
+            if row.key.target == "settings-sidebar-organize" =>
+        {
             Organize::options().iter().position(|o| o.name() == get(st)).unwrap_or(0) as f32
         }
         PreferenceControl::Choice(_) => 0.0,
@@ -126,11 +129,12 @@ impl Mirror {
                 SwitchWrite::Host(write) => write(s, is_on(v)),
                 SwitchWrite::HostTx(write) => write(s, is_on(v), tx),
             },
-            PreferenceControl::Choice(ch) => {
+            PreferenceControl::Choice(ch) if row.key.target == "settings-sidebar-organize" => {
                 if let Some(opt) = resolve_organize(v) {
                     ch.set.apply(s, opt.name(), tx);
                 }
             }
+            PreferenceControl::Choice(_) => {}
         }
     }
 
@@ -218,7 +222,7 @@ pub(crate) struct SavedKnobs {
     mirror_settings: std::cell::Cell<(u32, u64)>,
     mirrored: std::cell::Cell<Option<[f32; MIRRORED_LEN]>>,
     other_hash: std::cell::Cell<u64>,
-    stale_undo: std::cell::Cell<u64>,
+    undo_allow: std::cell::RefCell<Vec<([f32; MIRRORED_LEN], u64)>>,
     cli: Vec<(&'static str, &'static str, f32)>,
 }
 
@@ -339,7 +343,7 @@ fn mark_mirror_synced(s: &App) {
     saved.mirror_settings.set(settings_mark(s));
     saved.mirrored.set(Some(read_mirrored(rune::Tracked::untracked(&s.settings))));
     saved.other_hash.set(other_knobs_hash(knobs));
-    saved.stale_undo.set(if knobs.can_undo() { u64::MAX } else { 0 });
+    saved.undo_allow.borrow_mut().clear();
 }
 
 /// Restores mirrored `Settings › Experimental` keys from `s.settings` and updates mirror tracking
@@ -385,15 +389,19 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
         )
     };
     let other_group_moved = knobs_dirty && cur_other_hash != saved.other_hash.get();
-    let prev_stale_undo = saved.stale_undo.get();
-    let mut next_stale_undo = if can_undo { prev_stale_undo } else { 0 };
     // `Knobs::undo` always leaves `can_redo() == true`, whereas forward edits (`change`, `step`,
     // `reset`, `random`, `apply`, drag) call `checkpoint()` and clear `redo`.
     let is_undo = knobs_dirty && can_redo;
+    let before_loop_prev = prev;
+    let undo_top = (is_undo && !other_group_moved)
+        .then(|| saved.undo_allow.borrow().last().copied())
+        .flatten();
 
     let mut changed = false;
     let persist_was_clean = saved.synced.get() == km;
-    let mut only_pulled = true;
+    let mut st_moved_mask = 0u64;
+    let mut frame_mask = 0u64;
+    let mut any_k_moved = false;
 
     for (i, entry) in mirrors().iter().enumerate() {
         let st_val = entry.read(rune::Tracked::untracked(&s.settings));
@@ -405,18 +413,25 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
             if mirror_set(s, &entry.knob, st_val) {
                 changed = true;
             }
-            if can_undo {
-                next_stale_undo |= 1u64 << i;
-            }
+            st_moved_mask |= 1u64 << i;
             prev[i] = st_val;
         } else if k_moved {
-            only_pulled = false;
-            let stale = is_undo && (prev_stale_undo & (1u64 << i)) != 0;
-            if in_experimental && !other_group_moved && !stale && entry.is_visible(s) {
+            any_k_moved = true;
+            let bit = 1u64 << i;
+            let allowed = in_experimental
+                && !other_group_moved
+                && (!is_undo
+                    || undo_top.is_some_and(|(snap, mask)| {
+                        (mask & bit) != 0 && (k_val - snap[i]).abs() <= 1e-4
+                    }));
+            if allowed && entry.is_visible(s) {
                 entry.write(s, k_val, tx);
                 let after = entry.read(rune::Tracked::untracked(&s.settings));
                 if (after - k_val).abs() > 1e-4 {
                     mirror_set(s, &entry.knob, after);
+                }
+                if !is_undo {
+                    frame_mask |= bit;
                 }
                 prev[i] = after;
                 changed = true;
@@ -436,8 +451,32 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
     saved.mirror_settings.set(final_sm);
     saved.mirrored.set(Some(prev));
     saved.other_hash.set(cur_other_hash);
-    saved.stale_undo.set(next_stale_undo);
-    if persist_was_clean && only_pulled {
+    {
+        let mut stack = saved.undo_allow.borrow_mut();
+        if !can_undo {
+            stack.clear();
+        } else {
+            if is_undo && !other_group_moved && any_k_moved {
+                stack.pop();
+            }
+            if st_moved_mask != 0 {
+                for (_, mask) in stack.iter_mut() {
+                    *mask &= !st_moved_mask;
+                }
+                stack.retain(|(_, mask)| *mask != 0);
+            }
+            if !is_undo && in_experimental && !other_group_moved {
+                let mask = frame_mask & !st_moved_mask;
+                if mask != 0 {
+                    if stack.len() >= UNDO_STACK_CAP {
+                        stack.remove(0);
+                    }
+                    stack.push((before_loop_prev, mask));
+                }
+            }
+        }
+    }
+    if persist_was_clean && !any_k_moved {
         saved.synced.set(final_km);
     }
     changed
