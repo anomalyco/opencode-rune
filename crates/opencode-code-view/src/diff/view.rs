@@ -492,6 +492,7 @@ impl<S: 'static> Inner<S> {
                 memo(
                     key,
                     (
+                        self.d.key.as_str(),
                         self.look.version,
                         file.path(),
                         file.status,
@@ -510,6 +511,7 @@ impl<S: 'static> Inner<S> {
                 memo(
                     key,
                     (
+                        self.d.key.as_str(),
                         self.look.version,
                         file.path(),
                         st.digits(fu),
@@ -527,6 +529,7 @@ impl<S: 'static> Inner<S> {
                 memo(
                     key,
                     (
+                        self.d.key.as_str(),
                         self.look.version,
                         st.files()[fu].path(),
                         st.digits(fu),
@@ -548,6 +551,7 @@ impl<S: 'static> Inner<S> {
                 });
                 let quiet = self.d.notes.as_ref().is_some_and(|n| n.plus_quiet(s));
                 let version = (
+                    self.d.key.as_str(),
                     self.look.version,
                     self.sticky_x,
                     row_content_hash(st, r),

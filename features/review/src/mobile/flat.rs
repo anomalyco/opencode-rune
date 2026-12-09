@@ -325,7 +325,7 @@ fn list_virtual<H: ReviewHost + 'static>(
                 let row_key = format_row_key('h', &build_plan.slots[file_pos].encoded, None);
                 memo(
                     &row_key,
-                    (look.version, m.path.as_str(), m.additions, m.deletions, open, last, prev_open),
+                    (build_sid.as_str(), look.version, m.path.as_str(), m.additions, m.deletions, open, last, prev_open),
                     || trigger::<H>(&pal, &build_sid, m, open, last, prev_open),
                 )
             }
@@ -334,7 +334,7 @@ fn list_virtual<H: ReviewHost + 'static>(
                 let row_key = format_row_key('s', &build_plan.slots[file_pos].encoded, None);
                 memo(
                     &row_key,
-                    (look.version, m.path.as_str(), m.status, m.additions, m.deletions),
+                    (build_sid.as_str(), look.version, opencode_i18n::locale().id(), m.path.as_str(), m.status, m.additions, m.deletions),
                     || summary::<H>(&pal, m),
                 )
             }
@@ -437,7 +437,7 @@ fn make_row_renderer<H: ReviewHost + 'static>(
     let (get_sid, get_path, mut_sid, mut_path) =
         (id.to_owned(), path.to_owned(), id.to_owned(), path.to_owned());
     let mut viewer = DiffViewer::new(
-        format!("narrow-review-diff-{}", path.replace(['/', '\\', ':'], "_")),
+        format!("narrow-review-diff-{id}-{}", path.replace(['/', '\\', ':'], "_")),
         move |s: &H| {
             let review = s.review();
             review
@@ -528,11 +528,13 @@ fn unwrapped_diff<H: ReviewHost + 'static>(
                 }
             },
         )
-        .sticky_headers(false);
+        .sticky_headers(false)
+        .whole(true);
         if let Some(notes) = notes {
             viewer = viewer.notes(notes);
         }
-        viewer.build(s, p).h(d.rows_height())
+        let view = viewer.build(s, p);
+        if d.wraps() { view } else { view.h(d.rows_height()) }
     });
     unwrapped_diff_container(p, last, body)
 }
