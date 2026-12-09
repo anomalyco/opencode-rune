@@ -19,7 +19,7 @@
 //!   off the app's thread; icons and strings interned for Rune's `&'static` data ([`icons`]).
 
 pub mod aux_windows;
-mod feature;
+pub(crate) mod feature;
 pub(crate) mod bridge;
 pub mod native;
 pub(crate) mod runtime;

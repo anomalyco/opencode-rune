@@ -236,7 +236,7 @@ pub fn sleep_unused(app: &mut App) {
         .map(|(i, p)| (i, p.manifest.id.clone()))
         .collect();
     for (i, id) in running {
-        if busy(app, i, &id) {
+        if busy(app, i, &id) || has_visible_titlebar_item(app, i, &id) {
             continue;
         }
         let p = &app.plugins.list[i];
@@ -371,22 +371,33 @@ fn usage_badge_visible(app: &App, id: &str) -> bool {
     badges.is_some_and(|m| m.values().any(|(_, _, left)| left.is_some()))
 }
 
-fn has_native_browser_tabs(app: &App, id: &str) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        id == crate::surfaces::browser::PLUGIN
-            && !rune::Tracked::untracked(&app.workspace_panes.browser).host.tabs().is_empty()
+/// Whether plugin `i` currently renders a visible titlebar item.
+/// Checks cached `titlebar_answers` for this VM so hidden (`null`) items (e.g. `updater` while
+/// idle) do not pin the window VM awake. Falls back to the native updater's pill-visible phase
+/// for `updater` (or conservative `true` for other plugins) before `show()` has been evaluated.
+fn has_visible_titlebar_item(app: &App, i: usize, id: &str) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let p = &plugins.list[i];
+    let c = p.half.contribs.borrow();
+    if c.titlebar_items.is_empty() {
+        return false;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, id);
-        false
+    if id == "updater" && crate::updater::pending_version_untracked(app).is_some() {
+        return true;
     }
+    let vm = p.half.adopted_vm.get();
+    let answers = plugins.titlebar_answers.borrow();
+    c.titlebar_items.iter().any(|item| {
+        match answers.iter().find(|(k, e)| *k == item.key && e.vm == vm) {
+            Some((_, e)) => e.value.is_some(),
+            None => id != "updater",
+        }
+    })
 }
 
 /// Whether plugin `id` is shown on or backing the active route right now.
 fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
-    if !rune::Tracked::untracked(&app.plugins).list[i].half.contribs.borrow().titlebar_items.is_empty() {
+    if has_visible_titlebar_item(app, i, id) {
         return true;
     }
     if id == "debug"
@@ -504,7 +515,17 @@ fn app_half_busy(app: &App, id: &str) -> bool {
     })
     .into_iter()
     .any(|b| b);
-    app_mcp_busy || (app_has_source && source_active(id)) || app_io_busy(id)
+    // Keep macOS app-half menubar owners (e.g. `updater`'s Check for Updates…) alive so
+    // zero-window app menus stay intact even while the window half sleeps.
+    #[cfg(target_os = "macos")]
+    let app_has_menubar = super::app_half::each(|a| {
+        (&*a.half.id == id).then(|| !a.half.contribs.borrow().menubar_items.is_empty())
+    })
+    .into_iter()
+    .any(|b| b);
+    #[cfg(not(target_os = "macos"))]
+    let app_has_menubar = false;
+    app_mcp_busy || app_has_menubar || (app_has_source && source_active(id)) || app_io_busy(id)
 }
 
 /// Whether plugin `id`'s running `app_half` has active processes, sockets, watchers, held refs,
@@ -618,7 +639,6 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
         || half.has_in_flight_async()
         || plugins.shared.audio.borrow().is_busy_for(id)
         || (id == "debug" && crate::plugin_host::services::diag::memory_log_active())
-        || has_native_browser_tabs(app, id)
         || plugins.dialog.as_ref().is_some_and(|d| &*d.plugin == id)
         || overlay
         || aux_open

@@ -302,6 +302,21 @@ pub(crate) fn pending_version_untracked(s: &App) -> Option<String> {
     }
 }
 
+/// Whether the updater's window half still needs to run its startup What's New check for this
+/// build version (`plugins/updater/init.js` `seen` vs `App.Version`). Once `seen.version`
+/// matches `build_version()`, the window half has zero launch work and stays dormant until an
+/// update becomes pill-visible/installed, Settings opens, or a manual check runs.
+pub(crate) fn needs_whats_new() -> bool {
+    let version = build_version();
+    if version.is_empty() {
+        return false;
+    }
+    let seen = crate::plugin_host::stores::text("updater", "plugin.updater", "seen")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("version")?.as_str().map(str::to_owned));
+    seen.as_deref() != Some(version)
+}
+
 /// Running version shown in Settings › About (bundle version once reported, else build version).
 pub(crate) fn display_version(s: &App) -> String {
     #[cfg(not(target_arch = "wasm32"))]
@@ -418,7 +433,22 @@ impl Feature<App> for UpdaterFeature {
                     }
                 });
             }
-            poll(s, tx)
+            let rev_before = revision_untracked(s);
+            let changed = poll(s, tx);
+            if revision_untracked(s) != rev_before
+                && state_record(s).is_some_and(|st| {
+                    matches!(
+                        st.phase,
+                        UpdaterPhase::Ready
+                            | UpdaterPhase::DownloadRequired
+                            | UpdaterPhase::Installing
+                            | UpdaterPhase::Installed
+                    )
+                })
+            {
+                crate::plugin_host::feature::notify_updater_state_changed(s, tx);
+            }
+            changed
         });
         builder.schedule(crate::tick::stage::PERSIST_FLUSH, "updater.poll_owed", |s, _, _| {
             poll_owed(s);
