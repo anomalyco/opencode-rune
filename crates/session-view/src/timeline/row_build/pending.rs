@@ -6,7 +6,7 @@ use rune::{El, col};
 
 use super::RowShell;
 use super::super::group_hash::RowMemoContext;
-use super::super::{Place, RowSpec, parts, turn_of, user_bubble};
+use super::super::{Place, RowSpec, origin, parts, turn_of, user_bubble};
 use crate::TimelineHost;
 use crate::palette::Pal;
 
@@ -81,7 +81,7 @@ impl RowSpec {
         (message, layout): (usize, PromptLayout),
     ) -> Option<El> {
         let PromptLayout { above, below, top } = layout;
-        let Message::User { id, text, .. } = &t.messages[message] else {
+        let Message::User { id, text, origin: msg_origin } = &t.messages[message] else {
             return None;
         };
         if s.user_glow_at(id).is_some()
@@ -93,6 +93,8 @@ impl RowSpec {
             return None;
         }
         let pf = memo_prompt_fold(s, &t.session, id, text);
+        let tr_open = matches!(msg_origin, Some(model::Origin::Voice { transcript: Some(_), .. }))
+            && s.expanded().contains(&origin::transcript_key(id));
         let (turn, more) = if s.assistive() {
             (turn_of(t, message), s.more_above(&t.session))
         } else {
@@ -102,7 +104,8 @@ impl RowSpec {
             cx.base,
             id.as_str(),
             text.as_str(),
-            ([above, below, s.smooth_timeline(), s.assistive()], pf.flags),
+            (msg_origin, msg_origin.as_ref().and_then(|o| origin::resolved_label(s, o))),
+            ([above, below, tr_open, s.smooth_timeline(), s.assistive(), s.can_open_session(), s.can_open_automation()], pf.flags),
             pf.quotes_spring,
             [pf.fold.viewport.to_bits(), top.to_bits()],
             s.user_status_version(id),
@@ -110,7 +113,7 @@ impl RowSpec {
         );
         Some(self.memo_row(p, shell, ver, || {
             let run = Place { above, below, top, fold: pf.fold };
-            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, run, 0.0, false, None))
+            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, msg_origin.as_ref(), run, 0.0, false, None))
         }))
     }
 
@@ -135,19 +138,21 @@ impl RowSpec {
         if label.contains("ses_") {
             return None;
         }
+        let msg_origin = model::inbox_origin(id);
         let pf = memo_prompt_fold(s, &t.session, id, &label);
         let ver = (
             cx.base,
             id,
             label.as_str(),
-            ([above, below, s.smooth_timeline()], pf.flags),
+            (&msg_origin, msg_origin.as_ref().and_then(|o| origin::resolved_label(s, o))),
+            ([above, below, s.smooth_timeline(), s.can_open_session(), s.can_open_automation()], pf.flags),
             pf.quotes_spring,
             [pf.fold.viewport.to_bits(), top.to_bits()],
             s.user_status_version(id),
         );
         Some(self.memo_row(p, shell, ver, || {
             let run = Place { above, below, top, fold: pf.fold };
-            self.wrap(s, user_bubble(s, p, &t.session, id, &label, run, 0.0, true, None))
+            self.wrap(s, user_bubble(s, p, &t.session, id, &label, msg_origin.as_ref(), run, 0.0, true, None))
         }))
     }
 
@@ -157,9 +162,10 @@ impl RowSpec {
         p: &Pal,
         cx: &RowMemoContext<'_>,
         shell: Option<RowShell<'_>>,
+        incoming: bool,
     ) -> El {
-        let ver = (cx.base, s.reduced_motion());
-        self.memo_row(p, shell, ver, || self.wrap(s, parts::pending_footer_row(s, p)))
+        let ver = (cx.base, s.reduced_motion(), incoming);
+        self.memo_row(p, shell, ver, || self.wrap(s, parts::pending_footer_row(s, p, incoming)))
     }
 
     pub(super) fn build_user_unmemoized<S: TimelineHost>(
@@ -171,7 +177,7 @@ impl RowSpec {
         layout: PromptLayout,
     ) -> El {
         let PromptLayout { above, below, top } = layout;
-        let Message::User { id, text, .. } = &t.messages[message] else {
+        let Message::User { id, text, origin: msg_origin } = &t.messages[message] else {
             unreachable!()
         };
         let glow = s.user_glow_at(id).map_or(0.0, |at| crate::knobs::glow(s.knobs(), s.clock() - at));
@@ -183,6 +189,7 @@ impl RowSpec {
             &t.session,
             id,
             text,
+            msg_origin.as_ref(),
             run,
             glow,
             false,
@@ -208,9 +215,10 @@ impl RowSpec {
             Some(item) => {
                 let cards = crate::user_parts::quotes_on_message(s, p, &t.session, id, &item.text, true);
                 let label = if cards.is_some() { item.text.clone() } else { s.pending_steer_label(item) };
+                let msg_origin = model::inbox_origin(id);
                 let fold = unmemoized_prompt_fold(s, &t.session, id, &label);
                 let run = Place { above, below, top, fold };
-                user_bubble(s, p, &t.session, id, &label, run, 0.0, true, cards)
+                user_bubble(s, p, &t.session, id, &label, msg_origin.as_ref(), run, 0.0, true, cards)
             }
             None => col(),
         };

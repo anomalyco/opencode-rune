@@ -81,6 +81,7 @@ pub(crate) const ORDER: &[&str] = &[
     "Timeline/Errors",
     "Timeline/Retry",
     "Timeline/Notices",
+    "Timeline/Message origin",
     "Navigation/Back and forward",
     "Side panel/Side region",
     "Browser/Pane",

@@ -48,6 +48,7 @@ fn setup(s: &mut App) {
         t.messages.push(Message::User {
             id: USER_ID.into(),
             text: "Split the chart module cleanly and verify every guardrail passes.".into(),
+            origin: None,
         });
         let parts = vec![
             Part::Tool {

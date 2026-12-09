@@ -17,12 +17,15 @@ use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
 
 /// Oldest layout [`decode`] still reads (`2`, `4`, and `5` share the pre-`ToolPayload` wire layout;
-/// `3` had `context_tokens`; `6` packs raw `ToolPayload` slices uncompressed; `7` adds `codec`).
+/// `3` had `context_tokens`; `6` packs raw `ToolPayload` slices uncompressed; `7` adds `codec`;
+/// `8` adds `Message::User::origin`).
 pub const MIN_VERSION: u8 = 2;
 /// First layout version that writes the 1-byte compression codec tag after `count`.
 const FIRST_CODEC_VERSION: u8 = 7;
+/// First layout version that writes `Message::User::origin`.
+const FIRST_ORIGIN_VERSION: u8 = 8;
 /// Current layout version written by [`encode`].
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 const HEADER_FIXED: usize = 2; // version byte + codec byte (excludes count varint)
 const CODEC_RAW: u8 = 0;
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,10 +296,11 @@ impl<'a> R<'a> {
 
 fn message(w: &mut W, m: &Message) {
     match m {
-        Message::User { id, text } => {
+        Message::User { id, text, origin } => {
             w.0.push(0);
             w.s(id);
             w.s(text);
+            super::cold_chunks::write_origin(w, origin.as_ref(), Some(INLINE_MAX));
             user_extras(w, id);
         }
         Message::Assistant(a) => {
@@ -340,8 +344,9 @@ fn read_message(r: &mut R<'_>, version: u8, extras: Extras) -> Option<Message> {
     Some(match r.u8()? {
         0 => {
             let (id, text) = (r.s()?, r.s()?);
+            let origin = if version >= FIRST_ORIGIN_VERSION { super::cold_chunks::read_origin(r)? } else { None };
             match extras { Extras::Restore => read_user_extras(r, &id)?, Extras::Skip => skip_extras(r)? }
-            Message::User { id, text }
+            Message::User { id, text, origin }
         }
         1 => Message::Assistant(read_assistant(r, version)?),
         2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant(r, version)?) },

@@ -8,6 +8,7 @@ pub(crate) mod fold;
 pub(crate) mod history_prepend;
 pub(crate) mod motion_audit;
 pub(crate) mod odometer;
+pub(crate) mod origin;
 pub(crate) mod question;
 pub(crate) mod rewind;
 pub(crate) mod selection;

@@ -272,7 +272,7 @@ impl RowSpec {
             // matches the disclosures beside it instead of the stack's slower arrival.
             let row = if closing { row.clip_soft(0.0) } else { row };
             row.fold_glide(crate::disclosure::fold(k)).fold_feather(0.0)
-        } else if matches!(self.content, RowContent::PendingFooter) {
+        } else if matches!(self.content, RowContent::PendingFooter { .. }) {
             // Moves on the exact same SLIDE spring as the steer bubbles above it; soft 12 pt
             // feather ensures delivery unmount never hard-slices the label while collapsing.
             row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0)

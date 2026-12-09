@@ -36,7 +36,7 @@ pub(crate) use attachment::extras_changed;
 use attachment::parse_attachments;
 pub use compaction::{Compaction, CompactionStatus, background_compaction};
 pub use console_extensions::{CONSOLE_URL, ConsoleMcp, ConsoleMcpLinks, ConsoleWorkspace, console_mcp_links, console_mcps, console_skill_link, console_workspace};
-pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEvent, NoticeState, inbox_payload, parse_inbox_item, step_notice};
+pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEvent, NoticeState, inbox_origin, inbox_payload, parse_inbox_item, set_inbox_payload, step_notice, take_inbox_origin};
 pub use job::{JobInfo, JobKind, JobKindFilter, JobListQuery, JobLoadPhase, JobStatus, JobTime, JobTracker, JobTrackerEffect, JobTrackerEvent, is_job_event, merge_job_list, parse_job, parse_job_updated, parse_jobs};
 pub use notice::{Finished, Notice, NoticeKind, Outcome, Retry, StepError, is_notice_event, parse_inbox_notice};
 pub use parse::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_message, parse_messages, parse_projects, parse_session, parse_sessions, parse_wire_page};
@@ -45,6 +45,7 @@ pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInf
 pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallSummary, CustomInputSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary, ToolFileSummary, ToolPayload, ToolSummary, current_tool_name, is_chainable_patch, normalize_codemode_tool_name, one_line_prefix, split_tool_namespace, tool_error_metadata};
 pub use transcript::{Transcript, UNSEEN};
 pub use crate::project::{LocationInfo, ProjectMeta, add_project_sandbox, parse_location, parse_managed_worktrees, parse_project, parse_worktrees, project_git, project_meta, project_sandboxes, project_sandboxes_version, set_project_sandboxes};
+pub use crate::origin::Origin;
 pub use crate::quote::{CommentOrigin, FileComment, NoteComment, PromptComment, Quote, set_user_comments, user_comments};
 
 #[derive(Clone, Debug)]
@@ -392,7 +393,7 @@ pub fn set_user_created(id: &str, at: i64) {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Message {
-    User { id: String, text: String },
+    User { id: String, text: String, origin: Option<Origin> },
     Assistant(Assistant),
     /// A shell command run from the composer (`!`): `text` reads `$ command`, `failed` when it
     /// timed out or exited non-zero, and `step` holds it as the `shell` call Desktop draws it as

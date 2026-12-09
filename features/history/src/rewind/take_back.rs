@@ -8,7 +8,7 @@
 //! prompt was answered with is all there. The commit still waits on the server first.
 
 use opencode_kit::client::{Ticket, TicketKind, Write};
-use opencode_kit::model::{Message, NoticeKind, Part};
+use opencode_kit::model::{Message, NoticeKind, Origin, Part};
 use opencode_runtime::machines::take_back::{Effect, Event, Prompt};
 use rune::machine::Attempt;
 use serde_json::Value;
@@ -22,7 +22,10 @@ pub type TakeBack = opencode_runtime::machines::take_back::TakeBack<SavedDraft>;
 /// prompt each start a run of their own (`session-domain.ts:7-27` `selectUnansweredPrompt`).
 pub fn unanswered(messages: &[Message]) -> Option<(&str, &str)> {
     let at = messages.iter().rposition(|m| matches!(m, Message::User { .. }))?;
-    let Message::User { id, text } = &messages[at] else { return None };
+    let Message::User { id, text, origin } = &messages[at] else { return None };
+    if origin.as_ref().is_some_and(Origin::is_incoming) {
+        return None;
+    }
     let answered = messages[at + 1..].iter().any(|m| match m {
         Message::Note { .. } | Message::Compaction(_) => true,
         // The synthetic messages the transcript keeps: a restart, and a background shell's,
@@ -117,11 +120,13 @@ pub fn recall_on_limit(host: &mut dyn RewindHost, session: &str, data: &Value) -
                 {
                     return None;
                 }
-                Message::User { id, text } => {
-                    let pending = host.inbox(session).is_some_and(|i| i.items.iter().any(|x| x.id == *id));
-                    if !pending {
-                        return Some((id.clone(), text.clone()));
+                // Stop at the latest non-pending prompt: an incoming card must not recall an
+                // earlier typed message behind it (matches official app).
+                Message::User { id, text, origin } => {
+                    if host.inbox(session).is_some_and(|i| i.items.iter().any(|x| x.id == *id)) {
+                        continue;
                     }
+                    return (!origin.as_ref().is_some_and(Origin::is_incoming)).then(|| (id.clone(), text.clone()));
                 }
                 Message::Assistant(_) | Message::Notice(_) => {}
             }

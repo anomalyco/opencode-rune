@@ -47,8 +47,10 @@ pub enum Operation<D = SavedDraft> {
     /// `draft` is its words as the composer takes them, read when it was asked for: the inbox
     /// may drop the prompt before the cancel's answer lands.
     Withdraw { message: String, draft: D },
-    /// `draft` is the composer's before the press, `restored` the rewound prompt's words.
-    Rewind { message: String, prior: Option<String>, draft: D, restored: D, rollback: Rollback<D> },
+    /// `draft` is the composer's before the press, `restored` the rewound prompt's words. Both
+    /// are `None` for an incoming prompt, whose rewind never touches the composer or its `!`
+    /// shell mode: the user's own draft stays as it is.
+    Rewind { message: String, prior: Option<String>, draft: Option<D>, restored: Option<D>, rollback: Rollback<D> },
     Redo { rollback: Rollback<D> },
     /// The Rewound toast's Undo: stage the earlier boundary and put the draft from before the
     /// rewind back.
@@ -78,7 +80,7 @@ impl<D> Operation<D> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Doubt<D = SavedDraft> {
     /// A rewind to `boundary`, rolled back: `draft` is what the rollback put in the composer.
-    Rewind { boundary: String, prior: Option<String>, draft: D, restored: D },
+    Rewind { boundary: String, prior: Option<String>, draft: Option<D>, restored: Option<D> },
     /// A withdrawal of `message`, whose words `draft` are.
     Withdraw { message: String, draft: D },
 }
@@ -90,7 +92,7 @@ pub enum State<D = SavedDraft> {
     /// `echoed`: the stream already reported the boundary its request asks for.
     Running { attempt: Attempt, operation: Operation<D>, due: f64, echoed: bool },
     /// A rewind landed and its toast can undo it.
-    Restored { attempt: Attempt, boundary: String, prior: Option<String>, draft: D },
+    Restored { attempt: Attempt, boundary: String, prior: Option<String>, draft: Option<D> },
     /// A failed request the server may still act on, until `due`.
     Doubtful { attempt: Attempt, doubt: Doubt<D>, due: f64 },
 }
@@ -138,9 +140,10 @@ pub enum Effect<D = SavedDraft> {
     RestoreDraft { draft: D },
     /// The Rewound toast of this session goes: a newer boundary replaced its rewind.
     DismissToast,
-    /// A rolled-back rewind landed after all: its boundary shows, and its prompt replaces the
-    /// draft the rollback put back, if that's still what the composer holds; its toast shows again.
-    Land { attempt: Attempt, boundary: String, rolled_back: D, restored: D },
+    /// A rolled-back rewind landed after all: its boundary shows, and, when it held a draft, its
+    /// prompt replaces the draft the rollback put back if that's still what the composer holds;
+    /// its toast shows again.
+    Land { attempt: Attempt, boundary: String, draft: Option<(D, D)> },
 }
 
 /// `REVERT_TIMEOUT_MS`.
@@ -199,8 +202,12 @@ impl<D: Clone> SessionRevert<D> {
                 };
                 // The undo puts `draft` back before sending its write, so a synchronous failure
                 // rolls back against the restored draft rather than being overwritten after.
-                rollback.left = Some(draft.clone());
-                let mut effects = Effects::one(Effect::RestoreDraft { draft });
+                // An incoming prompt's rewind never took the draft, so Undo mustn't put one back.
+                let mut effects = Effects::none();
+                if let Some(draft) = draft {
+                    rollback.left = Some(draft.clone());
+                    effects.push(Effect::RestoreDraft { draft });
+                }
                 effects.extend(self.start(Operation::UndoRewind { prior, rollback }, now));
                 effects
             }
@@ -265,9 +272,11 @@ impl<D: Clone> SessionRevert<D> {
         if boundary.as_deref() != Some(b.as_str()) {
             return None;
         }
-        let (attempt, boundary, rolled_back, restored) = (*attempt, b.clone(), draft.clone(), restored.clone());
-        self.state = State::Restored { attempt, boundary: boundary.clone(), prior: prior.clone(), draft: rolled_back.clone() };
-        Some(Effects::one(Effect::Land { attempt, boundary, rolled_back, restored }))
+        let (attempt, boundary, prior) = (*attempt, b.clone(), prior.clone());
+        let draft = draft.clone();
+        let land = draft.clone().zip(restored.clone());
+        self.state = State::Restored { attempt, boundary: boundary.clone(), prior, draft };
+        Some(Effects::one(Effect::Land { attempt, boundary, draft: land }))
     }
 
     // Claims the session synchronously, so a second request before the first settles is refused.

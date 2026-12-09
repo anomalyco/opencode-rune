@@ -104,6 +104,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
                 set_user_files(&id, files);
             }
             let text = s(&m["text"]);
+            let origin = crate::origin::Origin::parse(&m["metadata"]);
             // The mentions' offsets count from the user's own words (`request.ts`), which quotes
             // lead since opencode#66247.
             let (text, aligned) = quoted_text(&id, text, &m["metadata"]);
@@ -114,7 +115,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
             if let Some(at) = m["time"]["created"].as_i64() {
                 set_user_created(&id, at);
             }
-            Message::User { text, id }
+            Message::User { text, id, origin }
         }
         "assistant" => {
             let content = m["content"].as_array().map_or(&[][..], Vec::as_slice);

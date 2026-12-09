@@ -184,9 +184,28 @@ fn transcripts_bytes(map: &HashMap<String, Transcript>, seen_bytes: &mut HashSet
     total
 }
 
+fn origin_heap_bytes(origin: &opencode_kit::model::Origin) -> usize {
+    match origin {
+        opencode_kit::model::Origin::Session { session_id } => session_id.capacity(),
+        opencode_kit::model::Origin::Automation { automation_id, name, .. } => {
+            automation_id.capacity().saturating_add(name.as_ref().map_or(0, String::capacity))
+        }
+        opencode_kit::model::Origin::Voice { label, transcript } => label
+            .as_ref()
+            .map_or(0, String::capacity)
+            .saturating_add(transcript.as_ref().map_or(0, String::capacity)),
+        opencode_kit::model::Origin::External { label, url } => {
+            label.capacity().saturating_add(url.as_ref().map_or(0, String::capacity))
+        }
+    }
+}
+
 fn message_heap_bytes(msg: &Message, seen_bytes: &mut HashSet<usize>) -> usize {
     match msg {
-        Message::User { id, text } => id.capacity().saturating_add(text.capacity()),
+        Message::User { id, text, origin } => id
+            .capacity()
+            .saturating_add(text.capacity())
+            .saturating_add(origin.as_ref().map_or(0, origin_heap_bytes)),
         Message::Assistant(a) => assistant_heap_bytes(a, seen_bytes),
         Message::Note { id, text, step, .. } => id
             .capacity()

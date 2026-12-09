@@ -14,7 +14,7 @@ pub(crate) fn setup(s: &mut App) {
     let Route::Session { id: sid, .. } = (*s.route).clone() else { return };
     for (id, body) in [(FIRST, "Why does it run on that machine?"), (SECOND, "Let's start with the ideas first.")] {
         if let Some(t) = s.transcripts.get_mut(&sid) {
-            t.messages.push(Message::User { id: id.into(), text: body.into() });
+            t.messages.push(Message::User { id: id.into(), text: body.into(), origin: None });
         }
         let prompt = opencode_kit::client::Prompt { id: Some(id.into()), text: body.into(), ..Default::default() };
         let sent = Sent::new(&sid, id, Entry::of(&TextEdit::new(body)), vec![], vec![], false).with_prompt(&prompt);
@@ -25,7 +25,7 @@ pub(crate) fn setup(s: &mut App) {
 
 pub(crate) fn confirmed(s: &mut App) {
     let Route::Session { id: sid, .. } = (*s.route).clone() else { return };
-    s.judge_sends_by_page(&sid, &[Message::User { id: SECOND.into(), text: "Let's start with the ideas first.".into() }]);
+    s.judge_sends_by_page(&sid, &[Message::User { id: SECOND.into(), text: "Let's start with the ideas first.".into(), origin: None }]);
     // The timed-out first is unconfirmed until its receipt check: the server never got it.
     s.step_send(FIRST, super::machine::Event::Checked(super::machine::Found::Missing));
     *s.toast = Default::default();
@@ -82,7 +82,7 @@ fn waiting(s: &mut App) {
             a.parts = vec![opencode_kit::model::Part::Text { text: "Got it — stopped. The changes are saved locally.".into() }].into();
             a.completed = Some(a.created + 1000);
             t.messages = vec![
-                Message::User { id: "msg_outbox_previous".into(), text: "Stop there for now.".into() },
+                Message::User { id: "msg_outbox_previous".into(), text: "Stop there for now.".into(), origin: None },
                 Message::Assistant(a),
             ];
         }

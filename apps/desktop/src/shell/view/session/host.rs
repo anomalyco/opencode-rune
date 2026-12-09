@@ -347,6 +347,15 @@ impl session_view::TimelineHost for App {
     fn open_session(&mut self, id: &str, tx: &mut Tx) {
         self.open_mentioned(id, tx);
     }
+    fn automation_name(&self, id: &str) -> Option<String> {
+        crate::surfaces::automations::name_of(self, id)
+    }
+    fn can_open_automation(&self) -> bool {
+        true
+    }
+    fn open_automation(&mut self, id: &str, tx: &mut Tx) {
+        crate::surfaces::automations::open_by_id(self, id, tx);
+    }
     fn session_ref(&self, id: &str) -> Option<session_view::session_chips::SessionRef> {
         self.session_ref_of(id)
     }

@@ -633,27 +633,31 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
         out.push(RowSpec { key: format!("cmpq-{id}"), content: RowContent::CompactionQueued(Run::default()), streaming: false, under: 0.0, divider: None });
     }
     let mut prev = match messages.last() {
-        Some(Message::User { text, .. }) if !had_open_turn && !inp.runs_off && !waits => Some(text.as_str()),
+        Some(Message::User { text, origin: None, .. }) if !had_open_turn && !inp.runs_off && !waits => Some(text.as_str()),
         _ => None,
     };
     let pending = &inp.pending;
     for (k, item) in pending.iter().enumerate() {
+        let item_origin = model::inbox_origin(&item.id);
         let above = prev.is_some_and(|x| prompts_join(x, item));
-        let below = pending.get(k + 1).is_some_and(|n| prompts_join(&item.text, n));
+        let below = item_origin.is_none() && pending.get(k + 1).is_some_and(|n| prompts_join(&item.text, n));
         let has_prior = out.has_prior();
-        let top = prompt_images_in(&mut out.pending, &item.id, older || has_prior, above);
-        if !item.text.trim().is_empty()
+        let incoming = item_origin.as_ref().is_some_and(model::Origin::is_incoming);
+        let top = prompt_images_in(&mut out.pending, &item.id, older || has_prior, above, incoming);
+        if incoming
+            || !item.text.trim().is_empty()
             || !model::user_comments(&item.id).is_empty()
             || !super::attachments::any(&item.id)
         {
             out.push(RowSpec { key: format!("u-{}", item.id), content: RowContent::Pending { id: item.id.clone(), above, below, top }, streaming: false, under: 0.0, divider: None });
         }
-        prev = Some(&item.text);
+        prev = item_origin.is_none().then_some(item.text.as_str());
     }
-    if !pending.is_empty() {
+    if let Some(last) = pending.last() {
+        let incoming = model::inbox_origin(&last.id).is_some_and(|o| o.is_incoming());
         out.push(RowSpec {
             key: format!("pending-footer-{}", t.session),
-            content: RowContent::PendingFooter,
+            content: RowContent::PendingFooter { incoming },
             streaming: false,
             under: 0.0,
             divider: None,

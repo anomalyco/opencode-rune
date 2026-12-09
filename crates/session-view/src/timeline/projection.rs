@@ -509,7 +509,7 @@ pub(super) fn shifted(r: &RowSpec, by: usize) -> RowSpec {
             *end += by;
         }
         TurnDiff { idle, .. } => *idle += by,
-        Pending { .. } | PendingFooter | PendingNotice(..) | CompactionQueued(_) | TurnDivider(_) | UserImages { .. } => {}
+        Pending { .. } | PendingFooter { .. } | PendingNotice(..) | CompactionQueued(_) | TurnDivider(_) | UserImages { .. } => {}
     }
     r
 }
@@ -716,7 +716,7 @@ fn shape(m: &Message, detail: &crate::detail::Detail, script_diffs: bool, flatte
         }
     };
     match m {
-        Message::User { id, text } => (0u8, id, text).hash(&mut h),
+        Message::User { id, text, origin } => (0u8, id, text, origin).hash(&mut h),
         Message::Assistant(a) => {
             1u8.hash(&mut h);
             step(&mut h, a);
@@ -742,7 +742,9 @@ fn inbox_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
     let mut h = hasher();
     if let Some(i) = s.inbox_for(session) {
         for item in &i.items {
-            (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len()).hash(&mut h);
+            let origin = model::inbox_origin(&item.id);
+            let label = origin.as_ref().and_then(|o| super::origin::resolved_label(s, o));
+            (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len(), origin, label).hash(&mut h);
         }
         i.compaction.hash(&mut h);
         for n in i.waiting_notices() {

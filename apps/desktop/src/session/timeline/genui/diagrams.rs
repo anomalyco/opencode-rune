@@ -49,7 +49,7 @@ const REPLY_ID: &str = "msg_zzdiagram1";
 fn prompt(s: &mut App) {
     let id = sid(s);
     if let Some(t) = s.transcripts.get_mut(&id) {
-        t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into() });
+        t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into(), origin: None });
     }
 }
 

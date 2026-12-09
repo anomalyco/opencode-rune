@@ -268,7 +268,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
 
     for msg in &t.messages {
         match msg {
-            Message::User { id, text } => {
+            Message::User { id, text, .. } => {
                 if revert.is_some_and(|r| id.as_str() >= r) {
                     break;
                 }

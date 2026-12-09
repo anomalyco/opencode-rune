@@ -92,6 +92,7 @@ pub fn base_rows(host: &dyn QueueHost, session: &str) -> Vec<Row> {
 
 /// A row's words: the queued prompt goes into the composer (`edit.start`).
 pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
+    if model::inbox_origin(id).is_some_and(|o| o.is_incoming()) { return false; }
     let Some(item) = host.inboxes().get(session).and_then(|i| i.queued().find(|i| i.id == id)).cloned() else { return false };
     let loaded = match model::inbox_payload(id) {
         Some(payload) => {
@@ -160,7 +161,7 @@ pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
 /// Mod+Up: the first queued prompt goes into the composer.
 fn edit_first_queued(host: &mut dyn QueueHost) -> bool {
     let Some(id) = host.active_session_id().map(str::to_owned) else { return false };
-    let Some(first) = rows(host, &id).into_iter().next() else { return false };
+    let Some(first) = rows(host, &id).into_iter().find(|r| !r.incoming && !r.pending) else { return false };
     edit_queued(host, &id, &first.id)
 }
 

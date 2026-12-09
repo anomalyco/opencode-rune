@@ -28,7 +28,7 @@ fn send(s: &mut App, tx: &mut Tx) {
 /// As the server's refusal would: the session goes and the words come back.
 fn fail(s: &mut App, tx: &mut Tx) {
     let Route::Session { id, .. } = (*s.route).clone() else { return };
-    let Some(Message::User { id: prompt, text }) = s.transcripts.get(&id).and_then(|t| t.messages.iter().find(|m| matches!(m, Message::User { .. }))).cloned() else { return };
+    let Some(Message::User { id: prompt, text, .. }) = s.transcripts.get(&id).and_then(|t| t.messages.iter().find(|m| matches!(m, Message::User { .. }))).cloned() else { return };
     s.fixture_run.playback.retain(|e| e.2["sessionID"] != id.as_str());
     let directory = s.draft_dir().to_owned();
     s.queue.starts.starts.insert(id.clone(), super::Start::Creating { directory, draft: None, created: false, held: Some(super::Held { id: prompt.clone() }), reconcile: super::Reconcile::Idle, due: f64::INFINITY });
@@ -58,7 +58,7 @@ fn start_scene(s: &mut App, worktree: bool) {
     };
     let (id, prompt) = ("ses_zzzzstartscene".to_owned(), "msg_zzzzstartscene".to_owned());
     s.sessions.insert(0, opencode_kit::model::SessionInfo { id: id.clone(), directory: directory.clone(), ..Default::default() });
-    s.transcripts.insert(id.clone(), opencode_kit::model::Transcript::new(id.clone(), vec![Message::User { id: prompt.clone(), text: TEXT.into() }]));
+    s.transcripts.insert(id.clone(), opencode_kit::model::Transcript::new(id.clone(), vec![Message::User { id: prompt.clone(), text: TEXT.into(), origin: None }]));
     *s.route = Route::here(id.clone());
     let start = if worktree {
         super::Start::Worktree { attempt: rune::machine::Attempt(1), draft: None, project_directory: directory, held: super::Held { id: prompt.clone() }, due: f64::INFINITY }

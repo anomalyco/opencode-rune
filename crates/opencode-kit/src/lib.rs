@@ -14,6 +14,7 @@ pub mod local_service;
 pub mod machine_path;
 pub mod mention;
 pub mod model;
+pub mod origin;
 pub mod pairing;
 pub mod path;
 pub mod persistent_pty;

@@ -179,7 +179,9 @@ fn list_row(p: &Pal, entry: &Entry, running: bool, selected: bool) -> El {
         .hover(if selected { Color::TRANSPARENT } else { p.layer1 })
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.kernel.slots.get_mut(&AUTOMATIONS).selected = Some(key.clone());
+            let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+            st.selected = Some(key.clone());
+            st.open_target = super::OpenTarget::Idle;
         })
         .child(glyph_box)
         .child(lines)

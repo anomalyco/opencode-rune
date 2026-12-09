@@ -24,13 +24,14 @@ pub fn any(id: &str) -> bool {
     !model::user_files(id).is_empty() || !opencode_kit::mention::user_path_attachments(id).is_empty()
 }
 
-pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str) -> Option<El> {
+pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, incoming: bool) -> Option<El> {
     let files = model::user_files(id);
     let refs = opencode_kit::mention::user_path_attachments(id);
     if files.is_empty() && refs.is_empty() {
         return None;
     }
-    let mut items = row().key("attachments").w_frac(0.82).max_w(BUBBLE_MAX).gap(8.0).flex_wrap().justify_end().items_start();
+    let align = |r: El| if incoming { r.justify_start() } else { r.justify_end() };
+    let mut items = align(row().key("attachments").w_frac(0.82).max_w(BUBBLE_MAX).gap(8.0).flex_wrap()).items_start();
     // A file or folder named by path shows as its card, its path on hover; the server reads it.
     for (i, r) in refs.iter().enumerate() {
         items = items.child(path_card(p, r).key(format!("ref-{i}")).help(r.path.clone()));
@@ -38,7 +39,7 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str) -> Option<El> {
     for (i, f) in files.iter().enumerate() {
         items = items.child(if f.is_image() { thumb(s, p, id, &files, i) } else { file_card::<S>(p, i, f) });
     }
-    Some(row().w_full().justify_end().child(items))
+    Some(align(row().w_full()).child(items))
 }
 
 /// An image: its picture cropped to fill, with a 0.5 hairline over it, opening the viewer.

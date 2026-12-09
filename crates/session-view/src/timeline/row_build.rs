@@ -23,7 +23,7 @@ use super::row_height::{
 };
 use super::{
     EAGER_ROWS, Projection, ROW_BUILDS, RowContent, RowSpec, TurnRowKind, attachments,
-    entries, footer_text, parts, prompt_dir, reply_hover, rhythm, settled_tail, turn_tail,
+    entries, footer_text, origin, parts, prompt_dir, reply_hover, rhythm, settled_tail, turn_tail,
 };
 use crate::TimelineHost;
 use crate::detail::Category;
@@ -394,8 +394,8 @@ impl RowSpec {
                         return el;
                     }
                 }
-                RowContent::PendingFooter => {
-                    return self.memo_pending_footer_row(s, p, &cx, shell);
+                RowContent::PendingFooter { incoming } => {
+                    return self.memo_pending_footer_row(s, p, &cx, shell, *incoming);
                 }
                 RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
                     let keep_copy = reply.is_some() && latest_copy == *reply;
@@ -595,7 +595,7 @@ impl RowSpec {
                 Message::Compaction(c) => crate::compaction::view(s, p, c, *piece, *run),
                 _ => unreachable!(),
             },
-            RowContent::PendingFooter => parts::pending_footer_row(s, p),
+            RowContent::PendingFooter { incoming } => parts::pending_footer_row(s, p, *incoming),
             RowContent::CompactionQueued(run) => crate::compaction::queued(s, p, *run),
             RowContent::TurnDivider(run) => crate::compaction::divider_of(
                 s,
@@ -613,7 +613,7 @@ impl RowSpec {
             RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
                 settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, reply.is_some() && latest_copy == *reply)
             }
-            RowContent::UserImages { id, pt } => attachments::view(s, p, id).map_or_else(col, |a| col().w_full().child(a)).pt(*pt),
+            RowContent::UserImages { id, pt, incoming } => attachments::view(s, p, id, *incoming).map_or_else(col, |a| col().w_full().child(a)).pt(*pt),
             RowContent::ToolImages { start, end, tools } => {
                 let (end, _) = proj.turn_bounds(*start, *end, false);
                 attachments::tool_images(s, p, &t.messages[*start..end], tools)

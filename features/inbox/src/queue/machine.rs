@@ -355,7 +355,7 @@ impl Queue {
                     |e| {
                         let base = label(item);
                         let quotes = if e.text.is_empty() { 0 } else { base.quotes + usize::from(base.preview.is_some()) };
-                        RowLabel { text: e.text.clone(), preview: None, quotes, files: e.files }
+                        RowLabel { text: e.text.clone(), preview: None, quotes, files: e.files, incoming: base.incoming }
                     },
                 );
                 Some(l.into_row(id.to_owned(), moves.iter().any(|(old, next)| old == id || next == id)))
@@ -424,7 +424,7 @@ impl Queue {
             Event::SteerFirstRequested { now } => self.steer_first(rows, base_rows, now),
             Event::Requested { operation, now } => self.request(operation, rows, base_rows, now),
             Event::UndoRequested { id, text, files, shell, now } => {
-                if !matches!(self.state, State::Idle) || !rows.iter().any(|r| r.id == id && !r.pending) {
+                if !matches!(self.state, State::Idle) || !rows.iter().any(|r| r.id == id && !r.pending && !r.incoming) {
                     return Effects::none();
                 }
                 if shell {
@@ -506,7 +506,7 @@ impl Queue {
     fn start_edit(&mut self, id: String, reverted: bool, draft: Draft, loaded: Draft, rows: &[Row]) -> Effects<Effect> {
         // Other rows stay editable while an edit, steer or removal runs; the row it's changing
         // ignores clicks and shows pending until the server catches up.
-        if self.active().is_some_and(|a| !a.operation.concurrent()) || !rows.iter().any(|r| r.id == id && !r.pending) {
+        if self.active().is_some_and(|a| !a.operation.concurrent()) || !rows.iter().any(|r| r.id == id && !r.pending && !r.incoming) {
             return Effects::none();
         }
         // Re-admitting a queued prompt commits a staged revert, which drops every prompt queued

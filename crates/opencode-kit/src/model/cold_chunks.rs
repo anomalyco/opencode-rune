@@ -462,7 +462,7 @@ fn decode_messages(bytes: &[u8]) -> Option<Vec<Message>> {
 
 fn write_message(w: &mut W, m: &Message) {
     match m {
-        Message::User { id, text } => { w.push(0); w.s(id); w.s(text); }
+        Message::User { id, text, origin } => { w.push(0); w.s(id); w.s(text); write_origin(w, origin.as_ref(), None); }
         Message::Assistant(a) => { w.push(1); write_assistant(w, a); }
         Message::Note { id, text, failed, step } => { w.push(2); w.s(id); w.s(text); w.b(*failed); write_assistant(w, step); }
         Message::Compaction(Compaction { id, status, manual, summary, tokens, native, error, created }) => {
@@ -479,7 +479,7 @@ fn write_message(w: &mut W, m: &Message) {
 
 fn read_message(r: &mut R<'_>) -> Option<Message> {
     Some(match r.u8()? {
-        0 => Message::User { id: r.s()?, text: r.s()? },
+        0 => Message::User { id: r.s()?, text: r.s()?, origin: read_origin(r)? },
         1 => Message::Assistant(read_assistant(r)?),
         2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant(r)?) },
         3 => Message::Compaction(Compaction {
@@ -667,4 +667,46 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
         _ => return None,
     };
     Some(Notice { id, kind })
+}
+
+pub(super) fn write_origin(w: &mut W, origin: Option<&crate::origin::Origin>, max_transcript: Option<usize>) {
+    match origin {
+        None => w.push(0),
+        Some(crate::origin::Origin::Session { session_id }) => {
+            w.push(1);
+            w.s(session_id);
+        }
+        Some(crate::origin::Origin::Automation { automation_id, name, run }) => {
+            w.push(2);
+            w.s(automation_id);
+            w.os(name.as_deref());
+            w.b(run.is_some());
+            if let Some(n) = run { w.u64(*n); }
+        }
+        Some(crate::origin::Origin::Voice { label, transcript }) => {
+            w.push(3);
+            w.os(label.as_deref());
+            w.os(transcript.as_deref().filter(|t| max_transcript.is_none_or(|m| t.len() <= m)));
+        }
+        Some(crate::origin::Origin::External { label, url }) => {
+            w.push(4);
+            w.s(label);
+            w.os(url.as_deref());
+        }
+    }
+}
+
+pub(super) fn read_origin(r: &mut R<'_>) -> Option<Option<crate::origin::Origin>> {
+    Some(match r.u8()? {
+        0 => None,
+        1 => Some(crate::origin::Origin::Session { session_id: r.s()? }),
+        2 => Some(crate::origin::Origin::Automation {
+            automation_id: r.s()?,
+            name: r.os()?,
+            run: if r.b()? { Some(r.u64()?) } else { None },
+        }),
+        3 => Some(crate::origin::Origin::Voice { label: r.os()?, transcript: r.os()? }),
+        4 => Some(crate::origin::Origin::External { label: r.s()?, url: r.os()? }),
+        _ => return None,
+    })
 }

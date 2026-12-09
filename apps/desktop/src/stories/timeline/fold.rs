@@ -74,7 +74,7 @@ fn send(s: &mut App, tx: &mut Tx) {
 fn flip(s: &mut App, tx: &mut Tx) {
     let Some(t) = s.transcripts.get(&sid(s)) else { return };
     let last = t.messages.iter().rev().find_map(|m| match m {
-        opencode_kit::model::Message::User { id, text } if text.lines().count() > crate::fold::OVER => Some(id.clone()),
+        opencode_kit::model::Message::User { id, text, .. } if text.lines().count() > crate::fold::OVER => Some(id.clone()),
         _ => None,
     });
     if let Some(id) = last {

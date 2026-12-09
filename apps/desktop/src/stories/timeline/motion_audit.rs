@@ -506,7 +506,7 @@ fn large_history(s: &mut App, id: &str) {
     let Some(t) = s.transcripts.get_mut(id) else { return };
     t.messages.clear();
     t.messages.push(opencode_kit::model::Message::User {
-        id: "msg_large_000000".into(), text: "Inspect the workspace".into(),
+        id: "msg_large_000000".into(), text: "Inspect the workspace".into(), origin: None,
     });
     for i in 0..1500 {
         t.messages.extend(opencode_kit::model::parse_messages(&json!({"data": [{

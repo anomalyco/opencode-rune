@@ -55,7 +55,7 @@ fn browser_note_cards(s: &mut App) {
         let msg_id = "msg_zzzzbrowsernotes0001".to_owned();
         opencode_kit::model::set_user_comments(&msg_id, vec![PromptComment::Note(commented)]);
         if let Some(t) = s.transcripts.get_mut(&sid) {
-            t.messages.push(Message::User { id: msg_id, text: "Check the button alignment".into() });
+            t.messages.push(Message::User { id: msg_id, text: "Check the button alignment".into(), origin: None });
         }
     }
 }

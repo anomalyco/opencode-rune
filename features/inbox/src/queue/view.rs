@@ -56,6 +56,7 @@ pub struct Row {
     pub preview: Option<Preview>,
     pub quotes: usize,
     pub files: usize,
+    pub incoming: bool,
     pub pending: bool,
 }
 
@@ -68,11 +69,12 @@ pub struct RowLabel {
     pub preview: Option<Preview>,
     pub quotes: usize,
     pub files: usize,
+    pub incoming: bool,
 }
 
 impl RowLabel {
     pub fn into_row(self, id: String, pending: bool) -> Row {
-        Row { id, text: self.text, preview: self.preview, quotes: self.quotes, files: self.files, pending }
+        Row { id, text: self.text, preview: self.preview, quotes: self.quotes, files: self.files, incoming: self.incoming, pending }
     }
 }
 
@@ -106,7 +108,8 @@ pub(crate) fn row_label(item: &InboxItem) -> RowLabel {
     let preview = if text.is_empty() { queue_preview(&quotes) } else { None };
     let extra_quotes = quotes.len().saturating_sub(usize::from(preview.is_some()));
     let files = item.files.len() + opencode_kit::mention::user_path_attachments(&item.id).len();
-    RowLabel { text, preview, quotes: extra_quotes, files }
+    let incoming = model::inbox_origin(&item.id).is_some_and(|o| o.is_incoming());
+    RowLabel { text, preview, quotes: extra_quotes, files, incoming }
 }
 
 fn queue_preview(comments: &[&PromptComment]) -> Option<Preview> {
@@ -558,28 +561,18 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
     } else {
         steer
     };
-    let words = words_body(
-        p,
-        r,
-        dim,
-        &counts,
-        row()
-            .key("edit")
-            .role("button")
-            .label(label)
-            .self_start()
-            .shrink()
-            .min_w(0.0)
-            // `rounded-sm`: the app's `--radius-sm` is 0.25rem.
-            .radius(4.0)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| on_edit_press(s, &se, &ie, tx)),
-    )
-    .child(marker(format!("edit-{}", st.index)));
+    let base = row().key("edit").self_start().shrink().min_w(0.0).radius(4.0);
+    let base = if r.incoming {
+        base
+    } else {
+        base.role("button").label(label).on_press_tx(move |s: &mut H, tx: &mut Tx| on_edit_press(s, &se, &ie, tx))
+    };
+    let words = words_body(p, r, dim, &counts, base).child(marker(format!("edit-{}", st.index)));
     // `queue-panel.tsx:228-230`: `cursor-progress` while the message is being sent, `cursor-text`
-    // at rest, neither (the arrow) while it is open in the composer.
+    // at rest for editable rows, neither (the arrow) while editing or for incoming prompts.
     let words = if r.pending {
         words.cursor(rune::Cursor::Progress)
-    } else if st.editing {
+    } else if st.editing || r.incoming {
         words
     } else {
         words.hover(p.hover).cursor(rune::Cursor::Text)
@@ -601,9 +594,10 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
     } else {
         let mut actions = reveal(row().key("actions").gap(4.0).center_y());
         if !st.editing {
-            actions = actions
-                .child(steer.child(marker(format!("steer-{}", st.index))))
-                .child(icon_button::<H>(p, "undo", opencode_i18n::t!("session.queue.undo"), &UNDO, 24.0, 16.0, move |s| super::undo_queued(s, &su, &iu)).child(marker(format!("undo-{}", st.index))));
+            actions = actions.child(steer.child(marker(format!("steer-{}", st.index))));
+            if !r.incoming {
+                actions = actions.child(icon_button::<H>(p, "undo", opencode_i18n::t!("session.queue.undo"), &UNDO, 24.0, 16.0, move |s| super::undo_queued(s, &su, &iu)).child(marker(format!("undo-{}", st.index))));
+            }
         }
         let actions = actions.child(icon_button::<H>(p, "remove", opencode_i18n::t!("session.queue.remove"), &XMARK, 24.0, 16.0, move |s| super::withdraw(s, &sr, &ir)).child(marker(format!("remove-{}", st.index))));
         // While another change runs or a row is dragged, the actions wait

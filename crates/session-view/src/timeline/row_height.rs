@@ -262,7 +262,7 @@ pub(super) fn prefix_shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, 
 
 fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64, prefix: bool) -> Option<u64> {
     if let RowContent::User { message, above, below, top } = &r.content {
-        let Message::User { id, text, .. } = t.messages.get(*message)? else { return None };
+        let Message::User { id, text, origin } = t.messages.get(*message)? else { return None };
         if s.user_glow_at(id).is_some()
             || !opencode_kit::model::user_comments(id).is_empty()
             || !opencode_kit::mention::user_mentions(id).is_empty()
@@ -276,6 +276,11 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
             return None;
         }
         let open = prompt_state == Some(crate::disclosure::Disclosure::Open);
+        let tr_state = matches!(origin, Some(opencode_kit::model::Origin::Voice { transcript: Some(_), .. }))
+            .then(|| expanded.get_prefixed(super::origin::TRANSCRIPT_PREFIX, id))
+            .flatten();
+        if matches!(tr_state, Some(crate::disclosure::Disclosure::Shutting { .. })) { return None; }
+        let tr_open = tr_state == Some(crate::disclosure::Disclosure::Open);
         let fold_user = s.fold_user_messages();
         // `fold::is_past` only selects the click-to-collapse scroll anchor (`fold::toggle`),
         // never rendered height; `row_build` still keys its row memo on it.
@@ -287,8 +292,8 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
         let quotes = quote_open_stamp(expanded, id)?;
         let mut h = DefaultHasher::new();
         (
-            layout, &t.session, &r.key, id.as_str(), text.as_str(),
-            [*above, *below, fold_user, open, s.assistive()],
+            layout, &t.session, &r.key, id.as_str(), text.as_str(), origin,
+            [*above, *below, fold_user, open, tr_open, s.assistive()],
             [top.to_bits(), viewport.to_bits(), r.room_under(s).to_bits()],
             quotes, s.user_status_version(id),
         )

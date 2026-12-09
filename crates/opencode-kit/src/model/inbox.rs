@@ -61,11 +61,7 @@ pub fn parse_inbox_item(v: &Value) -> Option<InboxItem> {
     }
     let delivery = Delivery::parse(&item["delivery"])?;
     let id = s(id);
-    {
-        let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.insert(id.clone(), payload.clone());
-        INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
-    }
+    set_inbox_payload(&id, payload.clone());
     let files = parse_user_attachments(&payload["files"]);
     let item = InboxItem { id, text, delivery, files };
     sync_steer_files(&item);
@@ -87,12 +83,37 @@ fn inbox_payload_store() -> &'static Mutex<HashMap<String, Value>> {
     STORE.get_or_init(Default::default)
 }
 
+/// Records the raw server admission payload of inbox item `id` (for example on optimistic queue restore).
+pub fn set_inbox_payload(id: &str, payload: Value) {
+    let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.insert(id.to_owned(), payload);
+    INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
+}
+
 /// The payload of inbox item `id`, once listed or admitted.
 pub fn inbox_payload(id: &str) -> Option<Value> {
     if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
     inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned()
+}
+
+/// The parsed message provenance (`metadata.origin`) of inbox item `id`, without cloning the payload.
+pub fn inbox_origin(id: &str) -> Option<crate::origin::Origin> {
+    if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    inbox_payload_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+        .and_then(|p| crate::origin::Origin::parse(&p["metadata"]))
+}
+/// Parses and drops the raw admission payload of inbox item `id`, returning its provenance.
+pub fn take_inbox_origin(id: &str) -> Option<crate::origin::Origin> {
+    let origin = inbox_origin(id);
+    forget_inbox_payload(id);
+    origin
 }
 
 /// Drops the raw admission payload once a queued/steered prompt is delivered to the transcript:
@@ -130,8 +151,8 @@ pub(crate) fn retain_inbox_payloads(keep: &dyn Fn(&str) -> bool) -> bool {
 pub enum InboxChange {
     None,
     Changed,
-    /// The item left the inbox for the transcript.
-    Delivered(InboxItem),
+    /// The item left the inbox for the transcript, carrying any parsed provenance before payload cleanup.
+    Delivered(InboxItem, Option<crate::origin::Origin>),
 }
 
 /// A background shell or subagent's notice on its way to the model (`visibleTimelineMessages`):
@@ -312,9 +333,9 @@ impl Inbox {
             "session.inbox.delivery.changed" => Delivery::parse(&d["delivery"]).is_some_and(|to| self.set_delivery(id, to)),
             "session.inbox.cancelled" => self.remove(id).is_some(),
             "session.inbox.delivered" => {
-                forget_inbox_payload(id);
+                let origin = take_inbox_origin(id);
                 match self.remove(id) {
-                    Some(item) => return InboxChange::Delivered(item),
+                    Some(item) => return InboxChange::Delivered(item, origin),
                     None => false,
                 }
             }

@@ -353,7 +353,7 @@ pub(super) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut i
 fn detail_message_hash(m: &Message, part_detail: Option<&mut SessionLru<NonZeroU64, u64, PART_KEPT>>) -> u64 {
     let mut h = DefaultHasher::new();
     match m {
-        Message::User { id, text } => (0u8, id, text).hash(&mut h),
+        Message::User { id, text, origin } => (0u8, id, text, origin).hash(&mut h),
         Message::Notice(n) => {
             (1u8, &n.id).hash(&mut h);
             hash_notice_kind(&n.kind, &mut h);

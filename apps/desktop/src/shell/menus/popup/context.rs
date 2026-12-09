@@ -57,7 +57,7 @@ pub(crate) fn message_role_and_text(s: &App, session: &str, message_id: &str) ->
     if let Some(t) = s.transcripts.get(session) {
         for msg in &t.messages {
             match msg {
-                opencode_kit::model::Message::User { id, text } if id == message_id => {
+                opencode_kit::model::Message::User { id, text, .. } if id == message_id => {
                     return Some(("user", text.clone()));
                 }
                 opencode_kit::model::Message::Assistant(a) if a.id == message_id => {

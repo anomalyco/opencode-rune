@@ -24,6 +24,7 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             t.messages.push(opencode_kit::model::Message::User {
                 id: "msg_zzfold_story".into(),
                 text: crate::stories::timeline::fold::LONG.into(),
+                origin: None,
             });
         }
     }

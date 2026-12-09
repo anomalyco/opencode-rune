@@ -350,7 +350,7 @@ impl App {
         }
         let t = self.transcripts.entry(id.clone()).or_insert_with(|| Transcript::new(id.clone(), vec![]));
         // As the server's copy will read, so a session mention's badge stays put when it lands.
-        t.messages.push(Message::User { id: local, text: wire.text });
+        t.messages.push(Message::User { id: local, text: wire.text, origin: None });
         self.composer.clear();
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         rune::marks::mark("send.landed");

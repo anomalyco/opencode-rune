@@ -88,7 +88,7 @@ const PLAN_ID: &str = "msg_zzgenui2";
 /// The ask and the finished mixed reply, at the end of session `id`.
 pub fn add_mixed(app: &mut App, id: &str) {
     let Some(t) = app.transcripts.get_mut(id) else { return };
-    t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into() });
+    t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into(), origin: None });
     let parts = vec![Part::Text { text: MIXED.into() }];
     t.messages.push(Message::Assistant(Assistant { id: MIXED_ID.into(), completed: Some(1), parts: parts.into(), ..Default::default() }));
 }
@@ -136,7 +136,7 @@ pub fn chunks(text: &str) -> Vec<String> {
 fn prompt(s: &mut App) {
     let id = sid(s);
     if let Some(t) = s.transcripts.get_mut(&id) {
-        t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into() });
+        t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into(), origin: None });
     }
 }
 

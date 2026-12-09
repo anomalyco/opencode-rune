@@ -1,4 +1,4 @@
-use opencode_kit::model::{self, InboxItem, Message, Part, Transcript};
+use opencode_kit::model::{self, InboxItem, Message, Origin, Part, Transcript};
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 
 use crate::TimelineHost;
@@ -19,11 +19,12 @@ pub struct Place {
     pub fold: Fold,
 }
 
-/// Whether prompt `b` joins the run of prompt `a` just above it: both have words and `b` brings
-/// no files (Desktop's `user-runs.ts`).
+/// Whether prompt `b` joins the run of prompt `a` just above it: both are plain typed prompts
+/// with words and `b` brings no files (Desktop's `user-runs.ts`). Incoming cards and Voice
+/// messages never glue onto adjacent bubbles.
 pub fn joins(a: &Message, b: &Message) -> bool {
     match (a, b) {
-        (Message::User { text: x, .. }, Message::User { id, text: y }) => {
+        (Message::User { text: x, origin: None, .. }, Message::User { id, text: y, origin: None }) => {
             !x.trim().is_empty() && !y.trim().is_empty() && !super::attachments::any(id)
         }
         _ => false,
@@ -31,8 +32,9 @@ pub fn joins(a: &Message, b: &Message) -> bool {
 }
 
 /// Whether pending steer `b` joins the run of the prompt (or steer) with text `a` above it.
+/// Incoming cards and Voice messages never glue onto adjacent bubbles.
 pub fn prompts_join(a: &str, b: &InboxItem) -> bool {
-    !a.trim().is_empty() && !b.text.trim().is_empty() && b.files.is_empty() && !super::attachments::any(&b.id)
+    !a.trim().is_empty() && !b.text.trim().is_empty() && b.files.is_empty() && !super::attachments::any(&b.id) && model::inbox_origin(&b.id).is_none()
 }
 
 /// A read-only host's corner button for a user prompt: Copy message (`copied::glyph`), as
@@ -65,77 +67,27 @@ pub fn user_menu_button(p: &Pal, key: String, label: &str, open: bool) -> El {
 
 /// The meta line under a prompt (`user-message-meta-wrap`): 12/18 at 440, tracking 0.05, faint
 /// (`message-part.css:329-338`).
-const PROMPT_META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
+pub(super) const PROMPT_META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
 
 /// The chevron's inset from the bubble's top and trailing edges: 8 plus half of what a 21 pt
 /// line has over the 20 pt button (`message-part.css:507-511`).
 const MENU_INSET: f32 = 8.0 + (21.0 - 20.0) / 2.0;
 
-/// The model a prompt ran with, for its meta line: the last its turn's replies named, else the
-/// last one named before it (`projection.ts`'s `indexUserContext`), and a variant other than
-/// default after it.
-pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize>) -> Vec<(String, bool)> {
-    let model_of = |m: &Message| match m {
-        Message::Assistant(a) => a.model.clone().filter(|m| !m.id.is_empty() || !m.provider.is_empty()),
-        _ => None,
-    };
-    let turn = message.and_then(|i| {
-        let end = t.messages[i + 1..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| i + 1 + n);
-        t.messages[i + 1..end].iter().rev().find_map(model_of)
-    });
-    let before = t.messages[..message.unwrap_or(t.messages.len())].iter().rev().find_map(model_of);
-    // A narrow window shows the agent and model in the composer instead (`message-content.tsx:339`).
-    let Some(m) = turn.or(before).filter(|_| !crate::style::narrow()) else { return Vec::new() };
-    let mut items = vec![(s.model_name(&m), false)];
-    if !m.variant.is_empty() && m.variant != "default" {
-        let mut v = m.variant.chars();
-        items.push((v.next().map(|c| c.to_uppercase().chain(v).collect()).unwrap_or_default(), true));
-    }
-    items
+/// The bubble's chevron corner: the button over a 16 pt fade of `fill`, fading in while the
+/// bubble is hovered (or its menu is open), so words under the corner never compete with it
+/// (`message-part.css:499-525`).
+pub(super) fn corner_menu(fill: Color, rtl: bool, button: El, open: bool) -> El {
+    let (from, to) = if rtl { (fill, fill.alpha(0.0)) } else { (fill.alpha(0.0), fill) };
+    let fade = el().key("menu-fade").w(16.0).h(20.0).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, from), (1.0, to)]);
+    let under = el().key("menu-under").size(20.0, 20.0).fill(fill).child(button);
+    let corner = if rtl { row().pin(Some(MENU_INSET), Some(MENU_INSET), None, None).child(under).child(fade) } else { row().pin(None, Some(MENU_INSET), Some(MENU_INSET), None).child(fade).child(under) };
+    let corner = corner.key("menu").unmirrored().dir(rune::Direction::Ltr).h(20.0).corners([4.0; 4]);
+    if open || crate::style::hover_none() { corner.opacity(1.0).opacity_motion(INSTANT) } else { corner.group_opacity(0.0, 1.0) }
 }
 
-/// A prompt's bubble, as Desktop's `user-message` (`message-part.css:10-567`): 14/21 text on
-/// `layer-02`, 8 by 12 inside, 10 pt corners, at most `min(82%, 64ch)` wide. A run of prompts
-/// sits 4 apart with the trailing corners tightened where they meet (`above`, `below`).
-///
-/// Its actions open from a chevron in its top trailing corner, shown while the bubble is
-/// hovered (or its menu is open) over a 16 pt fade of the bubble's colour.
-///
-/// `pending` (`RowContent::Pending`) draws an undelivered steer on `layer-01`, while the shared
-/// `RowContent::PendingFooter` renders "Pending" below the run so it never rides the bubble's
-/// flight in from the composer.
-///
-/// `quotes` are the prompt's comment cards: inside the bubble under its words (`message-content.tsx:697-699`,
-/// `message-part.css:1931-1967`), or in its place when it has none.
-#[allow(clippy::too_many_arguments)]
-pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, place: Place, glow: f32, pending: bool, quotes: Option<El>) -> El {
-    let Place { above, below, top: over, fold } = place;
-    let menu = s.user_menu(p, session, id, body, pending);
-    let open = s.user_menu_open_on(id);
-    let (top, end) = (if above { 4.0 } else { 10.0 }, if below { 4.0 } else { 10.0 });
-    let fill = if pending { p.layer1 } else { p.layer2 };
-    let mut bubble = col()
-        .key("bubble")
-        .max_w(crate::style::bubble_max())
-        .shrink()
-        .px(12.0)
-        .py(8.0)
-        .corners([10.0, top, end, 10.0])
-        .fill(fill)
-        .hover_group_focus()
-        // The bubble stays in the timeline's direction, so its tightened corners always face the
-        // timeline's outer wall; its lines read their own way inside it (`dir_by_paragraph`).
-        .hover_motion(INSTANT, INSTANT);
-    if glow > 0.0 {
-        // A quiet surface lift under the text, with no glow rim.
-        let lift = p.lift;
-        bubble = bubble.child(
-            el().key("glow").absolute(0.0, 0.0).w_full().h_full().corners([10.0, top, end, 10.0])
-                .fill(lift.alpha(0.1))
-                .opacity(glow)
-                .opacity_motion(INSTANT),
-        );
-    }
+/// Builds a prompt's formatted text, mention badges, links, inline quotes and long-prompt fold,
+/// shared by the user's right-aligned bubble and the left-aligned incoming card.
+pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, pending: bool, fold: Fold, quotes: Option<El>) -> (String, Vec<El>) {
     let ink = if pending { p.muted } else { p.text };
     // Mentions read as badges (copying as their text); plain http(s) URLs become clickable links
     // (`packages/session-ui/src/message/message-content.tsx` `CurrentHighlightedText`,
@@ -200,7 +152,7 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     // Inline quotes follow the words inside the fold, 8 pt under them, so Collapse long messages
     // folds the whole bubble; without words they give the message a bubble of its own
     // (`message-content.tsx` `renderBody`, `bubble`).
-    let (words, quotes) = if inline && has_body {
+    let (words, trailing) = if inline && has_body {
         (col().key("body").min_w(0.0).child(words).children(quotes.map(|q| q.mt(8.0))), None)
     } else {
         (words, quotes)
@@ -216,35 +168,108 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     } else {
         fold
     };
-    let words = crate::fold::view(s, p, id, &shown, words, fold, quotes.is_some() && has_body);
-    let mut face = match quotes {
-        Some(quotes) if inline => bubble.child(quotes),
-        Some(cards) if !has_body => cards.key("bubble"),
-        Some(cards) => bubble.w(342.0).pb(12.0).children(words).child(cards),
-        None => bubble.children(words),
+    let mut parts = if has_body { crate::fold::view(s, p, id, &shown, words, fold, trailing.is_some()) } else { Vec::new() };
+    if let Some(q) = trailing {
+        parts.push(q);
+    }
+    (shown, parts)
+}
+
+/// A prompt's bubble, as Desktop's `user-message` (`message-part.css:10-567`): 14/21 text on
+/// `layer-02`, 8 by 12 inside, 10 pt corners, at most `min(82%, 64ch)` wide. A run of prompts
+/// sits 4 apart with the trailing corners tightened where they meet (`above`, `below`).
+///
+/// Its actions open from a chevron in its top trailing corner, shown while the bubble is
+/// hovered (or its menu is open) over a 16 pt fade of the bubble's colour.
+///
+/// `pending` (`RowContent::Pending`) draws an undelivered steer on `layer-01`, while the shared
+/// `RowContent::PendingFooter` renders "Pending" below the run so it never rides the bubble's
+/// flight in from the composer.
+///
+/// A prompt that came from elsewhere (`origin`) never draws as the user's own: a `Voice` prompt
+/// keeps its bubble and gains a quiet Voice footer, and every other origin arrives as a
+/// left-aligned incoming card (`super::origin::incoming_card`).
+///
+/// `quotes` are the prompt's comment cards: inside the bubble under its words (`message-content.tsx:697-699`,
+/// `message-part.css:1931-1967`), or in its place when it has none.
+#[allow(clippy::too_many_arguments)]
+pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, origin: Option<&Origin>, place: Place, glow: f32, pending: bool, quotes: Option<El>) -> El {
+    if let Some(incoming) = origin.and_then(super::origin::IncomingOrigin::from_origin) {
+        return super::origin::incoming_card(s, p, session, id, body, incoming, place, glow, pending, quotes);
+    }
+    let Place { above, below, top: over, fold } = place;
+    let voice = match origin {
+        Some(Origin::Voice { label, transcript }) if !pending => Some((label.as_deref(), transcript.as_deref())),
+        _ => None,
+    };
+    let has_body = !body.trim().is_empty();
+    // A voice note whose words are its transcript draws only the quiet footer; the words
+    // themselves stay in the disclosure under it.
+    if let Some((label, transcript)) = voice
+        && !has_body
+        && quotes.is_none()
+    {
+        let c = col().w_full().pt(over);
+        return match s.user_status(p, id) {
+            Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_end().child(status)),
+            None => c.child(super::origin::voice_footer(s, p, id, label, transcript, false)),
+        };
+    }
+    let menu = s.user_menu(p, session, id, body, pending);
+    let open = s.user_menu_open_on(id);
+    let (top, end) = (if above { 4.0 } else { 10.0 }, if below { 4.0 } else { 10.0 });
+    let fill = if pending { p.layer1 } else { p.layer2 };
+    let mut bubble = col()
+        .key("bubble")
+        .max_w(crate::style::bubble_max())
+        .shrink()
+        .px(12.0)
+        .py(8.0)
+        .corners([10.0, top, end, 10.0])
+        .fill(fill)
+        .hover_group_focus()
+        // The bubble stays in the timeline's direction, so its tightened corners always face the
+        // timeline's outer wall; its lines read their own way inside it (`dir_by_paragraph`).
+        .hover_motion(INSTANT, INSTANT);
+    if glow > 0.0 {
+        // A quiet surface lift under the text, with no glow rim.
+        let lift = p.lift;
+        bubble = bubble.child(
+            el().key("glow").absolute(0.0, 0.0).w_full().h_full().corners([10.0, top, end, 10.0])
+                .fill(lift.alpha(0.1))
+                .opacity(glow)
+                .opacity_motion(INSTANT),
+        );
+    }
+    let inline = quotes.is_some() && s.inline_quotes();
+    let cards = quotes.is_some();
+    let (shown, body_els) = prompt_body(s, p, session, id, body, pending, fold, quotes);
+    let mut face = if cards && !inline && !has_body {
+        body_els.into_iter().next().unwrap_or(bubble).key("bubble")
+    } else if cards && !inline {
+        bubble.w(342.0).pb(12.0).children(body_els)
+    } else {
+        bubble.children(body_els)
     };
     if let Some(button) = menu {
-        // The bubble's colour fades in over 16 pt behind the chevron, so words under the corner
-        // never compete with it (`message-part.css:499-525`).
         // It stands at the end of the first line, on its right when that line reads left to right
         // and on its left when it reads right to left, so it never covers the prompt's first word.
         let rtl = shown.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
-        let (from, to) = if rtl { (fill, fill.alpha(0.0)) } else { (fill.alpha(0.0), fill) };
-        let fade = el().key("menu-fade").w(16.0).h(20.0).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, from), (1.0, to)]);
-        let under = el().key("menu-under").size(20.0, 20.0).fill(fill).child(button);
-        let corner = if rtl { row().pin(Some(MENU_INSET), Some(MENU_INSET), None, None).child(under).child(fade) } else { row().pin(None, Some(MENU_INSET), Some(MENU_INSET), None).child(fade).child(under) };
-        let corner = corner.key("menu").unmirrored().dir(rune::Direction::Ltr).h(20.0).corners([4.0; 4]);
-        face = face.child(if open || crate::style::hover_none() { corner.opacity(1.0).opacity_motion(INSTANT) } else { corner.group_opacity(0.0, 1.0) });
+        face = face.child(corner_menu(fill, rtl, button, open));
     }
     // A right-click anywhere on the bubble opens the chevron's menu, at the pointer.
     let face = crate::images::menu::on_message::<S>(face, session, id);
     let status = s.user_status(p, id);
+    // User prompts don't show the assistant model name (and don't reserve 28 pt of dead space
+    // underneath them); only an undelivered pending steer reserves room for "Pending".
     let c = col()
         .w_full()
         .pt(over)
         .child(row().w_full().justify_end().child(row().w_frac(0.82).justify_end().child(face)));
     match status {
         Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_end().child(status)),
+        // A voice prompt's quiet footer holds the meta slot under its bubble.
+        None if let Some((label, transcript)) = voice => c.child(super::origin::voice_footer(s, p, id, label, transcript, true)),
         None => c,
     }
 }
@@ -253,7 +278,7 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
 /// (`RowContent::PendingFooter`). Gated by `Fades::pending_gate` via `Tx::launch_gated` so it
 /// stays invisible while any steer bubble is flying through its band and fades in smoothly the
 /// moment the bubble lands — matching `Working`'s calm, zero-collision discipline.
-pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal) -> El {
+pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal, incoming: bool) -> El {
     let label = text(opencode_i18n::t!("ui.message.pending")).key("pending").font(PROMPT_META).color(p.faint);
     let label = if s.reduced_motion() {
         label
@@ -265,7 +290,8 @@ pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal) -> El {
                     .springs(rune::SpringPair::new(rune::Spring::NONE, rune::Spring::new(0.05, 0.0))),
             )
     };
-    row().key("pending-footer").w_full().pt(6.0).h(24.0).justify_end().child(label)
+    let footer = row().key("pending-footer").w_full().pt(6.0).h(24.0);
+    (if incoming { footer.justify_start() } else { footer.justify_end() }).child(label)
 }
 
 /// Whether `s` contains any right-to-left script character or bidi override/isolate mark

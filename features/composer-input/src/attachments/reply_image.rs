@@ -37,6 +37,7 @@ pub fn add_reply_image(transcript: &mut Transcript, media: &MediaStore) {
     transcript.messages.push(Message::User {
         id: "msg_zzreplyimage0".into(),
         text: "Show me the Home tab".into(),
+        origin: None,
     });
     let shot = |hash: &str, name: &str| Attachment {
         mime: "image/png".into(),

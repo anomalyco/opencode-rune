@@ -239,7 +239,7 @@ pub fn reconcile(echoes: &mut Vec<(String, String, String)>, t: &mut Transcript,
         }
         let known = |mid: &str| t.messages.iter().any(|m| m.id() == mid);
         let twin = fresh.iter().any(|m| {
-            matches!(m, Message::User { id: mid, text } if mid != id && text.trim() == body && !known(mid))
+            matches!(m, Message::User { id: mid, text, .. } if mid != id && text.trim() == body && !known(mid))
         });
         if twin {
             t.messages.retain(|m| m.id() != id);

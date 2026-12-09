@@ -15,6 +15,7 @@ mod delivery;
 mod dividers;
 pub(crate) mod group_hash;
 pub(crate) mod lru;
+pub mod origin;
 pub mod parts;
 mod projection;
 pub mod rhythm;
@@ -64,10 +65,10 @@ pub enum RowContent {
     /// An undelivered steer: the bubble it becomes once delivered, muted and marked Pending,
     /// under the same row key so delivery keeps it in place.
     Pending { id: String, above: bool, below: bool, top: f32 },
-    /// The single right-aligned "Pending" footer sitting in its own row below all undelivered
-    /// steers so new steers inserting above push it smoothly downward without ever clipping or
-    /// remounting it.
-    PendingFooter,
+    /// The single "Pending" footer sitting in its own row below all undelivered steers so new
+    /// steers inserting above push it smoothly downward without ever clipping or remounting it.
+    /// Start-aligned when the trailing pending steer is an incoming origin card, end-aligned otherwise.
+    PendingFooter { incoming: bool },
     /// A switched agent or model, a move, updated instructions (`turn_errors`), and what sits
     /// beside it should it draw as a divider, and the room over it as a line (`rhythm`).
     Notice { message: usize, alongside: Option<usize>, from: Option<usize>, run: Run, pt: f32 },
@@ -99,8 +100,9 @@ pub enum RowContent {
     /// what it draws agree.
     TurnFooter { reply: Option<usize>, anchor: usize, interrupted: bool, sources: bool },
     /// A prompt's images, and a group's tool-result images (by tool call ids in `start..end`):
-    /// built, and so fetched and decoded, only when the row mounts.
-    UserImages { id: String, pt: f32 },
+    /// built, and so fetched and decoded, only when the row mounts. `incoming`: the prompt came
+    /// from elsewhere (`Origin`), so its pictures lead from the timeline's start like its card.
+    UserImages { id: String, pt: f32, incoming: bool },
     ToolImages { start: usize, end: usize, tools: Vec<String> },
     /// Changed files: the run that ended at message `idle` (its idle marker), from prompt
     /// `from`, which changed `files`.
@@ -438,7 +440,7 @@ pub fn row_message<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> Option<
         RowContent::Turn { start, .. } | RowContent::ToolImages { start, .. } => Some(*start),
         RowContent::TurnDiff { idle, .. } => Some(*idle),
         RowContent::UserImages { id, .. } => t.messages.iter().position(|m| m.id() == id),
-        RowContent::Pending { .. } | RowContent::PendingFooter | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
+        RowContent::Pending { .. } | RowContent::PendingFooter { .. } | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
     }
 }
 
@@ -456,16 +458,16 @@ pub fn row_keys<S: TimelineHost>(s: &S, t: &Transcript) -> Vec<String> {
 /// its bubble: 4 in a run (`above`), 8 under its pictures or where it starts the session, else
 /// 16 (`rhythm` knows what it stands under). With `older` messages still to land above it
 /// doesn't start the session.
-pub fn prompt_images(out: &mut Vec<RowSpec>, id: &str, older: bool, above: bool) -> f32 {
-    prompt_images_in(out, id, older, above)
+pub fn prompt_images(out: &mut Vec<RowSpec>, id: &str, older: bool, above: bool, incoming: bool) -> f32 {
+    prompt_images_in(out, id, older, above, incoming)
 }
 
-pub(super) fn prompt_images_in(out: &mut Vec<RowSpec>, id: &str, older: bool, above: bool) -> f32 {
+pub(super) fn prompt_images_in(out: &mut Vec<RowSpec>, id: &str, older: bool, above: bool, incoming: bool) -> f32 {
     let start = out.is_empty() && !older;
     let gallery = attachments::any(id);
     if gallery {
         let pt = if start { 8.0 } else { 16.0 };
-        out.push(RowSpec { key: format!("ui-{id}"), content: RowContent::UserImages { id: id.to_owned(), pt }, streaming: false, under: 0.0, divider: None });
+        out.push(RowSpec { key: format!("ui-{id}"), content: RowContent::UserImages { id: id.to_owned(), pt, incoming }, streaming: false, under: 0.0, divider: None });
     }
     if above { 4.0 } else if start || gallery { 8.0 } else { 16.0 }
 }

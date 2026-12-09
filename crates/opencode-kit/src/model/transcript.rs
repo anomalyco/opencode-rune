@@ -279,7 +279,16 @@ impl Transcript {
         match ty {
             "session.prompted" | "session.user.message" => {
                 let id = s(&d["messageID"]);
-                if id.is_empty() || self.contains_id(&id) { return None; }
+                if id.is_empty() { return None; }
+                let origin = crate::origin::Origin::parse(&d["metadata"]);
+                // A prompt's provenance can follow it a beat later: parse the origin then, and the row redraws.
+                if let Some(at) = self.messages.iter().position(|m| m.id() == id) {
+                    let Message::User { origin: held, .. } = &mut self.messages[at] else { return None };
+                    let changed = held.is_none() && origin.is_some();
+                    if changed { *held = origin; }
+                    return changed.then_some(at);
+                }
+                if self.cold.contains_id(&id) { return None; }
                 if super::user_files(&id).is_empty() {
                     let mut files = super::parse_user_attachments(&d["files"]);
                     if files.is_empty()
@@ -296,7 +305,7 @@ impl Transcript {
                 set_user_created(&id, d["time"]["created"].as_i64().unwrap_or(now));
                 let text = s(&d["text"]);
                 crate::mention::record(&id, &text, d);
-                self.messages.push(Message::User { id, text });
+                self.messages.push(Message::User { id, text, origin });
                 Some(at)
             }
             "session.shell.started" => {
@@ -700,7 +709,7 @@ fn find_message_index(messages: &[Message], index_map: &mut Option<HashMap<Strin
 
 fn message_eq(a: &Message, b: &Message) -> bool {
     match (a, b) {
-        (Message::User { id: ai, text: at }, Message::User { id: bi, text: bt }) => ai == bi && at == bt,
+        (Message::User { id: ai, text: at, origin: ao }, Message::User { id: bi, text: bt, origin: bo }) => ai == bi && at == bt && ao == bo,
         (Message::Assistant(a), Message::Assistant(b)) => assistant_eq(a, b),
         (Message::Note { id: ai, text: at, failed: af, step: as_ }, Message::Note { id: bi, text: bt, failed: bf, step: bs }) => {
             ai == bi && at == bt && af == bf && assistant_eq(as_, bs)

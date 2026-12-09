@@ -24,6 +24,12 @@ pub struct Removed {
     pub at: usize,
 }
 
+impl Removed {
+    fn is_incoming(&self) -> bool {
+        self.payload.as_ref().and_then(|p| model::Origin::parse(&p["metadata"])).is_some_and(|o| o.is_incoming())
+    }
+}
+
 /// Off-thread re-admission of a [`Removed`] prompt, run with [`execute_restore`].
 pub struct RestoreTask {
     session: String,
@@ -35,12 +41,18 @@ pub struct RestoreTask {
 pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
     // With no turn running a queued prompt would go now, which isn't what was removed.
     if !host.queue_can_wait(session) {
+        if removed.is_incoming() {
+            return;
+        }
         return to_composer(host, session, removed, opencode_i18n::t!("rune.queue.restoredToComposer"), "");
     }
     let id = message_id();
     // Shown back in its place at once; the server's list replaces it once the change lands.
     let item = InboxItem { id: id.clone(), text: removed.text.clone(), delivery: removed.delivery, files: removed.files.clone() };
     model::set_user_files(&id, removed.files.clone());
+    if let Some(p) = &removed.payload {
+        model::set_inbox_payload(&id, p.clone());
+    }
     put_back(host, session, item, removed.at);
     host.on_peer_touch();
     if host.is_fixture() {
@@ -111,7 +123,9 @@ fn put_back(host: &mut dyn QueueHost, session: &str, item: InboxItem, at: usize)
 /// The words and files go back into `session`'s composer (its saved draft when another page
 /// shows), with a toast titled `title` when there is one.
 fn to_composer(host: &mut dyn QueueHost, session: &str, removed: Removed, title: &str, description: &str) {
-    let _ = super::edit::apply_draft_effect(host, session, Effect::Merge { text: removed.text, files: removed.files, paths: Vec::new() });
+    if !removed.is_incoming() {
+        let _ = super::edit::apply_draft_effect(host, session, Effect::Merge { text: removed.text, files: removed.files, paths: Vec::new() });
+    }
     if !title.is_empty() {
         host.toast_say(title.into(), description.into());
     }

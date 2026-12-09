@@ -220,7 +220,7 @@ pub fn prompts(host: &dyn MessageNavHost) -> Vec<Prompt> {
     let shown = super::prompt_ids(host, sid);
     if let Some(t) = host.transcript(sid) {
         for m in &t.messages {
-            if let Message::User { id, text } = m
+            if let Message::User { id, text, .. } = m
                 && shown.contains(id)
             {
                 let p = Prompt { id: id.clone(), text: text.clone(), created: created(id) };

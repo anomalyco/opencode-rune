@@ -49,7 +49,7 @@ pub fn add(s: &mut App) {
     s.finish_stream();
     let id = sid(s);
     if let Some(t) = s.transcripts.get_mut(&id) {
-        t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into() });
+        t.messages.push(Message::User { id: ASK_ID.into(), text: ASK.into(), origin: None });
     }
     stream(s, REPLY_ID, &reply(), 0.0);
     while let Some((_, ty, data)) = s.fixture_run.playback.pop_front() {
