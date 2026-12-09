@@ -613,9 +613,7 @@ impl Images {
         });
     }
 
-    /// Forgets everything plugin `plugin` handed over or loaded (it stopped).
-    /// Approximate CPU-heap bytes owned by plugin image metadata and encoded `Arc<[u8]>` buffers
-    /// (deduplicated via `seen_bytes`; excludes GPU-side decoded pixel allocations).
+    /// Approximate CPU-heap bytes owned by plugin image metadata and encoded `Arc<[u8]>` buffers (deduped via `seen_bytes`).
     pub fn estimated_bytes(&self, seen_bytes: &mut std::collections::HashSet<usize>) -> usize {
         let mut total = self.map.capacity().saturating_mul(size_of::<u32>() + size_of::<Entry>() + 1)
             .saturating_add(self.by_source.capacity().saturating_mul(size_of::<(String, String, Option<u32>)>() + size_of::<u32>() + 1));
@@ -651,6 +649,7 @@ impl Images {
         total
     }
 
+    /// Forgets everything plugin `plugin` handed over or loaded (it stopped).
     pub fn forget(&mut self, plugin: &str) {
         let decoding = &mut self.decoding_count;
         self.map.retain(|_, e| {
