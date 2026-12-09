@@ -239,7 +239,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         if min_h_zero {
             wrap = wrap.min_h(0.0);
         }
-        wrap.child(page).child(status_bar_region(s, p))
+        wrap.child(page).child(status_bar(s, p, s.session(id)))
     } else {
         page
     }

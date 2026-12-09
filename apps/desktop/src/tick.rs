@@ -356,42 +356,23 @@ pub(crate) fn poll_submit(s: &mut App, tx: &mut Tx) -> bool {
     changed | submit::poll(s, tx)
 }
 
-/// Per-window wall-clock source (`second`) paired with a pull-validated [`rune::Selector`]
-/// (`minute`) applying equality early cutoff across all 59 intra-minute second ticks.
-pub(crate) struct Clock {
-    second: std::rc::Rc<rune::Tracked<std::cell::Cell<Option<i64>>>>,
-    minute: rune::Selector<Option<i64>>,
-}
-
-impl Default for Clock {
-    fn default() -> Self {
-        let second = std::rc::Rc::new(rune::Tracked::new(std::cell::Cell::new(None::<i64>)));
-        let dep = std::rc::Rc::clone(&second);
-        let minute = rune::Selector::computed_named("tick.clock.minute", move || {
-            dep.get().map(|sec| sec.div_euclid(60))
-        });
-        Self { second, minute }
-    }
-}
-
-pub(crate) static CLOCK: opencode_kernel::Slot<Clock> = opencode_kernel::Slot::new();
+pub(crate) static NOW_MINUTE: opencode_kernel::Slot<Option<i64>> = opencode_kernel::Slot::new();
+pub(crate) static NOW_SECOND: opencode_kernel::Slot<Option<i64>> = opencode_kernel::Slot::new();
 
 impl App {
-    /// Wall clock floored to the current minute (epoch ms), pull-validated through
-    /// `CLOCK.minute` (`Selector<Option<i64>>`) so relative-age labels in `"sidebar-contents"`,
-    /// `"home-region"`, `"automations-panel"`, and `"timeline-fade"` hit equality early cutoff on
-    /// intra-minute 1 Hz ticks and share per-epoch validation memoization.
+    /// Wall clock floored to the current minute (epoch ms), tracked on `NOW_MINUTE` so relative-age
+    /// labels in `"sidebar-contents"` and `"timeline-fade"` rebuild once a minute instead of 60 Hz.
     pub(crate) fn now_minute_ms(&self) -> i64 {
-        match self.kernel.slots.try_untracked(&CLOCK).and_then(|c| *c.minute.read()) {
+        match *self.kernel.slots.get(&NOW_MINUTE) {
             Some(min) => min * 60_000,
             None => self.now_ms.div_euclid(60_000) * 60_000,
         }
     }
 
-    /// Wall clock floored to the current second (epoch ms), tracked on `CLOCK.second` for 1 Hz
+    /// Wall clock floored to the current second (epoch ms), tracked on `NOW_SECOND` for 1 Hz
     /// countdowns and elapsed labels. This read schedules no wakes.
     pub(crate) fn now_second_ms(&self) -> i64 {
-        match self.kernel.slots.try_untracked(&CLOCK).and_then(|c| c.second.get()) {
+        match *self.kernel.slots.get(&NOW_SECOND) {
             Some(sec) => sec * 1_000,
             None => self.now_ms.div_euclid(1_000) * 1_000,
         }
@@ -408,15 +389,14 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let now_ms = if s.live() { wall_ms() } else { *s.fixture_run.base_ms + (now * 1000.0) as i64 };
     *s.now_ms = now_ms;
     // Only advance on a new wall second during an existing poll. Visible-run subscribers
-    // own their 1 Hz wake; this clock never creates an idle timer. `CLOCK.minute` is
-    // pull-validated from `CLOCK.second` with equality early cutoff on intra-minute ticks.
+    // own their 1 Hz wake; this clock never creates an idle timer.
     let sec = now_ms.div_euclid(1_000);
-    if let Some(clock) = s.kernel.slots.try_untracked(&CLOCK) {
-        let cell = rune::Tracked::untracked(clock.second.as_ref());
-        if cell.get() != Some(sec) {
-            cell.set(Some(sec));
-            rune::Tracked::touch(clock.second.as_ref());
-        }
+    if *s.kernel.slots.untracked(&NOW_SECOND) != Some(sec) {
+        *s.kernel.slots.get_mut(&NOW_SECOND) = Some(sec);
+    }
+    let min = now_ms.div_euclid(60_000);
+    if *s.kernel.slots.untracked(&NOW_MINUTE) != Some(min) {
+        *s.kernel.slots.get_mut(&NOW_MINUTE) = Some(min);
     }
     demo::poll(s);
     // The morph loop is for watching: the composer it lands on doesn't take the keys.

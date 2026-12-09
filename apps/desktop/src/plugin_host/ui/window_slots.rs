@@ -27,27 +27,139 @@ use crate::plugin_host::services::map;
 use crate::plugin_host::{Plugin, Tier, cx, dormant, epoch};
 use crate::route::Route;
 
-/// Per-window [`RetainedRegion`] owners and cached `perf` slot visibility state for
-/// `window.bottom` and `window.right`, stored in [`opencode_kernel::StateSlots`] so `struct App`
-/// gains zero fields.
+/// Explicit per-edge lifecycle state machine for `window.bottom` and `window.right`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EdgeState {
+    /// No live plugin contributes to this edge, or the edge has not been evaluated yet.
+    #[default]
+    Unresolved,
+    /// Last render returned no visible elements for this viewport-independent `inputs` key.
+    Empty { inputs: u64 },
+    /// Last render returned at least one visible element (`perf`: bundled `perf` rendered).
+    Shown { perf: bool },
+}
+
+impl EdgeState {
+    #[inline]
+    fn is_shown(self) -> bool {
+        matches!(self, Self::Shown { .. })
+    }
+
+    #[inline]
+    fn perf(self) -> bool {
+        matches!(self, Self::Shown { perf: true })
+    }
+
+    #[inline]
+    fn stays_empty(self, empty_key: u64) -> bool {
+        matches!(self, Self::Empty { inputs } if inputs == empty_key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeEvent {
+    NoLive,
+    Resolved { visible: bool, perf: bool, empty_key: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeEffect {
+    Unchanged,
+    Changed,
+}
+
+fn step_edge(state: &mut EdgeState, event: EdgeEvent) -> EdgeEffect {
+    let next = match event {
+        EdgeEvent::NoLive => EdgeState::Unresolved,
+        EdgeEvent::Resolved { visible: true, perf, .. } => EdgeState::Shown { perf },
+        EdgeEvent::Resolved { visible: false, empty_key, .. } => {
+            EdgeState::Empty { inputs: empty_key }
+        }
+    };
+    if *state == next {
+        return EdgeEffect::Unchanged;
+    }
+    *state = next;
+    EdgeEffect::Changed
+}
+
+#[inline]
+fn apply_edge(cell: &Cell<EdgeState>, event: EdgeEvent) {
+    let mut state = cell.get();
+    if step_edge(&mut state, event) == EdgeEffect::Changed {
+        cell.set(state);
+    }
+}
+
+/// Tracks which mounted edge builders still need to expand in the current full rebuild so
+/// `shell::perf::note_slot_display` flushes once both edges report, preventing a transient
+/// `SlotDisplay::Hidden` dip when switching `perf` between `window.right` and `window.bottom`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PendingEdges {
+    #[default]
+    None,
+    Bottom,
+    Right,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingEvent {
+    BeginFrame { bottom_mounted: bool, right_mounted: bool },
+    Expanded(SlotName),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingEffect {
+    Defer,
+    FlushDisplay,
+}
+
+fn step_pending(state: &mut PendingEdges, event: PendingEvent) -> PendingEffect {
+    *state = match (*state, event) {
+        (_, PendingEvent::BeginFrame { bottom_mounted: true, right_mounted: true }) => {
+            PendingEdges::Both
+        }
+        (_, PendingEvent::BeginFrame { bottom_mounted: true, right_mounted: false }) => {
+            PendingEdges::Bottom
+        }
+        (_, PendingEvent::BeginFrame { bottom_mounted: false, right_mounted: true }) => {
+            PendingEdges::Right
+        }
+        (_, PendingEvent::BeginFrame { bottom_mounted: false, right_mounted: false }) => {
+            PendingEdges::None
+        }
+        (PendingEdges::Both, PendingEvent::Expanded(SlotName::WindowBottom)) => PendingEdges::Right,
+        (PendingEdges::Both, PendingEvent::Expanded(SlotName::WindowRight)) => PendingEdges::Bottom,
+        (PendingEdges::Bottom, PendingEvent::Expanded(SlotName::WindowBottom))
+        | (PendingEdges::Right, PendingEvent::Expanded(SlotName::WindowRight))
+        | (PendingEdges::None, PendingEvent::Expanded(_)) => PendingEdges::None,
+        (other, PendingEvent::Expanded(_)) => other,
+    };
+    if *state == PendingEdges::None {
+        PendingEffect::FlushDisplay
+    } else {
+        PendingEffect::Defer
+    }
+}
+
+/// Per-window [`RetainedRegion`] owners and explicit [`EdgeState`] machines for `window.bottom`
+/// and `window.right`, stored in [`opencode_kernel::StateSlots`] so `struct App` gains zero fields.
 #[derive(Default)]
 pub(crate) struct WindowSlotRegions {
     bottom: RetainedRegion,
     right: RetainedRegion,
-    bottom_perf: Cell<bool>,
-    right_perf: Cell<bool>,
-    bottom_empty_hash: Cell<Option<u64>>,
-    right_empty_hash: Cell<Option<u64>>,
+    bottom_state: Cell<EdgeState>,
+    right_state: Cell<EdgeState>,
+    pending: Cell<PendingEdges>,
     viewport: Cell<Option<[f32; 2]>>,
 }
 
 impl WindowSlotRegions {
-    fn edge(&self, at: SlotName) -> Option<(&RetainedRegion, &Cell<bool>, &Cell<Option<u64>>)> {
+    fn edge(&self, at: SlotName) -> Option<(&RetainedRegion, &Cell<EdgeState>)> {
         match at {
-            SlotName::WindowBottom => {
-                Some((&self.bottom, &self.bottom_perf, &self.bottom_empty_hash))
-            }
-            SlotName::WindowRight => Some((&self.right, &self.right_perf, &self.right_empty_hash)),
+            SlotName::WindowBottom => Some((&self.bottom, &self.bottom_state)),
+            SlotName::WindowRight => Some((&self.right, &self.right_state)),
             _ => None,
         }
     }
@@ -59,6 +171,9 @@ pub(crate) static WINDOW_SLOT_REGIONS: Slot<WindowSlotRegions> = Slot::new();
 /// Output of resolving a global window edge slot (`window.bottom` or `window.right`).
 pub struct WindowSlotRender {
     pub elements: Vec<El>,
+    /// True strictly when the edge's resolved [`EdgeState`] is `Shown`, keeping speculative empty
+    /// host mounts from suppressing `wasm32` mobile safe-area bleed.
+    pub visible: bool,
 }
 
 struct SlotScan {
@@ -102,22 +217,6 @@ fn route_session_id(app: &App) -> Option<&str> {
         Route::Session { id, .. } => Some(id.as_str()),
         _ => None,
     }
-}
-
-fn sync_window_palette(s: &App, cx: &Cx<App>) -> &'static Pal {
-    session_view::scroller::set_device_scale(cx.env().scale);
-    opencode_ui::keycap::set_scale(cx.env().scale);
-    match cx.system_contrast() {
-        Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
-        None => crate::themes::set_active(s.effective_theme_id()),
-    }
-    crate::themes::set_raised_contrast(cx.system_increased_contrast());
-    let dilated = matches!(
-        s.settings.text_renderer.mode(),
-        Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil)
-    );
-    opencode_ui::readability::set_frame(s.settings.readability(), dilated);
-    crate::palette::pal(s.dark(cx))
 }
 
 fn region_key_for(at: SlotName) -> &'static str {
@@ -198,6 +297,22 @@ fn norm_dims(dims: Option<[f32; 2]>) -> Option<(Option<u64>, Option<u64>)> {
     dims.map(|[w, h]| (norm(w), norm(h)))
 }
 
+/// Viewport-independent key used to skip speculative mounts for null-returning hidden plugins
+/// across window resizes and mobile orientation changes. Includes readability stamps to match
+/// `shell/view/session.rs`.
+fn empty_inputs_key(
+    p: &Pal,
+    ctx_refs: Option<(Option<&str>, Option<&str>, Option<&str>)>,
+    vh: u64,
+) -> u64 {
+    hash_of(&(
+        (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp()),
+        opencode_i18n::locale().id(),
+        ctx_refs,
+        vh,
+    ))
+}
+
 fn render_window_slot_inner(
     app: &App,
     p: &Pal,
@@ -212,13 +327,8 @@ fn render_window_slot_inner(
     let dims_key = norm_dims(dims);
     let ctx = scan.needs_context.then(|| window_slot_context(app, session_id));
     let ctx_refs = ctx.as_ref().map(|(s, d, id)| (*s, d.as_deref(), *id));
-    let inputs_hash = hash_of(&(
-        (p.theme, p.generation, p.dark),
-        opencode_i18n::locale().id(),
-        ctx_refs,
-        dims_key,
-        scan.vh,
-    ));
+    let empty_key = empty_inputs_key(p, ctx_refs, scan.vh);
+    let inputs_hash = hash_of(&(empty_key, dims_key));
     let (mut any_visible, mut perf_visible) = (scan.any_visible, scan.perf_visible);
     let built = rune::region_with(region_key, inputs_hash, || {
         let found = find_slots(app, name);
@@ -296,14 +406,14 @@ fn render_window_slot_inner(
         let box_el = if is_bottom { col().w_full() } else { row().h_full() };
         box_el.key(region_key).children(all.into_iter().map(|(_, el)| el))
     });
-    (built, inputs_hash, any_visible, perf_visible)
+    (built, empty_key, any_visible, perf_visible)
 }
 
 fn sync_perf_slot_display(app: &App) {
     let Some(regions) = app.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS) else {
         return;
     };
-    let display = match (regions.bottom_perf.get(), regions.right_perf.get()) {
+    let display = match (regions.bottom_state.get().perf(), regions.right_state.get().perf()) {
         (true, _) => crate::shell::perf::SlotDisplay::Bottom,
         (false, true) => crate::shell::perf::SlotDisplay::Right,
         (false, false) => crate::shell::perf::SlotDisplay::Hidden,
@@ -311,9 +421,20 @@ fn sync_perf_slot_display(app: &App) {
     crate::shell::perf::note_slot_display(app, display, regions.viewport.get());
 }
 
-/// Records the latest window viewport used when publishing `shell::perf::SlotDisplay` from
-/// `window.bottom` and `window.right` retained builders, committing `SlotDisplay::Hidden`
-/// immediately when neither edge slot is mounted.
+fn note_edge_expanded(app: &App, at: SlotName) {
+    let Some(regions) = app.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS) else {
+        return;
+    };
+    let mut pending = regions.pending.get();
+    let effect = step_pending(&mut pending, PendingEvent::Expanded(at));
+    regions.pending.set(pending);
+    if effect == PendingEffect::FlushDisplay {
+        sync_perf_slot_display(app);
+    }
+}
+
+/// Records the latest window viewport and arms deferred display publishing for the edges mounted
+/// on this full rebuild, flushing `SlotDisplay::Hidden` immediately when neither edge is mounted.
 pub(crate) fn finish_window_slots(
     app: &App,
     viewport: Option<[f32; 2]>,
@@ -321,17 +442,25 @@ pub(crate) fn finish_window_slots(
     right_mounted: bool,
 ) {
     let Some(regions) = app.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS) else {
-        crate::shell::perf::note_slot_display(app, crate::shell::perf::SlotDisplay::Hidden, viewport);
+        crate::shell::perf::note_slot_display(
+            app,
+            crate::shell::perf::SlotDisplay::Hidden,
+            viewport,
+        );
         return;
     };
     regions.viewport.set(viewport);
-    if !bottom_mounted {
-        regions.bottom_perf.set(false);
+    if !bottom_mounted && regions.bottom_state.get().is_shown() {
+        apply_edge(&regions.bottom_state, EdgeEvent::NoLive);
     }
-    if !right_mounted {
-        regions.right_perf.set(false);
+    if !right_mounted && regions.right_state.get().is_shown() {
+        apply_edge(&regions.right_state, EdgeEvent::NoLive);
     }
-    if !bottom_mounted && !right_mounted {
+    let mut pending = regions.pending.get();
+    let effect =
+        step_pending(&mut pending, PendingEvent::BeginFrame { bottom_mounted, right_mounted });
+    regions.pending.set(pending);
+    if effect == PendingEffect::FlushDisplay {
         sync_perf_slot_display(app);
     }
 }
@@ -352,61 +481,52 @@ pub fn window_slot(
     let regions = app.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS);
     let edge = regions.and_then(|r| r.edge(at));
     if !scan.any_live {
-        if let Some((_, perf, empty_hash)) = edge {
-            perf.set(false);
-            empty_hash.set(None);
+        if let Some((_, state)) = edge {
+            apply_edge(state, EdgeEvent::NoLive);
         }
-        return WindowSlotRender { elements: Vec::new() };
+        return WindowSlotRender { elements: Vec::new(), visible: false };
     }
-    let Some((region, perf, empty_hash)) = edge else {
+    let Some((region, state)) = edge else {
         let (built, _, any_visible, _) =
             render_window_slot_inner(app, p, at, session_id, dims, &scan);
         return WindowSlotRender {
             elements: if any_visible { vec![host.child(built)] } else { Vec::new() },
+            visible: any_visible,
         };
     };
-    let dims_key = norm_dims(dims);
     let ctx = scan.needs_context.then(|| window_slot_context(app, session_id));
     let ctx_refs = ctx.as_ref().map(|(s, d, id)| (*s, d.as_deref(), *id));
-    let inputs_hash = hash_of(&(
-        (p.theme, p.generation, p.dark),
-        opencode_i18n::locale().id(),
-        ctx_refs,
-        dims_key,
-        scan.vh,
-    ));
-    if !scan.any_visible && empty_hash.get() == Some(inputs_hash) {
-        perf.set(false);
-        return WindowSlotRender { elements: Vec::new() };
+    let empty_key = empty_inputs_key(p, ctx_refs, scan.vh);
+    if !scan.any_visible && state.get().stays_empty(empty_key) {
+        return WindowSlotRender { elements: Vec::new(), visible: false };
     }
+    let visible = state.get().is_shown();
     let mounted = host.retained(region, move |s: &App, cx: &mut Cx<App>| {
-        let p = sync_window_palette(s, cx);
+        let p = crate::view::sync_window_palette(s, cx);
         let sid = include_route_session.then(|| route_session_id(s)).flatten();
         let scan = scan_window_slot(s, at);
         let region_key = region_key_for(at);
         if !scan.any_live {
-            if let Some((_, perf, empty_hash)) =
+            if let Some((_, state)) =
                 s.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS).and_then(|r| r.edge(at))
             {
-                perf.set(false);
-                empty_hash.set(None);
+                apply_edge(state, EdgeEvent::NoLive);
             }
-            sync_perf_slot_display(s);
+            note_edge_expanded(s, at);
             let box_el = if at == SlotName::WindowBottom { col().w_full() } else { row().h_full() };
             return box_el.key(region_key);
         }
-        let (built, built_hash, any_visible, perf_visible) =
+        let (built, empty_key, any_visible, perf_visible) =
             render_window_slot_inner(s, p, at, sid, dims, &scan);
-        if let Some((_, perf, empty_hash)) =
+        if let Some((_, state)) =
             s.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS).and_then(|r| r.edge(at))
         {
-            perf.set(perf_visible);
-            empty_hash.set((!any_visible).then_some(built_hash));
+            apply_edge(state, EdgeEvent::Resolved { visible: any_visible, perf: perf_visible, empty_key });
         }
-        sync_perf_slot_display(s);
+        note_edge_expanded(s, at);
         built
     });
-    WindowSlotRender { elements: vec![mounted] }
+    WindowSlotRender { elements: vec![mounted], visible }
 }
 
 /// Routes an isolated `Dep::Perf` refresh (telemetry publish or `perf`-only SVG decode) to the

@@ -43,7 +43,7 @@ fn ancestors<'a>(s: &'a App, info: &'a SessionInfo) -> Vec<&'a SessionInfo> {
 
 /// Hashes session identity and ancestor crumb labels directly from borrowed `&str` slices so
 /// `session-header` avoids per-call `Vec<(String, String)>` and `String` clones on every build.
-fn header_info_hash<'a>(s: &'a App, i: &'a SessionInfo) -> u64 {
+fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     let dir = s.queue.starts.directory(&i.id).unwrap_or(&i.directory);
