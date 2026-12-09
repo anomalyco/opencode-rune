@@ -474,6 +474,37 @@ fn ensure_sweep<'s, 'a>(
     if slot.inputs.as_ref() == Some(inputs) {
         return slot;
     }
+    let sessions_untracked = rune::Tracked::untracked(&app.sessions);
+    if let Some(prev) = slot.inputs.as_ref()
+        && prev.server == inputs.server
+        && prev.shared == inputs.shared
+        && prev.sandboxes_ver == inputs.sandboxes_ver
+        && prev.transcript.0 == inputs.transcript.0
+        && slot.rows.len() == sessions_untracked.len()
+        && let Some(ids) = app.transcript_edits.edited_sessions(inputs.transcript.0, prev.transcript.1, inputs.transcript.1)
+    {
+        let mut any_changed = false;
+        for id in ids {
+            if let Some(idx) = app.session_index(id)
+                && slot.rows.get(idx).is_some_and(|(rid, _)| rid == id)
+            {
+                let next_v = super::session::session_version_for(app, &sessions_untracked[idx], app.subtree_running(id));
+                if slot.rows[idx].1 != next_v {
+                    slot.rows[idx].1 = next_v;
+                    any_changed = true;
+                }
+            }
+        }
+        if any_changed {
+            let mut h = std::hash::DefaultHasher::new();
+            for (_, v) in &slot.rows {
+                v.hash(&mut h);
+            }
+            slot.list_hash = h.finish();
+        }
+        slot.inputs = Some(inputs.clone());
+        return slot;
+    }
     let running: std::collections::HashSet<&'a str> = running_ancestors(app);
     let proj_by_id: std::collections::HashMap<&'a str, &'a opencode_kit::model::Project> =
         app.projects.iter().map(|p| (p.id.as_str(), p)).collect();
