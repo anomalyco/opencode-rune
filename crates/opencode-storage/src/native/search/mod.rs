@@ -39,11 +39,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::schema::{self, FLAG_BITS, FLAG_MASK};
 
-/// FTS5 b-tree configuration parameters sized for our 16 KiB SQLite pages (`pgsz=4096` packs 4×
-/// more posting-list bytes per node than the 1000-byte default; `automerge=8` / `crisismerge=32`
-/// halve incremental segment merge write amplification while keeping the 4× ratio intact).
-const FTS_TUNING: [(&str, i64); 3] = [
-    ("pgsz", 4096),
+/// FTS5 segment-merge parameters (`automerge=8`, `crisismerge=32` halve incremental merge write
+/// amplification versus the `4`/`16` defaults while keeping the 4× ratio intact). `pgsz` is
+/// intentionally left at SQLite's default (`4050` in modern FTS5): four ~4065 B leaf rows pack
+/// cleanly into one 16 KiB SQLite page, whereas `4096` (~4111 B/row) drops to 3 leaves/page.
+const FTS_TUNING: [(&str, i64); 2] = [
     ("automerge", 8),
     ("crisismerge", 32),
 ];

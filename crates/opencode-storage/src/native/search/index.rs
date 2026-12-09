@@ -2,7 +2,7 @@
 //! committed entity on a later writer turn. Reading, replacing and acknowledging that exact
 //! revision share a transaction, so deleting or resending cannot resurrect stale postings.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,6 +30,7 @@ const DIRTY_TOUCH_COOLDOWN_MS: i64 = 60_000;
 #[derive(Default)]
 pub(crate) struct IndexCache {
     tuned: bool,
+    yielded_last: bool,
     singles: HashMap<String, u64>,
     sessions: HashMap<(String, String), HashMap<(String, String), u64>>,
 }
@@ -195,7 +196,8 @@ pub(crate) fn draft(tx: &Connection, key: &str, now: i64) -> rusqlite::Result<bo
         return Ok(false);
     };
     let dirty_key = format!("d\n{key}");
-    if draft_unchanged(tx, key, tab)? {
+    // Never let a corrupt derived `search_meta` page fail Tier-0 outbox sends or draft saves.
+    if draft_unchanged(tx, key, tab).unwrap_or(false) {
         clear_dirty(tx, &dirty_key)?;
         return Ok(false);
     }
@@ -238,28 +240,43 @@ pub(crate) enum Step {
 enum Outcome {
     Empty,
     Yielded,
-    Done { key: String, work: Duration },
+    Done { key: String, work: Duration, interrupted: bool },
 }
 
-/// Up to [`BATCH_LIMIT`] dirty entities in one transaction, yielding whenever a writer command is
-/// queued (`urgent` moves): checked between entities and between SQLite instructions via the
-/// progress handler (derived data is rolled back cleanly and redone later).
+/// Up to [`BATCH_LIMIT`] dirty entities in one transaction (or `1` immediately after a yield so
+/// steady activity cannot starve indexing). When a writer command is queued (`urgent` moves)
+/// between entities, any already-finished entities commit rather than rolling back; mid-statement
+/// interrupts roll back cleanly via the progress handler.
 pub(crate) fn step(c: &mut Connection, urgent: &Arc<AtomicU64>, cache: &mut IndexCache) -> rusqlite::Result<Step> {
     let admitted = urgent.load(Ordering::Acquire);
     let watch = urgent.clone();
-    c.progress_handler(1000, Some(move || watch.load(Ordering::Acquire) != admitted))?;
+    let disarm = Arc::new(AtomicBool::new(false));
+    let disarm_cb = disarm.clone();
+    c.progress_handler(1000, Some(move || !disarm_cb.load(Ordering::Acquire) && watch.load(Ordering::Acquire) != admitted))?;
     let t = Instant::now();
-    let r = consume(c, urgent, admitted, cache);
+    let r = consume(c, urgent, admitted, &disarm, cache);
     c.progress_handler(0, None::<fn() -> bool>)?;
     match r {
-        Ok(Outcome::Done { key, work }) => Ok(Step::Done {
-            key,
-            work_us: work.as_micros(),
-            commit_us: t.elapsed().saturating_sub(work).as_micros(),
-        }),
-        Ok(Outcome::Empty) => Ok(Step::Empty),
-        Ok(Outcome::Yielded) => Ok(Step::Yielded),
-        Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::OperationInterrupted => Ok(Step::Yielded),
+        Ok(Outcome::Done { key, work, interrupted }) => {
+            cache.yielded_last = interrupted;
+            Ok(Step::Done {
+                key,
+                work_us: work.as_micros(),
+                commit_us: t.elapsed().saturating_sub(work).as_micros(),
+            })
+        }
+        Ok(Outcome::Empty) => {
+            cache.yielded_last = false;
+            Ok(Step::Empty)
+        }
+        Ok(Outcome::Yielded) => {
+            cache.yielded_last = true;
+            Ok(Step::Yielded)
+        }
+        Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::OperationInterrupted => {
+            cache.yielded_last = true;
+            Ok(Step::Yielded)
+        }
         Err(e) => Err(e),
     }
 }
@@ -383,18 +400,20 @@ fn index_entity(writer: &mut FtsWriter<'_>, cache: &IndexCache, key: &str, now: 
     }
 }
 
-fn consume(c: &mut Connection, urgent: &AtomicU64, admitted: u64, cache: &mut IndexCache) -> rusqlite::Result<Outcome> {
+fn consume(c: &mut Connection, urgent: &AtomicU64, admitted: u64, disarm: &AtomicBool, cache: &mut IndexCache) -> rusqlite::Result<Outcome> {
     let started = Instant::now();
+    let limit = if cache.yielded_last { 1 } else { BATCH_LIMIT };
     let tx = c.transaction()?;
     let items: Vec<(String, String, i64)> = tx
         .prepare_cached("SELECT key,value,updated_at FROM state WHERE name=?1 ORDER BY key LIMIT ?2")?
-        .query_map(params![DIRTY, BATCH_LIMIT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![DIRTY, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if items.is_empty() {
         return Ok(Outcome::Empty);
     }
     let mut first_key: Option<String> = None;
     let mut processed: usize = 0;
+    let mut interrupted = false;
     let mut updates = Vec::with_capacity(items.len());
     let mut writer = FtsWriter::new(&tx, cache.tuned);
     for (key, revision, now) in items {
@@ -402,7 +421,11 @@ fn consume(c: &mut Connection, urgent: &AtomicU64, admitted: u64, cache: &mut In
             break;
         }
         if urgent.load(Ordering::Acquire) != admitted {
-            return Ok(Outcome::Yielded);
+            if processed == 0 {
+                return Ok(Outcome::Yielded);
+            }
+            interrupted = true;
+            break;
         }
         let update = index_entity(&mut writer, cache, &key, now)?;
         tx.prepare_cached("DELETE FROM state WHERE name=?1 AND key=?2 AND value=?3")?
@@ -412,6 +435,10 @@ fn consume(c: &mut Connection, urgent: &AtomicU64, admitted: u64, cache: &mut In
         }
         processed += 1;
         updates.push(update);
+    }
+    if interrupted {
+        // Keep the progress handler from aborting FTS5 xCommit on already-completed entities.
+        disarm.store(true, Ordering::Release);
     }
     writer.flush_seq()?;
     let tuned = writer.tuned;
@@ -439,5 +466,5 @@ fn consume(c: &mut Connection, urgent: &AtomicU64, admitted: u64, cache: &mut In
         (Some(k), n) => format!("{k} (+{} more)", n - 1),
         (None, _) => return Ok(Outcome::Empty),
     };
-    Ok(Outcome::Done { key, work })
+    Ok(Outcome::Done { key, work, interrupted })
 }
