@@ -19,6 +19,8 @@ use crate::quote::PromptComment;
 /// Oldest layout [`decode`] still reads (`2`, `4`, and `5` share the pre-`ToolPayload` wire layout;
 /// `3` had `context_tokens`; `6` packs raw `ToolPayload` slices uncompressed; `7` adds `codec`).
 pub const MIN_VERSION: u8 = 2;
+/// First layout version that writes the 1-byte compression codec tag after `count`.
+const FIRST_CODEC_VERSION: u8 = 7;
 /// Current layout version written by [`encode`].
 pub const VERSION: u8 = 7;
 const HEADER_FIXED: usize = 2; // version byte + codec byte (excludes count varint)
@@ -194,7 +196,7 @@ pub fn count(bytes: &[u8]) -> Option<usize> {
     let version = r.u8()?;
     if !supported(version) { return None; }
     let n = r.n()?;
-    (version < VERSION || is_supported_codec(r.u8()?)).then_some(n)
+    (version < FIRST_CODEC_VERSION || is_supported_codec(r.u8()?)).then_some(n)
 }
 
 #[derive(Clone, Copy)]
@@ -205,7 +207,7 @@ fn read(bytes: &[u8], extras: Extras) -> Option<Vec<Message>> {
     let version = r.u8()?;
     if !supported(version) { return None; }
     let n = r.n()?;
-    if version < VERSION {
+    if version < FIRST_CODEC_VERSION {
         return read_messages(&mut r, n, version, extras);
     }
     let codec = r.u8()?;
