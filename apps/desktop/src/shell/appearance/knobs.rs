@@ -643,17 +643,15 @@ pub fn toggle(s: &mut App, tx: &mut Tx) -> bool {
     true
 }
 
+fn plain_escape(ev: &KeyEvent) -> bool {
+    ev.key == rune::Key::Escape
+        && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift)
+}
+
 /// Closes an open knobs dropdown/picker menu first, then the tuning layer itself, on unmodified
 /// `Escape`.
 pub fn escape(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !cfg!(feature = "knobs")
-        || ev.key != rune::Key::Escape
-        || !s.diag.knobs.open
-        || ev.mods.cmd
-        || ev.mods.alt
-        || ev.mods.ctrl
-        || ev.mods.shift
-    {
+    if !cfg!(feature = "knobs") || !s.diag.knobs.open || !plain_escape(ev) {
         return false;
     }
     if !rune_knobs::key(&mut s.diag.knobs, ev) {
@@ -663,8 +661,9 @@ pub fn escape(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// ⌥⇧⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) toggles the layer; Esc closes an open knobs
-/// menu first, then the layer.
+/// ⌥⇧⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) toggles the layer; while open, Esc closes an
+/// open knobs menu first, then the layer, and `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+Shift+[` /
+/// `Ctrl+Alt+Shift+]` on Windows and Linux) cycles through visible groups.
 pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !cfg!(feature = "knobs") {
         return false;
@@ -672,7 +671,21 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if crate::keymap::Bind::Knobs.matches_tx(ev, tx) {
         return toggle(s, tx);
     }
-    escape(s, ev, tx)
+    let group_step = !tx.key_modifier_state().alt_graph()
+        && (rune_knobs::prev_group_keybind().matches_tx(ev, tx)
+            || rune_knobs::next_group_keybind().matches_tx(ev, tx));
+    if !s.diag.knobs.open
+        || !(plain_escape(ev) || group_step)
+        || rune_knobs::keybind().matches_tx(ev, tx)
+    {
+        return false;
+    }
+    let groups = visible_groups(s);
+    if !rune_knobs::key_groups(&mut s.diag.knobs, groups, ev, tx) {
+        return false;
+    }
+    tx.instant();
+    true
 }
 
 pub fn layer(s: &App, dark: bool) -> El {
