@@ -14,6 +14,9 @@ pub mod embeds;
 pub mod files;
 pub mod icons;
 pub mod open_in;
+// Retained unmounted after native PerfPanel (#2871) so `ui.perfChart` is no longer registered
+// on every window VM while `shell::perf`'s compatibility helpers stay warning-free.
+#[allow(dead_code)]
 pub mod perf;
 pub mod sidebar;
 pub mod terminal;
@@ -42,7 +45,6 @@ pub fn nodes() -> Vec<HostNode> {
         ui_nodes::node("terminalTabLabel", terminal::label),
         ui_nodes::node("browserSurface", browser::view),
         ui_nodes::node("embed", embeds::view),
-        ui_nodes::node("perfChart", perf::view),
     ]
 }
 
