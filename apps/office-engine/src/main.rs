@@ -171,6 +171,9 @@ fn run_stdio() -> Result<(), String> {
             }
             Request::Close { doc_id } => {
                 docs.remove(&doc_id);
+                if docs.is_empty() {
+                    raster.send(RasterJob::TrimIdlePool { drop_scratch: true }).ok();
+                }
             }
             Request::RenderPage { doc_id, page, pixel_width, pixel_height, ticket } => {
                 if let Some(doc) = docs.get(&doc_id) {
@@ -207,6 +210,9 @@ fn run_stdio() -> Result<(), String> {
             }
             Request::ReleaseGpuSlot { epoch, slot_id, generation, release } => {
                 credits.push_release(SlotReleaseMsg { epoch, slot_id, generation, release });
+            }
+            Request::TrimGpuPool => {
+                raster.send(RasterJob::TrimIdlePool { drop_scratch: docs.is_empty() }).ok();
             }
             Request::Shutdown => break,
         }

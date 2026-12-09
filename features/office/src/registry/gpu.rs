@@ -109,7 +109,22 @@ fn resend_page(doc_id: u64, open: &mut Open, page: usize, size: [u32; 2]) {
     );
 }
 
+fn clamped_sheet_dims(open: &Open, viewport: [f64; 4]) -> (u32, u32) {
+    let max = f64::from(office_protocol::gpu::MAX_GPU_FRAME_DIM);
+    let ratio = if open.sheet.ratio.is_finite() && open.sheet.ratio > 0.0 {
+        open.sheet.ratio.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let vw = if viewport[2].is_finite() && viewport[2] > 0.0 { viewport[2] } else { 1.0 };
+    let vh = if viewport[3].is_finite() && viewport[3] > 0.0 { viewport[3] } else { 1.0 };
+    let pw = (vw * ratio).round().clamp(1.0, max) as u32;
+    let ph = (vh * ratio).round().clamp(1.0, max) as u32;
+    (pw, ph)
+}
+
 fn resend_sheet(doc_id: u64, open: &mut Open, viewport: [f64; 4], pixel_width: u32, pixel_height: u32) {
+    let max = office_protocol::gpu::MAX_GPU_FRAME_DIM;
     let ratio = if open.sheet.ratio > 0.0 { open.sheet.ratio } else { 1.0 };
     open.sheet.ticket += 1;
     open.sheet.asked = Some(viewport);
@@ -119,8 +134,8 @@ fn resend_sheet(doc_id: u64, open: &mut Open, viewport: [f64; 4], pixel_width: u
             sheet: open.sheet.index,
             viewport,
             ratio,
-            pixel_width: pixel_width.max(1),
-            pixel_height: pixel_height.max(1),
+            pixel_width: pixel_width.clamp(1, max),
+            pixel_height: pixel_height.clamp(1, max),
             ticket: open.sheet.ticket,
         },
         None,
@@ -218,7 +233,9 @@ pub(super) fn accept_sheet_gpu(
         #[cfg(target_os = "windows")]
         let _ = crate::gpu_lane::report_import_failed(frame.epoch, "unexpected binary payload on FrameGpu".to_owned());
         if ticket == open.sheet.ticket {
-            resend_sheet(doc_id, open, viewport, frame.width, frame.height);
+            let vp = open.sheet.asked.unwrap_or(viewport);
+            let (pw, ph) = clamped_sheet_dims(open, vp);
+            resend_sheet(doc_id, open, vp, pw, ph);
         }
         return false;
     }
@@ -227,7 +244,9 @@ pub(super) fn accept_sheet_gpu(
         let _ = (css_width, css_height, grid, links);
         crate::gpu_lane::discard_unaccepted_frame(&frame);
         if ticket == open.sheet.ticket {
-            resend_sheet(doc_id, open, viewport, frame.width, frame.height);
+            let vp = open.sheet.asked.unwrap_or(viewport);
+            let (pw, ph) = clamped_sheet_dims(open, vp);
+            resend_sheet(doc_id, open, vp, pw, ph);
         }
         false
     }

@@ -295,7 +295,7 @@ pub fn evict_idle() -> usize {
 /// Immediately evicts off-page RGBA bitmaps across every open Office document (for idle / rest
 /// reclaim), keeping currently painted pages instant. Returns the total RGBA bytes released.
 pub fn on_rest() -> usize {
-    REGISTRY.with_borrow_mut(|r| {
+    let freed = REGISTRY.with_borrow_mut(|r| {
         let mut freed = 0usize;
         for doc in r.docs.values_mut() {
             if let State::Open(open) = &mut doc.state {
@@ -303,7 +303,11 @@ pub fn on_rest() -> usize {
             }
         }
         freed
-    })
+    });
+    if crate::gpu_lane::is_any_epoch_active() {
+        engine::send(Request::TrimGpuPool, None);
+    }
+    freed
 }
 
 /// Pages `from..to` are on screen or near it: pre-requests missing pages nearest the compositor's
@@ -371,4 +375,3 @@ pub fn show_pages(id: u64, from: usize, to: usize) {
         }
     });
 }
-

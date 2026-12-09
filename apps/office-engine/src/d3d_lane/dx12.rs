@@ -21,10 +21,17 @@ use windows::core::{HSTRING, PCWSTR};
 /// Maximum wait for the producer's own BGRA8 swizzle copy to finish on its D3D12 queue.
 const READY_FENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// RAII wrapper around an owned Win32 kernel handle (`CreateSharedHandle` or `CreateEventW`).
+/// RAII wrapper around an owned, validated Win32 kernel handle (`CreateSharedHandle` / `CreateEventW`).
 pub(super) struct OwnedHandle(HANDLE);
 
 impl OwnedHandle {
+    pub(super) fn new(raw: HANDLE, label: &str) -> Result<Self, String> {
+        if raw.is_invalid() {
+            return Err(format!("{label} returned an invalid Win32 HANDLE"));
+        }
+        Ok(Self(raw))
+    }
+
     pub(super) fn raw(&self) -> HANDLE {
         self.0
     }
@@ -33,9 +40,47 @@ impl OwnedHandle {
 impl Drop for OwnedHandle {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a valid Win32 handle uniquely owned by this wrapper.
+        // SAFETY: `self.0` was verified non-invalid in `OwnedHandle::new` and is uniquely owned here.
         unsafe { CloseHandle(self.0) }.ok();
     }
+}
+
+/// Keeps a signaled producer-ready `ID3D12Fence` and its Win32 event `HANDLE` alive inside a
+/// `wgpu::Queue::on_submitted_work_done` callback after a timeout so neither is closed while the
+/// GPU queue may still execute `Signal` / `SetEventOnCompletion`.
+struct RetainedReady {
+    _fence: ID3D12Fence,
+    _event: OwnedHandle,
+}
+
+// SAFETY: D3D12 `ID3D12Fence` is a free-threaded COM object (`IUnknown::Release` is thread-safe
+// per the D3D12 spec), and a Win32 event `HANDLE` is process-wide and safe to close via
+// `CloseHandle` from wgpu's completion thread once retired behind a trailing GPU submission.
+#[allow(unsafe_code)]
+unsafe impl Send for RetainedReady {}
+
+/// Defers dropping `(fence, event)` behind an empty `wgpu` submission placed strictly after the
+/// raw `ID3D12CommandQueue::Signal` call (matching `rune-media`'s `retire_fences_on` pattern).
+pub(super) fn retire_ready_fence(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fence: ID3D12Fence,
+    event: OwnedHandle,
+) {
+    let retained = RetainedReady { _fence: fence, _event: event };
+    let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("office-retire-ready-fence"),
+    });
+    queue.submit([encoder.finish()]);
+    queue.on_submitted_work_done(move || drop(retained));
+}
+
+/// Failure details from [`signal_and_wait_ready`].
+pub(super) struct ReadyWaitError {
+    pub reason: String,
+    /// True once `ID3D12CommandQueue::Signal` succeeded on the GPU queue, meaning the fence and
+    /// event must be retired asynchronously rather than dropped immediately on a live device.
+    pub signaled: bool,
 }
 
 /// Allocated shared `DXGI_FORMAT_B8G8R8A8_UNORM` texture wrapped for `wgpu` rendering.
@@ -103,10 +148,11 @@ pub(super) fn create_ready_fence(device: &wgpu::Device) -> Result<(ID3D12Fence, 
         unsafe { hal.raw_device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|e| format!("CreateFence(ready) failed: {e}"))?
     };
-    // SAFETY: creates a private auto-reset Win32 event closed by `OwnedHandle`.
+    // SAFETY: creates a private auto-reset Win32 event validated and closed by `OwnedHandle`.
     let raw_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
         .map_err(|e| format!("CreateEventW(ready) failed: {e}"))?;
-    Ok((fence, OwnedHandle(raw_event)))
+    let event = OwnedHandle::new(raw_event, "CreateEventW(ready)")?;
+    Ok((fence, event))
 }
 
 #[allow(unsafe_code)]
@@ -124,9 +170,10 @@ pub(super) fn create_shared_fence(
         .map_err(|e| format!("CreateFence(shared slot {slot_id}) failed: {e}"))?;
     // SAFETY: D3D12 mandates `GENERIC_ALL` for `CreateSharedHandle`; the `Local\` name is scoped
     // to the current interactive logon session with the host-issued 128-bit nonce.
-    let handle = unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(name)) }
+    let raw_handle = unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(name)) }
         .map_err(|e| format!("CreateSharedHandle(fence slot {slot_id}) failed: {e}"))?;
-    Ok((fence, OwnedHandle(handle)))
+    let handle = OwnedHandle::new(raw_handle, "CreateSharedHandle(fence)")?;
+    Ok((fence, handle))
 }
 
 #[allow(unsafe_code)]
@@ -176,9 +223,10 @@ pub(super) fn create_shared_texture(
         .map_err(|e| format!("CreateCommittedResource(shared {width}x{height}) failed: {e}"))?;
         let resource = resource.ok_or_else(|| "CreateCommittedResource returned no texture".to_owned())?;
         // SAFETY: creates a session-scoped named shared NT handle for the live resource.
-        let handle = unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(texture_name)) }
+        let raw_handle = unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(texture_name)) }
             .map_err(|e| format!("CreateSharedHandle(texture {width}x{height}) failed: {e}"))?;
-        (resource, OwnedHandle(handle))
+        let handle = OwnedHandle::new(raw_handle, "CreateSharedHandle(texture)")?;
+        (resource, handle)
     };
 
     let desc = wgpu::TextureDescriptor {
@@ -215,44 +263,62 @@ pub(super) fn signal_and_wait_ready(
     fence: &ID3D12Fence,
     event: &OwnedHandle,
     value: u64,
-) -> Result<(), String> {
+) -> Result<(), ReadyWaitError> {
     {
         // SAFETY: borrows the raw DX12 command queue briefly to append a fence Signal strictly
         // after the submitted BGRA8 swizzle command buffer.
-        let hal = unsafe { queue.as_hal::<Dx12>() }
-            .ok_or_else(|| "wgpu queue is not backed by D3D12".to_owned())?;
+        let hal = unsafe { queue.as_hal::<Dx12>() }.ok_or_else(|| ReadyWaitError {
+            reason: "wgpu queue is not backed by D3D12".to_owned(),
+            signaled: false,
+        })?;
         // SAFETY: `fence` belongs to the same live D3D12 device as `queue`.
-        unsafe { hal.as_raw().Signal(fence, value) }
-            .map_err(|e| format!("ID3D12CommandQueue::Signal(ready) failed: {e}"))?;
+        unsafe { hal.as_raw().Signal(fence, value) }.map_err(|e| ReadyWaitError {
+            reason: format!("ID3D12CommandQueue::Signal(ready) failed: {e}"),
+            signaled: false,
+        })?;
     }
-    // SAFETY: `fence` and `event` are owned exclusively by `D3dLane` on `office-raster`.
+    // SAFETY: `fence` and `event` are owned exclusively by `D3dLane` on `office-raster` and stay
+    // retained behind a trailing `wgpu` submission if this function returns `signaled: true`.
     unsafe {
         let completed = fence.GetCompletedValue();
         if completed == u64::MAX {
-            return Err("D3D12 device removed on ready fence".to_owned());
+            return Err(ReadyWaitError {
+                reason: "D3D12 device removed on ready fence".to_owned(),
+                signaled: false,
+            });
         }
         if completed >= value {
             return Ok(());
         }
         ResetEvent(event.raw()).ok();
-        fence
-            .SetEventOnCompletion(value, event.raw())
-            .map_err(|e| format!("SetEventOnCompletion(ready) failed: {e}"))?;
+        fence.SetEventOnCompletion(value, event.raw()).map_err(|e| ReadyWaitError {
+            reason: format!("SetEventOnCompletion(ready) failed: {e}"),
+            signaled: true,
+        })?;
         let deadline = Instant::now() + READY_FENCE_TIMEOUT;
         loop {
             let completed = fence.GetCompletedValue();
             if completed == u64::MAX {
-                return Err("D3D12 device removed while waiting on ready fence".to_owned());
+                return Err(ReadyWaitError {
+                    reason: "D3D12 device removed while waiting on ready fence".to_owned(),
+                    signaled: false,
+                });
             }
             if completed >= value {
                 return Ok(());
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return Err("timed out waiting on producer ready fence".to_owned());
+                return Err(ReadyWaitError {
+                    reason: "timed out waiting on producer ready fence".to_owned(),
+                    signaled: true,
+                });
             };
             let wait_ms = rem.as_millis().clamp(1, 2000) as u32;
             if WaitForSingleObject(event.raw(), wait_ms) != WAIT_OBJECT_0 {
-                return Err("WaitForSingleObject(ready) did not complete cleanly".to_owned());
+                return Err(ReadyWaitError {
+                    reason: "WaitForSingleObject(ready) did not complete cleanly".to_owned(),
+                    signaled: true,
+                });
             }
         }
     }

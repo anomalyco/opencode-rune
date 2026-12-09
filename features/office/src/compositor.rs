@@ -21,9 +21,13 @@ pub struct OfficeCompositor {
     /// Per-slot `NativeSurface` handles (at most `MAX_GPU_POOL_SLOTS`) scoped to `surfaces_epoch`
     /// so Rune's `SurfaceImporter` caches opened D3D12 textures and per-slot release fences cleanly.
     #[cfg(target_os = "windows")]
+    last_device_key: Option<DeviceKey>,
+    #[cfg(target_os = "windows")]
     surfaces_epoch: u64,
     #[cfg(target_os = "windows")]
     slot_surfaces: HashMap<u32, rune::NativeSurface>,
+    #[cfg(target_os = "windows")]
+    slot_retire_seen: [u64; office_protocol::MAX_GPU_POOL_SLOTS as usize],
 }
 
 struct Gpu {
@@ -87,11 +91,14 @@ impl OfficeCompositor {
 
         #[cfg(target_os = "windows")]
         {
-            if crate::gpu_lane::sync_host_adapter(crate::gpu_lane::host_adapter_luid()) {
+            let device_reset = self.last_device_key.is_some_and(|prev| prev != key);
+            self.last_device_key = Some(key);
+            if crate::gpu_lane::sync_host_device(key, device_reset) {
                 self.slot_surfaces.clear();
                 self.surfaces_epoch = 0;
                 registry::invalidate_pending_gpu();
             }
+            self.prune_retired_slot_surfaces();
             self.import_pending_gpu(f, key, max_dim);
         }
 
@@ -110,16 +117,30 @@ impl OfficeCompositor {
     }
 
     #[cfg(target_os = "windows")]
+    fn prune_retired_slot_surfaces(&mut self) {
+        for (slot_idx, seen) in self.slot_retire_seen.iter_mut().enumerate() {
+            let current = crate::gpu_lane::slot_retire_gen(slot_idx as u32);
+            if current != *seen {
+                *seen = current;
+                if let Some(surface) = self.slot_surfaces.remove(&(slot_idx as u32)) {
+                    surface.clear();
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     fn import_pending_gpu<S>(&mut self, f: &mut Frame<'_, S>, key: DeviceKey, max_dim: u32) {
         let active_epoch = crate::gpu_lane::active_epoch();
         if active_epoch != Some(self.surfaces_epoch) {
             self.slot_surfaces.clear();
             self.surfaces_epoch = active_epoch.unwrap_or(0);
         }
-        let pending = registry::collect_pending_gpu();
+        let mut pending = registry::collect_pending_gpu();
         if pending.is_empty() {
             return;
         }
+        pending.sort_unstable_by_key(|item| (item.lease.slot_id, item.lease.release_fence_value));
         for item in pending {
             let lease = &item.lease;
             if !crate::gpu_lane::is_epoch_active(lease.epoch) {

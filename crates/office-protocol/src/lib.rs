@@ -145,6 +145,9 @@ pub enum Request {
     DisableGpuLane { epoch: u64, reason: String },
     /// Host-to-engine release credit retiring a previously published shared GPU pool slot.
     ReleaseGpuSlot { epoch: u64, slot_id: u32, generation: u64, release: GpuSlotRelease },
+    /// Hints the engine to retire idle shared GPU pool slots (sent only while a GPU lane is
+    /// active, e.g. on `App::on_rest`, never to older byte-only engines).
+    TrimGpuPool,
     /// Shut the engine down cleanly.
     Shutdown,
 }

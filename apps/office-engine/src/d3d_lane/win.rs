@@ -24,6 +24,9 @@ use super::{ExportOutcome, SlotCredits, SlotReleaseMsg};
 const SLOT_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
 /// Poll interval while waiting for a signaled consumer `ID3D12Fence` to complete on the GPU.
 const FENCE_POLL_SLICE: Duration = Duration::from_millis(2);
+/// Deadline after which a `WaitingGpuFence` slot is retired (e.g. host GPU device lost before
+/// executing a queued release-fence signal) so the shared pool never remains pinned indefinitely.
+const RELEASE_FENCE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Lossless 1:1 fullscreen-triangle transfer from Vello's straight-alpha sRGB `Rgba8Unorm`
 /// storage target into a shared `Bgra8Unorm` (`DXGI_FORMAT_B8G8R8A8_UNORM`) render target.
@@ -49,7 +52,7 @@ enum SlotState {
     Empty,
     Free { last_used: u64 },
     LeasedToHost { fence_value: u64 },
-    WaitingGpuFence { fence_value: u64 },
+    WaitingGpuFence { fence_value: u64, since: Instant },
 }
 
 struct PoolSlot {
@@ -132,22 +135,40 @@ impl BgraSwizzle {
 
 /// Active same-adapter Windows D3D12 shared-texture producer pool scoped to one `epoch`.
 pub struct D3dLane {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     epoch: u64,
     nonce: String,
     max_slots: u32,
     max_pool_bytes: u64,
     credits: Arc<SlotCredits>,
     swizzle: BgraSwizzle,
-    ready_fence: ID3D12Fence,
-    ready_event: OwnedHandle,
+    ready: Option<(ID3D12Fence, OwnedHandle)>,
+    ready_in_flight: bool,
     ready_seq: u64,
     use_seq: u64,
     slots: Vec<PoolSlot>,
     release_scratch: Vec<SlotReleaseMsg>,
 }
 
+impl Drop for D3dLane {
+    fn drop(&mut self) {
+        if self.ready_in_flight
+            && let Some((fence, event)) = self.ready.take()
+            && fence_completed_value(&fence) != u64::MAX
+        {
+            dx12::retire_ready_fence(&self.device, &self.queue, fence, event);
+        }
+    }
+}
+
 impl D3dLane {
-    pub fn new(device: &wgpu::Device, offer: GpuLaneOffer, credits: Arc<SlotCredits>) -> Result<Self, String> {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        offer: GpuLaneOffer,
+        credits: Arc<SlotCredits>,
+    ) -> Result<Self, String> {
         let actual_luid = device_adapter_luid(device)
             .ok_or_else(|| "GPU lane requires wgpu's DX12 backend".to_owned())?;
         if actual_luid != offer.adapter_luid {
@@ -160,14 +181,16 @@ impl D3dLane {
         let (ready_fence, ready_event) = create_ready_fence(device)?;
         let swizzle = BgraSwizzle::new(device);
         Ok(Self {
+            device: device.clone(),
+            queue: queue.clone(),
             epoch: offer.epoch,
             nonce: offer.session_nonce,
             max_slots: offer.max_slots.min(MAX_GPU_POOL_SLOTS),
             max_pool_bytes: offer.max_pool_bytes.min(MAX_GPU_POOL_BYTES),
             credits,
             swizzle,
-            ready_fence,
-            ready_event,
+            ready: Some((ready_fence, ready_event)),
+            ready_in_flight: false,
             ready_seq: 0,
             use_seq: 0,
             slots: Vec::new(),
@@ -177,6 +200,22 @@ impl D3dLane {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub fn has_allocated_slots(&self) -> bool {
+        self.slots.iter().any(|s| s.alloc.is_some())
+    }
+
+    /// Reclaims all completed/idle shared texture allocations (emitting `GpuSlotRetired`) so VRAM
+    /// returns to the OS when the last document closes, on host `on_rest`, or after idle timeout.
+    pub fn trim_idle_slots(&mut self, out: &Sender<(Response, Vec<u8>)>) -> Result<(), (String, bool)> {
+        self.reclaim_ready_slots(out)?;
+        for idx in 0..self.slots.len() {
+            if matches!(self.slots[idx].state, SlotState::Free { .. }) {
+                self.retire_slot_alloc(idx, out)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn export(
@@ -263,12 +302,21 @@ impl D3dLane {
             (slot.slot_id, slot.generation, slot.next_fence_value.saturating_add(1))
         };
 
+        let Some((ready_fence, ready_event)) = self.ready.as_ref() else {
+            return ExportOutcome::LaneLost {
+                epoch: self.epoch,
+                reason: "producer ready fence unavailable".to_owned(),
+                device_lost: false,
+            };
+        };
         self.ready_seq = self.ready_seq.saturating_add(1);
         let ready_value = self.ready_seq;
-        if let Err(reason) = dx12::signal_and_wait_ready(queue, &self.ready_fence, &self.ready_event, ready_value) {
+        if let Err(err) = dx12::signal_and_wait_ready(queue, ready_fence, ready_event, ready_value) {
+            self.ready_in_flight = err.signaled;
             let device_lost = check_device_alive(device).is_err();
-            return ExportOutcome::LaneLost { epoch: self.epoch, reason, device_lost };
+            return ExportOutcome::LaneLost { epoch: self.epoch, reason: err.reason, device_lost };
         }
+        self.ready_in_flight = false;
         if self.credits.is_epoch_disabled(self.epoch) {
             return ExportOutcome::LaneLost {
                 epoch: self.epoch,
@@ -298,11 +346,11 @@ impl D3dLane {
         self.slots.iter().map(PoolSlot::allocated_bytes).fold(0u64, u64::saturating_add)
     }
 
-    fn reclaim_ready_slots(&mut self) -> Result<(), (String, bool)> {
+    fn reclaim_ready_slots(&mut self, out: &Sender<(Response, Vec<u8>)>) -> Result<(), (String, bool)> {
         self.release_scratch.clear();
         self.credits.drain_releases(self.epoch, &mut self.release_scratch);
         self.apply_pending_releases()?;
-        self.poll_waiting_fences()
+        self.poll_waiting_fences(out)
     }
 
     fn apply_pending_releases(&mut self) -> Result<(), (String, bool)> {
@@ -324,7 +372,7 @@ impl D3dLane {
                     slot.state = SlotState::Free { last_used: self.use_seq };
                 }
                 GpuSlotRelease::FenceSignaled { fence_value: rv } if rv == fence_value => {
-                    slot.state = SlotState::WaitingGpuFence { fence_value };
+                    slot.state = SlotState::WaitingGpuFence { fence_value, since: Instant::now() };
                 }
                 GpuSlotRelease::FenceSignaled { fence_value: rv } if rv < fence_value => {}
                 GpuSlotRelease::FenceSignaled { fence_value: rv } => {
@@ -344,9 +392,11 @@ impl D3dLane {
         result
     }
 
-    fn poll_waiting_fences(&mut self) -> Result<(), (String, bool)> {
-        for slot in &mut self.slots {
-            let SlotState::WaitingGpuFence { fence_value } = slot.state else {
+    fn poll_waiting_fences(&mut self, out: &Sender<(Response, Vec<u8>)>) -> Result<(), (String, bool)> {
+        let now = Instant::now();
+        let mut stalled = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let SlotState::WaitingGpuFence { fence_value, since } = slot.state else {
                 continue;
             };
             let completed = fence_completed_value(&slot.release_fence);
@@ -356,7 +406,15 @@ impl D3dLane {
             if completed >= fence_value {
                 self.use_seq = self.use_seq.saturating_add(1);
                 slot.state = SlotState::Free { last_used: self.use_seq };
+            } else if now.saturating_duration_since(since) >= RELEASE_FENCE_STALL_TIMEOUT {
+                // Host device may have been lost before executing the queued Signal. Retiring
+                // drops only our COM ref / NT handle; any live host copy retains its own COM ref,
+                // and the next allocation gets a brand-new texture and bumped generation.
+                stalled.push(idx);
             }
+        }
+        for idx in stalled {
+            self.retire_slot_alloc(idx, out)?;
         }
         Ok(())
     }
@@ -374,7 +432,7 @@ impl D3dLane {
             if self.credits.is_epoch_disabled(self.epoch) {
                 return Err(("GPU frame lane disabled by host".to_owned(), false));
             }
-            self.reclaim_ready_slots()?;
+            self.reclaim_ready_slots(out)?;
             if let Some(idx) = self.try_pick_or_prepare_slot(device, width, height, need_bytes, out)? {
                 return Ok(Some(idx));
             }

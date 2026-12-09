@@ -221,6 +221,14 @@ mod stub {
             match self.0 {}
         }
 
+        pub fn has_allocated_slots(&self) -> bool {
+            match self.0 {}
+        }
+
+        pub fn trim_idle_slots(&mut self, _out: &Sender<(Response, Vec<u8>)>) -> Result<(), (String, bool)> {
+            match self.0 {}
+        }
+
         pub fn export(
             &mut self,
             _device: &wgpu::Device,
@@ -234,4 +242,3 @@ mod stub {
         }
     }
 }
-

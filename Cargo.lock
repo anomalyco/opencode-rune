@@ -3478,6 +3478,7 @@ dependencies = [
  "authenticode",
  "browser-policy",
  "bytemuck",
+ "getrandom 0.3.4",
  "harness-log",
  "libc",
  "net-trust",

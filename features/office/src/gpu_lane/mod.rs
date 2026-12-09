@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
-use office_protocol::{GpuAlphaMode, GpuColorSpace, GpuPixelFormat};
+use office_protocol::{GpuAlphaMode, GpuColorSpace, GpuPixelFormat, MAX_GPU_POOL_SLOTS};
 use office_protocol::{
     AdapterLuid, GpuFrame, GpuLaneCapabilities, GpuLaneStatus, GpuPoolSlot, GpuSlotRelease, Request,
 };
@@ -46,39 +46,62 @@ impl GpuFrameLease {
     /// Marks the frame as imported on Rune's D3D12 queue (which already queued a signal on
     /// `release_fence_name` for `release_fence_value`) and returns the `FenceSignaled` credit.
     pub fn mark_fence_signaled(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) && is_epoch_active(self.epoch) {
-            crate::engine::send(
-                Request::ReleaseGpuSlot {
-                    epoch: self.epoch,
-                    slot_id: self.slot_id,
-                    generation: self.generation,
-                    release: GpuSlotRelease::FenceSignaled { fence_value: self.release_fence_value },
-                },
-                None,
-            );
+        if !self.released.swap(true, Ordering::AcqRel) {
+            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
+            if is_epoch_active(self.epoch) {
+                crate::engine::send(
+                    Request::ReleaseGpuSlot {
+                        epoch: self.epoch,
+                        slot_id: self.slot_id,
+                        generation: self.generation,
+                        release: GpuSlotRelease::FenceSignaled { fence_value: self.release_fence_value },
+                    },
+                    None,
+                );
+            }
         }
     }
 
     /// Suppresses individual slot release after `DisableGpuLane` already tore down `self.epoch`.
     pub fn mark_abandoned(&self) {
-        self.released.store(true, Ordering::Release);
+        if !self.released.swap(true, Ordering::AcqRel) {
+            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
 impl Drop for GpuFrameLease {
     fn drop(&mut self) {
-        if !self.released.swap(true, Ordering::AcqRel) && is_epoch_active(self.epoch) {
-            crate::engine::send(
-                Request::ReleaseGpuSlot {
-                    epoch: self.epoch,
-                    slot_id: self.slot_id,
-                    generation: self.generation,
-                    release: GpuSlotRelease::Discarded,
-                },
-                None,
-            );
+        if !self.released.swap(true, Ordering::AcqRel) {
+            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
+            if is_epoch_active(self.epoch) {
+                crate::engine::send(
+                    Request::ReleaseGpuSlot {
+                        epoch: self.epoch,
+                        slot_id: self.slot_id,
+                        generation: self.generation,
+                        release: GpuSlotRelease::Discarded,
+                    },
+                    None,
+                );
+            }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn clear_slot_in_flight(epoch: u64, slot_id: u32, generation: u64) {
+    if !is_epoch_active(epoch) {
+        return;
+    }
+    let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
+    if let GpuLaneState::Active { epoch: cur, slots, .. } = &mut guard.state
+        && *cur == epoch
+        && let Some(slot) = slots.get_mut(&slot_id)
+        && slot.generation == generation
+    {
+        slot.in_flight = false;
     }
 }
 
@@ -91,18 +114,40 @@ static CONTROLLER: OnceLock<Mutex<Controller>> = OnceLock::new();
 /// Lock-free mirror of the currently active GPU lane epoch (`0` when not `Active`).
 static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "windows")]
+static HAS_CAPS: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static NEEDS_DEVICE_BIND: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
 static LAST_OBSERVED_LUID: AtomicU64 = AtomicU64::new(0);
+/// Per-slot monotonic retire counters so every window compositor independently drops cached
+/// `NativeSurface` entries immediately after `Response::GpuSlotRetired`.
+#[cfg(target_os = "windows")]
+const _: () = assert!(MAX_GPU_POOL_SLOTS == 6);
+#[cfg(target_os = "windows")]
+static SLOT_RETIRE_GEN: [AtomicU64; MAX_GPU_POOL_SLOTS as usize] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 fn controller() -> &'static Mutex<Controller> {
     CONTROLLER.get_or_init(|| Mutex::new(Controller { state: GpuLaneState::default(), next_epoch: 0 }))
 }
 
-fn mirror_active_epoch(state: &GpuLaneState) {
+fn mirror_state(state: &GpuLaneState) {
     let ep = match state {
         GpuLaneState::Active { epoch, .. } => *epoch,
         _ => 0,
     };
     ACTIVE_EPOCH.store(ep, Ordering::Release);
+    #[cfg(target_os = "windows")]
+    {
+        HAS_CAPS.store(state.has_caps(), Ordering::Release);
+        NEEDS_DEVICE_BIND.store(state.needs_device_bind(), Ordering::Release);
+    }
 }
 
 /// Fast lock-free check whether `epoch` is the currently active GPU lane epoch.
@@ -110,11 +155,24 @@ pub(crate) fn is_epoch_active(epoch: u64) -> bool {
     epoch != 0 && ACTIVE_EPOCH.load(Ordering::Acquire) == epoch
 }
 
+/// Fast lock-free check whether any shared GPU lane epoch is currently active.
+pub(crate) fn is_any_epoch_active() -> bool {
+    ACTIVE_EPOCH.load(Ordering::Acquire) != 0
+}
+
 /// Currently active GPU lane epoch, or `None` when running in byte-pipe mode.
 #[cfg(target_os = "windows")]
 pub(crate) fn active_epoch() -> Option<u64> {
     let ep = ACTIVE_EPOCH.load(Ordering::Acquire);
     (ep != 0).then_some(ep)
+}
+
+/// Current monotonic retirement generation for `slot_id` (Windows).
+#[cfg(target_os = "windows")]
+pub(crate) fn slot_retire_gen(slot_id: u32) -> u64 {
+    SLOT_RETIRE_GEN
+        .get(slot_id as usize)
+        .map_or(0, |c| c.load(Ordering::Acquire))
 }
 
 /// Returns a snapshot of the host GPU lane state machine (useful for diagnostics).
@@ -145,31 +203,24 @@ fn gpu_lane_enabled() -> bool {
     false
 }
 
+/// Generates a 128-bit unpredictable lowercase ASCII hex session token using the OS CSPRNG
+/// (`getrandom::fill`). Fails closed (`None`) if OS randomness is unavailable.
 #[cfg(target_os = "windows")]
-fn generate_session_nonce(epoch: u64) -> String {
-    use sha2::{Digest, Sha256};
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-
+fn generate_session_nonce() -> Option<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hasher = Sha256::new();
-    // Each `RandomState::new()` seeds from OS CSPRNG (`ProcessPrng` on Windows).
-    hasher.update(RandomState::new().hash_one(epoch).to_le_bytes());
-    hasher.update(RandomState::new().hash_one(std::process::id()).to_le_bytes());
-    hasher.update(RandomState::new().hash_one(crate::wall_ms()).to_le_bytes());
-    hasher.update(epoch.to_le_bytes());
-    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
     let mut out = String::with_capacity(office_protocol::gpu::SESSION_NONCE_HEX_LEN);
-    for &byte in &digest[..16] {
+    for byte in bytes {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
-    out
+    Some(out)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn generate_session_nonce(_epoch: u64) -> String {
-    String::new()
+fn generate_session_nonce() -> Option<String> {
+    None
 }
 
 fn dispatch(build: impl FnOnce(&mut Controller) -> GpuLaneEvent) -> bool {
@@ -177,7 +228,7 @@ fn dispatch(build: impl FnOnce(&mut Controller) -> GpuLaneEvent) -> bool {
         let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
         let event = build(&mut guard);
         let effects = step(&mut guard.state, event);
-        mirror_active_epoch(&guard.state);
+        mirror_state(&guard.state);
         effects
     };
     let mut invalidate = false;
@@ -192,49 +243,73 @@ fn dispatch(build: impl FnOnce(&mut Controller) -> GpuLaneEvent) -> bool {
             GpuLaneEffect::InvalidatePending => {
                 invalidate = true;
             }
+            GpuLaneEffect::RetireSurfaceSlot(slot_id) => {
+                #[cfg(target_os = "windows")]
+                if let Some(counter) = SLOT_RETIRE_GEN.get(slot_id as usize) {
+                    counter.fetch_add(1, Ordering::Release);
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = slot_id;
+            }
+            GpuLaneEffect::LogWarning(msg) => {
+                eprintln!("{msg}");
+            }
         }
     }
     invalidate
 }
 
 /// Processes optional GPU frame lane capabilities from `Response::Hello`.
-/// Returns true if any previously queued pending GPU frames must be invalidated.
+/// Avoids reading environment flags or generating a CSPRNG nonce when the engine is byte-only.
 pub(crate) fn on_engine_hello(caps: Option<GpuLaneCapabilities>) -> bool {
-    let host_luid = host_adapter_luid();
+    let compatible = caps.as_ref().is_some_and(GpuLaneCapabilities::supports_windows_d3d12);
+    let enabled = if cfg!(target_os = "windows") {
+        !compatible || gpu_lane_enabled()
+    } else {
+        false
+    };
+    let host_luid = if compatible && enabled { host_adapter_luid() } else { None };
     #[cfg(target_os = "windows")]
     LAST_OBSERVED_LUID.store(pack_luid(host_luid), Ordering::Relaxed);
-    let enabled = gpu_lane_enabled();
     dispatch(|c| {
         c.next_epoch = c.next_epoch.saturating_add(1);
         let epoch = c.next_epoch;
-        let nonce = if enabled && host_luid.is_some() && caps.is_some() {
-            generate_session_nonce(epoch)
+        let nonce = if enabled && host_luid.is_some() {
+            generate_session_nonce()
         } else {
-            String::new()
+            None
         };
         GpuLaneEvent::EngineHello { caps, host_luid, epoch, nonce, enabled }
     })
 }
 
-/// Fast per-frame adapter LUID check called by `OfficeCompositor::prepare` on Windows.
-/// Avoids locking when the LUID has not changed since the last frame.
+/// Fast per-frame device & adapter LUID check called by `OfficeCompositor::prepare` on Windows.
+/// Does a single relaxed atomic load when no Office sidecar with GPU capabilities is active,
+/// skipping env reads, CSPRNG generation, and mutex locks when Office is unused.
 #[cfg(target_os = "windows")]
-pub(crate) fn sync_host_adapter(luid: Option<AdapterLuid>) -> bool {
+pub(crate) fn sync_host_device(device: rune::compose::DeviceKey, device_reset: bool) -> bool {
+    if !HAS_CAPS.load(Ordering::Acquire) {
+        return false;
+    }
+    let luid = host_adapter_luid();
     let packed = pack_luid(luid);
-    if LAST_OBSERVED_LUID.load(Ordering::Relaxed) == packed {
+    if !device_reset
+        && !NEEDS_DEVICE_BIND.load(Ordering::Acquire)
+        && LAST_OBSERVED_LUID.load(Ordering::Relaxed) == packed
+    {
         return false;
     }
     LAST_OBSERVED_LUID.store(packed, Ordering::Relaxed);
-    let enabled = gpu_lane_enabled();
     dispatch(|c| {
-        c.next_epoch = c.next_epoch.saturating_add(1);
-        let epoch = c.next_epoch;
-        let nonce = if enabled && luid.is_some() {
-            generate_session_nonce(epoch)
+        let enabled = gpu_lane_enabled();
+        let needs_offer = enabled && c.state.needs_offer(device, luid, device_reset);
+        let (epoch, nonce) = if needs_offer {
+            c.next_epoch = c.next_epoch.saturating_add(1);
+            (c.next_epoch, generate_session_nonce())
         } else {
-            String::new()
+            (c.next_epoch, None)
         };
-        GpuLaneEvent::HostAdapterChanged { luid, epoch, nonce, enabled }
+        GpuLaneEvent::HostAdapterChanged { device, luid, device_reset, epoch, nonce, enabled }
     })
 }
 
@@ -286,7 +361,8 @@ pub(crate) fn discard_unaccepted_frame(frame: &GpuFrame) {
 }
 
 /// Validates an incoming GPU frame against the active pool slot, format/color/alpha contract,
-/// dimensions, and per-slot monotonic release fence, returning an RAII [`GpuFrameLease`].
+/// dimensions, single-lease exclusivity, and per-slot monotonic release fence, returning an RAII
+/// [`GpuFrameLease`].
 #[cfg(target_os = "windows")]
 pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, FrameReject> {
     let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
@@ -310,8 +386,14 @@ pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, Fra
             return Err("GPU frame fence values must be non-zero".to_owned());
         }
         let slot = slots
-            .get(&frame.slot_id)
+            .get_mut(&frame.slot_id)
             .ok_or_else(|| format!("GPU frame referenced unregistered slot {}", frame.slot_id))?;
+        if slot.in_flight {
+            return Err(format!(
+                "concurrent GPU frame published on already-leased slot {}",
+                frame.slot_id
+            ));
+        }
         if slot.generation != frame.generation {
             return Err(format!(
                 "GPU frame generation {} did not match registered slot {} generation {}",
@@ -332,6 +414,7 @@ pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, Fra
             ));
         }
         wm.last_release_fence_value = frame.release_fence_value;
+        slot.in_flight = true;
         Ok(GpuFrameLease {
             epoch: frame.epoch,
             slot_id: frame.slot_id,

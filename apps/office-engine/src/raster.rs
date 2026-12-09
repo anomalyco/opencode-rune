@@ -12,7 +12,8 @@ use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 use office_protocol::{
     GpuFrame, GpuLaneOffer, GpuLaneStatus, GridMeta, HyperlinkRegion, Response,
@@ -26,6 +27,8 @@ use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene,
 use crate::d3d_lane::{self, D3dLane, ExportOutcome, SlotCredits};
 
 const MAX_PIXELS: f64 = 4096.0 * 4096.0;
+/// Idle interval after which unreferenced shared slots and scratch buffers are trimmed.
+const IDLE_TRIM_AFTER: Duration = Duration::from_secs(30);
 
 pub enum RasterJob {
     /// Lazily initializes `wgpu` + Vello shaders ahead of the first frame while a document parses.
@@ -34,6 +37,8 @@ pub enum RasterJob {
     ConfigureGpuLane(GpuLaneOffer),
     /// Host instruction to tear down the shared GPU frame lane for `epoch` and return to bytes.
     DisableGpuLane { epoch: u64, reason: String },
+    /// Reclaims idle shared pool slots and staging buffer (plus render target when `drop_scratch`).
+    TrimIdlePool { drop_scratch: bool },
     Page {
         doc_id: u64,
         page: usize,
@@ -76,7 +81,22 @@ pub fn start(out: Sender<(Response, Vec<u8>)>, credits: Arc<SlotCredits>) -> Opt
 fn run(jobs: &Receiver<RasterJob>, out: &Sender<(Response, Vec<u8>)>, credits: &Arc<SlotCredits>) {
     let mut gpu: Option<Gpu> = None;
     let mut highest_epoch = 0u64;
-    while let Ok(first) = jobs.recv() {
+    loop {
+        let first = if gpu.as_ref().is_some_and(Gpu::has_reclaimable_memory) {
+            match jobs.recv_timeout(IDLE_TRIM_AFTER) {
+                Ok(job) => job,
+                Err(RecvTimeoutError::Timeout) => {
+                    trim_gpu_idle(&mut gpu, out, true);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
         let mut batch = vec![first];
         batch.extend(jobs.try_iter());
         let batch = coalesce(batch);
@@ -106,6 +126,10 @@ fn run(jobs: &Receiver<RasterJob>, out: &Sender<(Response, Vec<u8>)>, credits: &
                             return;
                         }
                     }
+                    continue;
+                }
+                RasterJob::TrimIdlePool { drop_scratch } => {
+                    trim_gpu_idle(&mut gpu, out, drop_scratch);
                     continue;
                 }
                 RasterJob::Warmup => {
@@ -212,6 +236,25 @@ fn render_with_recovery(
     }
 }
 
+fn trim_gpu_idle(gpu: &mut Option<Gpu>, out: &Sender<(Response, Vec<u8>)>, drop_scratch: bool) {
+    let Some(g) = gpu.as_mut() else { return };
+    g.staging = None;
+    if drop_scratch {
+        g.target = None;
+    }
+    g.device.poll(wgpu::PollType::Poll).ok();
+    if let Some(lane) = g.lane.as_mut()
+        && let Err((reason, device_lost)) = lane.trim_idle_slots(out)
+    {
+        let epoch = lane.epoch();
+        g.lane = None;
+        let _ = send_fallback(out, epoch, reason);
+        if device_lost || g.is_faulted() {
+            *gpu = None;
+        }
+    }
+}
+
 fn drop_gpu_with_fallback(gpu: &mut Option<Gpu>, out: &Sender<(Response, Vec<u8>)>, reason: &str) {
     if let Some(mut old) = gpu.take()
         && let Some(lane) = old.lane.take()
@@ -275,7 +318,7 @@ fn configure_gpu_lane(
         let Some(g) = gpu.as_mut() else {
             return send_fallback(out, offer.epoch, "GPU device unavailable after LUID match");
         };
-        let status = match catch_job(|| D3dLane::new(&g.device, offer.clone(), Arc::clone(credits))) {
+        let status = match catch_job(|| D3dLane::new(&g.device, &g.queue, offer.clone(), Arc::clone(credits))) {
             Ok(lane) if !g.is_faulted() => {
                 g.lane = Some(lane);
                 GpuLaneStatus::Active {
@@ -329,6 +372,9 @@ fn coalesce(batch: Vec<RasterJob>) -> Vec<RasterJob> {
             RasterJob::Warmup => has_render || i + 1 < batch.len(),
             // Never drop control messages so every ConfigureGpuLane / DisableGpuLane stays ordered.
             RasterJob::ConfigureGpuLane(_) | RasterJob::DisableGpuLane { .. } => false,
+            RasterJob::TrimIdlePool { drop_scratch } => batch[i + 1..].iter().any(|later| {
+                matches!(later, RasterJob::TrimIdlePool { drop_scratch: later_drop } if *later_drop || !*drop_scratch)
+            }),
             job => batch[i + 1..].iter().any(|later| match (job, later) {
                 (RasterJob::Page { doc_id: d1, page: p1, .. }, RasterJob::Page { doc_id: d2, page: p2, .. }) => d1 == d2 && p1 == p2,
                 (RasterJob::Frame { doc_id: d1, .. }, RasterJob::Frame { doc_id: d2, .. }) => d1 == d2,
@@ -375,6 +421,12 @@ impl Drop for UnmapGuard<'_> {
 impl Gpu {
     fn is_faulted(&self) -> bool {
         self.faulted.load(Ordering::Acquire)
+    }
+
+    fn has_reclaimable_memory(&self) -> bool {
+        self.staging.is_some()
+            || self.target.is_some()
+            || self.lane.as_ref().is_some_and(D3dLane::has_allocated_slots)
     }
 
     fn init_from_adapter(adapter: &wgpu::Adapter, force_cpu: bool, label: &str) -> Result<Self, String> {
@@ -529,6 +581,7 @@ impl Gpu {
                 }
                 ExportOutcome::FallbackOnce => {}
                 ExportOutcome::LaneLost { epoch, reason, device_lost } => {
+                    // Dropping `lane` retires any timed-out ready fence behind a trailing wgpu submit.
                     self.lane = None;
                     let _ = send_fallback(out, epoch, reason.clone());
                     if device_lost || self.is_faulted() {
