@@ -29,18 +29,17 @@ pub(crate) fn prepare(op: OutboxOp) -> Prepared {
     }
 }
 
-/// Whether deleting `(server, id)` may use an unsynced commit. Only rows whose stored `state`
-/// avoids blind auto-resend on reopen (`Sending` and `Unconfirmed` verify server receipts via
-/// `Event::Reopened`; `Accepted` is already acknowledged; `Failed` never auto-sends) qualify.
-/// `Waiting` rows (cancelled or moved back to the composer before dispatch), missing rows,
-/// unknown states, and read errors stay on Tier-0 `synchronous = FULL`.
+/// Whether deleting `(server, id)` may use an unsynced commit. Strictly limited to terminal
+/// states (`Accepted`, already acknowledged, and `Failed`, which never auto-sends on reopen).
+/// `Waiting`, `Sending`, `Unconfirmed`, missing rows, unknown states, and read errors stay on
+/// Tier-0 `synchronous = FULL`.
 pub(crate) fn delete_can_be_unsynced(c: &Connection, server: &str, id: &str) -> bool {
     let state: Option<String> = c
         .prepare_cached("SELECT state FROM outbox WHERE server = ?1 AND id = ?2")
         .and_then(|mut s| s.query_row([server, id], |r| r.get(0)).optional())
         .ok()
         .flatten();
-    matches!(state.as_deref(), Some("Sending" | "Unconfirmed" | "Accepted" | "Failed"))
+    matches!(state.as_deref(), Some("Accepted" | "Failed"))
 }
 
 /// Logical bytes and side-table updates committed by [`write`], for write-budget counters.
