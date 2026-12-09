@@ -749,13 +749,21 @@ impl Cue {
     }
 }
 
-/// `group` with `ring` behind it. The wrapper stays mounted with or without a ring, using a
-/// non-colliding key prefix (`titlebar-pill-halo-`, never `plugin-titlebar-`), so switching styles
-/// or unmounting a finished burst never remounts the pill.
-pub fn halo(key: &str, side: f32, ring: Option<El>, group: El) -> El {
-    let wrap = el().key(format!("titlebar-pill-halo-{key}")).h(side).min_w(side);
-    match ring {
-        Some(ring) => wrap.child(ring).child(group),
-        None => wrap.child(group),
-    }
+/// `group` with `ring` behind it, anchored to the glyph's end (`start` in the sidebar, `end` in
+/// the titlebar; `Flow::Rtl` mirrors both) so a fading ring stays centred on the arrow while the
+/// pill widens. The wrapper stays mounted with or without a ring, using a non-colliding key prefix
+/// (`titlebar-pill-halo-`, never `plugin-titlebar-`), so switching styles or unmounting a finished
+/// burst never remounts the pill.
+pub fn halo(key: &str, side: f32, vertical: bool, ring: Option<El>, group: El) -> El {
+    let slot = el().key(format!("titlebar-pill-ring-{key}")).size(side, side).children(ring);
+    let track = rune::row()
+        .key(format!("titlebar-pill-ring-track-{key}"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h(side)
+        .paint_order(-1)
+        .inert()
+        .a11y_hidden();
+    let track = if vertical { track } else { track.justify_end() }.child(slot);
+    el().key(format!("titlebar-pill-halo-{key}")).h(side).min_w(side).child(track).child(group)
 }
