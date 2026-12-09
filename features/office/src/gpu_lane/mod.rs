@@ -1,50 +1,65 @@
-//! Process-global controller and RAII slot-lease manager for the optional shared-fence GPU frame
+//! Process-global controller and RAII slot-lease manager for the optional cross-process GPU frame
 //! lane between `opencode-feature-office` and `opencode-office-engine`.
 //!
-//! Zero `unsafe` code lives here: Windows D3D12 shared handle opening, copying into a pooled
-//! `Bgra8Unorm` texture, and per-slot `ID3D12Fence` release signaling all go through Rune's safe
-//! `rune::native_surface::windows` API inside `compositor.rs`.
-//!
-//! Non-Windows targets (macOS, Linux, wasm32) always remain in [`GpuLaneState::FallbackBytes`].
+//! - Windows: D3D12 named shared textures + per-slot `ID3D12Fence` release fences via Rune's safe
+//!   `rune::native_surface::windows` API (zero `unsafe`).
+//! - macOS: `IOSurface` Mach port rights received in the isolated `mac_mach` module and imported
+//!   zero-copy in place via `rune::native_surface::macos::PixelBuffer` with `on_release` credits.
+//! - Linux / wasm32: always remains in [`GpuLaneState::FallbackBytes`].
 
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_mach;
 mod machine;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
-use office_protocol::{GpuAlphaMode, GpuColorSpace, GpuPixelFormat, MAX_GPU_POOL_SLOTS};
+use office_protocol::MAX_GPU_POOL_SLOTS;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use office_protocol::{GpuAlphaMode, GpuColorSpace, GpuPixelFormat};
 use office_protocol::{
     AdapterLuid, GpuFrame, GpuLaneCapabilities, GpuLaneStatus, GpuPoolSlot, GpuSlotRelease, Request,
 };
 
 pub use machine::{GpuLaneState, PendingOffer, RegisteredSlot, SlotWatermark};
-use machine::{GpuLaneEffect, GpuLaneEvent, step};
+use machine::{GpuLaneEffect, GpuLaneEvent, select_transport, step};
 
-/// RAII lease for one accepted, not-yet-imported Windows shared GPU frame.
+/// RAII lease for one accepted cross-process GPU frame.
 ///
 /// Guarantees a slot credit is ALWAYS returned to `opencode-office-engine` even if the page is
 /// scrolled off, evicted, superseded by a newer ticket, or its document is closed before
-/// `OfficeCompositor::prepare` imports it.
-#[cfg(target_os = "windows")]
+/// `OfficeCompositor::prepare` imports it. On macOS, where `IOSurface` is sampled in place,
+/// `mark_completed` fires from `PixelBuffer::on_release` strictly after every host handle and
+/// Metal GPU command buffer finishes reading the surface.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub struct GpuFrameLease {
     pub epoch: u64,
     pub slot_id: u32,
     pub generation: u64,
     pub width: u32,
     pub height: u32,
+    #[cfg(target_os = "windows")]
     pub texture_name: String,
+    #[cfg(target_os = "windows")]
     pub release_fence_name: String,
     pub release_fence_value: u64,
+    #[cfg(target_os = "macos")]
+    pub created_at: rune::time::Instant,
+    #[cfg(target_os = "macos")]
+    armed: AtomicBool,
     released: AtomicBool,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl GpuFrameLease {
-    /// Marks the frame as imported on Rune's D3D12 queue (which already queued a signal on
-    /// `release_fence_name` for `release_fence_value`) and returns the `FenceSignaled` credit.
+    /// Windows: marks the frame as imported on Rune's D3D12 queue (which already queued a signal
+    /// on `release_fence_name` for `release_fence_value`) and returns `FenceSignaled`.
+    #[cfg(target_os = "windows")]
     pub fn mark_fence_signaled(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
             clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
@@ -62,18 +77,53 @@ impl GpuFrameLease {
         }
     }
 
+    /// macOS: arms `mark_completed` once `Frame::surface_texture` has succeeded and returned a
+    /// live `ImportedSurface` retaining the `PixelBuffer` and its `on_release` callback.
+    #[cfg(target_os = "macos")]
+    pub fn arm_completed(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// macOS: invoked from `PixelBuffer::on_release` once every host reference, `CVMetalTexture`,
+    /// and Metal command buffer sampling this `IOSurface` has retired.
+    #[cfg(target_os = "macos")]
+    pub fn mark_completed(&self) {
+        if !self.armed.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.released.swap(true, Ordering::AcqRel) {
+            IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
+            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
+            if is_epoch_active(self.epoch) {
+                crate::engine::send(
+                    Request::ReleaseGpuSlot {
+                        epoch: self.epoch,
+                        slot_id: self.slot_id,
+                        generation: self.generation,
+                        release: GpuSlotRelease::Completed { sequence: self.release_fence_value },
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
     /// Suppresses individual slot release after `DisableGpuLane` already tore down `self.epoch`.
     pub fn mark_abandoned(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
+            #[cfg(target_os = "macos")]
+            IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
             clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
         }
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Drop for GpuFrameLease {
     fn drop(&mut self) {
         if !self.released.swap(true, Ordering::AcqRel) {
+            #[cfg(target_os = "macos")]
+            IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
             clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
             if is_epoch_active(self.epoch) {
                 crate::engine::send(
@@ -90,7 +140,7 @@ impl Drop for GpuFrameLease {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn clear_slot_in_flight(epoch: u64, slot_id: u32, generation: u64) {
     if !is_epoch_active(epoch) {
         return;
@@ -108,19 +158,27 @@ fn clear_slot_in_flight(epoch: u64, slot_id: u32, generation: u64) {
 struct Controller {
     state: GpuLaneState,
     next_epoch: u64,
+    #[cfg(target_os = "macos")]
+    child_pid: Option<u32>,
 }
 
 static CONTROLLER: OnceLock<Mutex<Controller>> = OnceLock::new();
 /// Lock-free mirror of the currently active GPU lane epoch (`0` when not `Active`).
 static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static HAS_CAPS: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static NEEDS_DEVICE_BIND: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static LAST_OBSERVED_LUID: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of active negotiated `max_slots` and live un-released macOS `GpuFrameLease`s.
+#[cfg(target_os = "macos")]
+static ACTIVE_MAX_SLOTS: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
+static IN_FLIGHT_SLOTS: AtomicU32 = AtomicU32::new(0);
+
 /// Per-slot monotonic retire counters so every window compositor independently drops cached
-/// `NativeSurface` entries immediately after `Response::GpuSlotRetired`.
+/// `NativeSurface` entries immediately after `Response::GpuSlotRetired` (Windows).
 #[cfg(target_os = "windows")]
 const _: () = assert!(MAX_GPU_POOL_SLOTS == 6);
 #[cfg(target_os = "windows")]
@@ -134,7 +192,14 @@ static SLOT_RETIRE_GEN: [AtomicU64; MAX_GPU_POOL_SLOTS as usize] = [
 ];
 
 fn controller() -> &'static Mutex<Controller> {
-    CONTROLLER.get_or_init(|| Mutex::new(Controller { state: GpuLaneState::default(), next_epoch: 0 }))
+    CONTROLLER.get_or_init(|| {
+        Mutex::new(Controller {
+            state: GpuLaneState::default(),
+            next_epoch: 0,
+            #[cfg(target_os = "macos")]
+            child_pid: None,
+        })
+    })
 }
 
 fn mirror_state(state: &GpuLaneState) {
@@ -143,10 +208,18 @@ fn mirror_state(state: &GpuLaneState) {
         _ => 0,
     };
     ACTIVE_EPOCH.store(ep, Ordering::Release);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         HAS_CAPS.store(state.has_caps(), Ordering::Release);
         NEEDS_DEVICE_BIND.store(state.needs_device_bind(), Ordering::Release);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let max_slots = match state {
+            GpuLaneState::Active { max_slots, .. } => *max_slots,
+            _ => 0,
+        };
+        ACTIVE_MAX_SLOTS.store(max_slots, Ordering::Release);
     }
 }
 
@@ -167,6 +240,33 @@ pub(crate) fn active_epoch() -> Option<u64> {
     (ep != 0).then_some(ep)
 }
 
+/// Negotiated macOS `IOSurface` pool slot count while active (defaults to `MACOS_GPU_POOL_SLOTS`).
+#[cfg(target_os = "macos")]
+pub(crate) fn active_max_slots() -> u32 {
+    let slots = ACTIVE_MAX_SLOTS.load(Ordering::Acquire);
+    if slots > 0 { slots } else { office_protocol::MACOS_GPU_POOL_SLOTS }
+}
+
+/// Number of currently un-released macOS `GpuFrameLease`s (pending, imported, or awaiting Metal
+/// command buffer retirement).
+#[cfg(target_os = "macos")]
+pub(crate) fn in_flight_slot_count() -> u32 {
+    IN_FLIGHT_SLOTS.load(Ordering::Acquire)
+}
+
+/// Returns total aligned `IOSurface` bytes currently retained in the macOS host Mach receiver
+/// slot table (`0` outside macOS or while inactive).
+pub fn host_shared_surface_bytes() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        mac_mach::resident_bytes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 /// Current monotonic retirement generation for `slot_id` (Windows).
 #[cfg(target_os = "windows")]
 pub(crate) fn slot_retire_gen(slot_id: u32) -> u64 {
@@ -180,32 +280,39 @@ pub fn state_snapshot() -> GpuLaneState {
     controller().lock().unwrap_or_else(|e| e.into_inner()).state.clone()
 }
 
-/// Returns the presenting window's Windows DXGI adapter LUID via Rune's safe `NativeSurface` API.
-#[cfg(target_os = "windows")]
+/// Returns the presenting window's adapter identifier (Windows DXGI LUID via Rune's safe
+/// `NativeSurface` API, or `AdapterLuid::MACOS_ANY` on macOS where `IOSurface` sharing is
+/// kernel-managed across same-host Metal devices).
 pub(crate) fn host_adapter_luid() -> Option<AdapterLuid> {
-    rune::native_surface::windows::adapter_luid().map(|(high, low)| AdapterLuid { high, low })
+    #[cfg(target_os = "windows")]
+    {
+        rune::native_surface::windows::adapter_luid().map(|(high, low)| AdapterLuid { high, low })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(AdapterLuid::MACOS_ANY)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn host_adapter_luid() -> Option<AdapterLuid> {
-    None
-}
-
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[allow(clippy::disallowed_methods)]
 fn gpu_lane_enabled() -> bool {
     !std::env::var("OPENCODE_OFFICE_GPU_LANE")
         .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn gpu_lane_enabled() -> bool {
     false
 }
 
 /// Generates a 128-bit unpredictable lowercase ASCII hex session token using the OS CSPRNG
 /// (`getrandom::fill`). Fails closed (`None`) if OS randomness is unavailable.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn generate_session_nonce() -> Option<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 16];
@@ -218,60 +325,104 @@ fn generate_session_nonce() -> Option<String> {
     Some(out)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn generate_session_nonce() -> Option<String> {
     None
 }
 
 fn dispatch(build: impl FnOnce(&mut Controller) -> GpuLaneEvent) -> bool {
-    let effects = {
+    let (effects, stop_mach, child_pid) = {
         let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
         let event = build(&mut guard);
         let effects = step(&mut guard.state, event);
         mirror_state(&guard.state);
-        effects
+        let keep_mach = matches!(
+            guard.state,
+            GpuLaneState::Negotiating { pending: Some(_), .. } | GpuLaneState::Active { .. }
+        );
+        #[cfg(target_os = "macos")]
+        let pid = guard.child_pid;
+        #[cfg(not(target_os = "macos"))]
+        let pid: Option<u32> = None;
+        (effects, !keep_mach, pid)
     };
+    #[cfg(not(target_os = "macos"))]
+    let _ = (stop_mach, child_pid);
+
     let mut invalidate = false;
     for effect in effects {
         match effect {
             GpuLaneEffect::SendConfigure(offer) => {
+                #[cfg(target_os = "macos")]
+                if offer.transport == office_protocol::GpuTransportKind::MacosIoSurfaceMach
+                    && let Err(reason) = mac_mach::start_receiver(
+                        &offer.session_nonce,
+                        offer.epoch,
+                        child_pid,
+                        offer.max_slots,
+                        offer.max_pool_bytes,
+                    )
+                {
+                    invalidate |= dispatch(|_| GpuLaneEvent::NegotiationFailed {
+                        epoch: offer.epoch,
+                        reason,
+                    });
+                    continue;
+                }
                 crate::engine::send(Request::ConfigureGpuLane { offer }, None);
             }
             GpuLaneEffect::SendDisable { epoch, reason } => {
+                #[cfg(target_os = "macos")]
+                mac_mach::stop_receiver_for_epoch(epoch);
                 crate::engine::send(Request::DisableGpuLane { epoch, reason }, None);
             }
             GpuLaneEffect::InvalidatePending => {
                 invalidate = true;
             }
-            GpuLaneEffect::RetireSurfaceSlot(slot_id) => {
+            GpuLaneEffect::RetireSurfaceSlot { epoch, slot_id, generation } => {
                 #[cfg(target_os = "windows")]
-                if let Some(counter) = SLOT_RETIRE_GEN.get(slot_id as usize) {
-                    counter.fetch_add(1, Ordering::Release);
+                {
+                    let _ = (epoch, generation);
+                    if let Some(counter) = SLOT_RETIRE_GEN.get(slot_id as usize) {
+                        counter.fetch_add(1, Ordering::Release);
+                    }
                 }
-                #[cfg(not(target_os = "windows"))]
-                let _ = slot_id;
+                #[cfg(target_os = "macos")]
+                mac_mach::retire_slot(epoch, slot_id, generation);
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let _ = (epoch, slot_id, generation);
             }
             GpuLaneEffect::LogWarning(msg) => {
                 eprintln!("{msg}");
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if stop_mach {
+        mac_mach::stop_receiver();
+    }
     invalidate
 }
 
 /// Processes optional GPU frame lane capabilities from `Response::Hello`.
 /// Avoids reading environment flags or generating a CSPRNG nonce when the engine is byte-only.
-pub(crate) fn on_engine_hello(caps: Option<GpuLaneCapabilities>) -> bool {
-    let compatible = caps.as_ref().is_some_and(GpuLaneCapabilities::supports_windows_d3d12);
-    let enabled = if cfg!(target_os = "windows") {
+pub(crate) fn on_engine_hello(caps: Option<GpuLaneCapabilities>, child_pid: Option<u32>) -> bool {
+    let compatible = caps.as_ref().and_then(select_transport).is_some();
+    let enabled = if cfg!(any(target_os = "windows", target_os = "macos")) {
         !compatible || gpu_lane_enabled()
     } else {
         false
     };
     let host_luid = if compatible && enabled { host_adapter_luid() } else { None };
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     LAST_OBSERVED_LUID.store(pack_luid(host_luid), Ordering::Relaxed);
+    #[cfg(not(target_os = "macos"))]
+    let _ = child_pid;
     dispatch(|c| {
+        #[cfg(target_os = "macos")]
+        {
+            c.child_pid = child_pid;
+        }
         c.next_epoch = c.next_epoch.saturating_add(1);
         let epoch = c.next_epoch;
         let nonce = if enabled && host_luid.is_some() {
@@ -283,10 +434,10 @@ pub(crate) fn on_engine_hello(caps: Option<GpuLaneCapabilities>) -> bool {
     })
 }
 
-/// Fast per-frame device & adapter LUID check called by `OfficeCompositor::prepare` on Windows.
-/// Does a single relaxed atomic load when no Office sidecar with GPU capabilities is active,
-/// skipping env reads, CSPRNG generation, and mutex locks when Office is unused.
-#[cfg(target_os = "windows")]
+/// Fast per-frame device & adapter check called by `OfficeCompositor::prepare`.
+/// Does a single atomic load when no Office sidecar with GPU capabilities is active, skipping env
+/// reads, CSPRNG generation, and mutex locks when Office is unused.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn sync_host_device(device: rune::compose::DeviceKey, device_reset: bool) -> bool {
     if !HAS_CAPS.load(Ordering::Acquire) {
         return false;
@@ -313,7 +464,7 @@ pub(crate) fn sync_host_device(device: rune::compose::DeviceKey, device_reset: b
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn pack_luid(luid: Option<AdapterLuid>) -> u64 {
     match luid {
         Some(l) => (u64::from(l.high as u32) << 32) | u64::from(l.low),
@@ -333,15 +484,23 @@ pub(crate) fn on_slot_retired(epoch: u64, slot_id: u32, generation: u64) -> bool
     dispatch(|_| GpuLaneEvent::RetireSlot { epoch, slot_id, generation })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn report_import_failed(epoch: u64, reason: String) -> bool {
     dispatch(|_| GpuLaneEvent::ImportFailed { epoch, reason })
 }
 
 pub(crate) fn on_engine_stopped() -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     LAST_OBSERVED_LUID.store(0, Ordering::Relaxed);
-    dispatch(|_| GpuLaneEvent::EngineStopped)
+    dispatch(|c| {
+        #[cfg(target_os = "macos")]
+        {
+            c.child_pid = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = c;
+        GpuLaneEvent::EngineStopped
+    })
 }
 
 /// Immediately returns a `Discarded` release credit for a stale/rejected GPU frame when its epoch
@@ -361,9 +520,9 @@ pub(crate) fn discard_unaccepted_frame(frame: &GpuFrame) {
 }
 
 /// Validates an incoming GPU frame against the active pool slot, format/color/alpha contract,
-/// dimensions, single-lease exclusivity, and per-slot monotonic release fence, returning an RAII
-/// [`GpuFrameLease`].
-#[cfg(target_os = "windows")]
+/// dimensions, single-lease exclusivity, and per-slot monotonic release sequence, returning an
+/// RAII [`GpuFrameLease`].
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, FrameReject> {
     let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
     let GpuLaneState::Active { epoch, slots, watermarks, .. } = &mut guard.state else {
@@ -415,15 +574,23 @@ pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, Fra
         }
         wm.last_release_fence_value = frame.release_fence_value;
         slot.in_flight = true;
+        #[cfg(target_os = "macos")]
+        IN_FLIGHT_SLOTS.fetch_add(1, Ordering::AcqRel);
         Ok(GpuFrameLease {
             epoch: frame.epoch,
             slot_id: frame.slot_id,
             generation: frame.generation,
             width: frame.width,
             height: frame.height,
+            #[cfg(target_os = "windows")]
             texture_name: slot.texture_name.clone(),
+            #[cfg(target_os = "windows")]
             release_fence_name: slot.release_fence_name.clone(),
             release_fence_value: frame.release_fence_value,
+            #[cfg(target_os = "macos")]
+            created_at: rune::time::Instant::now(),
+            #[cfg(target_os = "macos")]
+            armed: AtomicBool::new(false),
             released: AtomicBool::new(false),
         })
     })();
@@ -439,7 +606,7 @@ pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, Fra
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) enum FrameReject {
     /// Frame belonged to an older or inactive epoch; lane state unchanged, caller re-requests.
     StaleEpoch,
