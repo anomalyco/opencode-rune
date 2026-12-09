@@ -418,21 +418,21 @@ pub(crate) fn configure_markdown<S: TimelineHost, H: rune_kit::markdown::Highlig
                 if instant_external { tx.instant(); }
                 s.open_link(url, tx);
             }
-        })
-        // A verified inline-code path shows its resolved target when workspace suffix search
-        // redirected a bare/partial name (or when shadowed by an external path), and `None` when
-        // it opens the exact path written. Attacker-authored `opencode-code-path:` Markdown links
-        // NEVER suppress their hover URL.
-        .link_help_key((code_key, &tips, S::reply_link_help_version(), opencode_i18n::locale().id()))
-        .link_help(move |url| {
-            if let Some(code) = url.strip_prefix(CODE_LINK)
-                && let Some(tip) = code_help.as_ref().and_then(|f| f.get(code))
-            {
-                return tip.clone();
-            }
-            if session_of_raw_link(url).is_some() { return None; }
-            tips.iter().find(|(l, _)| l == url).map(|(_, t)| t.clone()).or_else(|| S::reply_link_help(url))
         });
+    if let Some(ver) = S::reply_link_help_version() { md = md.link_help_key((code_key, &tips, ver, opencode_i18n::locale().id())); }
+    // A verified inline-code path shows its resolved target when workspace suffix search
+    // redirected a bare/partial name (or when shadowed by an external path), and `None` when
+    // it opens the exact path written. Attacker-authored `opencode-code-path:` Markdown links
+    // NEVER suppress their hover URL.
+    md = md.link_help(move |url| {
+        if let Some(code) = url.strip_prefix(CODE_LINK)
+            && let Some(tip) = code_help.as_ref().and_then(|f| f.get(code))
+        {
+            return tip.clone();
+        }
+        if session_of_raw_link(url).is_some() { return None; }
+        tips.iter().find(|(l, _)| l == url).map(|(_, t)| t.clone()).or_else(|| S::reply_link_help(url))
+    });
     if let Some(overrides) = code_wrap.overrides {
         let scope = code_wrap.scope;
         let mut scoped: Vec<(&str, bool)> = overrides
@@ -447,8 +447,8 @@ pub(crate) fn configure_markdown<S: TimelineHost, H: rune_kit::markdown::Highlig
     if has_session_refs {
         md = md.link_style(move |url| crate::session_chips::look(&pal, url));
     }
-    md = md.on_link_secondary_key((code_key, msg_session.as_deref(), message.as_deref()))
-        .on_link_secondary(move |s: &mut S, url: &str, press, tx: &mut Tx| {
+    md = md.on_link_secondary_key((code_key, msg_session.as_deref(), message.as_deref()));
+    md = md.on_link_secondary(move |s: &mut S, url: &str, press, tx: &mut Tx| {
         if let Some(id) = session_of_link(url).or_else(|| session_of_raw_link(url)) {
             s.session_chip_menu(id, press, tx);
         } else if (url.strip_prefix(CODE_LINK).is_some_and(|code| !code_menu.as_ref().is_some_and(|f| f.contains_key(code)))
@@ -566,7 +566,7 @@ pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost, H: rune_kit::markdow
             Some(m) if has_img => crate::images::markdown_pictures::<S>(p, md, m),
             Some(m) if has_link => {
                 let favicons = m.store;
-                md.link_favicon_key((favicons.id(), favicons.version(), crate::images::cache::display_scale().to_bits()))
+                md.link_favicon_key(favicons.favicon_key())
                     .link_favicon(move |url| favicons.favicon(url))
             }
             _ => md,
