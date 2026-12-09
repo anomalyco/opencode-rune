@@ -66,7 +66,7 @@ fn step_sweep(state: &mut IdleSweep, event: SweepEvent) -> SweepEffect {
 }
 
 fn slot_bitmap_bytes(slot: &PageSlot) -> usize {
-    slot.bitmap.as_ref().map_or(0, |bmp| bmp.rgba.len())
+    slot.bitmap.as_ref().map_or(0, |bmp| bmp.retained_bytes())
 }
 
 fn slot_estimated_bytes(slot: &PageSlot) -> usize {
@@ -371,3 +371,4 @@ pub fn show_pages(id: u64, from: usize, to: usize) {
         }
     });
 }
+
