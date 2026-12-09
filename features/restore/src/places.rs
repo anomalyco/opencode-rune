@@ -240,6 +240,68 @@ pub fn poll_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Immediately writes any pending or live scroll/disclosure change to `rune.timeline` without
+/// waiting for [`SETTLE`] (no-op when unchanged). Called before `preview::poll_preview(host, true)`
+/// on window close and app quit so `rune.timeline` and `session_preview` match the same row.
+pub fn flush_places(host: &mut dyn RestoreHost) {
+    if !host.persists() || host.window_id().is_empty() {
+        return;
+    }
+    let stamp = host.places_stamp();
+    let struct_stamp = stamp.map(|(rv, tv, ev, xv, _)| (rv, tv, ev, xv));
+    let clean_stamp = match stamp {
+        Some((rv, tv, ev, xv, false)) => Some((rv, tv, ev, xv)),
+        _ => None,
+    };
+    if let Some(cs) = clean_stamp {
+        let kept = host.kept_places();
+        if kept.written.is_some() && kept.clean_stamp.get() == Some(cs) && kept.candidate.is_idle() {
+            return;
+        }
+    }
+    let places_raw = collect_places(host);
+    let expanded_ver = stamp.map(|(_, _, _, xv, _)| xv);
+    let (expanded_same, touched_raw) = match expanded_ver {
+        Some(xv) => {
+            let kept = host.kept_places();
+            (kept.last_expanded_ver == Some(xv) && kept.last_opened.is_some(), None)
+        }
+        None => {
+            let touched = host.touched_expanded();
+            let kept = host.kept_places();
+            let same = kept.last_touched.as_deref() == Some(touched.as_slice()) && kept.last_opened.is_some();
+            (same, Some(touched))
+        }
+    };
+    let opened = if expanded_same {
+        host.kept_places().last_opened.clone().unwrap_or_default()
+    } else {
+        let touched_vec = touched_raw.clone().unwrap_or_else(|| host.touched_expanded());
+        build_opened(host, touched_vec)
+    };
+    let value = build_places_value(&places_raw, &opened);
+    let cur_session = host.active_session_id().map(str::to_owned);
+    let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
+    let unchanged = host.kept_places().written.as_ref() == Some(&value);
+    if !empty_unwritten && !unchanged {
+        crate::doc::save_window_key(host, KEY, &value);
+    }
+    let kept = host.kept_places_mut();
+    if !kept.candidate.is_idle() {
+        kept.candidate.step(SettleEvent::Matched);
+    }
+    if !unchanged {
+        kept.written = Some(value);
+        *kept.preview_due.borrow_mut() = None;
+    }
+    kept.clean_stamp.set(clean_stamp);
+    kept.last_struct_stamp.set(struct_stamp);
+    kept.last_sample_at.set(None);
+    kept.record_snapshot(places_raw, expanded_ver, touched_raw, opened);
+    kept.set_route_session(cur_session.as_deref());
+    kept.wake_armed.set(None);
+}
+
 fn poll_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) -> bool {
     let Some(id) = host.active_session_id().filter(|id| host.place_due(id)).map(str::to_owned) else {
         return false;
@@ -284,6 +346,17 @@ fn same_place(x: &Place, y: &Place) -> bool {
 
 fn same_places(a: &[Place], b: &[Place]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_place(x, y))
+}
+
+fn build_places_value(places_raw: &[Place], opened: &[Value]) -> Value {
+    let places_map: Map<String, Value> = places_raw
+        .iter()
+        .map(|p| (p.session.clone(), json!([p.row, round_at(p.at), p.far])))
+        .collect();
+    let mut obj = Map::with_capacity(2);
+    obj.insert("places".into(), Value::Object(places_map));
+    obj.insert("opened".into(), Value::Array(opened.to_vec()));
+    Value::Object(obj)
 }
 
 fn collect_places(host: &dyn RestoreHost) -> Vec<Place> {
@@ -468,14 +541,7 @@ fn write_places(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
         let touched_vec = touched_raw.clone().unwrap_or_else(|| host.touched_expanded());
         build_opened(host, touched_vec)
     };
-    let places_map: Map<String, Value> = places_raw
-        .iter()
-        .map(|p| (p.session.clone(), json!([p.row, round_at(p.at), p.far])))
-        .collect();
-    let mut obj = Map::with_capacity(2);
-    obj.insert("places".into(), Value::Object(places_map));
-    obj.insert("opened".into(), Value::Array(opened.clone()));
-    let value = Value::Object(obj);
+    let value = build_places_value(&places_raw, &opened);
     // A window with nothing kept writes nothing until it has something.
     let empty_unwritten = host.kept_places().written.is_none() && places_raw.is_empty() && opened.is_empty();
     if empty_unwritten {

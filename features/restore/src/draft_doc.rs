@@ -1,9 +1,13 @@
 //! A draft's document: all of it, not only its words. Its text (a plain string when that's all
-//! it holds, as before), shell mode, caret, `@` pills, files named by path, context lines,
+//! it holds, as before), shell mode, `@` pills, files named by path, context lines,
 //! quotes and comment cards, and its images and files by content hash: their bytes go once into
 //! the database's `blob` table (hashed on the storage thread, never the UI's) and the document
 //! names them as Desktop's drafts do (`{ blob: { id } }`, which the blob sweep counts as
 //! referenced). Desktop keeps the same pieces in its `ComposerStore`; Rune kept only the words.
+//!
+//! Volatile `caret` positions stay in memory only (`Parked::caret` / `Restore::edits`) and are
+//! omitted when encoding so arrow-key and click moves never append to the mmap draft journal;
+//! legacy stored `"caret"` fields are still read by [`decode`].
 //!
 //! A restored draft's files read their bytes back on the storage thread and land in the draft
 //! (shown or parked) when they arrive; until then their entries are written through unchanged,

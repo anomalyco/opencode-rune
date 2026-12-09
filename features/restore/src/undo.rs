@@ -43,6 +43,42 @@ fn json_fingerprint(s: &str) -> JsonFingerprint {
     (s.len(), lo, hi)
 }
 
+fn serialize_history(edit: &rune::TextEdit) -> Option<(String, JsonFingerprint)> {
+    edit.history_json(STEPS, BYTES).map(|v| {
+        let s = v.to_string();
+        let fp = json_fingerprint(&s);
+        (s, fp)
+    })
+}
+
+fn store_history_sync(
+    host: &mut dyn RestoreHost,
+    key: String,
+    doc: String,
+    len: (usize, usize),
+    print: u64,
+    value: Option<(String, JsonFingerprint)>,
+) {
+    let payload = {
+        let undo = &mut host.restore_mut().undo;
+        undo.sent.remove(&doc);
+        undo.drafts.insert(key, Draft::Written { len, print });
+        undo.candidate.step(SettleEvent::Matched);
+        undo.candidate_doc = None;
+        match value {
+            Some((json, fp)) if undo.written_fp.get(&doc) != Some(&fp) => {
+                undo.written_fp.insert(doc.clone(), fp);
+                Some(Some(json))
+            }
+            None if undo.written_fp.remove(&doc).is_some() => Some(None),
+            _ => None,
+        }
+    };
+    if let Some(payload) = payload {
+        host.storage_set_doc(&doc, payload);
+    }
+}
+
 /// Per-draft undo-history load and persistence state.
 /// Absence from [`Kept::drafts`] means the draft's stored history has not been asked of disk yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,37 +235,87 @@ pub fn poll_undo(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) {
     queue_write(host, key, doc, len, p, edit);
 }
 
-/// Immediately flushes a pending debounced undo snapshot after `show_draft` parks that draft
-/// on tab/route switch, using the document key captured while the draft was shown.
-fn flush_parked_candidate(host: &mut dyn RestoreHost) {
-    let pending = {
+/// Takes a pending debounced undo snapshot after `show_draft` parks that draft on tab/route
+/// switch, using the document key captured while the draft was shown.
+fn take_parked_candidate(host: &mut dyn RestoreHost) -> Option<(String, u64, String, rune::TextEdit)> {
+    let (prev_key, prev_print) = {
         let r = host.restore();
         match &r.undo.candidate {
             Settle::Waiting { value: (prev_key, prev_print), .. }
                 if r.shown.as_deref() != Some(prev_key.as_str()) =>
             {
-                Some((prev_key.clone(), *prev_print))
+                (prev_key.clone(), *prev_print)
             }
-            _ => None,
+            _ => return None,
         }
     };
-    let Some((prev_key, prev_print)) = pending else { return };
-    let flush = {
-        let r = host.restore_mut();
-        r.undo.candidate.step(SettleEvent::Matched);
-        let doc = r.undo.candidate_doc.take();
-        let state = r.undo.drafts.get(&prev_key).copied();
-        doc.zip(r.edits.get(&prev_key).filter(|e| !e.is_secure()).cloned())
-            .filter(|(_, edit)| match state {
-                Some(Draft::Empty) => edit.history_len() != (0, 0),
-                Some(Draft::Written { len: wl, .. }) => edit.history_len() != (0, 0) || wl != (0, 0),
-                Some(Draft::Asked) | None => false,
-            })
-    };
-    if let Some((doc, edit)) = flush {
+    let r = host.restore_mut();
+    r.undo.candidate.step(SettleEvent::Matched);
+    let doc = r.undo.candidate_doc.take();
+    let state = r.undo.drafts.get(&prev_key).copied();
+    let (doc, edit) = doc
+        .zip(r.edits.get(&prev_key).filter(|e| !e.is_secure()).cloned())
+        .filter(|(_, edit)| match state {
+            Some(Draft::Empty) => edit.history_len() != (0, 0),
+            Some(Draft::Written { len: wl, .. }) => edit.history_len() != (0, 0) || wl != (0, 0),
+            Some(Draft::Asked) | None => false,
+        })?;
+    Some((prev_key, prev_print, doc, edit))
+}
+
+fn flush_parked_candidate(host: &mut dyn RestoreHost) {
+    if let Some((prev_key, prev_print, doc, edit)) = take_parked_candidate(host) {
         let len = edit.history_len();
         queue_write(host, prev_key, doc, len, prev_print, edit);
     }
+}
+
+/// Synchronously drains completed undo workers and persists any pending or in-flight undo
+/// snapshot for window close and app quit (no-op when unchanged).
+pub fn flush_undo(host: &mut dyn RestoreHost) {
+    store_done_histories(host);
+    if !host.persists() || host.window_id().is_empty() {
+        return;
+    }
+    if let Some((prev_key, prev_print, doc, edit)) = take_parked_candidate(host) {
+        let len = edit.history_len();
+        let value = serialize_history(&edit);
+        store_history_sync(host, prev_key, doc, len, prev_print, value);
+    }
+    if host.composer().is_secure() {
+        return;
+    }
+    let Some(key) = host.restore().shown.clone() else { return };
+    let state = host.restore().undo.drafts.get(&key).copied();
+    if !matches!(state, Some(Draft::Empty | Draft::Written { .. })) {
+        return;
+    }
+    let len = host.composer().history_len();
+    let p = print(host, &key);
+    let unchanged = match state {
+        Some(Draft::Written { len: wl, print: wp }) => wp == p || (len == (0, 0) && wl == (0, 0)),
+        Some(Draft::Empty) => len == (0, 0),
+        _ => true,
+    };
+    if unchanged && host.restore().undo.sent.is_empty() {
+        if !host.restore().undo.candidate.is_idle() {
+            let undo = &mut host.restore_mut().undo;
+            undo.candidate.step(SettleEvent::Matched);
+            undo.candidate_doc = None;
+        }
+        return;
+    }
+    let doc = undo_document(host.window_id(), &crate::draft_tab_key(host, &key));
+    if unchanged && !host.restore().undo.sent.contains_key(&doc) {
+        if !host.restore().undo.candidate.is_idle() {
+            let undo = &mut host.restore_mut().undo;
+            undo.candidate.step(SettleEvent::Matched);
+            undo.candidate_doc = None;
+        }
+        return;
+    }
+    let value = serialize_history(host.composer());
+    store_history_sync(host, key, doc, len, p, value);
 }
 
 /// Serializes `edit`'s bounded undo history off the UI thread and tracks it as in-flight.
@@ -249,11 +335,7 @@ fn queue_write(host: &mut dyn RestoreHost, key: String, doc: String, len: (usize
         (write, kept.done.clone(), kept.has_done.clone())
     };
     host.run_background(Box::new(move || {
-        let value = edit.history_json(STEPS, BYTES).map(|v| {
-            let s = v.to_string();
-            let fp = json_fingerprint(&s);
-            (s, fp)
-        });
+        let value = serialize_history(&edit);
         if let Ok(mut d) = done.lock() {
             d.push((doc, write, value));
         }
