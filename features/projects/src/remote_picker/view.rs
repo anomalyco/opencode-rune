@@ -52,8 +52,11 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
             .anchored_fit("directory-picker-input", Side::Bottom, Align::Start, 4.0)
             .anchored_round()
             .escape_band(EscapeBand::POPOVER)
-            .on_escape(|s: &mut H, tx: &mut Tx| super::dismiss(s, tx));
-        if let Some([_, _, w, _]) = rune::memo::layout("directory-picker-input")
+            .on_escape(|s: &mut H, tx: &mut Tx| super::dismiss(s, tx))
+            // Keep in the `.raise()` pass so `popup-modal` (context menu from `CHROME_POPUP`,
+            // portaled into `POPOVERS` after `DIALOG`) sorts in tree order above suggestions.
+            .raise();
+        if let Some(w) = rune::memo::layout_with("directory-picker-input", |r| r[2])
             && w > 0.0
         {
             list = list.w(w);

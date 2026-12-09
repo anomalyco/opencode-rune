@@ -33,11 +33,11 @@ pub fn host(key: &'static str, target: OverlayTarget, band: EscapeBand) -> El {
         .overlay_target(target)
 }
 
-/// Canonical bottom-to-top window host layers (`MODALS` -> `POPOVERS` -> `TOOLTIPS`).
-pub fn host_layers() -> [El; 3] {
-    [
-        host("overlay-target-modals", MODALS, EscapeBand::MODAL),
-        host("overlay-target-popovers", POPOVERS, EscapeBand::POPOVER),
-        host("overlay-target-tooltips", TOOLTIPS, EscapeBand::TOOLTIP),
-    ]
+/// Active same-window overlay host layers mounted by each window shell.
+///
+/// Currently mounts only `POPOVERS` so unused `MODALS` and `TOOLTIPS` host elements are not
+/// allocated every frame; those constants remain available via [`host`] when inline modal or
+/// tooltip callers adopt them.
+pub fn host_layers() -> [El; 1] {
+    [host("overlay-target-popovers", POPOVERS, EscapeBand::POPOVER)]
 }

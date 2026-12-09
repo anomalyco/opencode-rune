@@ -205,7 +205,6 @@ pub(super) fn lead_header<S: PickerHost>(
                 let scrim = opencode_ui::popover::scrim::<S>(s.knobs(), "model-account-scrim", |s: &mut S, tx: &mut Tx| {
                     dispatch_header_menu(s, HeaderMenuEvent::Close, tx);
                 })
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .a11y_hidden();
                 let surface = account_menu_surface::<S>(p, info, lit)
                     .escape_band(EscapeBand::POPOVER)
@@ -243,7 +242,6 @@ pub(super) fn lead_header<S: PickerHost>(
             let scrim = opencode_ui::popover::scrim::<S>(s.knobs(), "go-meter-scrim", |s: &mut S, tx: &mut Tx| {
                 dispatch_header_menu(s, HeaderMenuEvent::Close, tx);
             })
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .a11y_hidden();
             let surface = go_meter::popover::<S>(p, go, now_ms, lit == Some(0))
                 .escape_band(EscapeBand::POPOVER)

@@ -125,6 +125,13 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .placeholder(opencode_i18n::t!("common.search.placeholder"), p.faint)
         .caret(p.text, p.selection).selection_style(p.field_selection)
         .on_edit_opt(|s: &mut S| s.pickers_mut().manage_search_mut())
+        .on_input_change(|s: &mut S, _: &mut Tx| {
+            // Clear any open inline-portaled provider menu so filtering out its section never
+            // leaves a hidden menu consuming Escape.
+            if let Some(m) = s.pickers_mut().manage.as_mut() {
+                m.menu = None;
+            }
+        })
         .on_input_key(|s: &mut S, ev, tx: &mut Tx| {
             if ev.key != Key::Escape || s.pickers().manage.as_ref().is_some_and(|m| m.search.is_composing()) {
                 return false;
@@ -267,7 +274,6 @@ fn header<S: PickerHost>(s: &S, p: &Pal, sec: &ManageSection<'_>, open: bool, se
             }
         };
         let scrim = pop::scrim::<S>(format!("manage-menu-dismiss-{category}"), dismiss)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .a11y_hidden()
             .press_on_down()
             .on_secondary_press(move |s: &mut S, _: rune::PointerPress, tx: &mut Tx| dismiss(s, tx));
