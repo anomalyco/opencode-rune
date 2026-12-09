@@ -739,6 +739,8 @@ fn band_of<S: TimelineHost>(s: &S, words: &str) -> Band {
 
 /// "Waiting for shell"'s sweep speed, in points a second.
 const WAITING_SPEED: f32 = 190.0;
+/// Nominal sample rate for the text shimmer sweep (matches Soft Radar and `AnimRate::DEFAULT_ICON_FPS`).
+const SHEEN_FPS: f32 = rune::AnimRate::DEFAULT_ICON_FPS;
 
 fn band_for<S: TimelineHost>(s: &S, w: f32, speed: f32) -> Band {
     let k = s.knobs();
@@ -770,9 +772,6 @@ fn finish_pass(was: Band, w: f32, at: f32) -> Band {
 fn sweep(run: Run, words: &str, font: TextStyle, base: El, lit: Color, b: Band) -> El {
     rune::row().child(base).child(sheen(run, words, font, lit, b))
 }
-
-/// Nominal sample rate for the text shimmer sweep (matches Soft Radar and `AnimRate::DEFAULT_ICON_FPS`).
-const SHEEN_FPS: f32 = rune::AnimRate::DEFAULT_ICON_FPS;
 
 /// The sweep's window over a label laid out at its parent's start.
 fn sheen(run: Run, words: &str, font: TextStyle, lit: Color, b: Band) -> El {
