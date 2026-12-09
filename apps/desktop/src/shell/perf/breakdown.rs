@@ -4,13 +4,22 @@
 //!   turn outside exported frames, where `Script::allocated_bytes_dedup` walks live VMs).
 //! - Emits strictly compile-time `&'static str` keys and non-zero byte counts (no paths, URLs,
 //!   session IDs, or non-byte counts) so callers can compare `sum(app.* + rune.*)` against `heapLive`.
-//! - **Frozen captures:** `app.*` entries are sampled live at export time even when exporting a
-//!   frozen capture, whereas `rune.*` procwatch gauges retain their freeze-time values.
-//! - **Scope mix:** `app.media.*`, `app.session_view.tls`, `app.storage.cache`, `app.storage.sqlite`,
-//!   `app.plugins.vm_app`, `app.model.interners`, and `PickerReads`'s `GLOBAL_INTERN` pool are
-//!   process-wide (or UI-thread-wide); `app.terminal` combines window-owned terminal workspaces with
-//!   process-wide `persist::CACHE` and UI-thread-wide `GRID_ROWS`; the remaining `app.*` keys reflect
-//!   the exporting window (including its active and parked server halves in `App::checkout`).
+//! - **Off-allocator rows:** `native.storage.sqlite` (C `malloc`, falling back to SQLite's page-cache
+//!   ceiling up to `2 MiB` when `alloc-sites` memstatus is off) and `app.office.shared_surfaces`
+//!   (macOS IOSurfaces) live outside Rust `GlobalAlloc` (`heapLive`) and should be excluded when
+//!   comparing against `heapLive` (they reconcile against OS `rss`/`footprint`).
+//! - **Plugin VM accounting:** `app.plugins.vm_window` and `app.plugins.vm_app` report
+//!   `Script::allocated_bytes_dedup().total()` (full VM capacity, unlike `Script::memory()`'s logical
+//!   JS quota meter), with shared `BootImage`/`Arc<ProtoMeta>` bytes attributed to the first visited
+//!   VM (`vm_window` then `vm_app`), so `vm_window + vm_app` is the exact deduplicated VM total.
+//! - **Frozen captures:** `app.*` and `native.*` entries are sampled live at export time even when
+//!   exporting a frozen capture, whereas `rune.*` procwatch gauges retain their freeze-time values.
+//! - **Scope mix:** `app.media.*`, `app.session_view.tls`, `app.storage.cache`,
+//!   `native.storage.sqlite`, `app.plugins.vm_app`, `app.model.interners`, and `PickerReads`'s
+//!   `GLOBAL_INTERN` pool are process-wide (or UI-thread-wide); `app.terminal` combines window-owned
+//!   terminal workspaces with process-wide `persist::CACHE` and UI-thread-wide `GRID_ROWS`; the
+//!   remaining `app.*` keys reflect the exporting window (including its active and parked server
+//!   halves in `App::checkout`).
 //! - **Calling VM:** because `start_export` runs synchronously inside `Diagnostics.PerfExportAsync`,
 //!   the calling `perf` plugin window VM is currently borrowed and reports `0` safely via `try_borrow`.
 //! - Walks active and parked server halves without swapping or bumping `Tracked` cells,
@@ -29,9 +38,9 @@ use rune::Tracked;
 
 use crate::App;
 
-/// Collects disjoint, non-zero `("app.*", bytes)` rows for `CaptureExport::with_memory_breakdown`.
+/// Collects disjoint, non-zero `("app.*" | "native.*", bytes)` rows for `CaptureExport::with_memory_breakdown`.
 pub(super) fn collect(app: &App) -> Vec<(&'static str, u64)> {
-    let mut out = Vec::with_capacity(34);
+    let mut out = Vec::with_capacity(36);
     let mut push = |key: &'static str, bytes: usize| {
         if bytes > 0 {
             out.push((key, bytes as u64));
@@ -100,7 +109,7 @@ pub(super) fn collect(app: &App) -> Vec<(&'static str, u64)> {
 
     let (storage_cache, storage_sqlite) = crate::storage::memory_bytes();
     push("app.storage.cache", storage_cache);
-    push("app.storage.sqlite", storage_sqlite);
+    push("native.storage.sqlite", storage_sqlite);
     if let Some(terminal) = app.kernel.slots.try_untracked(&crate::terminal::TERMINAL) {
         push("app.terminal", terminal.estimated_bytes());
     }
