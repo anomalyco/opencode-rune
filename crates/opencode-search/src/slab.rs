@@ -15,7 +15,10 @@ pub struct SlabMatch {
 #[derive(Default)]
 pub struct SlabFind {
     text: String,
-    ends: Vec<usize>,
+    /// Byte end offset (including trailing `\n`) in `text` for each row.
+    /// Rows that would push `text` past `u32::MAX` bytes store an empty sentinel so row indices
+    /// stay aligned without panicking or wrapping.
+    ends: Vec<u32>,
     mapped: Vec<(usize, Box<str>, Folded)>,
 }
 
@@ -23,15 +26,33 @@ impl SlabFind {
     pub fn push(&mut self, row: &str) {
         let start = self.text.len();
         if row.is_ascii() {
+            let end = start
+                .checked_add(row.len())
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| u32::try_from(n).ok());
+            let Some(end) = end else {
+                self.ends.push(self.ends.last().copied().unwrap_or(0));
+                return;
+            };
             self.text.push_str(row);
             self.text[start..].make_ascii_lowercase();
+            self.text.push('\n');
+            self.ends.push(end);
         } else {
             let projection = SearchFold::default().fold_with_map(row);
+            let end = start
+                .checked_add(projection.text().len())
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| u32::try_from(n).ok());
+            let Some(end) = end else {
+                self.ends.push(self.ends.last().copied().unwrap_or(0));
+                return;
+            };
             self.text.push_str(projection.text());
+            self.text.push('\n');
             self.mapped.push((self.ends.len(), row.into(), projection));
+            self.ends.push(end);
         }
-        self.text.push('\n');
-        self.ends.push(self.text.len());
     }
 
     pub fn find(&self, query: &str, mut sink: impl FnMut(SlabMatch)) {
@@ -61,16 +82,20 @@ impl SlabFind {
         let mut mapped = 0;
         let mut prev = None;
         for p in finder.find_iter(self.text.as_bytes()) {
-            if self.ends[row] <= p {
+            // Invariant: `self.text.len() <= u32::MAX`, so every match offset fits in `u32`.
+            let p_u32 = p as u32;
+            if self.ends[row] <= p_u32 {
                 row += 1;
-                if self.ends[row] <= p {
-                    row += self.ends[row..].partition_point(|end| *end <= p);
+                if self.ends[row] <= p_u32 {
+                    row += self.ends[row..].partition_point(|end| *end <= p_u32);
                 }
             }
-            if p + needle.len() >= self.ends[row] {
+            let row_end = self.ends[row] as usize;
+            if p + needle.len() >= row_end {
                 continue;
             } // no cross-row matches
-            let from = p - self.ends.get(row.wrapping_sub(1)).copied().unwrap_or(0);
+            let row_start = row.checked_sub(1).map_or(0, |prev| self.ends[prev] as usize);
+            let from = p - row_start;
             let range = from..from + needle.len();
             mapped += self.mapped[mapped..].partition_point(|r| r.0 < row);
             let range = if let Some((id, _, map)) = self.mapped.get(mapped)
