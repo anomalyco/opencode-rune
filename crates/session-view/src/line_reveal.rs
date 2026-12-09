@@ -89,6 +89,7 @@ struct Drip {
     message: usize,
     cursor: f64,
     rate: f64,
+    arr_rate: f64,
     last_len: usize,
     last_arrival: f64,
     ema_batch_dt: f64,
@@ -96,8 +97,8 @@ struct Drip {
     shown: usize,
 }
 
-/// How long a reply's remaining buffer drains once its turn ends: 80 ms, linearly.
-const DRAIN: f64 = 0.08;
+/// How long a reply's remaining buffer drains once its turn ends: 90 ms, linearly.
+const DRAIN: f64 = 0.09;
 /// Main-thread freeze threshold above which unreleased bytes snap instead of burst-catching up.
 const STALL_SNAP_SECS: f64 = 0.25;
 
@@ -107,17 +108,51 @@ fn drip_step(hz: Option<f64>) -> f64 {
     1.0 / hz
 }
 
+/// Seeds the first displayable word of a freshly mounted live stream so `TurnText` never opens
+/// as a `0`-byte empty top-padding box before glyphs appear.
+fn initial_stream_seed(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b'#' | b'-' | b'*' | b'+' | b'>' | b'0'..=b'9' | b'.' | b')') {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let cap = (i + 18).min(bytes.len());
+    while i < cap && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    snap_stream_slice(text, i)
+}
+
 impl Drip {
-    fn new(len: usize, live: bool, already_seen: bool, reduced: bool, now: f64) -> Self {
-        let start = if live && !already_seen && !reduced && len <= 256 { 0 } else { len };
+    fn new(text: &str, live: bool, already_seen: bool, reduced: bool, now: f64) -> Self {
+        let len = text.len();
+        let start = if live && !already_seen && !reduced && len <= 256 {
+            initial_stream_seed(text)
+        } else {
+            len
+        };
+        let init_rate = ((len as f64) / 0.08).clamp(90.0, 420.0);
         Self {
             phase: if live { DripPhase::Streaming } else { DripPhase::Done },
             message: 0,
             cursor: start as f64,
-            rate: 120.0,
+            rate: init_rate,
+            arr_rate: init_rate,
             last_len: len,
             last_arrival: now,
-            ema_batch_dt: 0.045,
+            ema_batch_dt: 0.065,
             last_tick: now,
             shown: start,
         }
@@ -140,8 +175,12 @@ impl Drip {
             return DripEffects { shown_changed, next_wake: None };
         }
         if len > self.last_len {
-            let gap = (now - self.last_arrival).clamp(0.012, 0.25);
-            self.ema_batch_dt = self.ema_batch_dt * 0.7 + gap * 0.3;
+            let added = (len - self.last_len) as f64;
+            let gap = (now - self.last_arrival).clamp(0.016, 0.35);
+            let inst_rate = (added / gap).clamp(24.0, 2400.0);
+            let w = 1.0 - (-gap / 0.28).exp();
+            self.arr_rate += (inst_rate - self.arr_rate) * w;
+            self.ema_batch_dt = self.ema_batch_dt * 0.65 + gap * 0.35;
             self.last_arrival = now;
             self.last_len = len;
         }
@@ -157,15 +196,24 @@ impl Drip {
         self.last_tick = now;
         let target = match self.phase {
             DripPhase::Streaming => {
+                if now - self.last_arrival > self.ema_batch_dt * 1.25 && dt > 0.0 {
+                    self.arr_rate = (self.arr_rate * (-dt / 0.45).exp()).max(24.0);
+                }
                 let backlog = (len as f64 - self.cursor).max(0.0);
                 if backlog > 0.0 {
-                    let tau = (self.ema_batch_dt * 1.15).clamp(0.055, 0.140);
-                    let v_target = (backlog / tau).max(60.0);
-                    let smooth_tau = if v_target > self.rate { 0.035 } else { 0.11 };
-                    let alpha = if dt > 0.0 { 1.0 - (-dt / smooth_tau).exp() } else { 0.25 };
+                    let tau = (self.ema_batch_dt * 1.45).clamp(0.075, 0.260);
+                    let c_des = self.arr_rate * (self.ema_batch_dt * 0.65).clamp(0.025, 0.140);
+                    let v_target = if backlog >= c_des {
+                        self.arr_rate + (backlog - c_des) / tau
+                    } else {
+                        (self.arr_rate * (backlog / c_des.max(8.0))).max(backlog / tau).max(18.0)
+                    };
+                    let smooth_tau = if v_target > self.rate { 0.065 } else { 0.140 };
+                    let alpha = if dt > 0.0 { 1.0 - (-dt / smooth_tau).exp() } else { 0.0 };
                     self.rate += (v_target - self.rate) * alpha;
-                    let step = if dt > 0.0 { self.rate * dt } else { self.rate * step_dt };
-                    self.cursor = (self.cursor + step).min(len as f64);
+                    if dt > 0.0 {
+                        self.cursor = (self.cursor + self.rate * dt).min(len as f64);
+                    }
                 }
                 self.cursor.floor() as usize
             }
@@ -452,7 +500,14 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
             let mut drip = hold.drip.borrow_mut();
             // Keep already-active drips in the current turn alive across an appended `Idle` notice or
             // `live` flip so buffered text drains smoothly over 80 ms instead of snapping at turn end.
+            let part_has_content = |p: &opencode_kit::model::Part| match p {
+                opencode_kit::model::Part::Tool(_) => true,
+                opencode_kit::model::Part::Text { text } | opencode_kit::model::Part::Reasoning { text, .. } => {
+                    !text.trim().is_empty()
+                }
+            };
             let mut last_idle = None;
+            let mut last_content_mi = None;
             let sess_has_drip = drip.get(sid).is_some_and(|m| !m.is_empty());
             for (mi, m) in t.messages.iter().enumerate().rev() {
                 match m {
@@ -465,8 +520,11 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                             }
                         }
                     }
-                    opencode_kit::model::Message::Assistant(a) if sess_has_drip => {
-                        if let Some(parts) = drip.get(sid).and_then(|sm| sm.get(&a.id)) {
+                    opencode_kit::model::Message::Assistant(a) => {
+                        if last_idle.is_none() && last_content_mi.is_none() && a.parts.iter().any(part_has_content) {
+                            last_content_mi = Some(mi);
+                        }
+                        if sess_has_drip && let Some(parts) = drip.get(sid).and_then(|sm| sm.get(&a.id)) {
                             pending.extend(parts.keys().copied().map(|pi| (mi, pi)));
                         }
                     }
@@ -499,12 +557,15 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                     }
                     continue;
                 }
+                let superseded = a.parts[i + 1..].iter().any(part_has_content)
+                    || last_content_mi.is_some_and(|last_mi| mi < last_mi);
                 let existing = drip.get(sid).and_then(|sm| sm.get(&a.id)).is_some_and(|p| p.contains_key(&i));
-                let part_live = live && a.completed.is_none() && last_idle.is_none_or(|idle_mi| mi > idle_mi);
+                let part_live = live && !superseded && a.completed.is_none() && last_idle.is_none_or(|idle_mi| mi > idle_mi);
                 if !part_live && !existing {
                     Hold::mark_seen(&mut seen, &mut seen_order, sid, &a.id, i);
                     continue;
                 }
+                let part_instant = instant || superseded;
                 let (d, created_behind) = if let Some(d) = drip.get_mut(sid).and_then(|sm| sm.get_mut(&a.id)).and_then(|p| p.get_mut(&i)) {
                     (d, false)
                 } else {
@@ -512,7 +573,7 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                     // at full length so only bytes arriving while viewing this session animate.
                     let already_seen = prior_len.is_none()
                         || a.completed.is_some()
-                        || i + 1 < a.parts.len()
+                        || superseded
                         || Hold::has_seen(&seen, sid, &a.id, i);
                     let sess_map = match drip.get_mut(sid) {
                         Some(m) => m,
@@ -522,13 +583,13 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                         Some(m) => m,
                         None => sess_map.entry(a.id.clone()).or_default(),
                     };
-                    let d = msg_map.entry(i).or_insert_with(|| Drip::new(text.len(), part_live, already_seen, instant, now));
+                    let d = msg_map.entry(i).or_insert_with(|| Drip::new(text, part_live, already_seen, part_instant, now));
                     let behind = d.shown < text.len();
                     (d, behind)
                 };
                 let was_draining = d.shown < d.last_len;
                 d.message = mi;
-                let effects = d.step(DripEvent { text, live: part_live, instant, now, step_dt });
+                let effects = d.step(DripEvent { text, live: part_live, instant: part_instant, now, step_dt });
                 tail_stepped |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
                 if let Some(w) = effects.next_wake {
                     next = next.min(w);
@@ -630,13 +691,22 @@ fn snap_stream_slice(text: &str, mut n: usize) -> usize {
     }
     loop {
         let trimmed = text[..n].trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            return 0;
+        }
         let ls = trimmed.rfind('\n').map_or(0, |i| i + 1);
         let last = trimmed[ls..].trim();
-        if is_bare_block_prefix(last) && ls > 0 {
+        if is_bare_block_prefix(last) {
+            if ls == 0 {
+                return 0;
+            }
             n = ls.saturating_sub(1);
             continue;
         }
-        if last.starts_with('|') && last.len() < 280 && ls > 0 {
+        if last.starts_with('|') && last.len() < 280 {
+            if ls == 0 {
+                return 0;
+            }
             let before = trimmed[..ls.saturating_sub(1)].trim_end_matches([' ', '\t']);
             let prev_ls = before.rfind('\n').map_or(0, |i| i + 1);
             let prev = before[prev_ls..].trim();
