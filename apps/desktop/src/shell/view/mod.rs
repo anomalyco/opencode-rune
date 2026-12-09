@@ -315,12 +315,9 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     let side_reg = bottom_candidate.then(|| s.resolve_side_region()).flatten();
     let bottom_reserve = crate::panels::view::bottom_reserve_height(s, side_reg.as_deref());
     let dock = crate::panels::view::bottom_dock(s, side_reg.as_deref(), p, cx);
-    // Resolve global plugin edge slots (`window.bottom` and `window.right`) with session-independent
-    // surface keys (each region-wrapped in `window_slot`) and commit display demand once per frame.
-    let sid = match &*s.route {
-        Route::Session { id, .. } => Some(id.as_str()),
-        _ => None,
-    };
+    // Resolve global plugin edge slots (`window.bottom` and `window.right`) as top-level
+    // `RetainedRegion` siblings so isolated telemetry refreshes skip root `view::app()`, and
+    // commit `shell::perf` display demand once their builders expand.
     let rtl = ui_direction() == rune::Direction::Rtl;
     let mac_rtl_lights =
         cfg!(target_os = "macos") && rtl && chrome().sidebar_header() && chrome().lights_end > 0.0;
@@ -333,7 +330,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         chrome().top()
     };
     let right_foot = chrome().foot();
-    let (bottom, right) = resolve_window_slots(s, p, cx, sid, right_top, right_foot, 0.0);
+    let (bottom, right) = resolve_window_slots(s, p, cx, true, right_top, right_foot, 0.0);
     // On a phone the shell's surfaces run under the side and bottom insets to the screen's edge
     // and keep their content clear of them, as the window's colour does under the status bar.
     // With a sidebar, a side region, a bottom pane, or a window edge slot out, the shell stays inside them.
@@ -541,14 +538,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         // The titlebar row before the page, as in Desktop's DOM, so Tab reaches it first.
         .children(band)
         .child(el().key("window-main").grow(1.0).shrink().min_w(0.0).h_full().child(root))
-        .children((!right.elements.is_empty()).then(|| {
-            row()
-                .key("plugin-window-right")
-                .h_full()
-                .pt(right_top)
-                .pb(right_foot)
-                .children(right.elements)
-        }));
+        .children(right.elements);
     // One unconditional shape whether `window.right` / `window.bottom` hold anything or not: a
     // plugin filling its slot mustn't move `window-main` under a new path and reset scroll views.
     let window = col()
@@ -557,7 +547,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(p.bg_deep)
         .child(body)
-        .children((!bottom.elements.is_empty()).then(|| col().key("plugin-window-bottom").w_full().children(bottom.elements)))
+        .children(bottom.elements)
         .children(touch_bar)
         .pb(foot_clear);
     // The web app's `#root` is `p-px` (`packages/app/index.html`; Desktop's renderer isn't): the
@@ -579,7 +569,7 @@ pub(super) fn resolve_window_slots(
     s: &App,
     p: &Pal,
     cx: &mut Cx<App>,
-    sid: Option<&str>,
+    include_route_session: bool,
     right_top: f32,
     right_foot: f32,
     titlebar_h: f32,
@@ -600,14 +590,11 @@ pub(super) fn resolve_window_slots(
     } else {
         None
     };
-    let bottom = crate::plugin_host::window_slot(s, p, SlotName::WindowBottom, sid, bottom_dims);
-    let right = crate::plugin_host::window_slot(s, p, SlotName::WindowRight, sid, right_dims);
-    let display = match (bottom.perf_rendered, right.perf_rendered) {
-        (true, _) => crate::shell::perf::SlotDisplay::Bottom,
-        (false, true) => crate::shell::perf::SlotDisplay::Right,
-        (false, false) => crate::shell::perf::SlotDisplay::Hidden,
-    };
-    crate::shell::perf::note_slot_display(s, display, zoom_sz);
+    let bottom_host = col().key("plugin-window-bottom").w_full();
+    let right_host = row().key("plugin-window-right").h_full().pt(right_top).pb(right_foot);
+    let bottom = crate::plugin_host::window_slot(s, p, SlotName::WindowBottom, include_route_session, bottom_dims, bottom_host);
+    let right = crate::plugin_host::window_slot(s, p, SlotName::WindowRight, include_route_session, right_dims, right_host);
+    crate::plugin_host::finish_window_slots(s, zoom_sz, !bottom.elements.is_empty(), !right.elements.is_empty());
     (bottom, right)
 }
 
@@ -714,7 +701,12 @@ fn draft_region(s: &App, p: &Pal, panel_w: f32) -> El {
         ),
         rune::Tracked::untracked(&s.composer),
     );
-    rune::region_with("draft", inputs, || draft_page(s, p, panel_w))
+    let page = rune::region_with("draft", inputs, || draft_page(s, p, panel_w));
+    if *s.diag.debug {
+        col().key("draft-debug-wrap").grow(1.0).w_full().min_h(0.0).child(page).child(status_bar_region(s, p))
+    } else {
+        page
+    }
 }
 
 /// Top-level `Route::Automations` cached region.

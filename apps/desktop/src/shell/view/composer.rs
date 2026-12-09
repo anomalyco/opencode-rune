@@ -685,20 +685,44 @@ pub(super) fn picker_trigger(s: &App, p: &Pal, kind: Kind, label: &str, color: C
     session_view::pickers::view::trigger(s, p, kind, label, color, chevron)
 }
 
-pub(super) fn status_bar(s: &App, p: &Pal, info: Option<&SessionInfo>) -> El {
-    let dir = info.map_or(String::new(), |i| s.tilde(crate::servers::runtime::active(s), &i.directory));
+/// Per-window retained boundary for the fixed-height `--debug` session/draft footer strip.
+pub(crate) static STATUS_BAR_REGION: opencode_kernel::Slot<rune::RetainedRegion> =
+    opencode_kernel::Slot::new();
+
+/// Mounts the 28 pt `--debug` footer strip as a fixed-footprint [`rune::RetainedRegion`] sibling
+/// outside the cached `session` and `draft` page regions so `*s.diag.status` writes never
+/// invalidate the enclosing page subtree.
+pub(super) fn status_bar_region(s: &App, p: &Pal) -> El {
+    let colors = (p.icon_faint, p.faint, p.success);
+    let Some(region) = s.kernel.slots.try_untracked(&STATUS_BAR_REGION) else {
+        return status_bar_body(s, colors);
+    };
+    region
+        .view("status-bar", move |s: &App, _cx: &mut Cx<App>| status_bar_body(s, colors))
+        .w_full()
+        .h(28.0)
+}
+
+fn status_bar_body(s: &App, (icon_faint, faint, success): (Color, Color, Color)) -> El {
+    let dir = match &*s.route {
+        Route::Session { id, .. } => s
+            .session(id)
+            .map_or(String::new(), |i| s.tilde(crate::servers::runtime::active(s), &i.directory)),
+        _ => String::new(),
+    };
     let live = s.live();
     row()
         .key("status")
+        .w_full()
         .h(28.0)
         .px(16.0)
         .gap(12.0)
         .center_y()
-        .child(icon(&ic::FOLDER, 14.0).color(p.icon_faint))
-        .child(text(dir).font(UI_SMALL).color(p.faint).truncate_fade())
+        .child(icon(&ic::FOLDER, 14.0).color(icon_faint))
+        .child(text(dir).font(UI_SMALL).color(faint).truncate_fade())
         .child(spacer())
-        .child(el().size(6.0, 6.0).radius(3.0).fill(if live { p.success } else { p.icon_faint }))
-        .child(text((*s.diag.status).clone()).font(UI_SMALL).color(p.faint))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(if live { success } else { icon_faint }))
+        .child(text((*s.diag.status).clone()).font(UI_SMALL).color(faint))
 }
 
 mod badge_scenes {
