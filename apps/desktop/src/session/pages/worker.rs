@@ -502,9 +502,19 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
         let cursor = wire.next_cursor;
         let messages = wire.messages;
         let preparing = Instant::now();
-        // Decode thumbnails eagerly only on explicit foreground opens, never on speculative
-        // prefetches (`WARM` / hover) whose sessions may never be mounted.
-        let prepared = if foreground && job.cursor.is_none() { crate::attachments::prepare_images(&messages, images) } else { vec![] };
+        // Decode thumbnails eagerly only while this foreground job is still the active routed
+        // session, never for speculative prefetches (`WARM` / hover) or tabs already left behind.
+        let still_active = foreground
+            && job.cursor.is_none()
+            && match &*q.lock().unwrap_or_else(PoisonError::into_inner) {
+                QueueState::Running(inner) => inner.active_session.as_deref() == Some(job.key.id.as_str()),
+                QueueState::Stopped => return,
+            };
+        let prepared = if still_active {
+            crate::attachments::prepare_images(&messages, images)
+        } else {
+            vec![]
+        };
         let done = Instant::now();
         (read.parse, read.images, read.messages) = (Some((parsing, preparing)), Some((preparing, done)), messages.len());
         (read.inline_images, read.inline_image_bytes) = crate::attachments::inline_images(&messages);
@@ -587,32 +597,41 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
                 eprintln!("opencode-rune: session read failed, retrying: {error}");
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    enum Requeue { Requeued, Obsolete(Job), Stopped }
+                    enum Requeue { Requeued, Dropped, Obsolete(Job), Stopped }
                     let requeued = {
                         let mut state = q.lock().unwrap_or_else(PoisonError::into_inner);
                         let at = now();
                         match &mut *state {
                             QueueState::Running(inner) if inner.epoch == job.epoch => {
-                                inner.health.step(LaneHealthEvent::TransientFailure(at));
                                 inner.active.remove(&(job.epoch, job.key.clone(), job.cursor.clone(), explicit_open));
-                                job.limit = effective_limit;
-                                job.retry = job.retry.after_transient(at);
-                                if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
-                                    inner.jobs.push_back(job);
+                                // Do not retry a transient failure for a tab the reader already left.
+                                if job.cursor.is_none()
+                                    && inner.active_session.as_deref() != Some(job.key.id.as_str())
+                                {
+                                    Requeue::Dropped
+                                } else {
+                                    inner.health.step(LaneHealthEvent::TransientFailure(at));
+                                    job.limit = effective_limit;
+                                    job.retry = job.retry.after_transient(at);
+                                    if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
+                                        inner.jobs.push_back(job);
+                                    }
+                                    Requeue::Requeued
                                 }
-                                Requeue::Requeued
                             }
                             QueueState::Running(_) => Requeue::Obsolete(job),
                             QueueState::Stopped => Requeue::Stopped,
                         }
                     };
-                    wake();
                     match requeued {
                         Requeue::Requeued => {
+                            wake();
                             pool::notify();
                             return true;
                         }
+                        Requeue::Dropped => return true,
                         Requeue::Obsolete(returned) => {
+                            wake();
                             job = returned;
                             break Err(error);
                         }

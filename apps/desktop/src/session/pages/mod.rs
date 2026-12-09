@@ -137,6 +137,10 @@ impl State {
         self.pool.as_ref().is_some_and(|p| p.is_fetching_newest(id))
     }
 
+    pub(crate) fn peek(&self, id: &str) -> Option<Arc<Page>> {
+        self.pool.as_ref().and_then(|p| p.peek(id))
+    }
+
     pub(crate) fn set_active(&self, id: Option<&str>) {
         if let Some(pool) = &self.pool {
             pool.set_active(id);
@@ -364,8 +368,9 @@ impl Pages {
         Self { shared, pool, results, wake: Some(wake), server: String::new(), early: None, io: Some(io) }
     }
 
-    /// Updates the currently routed session (`P0`) and demotes unstarted foreground jobs for tabs
-    /// the reader left so rapid tab switches never queue behind abandoned clicks.
+    /// Updates the currently routed session (`P0`) and cancels unstarted foreground jobs for tabs
+    /// the reader left so rapid tab switches never queue or fetch abandoned clicks in the
+    /// background.
     pub fn set_active(&self, id: Option<&str>) {
         let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let QueueState::Running(q) = &mut *guard else { return };
@@ -373,16 +378,18 @@ impl Pages {
             return;
         }
         q.active_session = id.map(str::to_owned);
-        for j in &mut q.jobs {
-            if j.lane == Lane::Foreground && id != Some(j.key.id.as_str()) {
-                j.lane = if j.preloaded.is_some() { Lane::Resident } else { Lane::Speculative };
+        q.jobs.retain_mut(|j| {
+            if j.lane == Lane::Foreground && j.cursor.is_none() && id != Some(j.key.id.as_str()) {
+                if j.preloaded.is_some() {
+                    j.lane = Lane::Resident;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
             }
-        }
-        while q.jobs.iter().filter(|j| !j.explicit_open()).count() > ENTRIES
-            && let Some(i) = q.jobs.iter().position(|j| !j.explicit_open())
-        {
-            q.jobs.remove(i);
-        }
+        });
         drop(guard);
         self.pool.notify();
     }
