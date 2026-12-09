@@ -72,6 +72,24 @@ pub fn bubble_font(dark: bool) -> TextStyle {
     TextStyle::new(14.5, weight).lh(22.5).tracking(0.05).features("'cv05' 1")
 }
 
+/// Scaled-down heading scale for user message bubbles (keeping the bubble's line-height grid).
+pub fn bubble_headings() -> [TextStyle; 4] {
+    if !crate::readability::active() {
+        return [
+            TextStyle::new(15.0, 670.0).lh(21.0),
+            TextStyle::new(14.0, 670.0).lh(21.0),
+            TextStyle::new(14.0, 600.0).lh(21.0),
+            TextStyle::new(13.0, 600.0).lh(21.0),
+        ];
+    }
+    [
+        TextStyle::new(15.5, 650.0).lh(22.5).features("'cv05' 1"),
+        TextStyle::new(14.5, 650.0).lh(22.5).features("'cv05' 1"),
+        TextStyle::new(14.5, 590.0).lh(22.5).features("'cv05' 1"),
+        TextStyle::new(13.5, 590.0).lh(22.5).features("'cv05' 1"),
+    ]
+}
+
 /// Maximum user prompt bubble width (520 pt in readability mode to keep ~70 CPL).
 pub fn bubble_max() -> f32 {
     if crate::readability::active() { 520.0 } else { BUBBLE_MAX }
@@ -480,6 +498,36 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
     } else {
         md
     }
+}
+
+/// Compact Markdown style for user message bubbles (`p.layer2` / pending `p.layer1`): keeps
+/// [`bubble_font`], scaled-down [`bubble_headings`], a code-span fill legible on the bubble
+/// surface, and compact block/list margins.
+pub fn user_markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
+    let [h1, h2, h3, h4] = bubble_headings();
+    let code_span_bg = p.text.alpha(if p.forced { 0.16 } else if p.dark { 0.11 } else { 0.085 });
+    markdown_style(p, color, width)
+        .body_font(bubble_font(p.dark))
+        .heading_font(1, h1)
+        .heading_font(2, h2)
+        .heading_font(3, h3)
+        .heading_font(4, h4)
+        .inline_code_bg(code_span_bg)
+        .paragraph_margin(0.0, 8.0)
+        .heading_margin(1, 12.0, 4.0)
+        .heading_margin(2, 10.0, 4.0)
+        .heading_margin(3, 8.0, 3.0)
+        .heading_margin(4, 8.0, 2.0)
+        .list(20.0, 3.0)
+        .list_nested_indent(14.0, 22.0)
+        .list_margin(4.0, 8.0)
+        .task_checkbox(13.0, 2.0, 1.0, Some(4.0), checkbox(p, true), checkbox_mark(p), checkbox(p, false), checkbox_border(p))
+        .quote_margin(6.0, 8.0)
+        .code_margin(6.0, 8.0)
+        .code_block_padding(10.0, 8.0)
+        .table_margin(6.0, 8.0)
+        .rule_margin(10.0, 10.0)
+        .image_margin(8.0, 8.0)
 }
 
 /// Configures Markdown tables for the active [`crate::readability::TableLook`].

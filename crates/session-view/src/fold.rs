@@ -6,7 +6,7 @@
 //! where it is, so a timeline pinned to its end doesn't scroll the prompt's start away. Closing a
 //! prompt whose top is scrolled above the timeline holds the toggle where it was pressed instead.
 
-use rune::{El, Tx, col, icon, row, text};
+use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use crate::TimelineHost;
@@ -19,7 +19,7 @@ use crate::style::{CONTENT_W, UI_MED};
 pub const OVER: usize = 12;
 pub const SHOW: usize = 8;
 /// The fade at the folded edge (Desktop's mask: the last 40 px).
-const FADE: f32 = 40.0;
+pub const FADE: f32 = 40.0;
 
 thread_local! {
     static VIEWPORT_W: std::cell::Cell<f32> = const { std::cell::Cell::new(CONTENT_W + 48.0) };
@@ -44,8 +44,11 @@ pub fn default_viewport() -> f32 {
 }
 
 /// Whether `text` can change fold state with viewport width (`lines` skips measuring when
-/// `text.len() <= 30 * OVER` or `hard > OVER`).
+/// `text.len() <= 30 * OVER` or `hard > OVER` for plain text, or `< 80` bytes for Markdown).
 pub fn needs_viewport(text: &str) -> bool {
+    if crate::user_markdown::active_on(text) {
+        return text.len() > 80;
+    }
     text.len() > 30 * OVER && text.trim_end().split('\n').count() <= OVER
 }
 
@@ -191,9 +194,12 @@ pub fn measure(text: &str, width: f32) -> (f32, f32) {
     rune::text::measure_with(text, &[], crate::style::bubble_font(true), Some(width.max(1.0)), rune::text::RichLayoutOptions::new().wrap_anywhere())
 }
 
-/// How many lines `text` lays out to at `width`: its hard line breaks at least, and its wrapped
-/// height when it could be long.
+/// How many lines `text` lays out to at `width`: visual Markdown lines when `User message Markdown`
+/// renders `text`, otherwise its hard line breaks at least and its wrapped height when long.
 pub fn lines(text: &str, width: f32) -> usize {
+    if crate::user_markdown::active_on(text) {
+        return crate::user_markdown::visual_lines(text, width);
+    }
     let hard = text.trim_end().split('\n').count();
     // At 14 pt a line holds 30 characters or more in any bubble; shorter text can't pass 12.
     if hard > OVER || text.len() <= 30 * OVER {
@@ -226,24 +232,67 @@ pub fn lines(text: &str, width: f32) -> usize {
     hard.max((h / crate::style::bubble_font(true).line_px()).round() as usize)
 }
 
+fn full_height(text: &str, width: f32) -> f32 {
+    if crate::user_markdown::active_on(text) {
+        crate::user_markdown::visual_height(text, width)
+    } else {
+        measure(text, width).1
+    }
+}
+
+/// Bottom-anchored 40 pt smoothstep fade scrim tied to `mask` (`0.0` expanded, `1.0` collapsed)
+/// and `offset` (riding the expanding row edge downward) on the timeline disclosure fold spring
+/// (`instant` under Reduce Motion or `Instant` disclosures).
+fn fade_scrim<S: TimelineHost>(
+    s: &S,
+    mask: &rune::Live<f32>,
+    offset: &rune::Live<[f32; 2]>,
+    surface: Color,
+    folded_h: f32,
+) -> El {
+    let stops: [(f32, Color); 9] = std::array::from_fn(|i| {
+        let t = i as f32 / 8.0;
+        let a = t * t * (3.0 - 2.0 * t);
+        (t, surface.alpha(a))
+    });
+    let scrim = el()
+        .key("fold-fade")
+        .inert()
+        .a11y_hidden()
+        .pin(Some(0.0), Some((folded_h - FADE).max(0.0)), Some(0.0), None)
+        .h(FADE)
+        .origin(0.5, 1.0)
+        .linear_gradient(std::f32::consts::PI, stops);
+    if crate::disclosure::springing(s) {
+        let spring = crate::disclosure::fold(s.knobs());
+        scrim
+            .live_offset(offset.smooth(spring))
+            .live_h_frac(mask.smooth(spring))
+            .live_opacity(mask.smooth(spring))
+    } else {
+        scrim.live_offset(offset).live_h_frac(mask).live_opacity(mask)
+    }
+}
+
 /// A prompt's words, folded with the toggle under them when they run past [`OVER`] lines.
-/// `quotes`: the bubble holds quote cards.
-pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, fold: Fold, quotes: bool) -> Vec<El> {
-    if !s.fold_user_messages() || lines(shown, text_width(fold.viewport, quotes)) <= OVER {
+/// `quotes`: the bubble holds quote cards. `surface`: the bubble's composited opaque background.
+#[allow(clippy::too_many_arguments)]
+pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, fold: Fold, quotes: bool, surface: Color) -> Vec<El> {
+    let wrap_w = text_width(fold.viewport, quotes);
+    if !s.fold_user_messages() || lines(shown, wrap_w) <= OVER {
         return vec![words];
     }
     let fold_key = key(id);
     let open = s.expanded().contains(&fold_key);
-    // Shutting, the text takes the eight lines' height on the press frame and nothing else: every
-    // line stays painted, unfaded, under the row's clip (`timeline::wrap` clips the row while
-    // `is_shutting` holds), so the row's fold spring folds lines 9..N away smoothly instead of
-    // this container cutting them at once. Settled shut, the container clips and fades them.
-    let closing = !open && crate::disclosure::is_shutting(s, &fold_key);
-    let mut clip = col().key("fold").child(words);
-    if closing {
-        clip = clip.max_h(SHOW as f32 * crate::style::bubble_font(true).line_px()).clip_soft(0.0);
-    } else if !open {
-        clip = clip.max_h(SHOW as f32 * crate::style::bubble_font(true).line_px()).clip_fade(0.0, 0.0, 0.0, FADE);
+    let folded_h = SHOW as f32 * crate::style::bubble_font(p.dark).line_px();
+    let travel = (full_height(shown, wrap_w) - folded_h + 34.0).max(0.0);
+    let (mask, offset) = s.expanded().fold_mask(&fold_key, !open, travel);
+    let mut clip = col()
+        .key("fold")
+        .child(words)
+        .child(fade_scrim(s, &mask, &offset, surface, folded_h));
+    if !open {
+        clip = clip.max_h(folded_h).clip_soft(0.0);
     }
     vec![clip, toggle::<S>(p, id, open, fold.past)]
 }

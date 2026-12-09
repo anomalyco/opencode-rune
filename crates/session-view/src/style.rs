@@ -553,7 +553,7 @@ fn code_card_overflows(c: &rune_kit::CodeFrame<'_>, scale: f32, overflow_frame: 
     rune::memo::layout_with(frame, move |r| (r[2] - side_pad).clamp(0.0, max_w) < needed).unwrap_or(false)
 }
 
-fn code_card<S: TimelineHost>(p: &Pal, card: El, c: &rune_kit::CodeFrame<'_>, copied: &[String], wrap_default: bool, scope: &str, overflow_frame: Option<&str>) -> El {
+pub(crate) fn code_card<S: TimelineHost>(p: &Pal, card: El, c: &rune_kit::CodeFrame<'_>, copied: &[String], wrap_default: bool, scope: &str, overflow_frame: Option<&str>) -> El {
     let key = copy_key("code-copy", &(c.index, c.source));
     let copy = copy_button::<S>(p, c.source, key, opencode_i18n::t!("ui.message.copy"), copied);
     let actions = if c.open { Vec::new() } else { S::code_block_actions(p, c.language, c.source) };
