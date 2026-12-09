@@ -1,6 +1,9 @@
 //! Sidecar inbox polling and `EngineMsg` dispatch for [`BrowserHost`].
 
+mod cdp;
 mod visibility;
+
+pub(crate) use cdp::CdpEventBarrier;
 
 use std::sync::PoisonError;
 
@@ -44,10 +47,10 @@ const MAX_MSGS_PER_POLL: usize = 64;
 const POLL_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 /// Shrink hysteresis thresholds for bounded transient queues.
 const HELD_SHRINK_THRESHOLD: usize = 8;
-const CDP_EVENTS_SHRINK_THRESHOLD: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PollFlags(u8);
+
 
 /// Explicit batching and wake re-arm state machine for one bounded `BrowserHost::poll_slice` pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,23 +162,6 @@ impl BrowserHost {
     /// Monotonic counter bumped on every shared-engine state machine step.
     pub fn status_seq(&self) -> u64 {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner).status_seq()
-    }
-
-    /// Pops the oldest queued CDP event without draining the entire queue (FIFO).
-    pub fn pop_cdp_event(&mut self) -> Option<CdpEvent> {
-        let ev = self.cdp_events.pop_front();
-        if self.cdp_events.is_empty() && self.cdp_events.capacity() > CDP_EVENTS_SHRINK_THRESHOLD {
-            self.cdp_events.shrink_to(0);
-        }
-        ev
-    }
-
-    /// Drops all queued CDP events when no RPC session is subscribed, shrinking oversized capacity.
-    pub fn clear_cdp_events(&mut self) {
-        self.cdp_events.clear();
-        if self.cdp_events.capacity() > CDP_EVENTS_SHRINK_THRESHOLD {
-            self.cdp_events.shrink_to(0);
-        }
     }
 
     /// Re-arms the installed message waker once when bounded downstream work remains pending.
@@ -517,8 +503,8 @@ impl BrowserHost {
                         self.cdp_responses.remove(&oldest);
                     }
                     self.cdp_response_order.push_back(request_id);
-                    self.cdp_responses
-                        .insert(request_id, if ok { Ok(result) } else { Err(result) });
+                    let res = if ok { Ok(result) } else { Err(result) };
+                    self.cdp_responses.insert(request_id, (self.cdp_barrier.enqueued, res));
                     flags.0 |= Self::POLL_CDP_RESPONSES;
                 }
                 EngineMsg::Download { tab_id, mut file } => {
@@ -638,9 +624,12 @@ impl BrowserHost {
                 }
                 EngineMsg::CdpEvent { tab_id, method, params, session_id } => {
                     mutated = false;
-                    if self.cdp_events.len() >= MAX_QUEUED_CDP_EVENTS {
-                        self.cdp_events.pop_front();
+                    if self.cdp_events.len() >= MAX_QUEUED_CDP_EVENTS
+                        && self.cdp_events.pop_front().is_some()
+                    {
+                        self.cdp_barrier.on_evict();
                     }
+                    self.cdp_barrier.on_enqueue();
                     self.cdp_events.push_back(CdpEvent { tab_id, method, params, session_id });
                     flags.0 |= Self::POLL_CDP_EVENTS;
                 }

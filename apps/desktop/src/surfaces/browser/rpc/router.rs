@@ -22,6 +22,10 @@ pub(super) type SessionKey = (ServerKey, String);
 pub(super) const MAX_WORKER_MSGS_PER_POLL: usize = 64;
 pub(super) const MAX_CDP_EVENTS_PER_POLL: usize = 64;
 pub(super) const RPC_SLICE_BUDGET: Duration = Duration::from_millis(3);
+/// Elevated caps while `cdp_events` is at or above `CDP_EVENTS_HIGH_WATER` (1,024) so bursts
+/// drain below high-water before the 2,048-event ring can evict frame-lifecycle events.
+const HIGH_WATER_MAX_CDP_EVENTS: usize = 256;
+const HIGH_WATER_SLICE_BUDGET: Duration = Duration::from_millis(8);
 
 /// Explicit batching and wake re-arm state machine for bounded `browser_rpc` drains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +162,8 @@ pub(super) struct EventRouter {
     /// Sessions whose wire tab generation/state changed via CDP events (e.g. `main_nav`) and need
     /// a targeted `sync_tabs` without rescanning every other attached session.
     pub(super) dirty_sync_sessions: BTreeSet<SessionKey>,
+    /// Last logged `BrowserHost::cdp_events_dropped()` counter so ring evictions are recorded once.
+    last_logged_cdp_drops: u64,
 }
 
 impl EventRouter {
@@ -267,9 +273,13 @@ impl EventRouter {
 
     pub(super) fn clear(&mut self) {
         self.tab_owners.clear();
+        self.tab_owners.shrink_to(0);
         self.global_subs.clear();
+        self.global_subs.shrink_to(0);
         self.conn_to_session.clear();
+        self.conn_to_session.shrink_to(0);
         self.session_to_conn.clear();
+        self.session_to_conn.shrink_to(0);
         self.dirty_sync_sessions.clear();
     }
 }
@@ -319,13 +329,33 @@ fn deliver_to_attachment(
     bumped
 }
 
+pub(super) struct CdpDispatchOutcome {
+    /// More CDP events remain queued; caller must re-arm its existing waker once.
+    pub yielded: bool,
+    /// Draining CDP events unblocked a ready `CdpResponse` while a UI waiter (`devtools`,
+    /// `comment`, or `EMBEDS.pending_cdp`) is listening and needs a frame commit.
+    pub unblocked_ui_cdp: bool,
+}
+
 /// Drains a bounded count + wall-time slice of `BrowserHost::cdp_events` and routes each event
 /// directly to its registered tab owner(s) and explicit global trace subscriber in O(1) per event
-/// (`O(E)` instead of `O(E × A)`). Returns `true` when more CDP events remain pending and the
-/// caller must re-arm its existing wake once.
-pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bool) -> bool {
+/// (`O(E)` instead of `O(E × A)`). Scales limits under high-water pressure (`>= 1,024` queued) so
+/// bursts drain below high-water before the 2,048-event ring evicts frame-lifecycle events.
+pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bool) -> CdpDispatchOutcome {
+    let dropped_now = rune::Tracked::untracked(&app.workspace_panes.browser).host.cdp_events_dropped();
+    if dropped_now > app.kernel.slots.untracked(&BROWSER_RPC).router.last_logged_cdp_drops {
+        let delta = dropped_now - app.kernel.slots.untracked(&BROWSER_RPC).router.last_logged_cdp_drops;
+        app.kernel.slots.get_mut(&BROWSER_RPC).router.last_logged_cdp_drops = dropped_now;
+        super::diag_log::log_page_event(
+            app.persists(),
+            "warn",
+            "cdp event ring evicted oldest events under burst",
+            None,
+            serde_json::json!({ "droppedDelta": delta, "droppedTotal": dropped_now }),
+        );
+    }
     if !rune::Tracked::untracked(&app.workspace_panes.browser).host.has_cdp_events() {
-        return false;
+        return CdpDispatchOutcome { yielded: false, unblocked_ui_cdp: false };
     }
     if app.kernel.slots.untracked(&BROWSER_RPC).sessions.is_empty() {
         let pre_ver = rune::Tracked::version(&app.workspace_panes.browser);
@@ -335,29 +365,36 @@ pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bo
             pre_ver,
             rune::Tracked::version(&app.workspace_panes.browser),
         );
-        return false;
+        return CdpDispatchOutcome { yielded: false, unblocked_ui_cdp: false };
     }
     let pre_cdp_rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
     let mut oopif_enables: Vec<(u64, String)> = Vec::new();
     let mut oopif_detaches: Vec<(u64, String)> = Vec::new();
+    let mut any_dirty_sync = false;
     let mut batch = DispatchBatchState::Running { processed: 0 };
     let mut yielded = false;
+    let mut popped_any = false;
     loop {
         if let DispatchBatchState::Running { processed } = batch
             && has_waker
             && processed > 0
-            && (processed >= MAX_CDP_EVENTS_PER_POLL || started.elapsed() >= RPC_SLICE_BUDGET)
         {
-            let more_pending =
-                rune::Tracked::untracked(&app.workspace_panes.browser).host.has_cdp_events();
-            yielded = step_dispatch_batch(&mut batch, DispatchBatchEvent::BudgetHit { more_pending })
-                == DispatchBatchEffect::RearmWakeOnce;
-            break;
+            let queued = rune::Tracked::untracked(&app.workspace_panes.browser).host.cdp_events_len();
+            let high_water = queued >= browser_pane::BrowserHost::CDP_EVENTS_HIGH_WATER;
+            let count_cap = if high_water { HIGH_WATER_MAX_CDP_EVENTS } else { MAX_CDP_EVENTS_PER_POLL };
+            let time_cap = if high_water { HIGH_WATER_SLICE_BUDGET } else { RPC_SLICE_BUDGET };
+            if processed >= count_cap || started.elapsed() >= time_cap {
+                let more_pending = queued > 0;
+                yielded = step_dispatch_batch(&mut batch, DispatchBatchEvent::BudgetHit { more_pending })
+                    == DispatchBatchEffect::RearmWakeOnce;
+                break;
+            }
         }
         let Some(ev) = pop_cdp_event_absorbed(app) else {
             let _ = step_dispatch_batch(&mut batch, DispatchBatchEvent::Empty);
             break;
         };
+        popped_any = true;
         let is_trace_ev = matches!(
             ev.method.as_str(),
             "Tracing.dataCollected" | "Tracing.tracingComplete"
@@ -387,8 +424,11 @@ pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bo
             {
                 super::exec::profile::ingest_cdp_event(att, &ev);
             }
-            for k in dirty_keys {
-                st.router.mark_sync_dirty(k);
+            if !dirty_keys.is_empty() {
+                any_dirty_sync = true;
+                for k in dirty_keys {
+                    st.router.mark_sync_dirty(k);
+                }
             }
         }
         let _ = step_dispatch_batch(&mut batch, DispatchBatchEvent::Handled);
@@ -441,6 +481,7 @@ pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bo
             }
         }
         if !oopif_frame_reqs.is_empty() {
+            any_dirty_sync = true;
             let st = app.kernel.slots.get_mut(&BROWSER_RPC);
             for (tab_id, req_id, child_sid) in oopif_frame_reqs {
                 if let Some(owner) = st.router.first_owner(tab_id)
@@ -454,8 +495,25 @@ pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bo
         }
     }
 
-    super::stamp::carry_forward_cdp_rpc_ver(app, pre_cdp_rpc_ver, app.kernel.slots.version(&BROWSER_RPC));
-    yielded
+    super::stamp::carry_forward_cdp_rpc_ver(
+        app,
+        pre_cdp_rpc_ver,
+        app.kernel.slots.version(&BROWSER_RPC),
+        !any_dirty_sync,
+    );
+    let unblocked_ui_cdp = popped_any && {
+        let b = rune::Tracked::untracked(&app.workspace_panes.browser);
+        b.host.has_ready_cdp_responses()
+            && (!b.devtools.is_empty()
+                || !matches!(b.overlay.state, super::super::comment::Overlay::Idle)
+                || !app
+                    .kernel
+                    .slots
+                    .untracked(&crate::plugin_host::native::embeds::EMBEDS)
+                    .pending_cdp
+                    .is_empty())
+    };
+    CdpDispatchOutcome { yielded, unblocked_ui_cdp }
 }
 
 pub(super) type FetchedCommand = (SessionKey, String, String, Result<Command, RpcCallError>);

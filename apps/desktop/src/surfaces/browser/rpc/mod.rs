@@ -400,7 +400,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     changed |= reconcile_sessions(app, now);
 
     // 3. Route bounded CDP event slices directly to registered tab owners (O(E), not O(E × A)).
-    needs_rearm_wake |= router::dispatch_cdp_events(app, started, has_waker);
+    let cdp_out = router::dispatch_cdp_events(app, started, has_waker);
+    needs_rearm_wake |= cdp_out.yielded;
+    changed |= cdp_out.unblocked_ui_cdp;
 
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
     let pre = stamp::step4_pre(app);

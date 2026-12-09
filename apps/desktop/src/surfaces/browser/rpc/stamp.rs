@@ -192,10 +192,15 @@ pub(super) fn step4_pre(app: &App) -> Step4Pre {
     }
 }
 
-/// Advances `reconcile_stamp.rpc_ver` and `tabs_sync_stamp.rpc_ver` across pure CDP event
-/// ingestion in step 3 so ordinary console/network traffic never triggers full-session
-/// reconciliation or `sync_tabs` scans on unrelated sessions.
-pub(super) fn carry_forward_cdp_rpc_ver(app: &App, pre_rpc_ver: u64, post_rpc_ver: u64) {
+/// Advances `reconcile_stamp`, `tabs_sync_stamp`, and (when `pure_cdp` added zero OOPIF
+/// bootstrap requests or dirty sessions) `session_summary` / `holds_quiet_cache` across step 3
+/// CDP ingestion so ordinary console/network traffic stays O(1) on quiet frames.
+pub(super) fn carry_forward_cdp_rpc_ver(
+    app: &App,
+    pre_rpc_ver: u64,
+    post_rpc_ver: u64,
+    pure_cdp: bool,
+) {
     if pre_rpc_ver == post_rpc_ver {
         return;
     }
@@ -211,6 +216,19 @@ pub(super) fn carry_forward_cdp_rpc_ver(app: &App, pre_rpc_ver: u64, post_rpc_ve
     {
         ts.rpc_ver = post_rpc_ver;
         st.tabs_sync_stamp.set(Some(ts));
+    }
+    if pure_cdp {
+        if let Some((ver, summary)) = st.session_summary.get()
+            && ver == pre_rpc_ver
+        {
+            st.session_summary.set(Some((post_rpc_ver, summary)));
+        }
+        if let Some((mut hs, wake)) = st.holds_quiet_cache.get()
+            && hs.rpc_ver == pre_rpc_ver
+        {
+            hs.rpc_ver = post_rpc_ver;
+            st.holds_quiet_cache.set(Some((hs, wake)));
+        }
     }
 }
 

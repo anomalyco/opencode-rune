@@ -616,7 +616,7 @@ impl App {
             let cdp_waiters = (flags & browser_pane::BrowserHost::POLL_CDP_RESPONSES) != 0
                 && (!b.devtools.is_empty()
                     || !matches!(b.overlay.state, super::comment::Overlay::Idle)
-                    || !self.kernel.slots.untracked(&crate::plugin_host::native::embeds::EMBEDS).entries.is_empty());
+                    || !self.kernel.slots.untracked(&crate::plugin_host::native::embeds::EMBEDS).pending_cdp.is_empty());
             (flags & browser_pane::BrowserHost::POLL_UI_CHANGED) != 0 || cdp_waiters
         } else {
             false
