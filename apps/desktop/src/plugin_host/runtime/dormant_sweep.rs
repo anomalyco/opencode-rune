@@ -1,8 +1,8 @@
 //! Periodic active-window dormancy sweep and busy/visibility guards for bundled plugins.
 //!
 //! Runs both from `App::on_rest` ([`sleep_unused`], sleeping all non-busy bundled plugins on Home)
-//! and once per [`ACTIVE_SWEEP_SECS`] inside `lifecycle::poll` ([`poll_active_sleep`], putting up
-//! to [`MAX_SLEEP_PER_SWEEP`] unused, non-busy, cold bundled plugin VMs to sleep after
+//! and once per [`ACTIVE_SWEEP_SECS`] inside `lifecycle::poll` ([`poll_active_sleep`], putting at
+//! most [`MAX_SLEEP_PER_SWEEP`] unused, non-busy, cold bundled plugin VM to sleep after
 //! [`COLD_AFTER_SECS`], with zero idle wake timers so `App::on_rest` remains undisturbed).
 
 use std::cell::{Cell, RefCell};
@@ -17,11 +17,11 @@ use crate::App;
 use crate::plugin_host::{Life, LifeEvent, Overlay, Tier, drive};
 
 /// Active-window dormancy check cadence (seconds). Piggybacks on existing polls with zero idle wakes.
-const ACTIVE_SWEEP_SECS: f64 = 30.0;
+const ACTIVE_SWEEP_SECS: f64 = 20.0;
 /// Grace window (seconds) a running bundled plugin stays completely unused before sleeping.
 const COLD_AFTER_SECS: f64 = 45.0;
-/// Maximum cold idle window-half VMs put to sleep per active sweep.
-const MAX_SLEEP_PER_SWEEP: usize = 3;
+/// Maximum cold idle window-half VMs put to sleep per active sweep (keeps teardown jitter bounded).
+const MAX_SLEEP_PER_SWEEP: usize = 1;
 /// Re-waking within this window after active sleep doubles that plugin's cooldown to prevent ping-pong.
 const PING_PONG_SECS: f64 = 15.0;
 /// Upper bound (seconds) on active-sleep backoff cooldown.
@@ -321,8 +321,8 @@ pub fn sleep_unused(app: &mut App) {
 }
 
 /// Runs at the end of `lifecycle::poll` (after server event delivery and `requests::carry_out`):
-/// at most once per [`ACTIVE_SWEEP_SECS`] with zero idle wakes, puts up to [`MAX_SLEEP_PER_SWEEP`]
-/// unused, non-busy, cold (`>= COLD_AFTER_SECS`) bundled plugin window half VMs back to sleep.
+/// at most once per [`ACTIVE_SWEEP_SECS`] with zero idle wakes, puts at most [`MAX_SLEEP_PER_SWEEP`]
+/// unused, non-busy, cold (`>= COLD_AFTER_SECS`) bundled plugin window half VM back to sleep.
 pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
     if tx.input_waiting() || crate::launch::trace::held().is_some() {
         return false;

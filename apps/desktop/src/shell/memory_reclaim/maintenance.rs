@@ -37,9 +37,9 @@
 //! 5. **`review.prune_cache` + `review.trim_maintenance`** — Guard: runs after
 //!    `collect_all_kept(s, &keys, true)` and checks `has_prunable_cache` / `has_prunable_maintenance`
 //!    untracked first so clean windows avoid bumping `REVIEW`. Reclaims stale `cache` snapshots,
-//!    `vcs_cache` entries, orphaned `waiting` keys, cold `full_texts`, and excess inactive
-//!    `SessionReview` diff caches down to `2` (panel open) or `1` (panel closed) while never
-//!    disturbing the active session or an open Review panel.
+//!    `vcs_cache` entries, orphaned `waiting` keys, cold `full_texts`, and excess heavy diff data
+//!    on inactive sessions (preserving lightweight navigation state for still-open tabs, and
+//!    unconditionally pinning the active session's `full_texts` and cached snapshots).
 //! 6. **`plugin_host` closed message-menu `reads`** (`CachePruneMode::QuietMaintenance`) — drops
 //!    `slot:session.message.menu:` entries from `reads` when more than 256 menu entries exist and
 //!    `!s.popup.is_open()`, preserving `failed` (suppresses failing renderers until reload) and
@@ -56,9 +56,10 @@
 //!    popovers, flyouts, pill menus, active Settings page, and visible window-edge slots).
 //! 9. **`plugin_host::runtime::precompile::evict_unused_ready`** — drops unused `State::Ready`
 //!    precompiled bytecode bundles (retaining only `Wait::Next` on maintenance; all on `FullRest`).
-//! 10. **Windows `optimize_windows_heaps`** (`#[cfg(target_os = "windows")]`) — calls lock-free
-//!     `HeapSetInformation(NULL, HeapOptimizeResources, ...)` (without `HeapCompact`) on quiet
-//!     active sweeps (~90 s cadence) and at the end of `SweepMode::Maintenance` when `!input_waiting`.
+//! 10. **Windows `optimize_windows_heaps_bg`** (`#[cfg(windows)]`) — schedules
+//!     `HeapSetInformation(NULL, HeapOptimizeResources, ...)` (without `HeapCompact`) off the UI
+//!     thread under one process-wide cooldown (~90 s cadence across both active and maintenance
+//!     sweeps) when `!input_waiting`.
 //!
 //! Intentionally kept strictly `full_rest`-only:
 //! - Active-server `composer_ext.attach.store.rest()` encoded-byte eviction (`is_initial`):
@@ -200,13 +201,31 @@ pub(super) fn prune_review(
         Route::Session { id, .. } => Some(id.clone()),
         _ => None,
     };
+    let active_dir = active_session.as_deref().and_then(|sid| {
+        Tracked::untracked(&s.sessions)
+            .iter()
+            .find(|sess| sess.id == sid && !sess.directory.is_empty())
+            .map(|sess| sess.directory.clone())
+            .or_else(|| {
+                Tracked::untracked(&s.tabs)
+                    .iter()
+                    .find(|t| !t.is_draft() && t.id == sid && !t.directory.is_empty())
+                    .map(|t| t.directory.clone())
+            })
+    });
     let review_shown = s.review_shown();
     let trim_inactive = matches!(mode, SweepMode::Maintenance | SweepMode::FullRest);
     let shown_refs: HashSet<&str> = kept_ids.iter().map(String::as_str).collect();
     if !force
         && !s.kernel.slots.try_untracked(&crate::review::REVIEW).is_some_and(|r| {
             r.has_prunable_cache(&shown_refs, keep_dirs)
-                || (trim_inactive && r.has_prunable_maintenance(active_session.as_deref(), review_shown))
+                || (trim_inactive
+                    && r.has_prunable_maintenance(
+                        &shown_refs,
+                        active_session.as_deref(),
+                        active_dir.as_deref(),
+                        review_shown,
+                    ))
         })
     {
         return;
@@ -217,7 +236,7 @@ pub(super) fn prune_review(
     }
     review.prune_cache(&shown_refs, keep_dirs);
     if trim_inactive {
-        review.trim_maintenance(active_session.as_deref(), review_shown);
+        review.trim_maintenance(&shown_refs, active_session.as_deref(), active_dir.as_deref(), review_shown);
     }
 }
 
@@ -330,7 +349,7 @@ pub(super) fn run_tail_hooks(
                 &|id| kept_ids.contains(id),
             );
             let _ = crate::plugin_host::PluginHostFeature::step_active_gc(s, input_waiting);
-            #[cfg(target_os = "windows")]
+            #[cfg(windows)]
             win_optimize::on_sweep(true, input_waiting);
         }
         SweepMode::Active => {
@@ -341,7 +360,7 @@ pub(super) fn run_tail_hooks(
                 false,
             );
             let _ = crate::plugin_host::PluginHostFeature::step_active_gc(s, input_waiting);
-            #[cfg(target_os = "windows")]
+            #[cfg(windows)]
             win_optimize::on_sweep(false, input_waiting);
         }
     }
@@ -371,14 +390,15 @@ fn run_quiet_cleanups(s: &mut App) {
     let _ = crate::plugin_host::PluginHostFeature::trim_images_maintenance(s);
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 pub(super) fn on_windows_full_rest() {
     win_optimize::on_full_rest();
 }
 
-/// Process-wide (UI-thread) explicit state machine pacing quiet-active Windows
-/// `HeapOptimizeResources` calls (without `HeapCompact`) across all open windows.
-#[cfg(target_os = "windows")]
+/// Process-wide (UI-thread) explicit state machine pacing off-UI Windows `HeapOptimizeResources`
+/// passes (without `HeapCompact`) under one shared cooldown across all open windows and both
+/// active and maintenance sweeps.
+#[cfg(windows)]
 mod win_optimize {
     use std::cell::Cell;
     use std::time::Duration;
@@ -387,8 +407,8 @@ mod win_optimize {
 
     /// Initial delay after the first active 30 s sweep (55 s -> fires cleanly on the ~90 s sweep).
     const FIRST_DELAY: Duration = Duration::from_secs(55);
-    /// Steady interval between active `HeapOptimizeResources` passes (85 s -> every ~90 s sweep).
-    const ACTIVE_INTERVAL: Duration = Duration::from_secs(85);
+    /// Shared cooldown between active and maintenance `HeapOptimizeResources` passes (85 s).
+    const COOLDOWN: Duration = Duration::from_secs(85);
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum State {
@@ -405,39 +425,59 @@ mod win_optimize {
         FullRest,
     }
 
-    fn step(state: &mut State, event: Event) -> bool {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OptimizeEffect {
+        None,
+        Optimize,
+    }
+
+    fn step(state: &mut State, event: Event) -> OptimizeEffect {
         match (*state, event) {
             (_, Event::FullRest) => {
                 *state = State::Idle;
-                false
-            }
-            (_, Event::Maintenance { input_waiting: true, .. }) => {
-                *state = State::Deferred;
-                false
-            }
-            (_, Event::Maintenance { now, input_waiting: false }) => {
-                *state = State::Armed { due: now + ACTIVE_INTERVAL };
-                true
+                OptimizeEffect::None
             }
             (State::Idle, Event::ActiveSweep { now, .. }) => {
                 *state = State::Armed { due: now + FIRST_DELAY };
-                false
+                OptimizeEffect::None
             }
-            (State::Armed { due }, Event::ActiveSweep { now, input_waiting }) if now >= due => {
+            (State::Idle, Event::Maintenance { input_waiting: true, .. }) => {
+                *state = State::Deferred;
+                OptimizeEffect::None
+            }
+            (State::Idle, Event::Maintenance { now, input_waiting: false }) => {
+                *state = State::Armed { due: now + COOLDOWN };
+                OptimizeEffect::Optimize
+            }
+            (
+                State::Armed { due },
+                Event::ActiveSweep { now, input_waiting }
+                | Event::Maintenance { now, input_waiting },
+            ) if now >= due => {
                 if input_waiting {
                     *state = State::Deferred;
-                    false
+                    OptimizeEffect::None
                 } else {
-                    *state = State::Armed { due: now + ACTIVE_INTERVAL };
-                    true
+                    *state = State::Armed { due: now + COOLDOWN };
+                    OptimizeEffect::Optimize
                 }
             }
-            (State::Armed { .. }, Event::ActiveSweep { .. }) => false,
-            (State::Deferred, Event::ActiveSweep { now, input_waiting: false }) => {
-                *state = State::Armed { due: now + ACTIVE_INTERVAL };
-                true
+            (State::Armed { .. }, Event::ActiveSweep { .. } | Event::Maintenance { .. }) => {
+                OptimizeEffect::None
             }
-            (State::Deferred, Event::ActiveSweep { input_waiting: true, .. }) => false,
+            (
+                State::Deferred,
+                Event::ActiveSweep { now, input_waiting: false }
+                | Event::Maintenance { now, input_waiting: false },
+            ) => {
+                *state = State::Armed { due: now + COOLDOWN };
+                OptimizeEffect::Optimize
+            }
+            (
+                State::Deferred,
+                Event::ActiveSweep { input_waiting: true, .. }
+                | Event::Maintenance { input_waiting: true, .. },
+            ) => OptimizeEffect::None,
         }
     }
 
@@ -452,14 +492,14 @@ mod win_optimize {
         } else {
             Event::ActiveSweep { now, input_waiting }
         };
-        let run = GATE.with(|c| {
+        let effect = GATE.with(|c| {
             let mut s = c.get();
-            let run = step(&mut s, ev);
+            let effect = step(&mut s, ev);
             c.set(s);
-            run
+            effect
         });
-        if run {
-            crate::optimize_windows_heaps();
+        if effect == OptimizeEffect::Optimize {
+            crate::optimize_windows_heaps_bg();
         }
     }
 

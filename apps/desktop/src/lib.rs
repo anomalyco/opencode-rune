@@ -81,17 +81,22 @@ pub(crate) fn purge_free_pages_soft() {
 }
 
 /// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): Windows
-/// decommits freed `SegmentHeap` / NT-heap LFH & VS caches on quiet active sweeps via
-/// [`optimize_windows_heaps`] (without `HeapCompact`) and runs full compaction strictly on
+/// decommits freed `SegmentHeap` / NT-heap LFH & VS caches off the UI thread on quiet active sweeps
+/// via `optimize_windows_heaps_bg` (without `HeapCompact`) and runs full compaction strictly on
 /// all-windows-idle `on_rest`.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn purge_free_pages_soft() {}
 
+#[cfg(windows)]
+static WIN_HEAP_OPT_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Trims front-end LFH/VS allocation caches and decommits already-freed pages across eligible
 /// Windows process heaps via `HeapSetInformation(NULL, HeapOptimizeResources, ...)` without
-/// calling `HeapCompact` (which takes the process heap lock). Safe on quiet active sweeps when
-/// `!input_waiting`, never paging out live allocations.
-#[cfg(target_os = "windows")]
+/// calling `HeapCompact`, never paging out live allocations. Synchronous; called directly only
+/// inside `purge_free_pages` on all-windows-idle `App::on_rest` and off-UI via
+/// `optimize_windows_heaps_bg`.
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn optimize_windows_heaps() {
     // SAFETY: a null handle with `HeapOptimizeResources` is the documented form to trim front-end
@@ -115,8 +120,35 @@ pub(crate) fn optimize_windows_heaps() {
     }
 }
 
+/// Schedules `optimize_windows_heaps` on a background task worker so active UI frames never block
+/// on internal Windows heap locks. Overlapping requests are skipped while a pass is in flight.
+#[cfg(windows)]
+pub(crate) fn optimize_windows_heaps_bg() {
+    use std::sync::atomic::Ordering;
+    if WIN_HEAP_OPT_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WIN_HEAP_OPT_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    if rune::task::spawn("win-heap-opt", move || {
+        let _guard = Guard;
+        optimize_windows_heaps();
+    })
+    .is_err()
+    {
+        WIN_HEAP_OPT_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 /// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
-/// Windows, [`optimize_windows_heaps`] trims front-end allocation caches on eligible process heaps
+/// Windows, `optimize_windows_heaps` trims front-end allocation caches on eligible process heaps
 /// before `HeapCompact(GetProcessHeap(), 0)` compacts the process heap (coalescing any subsegments
 /// just flushed back to the backend across Rust allocations plus UI Automation, COM, and the D3D
 /// runtime). Omitted on macOS where `libmalloc` / `xzone_malloc` auto-scavenges 16 KiB magazines

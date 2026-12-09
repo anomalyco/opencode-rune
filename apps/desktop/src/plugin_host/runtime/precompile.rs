@@ -48,42 +48,36 @@ mod imp {
     }
 
     /// Estimates retained heap bytes for a precompiled `Compiled` bundle (decoded bytecode,
-    /// retained source strings, JSON assets, and module slot metadata).
-    fn estimate_compiled_bytes(origin: &Origin, entry: &str, compiled: &Compiled) -> usize {
-        let entry_norm = entry.replace('\\', "/");
-        let entry_norm = entry_norm.trim_start_matches("./").trim_start_matches('/');
+    /// retained disk source/JSON strings, and module slot metadata). Uses `compiled.entry()` so
+    /// `DEFAULT_ENTRIES` fallback resolution matches the actually decoded module, and omits
+    /// `&'static` embedded JSON assets that do not live on the heap.
+    fn estimate_compiled_bytes(origin: &Origin, compiled: &Compiled) -> usize {
+        let resolved_entry = compiled.entry();
         match origin {
-            Origin::Embedded { files, psbc, .. } => {
+            Origin::Embedded { psbc, .. } => {
                 let psbc_bytes: usize = psbc
                     .iter()
-                    .filter(|(p, _)| *p == entry_norm)
+                    .filter(|(p, _)| *p == resolved_entry)
                     .map(|(_, b)| b.len().saturating_mul(2))
                     .sum();
-                let json_bytes: usize = files
-                    .iter()
-                    .filter(|(p, _)| p.ends_with(".json"))
-                    .map(|(p, body)| p.len().saturating_add(body.len()))
-                    .sum();
                 let slots = psbc.len().max(compiled.compiled_module_count()).saturating_mul(128);
-                psbc_bytes.saturating_add(json_bytes).saturating_add(slots)
+                psbc_bytes.saturating_add(slots)
             }
             Origin::Dir { files, .. } => {
                 let mut total = 0usize;
                 for (path, body) in files.iter() {
-                    let mult = if path.ends_with(".js")
-                        || path.ends_with(".ts")
-                        || path.ends_with(".mjs")
-                        || path.ends_with(".cjs")
-                    {
+                    let mult = if opencode_plugin_runtime::sources::is_script(path) {
                         3
                     } else if path.ends_with(".json") {
                         1
                     } else {
                         0
                     };
-                    total = total
-                        .saturating_add(path.len())
-                        .saturating_add(body.len().saturating_mul(mult));
+                    if mult > 0 {
+                        total = total
+                            .saturating_add(path.len())
+                            .saturating_add(body.len().saturating_mul(mult));
+                    }
                 }
                 total.saturating_add(files.len().saturating_mul(128))
             }
@@ -245,7 +239,7 @@ mod imp {
             let compiled = if embedded { sources.compile_lazy() } else { sources.compile() }
                 .ok()
                 .map(|bundle| {
-                    let bytes = estimate_compiled_bytes(&origin, &entry, &bundle);
+                    let bytes = estimate_compiled_bytes(&origin, &bundle);
                     (bundle, bytes)
                 });
             if let Some(f) = guard.0.take() {
@@ -336,10 +330,11 @@ pub(super) fn evict_loaded(app: &App) -> usize {
 }
 
 /// Drops unused `State::Ready` compiled bundles during `SweepMode::Maintenance` (retaining only
-/// dormant plugins actively queued as `Wait::Next`) or `SweepMode::FullRest` (evicting all ready
-/// bytecode so resting windows retain zero speculative precompile buffers).
+/// dormant plugins actively queued as `Wait::Next` in `asleep` or `asked`) or `SweepMode::FullRest`
+/// (evicting all ready bytecode so resting windows retain zero speculative precompile buffers).
 pub(crate) fn evict_unused_ready(app: &App, full_rest: bool) -> usize {
     let plugins = rune::Tracked::untracked(&app.plugins);
+    let asked = (!full_rest).then(|| plugins.dormant.asked.try_borrow().ok()).flatten();
     plugins.dormant.precompile.evict_ready(|id| {
         if full_rest {
             return false;
@@ -348,11 +343,18 @@ pub(crate) fn evict_unused_ready(app: &App, full_rest: bool) -> usize {
             .find(id)
             .map(|i| &plugins.list[i])
             .is_some_and(|p| matches!(p.life, crate::plugin_host::Life::Dormant));
-        dormant
-            && plugins
-                .dormant
-                .asleep
-                .get(id)
-                .is_some_and(|a| a.wait == opencode_plugin_runtime::dormant::Wait::Next)
+        if !dormant {
+            return false;
+        }
+        let wait_next = plugins
+            .dormant
+            .asleep
+            .get(id)
+            .is_some_and(|a| a.wait == opencode_plugin_runtime::dormant::Wait::Next);
+        let asked_next = asked.as_ref().is_some_and(|q| {
+            q.iter()
+                .any(|(aid, wait)| aid == id && *wait == opencode_plugin_runtime::dormant::Wait::Next)
+        });
+        wait_next || asked_next
     })
 }

@@ -551,6 +551,7 @@ pub struct ReviewPane {
     pub(crate) diff_fetch: Latest<FetchedDiffs>,
     pub(crate) vcs_fetch: Latest<(String, String, Option<FetchedVcs>)>,
     pub(crate) file_fetch: Latest<(String, String, Option<String>)>,
+    pub(crate) file_fetch_session: Option<String>,
     pub(crate) asked: Option<(String, ChangeMode, u64)>,
     /// Desktop's `waiting` (`packages/gui-plugins/src/review/machine.ts:22-28, 50, 92`): sessions
     /// whose changes were wanted before the server listed them, so their folder isn't known.
@@ -582,6 +583,7 @@ impl Default for ReviewPane {
             diff_fetch: Latest::default(),
             vcs_fetch: Latest::default(),
             file_fetch: Latest::default(),
+            file_fetch_session: None,
             asked: None,
             waiting: HashSet::new(),
             vcs_asked: None,
