@@ -37,6 +37,7 @@ pub(super) struct ReconcileStamp {
     default_dir_ver: u64,
     browser_remote_ver: u64,
     live_browser_tabs: (u64, u32),
+    outbound_results_ver: u64,
     connected_bases_ver: u64,
     server_runtime_ver: u64,
     parked_stamp: u64,
@@ -105,13 +106,7 @@ fn live_browser_tabs_stamp(app: &App) -> (u64, u32) {
     use std::hash::{Hash, Hasher};
     let (mut xor, mut count) = (0u64, 0u32);
     for (sid, ids) in &browser.session_tabs {
-        let has_live = ids.iter().copied().any(|id| {
-            browser
-                .host
-                .tab(id)
-                .is_some_and(|t| !matches!(t.context, browser_pane::ContextKind::Private))
-        });
-        if has_live {
+        if super::comes_back::has_live_non_private_tab(browser, ids) {
             let mut h = std::hash::DefaultHasher::new();
             sid.hash(&mut h);
             xor ^= h.finish();
@@ -146,6 +141,7 @@ pub(super) fn reconcile_stamp(app: &App, st: &BrowserRpcState) -> ReconcileStamp
         default_dir_ver: Tracked::version(&app.default_dir),
         browser_remote_ver: if any_remote { Tracked::version(&app.workspace_panes.browser) } else { 0 },
         live_browser_tabs: live_browser_tabs_stamp(app),
+        outbound_results_ver: super::session::outbound_results_version(),
         connected_bases_ver: connected_bases_version(),
         server_runtime_ver: crate::servers::runtime::version(),
         parked_stamp: app.checkout.parked_browser_rpc_stamp(),

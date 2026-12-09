@@ -615,7 +615,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             session_running_on(app, srv, sid)
         }
     });
-    if sessions.values().filter(|a| !a.captures.is_empty()).count() < had_capture_owners {
+    if had_capture_owners > 0 && sessions.values().filter(|a| !a.captures.is_empty()).count() < had_capture_owners {
         step4_mutated_state = true;
         released_pin = true;
     }
