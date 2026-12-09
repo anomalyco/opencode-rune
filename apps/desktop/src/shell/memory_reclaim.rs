@@ -764,6 +764,9 @@ fn sweep_current_server(
         s.composer_ext.attach.store.rest_pixels();
     } else if full_rest || (mode == SweepMode::Maintenance && !is_initial) {
         s.composer_ext.attach.store.rest();
+    } else if mode == SweepMode::Maintenance {
+        let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
+        s.composer_ext.attach.store.trim_pixels_maintenance(pinned);
     } else {
         s.composer_ext.attach.store.trim_active();
     }
