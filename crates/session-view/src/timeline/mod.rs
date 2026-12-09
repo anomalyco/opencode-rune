@@ -117,19 +117,19 @@ pub enum RowContent {
     /// which keys its fades, so a steer delivered mid-run keeps them and a new run lands at once.
     /// `detail.tail`: the clearance Working keeps above the activity pill, held inside this row so
     /// it glides with the run instead of snapping the room under the timeline.
-    TurnTail { reply: Option<usize>, anchor: usize, detail: Box<TurnTailDetail> },
+    TurnTail { reply: Option<u32>, anchor: u32, detail: Box<TurnTailDetail> },
     /// A finished turn's settled footer (`tail::settled_tail`), under the same `tail-{turn}` key.
     /// `sources`: it leads with the Sources chip, read once here so its spacing (`rhythm`) and
     /// what it draws agree.
-    TurnFooter { reply: Option<usize>, anchor: usize, interrupted: bool, sources: bool },
+    TurnFooter { reply: Option<u32>, anchor: u32, interrupted: bool, sources: bool },
     /// A prompt's images, and a group's tool-result images (by tool call ids in `start..end`):
     /// built, and so fetched and decoded, only when the row mounts.
     UserImages { id: String, pt: f32 },
-    ToolImages { start: usize, end: usize, tools: Box<[String]> },
+    ToolImages { start: u32, end: u32, tools: Box<[String]> },
     /// Changed files: the run that ended at message `detail.idle` (its idle marker), from prompt
     /// `from`, which changed `detail.files`.
     /// `detail.pt`: the room over Changed files (`pt-4`, less what the reply's footer leaves under it).
-    TurnDiff { from: String, detail: Box<TurnDiffDetail> },
+    TurnDiff { from: Box<str>, detail: Box<TurnDiffDetail> },
 }
 
 /// Direct block kind on [`TurnRow`] so virtual rows reconstruct their steps from `loc` /
@@ -157,8 +157,8 @@ pub enum TurnRowKind {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<RowContent>() <= 40);
-    assert!(std::mem::size_of::<RowSpec>() <= 72);
+    assert!(std::mem::size_of::<RowContent>() <= 32);
+    assert!(std::mem::size_of::<RowSpec>() <= 64);
     assert!(std::mem::size_of::<TurnRow>() <= 64);
 };
 /// A turn's messages as its entries, one for each: its steps, the notices that fold with its
@@ -270,7 +270,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         let (marks, keys) = (marks.clone(), specs.clone());
         stack = stack.on_visible_rows(move |_: &mut S, shown| {
             marks.set_at_top(shown.start == 0);
-            marks.shown((shown.start.min(keys.len())..shown.end.min(keys.len())).filter_map(|i| keys.get(i).map(|r| r.key.as_str())));
+            marks.shown(
+                (shown.start.min(keys.len())..shown.end.min(keys.len()))
+                    .filter_map(|i| keys.get(i).filter(|r| !matches!(r.content, RowContent::Gap { .. })).map(|r| r.key.as_str())),
+            );
             false
         });
     }
@@ -278,8 +281,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
     let scroll_key = format!("scroll-{id}");
     // Eager construction is the benchmark and regression-test reference.
     if eager && let Some(t) = t {
-        stack = stack.virtualize(80.0)
-            .children((0..specs.len()).filter_map(|i| specs.get(i)).map(|r| marks.row(&r.key, r.build(s, p, t, &specs, e.word_fade, latest_copy).key(r.key.clone()))));
+        stack = stack.virtualize(80.0).children((0..specs.len()).filter_map(|i| specs.get(i)).map(|r| {
+            let el = r.build(s, p, t, &specs, e.word_fade, latest_copy).key(r.key.clone());
+            if matches!(r.content, RowContent::Gap { .. }) { el } else { marks.row(&r.key, el) }
+        }));
     } else if t.is_some() {
         let layout_info = row_height::layout(s, p, &scroll_key);
         let layout = layout_info.hash;
@@ -322,6 +327,11 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 crate::style::set_sticky_top(sticky);
                 crate::knobs::sync_tables(s.knobs());
                 let Some(r) = specs.get(i) else { return col() };
+                if matches!(r.content, RowContent::Gap { .. }) {
+                    return s
+                        .with_transcript(&id, |t| r.build_with(s, &p, t, &specs, e.word_fade, latest_copy, None))
+                        .unwrap_or_else(el);
+                }
                 // A row that leaves the mounted range takes its focused control with it: the
                 // viewport takes focus then, without scrolling, so the scroll keys keep working
                 // (official `session/timeline/virtualizer.tsx`, opencode#65921), not a control
@@ -474,9 +484,8 @@ pub fn row_message<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> Option<
     let r = rows.iter().find(|r| r.key == key)?;
     match &r.content {
         RowContent::User { message, .. } | RowContent::Error { message, .. } | RowContent::TurnText { message, .. } => Some(*message),
-        RowContent::Compaction { message, .. } | RowContent::Notice { message, .. } => Some(*message as usize),
-        RowContent::TurnTail { anchor, .. } | RowContent::TurnFooter { anchor, .. } => Some(*anchor),
-        RowContent::Turn { start, .. } | RowContent::ToolImages { start, .. } => Some(*start),
+        RowContent::Compaction { message: i, .. } | RowContent::Notice { message: i, .. } | RowContent::TurnTail { anchor: i, .. } | RowContent::TurnFooter { anchor: i, .. } | RowContent::ToolImages { start: i, .. } => Some(*i as usize),
+        RowContent::Turn { start, .. } => Some(*start),
         RowContent::TurnDiff { detail, .. } => Some(detail.idle as usize),
         RowContent::UserImages { id, .. } => t.messages.iter().position(|m| m.id() == id),
         RowContent::Gap { .. } | RowContent::Pending { .. } | RowContent::PendingFooter | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
@@ -594,7 +603,7 @@ pub fn turn_rows(session: &str, out: &mut Vec<RowSpec>, steps: &[Entry], start: 
                 let tools = attachments::group_tool_image_ids(&steps);
                 if let Some(first) = tools.first() {
                     let key = format!("ti-{first}");
-                    let content = RowContent::ToolImages { start, end, tools: tools.into_boxed_slice() };
+                    let content = RowContent::ToolImages { start: start as u32, end: end as u32, tools: tools.into_boxed_slice() };
                     out.push(RowSpec { key, content, streaming: false });
                 }
             }

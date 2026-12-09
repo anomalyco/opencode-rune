@@ -150,8 +150,8 @@ impl Projection {
         for (k, &seam) in self.starts.iter().enumerate().skip(1).filter(|&(_, &s)| s > 0 && s < self.len) {
             let tail = if matches!(self.base(seam).map(|r| &r.content), Some(super::RowContent::Gap { .. })) { 2 } else { 1 };
             let end_idx = (seam + tail).min(self.len);
-            if seam >= 2
-                && self.spans[k - 1].len() >= 2
+            if seam >= 3
+                && self.spans[k - 1].len() >= 3
                 && self.spans[k].len() >= tail + 2
                 && let Some(prev) = prev
                 && let Ok(pk) = prev.starts.binary_search(&seam)
@@ -165,7 +165,7 @@ impl Projection {
                 out.extend_from_slice(&prev.seams[i0..i0 + 1 + (end_idx - seam)]);
                 continue;
             }
-            let (from, to) = (seam.saturating_sub(2), (seam + 4).min(self.len));
+            let (from, to) = (seam.saturating_sub(3), (seam + 4).min(self.len));
             let mut window: Vec<RowSpec> = (from..to).filter_map(|i| self.base(i).cloned()).collect();
             let at = seam - 1 - from..end_idx - from;
             dividers::stack_at(t, &mut window, at.clone());
@@ -493,18 +493,16 @@ pub(super) fn shifted(r: &RowSpec, by: usize) -> RowSpec {
         User { message, .. } | Error { message, .. } | TurnText { message, .. } => *message += by,
         Compaction { message, .. } => *message = message.saturating_add(by32),
         TurnTail { reply, anchor, .. } | TurnFooter { reply, anchor, .. } => {
-            if let Some(r) = reply { *r += by; }
-            *anchor += by;
+            if let Some(r) = reply { *r = r.saturating_add(by32); }
+            *anchor = anchor.saturating_add(by32);
         }
         Notice { message, alongside, from, .. } => {
             *message = message.saturating_add(by32);
             if let Some(j) = alongside { *j = j.saturating_add(by32); }
             if let Some(j) = from { *j = j.saturating_add(by32); }
         }
-        Turn { start, end, .. } | ToolImages { start, end, .. } => {
-            *start += by;
-            *end += by;
-        }
+        Turn { start, end, .. } => { *start += by; *end += by; }
+        ToolImages { start, end, .. } => { *start = start.saturating_add(by32); *end = end.saturating_add(by32); }
         TurnDiff { detail, .. } => detail.idle = detail.idle.saturating_add(by32),
         Gap { .. } | Pending { .. } | PendingFooter | PendingNotice(..) | CompactionQueued(_) | TurnDivider(_) | UserImages { .. } => {}
     }

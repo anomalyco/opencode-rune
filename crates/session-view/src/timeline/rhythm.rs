@@ -375,20 +375,24 @@ pub(super) fn insert_gaps(t: &Transcript, has_above: bool, out: &mut Vec<RowSpec
     }
     let old = std::mem::take(out);
     out.reserve(old.len() + 4);
-    let mut after_user_images = false;
+    let mut after_user_images: Option<String> = None;
     for (idx, mut row) in old.into_iter().enumerate() {
         let can_gap = has_above || idx > 0;
         let initial = match &mut row.content {
-            RowContent::UserImages { pt, .. } => {
-                after_user_images = true;
+            RowContent::UserImages { id, pt } => {
+                after_user_images = Some(id.clone());
                 can_gap.then(|| std::mem::take(pt).round())
             }
-            RowContent::User { above, top, .. } | RowContent::Pending { above, top, .. } => {
-                let under_own_images = std::mem::replace(&mut after_user_images, false);
+            RowContent::User { message, above, top, .. } => {
+                let under_own_images = after_user_images.take().as_deref() == Some(t.messages[*message].id());
+                (can_gap && !*above && !under_own_images).then(|| std::mem::take(top).round())
+            }
+            RowContent::Pending { id, above, top, .. } => {
+                let under_own_images = after_user_images.take().as_deref() == Some(id.as_str());
                 (can_gap && !*above && !under_own_images).then(|| std::mem::take(top).round())
             }
             c => {
-                after_user_images = false;
+                after_user_images = None;
                 let needs = is_divider(t, c)
                     || matches!(c, RowContent::Compaction { piece: crate::compaction::Piece::Error, .. });
                 if needs && let RowContent::Notice { pt, .. } = c {

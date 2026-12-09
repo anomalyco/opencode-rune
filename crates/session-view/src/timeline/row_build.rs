@@ -45,7 +45,7 @@ pub(super) struct RowShell<'a> {
 impl RowSpec {
     fn gap_el<S: TimelineHost>(s: &S, height: f32, divider: Option<crate::compaction::Beside>) -> El {
         let h = (height + divider.map_or(0.0, |beside| crate::compaction::side(s, beside))).max(0.0).round();
-        rune::el().w_full().h(h).inert().a11y_hidden().fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
+        rune::el().w_full().h(h).inert().a11y_hidden().no_scroll_anchor().fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
     }
 
     fn apply_shell(&self, p: &Pal, shell: Option<RowShell<'_>>, el: El) -> El {
@@ -399,16 +399,17 @@ impl RowSpec {
                     return self.memo_pending_footer_row(s, p, &cx, shell);
                 }
                 RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
-                    let keep_copy = reply.is_some() && latest_copy == *reply;
+                    let (reply, anchor) = (reply.map(|i| i as usize), *anchor as usize);
+                    let keep_copy = reply.is_some() && latest_copy == reply;
                     let meta = reply.map(|i| parts::reply_meta_stamp(s, t, i));
                     let chip = reply.filter(|_| *sources && !*interrupted).and_then(|i| parts::sources_of(s, t, i));
                     let favicons = (chip.is_some() && k.get(&crate::knobs::SOURCES_ICONS) > 0.5)
                         .then(|| s.media_store().markdown.version());
                     let footer_ver = s.message_footer_version();
                     let footer_info = (footer_ver != 0)
-                        .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(*anchor), true))
+                        .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(anchor), true))
                         .flatten();
-                    let ids = (t.messages[*anchor].id(), reply.map(|i| t.messages[i].id()));
+                    let ids = (t.messages[anchor].id(), reply.map(|i| t.messages[i].id()));
                     let ver = (
                         cx.base,
                         ids,
@@ -418,15 +419,16 @@ impl RowSpec {
                         (favicons, footer_ver, footer_info),
                     );
                     return self.memo_row(p, shell, ver, || {
-                        self.wrap(s, settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, keep_copy))
+                        self.wrap(s, settled_tail(s, p, t, reply, anchor, *interrupted, *sources, keep_copy))
                     });
                 }
                 RowContent::TurnTail { reply, anchor, detail: tail_detail } => {
+                    let (reply, anchor) = (reply.map(|i| i as usize), *anchor as usize);
                     let (run, busy, tail) = (&tail_detail.run, &tail_detail.busy, &tail_detail.tail);
                     let session = t.session.as_str();
-                    let anchor_msg = &t.messages[*anchor];
+                    let anchor_msg = &t.messages[anchor];
                     let has_text = reply.is_some();
-                    let copy_id = t.messages[reply.unwrap_or(*anchor)].id();
+                    let copy_id = t.messages[reply.unwrap_or(anchor)].id();
                     let is_active = s.active_session_id() == Some(session);
                     let tk = format!("{session}\u{0}{run}");
                     let draining = reply.is_some_and(|i| s.line_hold().is_draining(session, t.messages[i].id()));
@@ -490,7 +492,7 @@ impl RowSpec {
                         let copied = crate::copied::is_copied_prefixed(s, "copy-", copy_id);
                         let footer_ver = s.message_footer_version();
                         let footer_info = (footer_ver != 0)
-                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(*anchor), tail_state.status().is_none()))
+                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(anchor), tail_state.status().is_none()))
                             .flatten();
                         let tail_geom = (
                             [
@@ -517,7 +519,7 @@ impl RowSpec {
                             (s.turn_tail_extra_version(session), footer_ver, footer_info),
                         );
                         return self.memo_row(p, shell, ver, || {
-                            let (el, fold) = turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade);
+                            let (el, fold) = turn_tail(s, p, t, &self.key, run, reply, anchor, *busy, *tail, fade);
                             self.wrap_tail(s, el, fold)
                         });
                     }
@@ -532,7 +534,7 @@ impl RowSpec {
                     let fold = [crate::style::sticky_top().to_bits(), crate::disclosure::fold(k).duration.to_bits(), k.get(&crate::disclosure::FOLD_FEATHER).to_bits()];
                     let ver = (
                         cx.base,
-                        (id, from.as_str(), &*diff.files, diff.pt.to_bits()),
+                        (id, &**from, &*diff.files, diff.pt.to_bits()),
                         (fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), s.session_directory(&t.session)),
                         crate::turn_diff::state_stamp(&state, open || shutting),
                     );
@@ -609,16 +611,17 @@ impl RowSpec {
                 crate::turn_diff::view(s, p, &t.session, t.messages[diff.idle as usize].id(), from, &diff.files, diff.pt)
             }
             RowContent::TurnTail { reply, anchor, detail: tail } => {
-                let (el, fold) = turn_tail(s, p, t, &self.key, &tail.run, *reply, *anchor, tail.busy, tail.tail, fade);
+                let (el, fold) = turn_tail(s, p, t, &self.key, &tail.run, reply.map(|i| i as usize), *anchor as usize, tail.busy, tail.tail, fade);
                 return self.wrap_tail(s, el, fold);
             }
             RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
-                settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, reply.is_some() && latest_copy == *reply)
+                let reply = reply.map(|i| i as usize);
+                settled_tail(s, p, t, reply, *anchor as usize, *interrupted, *sources, reply.is_some() && latest_copy == reply)
             }
             RowContent::UserImages { id, pt } => attachments::view(s, p, id).map_or_else(col, |a| col().w_full().child(a)).pt(*pt),
             RowContent::ToolImages { start, end, tools } => {
-                let (end, _) = proj.turn_bounds(*start, *end, false);
-                attachments::tool_images(s, p, &t.messages[*start..end], tools)
+                let (start, end) = (*start as usize, proj.turn_bounds(*start as usize, *end as usize, false).0);
+                attachments::tool_images(s, p, &t.messages[start..end], tools)
             }
             RowContent::TurnText { message, part, live, pt } => match &t.messages[*message] {
                 Message::Assistant(a) => match &a.parts[*part] {

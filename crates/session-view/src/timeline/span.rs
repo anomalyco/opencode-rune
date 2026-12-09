@@ -43,8 +43,8 @@ impl SpanOut {
                         }
                     }
                     RowContent::ToolImages { start, end, .. } => {
-                        if let Ok(i) = turns.binary_search_by_key(start, |m| m.start) {
-                            *end = turns[i].end;
+                        if let Ok(i) = turns.binary_search_by_key(&(*start as usize), |m| m.start) {
+                            *end = turns[i].end as u32;
                         }
                     }
                     _ => {}
@@ -526,7 +526,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                     out.push(RowSpec {
                         key: format!("td-{}", n.id),
                         content: RowContent::TurnDiff {
-                            from,
+                            from: from.into_boxed_str(),
                             detail: Box::new(super::TurnDiffDetail { idle: mi as u32, pt: 16.0, files: files.into_iter().collect() }),
                         },
                         streaming: false,
@@ -633,8 +633,8 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
             out.pending.insert(at, RowSpec {
                 key: format!("tail-{}", open.turn),
                 content: RowContent::TurnTail {
-                    reply: open.reply,
-                    anchor: last,
+                    reply: open.reply.map(|i| i as u32),
+                    anchor: last as u32,
                     detail: Box::new(super::TurnTailDetail {
                         run: run_key(messages, &open.turn).into_boxed_str(),
                         tail,
@@ -707,7 +707,7 @@ fn seal<S: TimelineHost>(s: &S, t: &Transcript, out: &mut SpanBuilder, open: &Op
     let sources = !open.aborted && open.reply.is_some_and(|i| super::parts::sources_of(s, t, i).is_some());
     out.pending.insert(at, RowSpec {
         key: format!("tail-{}", open.turn),
-        content: RowContent::TurnFooter { reply: open.reply, anchor, interrupted: open.aborted, sources },
+        content: RowContent::TurnFooter { reply: open.reply.map(|i| i as u32), anchor: anchor as u32, interrupted: open.aborted, sources },
         streaming: false,
     });
 }
