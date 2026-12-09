@@ -222,6 +222,7 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, CaptureExport
     let Some(guard) = slot.export_gate.try_begin() else {
         return Err("Export already in progress".to_owned());
     };
+    let _residency_scope = super::residency::begin_export_scope();
     process::ingest_outside_lock();
     let stem = filename_stem(*app.now_ms);
     let meta = build_meta(app, slot);
@@ -230,8 +231,13 @@ fn prepare_capture(app: &App) -> Result<(ExportResetGuard, String, CaptureExport
     if capture.frame_count() == 0 {
         return Err("No captured frames to export yet".to_owned());
     }
-    // `app.*` rows are sampled live at export time (even for frozen captures whose `rune.*` gauges stay frozen).
+    // `app.*` rows are sampled live at export time (even for frozen captures whose `rune.*` gauges
+    // stay frozen); `memory.residency` keeps logical GPU bytes strictly separate from `heapLive`.
     let capture = capture.with_memory_breakdown(breakdown::collect(app));
+    let capture = match breakdown::collect_residency(app, slot.frozen_residency, slot.state.is_frozen()) {
+        Some(res) => capture.with_residency(res),
+        None => capture,
+    };
     Ok((guard, stem, capture))
 }
 

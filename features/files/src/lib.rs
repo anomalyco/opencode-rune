@@ -60,7 +60,7 @@ pub use ops::{
     request_file_search, request_sidebar_file_search, retry_workspace_files, start_read,
     submit_files_filter, toggle_workspace_dir,
 };
-pub use poll::{key_files, poll_files, poll_reply_links};
+pub use poll::{key_files, poll_files, poll_reply_links, rest_hidden_images};
 
 pub struct SessionFiles {
     pub docs: HashMap<String, CodeDocState>,
