@@ -693,6 +693,9 @@ impl crate::App {
             }
             match result {
                 Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || self.transcripts.contains_key(&page.key.id) => { self.show_page_arc(page, tx); shown += 1; changed = true; }
+                Ok(page) if !page.history && self.page_key(&page.key.id).updated <= page.key.updated => {
+                    changed |= crate::subagents::marks::note_messages(self, &page.key.id, &page.messages);
+                }
                 Err((key, bridge::ReadOf::Newest, _, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) && error.status() == Some(404) => {
                     *self.opening = None;
                     if self.queue.starts.has(&key.id) { changed = true; } else { changed |= crate::session_state::missing(self, &key.id, tx); }

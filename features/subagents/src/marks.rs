@@ -181,9 +181,11 @@ pub fn reset(host: &mut dyn SubagentsHost) {
     }
 }
 
-/// Records `id` in [`SubagentFailures`] when a freshly merged latest transcript page shows its
-/// current turn failing or retrying, waking an open activity popover once `prefetch_session` lands.
-pub fn note_transcript(host: &mut dyn SubagentsHost, id: &str) -> bool {
+fn note_failed(
+    host: &mut dyn SubagentsHost,
+    id: &str,
+    failed: impl FnOnce(&dyn SubagentsHost, Option<&str>, Option<i64>) -> bool,
+) -> bool {
     if id.is_empty() {
         return false;
     }
@@ -197,13 +199,27 @@ pub fn note_transcript(host: &mut dyn SubagentsHost, id: &str) -> bool {
     let info = host.session_info(id);
     let revert = info.and_then(|i| i.revert.as_deref());
     let busy = info.and_then(|i| i.busy);
-    if !host.transcript(id).is_some_and(|t| transcript_failed(t, revert, busy)) {
+    if !failed(host, revert, busy) {
         return false;
     }
     let scope = scope.to_owned();
     let keep = current.at_cap(&scope).then(|| host.running_sessions().clone());
     host.subagent_failures_mut()
         .is_some_and(|f| f.insert(&scope, id, keep.as_ref()))
+}
+
+/// Records `id` in [`SubagentFailures`] when a freshly fetched newest message page shows its
+/// current turn failing or retrying, waking an open activity popover once `prefetch_session` lands.
+pub fn note_messages(host: &mut dyn SubagentsHost, id: &str, messages: &[Message]) -> bool {
+    note_failed(host, id, |_, revert, busy| messages_failed(messages, revert, busy))
+}
+
+/// Records `id` in [`SubagentFailures`] when its merged resident transcript shows its current turn
+/// failing or retrying.
+pub fn note_transcript(host: &mut dyn SubagentsHost, id: &str) -> bool {
+    note_failed(host, id, |h, revert, busy| {
+        h.transcript(id).is_some_and(|t| transcript_failed(t, revert, busy))
+    })
 }
 
 /// Row `kind`'s `16 pt` leading mark with active `p.icon` ink and an optional `6 pt` corner
@@ -258,10 +274,11 @@ fn is_subagent_failed(host: &dyn SubagentsHost, id: &str) -> bool {
     host.transcript(id).is_some_and(|t| transcript_failed(t, revert, busy))
 }
 
-/// Whether `t`'s visible current turn (messages after the last `Message::User`, up to `revert`)
-/// ends on a retrying or non-interrupted failed assistant step that did not settle before `busy`.
-pub fn transcript_failed(t: &Transcript, revert: Option<&str>, busy: Option<i64>) -> bool {
-    let visible = &t.messages[..t.visible_len(revert)];
+/// Whether `messages`' visible current turn (messages after the last `Message::User`, up to
+/// `revert`) ends on a retrying or non-interrupted failed assistant step that did not settle
+/// before `busy`.
+pub fn messages_failed(messages: &[Message], revert: Option<&str>, busy: Option<i64>) -> bool {
+    let visible = &messages[..revert.map_or(messages.len(), |b| messages.partition_point(|m| m.id() < b))];
     let last = visible
         .iter()
         .rev()
@@ -278,4 +295,10 @@ pub fn transcript_failed(t: &Transcript, revert: Option<&str>, busy: Option<i64>
             && !a.failure.as_ref().is_some_and(|f| session_view::timeline::interrupted(&f.kind));
         a.retry.is_some() || errored
     })
+}
+
+/// Whether `t`'s visible current turn (messages after the last `Message::User`, up to `revert`)
+/// ends on a retrying or non-interrupted failed assistant step that did not settle before `busy`.
+pub fn transcript_failed(t: &Transcript, revert: Option<&str>, busy: Option<i64>) -> bool {
+    messages_failed(&t.messages, revert, busy)
 }
