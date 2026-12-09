@@ -55,9 +55,9 @@ pub enum Disclosure {
     /// `status: "closed"`, touched: shut where its default shows it open.
     Shut,
     /// A fold springing shut: what it showed stays mounted under the row's clip until `until`
-    /// on the app clock, then it follows its default: shut, or open where the reader shut a
-    /// disclosure that shows open untouched.
-    Shutting { until: f64, default_open: bool },
+    /// on the app clock (preserving any staged `skip` so mid-open retargets never mount withheld
+    /// leading rows while closing), then it follows its default.
+    Shutting { until: f64, default_open: bool, skip: usize },
 }
 
 impl Disclosure {
@@ -144,7 +144,11 @@ impl Disclosures {
                 Effects::none()
             }
             Event::Fold { until, default_open } => {
-                self.0.insert(key.to_owned(), Disclosure::Shutting { until, default_open });
+                let skip = match self.0.get(key) {
+                    Some(Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. }) => *skip,
+                    _ => 0,
+                };
+                self.0.insert(key.to_owned(), Disclosure::Shutting { until, default_open, skip });
                 Effects::one(Effect::WakeAt(until))
             }
             Event::Tick { now } => {
@@ -170,7 +174,7 @@ impl Disclosures {
                     .0
                     .iter()
                     .filter_map(|(k, d)| match d {
-                        Disclosure::Shutting { until, default_open } if *until <= now + 1e-9 => Some((k.clone(), *default_open)),
+                        Disclosure::Shutting { until, default_open, .. } if *until <= now + 1e-9 => Some((k.clone(), *default_open)),
                         _ => None,
                     })
                     .collect();
@@ -226,10 +230,11 @@ impl Disclosures {
         self.get(key).is_some_and(Disclosure::is_open)
     }
 
-    /// Leading row count withheld while `key` is rising its trailing page at the pinned end.
+    /// Leading row count withheld while `key` is rising (or retargeting shut from) its trailing page.
     pub fn opening_tail_skip(&self, key: &str) -> Option<usize> {
         match self.get(key) {
             Some(Disclosure::OpeningTail { skip, .. }) => Some(skip),
+            Some(Disclosure::Shutting { skip, .. }) if skip > 0 => Some(skip),
             _ => None,
         }
     }
@@ -240,13 +245,14 @@ impl Disclosures {
         self.0.is_empty()
     }
 
-    /// Single-pass order-independent stamp of all touched disclosures (including `OpeningTail::skip`).
+    /// Single-pass order-independent stamp of all touched disclosures (including staged `skip`).
     pub(crate) fn all_stamp(&self) -> u64 {
         if self.0.is_empty() { return 0; }
         use std::hash::{DefaultHasher, Hash, Hasher};
         let sum = self.0.iter().fold(0u64, |acc, (k, d)| {
             let mut h = DefaultHasher::new();
-            (k, std::mem::discriminant(d), match d { Disclosure::OpeningTail { skip, .. } => *skip, _ => 0 }).hash(&mut h);
+            let skip = match d { Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. } => *skip, _ => 0 };
+            (k, std::mem::discriminant(d), skip).hash(&mut h);
             acc.wrapping_add(h.finish())
         });
         let mut h = DefaultHasher::new(); (self.0.len(), sum).hash(&mut h); h.finish()
@@ -477,9 +483,6 @@ pub fn springing<S: TimelineHost>(s: &S) -> bool {
 /// row's drawn rect (`recall::Marks`, written by `drawn_rect_into`), which answers in a press
 /// handler where `rune::memo::layout_with` is always `None`.
 fn travel<S: TimelineHost>(s: &S, row: &str, hint: f32) -> f32 {
-    if s.expanded().opening_tail_skip(row).is_some_and(|skip| skip > 0) {
-        return hint;
-    }
     let drawn = s.active_session_id().and_then(|id| s.ends().recall.marks(id).height(row));
     match drawn {
         // Less the 28 pt header the row keeps while shut (`turns::group`, `compaction`).
@@ -734,7 +737,7 @@ pub fn toggle_group_with<S: TimelineHost>(key: String, hint: f32) -> impl Fn(&mu
 pub fn toggle_group_rows<S: TimelineHost>(key: String, hint: f32, rows: usize) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         let open = s.expanded().contains(&key);
-        if springing(s) && !open && let Some(skip) = pinned_tail_skip(s, rows) {
+        if springing(s) && !open && let Some(skip) = pinned_tail_skip(s, rows).or_else(|| s.expanded().opening_tail_skip(&key)) {
             let until = s.clock() + open_tail_secs(s.knobs());
             let _ = s.expanded_mut().step(&key, Event::OpenTail { until, skip });
             // Land the sticky header's opaque `bg_base` fill immediately so steps rising under it

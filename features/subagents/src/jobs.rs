@@ -95,14 +95,38 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
     true
 }
 
-/// Applies the reply to `SubagentRequest::ListJobs`.
+/// Applies the reply to `SubagentRequest::ListJobs`, preserving running jobs owned by other
+/// open tabs' session trees so switching tabs never wipes and re-animates the activity capsule.
 pub(crate) fn listed(host: &mut dyn SubagentsHost, attempt: u64, reply: JobListReply) {
+    let mut initial_snapshot = false;
     let event = match reply {
-        JobListReply::Supported(jobs) => JobTrackerEvent::Listed { attempt, jobs },
+        JobListReply::Supported(mut jobs) => {
+            if let Some(t) = tracker(host)
+                && let opencode_kit::model::JobLoadPhase::Loading { attempt: active, session, .. } = t.phase()
+                && *active == attempt
+            {
+                initial_snapshot = !t.has_listed_session(session);
+                let tree = session.clone();
+                let mut seen: std::collections::HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
+                let others: Vec<JobInfo> = t
+                    .running()
+                    .filter(|j| !seen.contains(&j.id) && !ancestors(host, j.owner()).take(32).any(|a| a == tree))
+                    .cloned()
+                    .collect();
+                for other in others {
+                    seen.insert(other.id.clone());
+                    jobs.push(other);
+                }
+            }
+            JobTrackerEvent::Listed { attempt, jobs }
+        }
         JobListReply::Unsupported => JobTrackerEvent::Unsupported { attempt },
         JobListReply::Failed => JobTrackerEvent::ListFailed { attempt },
     };
     dispatch(host, event);
+    if initial_snapshot {
+        crate::shells::snap_capsule_baseline(host);
+    }
 }
 
 /// Running jobs on the active server.

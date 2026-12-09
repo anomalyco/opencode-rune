@@ -98,7 +98,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let speech_listening = crate::speech::listening(s);
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
     let shells_follow_ver = shells.follow.version();
-    let capsule_seen = shells.capsule_seen(id);
+    let capsule_seen = shells.capsule_seen(displayed.unwrap_or(id));
     let session_ver_id = crate::plugin_host::services::session_version(s, id);
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
     let shown_extras = displayed.map(|shown| {
@@ -143,11 +143,11 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         let timeline = rune::region_with("timeline-area", timeline_area_inputs, || {
             let area = match displayed {
                 Some(shown) => {
-                    let child = s.session(id).is_some_and(|i| i.parent.is_some());
+                    let child = s.session(shown).is_some_and(|i| i.parent.is_some());
                     // Pills sit outside `"timeline-fade"` so job updates and activity ticks never dirty
                     // the timeline region while `has_pills` stays the same (`ours.md` §3.2).
                     // Nor does a session whose folder is gone (`region.tsx`: `above` hides while `missing()`).
-                    let pill_list = if child || crate::location_missing::replaces_composer(s) { Vec::new() } else { pills(s, p, id) };
+                    let pill_list = if child || crate::location_missing::replaces_composer(s) { Vec::new() } else { pills(s, p, shown) };
                     let has_pills = !pill_list.is_empty();
                     let pill_lift_bits = session_view::jump::pills_lift(s, shown, has_pills).to_bits();
                     // A long transcript's projection fills in above its newest rows on the frame after its first.
@@ -287,9 +287,14 @@ fn pills(s: &App, p: &Pal, id: &str) -> Vec<El> {
     // Background activity's Hidden takes the running work's capsule away (`activity-chips.tsx`).
     let capsule = (s.settings.background_activity != crate::settings::BackgroundActivity::Off).then(|| crate::subagents::capsule(s, p, id)).flatten();
     let gap = if capsule.is_some() { crate::jump::GAP } else { 0.0 };
-    // The timeline's edge rises over their row first, so a pill fades in only once nothing is
-    // under it, and goes at once so the edge can come back down (t1129).
-    let enter = |pill: El| pill.transition(rune::Transition::asymmetric(rune::Transition::opacity(), rune::Transition::none())).enter_delay(PILL_WAIT);
+    let pill_tr = if *s.appearance_state.reduced_motion {
+        rune::Transition::none()
+    } else {
+        rune::Transition::offset(0.0, 4.0)
+            .combined(rune::Transition::opacity())
+            .springs(rune::SpringPair::new(rune::Spring::new(0.18, 0.0), rune::Spring::new(0.14, 0.0)))
+    };
+    let enter = |pill: El| pill.transition(pill_tr);
     let todo = crate::todos::pill(s, p, id).map(|t| t.ml(gap));
     let plugin_pills = crate::plugin_host::pill_views(s, p, id);
     let own_count = usize::from(capsule.is_some()) + usize::from(todo.is_some());
@@ -315,8 +320,7 @@ fn pills(s: &App, p: &Pal, id: &str) -> Vec<El> {
     out
 }
 
-/// How long the timeline's edge takes to clear the pills' row (the page's spring).
-const PILL_WAIT: f32 = 0.3;
+
 
 /// The storybook's stages (`stories.rs`): the open session's timeline and what sits under it,
 /// its header, and its composer with the subagent capsule over it.

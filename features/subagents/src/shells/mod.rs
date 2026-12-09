@@ -42,12 +42,7 @@ pub struct Shell {
 /// A background server request scheduled by the host.
 #[derive(Clone, Debug)]
 pub enum SubagentJob {
-    /// Run `request` against the live [`Server`] via [`execute_request`], then deliver the
-    /// resulting [`SubagentReply`] via [`apply_reply`].
-    ///
-    /// When `sync_if_headless` is `true` and the host is headless (startup snapshot in [`list`]),
-    /// the host executes `request` inline and applies the reply immediately so frame 1 already
-    /// sees the listed shells.
+    /// Run `request` via [`execute_request`] (inline on headless startup when `sync_if_headless`).
     Server { request: SubagentRequest, sync_if_headless: bool },
 }
 
@@ -67,19 +62,11 @@ pub enum SubagentRequest {
 #[derive(Clone, Debug)]
 pub enum StopTarget {
     Shell { id: String, directory: String },
-    /// A subagent stops with everything its tree still runs: tracked background jobs and
-    /// best-effort subagent job IDs cancelled first, background shells in its subtree removed,
-    /// then running sessions in its subtree interrupted deepest-first (`stop-tree.ts`,
-    /// `packages/app/src/session/composer/region.tsx`'s `stop`).
+    /// Cancels tracked/fallback jobs, removes subtree shells, and interrupts subtree sessions deepest-first (`stop-tree.ts`).
     Subagent {
-        /// Running sessions in the subagent's subtree to interrupt, deepest descendants first.
         sessions: Vec<String>,
-        /// Tracked running jobs in the subagent's tree (`GET /api/experimental/job`).
         jobs: Vec<String>,
-        /// Subagent session IDs not present in `jobs`, cancelled best-effort (older servers
-        /// without `/api/experimental/job` return `Unsupported`, which is non-fatal).
         fallback_jobs: Vec<String>,
-        /// Running background shells `(id, directory)` owned by sessions in the subtree.
         shells: Vec<(String, String)>,
     },
     Script { job: String },
@@ -442,7 +429,10 @@ pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply 
 pub fn apply_reply(host: &mut dyn SubagentsHost, reply: SubagentReply) {
     let now = host.now_ms();
     match reply {
-        SubagentReply::Listed { directory, shells } => replace(host.shells_mut(), &directory, shells),
+        SubagentReply::Listed { directory, shells } => {
+            replace(host.shells_mut(), &directory, shells);
+            snap_capsule_baseline(host);
+        }
         SubagentReply::PanelOutput { id, attempt, page } => {
             if host.shells().activity.shown().is_some_and(|(sh, ..)| sh.id == id) {
                 let e = match page {
@@ -472,9 +462,18 @@ pub fn apply_reply(host: &mut dyn SubagentsHost, reply: SubagentReply) {
     }
 }
 
-/// Compares the active session's live capsule counts against the previous tick for this window.
-/// Returns `true` iff the same session's visible capsule counts changed (including `0 <-> N`),
-/// letting the host opt the commit into `tx.animated()` across all SSE/poll/held-shell paths.
+/// Updates `CapsuleTrack` silently after an initial HTTP list snapshot so already-running work snaps in place.
+pub(crate) fn snap_capsule_baseline(host: &mut dyn SubagentsHost) {
+    let current_work = work(host);
+    if current_work != host.shells().work {
+        let now = host.now_ms();
+        dispatch_with_work(host, Event::WorkSynced { now }, current_work);
+    }
+    let shown = host.shown_session_id().map(str::to_owned);
+    let _ = sync_capsule(host, shown.as_deref());
+}
+
+/// Returns `true` iff the active session's visible capsule counts changed on a live tick.
 pub fn sync_capsule(host: &dyn SubagentsHost, active_session: Option<&str>) -> bool {
     let sh = host.shells();
     let now_counts = if host.background_activity_enabled() {
@@ -551,7 +550,12 @@ pub fn poll(host: &mut dyn SubagentsHost, tx: &mut Tx) -> bool {
     if host.shells().activity.is_open() && (!work.shells.is_empty() || !work.scripts.is_empty() || !work.subagents.is_empty()) {
         let second = now.div_euclid(1000);
         arm_wake(&host.shells().clock_wake, (second + 1) * 1000, now, now_clock, tx);
-        if host.activity_clock_sec() != second { host.set_activity_clock_sec(second); changed = true; }
+        if host.activity_clock_sec() != second {
+            let prev = host.activity_clock_sec();
+            host.set_activity_clock_sec(second);
+            if prev > 0 && !host.reduced_motion() { tx.animated(); }
+            changed = true;
+        }
     } else {
         host.shells().clock_wake.set(None);
     }

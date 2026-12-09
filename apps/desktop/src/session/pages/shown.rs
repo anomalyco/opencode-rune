@@ -31,6 +31,7 @@ impl State {
     /// subsequent reads start from a clean cursor-less page.
     pub(crate) fn invalidate_cursors(&mut self, id: &str) {
         let server = self.server().to_owned();
+        self.sync.forget_born_live(id);
         self.histories.forget(&server, id);
         self.gaps.remove(id);
         self.remove_bridge(id);
@@ -150,7 +151,7 @@ impl crate::App {
 
     pub fn open_page(&mut self, id: &str, tx: &mut rune::Tx) {
         if self.queue.starts.has(id) { return; }
-        if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); self.pages.cursor_recovered.remove(id); }
+        if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); self.pages.cursor_recovered.remove(id); self.pages.sync.forget_born_live(id); }
         let Some(pages) = &self.pages.pool else { return };
         let has_t = self.transcripts.contains_key(id);
         let synced = has_t && self.pages.sync.live(id) && !self.launch.cold_transcripts.contains_key(id);
@@ -225,6 +226,11 @@ impl crate::App {
         Some((id, self.transcripts.get(id).map_or(0, |t| t.messages.len())))
     }
 
+    pub(crate) fn pages_tick_history_for_story(&mut self, id: &str, now: rune::time::Instant, near_top: bool, tx: &mut rune::Tx) {
+        let ev = if near_top { super::HistoryEvent::NearTop { now } } else { super::HistoryEvent::Tick { now } };
+        self.step_history(id, ev, tx);
+    }
+
     pub fn loading_session(&self, id: &str) -> bool {
         self.opening.as_ref().is_some_and(|o| o.id == id && o.loading())
     }
@@ -234,6 +240,14 @@ impl crate::App {
         match self.opening.as_ref().filter(|o| o.id == id && !o.loading()) {
             Some(o) => match &o.from { crate::Route::Session { id: from, .. } => Some(from), _ => None },
             None => Some(id),
+        }
+    }
+
+    /// Routed session currently shown on screen (holding the previous session during a cold open).
+    pub(crate) fn shown_route_session(&self) -> Option<&str> {
+        match &*self.route {
+            crate::Route::Session { id, .. } => Some(self.displayed_session(id).unwrap_or(id.as_str())),
+            _ => None,
         }
     }
 

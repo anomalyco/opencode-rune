@@ -151,8 +151,13 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
             _ => (None, None, quiet),
         }
     };
+    let reduced = host.reduced_motion();
+    let slide = session_view::roll::SLIDE;
     let words = |t: String| text(t).font(BAR).color(p.faint).single_line();
     let mut summary = row().key("summary").grow(1.0).shrink().min_w(0.0).h_full().gap(6.0).center_y();
+    if !reduced {
+        summary = summary.animate_layout().animated_changes().motion(slide);
+    }
     let dot_w = bar_w("\u{b7}");
     let mut min_w = 0.0f32;
     let mut count = 0usize;
@@ -168,9 +173,17 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
     };
     if let Some(st) = status {
         let ms = run_ms(host, info, running);
-        summary = sep(summary, &mut count, &mut min_w).child(text(st.to_owned()).font(BAR).color(tone).single_line().key("status"));
+        let status_el = session_view::inline::InlineSwap::new(format!("bar-status-{id}"), st, BAR, tone)
+            .reduced(reduced)
+            .build();
+        summary = sep(summary, &mut count, &mut min_w).child(status_el);
         min_w += bar_w(st);
-        summary = sep(summary, &mut count, &mut min_w).child(run_time(format!("bar-time-{id}"), ms, BAR, p.faint));
+        let time_el = if reduced {
+            text(crate::elapsed(ms)).key(format!("bar-time-{id}")).font(BAR).color(p.faint).single_line()
+        } else {
+            run_time(format!("bar-time-{id}"), ms, BAR, p.faint)
+        };
+        summary = sep(summary, &mut count, &mut min_w).child(time_el);
         min_w += bar_w(&crate::elapsed(ms));
     }
     if let Some(name) = session_view::activity::events::agent_name(Some(&info.agent)) {
@@ -205,12 +218,22 @@ fn build_status_line(host: &dyn SubagentsHost, p: &Pal, id: &str, back: El) -> O
         .gap(8.0)
         .center_y()
         .fill(p.bg_base);
+    if !reduced {
+        line = line.animate_layout().animated_changes().motion(slide);
+    }
     if status.is_some() {
-        let mark = el().key("status-icon").size(16.0, 16.0).center();
-        line = line.child(match glyph {
-            Some(g) => mark.child(icon(g, 14.0).color(icon_tone)),
-            None => mark.child(activity_ring_sized(p, 16.0)),
-        });
+        let mark_tr = if reduced {
+            rune::Transition::none()
+        } else {
+            rune::Transition::opacity()
+                .springs(rune::SpringPair::new(rune::Spring::new(0.18, 0.0), rune::Spring::new(0.14, 0.0)))
+                .hold_layout()
+        };
+        let face = match glyph {
+            Some(g) => el().key("settled-glyph").size(16.0, 16.0).center().transition(mark_tr).child(icon(g, 14.0).color(icon_tone)),
+            None => el().key("running-ring").size(16.0, 16.0).center().transition(mark_tr).child(activity_ring_sized(p, 16.0)),
+        };
+        line = line.child(el().key("status-icon").size(16.0, 16.0).center().child(face));
     }
     Some(col().key("subagent-status").w_full().min_w(0.0).center().child(line.child(summary).child(back)))
 }

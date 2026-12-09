@@ -14,7 +14,7 @@ use rune::{Play, Tx};
 use crate::App;
 use crate::stories::{Trigger, replay, sid};
 
-const VARIANTS: &[(&str, usize)] = &[("List", 0), ("Script", 1)];
+const VARIANTS: &[(&str, usize)] = &[("List", 0), ("Script", 1), ("Tab switch jobs", 2)];
 
 pub const KEYS: &[Trigger] = &[
     replay(open),
@@ -60,16 +60,15 @@ fn child(k: usize) -> String {
     format!("ses_story_rows_{k:02}")
 }
 
-fn toggle_script(s: &mut App, _: &mut Play<App>) {
-    let mut tx = Tx::default();
+fn toggle_script(s: &mut App, tx: &mut Play<App>) {
     if s.kernel.slots.get(&crate::subagents::SHELLS).activity.shown_script().is_some() {
-        crate::subagents::shells::dispatch(s, opencode_feature_subagents::activity::Event::Back);
+        opencode_feature_subagents::shells_view::back_pressed(s, tx);
         return;
     }
     let parent = sid(s);
     if let Some(sc) = crate::subagents::jobs::scripts(s, &parent).into_iter().find(|sc| sc.id == SCRIPT_ID) {
         crate::subagents::shells::set_open(s, true);
-        opencode_feature_subagents::shells_view::open_script(s, sc, &mut tx);
+        opencode_feature_subagents::shells_view::open_script(s, sc, tx);
     }
 }
 
@@ -138,10 +137,62 @@ fn open(s: &mut App, play: &mut Play<App>) {
         });
     }
     crate::subagents::shells::set_open(s, false);
-    crate::subagents::shells::set_open(s, true);
-    if *s.fixture_run.variant == 1 {
-        toggle_script(s, play);
+    if *s.fixture_run.variant == 2 {
+        setup_tab_switch_jobs(s, &parent, play);
+        return;
     }
+    crate::subagents::shells::set_open(s, true);
+    if *s.fixture_run.variant == 1
+        && let Some(sc) = crate::subagents::jobs::scripts(s, &parent).into_iter().find(|sc| sc.id == SCRIPT_ID)
+    {
+        let mut instant = Tx::default();
+        opencode_feature_subagents::shells_view::open_script(s, sc, &mut instant);
+    }
+}
+
+fn setup_tab_switch_jobs(s: &mut App, tab1: &str, tx: &mut Play<App>) {
+    use opencode_feature_subagents::shells::{JobListReply, SubagentReply, apply_reply};
+    use opencode_kit::model::{JobTrackerEvent, parse_job};
+    crate::scenes::side_tabs(s);
+    let tab2 = crate::stories::fixture_ids::THIRD.to_owned();
+    let t1 = tab1.to_owned();
+    let now = *s.now_ms;
+    let Some(job1) = parse_job(&serde_json::json!({
+        "id": SCRIPT_ID,
+        "kind": "codemode",
+        "status": "running",
+        "sessionID": t1,
+        "time": { "started": now - 655_000 },
+    })) else { return };
+    let dispatch_open = |s: &mut App, session: &str| -> Option<u64> {
+        let scope = opencode_feature_subagents::SubagentsHost::server_scope(s).to_owned();
+        let effs = s.kernel.slots.get_mut(&crate::subagents::SHELLS).jobs.entry(scope).or_default().step(JobTrackerEvent::Opened { session: session.to_owned() });
+        effs.first().map(|opencode_kit::model::JobTrackerEffect::List { attempt, .. }| *attempt)
+    };
+    let (t1_a, t2_a, t1_b) = (t1.clone(), tab2.clone(), t1.clone());
+    tx.after(0.25, move |s, tx| {
+        s.open(&t2_a, tx);
+        if let Some(att) = dispatch_open(s, &t2_a) {
+            tx.after(0.02, move |s, _| apply_reply(s, SubagentReply::Jobs { attempt: att, result: JobListReply::Supported(Vec::new()) }));
+        }
+    });
+    tx.after(0.75, move |s, tx| {
+        s.open(&t1_a, tx);
+        let j = job1.clone();
+        if let Some(att) = dispatch_open(s, &t1_a) {
+            tx.after(0.02, move |s, _| apply_reply(s, SubagentReply::Jobs { attempt: att, result: JobListReply::Supported(vec![j]) }));
+        }
+    });
+    let t2_b = tab2;
+    tx.after(1.30, move |s, tx| {
+        s.open(&t2_b, tx);
+        if let Some(att) = dispatch_open(s, &t2_b) {
+            tx.after(0.02, move |s, _| apply_reply(s, SubagentReply::Jobs { attempt: att, result: JobListReply::Supported(Vec::new()) }));
+        }
+    });
+    tx.after(1.75, move |s, tx| {
+        s.open(&t1_b, tx);
+    });
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [

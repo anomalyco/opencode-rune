@@ -17,7 +17,7 @@ use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
 use super::{DockHost, Variant, button, face_transition, morph};
-use crate::palette::{Elevate as _, Pal};
+use crate::palette::Pal;
 
 /// `permission-header-title`: 13 px Inter optical 530/440 on the base line height.
 const TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
@@ -114,7 +114,7 @@ pub const PERMISSION_FOCUS: &str = "permission-card";
 /// Pending permissions eligible for the active page, in FIFO arrival order. A subagent's page
 /// shows its own and its descendants'.
 fn queue<S: DockHost>(s: &S) -> Vec<Pending> {
-    let Some(id) = s.active_session_id() else {
+    let Some(id) = s.dock_session_id() else {
         return Vec::new();
     };
     let pending = s.dock_pending(id);
@@ -136,7 +136,7 @@ fn queue<S: DockHost>(s: &S) -> Vec<Pending> {
 /// Reconciles the pinned permission request with the active session's FIFO queue. Only writes to
 /// `Dock` when the state actually changes so idle frames never dirty the tracked dock slot.
 pub fn sync<S: DockHost>(s: &mut S) -> bool {
-    let Some(session) = s.active_session_id() else {
+    let Some(session) = s.dock_session_id() else {
         if matches!(s.dock().permission, QueueState::Empty) {
             return false;
         }
@@ -189,7 +189,7 @@ pub fn sync<S: DockHost>(s: &mut S) -> bool {
 /// question stands in the composer's place or no permission waits. Keeps the pinned request until
 /// it leaves the queue, then advances to the oldest remaining request in FIFO order.
 fn active<S: DockHost>(s: &S) -> Option<(Pending, usize)> {
-    let id = s.active_session_id()?;
+    let id = s.dock_session_id()?;
     if super::question::id(s).is_some() {
         return None;
     }
@@ -217,7 +217,7 @@ pub fn asked<S: DockHost>(s: &S) -> Option<Pending> {
 /// Display label identifying the subagent session that raised a permission request when it
 /// differs from the currently viewed session.
 pub fn origin<S: DockHost>(s: &S, request_session: &str) -> Option<String> {
-    let active = s.active_session_id()?;
+    let active = s.dock_session_id()?;
     if request_session.is_empty() || request_session == active {
         return None;
     }
@@ -270,14 +270,15 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .filter(|w| !w.trim().is_empty())
         .collect::<Vec<_>>()
         .join(". ");
-    let fade = || face_transition(s.knobs());
+    let reduced = s.reduced_motion();
+    let fade = || if reduced { rune::Transition::none() } else { face_transition(s.knobs()) };
     let mut header = row()
         .key("permission-header")
         .w_full()
         .gap(8.0)
         .center_y()
         .child(el().key("permission-icon").size(ICON_W, 20.0).center().child(icon(&ic::WARNING, 16.0).color(p.warning)))
-        .child(text(opencode_i18n::t!("notification.permission.title")).key("permission-title").font(TITLE).color(p.text).shrink())
+        .child(text(opencode_i18n::t!("notification.permission.title")).key("permission-title").font(TITLE).color(p.text))
         .children(origin.map(|who| {
             row()
                 .key("permission-origin")
@@ -347,10 +348,9 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .children(can_save.then(|| answer("perm-always", opencode_i18n::t!("ui.permission.allowAlways"), Variant::Neutral, "always")))
                 .child(answer("perm-once", opencode_i18n::t!("ui.permission.allowOnce"), Variant::Submit, "once")),
         );
-    // Its own card (`dock-prompt[data-kind="permission"]`): mask the tray edge behind the card
-    // with an opaque `bg-base` 0.5 pt ring underneath `--v2-elevation-raised` (`composer/mod.rs:473`),
-    // keeping `raised[2]` translucent so dark's lit top edge (`raised[3]`, `alpha-light-6`) composites
-    // cleanly at the top border (`theme.css:220-224`).
+    // Hosted inside `"composer-card"` (or `request_dock`'s card on child sessions) so the outer
+    // raised surface, border ring, and soft clip persist uninterrupted across prompt <-> permission
+    // morphs with zero Frame-0 background drop and zero double-border on close.
     // Out of the Tab order; its buttons follow it.
     let card = col()
         .key(PERMISSION_FOCUS)
@@ -360,10 +360,6 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .focusable(true)
         .tab_index(-1)
         .w_full()
-        .radius(crate::composer::RADIUS)
-        .fill(crate::composer::composer_fill(p))
-        .box_shadow(Pal::ring_out(p.bg_base))
-        .elevate(p.raised)
         .transition(fade())
         .child(body)
         .child(footer);

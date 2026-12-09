@@ -15,7 +15,15 @@ use crate::stories::{Trigger, emit, replay, sid};
 
 /// How many agents the story starts, three first. Under Working, one agent runs in a turn that
 /// is still working, so Working sits under its card.
-pub const VARIANTS: &[(&str, usize)] = &[("3 agents", 1), ("1 agent", 0), ("6 agents", 2), ("Under Working", 3), ("Reports", 4)];
+pub const VARIANTS: &[(&str, usize)] = &[
+    ("3 agents", 1),
+    ("1 agent", 0),
+    ("6 agents", 2),
+    ("Under Working", 3),
+    ("Reports", 4),
+    ("Up & down · tiles", 5),
+    ("Child watch & return", 6),
+];
 const COUNTS: [usize; 5] = [1, 3, 6, 1, 3];
 
 pub const KEYS: &[Trigger] = &[
@@ -64,6 +72,14 @@ fn started(s: &App) -> Vec<String> {
 /// fails, so one of each shows from 5.4 s until the rest finish at 9 s.
 fn open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
+    if *s.fixture_run.variant == 5 {
+        open_up_down_tiles(s, tx);
+        return;
+    }
+    if *s.fixture_run.variant == 6 {
+        open_child_watch_return(s, tx);
+        return;
+    }
     let n = COUNTS[s.fixture_run.variant.min(4)];
     let working = s.fixture_run.variant == 3;
     if working {
@@ -257,6 +273,145 @@ fn report(s: &mut App, k: usize, outcome: Outcome) {
     if let Some(t) = s.transcripts.get_mut(&parent) {
         t.messages.push(Message::Notice(notice));
     }
+}
+
+/// Compact 120 fps lifecycle sweep (`0 -> 1 -> 2 -> 3 -> 2 -> 1 -> 0` subagents) with
+/// `Timeline icon tiles` on, exercising capsule mount/roll/plural-swap/exit and tile
+/// `Running -> Done / Failed` indicator + rolling elapsed-time lock.
+fn open_up_down_tiles(s: &mut App, tx: &mut Play<App>) {
+    s.settings.timeline_tiles = Some(true);
+    tx.after(0.15, |s, tx| spawn(s, tx));
+    tx.after(0.50, |s, tx| spawn(s, tx));
+    tx.after(0.85, |s, tx| spawn(s, tx));
+    tx.after(1.10, |s, tx| advance(s, tx));
+    tx.after(1.70, |s, tx| finish_oldest(s, tx));
+    tx.after(2.20, |s, tx| fail_newest(s, tx));
+    tx.after(2.70, |s, tx| finish_oldest(s, tx));
+}
+
+/// Parent -> running child drill-in -> live child completion (`TurnTail` + `SubagentBar`) ->
+/// `Main session` (`Esc`) return to parent.
+fn open_child_watch_return(s: &mut App, tx: &mut Play<App>) {
+    s.settings.timeline_tiles = Some(true);
+    let parent = sid(s);
+    let cid = child(0);
+    let (agent, title) = ("explore", "Find every caller of reconnect()");
+    let began = *s.now_ms - 8_200;
+    let from = s.session(&parent).cloned().unwrap_or_default();
+    let model = Some(opencode_kit::model::intern_model(opencode_kit::model::ModelRef {
+        provider: "anthropic".into(),
+        id: "claude-opus-5-5".into(),
+        variant: "high".into(),
+    }));
+    s.sessions.push(SessionInfo {
+        id: cid.as_str().into(),
+        parent: Some(Box::from(parent.as_str())),
+        project: from.project,
+        directory: from.directory,
+        title: title.into(),
+        agent: opencode_kit::model::intern_agent_opt(agent),
+        model: model.clone(),
+        created: began,
+        updated: *s.now_ms,
+        busy: opencode_kit::model::OptTimestamp::some(began),
+        ..Default::default()
+    });
+    if let Some(a) = last_answer(s, &parent) {
+        a.parts.push(Part::tool(
+            "call_story_agent_00",
+            "subagent",
+            ToolStatus::Completed,
+            Vec::new(),
+            opencode_kit::model::ToolPayload::new(
+                "subagent",
+                json!({ "agent": agent, "description": title, "background": true }),
+                json!({ "sessionID": cid, "status": "running" }),
+            ),
+        ));
+    }
+    s.transcripts.insert(
+        cid.clone(),
+        Transcript::new(
+            cid.clone(),
+            vec![
+                Message::User { id: "msg_child_u0".into(), text: title.into() },
+                Message::Assistant(Assistant {
+                    id: "msg_child_a0".into(),
+                    created: began + 200,
+                    completed: None.into(),
+                    model,
+                    parts: vec![
+                        Part::tool(
+                            "call_child_0",
+                            "grep",
+                            ToolStatus::Completed,
+                            Vec::new(),
+                            opencode_kit::model::ToolPayload::new(
+                                "grep",
+                                json!({ "pattern": "reconnect(" }),
+                                json!({ "matches": 7 }),
+                            ),
+                        ),
+                        Part::tool(
+                            "call_child_1",
+                            "read",
+                            ToolStatus::Completed,
+                            Vec::new(),
+                            opencode_kit::model::ToolPayload::new(
+                                "read",
+                                json!({ "filePath": "src/net/stream.ts" }),
+                                json!({}),
+                            ),
+                        ),
+                    ]
+                    .into(),
+                    ..Default::default()
+                }),
+            ],
+        ),
+    );
+    s.running.insert(cid.clone());
+    let parent_open = parent.clone();
+    let cid_open = cid.clone();
+    tx.after(0.30, move |s, tx| {
+        tx.instant();
+        s.open_child(&parent_open, &cid_open, title, agent, tx);
+    });
+    let cid_step = cid.clone();
+    tx.after(0.90, move |s, tx| {
+        emit(
+            s,
+            "session.tool.called",
+            json!({ "sessionID": cid_step, "id": "call_child_2", "name": "read", "input": { "filePath": "src/app/session/live.ts" } }),
+            tx,
+        );
+    });
+    let parent_done = parent;
+    tx.after(1.55, move |s, tx| {
+        if let Some(t) = s.transcripts.get_mut(&cid)
+            && let Some(Message::Assistant(a)) = t.messages.last_mut()
+        {
+            a.parts.push(Part::Text { text: "Found 7 callers of `reconnect()`; two bypass jittered backoff.".into() });
+            a.completed = Some(*s.now_ms).into();
+        }
+        emit(s, "session.execution.succeeded", json!({ "sessionID": cid }), tx);
+        let finished = Finished {
+            agent: Some(agent.into()),
+            subagent: true,
+            outcome: Outcome::Completed,
+            data: Some(title.into()),
+            required: false,
+            shell: None,
+            child: Some(cid.clone()),
+        };
+        if let Some(pt) = s.transcripts.get_mut(&parent_done) {
+            pt.messages.push(Message::Notice(Notice { id: "msg_story_report_00".into(), kind: NoticeKind::Finished(finished) }));
+        }
+    });
+    tx.after(2.40, |s, tx| {
+        tx.instant();
+        s.open_parent(tx);
+    });
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [

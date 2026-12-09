@@ -622,42 +622,43 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
         format!("{scope}-composer")
     };
     let face = s.composer_face(p);
+    let min_h = if docked && s.composer_shell_mode() { 44.0 } else { 88.0 };
+    let held = s.composer_held_height();
     // Track pointer hover explicitly rather than `.hover_group()` so prompt keyboard focus does
     // not reveal the default effort button (`editor.css:87`).
-    // A landmark F6 lands on (the prompt, or the request standing in its place).
     let box_el = col()
         .key(key)
-        // Unnamed, as official's `<form>`: a name would cost the view an allocation each run,
-        // and the prompt inside names it as F6 lands.
         .role("form")
         .w_full()
         .max_w(crate::style::dock_w())
-        .min_h(if docked && s.composer_shell_mode() { 44.0 } else { 88.0 })
-        // `rounded-xl` (`editor.tsx:254`): the app's `--radius-xl` is 0.625rem (`theme.css:50`).
-        .corners([RADIUS; 4])
-        // Never call window-wide `tx.instant()` here: when a multi-line composer shrinks on
-        // submit out from under a still pointer, `on_hover_change(false)` would wipe scroll
-        // `Slack` and snap the in-flight `SLIDE` launch; `effort-slot` already sets `INSTANT`.
+        .min_h(min_h)
         .on_hover_change(|s: &mut S, inside, _: &mut Tx| {
             s.composer_set_hovered(inside);
         });
-    // A face with surfaces of its own keeps its shadows: no card under it and no clip over it.
-    // Otherwise `--v2-elevation-raised` (`editor.tsx:248-251`): two drops, a 0.5 pt ring and
-    // dark's lit top edge.
-    let box_el = if face.is_some() && s.composer_face_bare() {
-        box_el
-    } else {
-        let underlay = if s.composer_border_underlay() { box_el.box_shadow(Pal::ring_out(p.bg_base)) } else { box_el };
-        underlay.fill(composer_fill(p)).elevate(p.raised).clip_soft(0.0)
-    };
-    let held = s.composer_held_height();
     let box_el = match held {
         Some(h) => box_el.h(h),
         None => box_el,
     };
-    match face {
-        Some(face) => box_el.children(face),
-        None => box_el
+    // Bare multi-surface docks (question body + tucked footer tray) render directly inside `box_el`
+    // while `"composer-card"` exits WITH its own fill/ring/elevation transition intact; prompt and
+    // permission share `"composer-card"` continuously.
+    if s.composer_face_bare()
+        && let Some(face) = face
+    {
+        return box_el.children(face);
+    }
+    let face_tr = if s.reduced_motion() { Transition::none() } else { s.composer_face_transition() };
+    let card_base = col().key("composer-card").w_full().min_h(min_h).corners([RADIUS; 4]);
+    let card_base = if held.is_some() { card_base.grow(1.0) } else { card_base };
+    let underlay = if s.composer_border_underlay() { card_base.box_shadow(Pal::ring_out(p.bg_base)) } else { card_base };
+    let card = underlay
+        .fill(composer_fill(p))
+        .elevate(p.raised)
+        .clip_soft(0.0)
+        .transition(face_tr);
+    let card = match face {
+        Some(face) => card.children(face),
+        None => card
             // Clicking empty space on the composer card (padding, gutter, toolbar spacer) puts
             // pointer focus in the prompt without a keyboard ring (`field-focus.tsx` `pointer()`),
             // instead of blurring it so typing enters via `type_to_compose` as a stray keyboard focus.
@@ -678,7 +679,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             .child(
                 col()
                     .key("editor")
-                    .transition(s.composer_face_transition())
+                    .transition(face_tr)
                     .w_full()
                     .shrink()
                     .grow(if held.is_some() { 1.0 } else { 0.0 })
@@ -778,7 +779,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             .children((!docked || !s.composer_shell_mode()).then(||
                 row()
                     .key("toolbar")
-                    .transition(s.composer_face_transition())
+                    .transition(face_tr)
                     // `editor.tsx:424-462`: 44 tall, 8 in, the pickers 2 apart.
                     .h(44.0)
                     .px(8.0)
@@ -790,5 +791,6 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                     .children(submit.map(|b| el().key("submit-slot").size(28.0, 28.0).child(b)))
             ))
             .children(s.composer_below_toolbar(p)),
-    }
+    };
+    box_el.child(card)
 }

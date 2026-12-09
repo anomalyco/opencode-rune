@@ -15,7 +15,7 @@ use rune_theme_opencode::icons as ic;
 
 use super::{DockHost, Variant, button, face_transition, morph};
 use crate::focus::FocusExt;
-use crate::palette::{Elevate as _, Pal, kit};
+use crate::palette::{Pal, kit};
 
 const NAME: TextStyle = TextStyle::new(12.0, 560.0).mono().lh(16.0);
 const REASON: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
@@ -106,7 +106,7 @@ impl State {
 /// The background subagent `env-secret` form waiting on the open session, if any.
 /// Primary-session secret requests render inline inside the timeline (`crate::tools::secret`).
 pub fn asking<S: DockHost>(s: &S) -> Option<PendingSecretForm> {
-    let active = s.active_session_id()?;
+    let active = s.dock_session_id()?;
     if s.dock_parent(active).is_some() {
         return None;
     }
@@ -399,16 +399,12 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         );
     }
 
-    let fade = face_transition(s.knobs());
+    let fade = if s.reduced_motion() { rune::Transition::none() } else { face_transition(s.knobs()) };
     let card = col()
         .key(format!("secret-dock-{}", req.form_id))
         .role("region")
         .label(req.name.clone())
         .w_full()
-        .radius(crate::composer::RADIUS)
-        .fill(crate::composer::composer_fill(p))
-        .box_shadow(Pal::ring_out(p.bg_base))
-        .elevate(p.raised)
         .transition(fade)
         .child(body);
     Some(vec![card])

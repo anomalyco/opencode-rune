@@ -25,6 +25,7 @@ const GROUP_VARIANTS: &[(&str, usize)] = &[
     ("Settled (40 tools)", 0),
     ("In progress (50 actions)", 1),
     ("Interactive (50 in progress)", 2),
+    ("Priority car prepend", 3),
 ];
 
 /// Ends session `session` with a prompt, a turn that used [`TOOLS`] tools, and its answer.
@@ -86,6 +87,33 @@ fn push_live_step(s: &mut App, session: &str) {
     a.parts = parts.into();
 }
 
+fn add_prepend_group(s: &mut App, session: &str) {
+    let Some(t) = s.transcripts.get_mut(session) else { return };
+    let parts: Vec<Part> = (0..6)
+        .map(|k| {
+            let input = serde_json::json!({ "filePath": format!("crates/session-view/src/file_{k}.rs") });
+            Part::tool(format!("call_prep_r{k}"), "read", ToolStatus::Completed, vec![], ToolPayload::new("read", input, serde_json::Value::Null))
+        })
+        .collect();
+    t.messages.push(Message::User { id: "msg_zzprep0".into(), text: "Inspect the timeline label cars and verify priority order.".into() });
+    t.messages.push(Message::Assistant(Assistant {
+        id: "msg_zzprep1".into(),
+        completed: Some(1).into(),
+        parts: vec![Part::Text { text: "I'll take a look at the project.".into() }].into(),
+        ..Default::default()
+    }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzprep2".into(), completed: None.into(), parts: parts.into(), ..Default::default() }));
+    s.running.insert(session.to_owned());
+}
+
+fn append_prepend_tool(s: &mut App, session: &str, call_id: &str, name: &str, input: serde_json::Value) {
+    let Some(t) = s.transcripts.get_mut(session) else { return };
+    let Some(Message::Assistant(a)) = t.messages.last_mut() else { return };
+    let mut parts = a.parts.to_vec();
+    parts.push(Part::tool(call_id, name, ToolStatus::Completed, vec![], ToolPayload::new(name, input, serde_json::Value::Null)));
+    a.parts = parts.into();
+}
+
 fn add_next_step(s: &mut App) {
     let id = sid(s);
     push_live_step(s, &id);
@@ -104,6 +132,22 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(3.9, |s, tx| flip(s, tx));
         }
         2 => add_live_long_group(s, &id),
+        3 => {
+            add_prepend_group(s, &id);
+            let (id1, id2, id3) = (id.clone(), id.clone(), id.clone());
+            tx.after(0.35, move |s, tx| {
+                tx.animated();
+                append_prepend_tool(s, &id1, "call_prep_run", "shell", serde_json::json!({ "command": "cargo check --workspace" }));
+            });
+            tx.after(1.00, move |s, tx| {
+                tx.animated();
+                append_prepend_tool(s, &id2, "call_prep_edit", "edit", serde_json::json!({ "filePath": "crates/session-view/src/turns/labels.rs" }));
+            });
+            tx.after(1.65, move |s, tx| {
+                tx.animated();
+                append_prepend_tool(s, &id3, "call_prep_grep", "grep", serde_json::json!({ "pattern": "activity_words" }));
+            });
+        }
         _ => {
             add_long_group(s, &id);
             tx.after(0.6, |s, tx| flip(s, tx));

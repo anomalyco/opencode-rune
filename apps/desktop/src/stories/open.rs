@@ -14,6 +14,7 @@ pub(crate) static OPEN_DEMO: opencode_kernel::Slot<Option<Demo>> = opencode_kern
 
 pub struct Demo {
     page: Arc<Page>,
+    extra: Vec<Arc<Page>>,
     send: Sender<PageResult>,
     png: Vec<u8>,
     at: usize,
@@ -26,7 +27,12 @@ pub const PATHS: [&str; 4] = ["Session opening/Cold · ready at 100 ms", "Sessio
 /// Each story's triggers: R sets it up and clicks 0.75 s in, O clicks now.
 pub const KEYS: [&[Trigger]; 4] = [&[replay(open_at::<0>), CLICK], &[replay(open_at::<1>), CLICK], &[replay(open_at::<2>), CLICK], &[replay(open_at::<3>), CLICK]];
 /// How the click opens the session: waiting for its content, or the old route switch at once.
-pub const VARIANTS: &[(&str, usize)] = &[("Wait for the content", 0), ("Switch at once", 1)];
+pub const VARIANTS: &[(&str, usize)] = &[
+    ("Wait for the content", 0),
+    ("Switch at once", 1),
+    ("SSE + paged history", 2),
+    ("Cold subagent hold", 3),
+];
 const CLICK: Trigger = Trigger { key: 'o', label: "Open now", run: click };
 
 pub fn setup(s: &mut App, at: usize) {
@@ -57,25 +63,129 @@ pub fn setup(s: &mut App, at: usize) {
         info.parent = (at == 3).then(|| "ses_open_previous".into());
     }
     s.composer.focused = false;
-    *s.kernel.slots.get_mut(&OPEN_DEMO) = Some(Demo { page, send, png, at, before: false });
+    let mut extra = Vec::new();
+    let variant = *s.fixture_run.variant;
+    if at == 3 && matches!(variant, 2 | 3) {
+        let (pages, send2) = Pages::fixture(None);
+        s.pages.set(pages);
+        s.running.insert(TARGET.into());
+        let stub = |idx: usize, prompt: bool| opencode_kit::model::MessageStub {
+            id: format!("msg_sub_{idx:03}"),
+            kind: if prompt { opencode_kit::model::MessageStubKind::Prompt } else { opencode_kit::model::MessageStubKind::Assistant },
+            created: 1_000 + idx as i64,
+        };
+        let mut all = vec![
+            Message::User {
+                id: "msg_sub_000".into(),
+                text: "You are a subagent started by a Code Mode script.\n- Measure the compiler modules in parallel and report back.".into(),
+            },
+            Message::Assistant(model::Assistant {
+                id: "msg_sub_001".into(),
+                completed: Some(1_001).into(),
+                parts: vec![model::Part::Text { text: "I'll start by measuring the directories in parallel.".into() }].into(),
+                ..Default::default()
+            }),
+        ];
+        for idx in 2..=86usize {
+            let status = if idx == 86 { model::ToolStatus::Running } else { model::ToolStatus::Completed };
+            let pl = model::ToolPayload::new("shell", json!({ "command": format!("wc -l src/mod_{idx:02}.rs") }), json!({}));
+            all.push(Message::Assistant(model::Assistant {
+                id: format!("msg_sub_{idx:03}").into(),
+                completed: (idx < 86).then_some(1_000 + idx as i64).into(),
+                parts: vec![model::Part::tool(format!("call_sub_{idx:03}"), "shell", status, vec![], pl)].into(),
+                ..Default::default()
+            }));
+        }
+        if variant == 2 {
+            s.transcripts.insert(TARGET.into(), Transcript::new(TARGET.into(), all.clone()));
+            s.apply_event("session.created", &json!({ "sessionID": TARGET, "parentID": "ses_open_previous", "title": "Subsystem Scout 3" }));
+        } else {
+            s.transcripts.remove(TARGET);
+        }
+        let newest = Arc::new(Page {
+            epoch: 0,
+            explicit_open: true,
+            key: Key { id: TARGET.into(), updated: 0 },
+            messages: all[75..].to_vec(),
+            cursor: Some("cur_75".into()),
+            stubs: (75..=86).map(|i| stub(i, false)).collect(),
+            asked: 12,
+            history: false,
+            read_of: crate::session_pages::ReadOf::Newest,
+            images: vec![],
+            bytes: 0,
+            read: Default::default(),
+        });
+        let fill = Arc::new(Page {
+            epoch: 0,
+            explicit_open: true,
+            key: Key { id: TARGET.into(), updated: 0 },
+            messages: all[7..75].to_vec(),
+            cursor: Some("cur_07".into()),
+            stubs: (7..75).map(|i| stub(i, false)).collect(),
+            asked: 68,
+            history: true,
+            read_of: crate::session_pages::ReadOf::Before("cur_75".into()),
+            images: vec![],
+            bytes: 0,
+            read: Default::default(),
+        });
+        let rest = Arc::new(Page {
+            epoch: 0,
+            explicit_open: true,
+            key: Key { id: TARGET.into(), updated: 0 },
+            messages: all[..7].to_vec(),
+            cursor: None,
+            stubs: (0..7).map(|i| stub(i, i == 0)).collect(),
+            asked: 20,
+            history: true,
+            read_of: crate::session_pages::ReadOf::Before("cur_07".into()),
+            images: vec![],
+            bytes: 0,
+            read: Default::default(),
+        });
+        extra = vec![fill, rest];
+        *s.kernel.slots.get_mut(&OPEN_DEMO) = Some(Demo { page: newest, extra, send: send2, png, at, before: false });
+        return;
+    }
+    *s.kernel.slots.get_mut(&OPEN_DEMO) = Some(Demo { page, extra, send, png, at, before: false });
 }
 
-/// A Session opening story's setup: the click lands 0.75 s in.
+/// A Session opening story's setup: the click lands 0.75 s in (0.25 s for subagent paged variants).
 fn open_at<const AT: usize>(s: &mut App, tx: &mut Play<App>) { open(s, AT, tx) }
 
 fn open(s: &mut App, at: usize, tx: &mut Play<App>) {
     setup(s, at);
+    let variant = *s.fixture_run.variant;
     if let Some(d) = s.kernel.slots.get_mut(&OPEN_DEMO).as_mut() {
-        d.before = s.fixture_run.variant == 1;
+        d.before = variant == 1;
     }
-    tx.after(0.75, click);
+    tx.after(if at == 3 && matches!(variant, 2 | 3) { 0.25 } else { 0.75 }, click);
 }
 
 fn click(s: &mut App, tx: &mut Play<App>) {
     tx.clear();
     let Some(d) = s.kernel.slots.get(&OPEN_DEMO).as_ref() else { return };
-    let (at, before) = (d.at, d.before);
+    let (at, before, has_extra) = (d.at, d.before, !d.extra.is_empty());
     if before { s.open_now(TARGET, tx); s.open_page(TARGET, tx); } else { s.open(TARGET, tx); }
+    if has_extra {
+        tx.after(0.03, deliver);
+        tx.after(0.11, |s, tx| {
+            let future = rune::time::Instant::now() + std::time::Duration::from_millis(60);
+            s.pages_tick_history_for_story(TARGET, future, false, tx);
+            if let Some(d) = s.kernel.slots.get(&OPEN_DEMO).as_ref() && let Some(p) = d.extra.first() {
+                d.send.send((0, Ok(p.clone()))).ok();
+            }
+        });
+        tx.after(0.18, |s, tx| {
+            let now = rune::time::Instant::now();
+            s.pages_tick_history_for_story(TARGET, now, true, tx);
+            if let Some(d) = s.kernel.slots.get(&OPEN_DEMO).as_ref() && let Some(p) = d.extra.get(1) {
+                d.send.send((0, Ok(p.clone()))).ok();
+            }
+        });
+        return;
+    }
     if !matches!(at, 1 | 3) {
         tx.after(if at == 2 { 0.25 } else { 0.05 }, deliver);
         tx.after(if at == 2 { 0.4 } else { 0.1 }, pixels);

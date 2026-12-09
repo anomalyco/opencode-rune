@@ -120,35 +120,48 @@ fn micro_grid(p: &Pal, stagger: usize, reduced_motion: bool) -> El {
     g
 }
 
-fn badge_wrap(p: &Pal, top: f32, cx: f32, size: f32, radius: f32, inner: El) -> El {
+fn pip_fade(reduced: bool) -> rune::Transition {
+    if reduced {
+        rune::Transition::none()
+    } else {
+        rune::Transition::opacity().springs(rune::SpringPair::new(
+            rune::Spring::new(0.18, 0.0),
+            rune::Spring::new(0.15, 0.0),
+        ))
+    }
+}
+
+fn badge_wrap(p: &Pal, key: &'static str, reduced: bool, top: f32, (cx, size, radius): (f32, f32, f32), inner: El) -> El {
     let outer = size + HALO * 2.0;
     let half = outer / 2.0;
-    el().key("pip")
+    el().key(key)
         .pin(Some(cx - half), Some(top + cx - half), None, None)
         .size(outer, outer)
         .radius(radius)
         .fill(p.bg_base)
         .center()
+        .transition(pip_fade(reduced))
         .child(inner)
 }
 
 pub(super) fn corner_badge(p: &Pal, opts: TileOpts, kind: TileKind, state: TileState, top: f32) -> Option<El> {
-    let pip_wrap = |inner: El| badge_wrap(p, top, PIP_CENTER, PIP, PIP / 2.0 + HALO, inner);
-    let dot = |c: Color| pip_wrap(el().size(PIP, PIP).radius(PIP / 2.0).fill(c));
+    let reduced = opts.reduced_motion;
+    let pip_wrap = |key, inner: El| badge_wrap(p, key, reduced, top, (PIP_CENTER, PIP, PIP / 2.0 + HALO), inner);
+    let dot = |key, c: Color| pip_wrap(key, el().size(PIP, PIP).radius(PIP / 2.0).fill(c));
     match state {
-        TileState::Waiting => Some(dot(p.warning)),
-        TileState::Failed => Some(dot(p.danger)),
+        TileState::Waiting => Some(dot("pip-wait", p.warning)),
+        TileState::Failed => Some(dot("pip-fail", p.danger)),
         TileState::Running => match opts.running {
             TileRunning::CornerSpinner => {
                 let mut arc = icon(&RUN_ARC, PIP).key("arc").absolute(0.0, 0.0).color(p.icon);
-                if !opts.reduced_motion {
+                if !reduced {
                     arc = arc.looping(LoopSpec::rotation(0.9).fps(TILE_FPS));
                 }
                 let inner = el()
                     .size(PIP, PIP)
                     .child(icon(&RUN_RING, PIP).key("ring").absolute(0.0, 0.0).color(p.icon).opacity(0.28))
                     .child(arc);
-                Some(pip_wrap(inner))
+                Some(pip_wrap("pip-run", inner))
             }
             TileRunning::SoftDot => {
                 let d = el()
@@ -157,28 +170,28 @@ pub(super) fn corner_badge(p: &Pal, opts: TileOpts, kind: TileKind, state: TileS
                     .radius(SOFT_DOT / 2.0)
                     .fill(p.icon)
                     .a11y_hidden();
-                let d = with_cycle(d, dot_cycle(opts.stagger), DOT_STILL, opts.reduced_motion);
-                Some(badge_wrap(p, top, PIP_CENTER, SOFT_DOT, SOFT_DOT / 2.0 + HALO, d))
+                let d = with_cycle(d, dot_cycle(opts.stagger), DOT_STILL, reduced);
+                Some(badge_wrap(p, "pip-run", reduced, top, (PIP_CENTER, SOFT_DOT, SOFT_DOT / 2.0 + HALO), d))
             }
             TileRunning::MicroGrid => Some(badge_wrap(
                 p,
+                "pip-run",
+                reduced,
                 top,
-                GRID_CENTER,
-                GRID_BOX,
-                2.6,
-                micro_grid(p, opts.stagger, opts.reduced_motion),
+                (GRID_CENTER, GRID_BOX, 2.6),
+                micro_grid(p, opts.stagger, reduced),
             )),
             TileRunning::SheenSweep | TileRunning::BorderBreath | TileRunning::Calm => None,
         },
         TileState::Done if opts.status == TileStatus::CheckPip && matches!(kind, TileKind::Subagent | TileKind::Script) => {
-            Some(pip_wrap(icon(&DONE_CHECK, PIP).key("done-check").color(p.icon).opacity(0.78)))
+            Some(pip_wrap("pip-done", icon(&DONE_CHECK, PIP).key("done-check").color(p.icon).opacity(0.78)))
         }
         TileState::Updated if opts.status == TileStatus::CheckPip && kind == TileKind::Subagent => {
-            Some(pip_wrap(icon(&UPDATE_RING, PIP).key("upd-ring").color(p.icon).opacity(0.78)))
+            Some(pip_wrap("pip-upd", icon(&UPDATE_RING, PIP).key("upd-ring").color(p.icon).opacity(0.78)))
         }
         TileState::Stopped if opts.status == TileStatus::CheckPip && matches!(kind, TileKind::Subagent | TileKind::Script) => {
             let sq = el().key("stop-sq").size(5.0, 5.0).radius(1.1).fill(p.icon_muted);
-            Some(badge_wrap(p, top, PIP_CENTER, 5.0, 2.2, sq))
+            Some(badge_wrap(p, "pip-stop", reduced, top, (PIP_CENTER, 5.0, 2.2), sq))
         }
         TileState::Idle | TileState::Updated | TileState::Done | TileState::Stopped => None,
     }
@@ -208,6 +221,7 @@ pub(super) fn sheen_layer(p: &Pal, opts: TileOpts) -> El {
         .unmirrored()
         .inert()
         .a11y_hidden()
+        .transition(pip_fade(false))
         .looping(spec)
         .child(el().w_full().h_full().fill(light))
 }
@@ -221,6 +235,7 @@ pub(super) fn breath_layer(p: &Pal, opts: TileOpts) -> El {
         .radius(RX)
         .border(1.0, peak)
         .inert()
-        .a11y_hidden();
+        .a11y_hidden()
+        .transition(pip_fade(opts.reduced_motion));
     with_cycle(ring, breath_cycle(opts.stagger), BREATH_STILL, opts.reduced_motion)
 }

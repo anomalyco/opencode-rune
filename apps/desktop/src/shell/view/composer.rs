@@ -23,15 +23,18 @@ pub(super) fn composer_dock_hash(
     known_session_ver: Option<(&str, u64)>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let (session_ver, is_child) = match &*s.route {
-        Route::Session { id, .. } => (
-            Some(known_session_ver.filter(|(k, _)| *k == id).map_or_else(
-                || crate::plugin_host::services::session_version(s, id),
-                |(_, v)| v,
-            )),
-            s.session(id).is_some_and(|i| i.parent.is_some()),
-        ),
-        _ => (None, false),
+    let (session_ver, shown_child) = match &*s.route {
+        Route::Session { id, .. } => {
+            let shown = s.displayed_session(id).unwrap_or(id.as_str());
+            (
+                Some(known_session_ver.filter(|(k, _)| *k == shown).map_or_else(
+                    || crate::plugin_host::services::session_version(s, shown),
+                    |(_, v)| v,
+                )),
+                Some((shown, s.session(shown).is_some_and(|i| i.parent.is_some()))),
+            )
+        }
+        _ => (None, None),
     };
     // Native desktop never uses the touch composer dock (`packages/app/src/composer/editor/editor.tsx:121-124`).
     let touch = cfg!(target_arch = "wasm32") && session_view::style::touch_controls();
@@ -47,7 +50,7 @@ pub(super) fn composer_dock_hash(
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_ver, is_child),
+        (session_ver, shown_child),
         rune::Tracked::untracked(&s.composer),
     );
     let mut h = std::hash::DefaultHasher::new();
@@ -71,11 +74,12 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         // Child/subagent sessions hide the prompt composer, queue, and free-limit panel, showing
         // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
         // (`packages/app/src/session/composer/session-composer-region.tsx:41,68-111`).
-        if let Route::Session { id, .. } = &*s.route
-            && s.session(id).is_some_and(|i| i.parent.is_some())
+        let shown_route_id = s.shown_route_session();
+        if let Some(shown_id) = shown_route_id
+            && s.session(shown_id).is_some_and(|i| i.parent.is_some())
         {
             let dock = session_view::composer::request_dock(s, p).map(|el| el.mb(8.0));
-            let status = crate::subagents::reply::status_line(s, p, id);
+            let status = crate::subagents::reply::status_line(s, p, shown_id);
             return col()
                 .key("composer-dock")
                 .w_full()
@@ -88,12 +92,9 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         // A session whose folder is gone shows its card in the composer's place, and nothing
         // over it (`region.tsx`: `above` hides while `missing()`).
         let missing = crate::location_missing::replaces_composer(s);
-        let queue = match &*s.route {
-            Route::Session { id, .. } => {
-                (!missing).then(|| col().key("queue-room").w_full().items_center().child(crate::queue::panel(s, p, id, s.busy(id))))
-            }
-            _ => None,
-        };
+        let queue = shown_route_id.and_then(|shown_id| {
+            (!missing).then(|| col().key("queue-room").w_full().items_center().child(crate::queue::panel(s, p, shown_id, s.busy(shown_id))))
+        });
         let body = if missing {
             crate::location_missing::panel(s, p)
         } else if crate::free_limit::replaces_composer(s) {
@@ -137,6 +138,9 @@ fn composer_attachment_pairs(app: &App) -> Vec<(String, String)> {
 }
 
 impl session_view::dock::DockHost for App {
+    fn dock_session_id(&self) -> Option<&str> {
+        self.shown_route_session()
+    }
     fn dock(&self) -> &session_view::dock::Dock {
         self.kernel.slots.get(&crate::question::QUESTION)
     }
@@ -190,7 +194,7 @@ impl session_view::dock::DockHost for App {
         self.kernel.slots.get(&crate::permission::PERMISSION_SENT).busy(id)
     }
     fn dock_refocus(&self) -> bool {
-        self.subagent_page().is_none()
+        self.shown_route_session().is_none_or(|id| self.session(id).is_none_or(|i| i.parent.is_none()))
     }
     fn dock_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.shortcut(ev, tx)
@@ -217,7 +221,7 @@ impl ComposerHost for App {
         &mut self.composer
     }
     fn composer_busy(&self) -> bool {
-        matches!(&*self.route, Route::Session { id, .. } if self.busy(id))
+        self.shown_route_session().is_some_and(|id| self.busy(id))
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         self.send(tx);
@@ -401,7 +405,7 @@ impl ComposerHost for App {
     /// Desktop's (`composer/model.ts:113-120`): a shell example, a follow-up while the session
     /// works or has prompts queued, else the question.
     fn composer_placeholder(&self) -> String {
-        let queued = matches!(&*self.route, Route::Session { id, .. } if self.inbox_for(id).is_some_and(|i| i.queued().next().is_some()));
+        let queued = self.shown_route_session().is_some_and(|id| self.inbox_for(id).is_some_and(|i| i.queued().next().is_some()));
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             t!("prompt.placeholder.shell", example = "git status")
         } else if self.composer_busy() || queued {

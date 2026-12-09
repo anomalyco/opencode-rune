@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use session_view::composer::{RADIUS, composer_fill, submit_surface};
 use session_view::turn_errors::{date_time, short_time};
 
-use crate::{App, Route};
+use crate::App;
 
 const STORAGE_NS: &str = "opencode.global.dat";
 const STORAGE_KEY: &str = "free-limit";
@@ -149,7 +149,9 @@ pub(crate) fn active(s: &App) -> bool {
 
 /// Whether the free limit panel stands in place of the session composer (`region.tsx:613-620`).
 pub(crate) fn replaces_composer(s: &App) -> bool {
-    matches!(*s.route, Route::Session { .. }) && !s.dock_shown() && active(s)
+    s.shown_route_session().is_some_and(|id| s.session(id).is_none_or(|i| i.parent.is_none()))
+        && !s.dock_shown()
+        && active(s)
 }
 
 /// Hydrates persisted free-limit state once storage is ready and wakes once when an active limit

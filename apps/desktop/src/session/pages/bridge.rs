@@ -74,7 +74,8 @@ impl super::State {
     /// Disjoint container/metadata heap bytes of held reconnect bridges (excluding message bodies).
     pub(crate) fn bridge_overhead_bytes(&self) -> usize {
         let bucket = size_of::<String>() + size_of::<Held>() + 1;
-        let mut total = self.bridges.capacity().saturating_mul(bucket);
+        let mut total = self.bridges.capacity().saturating_mul(bucket)
+            .saturating_add(self.sync.estimated_bytes());
         for (k, h) in &self.bridges {
             total = total
                 .saturating_add(k.capacity())

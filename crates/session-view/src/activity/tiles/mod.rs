@@ -13,7 +13,7 @@ use rune::{Color, El, TextStyle, Transition, el, icon, row};
 use rune_knobs::{Knob, Knobs};
 
 pub use icons::{ANTENNA_TWIN_O_14, BOLT_SF_F_14, PROMPT_O_14, SHIELD_CHECK_O_14, glyph_of};
-pub use meta::{RightWord, SubagentPresentation, TimeSpec, present_script, present_subagent, right_meta, time_slot};
+pub use meta::{RightWord, SubagentPresentation, TimeSpec, present_script, present_subagent, right_meta, right_meta_with, time_slot};
 
 use crate::palette::Pal;
 
@@ -73,9 +73,9 @@ pub enum SubagentStage {
 /// How the `22 pt` squircle frames its `14 pt` outline glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileFrame {
-    /// Quiet borderless whisper surface fill (`S3`, default).
+    /// Quiet borderless whisper surface fill (`S3`).
     Whisper,
-    /// Hairline `1 pt` border ring with no fill (`S1`).
+    /// Hairline `1 pt` border ring with no fill (`S1`, default).
     Border,
 }
 

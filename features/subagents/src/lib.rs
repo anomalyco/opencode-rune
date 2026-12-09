@@ -31,7 +31,7 @@ use session_view::roll::SLIDE;
 use session_view::style::{INSTANT, UI, activity_ring_sized};
 
 pub use session_view::knobs::{CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING};
-pub use session_view::subagent_card::{elapsed, run_time};
+pub use session_view::subagent_card::{elapsed, run_time, run_time_end};
 pub use shells::follow as shell_follow;
 pub use shells::tail as shell_tail;
 pub use shells::view as shells_view;
@@ -66,6 +66,11 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn shells(&self) -> &Shells;
     /// Background shells state (tracked write — callers only invoke when mutating).
     fn shells_mut(&mut self) -> &mut Shells;
+    /// Routed session currently displayed on screen (defaults to [`opencode_kernel::AppEnv::active_session_id`];
+    /// returns the held previous session while a cold open is still loading).
+    fn shown_session_id(&self) -> Option<&str> {
+        self.active_session_id()
+    }
 
     /// Metadata for session `id`, if loaded.
     fn session_info(&self, id: &str) -> Option<&SessionInfo>;
@@ -502,12 +507,17 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     for sh in &layout.shell_items {
         list = list.child(shells_view::row_of(host, p, sh, layout.time_w));
     }
-    // `MenuScroll` (`activity-chips.tsx:214`). What it holds comes in with the list, not on fades
-    // of its own.
+    let reduced = host.reduced_motion();
+    let mut vp = col().w_full().h(layout.h).scroll_edge_fade(12.0).scroll_margin(PANEL_PAD);
+    if reduced {
+        vp = vp.instant_changes();
+    } else {
+        vp = vp.animated_changes().motion(SLIDE);
+    }
     let rows = session_view::scroller::scroller(format!("activity-scroll-{id}"))
         .bar(session_view::scroller::Bar::MenuScroll)
-        .build::<H>(p, col().w_full().h(layout.h).scroll_edge_fade(12.0).scroll_margin(PANEL_PAD).instant_changes(), list);
-    Some(build_panel_frame(host.knobs(), p, id, layout.width, layout.label, rows).on_press(|_: &mut H| {}))
+        .build::<H>(p, vp, list);
+    Some(build_panel_frame(host, p, id, layout.width, layout.label, "panel-list-face", rows).on_press(|_: &mut H| {}))
 }
 
 struct PanelLayout {
@@ -598,19 +608,39 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
     r
 }
 
-fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String, rows: El) -> El {
-    col()
+pub(crate) fn build_panel_frame(
+    host: &dyn SubagentsHost,
+    p: &Pal,
+    id: &str,
+    width: f32,
+    label: impl Into<String>,
+    face_key: &str,
+    face: El,
+) -> El {
+    let (knobs, reduced) = (host.knobs(), host.reduced_motion());
+    let mut face = face.key(face_key);
+    if !reduced {
+        face = face.transition(
+            Transition::opacity()
+                .springs(SpringPair::new(rune::Spring::new(0.16, 0.0), rune::Spring::new(0.11, 0.0)))
+                .hold_layout(),
+        );
+    }
+    let mut panel = col()
         .key(format!("activity-panel-{id}"))
         .role("menu")
-        .label(label)
+        .label(label.into())
         .above(format!("activity-chip-{id}"), 8.0)
         .w(width)
         .radius(PANEL_RADIUS)
         .fill(p.layer1)
         .elevate(p.floating)
         .clip_soft(0.0)
-        .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start))
-        .child(rows)
+        .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start));
+    if !reduced {
+        panel = panel.animate_layout().animated_changes().motion(SLIDE);
+    }
+    panel.child(face)
 }
 
 /// A row coming on screen prefetches its session; one scrolling within the list asks nothing

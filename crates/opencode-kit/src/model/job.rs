@@ -260,6 +260,7 @@ pub enum JobLoadPhase {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobTracker {
     running: BTreeMap<String, JobInfo>,
+    listed_sessions: std::collections::BTreeSet<String>,
     phase: JobLoadPhase,
     issued: u64,
 }
@@ -310,6 +311,10 @@ impl JobTracker {
         matches!(self.phase, JobLoadPhase::Unsupported)
     }
 
+    pub fn has_listed_session(&self, session: &str) -> bool {
+        self.listed_sessions.contains(session)
+    }
+
     /// Whether applying `info` would mutate running state, buffer an in-flight update, or exit
     /// `Unsupported`. Lets callers avoid dirtying tracked slots on duplicate no-op events.
     pub fn would_change(&self, info: &JobInfo) -> bool {
@@ -349,20 +354,28 @@ impl JobTracker {
                 Vec::new()
             }
             JobTrackerEvent::Listed { attempt, jobs } => {
-                let JobLoadPhase::Loading { attempt: active, updates, .. } = &mut self.phase else {
+                let JobLoadPhase::Loading { attempt: active, session, updates } = &mut self.phase else {
                     return Vec::new();
                 };
                 if *active != attempt {
                     return Vec::new();
                 }
+                let listed_session = std::mem::take(session);
                 let buffered = std::mem::take(updates);
                 self.running = merge_job_list(jobs, &buffered);
+                if !listed_session.is_empty() {
+                    if self.listed_sessions.len() >= 512 && !self.listed_sessions.contains(&listed_session) {
+                        self.listed_sessions.pop_first();
+                    }
+                    self.listed_sessions.insert(listed_session);
+                }
                 self.phase = JobLoadPhase::Idle;
                 Vec::new()
             }
             JobTrackerEvent::Unsupported { attempt } => {
                 if matches!(self.phase, JobLoadPhase::Loading { attempt: active, .. } if active == attempt) {
                     self.running.clear();
+                    self.listed_sessions.clear();
                     self.phase = JobLoadPhase::Unsupported;
                 }
                 Vec::new()
@@ -375,6 +388,7 @@ impl JobTracker {
             }
             JobTrackerEvent::Reset => {
                 self.running.clear();
+                self.listed_sessions.clear();
                 self.phase = JobLoadPhase::Idle;
                 Vec::new()
             }

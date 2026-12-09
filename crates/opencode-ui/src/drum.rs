@@ -101,6 +101,7 @@ pub struct Drum<'a> {
     edge_x: f32,
     delay: f32,
     extend: bool,
+    freeze: bool,
     shrink: bool,
     reduced: bool,
     face: Option<FaceFn<'a>>,
@@ -119,6 +120,7 @@ impl<'a> Drum<'a> {
             edge_x: EDGE_X,
             delay: 0.0,
             extend: false,
+            freeze: false,
             shrink: false,
             reduced: false,
             face: None,
@@ -162,6 +164,13 @@ impl<'a> Drum<'a> {
     /// place so only the slot width glides and the trailing linear edge uncovers the new letters.
     pub fn extend(mut self, on: bool) -> Self {
         self.extend = on;
+        self
+    }
+
+    /// When true and this drum already has a shown face, hold that face steady instead of
+    /// rolling or shrinking into `text` (e.g. while a retiring status line fades out).
+    pub fn freeze(mut self, on: bool) -> Self {
+        self.freeze = on;
         self
     }
 
@@ -228,14 +237,7 @@ impl<'a> Drum<'a> {
         let window = line + 2.0 * WORD_PAD;
         let pitch = line + WORD_PAD;
         let edge_x = self.edge_x;
-        let text_w = measure_words(&self.text);
-        let content_w = if self.text.is_empty() { 0.0 } else { self.lead + text_w };
-        // Rune uses border-box sizing: include pl(1) + pr(edge_x) in the box width so
-        // ml(-1) + mr(-edge_x) yield an exact layout advance of `content_w` and the trailing
-        // linear fade ramp sits 100% outside settled text.
-        let slot_w = content_w + 1.0 + edge_x;
-
-        let (faces, target, base, reel) = DRUMS.with(|cell| {
+        let (shown_text, faces, target, base, reel) = DRUMS.with(|cell| {
             let mut store = cell.borrow_mut();
             store.tick += 1;
             let tick = store.tick;
@@ -252,7 +254,7 @@ impl<'a> Drum<'a> {
                 next.text = self.text.clone();
                 next.faces = vec![(0, self.text.clone())];
                 let _ = next.reel.snap([0.0, 0.0]);
-            } else if next.text != self.text {
+            } else if !self.freeze && next.text != self.text {
                 if self.extend && prefix_related(&next.text, &self.text) {
                     // Prefix-related change: update current face in place, width glides smoothly.
                     next.text = self.text.clone();
@@ -272,11 +274,17 @@ impl<'a> Drum<'a> {
                 }
             }
 
-            let out = (next.faces.clone(), next.target, next.base, next.reel.clone());
+            let out = (next.text.clone(), next.faces.clone(), next.target, next.base, next.reel.clone());
             *mem = next;
             store.evict(&self.key);
             out
         });
+        let text_w = measure_words(&shown_text);
+        let content_w = if shown_text.is_empty() { 0.0 } else { self.lead + text_w };
+        // Rune uses border-box sizing: include pl(1) + pr(edge_x) in the box width so
+        // ml(-1) + mr(-edge_x) yield an exact layout advance of `content_w` and the trailing
+        // linear fade ramp sits 100% outside settled text.
+        let slot_w = content_w + 1.0 + edge_x;
 
         let reel_anim = if self.delay > 0.0 {
             Anim::from(ROLL).delay(self.delay)
@@ -323,7 +331,7 @@ impl<'a> Drum<'a> {
             strip = strip.child(face_box);
         }
 
-        let a11y_label = self.label.unwrap_or(self.text);
+        let a11y_label = self.label.unwrap_or(shown_text);
         let mut slot = row()
             .key(self.key)
             .role("text")

@@ -27,6 +27,7 @@ pub fn tls_cache_bytes() -> usize {
         .saturating_add(super::turn_of_cache_bytes())
         .saturating_add(super::parts::cache_bytes())
         .saturating_add(crate::table_fmt::cache_bytes())
+        .saturating_add(crate::images::bento::cache_bytes())
 }
 
 /// Trims timeline TLS caches to active session(s) (`keep_sessions`) and shrinks map capacities.
@@ -40,6 +41,7 @@ pub(crate) fn rest_trim(keep_sessions: Option<&[&str]>, full_rest: bool) {
     super::rest_turn_of(&kept);
     super::parts::rest_trim();
     crate::table_fmt::rest_trim();
+    crate::images::bento::rest_trim(full_rest || kept.is_empty());
 }
 
 pub(super) fn rc_rows_bytes(chunk: &Rc<[RowSpec]>, seen_rc: &mut HashSet<usize>) -> usize {

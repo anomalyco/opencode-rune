@@ -184,12 +184,10 @@ impl Feature<App> for TimelineExtrasFeature {
             "timeline_extras.agent_rows",
             |s, _, tx| {
                 let ticked = crate::agent_rows::poll(s, tx);
-                if ticked
-                    && s.settings.timeline_tiles()
-                    && !*s.appearance_state.reduced_motion
+                let tiles_roll = s.settings.timeline_tiles()
                     && session_view::activity::tiles::timer_of(&s.diag.knobs)
-                        == session_view::activity::tiles::SubagentTimer::Rolling
-                {
+                        == session_view::activity::tiles::SubagentTimer::Rolling;
+                if ticked && !*s.appearance_state.reduced_motion && (tiles_roll || s.subagent_page().is_some()) {
                     tx.animated();
                 }
                 ticked

@@ -253,16 +253,6 @@ impl Mark {
         }
     }
 
-    fn word_key(self) -> &'static str {
-        match self {
-            Mark::Started => "word-started",
-            Mark::Updated => "word-updated",
-            Mark::Completed => "word-completed",
-            Mark::Failed => "word-failed",
-            Mark::Stopped => "word-stopped",
-            Mark::Info => "word-info",
-        }
-    }
 }
 
 /// A bare status mark: a 14 pt glyph with no box, its `word` the tooltip and the name a screen
@@ -391,8 +381,9 @@ fn view_tiles<S: TimelineHost>(
     if buckets.is_empty() {
         return col();
     }
-    let _ = session;
     let opts = TileOpts::from_knobs(s.knobs(), 0, s.reduced_motion());
+    let animate = s.smooth_timeline() && !opts.reduced_motion;
+    let id_key = key.strip_prefix("c-").unwrap_or(key);
     if let [e] = events
         && e.kind == events::Kind::Shell
         && let Some(command) = &e.title
@@ -439,6 +430,9 @@ fn view_tiles<S: TimelineHost>(
     let slot_el = tiles::slot(p, opts, TileKind::Shell, st);
     let items: Vec<&Event> = events.iter().filter(|e| e.title.is_some()).collect();
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).transition(rune::Transition::none());
+    if animate {
+        words = words.animate_layout().animated_changes().motion(SLIDE);
+    }
     let mut label = Vec::new();
     for (k, b) in buckets.iter().enumerate() {
         if k > 0 {
@@ -447,6 +441,7 @@ fn view_tiles<S: TimelineHost>(
         let detail = opencode_i18n::plural!("ui.timeline.event.shells", b.count);
         let verb = events::verb_word(b.verb);
         label.push(format!("{verb} {detail}"));
+        let odo_key = format!("odo-tile-ev-{session}-{id_key}-b{k}");
         words = words.child(
             row()
                 .key(format!("bucket-{k}"))
@@ -455,21 +450,29 @@ fn view_tiles<S: TimelineHost>(
                 .shrink()
                 .min_w(0.0)
                 .child(text(verb).key("verb").font(UI).color(p.muted))
-                .child(text(detail).key("detail").font(UI.features("'tnum' 1")).color(p.text).shrink().min_w(0.0).truncate_fade()),
+                .child(counted_detail(odo_key, &detail, b.count, p.text, animate)),
         );
     }
-    let fail_word = (failed > 0).then(|| {
-        let words_failed = if failed == events.len() {
+    let fail_el = (failed > 0).then(|| {
+        let all = failed == events.len();
+        let words_failed = if all {
             opencode_i18n::t!("ui.timeline.event.allFailed").to_owned()
         } else {
             opencode_i18n::t!("ui.timeline.event.failed", count = failed)
         };
         label.push(words_failed.clone());
-        words_failed
+        if all {
+            text(words_failed).key("failed").font(UI.features("'tnum' 1")).color(p.danger).transition(rune::Transition::none())
+        } else {
+            counted_detail(format!("odo-tile-ev-{session}-{id_key}-failed"), &words_failed, failed, p.danger, animate)
+        }
     });
     let mut left = row().key("left").gap(tiles::TILE_GAP).center_y().shrink().min_w(0.0).child(words);
-    if let Some(fw) = fail_word {
-        left = left.child(text(fw).key("failed").font(UI.features("'tnum' 1")).color(p.danger).transition(rune::Transition::none()));
+    if animate {
+        left = left.animate_layout().animated_changes().motion(SLIDE);
+    }
+    if let Some(fel) = fail_el {
+        left = left.child(fel);
     }
     let trigger = if items.is_empty() {
         tiles::row_line("trigger", slot_el, left, None).role("group").label(label.join(" · "))
@@ -556,7 +559,7 @@ pub fn subagent_with<S: TimelineHost>(
     if s.timeline_tiles() {
         return subagent_tile(s, p, session, e, call, stagger);
     }
-    subagent_classic(s, p, session, e)
+    subagent_classic(s, p, session, e, call.map(|(id, _)| id))
 }
 
 fn subagent_call_flags(
@@ -640,28 +643,37 @@ fn subagent_tile<S: TimelineHost>(
         (stage, time)
     };
     let opts = TileOpts::from_knobs(s.knobs(), stagger, s.reduced_motion());
+    let animate = s.smooth_timeline() && !opts.reduced_motion;
     let pres = tiles::present_subagent(p, stage, opts.status, events::subagent_status(e));
     let shown_title = crate::tools::plain::one_line(&title);
     let (title_el, rhs_agent) = if !shown_title.is_empty() {
         (
-            text(shown_title).key("title").dir(rune::Direction::Auto).font(UI).color(p.text).truncate_fade().shrink().min_w(0.0),
+            text(shown_title).key("title").dir(rune::Direction::Auto).font(UI).color(p.muted).group_color(p.text).truncate_fade().shrink().min_w(0.0).frame_motion(rune::Anim::INSTANT),
             (!name.is_empty()).then_some(name.as_str()),
         )
     } else {
         let fallback = if !name.is_empty() { name.clone() } else { opencode_i18n::t!("ui.tool.agent.default").to_owned() };
-        (text(fallback).key("title").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0), None)
+        (text(fallback).key("title").font(UI).color(p.muted).group_color(p.text).truncate_fade().shrink().min_w(0.0).frame_motion(rune::Anim::INSTANT), None)
     };
-    let left = row()
+    let slot_id = call.map(|(id, _)| id).or(e.session.as_deref()).unwrap_or(title.as_str());
+    let verb_el = pres.inline_verb.map(|v| {
+        let el = text(v).key("verb").font(UI).color(p.muted);
+        if animate { el.transition(Transition::opacity().springs(rune::SpringPair::new(SLIDE, SLIDE))) } else { el }
+    });
+    let mut left = row()
         .key("left")
         .gap(6.0)
         .center_y()
         .shrink()
         .min_w(0.0)
-        .children(pres.inline_verb.map(|v| text(v).key("verb").font(UI).color(p.muted)))
+        .children(verb_el)
         .child(title_el)
         .children(crate::tools::codemode::repeat_badge(p, e.count));
+    if animate {
+        left = left.animate_layout().animated_changes().motion(SLIDE).frame_motion(rune::Anim::INSTANT);
+    }
     let odo_key = match (call, raw_time) {
-        (Some((id, _)), Some((_, true))) if opts.timer == SubagentTimer::Rolling && !opts.reduced_motion => {
+        (Some((id, _)), Some(_)) if opts.timer == SubagentTimer::Rolling && !opts.reduced_motion => {
             Some(format!("tile-time-{session}-{id}"))
         }
         _ => None,
@@ -673,7 +685,8 @@ fn subagent_tile<S: TimelineHost>(
         mode: opts.timer,
         reduced_motion: opts.reduced_motion,
     });
-    let right = tiles::right_meta(p, pres.right_word, rhs_agent, time);
+    let word_key = format!("tile-word-{session}-{slot_id}");
+    let right = tiles::right_meta_with(p, Some(&word_key), pres.right_word, rhs_agent, time, animate);
     let slot_el = tiles::slot(p, opts, TileKind::Subagent, pres.tile_state);
     let said = [pres.a11y_word, name.as_str(), title.as_str()]
         .iter()
@@ -702,7 +715,7 @@ fn subagent_tile<S: TimelineHost>(
     col().w_full().child(line)
 }
 
-fn subagent_classic<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -> El {
+fn subagent_classic<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event, call_id: Option<&str>) -> El {
     let animate = s.smooth_timeline() && !s.reduced_motion();
     let m = Mark::of(e);
     let name = events::agent_name(e.agent.as_deref()).unwrap_or_default();
@@ -711,18 +724,17 @@ fn subagent_classic<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -
     let title = e.title.clone().unwrap_or_default();
     let child = s.resolve_subagent(session, e.session.as_deref(), &title).map(str::to_owned).filter(|_| s.can_open_subagent());
     let said = [status, name.as_str(), title.as_str()].iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" ");
-    let word = text(status).key(m.word_key()).font(UI_MED).color(ink);
-    let word = if animate {
-        word.transition_motion(Spring::new(WORD_IN, 0.0), Spring::new(GLYPH_OUT, 0.0))
-    } else {
-        word.transition(Transition::none())
-    };
-    let badge = row()
-        .key("status")
-        .gap(6.0)
-        .center_y()
-        .child(el().key("bar").size(3.0, 10.0).radius(1.5).fill(ink))
-        .child(word);
+    let slot_id = call_id.or(e.session.as_deref()).unwrap_or(title.as_str());
+    let word = opencode_ui::inline::InlineSwap::new(format!("subagent-word-{session}-{slot_id}"), status, UI_MED, ink)
+        .reduced(!animate)
+        .build();
+    let mut bar = el().key("bar").size(3.0, 10.0).radius(1.5).fill(ink);
+    let mut badge = row().key("status").gap(6.0).center_y();
+    if animate {
+        bar = bar.animated_changes().motion(SLIDE);
+        badge = badge.animate_layout().animated_changes().motion(SLIDE);
+    }
+    let badge = badge.child(bar).child(word);
     let shown_title = crate::tools::plain::one_line(&title);
     let mut line = row().key("subagent").h(28.0).gap(8.0).center_y().shrink().min_w(0.0).transition(rune::Transition::none()).label(said);
     if animate {

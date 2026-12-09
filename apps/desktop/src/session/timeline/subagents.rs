@@ -67,6 +67,10 @@ impl SubagentsHost for App {
         self.kernel.slots.get_mut(&SHELLS)
     }
 
+    fn shown_session_id(&self) -> Option<&str> {
+        self.shown_route_session()
+    }
+
     fn host_cache_id(&self) -> (u64, u64, u64) {
         (
             self.kernel.slots.cell_id(&SHELLS),
@@ -370,10 +374,7 @@ impl Feature<App> for SubagentsFeature {
                 return false;
             }
             let changed = shells::poll(s, tx);
-            let active = match &*s.route {
-                crate::Route::Session { id, .. } => Some(id.as_str()),
-                _ => None,
-            };
+            let active = s.shown_route_session();
             if shells::sync_capsule(s, active)
                 && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
                 && session_view::TimelineHost::smooth_timeline(s)

@@ -2,7 +2,7 @@
 //! The timeline draws subagents as events (`activity::event_row`), as Desktop's New timeline
 //! does: their titles and progress stay in that panel.
 
-use rune::{Color, El, TextStyle, text};
+use rune::{Color, El, TextStyle};
 
 use opencode_kit::model::ToolStatus;
 
@@ -61,8 +61,14 @@ pub fn elapsed(ms: i64) -> String {
     }
 }
 
-/// A run time, "12s", in tabular digits. It changes at once, as Desktop's run times do: a digit
-/// that rolls each second smears the number while it's read.
+/// A live run time, `"12s"`, rolling digit by digit on `RollingText` (`width_leads` for inline bars).
 pub fn run_time(key: String, ms: i64, font: TextStyle, color: Color) -> El {
-    text(elapsed(ms)).key(key).font(font.features("\"tnum\"")).color(color)
+    let secs = (ms.max(0) / 1000) as f64;
+    crate::odometer::odometer(key, elapsed(ms), secs, font, color)
+}
+
+/// Right-aligned live run time (`ride_trailing`) for trailing columns in the activity popover.
+pub fn run_time_end(key: String, ms: i64, font: TextStyle, color: Color) -> El {
+    let secs = (ms.max(0) / 1000) as f64;
+    crate::odometer::odometer_end(key, elapsed(ms), secs, font, color)
 }

@@ -77,14 +77,21 @@ pub struct LocationMissing {
 /// listed it (a launch). None for a session still starting: its worktree may not be made yet.
 fn folder(s: &App) -> Option<(&str, &str, &str)> {
     let Route::Session { id, server } = &*s.route else { return None };
+    let (id, server) = match s.opening.as_ref().filter(|o| o.id == *id && !o.loading()) {
+        Some(o) => match &o.from {
+            Route::Session { id: from, server: from_server } => (from.as_str(), from_server.as_str()),
+            _ => (id.as_str(), server.as_str()),
+        },
+        None => (id.as_str(), server.as_str()),
+    };
     if s.queue.starts.has(id) {
         return None;
     }
     let directory = match s.session(id) {
         Some(info) => info.directory.as_str(),
-        None => s.tabs.iter().find(|t| t.id == *id && t.kind == crate::tabs::TabKind::Session).map(|t| t.directory.as_str())?,
+        None => s.tabs.iter().find(|t| t.id == id && t.kind == crate::tabs::TabKind::Session).map(|t| t.directory.as_str())?,
     };
-    (!directory.is_empty()).then_some((id.as_str(), server.as_str(), directory))
+    (!directory.is_empty()).then_some((id, server, directory))
 }
 
 /// The session whose folder the server says is gone, with that folder: the open one, unless a
@@ -317,7 +324,7 @@ fn mount(s: &mut App) -> Option<Mounted> {
         directory: directory.to_owned(),
         project: project.map(str::to_owned),
     });
-    let active = s.active_session_id().map(str::to_owned);
+    let active = s.shown_route_session().map(str::to_owned);
     let keep_old = st
         .card
         .as_ref()

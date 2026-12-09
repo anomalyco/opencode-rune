@@ -617,8 +617,12 @@ pub fn row<S: TimelineHost>(s: &S, p: &Pal, session: &str, live: bool, words: &'
         return rune::row().w(w).h(LINE).center_y().child(label_str(s, p, session, live, true, words));
     };
     // Only the live face sweeps: it keeps one node across new words, so the light carries on
-    // over them. A face rolling out is a fresh node whose loops would only wait unseen.
+    // over them. `extend(true)` keeps `Waiting for subagent` <-> `Waiting for subagents` steady
+    // on its shared stem, and `freeze` holds the last live words while a settled lane fades out.
+    let retiring = s.working_state().label.is_none() && !s.run_state(session).is_running();
     opencode_ui::drum::Drum::new(format!("status/{key}"), words, font, p.muted)
+        .extend(true)
+        .freeze(retiring)
         .reduced(s.reduced_motion())
         .face(&|w, is_live| label_str(s, p, session, live, is_live, w))
         .build()

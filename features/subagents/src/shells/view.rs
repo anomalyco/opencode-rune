@@ -2,10 +2,9 @@
 //! the panel a row opens in place (`session-activity-shell-*`, `activity-chips.css:135-236`).
 
 use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
-use rune_knobs::Knobs;
 use rune_theme_opencode::icons as ic;
 use session_view::focus::FocusExt;
-use session_view::palette::{Elevate as _, Pal, kit};
+use session_view::palette::{Pal, kit};
 use session_view::style::{INSTANT, UI};
 
 use super::tail;
@@ -13,7 +12,7 @@ use super::{Shell, dispatch};
 use crate::activity::{End, EndStatus, Event, Kind, Phase, ScriptEnd, ScriptEndStatus, ScriptPhase};
 use crate::jobs::Script;
 use crate::marks;
-use crate::{ELAPSED, PANEL_PAD, PANEL_RADIUS, PANEL_W, ROW_RADIUS, SubagentsHost, elapsed, panel_clock, panel_row, run_time};
+use crate::{ELAPSED, PANEL_PAD, PANEL_W, ROW_RADIUS, SubagentsHost, elapsed, panel_clock, panel_row};
 
 /// The command in a row and the panel's header: the code face at 13/20 (`session-activity-shell-command`).
 pub const COMMAND: rune::TextStyle = session_view::style::TOOL_CODE.lh(20.0);
@@ -150,7 +149,7 @@ pub fn end<H: SubagentsHost + 'static>(host: &H, p: &Pal, key: &str, kind: Kind,
                 hit
             })
     };
-    build_end_layout(p, key, ms, time_col_w, stopping || armed, stop)
+    build_end_layout(p, key, ms, time_col_w, stopping || armed, host.reduced_motion(), stop)
 }
 
 /// The detail panel of the shell or background script the list opened: back, its command or
@@ -180,6 +179,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         };
         let body = if code.trim().is_empty() { sc.label.clone() } else { code.to_owned() };
         let content = DetailContent {
+            time_key: format!("script-time-{}", sc.id),
             title: &sc.label,
             started: sc.started,
             completed,
@@ -189,8 +189,9 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         let scroller_key = format!("script-output-{id}-{}", sc.id);
         let (header, output_box, output_inner) = build_detail_sections(host, p, content, back, status);
         let output = session_view::scroller::scroller(scroller_key).build::<H>(p, output_box, output_inner);
+        let face = col().w_full().padding(PANEL_PAD).child(header).child(output);
         let label = opencode_i18n::t!("ui.timeline.script.title");
-        return Some(build_panel_frame(host.knobs(), p, id, label, header, output).on_press(|_: &mut H| {}));
+        return Some(crate::build_panel_frame(host, p, id, WIDE, label, "panel-detail-face", face).on_press(|_: &mut H| {}));
     }
     let (sh, phase, read, back_lit) = host.shells().activity.shown()?;
     let back = build_back_button_shell(p, back_lit)
@@ -213,25 +214,32 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     let (header, output_box, output_inner) = build_panel_sections(host, p, sh, phase, read, back, status);
     // `session-activity-shell-output`: a plain `overflow-y: auto` box's bar (`activity-chips.css:207-212`).
     let output = session_view::scroller::scroller(format!("shell-output-{id}")).stick_bottom().build::<H>(p, output_box, output_inner);
+    let face = col().w_full().padding(PANEL_PAD).child(header).child(output);
     let label = opencode_i18n::t!("session.activity.section.shells");
-    Some(build_panel_frame(host.knobs(), p, id, label, header, output).on_press(|_: &mut H| {}))
+    Some(crate::build_panel_frame(host, p, id, WIDE, label, "panel-detail-face", face).on_press(|_: &mut H| {}))
+}
+
+fn slide_or_cut(host: &dyn SubagentsHost, tx: &mut Tx) {
+    if host.reduced_motion() { tx.instant(); return; }
+    tx.animated();
+    tx.motion(session_view::roll::SLIDE);
 }
 
 /// Opens background script `script`'s detail view inside the activity popover.
 pub fn open_script(host: &mut dyn SubagentsHost, script: Script, tx: &mut Tx) {
-    tx.instant();
+    slide_or_cut(host, tx);
     let code = crate::jobs::script_code(host, &script.session, &script.id).unwrap_or_default();
     let now = host.now_ms();
     dispatch(host, Event::ScriptSelected { script, code, now });
 }
 
 fn select_shell(host: &mut dyn SubagentsHost, shell: Shell, tx: &mut Tx) {
-    tx.instant();
+    slide_or_cut(host, tx);
     dispatch(host, Event::Selected(shell));
 }
 
 fn request_stop(host: &mut dyn SubagentsHost, key: String, kind: Kind, tx: &mut Tx) {
-    tx.instant();
+    slide_or_cut(host, tx);
     dispatch(host, Event::StopRequested { key, kind });
 }
 
@@ -241,8 +249,8 @@ fn back_hover_changed(host: &mut dyn SubagentsHost, inside: bool) {
     }
 }
 
-fn back_pressed(host: &mut dyn SubagentsHost, tx: &mut Tx) {
-    tx.instant();
+pub fn back_pressed(host: &mut dyn SubagentsHost, tx: &mut Tx) {
+    slide_or_cut(host, tx);
     dispatch(host, Event::Back);
 }
 
@@ -306,8 +314,15 @@ fn build_stop_button_shell(p: &Pal, kind: Kind, stopping: bool, armed: bool) -> 
         .child(text(words).key("stop-word").font(STOP).color(ink).single_line())
 }
 
-fn build_end_layout(p: &Pal, key: &str, ms: Option<i64>, time_col_w: f32, held: bool, stop: El) -> El {
-    let time = row().key("time").h_full().justify_end().center_y().children(ms.map(|ms| run_time(format!("time-{key}"), ms, ELAPSED, p.muted)));
+fn build_end_layout(p: &Pal, key: &str, ms: Option<i64>, time_col_w: f32, held: bool, reduced: bool, stop: El) -> El {
+    let time_el = ms.map(|ms| {
+        if reduced {
+            text(elapsed(ms)).key(format!("time-{key}")).font(ELAPSED).color(p.muted)
+        } else {
+            crate::run_time_end(format!("time-{key}"), ms, ELAPSED, p.muted)
+        }
+    });
+    let time = row().key("time").h_full().justify_end().center_y().children(time_el);
     if session_view::style::hover_none() {
         let stop_touch_w = stop_w().max(TOUCH_STOP_MIN_W);
         return row()
@@ -388,6 +403,7 @@ fn build_panel_stop_shell(p: &Pal, stopping: bool, disabled: bool) -> El {
 }
 
 struct DetailContent<'a> {
+    time_key: String,
     title: &'a str,
     started: i64,
     completed: Option<i64>,
@@ -405,6 +421,7 @@ fn build_panel_sections(host: &dyn SubagentsHost, p: &Pal, sh: &Shell, phase: Ph
     let lines: Vec<&str> = clean.trim_end().split('\n').collect();
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
     let content = DetailContent {
+        time_key: format!("shell-time-{}", sh.id),
         title: &sh.command,
         started: sh.started,
         completed,
@@ -415,22 +432,35 @@ fn build_panel_sections(host: &dyn SubagentsHost, p: &Pal, sh: &Shell, phase: Ph
 }
 
 fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailContent<'_>, back: El, status: El) -> (El, El, El) {
+    let (reduced, slide) = (host.reduced_motion(), session_view::roll::SLIDE);
     let ms = match content.completed {
         Some(done) => Some(done - content.started),
         None => Some(panel_clock(host) - content.started),
     }
     .filter(|_| content.started > 0);
-    let time = ms.map(|ms| match content.completed {
-        Some(_) => text(elapsed(ms)).key("time").font(ELAPSED).color(p.muted),
-        None => run_time("time".into(), ms, ELAPSED, p.muted),
+    let time = ms.map(|ms| {
+        if reduced {
+            text(elapsed(ms)).key(content.time_key).font(ELAPSED).color(p.muted)
+        } else {
+            crate::run_time_end(content.time_key, ms, ELAPSED, p.muted)
+        }
     });
-    let header = row()
+    let status = if reduced {
+        status
+    } else {
+        status.transition(rune::Transition::opacity().springs(rune::SpringPair::new(slide, slide)).hold_layout())
+    };
+    let mut header = row()
         .key("shell-header")
         .w_full()
         .min_h(28.0)
         .gap(8.0)
         .pr(2.0)
-        .center_y()
+        .center_y();
+    if !reduced {
+        header = header.animate_layout().animated_changes().motion(slide);
+    }
+    let header = header
         .child(back)
         .child(text(one_line(content.title)).key("command").dir(rune::Direction::Ltr).font(COMMAND).color(p.text).truncate_fade().grow(1.0).shrink().min_w(0.0))
         .children(time)
@@ -445,26 +475,14 @@ fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailConte
     };
     let room = (MAX_H - 2.0 * PANEL_PAD - 28.0 - 4.0).max(0.0);
     let out_h = (body_h + 16.0).min(room);
-    let output_box = col().key("shell-output").w_full().h(out_h).mt(4.0).radius(6.0).fill(p.bg_base).instant_changes();
+    let mut output_box = col().key("shell-output").w_full().h(out_h).mt(4.0).radius(6.0).fill(p.bg_base);
+    if reduced {
+        output_box = output_box.instant_changes();
+    } else {
+        output_box = output_box.animated_changes().motion(slide);
+    }
     let output_inner = col().w_full().py(8.0).px(10.0).child(body);
     (header, output_box, output_inner)
-}
-
-fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, label: &'static str, header: El, output: El) -> El {
-    col()
-        .key(format!("activity-panel-{id}"))
-        .role("menu")
-        .label_static(label)
-        .above(format!("activity-chip-{id}"), 8.0)
-        .w(WIDE)
-        .padding(PANEL_PAD)
-        .radius(PANEL_RADIUS)
-        .fill(p.layer1)
-        .elevate(p.floating)
-        .clip_soft(0.0)
-        .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start))
-        .child(header)
-        .child(output)
 }
 
 /// `stripAnsi`: CSI and OSC sequences and lone escapes out.

@@ -19,16 +19,13 @@ use std::hash::{Hash, Hasher};
 
 use opencode_ui::inline::InlineSwap;
 use opencode_ui::roll::SLIDE;
-use rune::{Edge, Effect, El, Reveal, SpringPair, Transition, row, text};
+use rune::{Edge, Effect, El, Reveal, SpringPair, Transition, Vec2, row, text};
 
 use super::Step;
 use crate::TimelineHost;
 use crate::activity::label::{self as activity, Car, Clause};
 use crate::palette::Pal;
 use crate::style::UI;
-
-const CAR_FEATHER: f32 = 14.0;
-const TAIL_FEATHER: f32 = 16.0;
 /// Fallback trailing linear fade when even the single first item of a summary (e.g. a very long
 /// edited filename in a narrow split column) exceeds the trigger width (`1.5 em` at 13 pt `UI`).
 const OVERFLOW_FADE: f32 = 19.5;
@@ -381,14 +378,12 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
     }
 
     if animate_tail && animate {
-        let wipe = Effect {
+        let fade_in = Effect {
             opacity: 0.0,
-            opacity_window: (0.0, 0.28),
-            reveal: Some(Reveal { edge: Edge::Leading, feather: TAIL_FEATHER }),
             ..Effect::IDENTITY
         };
         r = r.transition(
-            Transition { insertion: wipe, ..Transition::identity() }
+            Transition { insertion: fade_in, ..Transition::identity() }
                 .springs(SpringPair::new(SLIDE, rune::Spring::NONE)),
         );
     }
@@ -432,19 +427,36 @@ fn render_car(
         r = r.child(render_clause(p, group_key, c, idx > 0, seen_before && idx > 0, animate));
     }
     if trailing_dot {
-        r = r.child(text("\u{00b7}").key("dot").px(6.0).font(UI).color(p.muted));
+        let mut dot = text("\u{00b7}").key("dot").px(6.0).font(UI).color(p.muted);
+        if seen_before && animate {
+            dot = dot.transition(
+                Transition::opacity().springs(SpringPair::new(SLIDE, rune::Spring::NONE)),
+            );
+        }
+        r = r.child(dot);
     }
 
     if seen_before && animate {
-        // Zero-delay edge-locked linear reveal on the exact same SLIDE spring driving the
-        // surviving car's horizontal glide: unrolls directly from the gliding car's left edge
-        // with zero gap and zero dimming hole.
-        let wipe = Effect {
-            reveal: Some(Reveal { edge: Edge::Leading, feather: CAR_FEATHER }),
-            ..Effect::IDENTITY
+        // Prepended priority cars (`trailing_dot`) unroll inside the opening space on the exact
+        // same SLIDE spring driving the surviving car's rightward glide: the -8 pt leading slide
+        // keeps the feathered clip edge strictly behind the gliding neighbour (`x_clip = x_next -
+        // 8*(1-p)`), eliminating both character collision and the empty void.
+        let fade_in = if trailing_dot {
+            Effect {
+                opacity: 0.0,
+                opacity_window: (0.0, 0.25),
+                offset: Vec2::new(-8.0, 0.0),
+                reveal: Some(Reveal { edge: Edge::Leading, feather: 20.0 }),
+                ..Effect::IDENTITY
+            }
+        } else {
+            Effect {
+                opacity: 0.0,
+                ..Effect::IDENTITY
+            }
         };
         r = r.transition(
-            Transition { insertion: wipe, ..Transition::identity() }
+            Transition { insertion: fade_in, ..Transition::identity() }
                 .springs(SpringPair::new(SLIDE, rune::Spring::NONE)),
         );
     }

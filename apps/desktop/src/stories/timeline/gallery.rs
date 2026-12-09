@@ -62,33 +62,85 @@ fn gradient((w, h): (u32, u32), a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
     out.into_inner()
 }
 
+const LIVE_MEDIA_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn live_picture(idx: usize) -> Attachment {
+    let base = pictures();
+    if idx == 4 {
+        return Attachment {
+            mime: "image/png".into(),
+            name: "decoded-panorama.png".into(),
+            bytes: Arc::from(Vec::new()),
+            media: Some(LIVE_MEDIA_HASH.into()),
+        };
+    }
+    let mut pic = base[idx % base.len()].clone();
+    pic.name = format!("shot-{:02}-{}", idx + 1, pic.name);
+    pic
+}
+
+fn set_gallery_count(s: &mut App, count: usize, running: bool) {
+    let session = sid(s);
+    let files: Vec<Attachment> = (0..count).map(live_picture).collect();
+    let input = json!({ "app": "Launcher" });
+    let part = Part::tool(
+        TOOL,
+        "screenshot",
+        if running { ToolStatus::Running } else { ToolStatus::Completed },
+        files,
+        opencode_kit::model::ToolPayload::new("screenshot", input, json!({})),
+    );
+    if let Some(t) = s.transcripts.get_mut(&session) {
+        if let Some(Message::Assistant(a)) = t.messages.iter_mut().find(|m| m.id() == "msg_zzzzgallery") {
+            a.completed = (!running).then_some(1).into();
+            a.parts = vec![part].into();
+        } else {
+            t.messages.push(Message::Assistant(Assistant {
+                id: "msg_zzzzgallery".into(),
+                completed: (!running).then_some(1).into(),
+                parts: vec![part].into(),
+                ..Default::default()
+            }));
+        }
+    }
+    if running {
+        s.running.insert(session);
+    } else {
+        s.running.remove(&session);
+    }
+}
+
 /// The session ends on a finished turn whose one tool call returned the pictures.
 fn setup(s: &mut App) {
     crate::stories::scenes::open_scene(s);
     s.finish_stream();
-    let input = json!({ "app": "Launcher" });
-    let reply = Assistant {
-        id: "msg_zzzzgallery".into(),
-        completed: Some(1).into(),
-        parts: vec![Part::tool(
-            TOOL,
-            "screenshot",
-            ToolStatus::Completed,
-            pictures().to_vec(),
-            opencode_kit::model::ToolPayload::new("screenshot", input, json!({})),
-        )].into(),
-        ..Default::default()
-    };
-    let session = sid(s);
-    if let Some(t) = s.transcripts.get_mut(&session)
-        && !t.messages.iter().any(|m| m.id() == reply.id)
-    {
-        t.messages.push(Message::Assistant(reply));
+    if *s.fixture_run.variant == 3 {
+        s.composer_ext.attach.fixture_media(LIVE_MEDIA_HASH, None);
+        set_gallery_count(s, 1, true);
+        return;
     }
+    set_gallery_count(s, pictures().len(), false);
 }
 
 fn open(s: &mut App, tx: &mut Play<App>) {
     setup(s);
+    if *s.fixture_run.variant == 3 {
+        for step in 2..=15usize {
+            let at = 0.16 * (step - 1) as f64;
+            tx.after(at, move |s, tx| {
+                tx.animated();
+                set_gallery_count(s, step, step < 15);
+            });
+            if step == 5 {
+                tx.after(at + 0.08, |s, _| {
+                    let bytes = pictures()[3].bytes.to_vec();
+                    s.composer_ext.attach.fixture_media(LIVE_MEDIA_HASH, Some(bytes));
+                    rune::Tracked::touch(&s.composer_ext.attach.store);
+                });
+            }
+        }
+        return;
+    }
     tx.after(1.2, view_first);
     for at in [2.2, 3.0, 3.8, 4.6, 5.4, 6.2] {
         tx.after(at, |_, tx| tx.press(Key::Right));
@@ -157,7 +209,7 @@ rune_register::register!(crate::stories::STORY_LIST: Story = [
         },
         knobs: &[],
         keys: KEYS,
-        variants: &[("Comfortable", 0), ("Narrow", 1), ("Wide", 2)],
+        variants: &[("Comfortable", 0), ("Narrow", 1), ("Wide", 2), ("Live growth", 3)],
     },
 ]);
 

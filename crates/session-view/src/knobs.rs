@@ -71,7 +71,7 @@ pub const JUMP_RISE: Knob = Knob::new("Jump rise", 0.0, 12.0, 4.0).step(1.0).abo
 pub const IMAGE_FLIGHT: Knob = Knob::new("Image flight", 0.1, 0.8, 0.20).about("Spring duration for opening image viewer");
 /// How 22 pt timeline icon tiles frame their glyph when Settings › Experimental › Timeline icon
 /// tiles is enabled.
-pub const TILE_STYLE: Knob = Knob::choice("Tile style", &["Whisper outline", "Border outline"], 0)
+pub const TILE_STYLE: Knob = Knob::choice("Tile style", &["Whisper outline", "Border outline"], 1)
     .about("Frame style for 22 pt timeline icon tiles")
     .hints(&["Quiet whisper surface fill without a ring", "Hairline 1 pt border ring without a fill"]);
 

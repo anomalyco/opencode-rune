@@ -409,7 +409,7 @@ impl Form {
 
 /// The form the open page waits on. A subagent's page has no composer to stand in for.
 pub fn asking<S: DockHost>(s: &S) -> Option<Form> {
-    let id = s.active_session_id()?;
+    let id = s.dock_session_id()?;
     if s.dock_parent(id).is_some() {
         return None;
     }
