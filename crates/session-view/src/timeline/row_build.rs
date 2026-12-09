@@ -43,9 +43,9 @@ pub(super) struct RowShell<'a> {
 }
 
 impl RowSpec {
-    /// The room under what the row shows: to the row below, and over a divider's words.
-    pub(crate) fn room_under<S: TimelineHost>(&self, s: &S) -> f32 {
-        self.under + self.divider.map_or(0.0, |beside| crate::compaction::side(s, beside))
+    fn gap_el<S: TimelineHost>(s: &S, height: f32, divider: Option<crate::compaction::Beside>) -> El {
+        let h = (height + divider.map_or(0.0, |beside| crate::compaction::side(s, beside))).max(0.0).round();
+        rune::el().w_full().h(h).inert().a11y_hidden().fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
     }
 
     fn apply_shell(&self, p: &Pal, shell: Option<RowShell<'_>>, el: El) -> El {
@@ -93,6 +93,17 @@ impl RowSpec {
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(super) fn build_with<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, proj: &Projection, fade: f32, latest_copy: Option<usize>, shell: Option<RowShell<'_>>) -> El {
         let eager = EAGER_ROWS.get();
+        if let RowContent::Gap { height, divider } = &self.content {
+            let h_bits = (*height + divider.map_or(0.0, |b| crate::compaction::side(s, b))).max(0.0).round().to_bits();
+            if !eager {
+                return rune::memo(self.key.as_str(), (h_bits, s.reduced_motion()), || {
+                    ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                    Self::gap_el(s, *height, *divider)
+                });
+            }
+            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+            return Self::gap_el(s, *height, *divider);
+        }
         let k = s.knobs();
         let cx = RowMemoContext::new(self, s, p, t);
         if !eager {
@@ -554,6 +565,7 @@ impl RowSpec {
     fn build_unmemoized<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, proj: &Projection, fade: f32, latest_copy: Option<usize>) -> El {
         ROW_BUILDS.set(ROW_BUILDS.get() + 1);
         let el = match &self.content {
+            RowContent::Gap { height, divider } => return Self::gap_el(s, *height, *divider),
             RowContent::User { message, above, below, top } => {
                 return self.build_user_unmemoized(s, p, t, *message, pending::PromptLayout { above: *above, below: *below, top: *top });
             }
