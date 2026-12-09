@@ -29,9 +29,12 @@ pub enum Align {
 const THRESHOLD: f32 = 400.0;
 /// Centred, its bottom edge sits this far above the timeline's (`bottom: inset + 32px`).
 const LIFT: f32 = 32.0;
-/// At the right, the gap the jump button and the subagent capsule leave above the composer
-/// (the pill lane's `pb-2.5`, `composer-lane.tsx:36`).
+/// Between the subagent capsule and the todo pill beside it.
 pub const GAP: f32 = 10.0;
+/// The gap the jump button and the pills leave above the composer or the permission card that
+/// takes its place. Desktop's lane pads 10 (`pb-2.5`, `composer-lane.tsx:36`); 12 keeps the
+/// capsule clear of the card's raised edge, on the card's own 12 inset.
+pub const DOCK_GAP: f32 = 12.0;
 /// A composer pill's height (`[data-composer-pill]`, `composer-lane.css:7`).
 pub const CHIP_H: f32 = 32.0;
 /// The capsule's lane: its chip and that gap, kept clear under the timeline's last row.
@@ -39,7 +42,7 @@ pub fn chip_height() -> f32 { if crate::style::hover_none() { 44.0 } else { CHIP
 
 /// The room the pills take over the composer: their lane while any shows.
 pub fn lane(pills: bool) -> f32 {
-    if pills { chip_height() + GAP } else { 0.0 }
+    if pills { chip_height() + DOCK_GAP } else { 0.0 }
 }
 
 /// The timeline's fade over the composer (p248): transparent at the composer's top edge, under
@@ -576,7 +579,7 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
         // Rune's scroll bar, under the jump button and pills, which keep their presses where
         // they overlap it.
         .child(scroll_fade)
-        .child(row().key("jump-lane").pin(Some(0.0), None, Some(0.0), Some(GAP)).px(DOCK_SIDE).center().child(lane))
+        .child(row().key("jump-lane").pin(Some(0.0), None, Some(0.0), Some(DOCK_GAP)).px(DOCK_SIDE).center().child(lane))
         .children(centred)
         // Over the timeline's top edge, not in it: a row there would move what's on screen.
         .children(s.loading_older(id).then(|| row().key("older-loading").pin(Some(0.0), Some(top + 12.0), Some(0.0), None).center()

@@ -6,5 +6,6 @@ pub(crate) mod composer_grow;
 pub(crate) mod dock_fade;
 pub(crate) mod location;
 pub(crate) mod mention;
+pub(crate) mod permission;
 pub(crate) mod prompt_history;
 pub(crate) mod todo;

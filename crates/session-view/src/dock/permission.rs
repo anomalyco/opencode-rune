@@ -26,9 +26,21 @@ const HINT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 const COUNTER: TextStyle = TextStyle::new(12.0, 440.0).lh(20.0).features("\"tnum\"");
 /// `permission-action`, `permission-input code` and `permission-patterns code`.
 const CODE: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
-/// The icon's column; the title and everything under it start past it and the gap.
+/// The icon's column; the title and everything under it start past it and the gap, so the
+/// warning hangs in its own column and every line of the card's words starts on the title's.
 const ICON_W: f32 = 20.0;
 const INDENT: f32 = ICON_W + 8.0;
+/// The card's one inset, on all four sides: to the header's line, the icon's column, and the
+/// buttons' right and bottom edges. Desktop pads the body 12 but the footer 8
+/// (`message-part.css:1683,1816`); one inset keeps the buttons square with the words above.
+const INSET: f32 = 12.0;
+/// Between the card's groups: the header, what the tool does, its arguments and its patterns.
+const GROUP: f32 = 12.0;
+/// Between lines of one group (what the tool does and the request's message).
+const LINE: f32 = 4.0;
+/// From the last line's box to the buttons: their filled faces have no half-leading, so 16
+/// here reads as the 12 between lines of words.
+const ACTIONS: f32 = 16.0;
 /// A long list of patterns scrolls inside the dock past this height (`message-part.css:1748`, `opencode#68043`).
 const PATTERNS_MAX_H: f32 = 240.0;
 /// The tool's arguments scroll past this (`permission-input`'s `max-height`).
@@ -305,27 +317,27 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         let list = col().key("permission-input-list").w_full().gap(2.0).children(input.iter().enumerate().map(|(i, line)| {
             text(line.clone()).key(format!("input-{i}")).font(CODE).color(p.muted).wrap_anywhere()
         }));
-        crate::scroller::scroller("permission-input").build::<S>(p, col().w_full().max_h(INPUT_MAX_H).mt(8.0), list)
+        crate::scroller::scroller("permission-input").build::<S>(p, col().w_full().max_h(INPUT_MAX_H).mt(GROUP - LINE), list)
     });
     let patterns = (!resources.is_empty()).then(|| {
         // The user approves every command in this list, so its scrollbar thumb stays visible without
         // hover whenever the list overflows (`message-part.css:1747-1766`, `opencode#68250`).
-        let list = col().key("permission-pattern-list").w_full().gap(6.0).pt(1.0).pb(8.0).children(resources.iter().enumerate().map(|(i, r)| {
+        let list = col().key("permission-pattern-list").w_full().gap(6.0).children(resources.iter().enumerate().map(|(i, r)| {
             text(r.clone()).key(format!("pattern-{i}")).font(CODE).color(p.text).wrap_anywhere()
         }));
         crate::scroller::scroller("permission-patterns")
             .always_visible()
-            .build::<S>(p, col().w_full().max_h(PATTERNS_MAX_H).scroll_edge_fade(16.0).mt(8.0).mb(12.0), list)
+            .build::<S>(p, col().w_full().max_h(PATTERNS_MAX_H).scroll_edge_fade(16.0).mt(GROUP - LINE), list)
     });
     let body = col()
         .key("permission")
         .w_full()
-        .px(16.0)
-        .pt(14.0)
-        .gap(12.0)
+        .px(INSET)
+        .pt(INSET)
+        .gap(GROUP)
         .child(header)
         // Keyed by request: the next one's words fade in over the last's instead of swapping.
-        .child(col().key(format!("permission-{id}")).w_full().pl(INDENT).gap(4.0).transition(fade()).child(what).children(message).children(input).children(patterns));
+        .child(col().key(format!("permission-{id}")).w_full().pl(INDENT).gap(LINE).transition(fade()).child(what).children(message).children(input).children(patterns));
     let live = !s.dock_busy(&id);
     let answer = |key: &str, label: &str, variant: Variant, decision: &'static str| {
         let id = id.clone();
@@ -335,7 +347,8 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let footer = row()
         .key("permission-footer")
         .w_full()
-        .padding(8.0)
+        .padding(INSET)
+        .pt(ACTIONS)
         .center_y()
         .child(spacer())
         .child(
