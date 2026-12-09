@@ -177,7 +177,7 @@ pub enum Block<'a> {
 
 /// Whether every step is a thought: a notice never merges into a preceding run of thoughts
 /// alone (`projection.ts`'s `joins`), though thoughts after a notice still join it.
-fn all_thoughts(group: &[Step]) -> bool {
+pub(crate) fn all_thoughts(group: &[Step]) -> bool {
     !group.is_empty() && group.iter().all(|s| matches!(s, Step::Thought { .. }))
 }
 
@@ -224,34 +224,16 @@ pub fn live_thinking_shows(detail: &Detail) -> bool {
     detail.placement(Category::Thinking) != Placement::Hidden
 }
 
+/// Whether step `a` halted on an error, pending retry, or user interruption.
+pub(crate) fn step_halted(a: &Assistant) -> bool {
+    a.error.is_some() || a.retry.is_some() || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind))
+}
+
 /// Whether the active run at the end of `messages` ends in thoughts (`projection.ts`'s `quietTail`
 /// and `trailingThoughts`): its last part since the last `Idle` marker is a thought, with only empty
 /// words or hidden notices/calls after it.
 pub fn ends_in_thought(messages: &[opencode_kit::model::Message], detail: &Detail, executing: bool) -> bool {
-    use opencode_kit::model::{Message, NoticeKind};
-    for m in messages.iter().rev() {
-        let a = match m {
-            Message::Assistant(a) => a,
-            Message::Notice(n) if n.kind != NoticeKind::Idle && crate::detail::notice_placement(n, detail) == Placement::Hidden => continue,
-            _ => return false,
-        };
-        if a.error.is_some()
-            || a.retry.is_some()
-            || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind))
-            || (a.completed.is_some() && !executing)
-        {
-            return false;
-        }
-        for part in a.parts.iter().rev() {
-            match part {
-                Part::Text { text } if text.trim().is_empty() => {}
-                Part::Reasoning { .. } => return true,
-                Part::Tool { name, status, payload, .. } if rules::rule_summary(name, payload.summary()).hidden || (rules::stopped_summary(status, payload.summary()) && payload.summary().input.empty_input) => {}
-                _ => return false,
-            }
-        }
-    }
-    false
+    crate::working::walk_trailing_thoughts(messages, detail, executing, |_, _, _, _| false)
 }
 
 /// A row of thoughts' key: its first thought's, with a deterministic `(session, loc)` fallback.
@@ -382,8 +364,8 @@ pub fn fold_with_flags<'a>(
             Entry::Idle => { ends_on_thought = false; continue; }
             Entry::Step(a) => *a,
         };
-        let step_halted = a.error.is_some() || a.retry.is_some() || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind));
-        let live_msg = live && !step_halted && Some(mi) == last && a.completed.is_none();
+        let halted = step_halted(a);
+        let live_msg = live && !halted && Some(mi) == last && a.completed.is_none();
         // Keys count each kind apart, as the server's ordinals do: a thought arriving or
         // showing up in a refetched copy doesn't re-key the answer beside it.
         let (mut texts, mut thoughts) = (0, 0);
@@ -516,14 +498,14 @@ pub fn fold_with_flags<'a>(
                 }
             }
         }
-        if step_halted {
+        if halted {
             ends_on_thought = false;
         }
     }
     // When Thinking stands apart (Separate), the trailing thoughts read as a live Thinking row.
     // When Grouped (default), the unified status lane (`TurnTail`) owns and expands the trailing
     // thoughts in place, so they never duplicate inside the activity group above it.
-    let live_thinking = live && ends_on_thought && live_thinking_shows(detail);
+    let live_thinking = live && ends_on_thought;
     let (tail, tail_at, _kept) = if live_thinking { take_tail(&mut out, &mut group, &mut at, &mut key) } else { (Vec::new(), Vec::new(), None) };
     flush_group(scope, &mut out, &mut group, &mut at, &mut key);
     if !tail.is_empty() && detail.placement(Category::Thinking) == Placement::Separate {

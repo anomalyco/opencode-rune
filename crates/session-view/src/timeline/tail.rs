@@ -235,7 +235,7 @@ pub(super) fn sync_fades<S: TimelineHost>(
 /// strictly gated on the exact turn-liveness conditions under which `span::project` and
 /// `turns::fold_with_flags` withhold those thoughts (`inp.turn_busy`), so a reasoning part is
 /// never rendered by both a timeline row and `TurnTail`.
-pub(super) fn grouped_live_thoughts<'a, S: TimelineHost>(
+pub(crate) fn grouped_live_thoughts<'a, S: TimelineHost>(
     s: &S,
     t: &'a Transcript,
     turn_running: bool,

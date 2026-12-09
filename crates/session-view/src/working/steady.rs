@@ -165,6 +165,21 @@ pub(crate) fn step(state: &mut Steady, event: Event<'_>) -> Effects {
 }
 
 impl Steady {
+    /// Whether `self` is currently holding `Thinking` for `session` while `raw` transitions to a
+    /// non-`Thinking`, non-urgent activity under grouped thinking (`!separate`) — the only case
+    /// where [`step`] and [`Steady::read`] consult `thought_folded`.
+    pub fn holds_thinking(&self, session: &str, raw: LiveActivity, separate: bool) -> bool {
+        !separate
+            && raw != LiveActivity::Thinking
+            && !urgent(raw, separate)
+            && matches!(
+                self,
+                Steady::Showing { session: s, shown: LiveActivity::Thinking, .. }
+                    | Steady::Settling { session: s, shown: LiveActivity::Thinking, .. }
+                    if s == session
+            )
+    }
+
     /// What `session`'s line shows while its run reads as `raw`: holds `shown` until settle and
     /// dwell elapse unless the change is immediate or shares the same status words.
     pub fn read(&self, session: &str, raw: LiveActivity, separate: bool, thought_folded: bool) -> LiveActivity {

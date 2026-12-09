@@ -137,76 +137,49 @@ pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
         SessionRunState::Running(raw) => {
             let detail = s.timeline_detail();
             let separate = detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
-            let thought_folded = !separate && (raw == LiveActivity::Thinking || thought_folded_in_group(s, session, &detail));
+            let holds = s.working_state().steady.borrow().holds_thinking(session, raw, separate);
+            let thought_folded = holds && thought_folded_in_group(s, session, &detail);
             SessionRunState::Running(s.working_state().steady.borrow().read(session, raw, separate, thought_folded))
         }
         run => run,
     }
 }
 
-/// Whether the active unended run's latest thought folded into an activity group (`Explored ...`)
-/// rather than settling onto its own visible `Thought` row (`turns::view::group`).
+/// Whether the active unended run's latest thought folded into a mixed activity group
+/// (`Explored ...`) rather than settling onto its own visible `Thought` row (`turns::view::group`).
 pub(crate) fn thought_folded_in_group<S: TimelineHost>(s: &S, session: &str, detail: &crate::detail::Detail) -> bool {
-    use crate::activity::rules::{self, Layout};
     use crate::detail::{Category, Placement, notice_placement};
-    use opencode_kit::model::{NoticeKind, TextPhase};
-    if detail.placement(Category::Thinking) != Placement::Grouped
-        || s.session_revert(session).is_some()
-        || s.subagents_awaited(session) > 0
-    {
+    use crate::turns::{Block, Entry, Step, all_thoughts, fold_with_flags, step_halted};
+    use opencode_kit::model::NoticeKind;
+    if detail.placement(Category::Thinking) != Placement::Grouped || s.session_revert(session).is_some() || s.subagents_awaited(session) > 0 {
         return false;
     }
     let executing = s.is_session_executing(session);
     s.with_transcript(session, |t| {
-        let mut saw_grouped_after = false;
-        let mut saw_tool_after = false;
-        for m in t.messages.iter().rev() {
-            let a = match m {
-                Message::Assistant(a) => a,
-                Message::Notice(n) if n.kind != NoticeKind::Idle && notice_placement(n, detail) == Placement::Hidden => continue,
-                _ => return false,
-            };
-            if a.error.is_some()
-                || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind))
-                || (a.completed.is_some() && !executing)
-            {
-                return false;
-            }
-            for (pi, part) in a.parts.iter().enumerate().rev() {
-                match part {
-                    Part::Text { text } if text.trim().is_empty() => {}
-                    Part::Text { .. } => {
-                        let phase = a.text_phase(pi);
-                        let is_commentary = phase == Some(TextPhase::Commentary) || (phase != Some(TextPhase::FinalAnswer) && saw_tool_after);
-                        if is_commentary && detail.placement(Category::Commentary) == Placement::Grouped {
-                            saw_grouped_after = true;
-                        } else {
-                            return false;
-                        }
-                    }
-                    Part::Tool { name, status, payload, .. } => {
-                        saw_tool_after = true;
-                        let sum = payload.summary();
-                        let rule = rules::rule_summary(name, sum);
-                        if rule.hidden || (rules::stopped_summary(status, sum) && sum.input.empty_input) {
-                            continue;
-                        }
-                        if rule.alone || rule.category == Category::Subagents {
-                            return false;
-                        }
-                        let failed = rules::failed_summary(name, status, sum);
-                        if detail.placement(rule.category) == Placement::Grouped && (rule.layout != Layout::Event || !failed) {
-                            saw_grouped_after = true;
-                        } else {
-                            return false;
-                        }
-                    }
-                    Part::Reasoning { text, .. } if !text.trim().is_empty() => return saw_grouped_after,
-                    Part::Reasoning { .. } => {}
-                }
-            }
+        let start = t.messages.iter().enumerate().rposition(|(i, m)| match m {
+            Message::User { .. } | Message::Note { .. } | Message::Compaction(_) => true,
+            Message::Notice(n) if n.kind == NoticeKind::Idle => s.turn_diffs() && t.messages[..i].iter().rev()
+                .take_while(|m| !matches!(m, Message::Notice(n) if n.kind == NoticeKind::Idle))
+                .any(|m| matches!(m, Message::Assistant(a) if !a.changed.is_empty())),
+            Message::Notice(n) => !crate::detail::notice_folds(n, detail) && notice_placement(n, detail) != Placement::Hidden,
+            Message::Assistant(_) => aborted(m) && matches!(t.messages.get(i + 1), Some(Message::Assistant(_))),
+        }).map_or(0, |i| i + 1);
+        let turn = &t.messages[start..];
+        if !turn.iter().any(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(|p| matches!(p, Part::Reasoning { .. })))) {
+            return false;
         }
-        false
+        let entries = crate::timeline::entries(turn, detail);
+        let live = entries.iter().rev().find_map(|e| match e {
+            Entry::Step(a) => Some(!step_halted(a) && (a.completed.is_none() || executing)),
+            Entry::Idle => Some(false),
+            Entry::Notice(_) | Entry::Skip => None,
+        }).unwrap_or(false);
+        let blocks = fold_with_flags((session, start), &entries, live, detail, s.full_codemode(session), s.flatten_code_mode());
+        blocks.iter().rev().find_map(|b| match b {
+            Block::Group { steps, .. } if steps.iter().any(|st| matches!(st, Step::Thought { .. })) => Some(!all_thoughts(steps)),
+            Block::Thought { .. } => Some(false),
+            _ => None,
+        }).unwrap_or(true)
     }) == Some(true)
 }
 
@@ -267,14 +240,10 @@ fn activity<S: TimelineHost>(s: &S, session: &str) -> LiveActivity {
         Some((last, subagents))
     }).flatten();
     match step {
-        Some((Call::Shell, _)) => return LiveActivity::WaitingShell,
-        Some((Call::Script, _)) => return LiveActivity::WaitingScript,
-        Some((Call::Subagent, count)) => return LiveActivity::WaitingSubagents { count },
-        Some((Call::Other, _)) | None => {}
-    }
-    match s.subagents_awaited(session) {
-        0 => LiveActivity::Working,
-        count => LiveActivity::WaitingSubagents { count },
+        Some((Call::Shell, _)) => LiveActivity::WaitingShell,
+        Some((Call::Script, _)) => LiveActivity::WaitingScript,
+        Some((Call::Subagent, count)) => LiveActivity::WaitingSubagents { count },
+        Some((Call::Other, _)) | None => LiveActivity::Working,
     }
 }
 

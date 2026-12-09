@@ -162,39 +162,58 @@ pub struct LiveThoughts<'a> {
     pub has_details: bool,
 }
 
-/// Collects the consecutive trailing reasoning parts of the active unended run at the end of
-/// `messages`, matching `turns::ends_in_thought` and `turns::fold_with_flags`.
-pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &crate::detail::Detail, executing: bool) -> Option<LiveThoughts<'a>> {
+/// Walks consecutive trailing reasoning parts of the active unended run at the end of `messages`
+/// in reverse (`(msg_id, ordinal, body, streaming)`), without allocating, while `keep_going`
+/// returns `true`. Returns `true` when `keep_going` stopped early. Only the latest step must
+/// still be live (`a.completed.is_none() || executing`); earlier unhalted steps in the same
+/// trailing thought run stay part of it (`turns::take_tail`).
+pub(crate) fn walk_trailing_thoughts<'a>(
+    messages: &'a [opencode_kit::model::Message],
+    detail: &crate::detail::Detail,
+    executing: bool,
+    mut keep_going: impl FnMut(&'a str, usize, &'a str, bool) -> bool,
+) -> bool {
     use opencode_kit::model::{Message, NoticeKind, Part};
-    let mut found: Vec<(&'a str, usize, &'a str, bool)> = Vec::new();
-    'walk: for m in messages.iter().rev() {
+    let mut saw_live = false;
+    for m in messages.iter().rev() {
         let a = match m {
             Message::Assistant(a) => a,
             Message::Notice(n) if n.kind != NoticeKind::Idle && crate::detail::notice_placement(n, detail) == crate::detail::Placement::Hidden => continue,
             _ => break,
         };
-        if a.error.is_some()
-            || a.retry.is_some()
-            || a.failure.as_ref().is_some_and(|f| crate::timeline::interrupted(&f.kind))
-            || (a.completed.is_some() && !executing)
-        {
+        if crate::turns::step_halted(a) || (!saw_live && a.completed.is_some() && !executing) {
             break;
         }
-        let mut ordinal = a.parts.iter().filter(|p| matches!(p, Part::Reasoning { .. })).count();
+        saw_live = true;
+        let mut ordinal = None;
         for part in a.parts.iter().rev() {
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
                 Part::Reasoning { text, completed, .. } => {
-                    ordinal = ordinal.saturating_sub(1);
-                    found.push((&a.id, ordinal, text.as_str(), completed.is_none()));
+                    let ord = ordinal.get_or_insert_with(|| a.parts.iter().filter(|p| matches!(p, Part::Reasoning { .. })).count());
+                    *ord = ord.saturating_sub(1);
+                    if !keep_going(&a.id, *ord, text.as_str(), completed.is_none()) {
+                        return true;
+                    }
                 }
                 Part::Tool { name, status, payload, .. }
                     if crate::activity::rules::rule_summary(name, payload.summary()).hidden
                         || (crate::activity::rules::stopped_summary(status, payload.summary()) && payload.summary().input.empty_input) => {}
-                _ => break 'walk,
+                _ => return false,
             }
         }
     }
+    false
+}
+
+/// Collects the consecutive trailing reasoning parts of the active unended run at the end of
+/// `messages`, matching `turns::ends_in_thought` and `turns::fold_with_flags`.
+pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &crate::detail::Detail, executing: bool) -> Option<LiveThoughts<'a>> {
+    let mut found: Vec<(&'a str, usize, &'a str, bool)> = Vec::new();
+    walk_trailing_thoughts(messages, detail, executing, |msg, ord, body, streaming| {
+        found.push((msg, ord, body, streaming));
+        true
+    });
     if found.is_empty() {
         return None;
     }
@@ -515,14 +534,12 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
 fn step_steady<S: TimelineHost>(s: &S, clock: f64) -> bool {
     let seen = s.active_session_id().and_then(|id| crate::run_state::derive_raw(s, id).activity().map(|a| (id, a)));
     let detail = s.timeline_detail();
-    let placement = detail.placement(crate::detail::Category::Thinking);
-    let separate = placement == crate::detail::Placement::Separate;
-    let thought_folded = !separate
-        && seen.is_some_and(|(id, a)| a == LiveActivity::Thinking || crate::run_state::thought_folded_in_group(s, id, &detail));
+    let separate = detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
+    let holds = seen.is_some_and(|(id, a)| s.working_state().steady.borrow().holds_thinking(id, a, separate));
+    let thought_folded = holds && seen.is_some_and(|(id, _)| crate::run_state::thought_folded_in_group(s, id, &detail));
     // The heading only shows where thoughts group into the status line (`tail::turn_tail`).
-    let heading = seen.filter(|(id, a)| *a == LiveActivity::Thinking && placement == crate::detail::Placement::Grouped && s.session_revert(id).is_none() && s.subagents_awaited(id) == 0).and_then(|(id, _)| {
-        let executing = s.is_session_executing(id);
-        s.with_transcript(id, |t| live_thoughts(&t.messages, &detail, executing).and_then(|lt| lt.heading)).flatten()
+    let heading = seen.filter(|(_, a)| *a == LiveActivity::Thinking).and_then(|(id, _)| {
+        s.with_transcript(id, |t| crate::timeline::tail::grouped_live_thoughts(s, t, true, true, &detail).and_then(|lt| lt.heading)).flatten()
     });
     steady::step(
         &mut s.working_state().steady.borrow_mut(),

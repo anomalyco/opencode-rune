@@ -306,7 +306,7 @@ pub(super) struct Inputs<'a> {
     /// Whether this session's own server execution is active (`TimelineHost::is_session_executing`).
     pub executing: bool,
     /// Whether this session's own last turn can still stream or hold a live trailing thought
-    /// (false when reverted, when only detached subagents remain, or when a user wait/retry owns `TurnTail`).
+    /// (false when reverted, preparing, awaiting only detached subagents, or blocked on user wait/retry).
     pub turn_busy: bool,
     pub stopped: bool,
     /// A staged revert's boundary: it hides its message, all after it and the waiting steers.
@@ -351,10 +351,11 @@ impl<'a> Inputs<'a> {
         let detail = s.timeline_detail();
         let blocked_thinking = matches!(
             run.activity(),
-            Some(crate::run_state::LiveActivity::Preparing(_) | crate::run_state::LiveActivity::WaitingUser(_) | crate::run_state::LiveActivity::Retrying)
+            Some(crate::run_state::LiveActivity::WaitingUser(_) | crate::run_state::LiveActivity::Retrying)
         );
         let turn_busy = busy
             && revert.is_none()
+            && s.working_label_for(&t.session).is_none()
             && s.subagents_awaited(&t.session) == 0
             && !(blocked_thinking && turns::ends_in_thought(&t.messages[..shown], &detail, executing));
         Inputs {
@@ -583,7 +584,6 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
     }
     let had_open_turn = turn_build.is_open();
     let trailing_live = inp.turn_busy
-        && s.working_label_for(&t.session).is_none()
         && turn_build.has_live_step_since_idle(messages, inp.executing);
     turn_build.flush(s, t, &mut out, shown, trailing_live, detail, script_diffs, flatten_cm, turn_diffs);
     // Background shells and subagents that came back wait, each a notice of its own, in the
