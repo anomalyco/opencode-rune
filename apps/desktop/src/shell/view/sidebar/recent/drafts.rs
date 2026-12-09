@@ -3,9 +3,10 @@
 
 use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
 
-use super::recent_view;
-use super::rows::section_title;
-use super::*;
+use super::super::recent_view;
+use super::super::rows::section_title;
+use super::super::selection;
+use super::super::*;
 use crate::popup::{self, Item, Menu};
 use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
@@ -39,16 +40,16 @@ fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bo
     };
     let show_hints = crate::tab_hints::shown(s);
     let view = recent_view::current(s);
-    let sel_on = super::selection::enabled(s);
-    let sel_mod = super::selection::mod_held(s);
-    let sel_active = super::selection::is_active(s);
+    let sel_on = selection::enabled(s);
+    let sel_mod = selection::mod_held(s);
+    let sel_active = selection::is_active(s);
     let items = drafts.iter().map(|tab| {
         let uid = tab.uid();
         let active_tab = selected == Some(uid.as_str());
         let shortcut = nav_order.iter().take(9).position(|u| u == &uid).map(|i| i + 1);
         let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
         let sel_key = format!("tab:{uid}");
-        let multi_selected = sel_on && super::selection::is_selected(s, &sel_key);
+        let multi_selected = sel_on && selection::is_selected(s, &sel_key);
         let mut item = TabItem::new(uid.clone(), title).closable(true).marked(multi_selected);
         item = match shortcut {
             Some(n) => item.avatar(crate::view::tab_strip::draft_avatar(p, active_tab, n, show_hints)),
@@ -69,7 +70,7 @@ fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bo
         item.decorate(move |slot, _| {
             let slot = if sel_mod { slot.press_on_down() } else { slot };
             slot.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-                if super::selection::handle_context_menu(s, &sel_key, press, tx) {
+                if selection::handle_context_menu(s, &sel_key, press, tx) {
                     return;
                 }
                 open_draft_menu(s, &menu_uid, press, tx);
@@ -86,7 +87,7 @@ fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bo
         .busy_indicator(|k| session_view::style::tab_busy_glyph(k, 14.0))
         .label(t!("sidebar.inbox.section.drafts"))
         .on_select(|s: &mut App, id, tx| {
-            if super::selection::handle_press(s, &format!("tab:{id}"), tx) {
+            if selection::handle_press(s, &format!("tab:{id}"), tx) {
                 return;
             }
             s.select_tab(id, tx);

@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabStrip};
 
-use super::recent_drafts::{draft_tabs, drafts_section};
+mod drafts;
+use drafts::{draft_tabs, drafts_section};
 use super::recent_view::{self, GroupBy, RecentStatus, ViewGroup, ViewRow};
 use super::rows::{RECENT_ROW_GAP as ROW_GAP, RECENT_ROW_H as ROW_H, RECENT_TWO_LINE_H as TWO_LINE_H, RecentLine, section_title};
 use super::state::key;

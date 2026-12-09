@@ -196,7 +196,7 @@ pub(crate) fn bar(s: &App, p: &Pal) -> Option<El> {
 }
 
 /// Clears selection on mode switch or flag disable, and prunes rows that left the list.
-fn poll(s: &mut App, _tx: &mut Tx) -> bool {
+fn poll(s: &mut App, _now: f64, _tx: &mut Tx) -> bool {
     if !s.kernel.slots.untracked(&SIDEBAR_SELECTION).state.is_active() {
         return false;
     }

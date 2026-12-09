@@ -15,7 +15,6 @@ mod menu;
 pub(crate) mod grouping;
 pub(crate) mod pinned_area;
 pub(crate) mod recent;
-mod recent_drafts;
 pub(crate) mod recent_view;
 pub(crate) mod pins;
 pub(super) mod rows;

@@ -217,7 +217,7 @@ pub(super) fn visible_entries(s: &App) -> Vec<VisibleEntry> {
     let plans = plans(&rows, &items, &groups);
     let current = if s.settings_open() { None } else { s.current_tab() };
     let mut out = Vec::new();
-    let mut push_row = |i: usize| {
+    let push_row = |out: &mut Vec<VisibleEntry>, i: usize| {
         if let Some(info) = items[i].session {
             out.push(VisibleEntry {
                 key: format!("row:{}", rows[i].key),
@@ -243,17 +243,17 @@ pub(super) fn visible_entries(s: &App) -> Vec<VisibleEntry> {
         }
         if !plan.tabs.is_empty() {
             for i in tab_child_indices(&rows, &items, &by_key, plan) {
-                push_row(i);
+                push_row(&mut out, i);
             }
         }
         match plan.footer {
             Some(Footer::Group(g)) => {
                 let (indices, ..) = footer_indices(s, &rows, &items, &by_key, g);
                 for i in indices {
-                    push_row(i);
+                    push_row(&mut out, i);
                 }
             }
-            Some(Footer::Row(i)) => push_row(i),
+            Some(Footer::Row(i)) => push_row(&mut out, i),
             None => {}
         }
     }
