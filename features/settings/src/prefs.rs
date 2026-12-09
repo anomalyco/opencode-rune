@@ -251,6 +251,12 @@ impl crate::Settings {
         self.new_code_mode_timeline.unwrap_or(false)
     }
 
+    /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`):
+    /// show images, video, and audio a reply names in inline code (off by default).
+    pub fn transcript_media(&self) -> bool {
+        self.transcript_media.unwrap_or(false)
+    }
+
     /// Experimental › Timeline icon tiles (`timelineTiles`): unified 22 pt whisper-outline tiles
     /// and corner status pips for standalone subagent, script, shell, and notice rows (off by default).
     pub fn timeline_tiles(&self) -> bool {

@@ -113,6 +113,15 @@ pub const PREFERENCES: &[PreferenceRow] = &[
     .keywords("new code mode timeline flatten execute scripts tools"),
     PreferenceRow::switch(
         PreferencePage::Experimental,
+        PreferenceKey::new("settings-transcript-media", "transcript-media-switch"),
+        key!("settings.experimental.row.transcriptMedia.title"),
+        key!("settings.experimental.row.transcriptMedia.description"),
+        Settings::transcript_media,
+        |x, on| x.transcript_media = Some(on),
+    )
+    .keywords("media images video audio gallery screenshots timeline transcript"),
+    PreferenceRow::switch(
+        PreferencePage::Experimental,
         PreferenceKey::new("settings-timeline-tiles", "timeline-tiles-switch"),
         key!("rune.settings.experimental.row.timelineTiles.title"),
         key!("rune.settings.experimental.row.timelineTiles.description"),
