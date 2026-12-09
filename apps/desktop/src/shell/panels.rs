@@ -188,7 +188,7 @@ impl PanelsHost for App {
         let has_transient = !unlisted && st.is_some_and(|st| plugins.listed().any(|(_, p)| {
             owns_key(&st.tab_state, &p.manifest.id) && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
         }));
-        (has_transient, panel_sid, active_sid, unlisted, side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
+        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
         for (_, p) in plugins.listed() {
             let c = p.half.contribs.borrow();
             if !c.panels.is_empty() || c.menu_items.iter().any(|m| m.spec.menu == opencode_plugin_spec::MenuName::SessionPanel) {
@@ -247,7 +247,7 @@ impl PanelsHost for App {
             }
             if ok { return fast.finish(); }
         }
-        (2u8, crate::servers::runtime::active(self)).hash(&mut h);
+        2u8.hash(&mut h);
         match Tracked::untracked(&self.source) {
             crate::Source::Live { server, allow_send, .. } => (true, server.base.as_str(), server.is_local(), *allow_send).hash(&mut h),
             crate::Source::Fixture => (false, "", false, false).hash(&mut h),

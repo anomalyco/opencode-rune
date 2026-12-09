@@ -32,6 +32,9 @@ impl CostOnlyBumps {
                 *bumps = bumps.wrapping_add(delta);
             }
         } else {
+            if entries.len() >= 64 {
+                entries.remove(0);
+            }
             entries.push((id, after, delta));
         }
     }
