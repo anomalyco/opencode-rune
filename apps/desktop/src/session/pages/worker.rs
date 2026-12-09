@@ -179,6 +179,9 @@ mod pool {
                     i += 1;
                 }
             }
+            if !removed.is_empty() && state.entries.len() == 1 {
+                pool.cv.notify_all();
+            }
         }
         drop(removed);
     }
@@ -204,7 +207,7 @@ mod pool {
             if let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) {
                 entry.in_flight_fg = entry.in_flight_fg.saturating_sub(1);
             }
-            pool.cv.notify_one();
+            pool.cv.notify_all();
         }
     }
 
@@ -588,9 +591,9 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
                     let requeued = {
                         let mut state = q.lock().unwrap_or_else(PoisonError::into_inner);
                         let at = now();
-                        state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(at)));
                         match &mut *state {
                             QueueState::Running(inner) if inner.epoch == job.epoch => {
+                                inner.health.step(LaneHealthEvent::TransientFailure(at));
                                 inner.active.remove(&(job.epoch, job.key.clone(), job.cursor.clone(), explicit_open));
                                 job.limit = effective_limit;
                                 job.retry = job.retry.after_transient(at);
