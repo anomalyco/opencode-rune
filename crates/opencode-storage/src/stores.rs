@@ -258,14 +258,14 @@ pub struct PreviewStore<'a> {
 }
 
 impl PreviewStore<'_> {
-    /// Sets (`Some((updated_at, bytes))`) or removes a session's preview (500 ms; an unchanged
-    /// one writes nothing).
+    /// Sets (`Some((updated_at, bytes))`) or removes a session's preview (5 s; unchanged bytes
+    /// write nothing even when `updated_at` advances).
     pub fn set(&self, server: &str, session: &str, value: Option<(i64, Arc<[u8]>)>) {
         let key = (server.to_owned(), session.to_owned());
         let sum = value.as_ref().map(|(at, data)| (*at, twox_hash::XxHash3_64::oneshot(data)));
         {
             let mut cache = self.storage.cache();
-            if cache.preview_sums.get(&key).copied() == sum {
+            if cache.preview_sums.get(&key).map(|(_, hash)| *hash) == sum.map(|(_, hash)| hash) {
                 return;
             }
             match sum {
