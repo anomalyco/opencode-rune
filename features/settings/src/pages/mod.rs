@@ -449,6 +449,18 @@ pub fn select_preview<H: SettingsHost + PopupHost + 'static>(
     select_with_highlight(s, p, key, label, options.into_iter().map(|(id, title)| (id, title, true)).collect(), current, pick, Some(highlight))
 }
 
+pub(crate) fn select_choice<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    key: &str,
+    label: &str,
+    ch: &crate::preferences::ChoiceControl,
+) -> El {
+    let options = (ch.options)(s).into_iter().map(|(id, title)| (id, title, true)).collect();
+    let write = ch.set;
+    select_with_highlight(s, p, key, label, options, ch.current(s), move |host, id, tx| write.apply(host, id, tx), ch.preview)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
     s: &H,
@@ -457,7 +469,7 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
     label: &str,
     options: Vec<(String, String, bool)>,
     current: &str,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
+    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Copy + 'static,
     highlight: Option<fn(&mut dyn SettingsHost, &str)>,
 ) -> El {
     let shown = options.iter().find(|(id, _, _)| id == current).map_or_else(String::new, |(_, l, _)| l.clone());
