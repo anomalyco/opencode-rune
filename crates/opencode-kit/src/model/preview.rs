@@ -458,7 +458,7 @@ fn tokens(w: &mut W, t: Option<&Tokens>) {
     w.b(t.is_some());
     if let Some(t) = t {
         for v in [t.input, t.output, t.cache_read, t.cache_write, t.reasoning] {
-            w.n(v as usize);
+            w.u64(v);
         }
     }
 }
@@ -467,8 +467,7 @@ fn read_tokens(r: &mut R<'_>) -> Option<Option<Tokens>> {
     if !r.b()? {
         return Some(None);
     }
-    let mut n = || r.n().map(|v| v as u64);
-    Some(Some(Tokens { input: n()?, output: n()?, cache_read: n()?, cache_write: n()?, reasoning: n()? }))
+    Some(Some(Tokens { input: r.u64()?, output: r.u64()?, cache_read: r.u64()?, cache_write: r.u64()?, reasoning: r.u64()? }))
 }
 
 fn model(w: &mut W, m: Option<&ModelRef>) {

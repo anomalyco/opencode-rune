@@ -42,6 +42,7 @@ pub struct Assistant {
     pub parts: Parts,
     pub cost: f64,
     /// Inline 32-bit step tokens; counters exceeding `u32::MAX` spill into `cold.tokens_overflow`.
+    /// Mutate via [`Self::set_tokens`] / [`Self::update_tokens`] to keep `tokens` and `cold` in sync.
     pub tokens: PackedTokens,
     /// When it started, or 0 when unknown.
     pub created: i64,
@@ -56,6 +57,7 @@ pub struct Assistant {
     /// The agent that ran it, as the footer names it when agents are shown. Interned via [`super::intern_agent`].
     pub agent: Option<InternedStr>,
     /// Rare per-step fields (`error`, `failure`, `retry`, `text_phases`, `changed`, token overflow).
+    /// Mutate via [`Self::set_tokens`] / `set_*` helpers so overflow tokens and empty boxes stay in sync.
     pub cold: Option<Box<AssistantCold>>,
 }
 
@@ -96,7 +98,7 @@ impl Assistant {
 
     #[inline]
     pub fn has_tokens(&self) -> bool {
-        self.tokens.is_some()
+        self.tokens().is_some()
     }
 
     #[inline]

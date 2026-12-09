@@ -32,7 +32,7 @@ pub fn last_with_usage_at(t: &Transcript, boundary: Option<&str>, held: impl Fn(
             Message::Compaction(c) if c.status == CompactionStatus::Completed && held(&c.id) => return None,
             // A step without usage is passed over before asking whether it's held: the host's
             // answer costs a lookup, and a long session's steps mostly carry none.
-            Message::Assistant(a) if a.tokens.is_some() && held(&a.id) => return Some(i),
+            Message::Assistant(a) if a.has_tokens() && held(&a.id) => return Some(i),
             _ => {}
         }
     }

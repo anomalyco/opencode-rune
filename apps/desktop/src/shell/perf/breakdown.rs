@@ -7,8 +7,9 @@
 //! - **Frozen captures:** `app.*` entries are sampled live at export time even when exporting a
 //!   frozen capture, whereas `rune.*` procwatch gauges retain their freeze-time values.
 //! - **Scope mix:** `app.media.*`, `app.session_view.tls`, `app.storage.cache`, `app.plugins.vm_app`,
-//!   and `PickerReads`'s `GLOBAL_INTERN` pool are process-wide (or UI-thread-wide); the remaining `app.*`
-//!   keys reflect the exporting window (including its active and parked server halves in `App::checkout`).
+//!   `app.model.interners`, and `PickerReads`'s `GLOBAL_INTERN` pool are process-wide (or UI-thread-wide);
+//!   the remaining `app.*` keys reflect the exporting window (including its active and parked server halves
+//!   in `App::checkout`).
 //! - **Calling VM:** because `start_export` runs synchronously inside `Diagnostics.PerfExportAsync`,
 //!   the calling `perf` plugin window VM is currently borrowed and reports `0` safely via `try_borrow`.
 //! - Walks active and parked server halves without swapping or bumping `Tracked` cells,

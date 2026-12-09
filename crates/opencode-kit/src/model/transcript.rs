@@ -12,7 +12,7 @@ use self::streaming::{
 };
 
 use super::{
-    Assistant, Compaction, CompactionStatus, Message, OptTimestamp, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus,
+    Assistant, AssistantCold, Compaction, CompactionStatus, Message, OptTimestamp, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus,
     compaction, intern_agent, model_of, notice, parse_attachments, s, set_user_created, strings, tool,
 };
 
@@ -712,16 +712,26 @@ fn message_eq(a: &Message, b: &Message) -> bool {
     }
 }
 
+fn assistant_cold_eq(a: Option<&AssistantCold>, b: Option<&AssistantCold>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(c), None) | (None, Some(c)) => {
+            let AssistantCold { text_phases, error, failure, retry, changed, tokens_overflow: _ } = c;
+            text_phases.is_empty() && error.is_none() && failure.is_none() && retry.is_none() && changed.is_empty()
+        }
+        (
+            Some(AssistantCold { text_phases: atp, error: ae, failure: af, retry: ar, changed: ach, tokens_overflow: _ }),
+            Some(AssistantCold { text_phases: btp, error: be, failure: bf, retry: br, changed: bch, tokens_overflow: _ }),
+        ) => atp == btp && ae == be && af == bf && ar == br && ach == bch,
+    }
+}
+
 fn assistant_eq(a: &Assistant, b: &Assistant) -> bool {
-    let Assistant { id: ai, completed: ac, parts: ap, cost: aco, tokens: _, created: acr, first_token: aft, streamed: as_, model: am, agent: aag, cold: _ } = a;
-    let Assistant { id: bi, completed: bc, parts: bp, cost: bco, tokens: _, created: bcr, first_token: bft, streamed: bs, model: bm, agent: bag, cold: _ } = b;
+    let Assistant { id: ai, completed: ac, parts: ap, cost: aco, tokens: _, created: acr, first_token: aft, streamed: as_, model: am, agent: aag, cold: acold } = a;
+    let Assistant { id: bi, completed: bc, parts: bp, cost: bco, tokens: _, created: bcr, first_token: bft, streamed: bs, model: bm, agent: bag, cold: bcold } = b;
     ai == bi && ac == bc && acr == bcr && aft == bft && as_ == bs && aco.to_bits() == bco.to_bits()
         && a.tokens() == b.tokens()
-        && a.text_phases() == b.text_phases()
-        && a.error() == b.error()
-        && a.failure() == b.failure()
-        && a.retry() == b.retry()
-        && a.changed() == b.changed()
+        && assistant_cold_eq(acold.as_deref(), bcold.as_deref())
         && am == bm && aag == bag
         && ap.len() == bp.len() && ap.iter().zip(bp.iter()).all(|(x, y)| part_eq(x, y))
 }

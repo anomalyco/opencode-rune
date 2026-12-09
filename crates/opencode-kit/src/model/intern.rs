@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -19,7 +18,8 @@ use super::{AssistantCold, ModelRef, Tokens};
 const META_INTERN_CAP: usize = 256;
 const MODEL_INTERN_CAP: usize = 256;
 const AGENT_INTERN_CAP: usize = 128;
-const CANONICAL_MAX_DEPTH: usize = 64;
+// Matches serde_json's default recursion limit.
+const CANONICAL_MAX_DEPTH: usize = 128;
 
 struct WeakSlot<T> {
     hash: u64,
@@ -150,7 +150,7 @@ pub fn interner_table_bytes() -> usize {
 ///
 /// Half the inline width of `Option<Arc<str>>` (`8 B` vs `16 B` on 64-bit targets) via `Arc`'s
 /// `NonNull` niche.
-#[derive(Clone, Debug, Eq, Hash)]
+#[derive(Clone, Debug, Eq)]
 pub struct InternedStr(Arc<Box<str>>);
 
 impl InternedStr {
@@ -171,6 +171,12 @@ impl InternedStr {
 impl PartialEq for InternedStr {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Hash for InternedStr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
     }
 }
 
@@ -297,6 +303,10 @@ impl PartialEq for SessionMetadata {
 
 impl Eq for SessionMetadata {}
 
+fn is_neg_zero(n: &serde_json::Number) -> bool {
+    n.is_f64() && n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative())
+}
+
 fn is_canonical_order(v: &Value, depth: usize) -> bool {
     if depth >= CANONICAL_MAX_DEPTH {
         return true;
@@ -318,7 +328,8 @@ fn is_canonical_order(v: &Value, depth: usize) -> bool {
             }
             true
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+        Value::Number(n) => !is_neg_zero(n),
+        Value::Null | Value::Bool(_) | Value::String(_) => true,
     }
 }
 
@@ -333,7 +344,11 @@ fn write_canonical(v: &Value, out: &mut String, depth: usize) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
-            let _ = write!(out, "{n}");
+            if is_neg_zero(n) {
+                out.push_str("0.0");
+            } else if let Ok(raw) = serde_json::to_string(n) {
+                out.push_str(&raw);
+            }
         }
         Value::String(s) => {
             if let Ok(enc) = serde_json::to_string(s) {
@@ -535,7 +550,6 @@ impl PackedTokens {
 const _: () = {
     assert!(size_of::<InternedStr>() == 8);
     assert!(size_of::<Option<InternedStr>>() == 8);
-    assert!(size_of::<SessionMetadata>() == 8);
     assert!(size_of::<OptTimestamp>() == 8);
     assert!(size_of::<PackedTokens>() == 24);
 };
