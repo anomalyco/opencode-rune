@@ -66,7 +66,7 @@ impl Session {
         if saved.as_str() != code {
             return None;
         }
-        let password = paired.password.expose_secret(SecretString::new);
+        let password = paired.password.expose_secret(|pw| SecretString::new(pw));
         Some((saved.clone(), pairing::Pairing { url: paired.url.clone(), password }))
     }
 
