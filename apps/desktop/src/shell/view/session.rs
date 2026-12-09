@@ -222,7 +222,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         if min_h_zero {
             page = page.min_h(0.0);
         }
-        page = page
+        page
             .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
                 let nav = s.kernel.slots.untracked(&crate::message_nav::MESSAGE_NAV);
                 if nav.page.get() != Some(r) {
