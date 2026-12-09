@@ -2,7 +2,7 @@
 //!
 //! Smooths 32 ms or 100 ms server delta batches into steady per-frame byte flow, strictly causal
 //! (`cursor <= arrived`), Markdown-safe (never flashes unclosed `*`, `` ` ``, `[label](url`, or
-//! dangling block markers), strictly monotonic, and draining over 80 ms when a turn ends.
+//! dangling block markers), strictly monotonic, and draining over 90 ms when a turn ends.
 
 use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet, VecDeque}};
 
@@ -63,15 +63,19 @@ enum Poll {
 enum DripPhase {
     #[default]
     Streaming,
+    /// Superseded mid-turn by later content: commits full length for one frame with `paced` active
+    /// so `.reveal(fade)` fades the flushed tail, then retires to [`Self::Done`] on the next wake.
+    SupersededFlush,
     /// Turn ended with buffered bytes still unreleased; drains linearly over [`DRAIN`].
     Draining { started_at: f64, from: usize },
-    /// Fully caught up after the turn ended.
+    /// Fully caught up after the turn ended or a superseded flush retired.
     Done,
 }
 
 struct DripEvent<'a> {
     text: &'a str,
     live: bool,
+    superseded: bool,
     instant: bool,
     now: f64,
     step_dt: f64,
@@ -160,9 +164,10 @@ impl Drip {
 
     /// Advances the drip state machine against `ev.text` at `ev.now`.
     fn step(&mut self, ev: DripEvent<'_>) -> DripEffects {
-        let DripEvent { text, live, instant, now, step_dt } = ev;
+        let DripEvent { text, live, superseded, instant, now, step_dt } = ev;
         let len = text.len();
-        let was_behind = self.shown < self.last_len || self.cursor < self.last_len as f64;
+        let was_behind = self.cursor < self.last_len as f64
+            || (matches!(self.phase, DripPhase::Draining { .. }) && self.shown < self.last_len);
         let stalled = was_behind && (now - self.last_tick) > STALL_SNAP_SECS;
         if instant || len < self.last_len || stalled {
             let shown_changed = self.shown != len;
@@ -173,6 +178,16 @@ impl Drip {
             self.last_tick = now;
             self.phase = if live { DripPhase::Streaming } else { DripPhase::Done };
             return DripEffects { shown_changed, next_wake: None };
+        }
+        if superseded {
+            let flushing = self.shown < len;
+            self.cursor = len as f64;
+            self.shown = len;
+            self.last_len = len;
+            self.last_arrival = now;
+            self.last_tick = now;
+            self.phase = if flushing { DripPhase::SupersededFlush } else { DripPhase::Done };
+            return DripEffects { shown_changed: flushing, next_wake: flushing.then_some(step_dt) };
         }
         if len > self.last_len {
             let added = (len - self.last_len) as f64;
@@ -223,12 +238,12 @@ impl Drip {
                 self.cursor = c.max(self.cursor).min(len as f64);
                 if done >= 1.0 { len } else { self.cursor.floor() as usize }
             }
-            DripPhase::Done => {
+            DripPhase::SupersededFlush | DripPhase::Done => {
                 self.cursor = len as f64;
                 len
             }
         };
-        let snapped = if target >= len && !matches!(self.phase, DripPhase::Streaming) {
+        let snapped = if target >= len && matches!(self.phase, DripPhase::Draining { .. } | DripPhase::Done) {
             self.phase = DripPhase::Done;
             len
         } else {
@@ -240,7 +255,7 @@ impl Drip {
             self.phase = DripPhase::Done;
         }
         let next_wake = match self.phase {
-            DripPhase::Streaming if self.cursor < len as f64 || self.shown < len => Some(step_dt),
+            DripPhase::Streaming if self.cursor < len as f64 => Some(step_dt),
             DripPhase::Draining { started_at, .. } if self.shown < len => {
                 Some(step_dt.min((started_at + DRAIN - now).max(0.0)))
             }
@@ -311,7 +326,7 @@ impl Hold {
         for (session, messages) in drip.drain() {
             for (message, parts) in messages {
                 for (part, d) in parts {
-                    had_unreleased |= d.shown < d.last_len;
+                    had_unreleased |= d.shown < d.last_len || matches!(d.phase, DripPhase::SupersededFlush);
                     if d.last_len > 0 {
                         Self::mark_seen(&mut seen, &mut seen_order, &session, &message, part);
                     }
@@ -499,7 +514,7 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
             if from == 0 { pending.clear(); }
             let mut drip = hold.drip.borrow_mut();
             // Keep already-active drips in the current turn alive across an appended `Idle` notice or
-            // `live` flip so buffered text drains smoothly over 80 ms instead of snapping at turn end.
+            // `live` flip so buffered text drains smoothly over 90 ms instead of snapping at turn end.
             let part_has_content = |p: &opencode_kit::model::Part| match p {
                 opencode_kit::model::Part::Tool(_) => true,
                 opencode_kit::model::Part::Text { text } | opencode_kit::model::Part::Reasoning { text, .. } => {
@@ -552,7 +567,7 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                         && d.last_len > 0
                     {
                         Hold::unmark_seen(&mut seen, sid, &a.id, i);
-                        let _ = d.step(DripEvent { text: "", live: false, instant: true, now, step_dt });
+                        let _ = d.step(DripEvent { text: "", live: false, superseded: false, instant: true, now, step_dt });
                         tail_stepped = true;
                     }
                     continue;
@@ -565,7 +580,6 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                     Hold::mark_seen(&mut seen, &mut seen_order, sid, &a.id, i);
                     continue;
                 }
-                let part_instant = instant || superseded;
                 let (d, created_behind) = if let Some(d) = drip.get_mut(sid).and_then(|sm| sm.get_mut(&a.id)).and_then(|p| p.get_mut(&i)) {
                     (d, false)
                 } else {
@@ -583,13 +597,13 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
                         Some(m) => m,
                         None => sess_map.entry(a.id.clone()).or_default(),
                     };
-                    let d = msg_map.entry(i).or_insert_with(|| Drip::new(text, part_live, already_seen, part_instant, now));
+                    let d = msg_map.entry(i).or_insert_with(|| Drip::new(text, part_live, already_seen, instant, now));
                     let behind = d.shown < text.len();
                     (d, behind)
                 };
                 let was_draining = d.shown < d.last_len;
                 d.message = mi;
-                let effects = d.step(DripEvent { text, live: part_live, instant: part_instant, now, step_dt });
+                let effects = d.step(DripEvent { text, live: part_live, superseded, instant, now, step_dt });
                 tail_stepped |= created_behind || effects.shown_changed || (d.shown < d.last_len) != was_draining;
                 if let Some(w) = effects.next_wake {
                     next = next.min(w);
@@ -660,27 +674,27 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
 /// `- `, `### `, ``` ``` ```, `| ---`) or incomplete table row so a new block never mounts
 /// half-empty. Inline delimiter closing (`**`, `` ` ``, `[label](url`) is handled by
 /// `rune-kit::markdown::stream`.
-fn snap_stream_slice(text: &str, mut n: usize) -> usize {
-    if n >= text.len() {
-        return text.len();
-    }
+fn snap_stream_slice(text: &str, n: usize) -> usize {
+    let mut n = n.min(text.len());
     while n > 0 && !text.is_char_boundary(n) {
         n -= 1;
     }
     let bytes = text.as_bytes();
-    let mut w = n;
-    for _ in 0..16 {
-        if w == 0 {
-            break;
+    if n < text.len() && !bytes.get(n).is_some_and(u8::is_ascii_whitespace) {
+        let mut w = n;
+        for _ in 0..16 {
+            if w == 0 {
+                break;
+            }
+            let c = bytes[w - 1];
+            if c == b' ' || b"\n\t.,!?;:)]".contains(&c) {
+                break;
+            }
+            w -= 1;
         }
-        let c = bytes[w - 1];
-        if c == b' ' || b"\n\t.,!?;:)]".contains(&c) {
-            break;
+        if w > 0 && text.is_char_boundary(w) && (n - w) < 16 {
+            n = w;
         }
-        w -= 1;
-    }
-    if w > 0 && text.is_char_boundary(w) && (n - w) < 16 {
-        n = w;
     }
     // Hold back an incomplete trailing Markdown table row (`| ...` without its closing `\n`)
     // so columns never snap mid-row before the cells finish.
@@ -724,7 +738,10 @@ fn is_bare_block_prefix(line: &str) -> bool {
     if line.is_empty() {
         return true;
     }
-    if line.bytes().all(|b| b == b'#') {
+    if line.bytes().all(|b| b == b'#')
+        || line.bytes().all(|b| b == b'`')
+        || line.bytes().all(|b| b == b'~')
+    {
         return true;
     }
     if matches!(line, "-" | "*" | "+" | ">" | "|" | "---" | "***" | "___") {
