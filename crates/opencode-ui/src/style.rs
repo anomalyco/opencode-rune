@@ -500,34 +500,39 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
     }
 }
 
-/// Compact Markdown style for user message bubbles (`p.layer2` / pending `p.layer1`): keeps
-/// [`bubble_font`], scaled-down [`bubble_headings`], a code-span fill legible on the bubble
-/// surface, and compact block/list margins.
+/// Shared spacing metrics for [`user_markdown_style`] and `session_view::user_markdown` height math.
+pub struct UserMdLayout {
+    pub para: (f32, f32), pub headings: [(f32, f32); 4], pub list: (f32, f32), pub list_nested: (f32, f32),
+    pub list_margin: (f32, f32), pub block_margin: (f32, f32), pub code_pad: (f32, f32), pub rule: (f32, f32), pub image: (f32, f32),
+}
+pub const USER_MD: UserMdLayout = UserMdLayout {
+    para: (0.0, 8.0), headings: [(12.0, 4.0), (10.0, 4.0), (8.0, 3.0), (8.0, 2.0)], list: (20.0, 3.0),
+    list_nested: (14.0, 22.0), list_margin: (4.0, 8.0), block_margin: (6.0, 8.0), code_pad: (10.0, 8.0), rule: (10.0, 10.0), image: (8.0, 8.0),
+};
+/// Compact Markdown style for user message bubbles (`p.layer2` / pending `p.layer1`).
 pub fn user_markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
     let [h1, h2, h3, h4] = bubble_headings();
     let code_span_bg = p.text.alpha(if p.forced { 0.16 } else if p.dark { 0.11 } else { 0.085 });
+    let m = USER_MD;
     markdown_style(p, color, width)
         .body_font(bubble_font(p.dark))
-        .heading_font(1, h1)
-        .heading_font(2, h2)
-        .heading_font(3, h3)
-        .heading_font(4, h4)
+        .heading_font(1, h1).heading_font(2, h2).heading_font(3, h3).heading_font(4, h4)
         .inline_code_bg(code_span_bg)
-        .paragraph_margin(0.0, 8.0)
-        .heading_margin(1, 12.0, 4.0)
-        .heading_margin(2, 10.0, 4.0)
-        .heading_margin(3, 8.0, 3.0)
-        .heading_margin(4, 8.0, 2.0)
-        .list(20.0, 3.0)
-        .list_nested_indent(14.0, 22.0)
-        .list_margin(4.0, 8.0)
+        .paragraph_margin(m.para.0, m.para.1)
+        .heading_margin(1, m.headings[0].0, m.headings[0].1)
+        .heading_margin(2, m.headings[1].0, m.headings[1].1)
+        .heading_margin(3, m.headings[2].0, m.headings[2].1)
+        .heading_margin(4, m.headings[3].0, m.headings[3].1)
+        .list(m.list.0, m.list.1)
+        .list_nested_indent(m.list_nested.0, m.list_nested.1)
+        .list_margin(m.list_margin.0, m.list_margin.1)
         .task_checkbox(13.0, 2.0, 1.0, Some(4.0), checkbox(p, true), checkbox_mark(p), checkbox(p, false), checkbox_border(p))
-        .quote_margin(6.0, 8.0)
-        .code_margin(6.0, 8.0)
-        .code_block_padding(10.0, 8.0)
-        .table_margin(6.0, 8.0)
-        .rule_margin(10.0, 10.0)
-        .image_margin(8.0, 8.0)
+        .quote_margin(m.block_margin.0, m.block_margin.1)
+        .code_margin(m.block_margin.0, m.block_margin.1)
+        .code_block_padding(m.code_pad.0, m.code_pad.1)
+        .table_margin(m.block_margin.0, m.block_margin.1)
+        .rule_margin(m.rule.0, m.rule.1)
+        .image_margin(m.image.0, m.image.1)
 }
 
 /// Configures Markdown tables for the active [`crate::readability::TableLook`].

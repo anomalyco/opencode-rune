@@ -279,7 +279,7 @@ fn find_shape(s: &mut dyn FindHost, current: &str) -> Option<u64> {
         let shown = t.visible_len(revert);
         // Outlines read as their words only while a plugin draws them (Rune UI).
         let outlines = s.code_block_lang("ui");
-        let user_md = session_view::user_markdown::enabled();
+        let user_md = s.user_markdown_enabled();
         let live = t.busy() && !s.is_session_stopped(current) && revert.is_none();
         let version = s.transcript_version(current);
         let flags = u64::from(live) << 2 | u64::from(outlines) << 1 | u64::from(user_md);

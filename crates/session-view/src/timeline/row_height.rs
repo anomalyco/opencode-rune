@@ -462,7 +462,7 @@ fn plain_visible_tenths(line: &str) -> usize {
 }
 
 fn estimate_user(id: &str, text: &str, col_w: f32, fold_user: bool) -> Option<f32> {
-    if text.is_empty() || crate::user_markdown::active_on(text) { return None; }
+    if text.is_empty() || (crate::user_markdown::enabled() && (text.len() > ESTIMATE_MAX_BYTES || crate::user_markdown::has_markdown(text))) { return None; }
     let slice = cap_utf8(text, ESTIMATE_MAX_BYTES).trim_end();
     // Narrow comment-card bubbles use a fixed 342 pt width (`parts.rs`, > `col_w * 0.82` when `col_w < 417.1`).
     if slice.is_empty() || slice.contains("ses_") || !opencode_kit::mention::user_mentions(id).is_empty()

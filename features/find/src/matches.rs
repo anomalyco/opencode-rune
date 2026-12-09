@@ -102,15 +102,17 @@ pub fn unfold_if_hidden(s: &mut dyn FindHost, sid: &str, row_key: &str, end_byte
     let wrap_w = session_view::fold::text_width(vp, quotes);
     let bubble_lh = session_view::style::bubble_font(true).line_px();
     let clear = session_view::fold::SHOW as f32 * bubble_lh - session_view::fold::FADE;
-    let hit_h = if session_view::user_markdown::active_on(&body) {
-        if session_view::user_markdown::visual_lines(&body, wrap_w) <= session_view::fold::OVER {
+    let hit_h = if s.user_markdown_enabled() && session_view::user_markdown::has_markdown(&body) {
+        let over_limit = (session_view::fold::OVER as f32 + 2.0) * bubble_lh;
+        let vis_h = session_view::user_markdown::visual_height_capped(&body, wrap_w, false, over_limit);
+        if (vis_h / bubble_lh.max(1.0)).round() as usize <= session_view::fold::OVER {
             return false;
         }
         let end = body.ceil_char_boundary(end_byte.min(body.len()));
-        session_view::user_markdown::visual_height(&body[..end], wrap_w)
+        session_view::user_markdown::visual_height_capped(&body[..end], wrap_w, false, clear + bubble_lh)
     } else {
         let shown = s.bubble_text(id, &body);
-        if session_view::fold::lines(&shown, wrap_w) <= session_view::fold::OVER {
+        if session_view::fold::plain_lines(&shown, wrap_w) <= session_view::fold::OVER {
             return false;
         }
         let end = shown.ceil_char_boundary(end_byte.min(shown.len()));
