@@ -19,7 +19,7 @@ use office_protocol::{
 };
 use vello::wgpu;
 
-use super::iosurface::{self, AllocResult, MachSender, SharedAllocation, is_metal_device};
+use super::iosurface::{self, AllocResult, MachSender, SharedAllocation};
 use super::swizzle::BgraSwizzle;
 use super::{ExportOutcome, SlotCredits, SlotReleaseMsg};
 
@@ -116,9 +116,7 @@ impl MacLane {
         offer: GpuLaneOffer,
         credits: Arc<SlotCredits>,
     ) -> Result<Self, String> {
-        if !is_metal_device(device) {
-            return Err("macOS GPU lane requires wgpu's Metal backend".to_owned());
-        }
+        iosurface::verify_unified_metal_device(device)?;
         let nonce_bytes = parse_session_nonce_bytes(&offer.session_nonce)
             .ok_or_else(|| "invalid GPU lane session nonce".to_owned())?;
         let service_name = mach_service_name(&offer.session_nonce, offer.epoch);

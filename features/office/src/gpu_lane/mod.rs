@@ -11,6 +11,7 @@
 pub(crate) mod mac_mach;
 mod machine;
 
+use std::collections::VecDeque;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
@@ -28,6 +29,74 @@ use office_protocol::{
 
 pub use machine::{GpuLaneState, PendingOffer, RegisteredSlot, SlotWatermark};
 use machine::{GpuLaneEffect, GpuLaneEvent, select_transport, step};
+
+/// Explicit lifecycle state machine for one accepted [`GpuFrameLease`].
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseState {
+    Pending,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Armed,
+    Released,
+    Abandoned,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+enum LeaseEvent {
+    #[cfg(target_os = "windows")]
+    FenceSignaled,
+    #[cfg(target_os = "macos")]
+    ArmCompleted,
+    #[cfg(target_os = "macos")]
+    Completed,
+    Abandoned,
+    Dropped,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+enum LeaseEffect {
+    None,
+    ClearOnly,
+    Release(GpuSlotRelease),
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn step_lease(state: &mut LeaseState, event: LeaseEvent, release_fence_value: u64) -> LeaseEffect {
+    match (*state, event) {
+        #[cfg(target_os = "windows")]
+        (LeaseState::Pending, LeaseEvent::FenceSignaled) => {
+            *state = LeaseState::Released;
+            LeaseEffect::Release(GpuSlotRelease::FenceSignaled { fence_value: release_fence_value })
+        }
+        #[cfg(target_os = "macos")]
+        (LeaseState::Pending, LeaseEvent::ArmCompleted) => {
+            *state = LeaseState::Armed;
+            LeaseEffect::None
+        }
+        #[cfg(target_os = "macos")]
+        (LeaseState::Armed, LeaseEvent::Completed) => {
+            *state = LeaseState::Released;
+            LeaseEffect::Release(GpuSlotRelease::Completed { sequence: release_fence_value })
+        }
+        #[cfg(target_os = "macos")]
+        (LeaseState::Pending, LeaseEvent::Completed) => LeaseEffect::None,
+        (LeaseState::Pending | LeaseState::Armed, LeaseEvent::Abandoned) => {
+            *state = LeaseState::Abandoned;
+            LeaseEffect::ClearOnly
+        }
+        (LeaseState::Pending | LeaseState::Armed, LeaseEvent::Dropped) => {
+            *state = LeaseState::Released;
+            LeaseEffect::Release(GpuSlotRelease::Discarded)
+        }
+        (LeaseState::Released | LeaseState::Abandoned, _) => LeaseEffect::None,
+        #[cfg(target_os = "windows")]
+        (LeaseState::Armed, LeaseEvent::FenceSignaled) => LeaseEffect::None,
+        #[cfg(target_os = "macos")]
+        (LeaseState::Armed, LeaseEvent::ArmCompleted) => LeaseEffect::None,
+    }
+}
 
 /// RAII lease for one accepted cross-process GPU frame.
 ///
@@ -50,93 +119,73 @@ pub struct GpuFrameLease {
     pub release_fence_value: u64,
     #[cfg(target_os = "macos")]
     pub created_at: rune::time::Instant,
-    #[cfg(target_os = "macos")]
-    armed: AtomicBool,
-    released: AtomicBool,
+    state: Mutex<LeaseState>,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl GpuFrameLease {
+    fn apply(&self, event: LeaseEvent) {
+        let effect = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            step_lease(&mut state, event, self.release_fence_value)
+        };
+        match effect {
+            LeaseEffect::None => {}
+            LeaseEffect::ClearOnly => {
+                #[cfg(target_os = "macos")]
+                IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
+                clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
+            }
+            LeaseEffect::Release(release) => {
+                #[cfg(target_os = "macos")]
+                IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
+                clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
+                if is_epoch_active(self.epoch) {
+                    crate::engine::send(
+                        Request::ReleaseGpuSlot {
+                            epoch: self.epoch,
+                            slot_id: self.slot_id,
+                            generation: self.generation,
+                            release,
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
     /// Windows: marks the frame as imported on Rune's D3D12 queue (which already queued a signal
     /// on `release_fence_name` for `release_fence_value`) and returns `FenceSignaled`.
     #[cfg(target_os = "windows")]
     pub fn mark_fence_signaled(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
-            if is_epoch_active(self.epoch) {
-                crate::engine::send(
-                    Request::ReleaseGpuSlot {
-                        epoch: self.epoch,
-                        slot_id: self.slot_id,
-                        generation: self.generation,
-                        release: GpuSlotRelease::FenceSignaled { fence_value: self.release_fence_value },
-                    },
-                    None,
-                );
-            }
-        }
+        self.apply(LeaseEvent::FenceSignaled);
     }
 
     /// macOS: arms `mark_completed` once `Frame::surface_texture` has succeeded and returned a
     /// live `ImportedSurface` retaining the `PixelBuffer` and its `on_release` callback.
     #[cfg(target_os = "macos")]
     pub fn arm_completed(&self) {
-        self.armed.store(true, Ordering::Release);
+        self.apply(LeaseEvent::ArmCompleted);
     }
 
     /// macOS: invoked from `PixelBuffer::on_release` once every host reference, `CVMetalTexture`,
     /// and Metal command buffer sampling this `IOSurface` has retired.
     #[cfg(target_os = "macos")]
     pub fn mark_completed(&self) {
-        if !self.armed.load(Ordering::Acquire) {
-            return;
-        }
-        if !self.released.swap(true, Ordering::AcqRel) {
-            IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
-            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
-            if is_epoch_active(self.epoch) {
-                crate::engine::send(
-                    Request::ReleaseGpuSlot {
-                        epoch: self.epoch,
-                        slot_id: self.slot_id,
-                        generation: self.generation,
-                        release: GpuSlotRelease::Completed { sequence: self.release_fence_value },
-                    },
-                    None,
-                );
-            }
-        }
+        self.apply(LeaseEvent::Completed);
     }
 
     /// Suppresses individual slot release after `DisableGpuLane` already tore down `self.epoch`.
     pub fn mark_abandoned(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            #[cfg(target_os = "macos")]
-            IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
-            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
-        }
+        self.apply(LeaseEvent::Abandoned);
     }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Drop for GpuFrameLease {
     fn drop(&mut self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            #[cfg(target_os = "macos")]
-            IN_FLIGHT_SLOTS.fetch_sub(1, Ordering::AcqRel);
-            clear_slot_in_flight(self.epoch, self.slot_id, self.generation);
-            if is_epoch_active(self.epoch) {
-                crate::engine::send(
-                    Request::ReleaseGpuSlot {
-                        epoch: self.epoch,
-                        slot_id: self.slot_id,
-                        generation: self.generation,
-                        release: GpuSlotRelease::Discarded,
-                    },
-                    None,
-                );
-            }
-        }
+        self.apply(LeaseEvent::Dropped);
     }
 }
 
@@ -330,76 +379,109 @@ fn generate_session_nonce() -> Option<String> {
     None
 }
 
+fn step_locked(guard: &mut Controller, event: GpuLaneEvent) -> (Vec<GpuLaneEffect>, bool, Option<u32>) {
+    let effects = step(&mut guard.state, event);
+    mirror_state(&guard.state);
+    let keep_mach = matches!(
+        guard.state,
+        GpuLaneState::Negotiating { pending: Some(_), .. } | GpuLaneState::Active { .. }
+    );
+    #[cfg(target_os = "macos")]
+    let pid = guard.child_pid;
+    #[cfg(not(target_os = "macos"))]
+    let pid: Option<u32> = None;
+    (effects, !keep_mach, pid)
+}
+
 fn dispatch(build: impl FnOnce(&mut Controller) -> GpuLaneEvent) -> bool {
-    let (effects, stop_mach, child_pid) = {
+    let initial = {
         let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
         let event = build(&mut guard);
-        let effects = step(&mut guard.state, event);
-        mirror_state(&guard.state);
-        let keep_mach = matches!(
-            guard.state,
-            GpuLaneState::Negotiating { pending: Some(_), .. } | GpuLaneState::Active { .. }
-        );
-        #[cfg(target_os = "macos")]
-        let pid = guard.child_pid;
-        #[cfg(not(target_os = "macos"))]
-        let pid: Option<u32> = None;
-        (effects, !keep_mach, pid)
+        step_locked(&mut guard, event)
     };
-    #[cfg(not(target_os = "macos"))]
-    let _ = (stop_mach, child_pid);
+    dispatch_effects(initial)
+}
 
+fn dispatch_event(event: GpuLaneEvent) -> bool {
+    let initial = {
+        let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
+        step_locked(&mut guard, event)
+    };
+    dispatch_effects(initial)
+}
+
+/// Runs state-machine effects iteratively using a non-generic event queue so follow-up events
+/// (such as macOS Mach receiver startup failure -> `NegotiationFailed`) never recurse through
+/// generic closure monomorphization.
+fn dispatch_effects(initial: (Vec<GpuLaneEffect>, bool, Option<u32>)) -> bool {
     let mut invalidate = false;
-    for effect in effects {
-        match effect {
-            GpuLaneEffect::SendConfigure(offer) => {
-                #[cfg(target_os = "macos")]
-                if offer.transport == office_protocol::GpuTransportKind::MacosIoSurfaceMach
-                    && let Err(reason) = mac_mach::start_receiver(
-                        &offer.session_nonce,
-                        offer.epoch,
-                        child_pid,
-                        offer.max_slots,
-                        offer.max_pool_bytes,
-                    )
-                {
-                    invalidate |= dispatch(|_| GpuLaneEvent::NegotiationFailed {
-                        epoch: offer.epoch,
-                        reason,
-                    });
-                    continue;
-                }
-                crate::engine::send(Request::ConfigureGpuLane { offer }, None);
-            }
-            GpuLaneEffect::SendDisable { epoch, reason } => {
-                #[cfg(target_os = "macos")]
-                mac_mach::stop_receiver_for_epoch(epoch);
-                crate::engine::send(Request::DisableGpuLane { epoch, reason }, None);
-            }
-            GpuLaneEffect::InvalidatePending => {
-                invalidate = true;
-            }
-            GpuLaneEffect::RetireSurfaceSlot { epoch, slot_id, generation } => {
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = (epoch, generation);
-                    if let Some(counter) = SLOT_RETIRE_GEN.get(slot_id as usize) {
-                        counter.fetch_add(1, Ordering::Release);
+    let mut queue: VecDeque<GpuLaneEvent> = VecDeque::new();
+    let mut pending = Some(initial);
+
+    while let Some((effects, stop_mach, child_pid)) = pending.take().or_else(|| {
+        queue.pop_front().map(|event| {
+            let mut guard = controller().lock().unwrap_or_else(|e| e.into_inner());
+            step_locked(&mut guard, event)
+        })
+    }) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = (stop_mach, child_pid);
+
+        for effect in effects {
+            match effect {
+                GpuLaneEffect::SendConfigure(offer) => {
+                    #[cfg(target_os = "macos")]
+                    if offer.transport == office_protocol::GpuTransportKind::MacosIoSurfaceMach {
+                        let start_res = match child_pid {
+                            Some(pid) if pid != 0 => mac_mach::start_receiver(
+                                &offer.session_nonce,
+                                offer.epoch,
+                                pid,
+                                offer.max_slots,
+                                offer.max_pool_bytes,
+                            ),
+                            _ => Err("macOS GPU lane requires a valid office-engine child PID".to_owned()),
+                        };
+                        if let Err(reason) = start_res {
+                            queue.push_back(GpuLaneEvent::NegotiationFailed {
+                                epoch: offer.epoch,
+                                reason,
+                            });
+                            continue;
+                        }
                     }
+                    crate::engine::send(Request::ConfigureGpuLane { offer }, None);
                 }
-                #[cfg(target_os = "macos")]
-                mac_mach::retire_slot(epoch, slot_id, generation);
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let _ = (epoch, slot_id, generation);
-            }
-            GpuLaneEffect::LogWarning(msg) => {
-                eprintln!("{msg}");
+                GpuLaneEffect::SendDisable { epoch, reason } => {
+                    #[cfg(target_os = "macos")]
+                    mac_mach::stop_receiver_for_epoch(epoch);
+                    crate::engine::send(Request::DisableGpuLane { epoch, reason }, None);
+                }
+                GpuLaneEffect::InvalidatePending => {
+                    invalidate = true;
+                }
+                GpuLaneEffect::RetireSurfaceSlot { epoch, slot_id, generation } => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = (epoch, generation);
+                        if let Some(counter) = SLOT_RETIRE_GEN.get(slot_id as usize) {
+                            counter.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    mac_mach::retire_slot(epoch, slot_id, generation);
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    let _ = (epoch, slot_id, generation);
+                }
+                GpuLaneEffect::LogWarning(msg) => {
+                    eprintln!("{msg}");
+                }
             }
         }
-    }
-    #[cfg(target_os = "macos")]
-    if stop_mach {
-        mac_mach::stop_receiver();
+        #[cfg(target_os = "macos")]
+        if stop_mach {
+            mac_mach::stop_receiver();
+        }
     }
     invalidate
 }
@@ -473,20 +555,20 @@ fn pack_luid(luid: Option<AdapterLuid>) -> u64 {
 }
 
 pub(crate) fn on_engine_status(status: GpuLaneStatus) -> bool {
-    dispatch(|_| GpuLaneEvent::EngineStatus(status))
+    dispatch_event(GpuLaneEvent::EngineStatus(status))
 }
 
 pub(crate) fn on_slot_registered(slot: GpuPoolSlot) -> bool {
-    dispatch(|_| GpuLaneEvent::RegisterSlot(slot))
+    dispatch_event(GpuLaneEvent::RegisterSlot(slot))
 }
 
 pub(crate) fn on_slot_retired(epoch: u64, slot_id: u32, generation: u64) -> bool {
-    dispatch(|_| GpuLaneEvent::RetireSlot { epoch, slot_id, generation })
+    dispatch_event(GpuLaneEvent::RetireSlot { epoch, slot_id, generation })
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn report_import_failed(epoch: u64, reason: String) -> bool {
-    dispatch(|_| GpuLaneEvent::ImportFailed { epoch, reason })
+    dispatch_event(GpuLaneEvent::ImportFailed { epoch, reason })
 }
 
 pub(crate) fn on_engine_stopped() -> bool {
@@ -589,9 +671,7 @@ pub(crate) fn acquire_frame_lease(frame: &GpuFrame) -> Result<GpuFrameLease, Fra
             release_fence_value: frame.release_fence_value,
             #[cfg(target_os = "macos")]
             created_at: rune::time::Instant::now(),
-            #[cfg(target_os = "macos")]
-            armed: AtomicBool::new(false),
-            released: AtomicBool::new(false),
+            state: Mutex::new(LeaseState::Pending),
         })
     })();
     match check {

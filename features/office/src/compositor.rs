@@ -20,6 +20,89 @@ const MAX_PIXELS: f64 = 4096.0 * 4096.0;
 #[cfg(target_os = "macos")]
 const MACH_PORT_ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Bounded 2-frame follow-up schedule for pumping Metal completion after dropping an evicted macOS
+/// `ImportedSurface` so `PixelBuffer::on_release` returns its credit promptly.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleasePollStep {
+    FirstFollowUp,
+    FinalFollowUp,
+}
+
+/// Explicit macOS compositor synchronization state for Mach-port arrival and Metal release polling.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MacSyncState {
+    #[default]
+    Idle,
+    AwaitingMachPort,
+    PollingRelease(ReleasePollStep),
+    AwaitingMachPortAndPollingRelease(ReleasePollStep),
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+enum MacSyncEvent {
+    LaneInvalidated,
+    MachPortPending,
+    NoMachPortPending,
+    SurfaceRetired,
+    FrameWithoutRetirement,
+    MetalReleasesDrained,
+    MetalReleasePendingAfterRetirement,
+    MetalReleasePendingOnFollowUp,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacSyncEffect {
+    None,
+    PollDevice,
+}
+
+#[cfg(target_os = "macos")]
+fn step_mac_sync(state: &mut MacSyncState, event: MacSyncEvent) -> MacSyncEffect {
+    use MacSyncEffect as Eff;
+    use MacSyncEvent as Ev;
+    use MacSyncState as St;
+    use ReleasePollStep as Step;
+    match (*state, event) {
+        (St::AwaitingMachPort, Ev::LaneInvalidated | Ev::NoMachPortPending) => *state = St::Idle,
+        (St::AwaitingMachPortAndPollingRelease(s), Ev::LaneInvalidated | Ev::NoMachPortPending) => {
+            *state = St::PollingRelease(s);
+        }
+        (St::Idle, Ev::MachPortPending) => *state = St::AwaitingMachPort,
+        (St::PollingRelease(s), Ev::MachPortPending) => *state = St::AwaitingMachPortAndPollingRelease(s),
+        (_, Ev::SurfaceRetired) => return Eff::PollDevice,
+        (St::PollingRelease(_) | St::AwaitingMachPortAndPollingRelease(_), Ev::FrameWithoutRetirement) => {
+            return Eff::PollDevice;
+        }
+        (St::PollingRelease(_), Ev::MetalReleasesDrained) => *state = St::Idle,
+        (St::AwaitingMachPortAndPollingRelease(_), Ev::MetalReleasesDrained) => *state = St::AwaitingMachPort,
+        (St::Idle | St::PollingRelease(_), Ev::MetalReleasePendingAfterRetirement) => {
+            *state = St::PollingRelease(Step::FirstFollowUp);
+        }
+        (
+            St::AwaitingMachPort | St::AwaitingMachPortAndPollingRelease(_),
+            Ev::MetalReleasePendingAfterRetirement,
+        ) => {
+            *state = St::AwaitingMachPortAndPollingRelease(Step::FirstFollowUp);
+        }
+        (St::PollingRelease(Step::FirstFollowUp), Ev::MetalReleasePendingOnFollowUp) => {
+            *state = St::PollingRelease(Step::FinalFollowUp);
+        }
+        (St::PollingRelease(Step::FinalFollowUp), Ev::MetalReleasePendingOnFollowUp) => *state = St::Idle,
+        (St::AwaitingMachPortAndPollingRelease(Step::FirstFollowUp), Ev::MetalReleasePendingOnFollowUp) => {
+            *state = St::AwaitingMachPortAndPollingRelease(Step::FinalFollowUp);
+        }
+        (St::AwaitingMachPortAndPollingRelease(Step::FinalFollowUp), Ev::MetalReleasePendingOnFollowUp) => {
+            *state = St::AwaitingMachPort;
+        }
+        _ => {}
+    }
+    Eff::None
+}
+
 #[derive(Default)]
 pub struct OfficeCompositor {
     gpu: Option<Result<Gpu, (DeviceKey, String)>>,
@@ -37,14 +120,9 @@ pub struct OfficeCompositor {
     /// and immediately cleared so Rune's importer cache does not pin retired pool slots.
     #[cfg(target_os = "macos")]
     scratch_surface: rune::NativeSurface,
-    /// True only while a macOS `GpuPending` frame awaits its Mach port right within
-    /// [`MACH_PORT_ARRIVAL_TIMEOUT`].
+    /// Explicit synchronization state for macOS Mach-port arrival and bounded Metal release polls.
     #[cfg(target_os = "macos")]
-    awaiting_mach_port: bool,
-    /// Bounded countdown (at most 2 frames) to poll Metal completion right after dropping an
-    /// evicted macOS `ImportedSurface` so `PixelBuffer::on_release` returns its credit promptly.
-    #[cfg(target_os = "macos")]
-    release_poll_frames: u8,
+    mac_sync: MacSyncState,
 }
 
 struct Gpu {
@@ -119,7 +197,7 @@ impl OfficeCompositor {
                 #[cfg(target_os = "macos")]
                 {
                     self.scratch_surface.clear();
-                    self.awaiting_mach_port = false;
+                    step_mac_sync(&mut self.mac_sync, MacSyncEvent::LaneInvalidated);
                 }
                 registry::invalidate_pending_gpu();
             }
@@ -237,28 +315,33 @@ impl OfficeCompositor {
 
     #[cfg(target_os = "macos")]
     fn maybe_poll_mac_releases(&mut self, device: &wgpu::Device, dropped_imported: bool) {
-        let evicted = registry::take_mac_gpu_evicted();
-        if dropped_imported || evicted || self.release_poll_frames > 0 {
+        let surface_retired = dropped_imported || registry::take_mac_gpu_evicted();
+        let check_event = if surface_retired {
+            MacSyncEvent::SurfaceRetired
+        } else {
+            MacSyncEvent::FrameWithoutRetirement
+        };
+        if step_mac_sync(&mut self.mac_sync, check_event) == MacSyncEffect::PollDevice {
             device.poll(wgpu::PollType::Poll).ok();
             let awaiting_gpu =
                 crate::gpu_lane::in_flight_slot_count() > registry::resident_gpu_frame_count();
-            if awaiting_gpu && (dropped_imported || evicted) {
-                self.release_poll_frames = 2;
-            } else if awaiting_gpu {
-                self.release_poll_frames = self.release_poll_frames.saturating_sub(1);
-            } else {
-                self.release_poll_frames = 0;
-            }
+            let done_event = match (awaiting_gpu, surface_retired) {
+                (false, _) => MacSyncEvent::MetalReleasesDrained,
+                (true, true) => MacSyncEvent::MetalReleasePendingAfterRetirement,
+                (true, false) => MacSyncEvent::MetalReleasePendingOnFollowUp,
+            };
+            step_mac_sync(&mut self.mac_sync, done_event);
         }
     }
 
     #[cfg(target_os = "macos")]
     fn import_pending_gpu<S>(&mut self, f: &mut Frame<'_, S>, key: DeviceKey, max_dim: u32) {
-        self.awaiting_mach_port = false;
         let mut pending = registry::collect_pending_gpu();
         if pending.is_empty() {
+            step_mac_sync(&mut self.mac_sync, MacSyncEvent::NoMachPortPending);
             return;
         }
+        let mut scan_event = MacSyncEvent::NoMachPortPending;
         pending.sort_unstable_by_key(|item| (item.lease.slot_id, item.lease.release_fence_value));
         let now = rune::time::Instant::now();
         for item in pending {
@@ -286,7 +369,7 @@ impl OfficeCompositor {
                 crate::gpu_lane::mac_mach::SlotLookup::Ready(surface) => surface,
                 crate::gpu_lane::mac_mach::SlotLookup::Pending => {
                     if now.saturating_duration_since(lease.created_at) < MACH_PORT_ARRIVAL_TIMEOUT {
-                        self.awaiting_mach_port = true;
+                        scan_event = MacSyncEvent::MachPortPending;
                     } else {
                         let reason = format!(
                             "timed out waiting for macOS IOSurface Mach port on slot {} gen {}",
@@ -368,6 +451,7 @@ impl OfficeCompositor {
                 }
             }
         }
+        step_mac_sync(&mut self.mac_sync, scan_event);
     }
 
     fn prepare_inner(&mut self, slots: &[(u32, [f32; 4])], device: &wgpu::Device, queue: &wgpu::Queue, key: DeviceKey) -> (bool, bool) {
@@ -543,7 +627,7 @@ impl OfficeCompositor {
     pub fn animating(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            self.awaiting_mach_port || self.release_poll_frames > 0
+            !matches!(self.mac_sync, MacSyncState::Idle)
         }
         #[cfg(not(target_os = "macos"))]
         {

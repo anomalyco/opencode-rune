@@ -15,7 +15,7 @@ use objc2_io_surface::{
     kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
 };
 use objc2_metal::{
-    MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+    MTLDevice, MTLGPUFamily, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage,
 };
 use office_protocol::gpu::MACOS_MACH_MSG_ID;
@@ -269,6 +269,20 @@ pub fn is_metal_device(device: &wgpu::Device) -> bool {
     unsafe { device.as_hal::<Metal>() }.is_some()
 }
 
+/// Verifies `device` is backed by `wgpu`'s Metal HAL on a unified-memory GPU. Discrete dual-GPU
+/// Macs fail closed to `FallbackBytes` because `AdapterLuid::MACOS_ANY` does not pin host and
+/// engine to the same discrete VRAM GPU.
+#[allow(unsafe_code)]
+pub(super) fn verify_unified_metal_device(device: &wgpu::Device) -> Result<(), String> {
+    // SAFETY: briefly borrows the underlying Metal HAL handle without mutating HAL state.
+    let hal = unsafe { device.as_hal::<Metal>() }
+        .ok_or_else(|| "macOS GPU lane requires wgpu's Metal backend".to_owned())?;
+    if !hal.raw_device().hasUnifiedMemory() {
+        return Err("macOS IOSurface GPU lane requires a unified-memory Metal GPU".to_owned());
+    }
+    Ok(())
+}
+
 /// Computes the aligned `IOSurface` byte footprint (`>= width * height * 4`) and allocates a
 /// `kCVPixelFormatType_32BGRA` `IOSurface` wrapped as a `wgpu::TextureFormat::Bgra8Unorm` render
 /// target on `device`.
@@ -344,6 +358,9 @@ pub(super) fn create_shared_texture(
         let hal = unsafe { device.as_hal::<Metal>() }
             .ok_or_else(|| "wgpu device is no longer backed by Metal".to_owned())?;
         let raw_device = hal.raw_device();
+        if !raw_device.hasUnifiedMemory() {
+            return Err("macOS IOSurface GPU lane requires a unified-memory Metal GPU".to_owned());
+        }
         // SAFETY: `width` and `height` are validated non-zero dimensions `<= MAX_GPU_FRAME_DIM`,
         // and `BGRA8Unorm` is a valid 2D Metal pixel format.
         let mtl_desc = unsafe {
@@ -355,12 +372,11 @@ pub(super) fn create_shared_texture(
             )
         };
         mtl_desc.setUsage(MTLTextureUsage::RenderTarget);
-        let storage = if raw_device.hasUnifiedMemory() {
-            MTLStorageMode::Shared
-        } else {
-            MTLStorageMode::Managed
-        };
-        mtl_desc.setStorageMode(storage);
+        // Set explicit `Shared` only on Apple GPU families; leave `MTLTextureDescriptor`'s default
+        // `storageMode` intact on unified Intel iGPUs so macOS 13 Metal validation accepts it.
+        if raw_device.supportsFamily(MTLGPUFamily::Apple1) {
+            mtl_desc.setStorageMode(MTLStorageMode::Shared);
+        }
         raw_device
             .newTextureWithDescriptor_iosurface_plane(&mtl_desc, &surface, 0)
             .ok_or_else(|| format!("newTextureWithDescriptor:iosurface:plane({width}x{height}) failed"))

@@ -3,10 +3,13 @@
 //! Reuses the exact Mach-port security boundary as `crates/browser-pane/src/mach_pipe.rs`
 //! (`IOSurfaceCreateMachPort` / `IOSurfaceLookupFromMachPort` over a per-user launchd bootstrap
 //! service via `bootstrap_register2`), hardened with:
-//! - Session-scoped 128-bit CSPRNG service name (`co.anomaly.opencode.office.<nonce>.e<epoch>`).
-//! - Constant-time 128-bit nonce check inside each 88-byte `SlotSendMsg`.
 //! - Kernel-stamped `MACH_RCV_TRAILER_AUDIT` sender PID verification against the spawned
-//!   `opencode-office-engine` child PID.
+//!   `opencode-office-engine` child PID as the primary authorization gate (fails closed if missing
+//!   or `0`).
+//! - Session-scoped 128-bit CSPRNG bootstrap service name
+//!   (`co.anomaly.opencode.office.<nonce>.e<epoch>`) plus an inline constant-time 128-bit nonce
+//!   match inside each 88-byte `SlotSendMsg` as an epoch/session binding sanity check (not an
+//!   independent secret beyond the service name).
 //! - Pixel format (`kCVPixelFormatType_32BGRA`), exact dimension, and byte-budget validation on
 //!   every received `IOSurfaceRef`.
 //! - RAII guards for every Mach send right, Mach receive right, and `IOSurfaceRef` (`CFRelease`).
@@ -326,10 +329,13 @@ impl MachReceiver {
     fn start(
         nonce: &str,
         epoch: u64,
-        expected_pid: Option<u32>,
+        expected_pid: u32,
         max_slots: u32,
         max_pool_bytes: u64,
     ) -> Result<Self, String> {
+        if expected_pid == 0 {
+            return Err("invalid office-engine child PID 0".to_owned());
+        }
         let expected_nonce = parse_session_nonce_bytes(nonce)
             .ok_or_else(|| "invalid GPU lane session nonce".to_owned())?;
         let bounded_slots = max_slots.min(MAX_GPU_POOL_SLOTS);
@@ -450,17 +456,18 @@ impl Drop for MachReceiver {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let mut wake = MachMsgHeader {
-            msgh_bits: u32::from(MACH_MSG_TYPE_COPY_SEND),
-            msgh_size: size_of::<MachMsgHeader>() as u32,
-            msgh_remote_port: self.recv.raw(),
-            msgh_local_port: 0,
-            msgh_voucher_port: 0,
-            msgh_id: WAKE_MSG_ID,
-        };
         for _ in 0..8 {
-            // SAFETY: `wake` is a plain non-complex `MachMsgHeader` sent with `COPY_SEND` to
-            // `self.recv`, whose send right remains valid until `self.recv` drops after join.
+            let mut wake = MachMsgHeader {
+                msgh_bits: u32::from(MACH_MSG_TYPE_COPY_SEND),
+                msgh_size: size_of::<MachMsgHeader>() as u32,
+                msgh_remote_port: self.recv.raw(),
+                msgh_local_port: 0,
+                msgh_voucher_port: 0,
+                msgh_id: WAKE_MSG_ID,
+            };
+            // SAFETY: `wake` is initialized fresh as a plain non-complex `MachMsgHeader` sent with
+            // `COPY_SEND` to `self.recv`, whose send right remains valid until `self.recv` drops
+            // after join.
             let kr = unsafe {
                 mach_msg(
                     &mut wake,
@@ -472,6 +479,15 @@ impl Drop for MachReceiver {
                     0,
                 )
             };
+            if kr != 0 {
+                // SAFETY: if `mach_msg` pseudo-received `wake` after copyin (rewriting `COPY_SEND`
+                // to `PORT_SEND` with a `+1` uref on `MACH_SEND_TIMED_OUT` or similar send
+                // failure), `mach_msg_destroy` releases that extra right; if it failed earlier,
+                // `COPY_SEND` leaves `self.recv`'s own rights untouched.
+                unsafe {
+                    mach_msg_destroy(&mut wake);
+                }
+            }
             if kr != MACH_SEND_TIMED_OUT {
                 break;
             }
@@ -489,7 +505,7 @@ fn recv_loop(
     recv_port: MachPort,
     epoch: u64,
     expected_nonce: [u8; 16],
-    expected_pid: Option<u32>,
+    expected_pid: u32,
     max_slots: u32,
     max_pool_bytes: u64,
     stop: &AtomicBool,
@@ -539,7 +555,9 @@ fn recv_loop(
             }
             continue;
         }
-        let header_ok = (rmsg.msg.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0
+        // Short-circuit header -> audit trailer -> body so trailer/body offsets are only read
+        // after `msgh_size == size_of::<SlotSendMsg>()` and descriptor checks pass.
+        let msg_ok = (rmsg.msg.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0
             && rmsg.msg.header.msgh_size == size_of::<SlotSendMsg>() as u32
             && rmsg.msg.header.msgh_id == MACOS_MACH_MSG_ID
             && rmsg.msg.header.msgh_remote_port == 0
@@ -548,16 +566,16 @@ fn recv_loop(
             && rmsg.msg.port_desc.type_ == MACH_MSG_PORT_DESCRIPTOR
             && rmsg.msg.port_desc.disposition == MACH_MSG_TYPE_PORT_SEND
             && rmsg.msg.port_desc.name != 0
-            && rmsg.msg.port_desc.name != MACH_PORT_DEAD;
-        let trailer_ok = rmsg.trailer.msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0
+            && rmsg.msg.port_desc.name != MACH_PORT_DEAD
+            && rmsg.trailer.msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0
             && rmsg.trailer.msgh_trailer_size >= size_of::<MachMsgAuditTrailer>() as u32
-            && expected_pid.is_none_or(|pid| rmsg.trailer.msgh_audit[5] == pid);
-        let body_ok = constant_time_eq_16(&rmsg.msg.nonce, &expected_nonce)
+            && rmsg.trailer.msgh_audit[5] == expected_pid
+            && constant_time_eq_16(&rmsg.msg.nonce, &expected_nonce)
             && rmsg.msg.epoch == epoch
             && rmsg.msg.slot_id < max_slots
             && rmsg.msg.generation > 0
             && is_valid_dimensions(rmsg.msg.width, rmsg.msg.height);
-        if !(header_ok && trailer_ok && body_ok) {
+        if !msg_ok {
             // SAFETY: `mach_msg` returned `KERN_SUCCESS`; destroy releases any attached rights in
             // the rejected message without affecting `recv_port`.
             unsafe {
@@ -603,20 +621,29 @@ fn recv_loop(
             continue;
         }
 
-        let (inserted, replaced) = {
+        let (inserted, rejected, replaced) = {
             let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = guard.slots.get_mut(rmsg.msg.slot_id as usize) else {
-                continue;
-            };
-            let is_newer = rmsg.msg.generation > entry.retired_gen
-                && entry.current.as_ref().is_none_or(|(g, _)| rmsg.msg.generation > *g);
-            if is_newer {
+            let slot_idx = rmsg.msg.slot_id as usize;
+            let other_alloc_bytes: u64 = guard
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx != slot_idx)
+                .filter_map(|(_, e)| e.current.as_ref().map(|(_, s)| s.alloc_bytes as u64))
+                .fold(0u64, u64::saturating_add);
+            let within_pool = other_alloc_bytes.saturating_add(alloc_bytes as u64) <= max_pool_bytes;
+            if within_pool
+                && let Some(entry) = guard.slots.get_mut(slot_idx)
+                && rmsg.msg.generation > entry.retired_gen
+                && entry.current.as_ref().is_none_or(|(g, _)| rmsg.msg.generation > *g)
+            {
                 let prev = entry.current.replace((rmsg.msg.generation, Arc::new(owned)));
-                (true, prev)
+                (true, None, prev)
             } else {
-                (false, None)
+                (false, Some(owned), None)
             }
         };
+        drop(rejected);
         drop(replaced);
         if inserted {
             crate::registry::redraw();
@@ -643,7 +670,7 @@ fn slot() -> &'static Mutex<Option<MachReceiver>> {
 pub(crate) fn start_receiver(
     nonce: &str,
     epoch: u64,
-    expected_pid: Option<u32>,
+    expected_pid: u32,
     max_slots: u32,
     max_pool_bytes: u64,
 ) -> Result<(), String> {
