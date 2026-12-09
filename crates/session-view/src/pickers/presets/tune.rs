@@ -129,7 +129,7 @@ pub(super) fn tune_bar<S: PickerHost>(
             .pr(if offered.len() > 1 { 8.0 } else { 10.0 })
             .gap(5.0)
             .center_y()
-            .child(speed_icon(p, Some(&shown), icon_list, fg))
+            .child(speed_icon(Some(&shown), icon_list, fg))
             .child(text(speed_name(Some(&shown))).font(if speed_on { SMALL_MED } else { SMALL }).color(fg));
         if disabled {
             toggle = toggle.disabled(true);
@@ -258,7 +258,7 @@ pub(super) fn speed_submenu<S: PickerHost>(
                 row()
                     .w(20.0)
                     .center()
-                    .child(speed_icon(p, sp.as_deref(), offered, p.icon_muted)),
+                    .child(speed_icon(sp.as_deref(), offered, p.icon_muted)),
             )
             .child(text(speed_name(sp.as_deref())).font(ROW_TEXT).color(p.text))
             .child(

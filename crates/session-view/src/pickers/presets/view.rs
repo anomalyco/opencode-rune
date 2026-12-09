@@ -59,7 +59,7 @@ fn maker_icon(p: &Pal, pk: &crate::pickers::Pickers, model: &Model) -> El {
         .child(icon(glyph, 16.0).color(p.icon_muted))
 }
 
-pub(super) fn speed_icon(p: &Pal, speed: Option<&str>, offered: &[Speed], color: Color) -> El {
+pub(super) fn speed_icon(speed: Option<&str>, offered: &[Speed], color: Color) -> El {
     let Some(speed) = speed else {
         return el().size(14.0, 14.0);
     };
@@ -85,7 +85,7 @@ fn speed_mark(p: &Pal, speed: &str, offered: &[Speed]) -> El {
         .help(title.clone())
         .help_above()
         .label(title)
-        .child(speed_icon(p, Some(speed), offered, p.icon_muted))
+        .child(speed_icon(Some(speed), offered, p.icon_muted))
 }
 
 /// Composer trigger for the experimental model preset menu (`ModelPresetControl`).
@@ -624,7 +624,7 @@ fn matched_name(p: &Pal, name: &str, query: &str) -> El {
 pub(super) fn promo_pill(p: &Pal, offer: &Offer) -> El {
     let label = offer_label(offer);
     let (bg, fg, font) = if offer.free {
-        (p.diff_add, p.text_inverse, PROMO_FREE)
+        (p.diff_add, p.v2.text_inverse, PROMO_FREE)
     } else {
         (p.diff_add.alpha(0.12), p.diff_add, PROMO)
     };

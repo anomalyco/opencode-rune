@@ -462,7 +462,7 @@ impl SharedModels {
     /// Model family string for `key`, if known.
     #[inline]
     pub fn family(&self, key: &str) -> Option<&str> {
-        self.0.families.get(key).map(Arc::as_str)
+        self.0.families.get(key).map(AsRef::as_ref)
     }
 }
 
