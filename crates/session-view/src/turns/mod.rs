@@ -194,13 +194,13 @@ pub fn notice_row_key(n: &Notice, detail: &Detail) -> String {
     }
 }
 
-/// The finished thoughts the rows so far end on, with nothing after them, taken off: the open
-/// group's last steps, or the row of thoughts last pushed (`trailingThoughts`,
-/// `projection.ts:632-637`), and the key they stood under. A live thought row keeps the
-/// activity group's key (`c-`) it becomes when a call follows, and the group keeps it after.
-fn take_tail<'a>(out: &mut Vec<Block<'a>>, group: &mut Vec<Step<'a>>, at: &mut Vec<Loc>, key: &mut Option<String>) -> (Vec<Step<'a>>, Vec<Loc>, Option<String>) {
+/// The finished thoughts the rows so far end on, at or after `tail_floor`, with nothing after
+/// them, taken off: the open group's last steps, or the row of thoughts last pushed
+/// (`trailingThoughts`, `projection.ts:632-637`), and the key they stood under. A live thought row
+/// keeps the activity group's key (`c-`) it becomes when a call follows, and the group keeps it.
+fn take_tail<'a>(out: &mut Vec<Block<'a>>, group: &mut Vec<Step<'a>>, at: &mut Vec<Loc>, key: &mut Option<String>, tail_floor: u32) -> (Vec<Step<'a>>, Vec<Loc>, Option<String>) {
     if group.is_empty() {
-        if !matches!(out.last(), Some(Block::Thought { live: false, .. })) {
+        if !matches!(out.last(), Some(Block::Thought { live: false, at: locs, .. }) if locs.last().is_some_and(|l| l.entry >= tail_floor)) {
             return (Vec::new(), Vec::new(), key.take());
         }
         return match out.pop() {
@@ -208,7 +208,7 @@ fn take_tail<'a>(out: &mut Vec<Block<'a>>, group: &mut Vec<Step<'a>>, at: &mut V
             _ => (Vec::new(), Vec::new(), key.take()),
         };
     }
-    let from = group.iter().rposition(|s| !matches!(s, Step::Thought { .. })).map_or(0, |i| i + 1);
+    let from = group.iter().zip(at.iter()).rposition(|(s, loc)| !matches!(s, Step::Thought { .. }) || loc.entry < tail_floor).map_or(0, |i| i + 1);
     let tail_at = at.split_off(from);
     let tail = group.split_off(from);
     // Only a group of thoughts alone hands its key on; one a call remains in keeps it.
@@ -321,6 +321,7 @@ pub fn fold_with_flags<'a>(
     };
     let last = entries.iter().rposition(|e| matches!(e, Entry::Step(_)));
     let mut ends_on_thought = false;
+    let mut tail_floor: u32 = 0;
     for (mi, e) in entries.iter().enumerate() {
         let a = match e {
             Entry::Notice(n) => {
@@ -361,7 +362,7 @@ pub fn fold_with_flags<'a>(
                 continue;
             }
             Entry::Skip => continue,
-            Entry::Idle => { ends_on_thought = false; continue; }
+            Entry::Idle => { ends_on_thought = false; tail_floor = mi as u32 + 1; continue; }
             Entry::Step(a) => *a,
         };
         let halted = step_halted(a);
@@ -423,7 +424,7 @@ pub fn fold_with_flags<'a>(
                     // moment before that part takes it. Grouped falls through and `take_tail`
                     // peels trailing thoughts into `TurnTail`.
                     if !grouped && is_last && (completed.is_none() || text.trim().is_empty()) {
-                        let (mut steps, mut locs, _kept) = take_tail(&mut out, &mut group, &mut at, &mut key);
+                        let (mut steps, mut locs, _kept) = take_tail(&mut out, &mut group, &mut at, &mut key, tail_floor);
                         flush_group(scope, &mut out, &mut group, &mut at, &mut key);
                         steps.push(step);
                         locs.push(loc);
@@ -442,7 +443,7 @@ pub fn fold_with_flags<'a>(
                     match detail.placement(Category::Thinking) {
                         Placement::Grouped => fold_in(&mut group, &mut at, &mut key, &|| format!("c-{msg_stem}-{n}"), step, LocKind::Thought(n as u32)),
                         // A thought right after a row of thoughts joins it (`projection.ts:956-988`).
-                        _ if group.is_empty() && matches!(out.last(), Some(Block::Thought { live: false, .. })) => {
+                        _ if group.is_empty() && matches!(out.last(), Some(Block::Thought { live: false, at: locs, .. }) if locs.last().is_some_and(|l| l.entry >= tail_floor)) => {
                             if let Some(Block::Thought { steps, at: locs, .. }) = out.last_mut() {
                                 steps.push(step);
                                 locs.push(loc);
@@ -500,13 +501,14 @@ pub fn fold_with_flags<'a>(
         }
         if halted {
             ends_on_thought = false;
+            tail_floor = mi as u32 + 1;
         }
     }
     // When Thinking stands apart (Separate), the trailing thoughts read as a live Thinking row.
     // When Grouped (default), the unified status lane (`TurnTail`) owns and expands the trailing
     // thoughts in place, so they never duplicate inside the activity group above it.
     let live_thinking = live && ends_on_thought;
-    let (tail, tail_at, _kept) = if live_thinking { take_tail(&mut out, &mut group, &mut at, &mut key) } else { (Vec::new(), Vec::new(), None) };
+    let (tail, tail_at, _kept) = if live_thinking { take_tail(&mut out, &mut group, &mut at, &mut key, tail_floor) } else { (Vec::new(), Vec::new(), None) };
     flush_group(scope, &mut out, &mut group, &mut at, &mut key);
     if !tail.is_empty() && detail.placement(Category::Thinking) == Placement::Separate {
         let key = thought_row_key(&tail, &tail_at, scope);
