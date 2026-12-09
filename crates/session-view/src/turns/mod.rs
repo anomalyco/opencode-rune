@@ -175,16 +175,6 @@ pub enum Block<'a> {
     Calls { key: String, kind: Calls, steps: Vec<Step<'a>>, at: Vec<Loc> },
 }
 
-/// Whether every step is a thought, or every step a notice: notices never join a run of
-/// thoughts (`projection.ts`'s `joins`).
-fn all_thoughts(group: &[Step]) -> bool {
-    !group.is_empty() && group.iter().all(|s| matches!(s, Step::Thought { .. }))
-}
-
-fn all_notices(group: &[Step]) -> bool {
-    !group.is_empty() && group.iter().all(|s| matches!(s, Step::Notice(_)))
-}
-
 /// The row key of a notice, delivered or still waiting ("`PendingNotice`"): a subagent's
 /// report on the row its call made, a background shell's in the events that report, else the
 /// notice's own, or the activity group's it opens when notices fold into one (`fold_with`). A
@@ -357,10 +347,10 @@ pub fn fold_with_flags<'a>(
                     }
                     continue;
                 }
-                if all_thoughts(&group) {
-                    flush_group(scope, &mut out, &mut group, &mut at, &mut key);
-                }
-                if group.is_empty() {
+                // Unlike official's `joins` (`packages/session-ui/src/timeline-next/projection.ts:952-970`),
+                // adjacent grouped notices and settled grouped thoughts share one `N Notices` group
+                // so consecutive silent wakes don't alternate `1 Notice` and `Thought` rows.
+                if key.is_none() {
                     let loc = Loc { entry: mi as u32, part: 0, kind: LocKind::Notice };
                     let id = if n.id.is_empty() { fallback_step_id(scope, loc) } else { n.id.clone() };
                     key = Some(format!("c-{id}"));
@@ -431,9 +421,6 @@ pub fn fold_with_flags<'a>(
                             // Grouped (default): the unified status lane (`WordMorph`) rolls
                             // Working <-> Thinking (+ live heading) in one slot without mounting a
                             // separate floating Thinking row above Working.
-                            if all_notices(&group) {
-                                flush_group(scope, &mut out, &mut group, &mut at, &mut key);
-                            }
                             if group.is_empty() && key.is_none() {
                                 key = Some(format!("c-{msg_stem}-{n}"));
                             }
@@ -459,12 +446,7 @@ pub fn fold_with_flags<'a>(
                         continue;
                     }
                     match detail.placement(Category::Thinking) {
-                        Placement::Grouped => {
-                            if all_notices(&group) {
-                                flush_group(scope, &mut out, &mut group, &mut at, &mut key);
-                            }
-                            fold_in(&mut group, &mut at, &mut key, &|| format!("c-{msg_stem}-{n}"), step, LocKind::Thought(n as u32))
-                        }
+                        Placement::Grouped => fold_in(&mut group, &mut at, &mut key, &|| format!("c-{msg_stem}-{n}"), step, LocKind::Thought(n as u32)),
                         // A thought right after a row of thoughts joins it (`projection.ts:956-988`).
                         _ if group.is_empty() && matches!(out.last(), Some(Block::Thought { live: false, .. })) => {
                             if let Some(Block::Thought { steps, at: locs, .. }) = out.last_mut() {
