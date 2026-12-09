@@ -1,5 +1,6 @@
 //! What stands in the composer's place while the open session waits on someone: a question's
-//! form (`question`), else a permission (`permission`). The composer's surface morphs into it
+//! form (`question`), an MCP elicitation whose fields are links (`elicitation`), else a
+//! permission (`permission`). The composer's surface morphs into it
 //! (`ComposerHost::composer_face`) and back once it's answered, here or anywhere else. Desktop
 //! and embedder apps both draw it from here; the host says what's pending and sends the replies.
 
@@ -11,6 +12,7 @@ use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 
 pub mod compact;
+pub mod elicitation;
 pub mod knobs;
 pub mod permission;
 pub mod question;
@@ -70,31 +72,40 @@ pub trait DockHost: ComposerHost {
     fn dock_shortcut(&mut self, _ev: &KeyEvent, _tx: &mut Tx) -> bool {
         false
     }
+    /// Opens the link an MCP elicitation asks a person to visit (`session-elicitation-dock.tsx`'s
+    /// external field). Embedders without a browser leave it unopened.
+    fn dock_open_external(&mut self, _url: &str, _tx: &mut Tx) {}
     /// The height of the pane the dock sits in, which a long question keeps to part of.
     fn dock_pane_h(&self) -> Option<f32> {
         ["story-session", "panel"].into_iter().find_map(|k| rune::memo::layout_with(k, |r| r[3]))
     }
 }
 
-/// The composer's face while a request waits: the question's form, else the permission.
+/// The composer's face while a request waits: the question's form, an elicitation's links, else
+/// the permission.
 pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
-    question::face(s, p).or_else(|| secret::face(s, p)).or_else(|| permission::face(s, p))
+    question::face(s, p).or_else(|| secret::face(s, p)).or_else(|| elicitation::face(s, p)).or_else(|| permission::face(s, p))
 }
 
 /// Whether the face draws its own surfaces instead of the composer's card: both the Classic and
-/// composer-integrated question docks (`opencode#66825`) and the permission dock draw their own cards.
+/// composer-integrated question docks (`opencode#66825`), the elicitation's card and the
+/// permission dock draw their own.
 pub fn bare<S: DockHost>(s: &S) -> bool {
-    question::id(s).is_some() || secret::id(s).is_some() || permission::asked(s).is_some()
+    question::id(s).is_some() || secret::id(s).is_some() || elicitation::id(s).is_some() || permission::asked(s).is_some()
 }
 
 pub use opencode_ui::palette::flat;
 
-/// What stands in the composer's place, by id: the question's form, else a permission.
+/// What stands in the composer's place, by id: the question's form, an elicitation, else a
+/// permission.
 pub fn shown<S: DockHost>(s: &S) -> Option<String> {
-    question::id(s).or_else(|| secret::id(s)).or_else(|| permission::asked(s).map(|p| p.id().to_owned()))
+    question::id(s)
+        .or_else(|| secret::id(s))
+        .or_else(|| elicitation::id(s))
+        .or_else(|| permission::asked(s).map(|p| p.id().to_owned()))
 }
 
-/// A dock (a question or a permission) opened or closed: the surface springs to its new face,
+/// A dock (a question, an elicitation or a permission) opened or closed: the surface springs to its new face,
 /// the timeline pinned above it rides its top edge, and the composer gets the keyboard back.
 pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
     // Requests arrive in a poll: selecting a curve alone leaves that commit unprompted.
@@ -113,6 +124,10 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
         s.composer_edit_mut().focused = false;
         question::focus_on_morph(s, from_composer, tx);
         secret::focus_on_morph(s, tx);
+        if question::id(s).is_none() && secret::id(s).is_none() && elicitation::id(s).is_some() {
+            // An elicitation's card takes the keyboard; its buttons follow it.
+            tx.focus_when_shown(elicitation::FOCUS, tx.focus_visible());
+        }
     }
 }
 

@@ -129,6 +129,24 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
         let q = long::form(s);
         s.apply_event("form.created", &q);
     }),
+    // A busy turn while an MCP server asks, Location-wide, to connect an account: the card shows
+    // and the status line still says the turn works rather than waits on an answer.
+    ("elicitation", |s| {
+        crate::scenes::busy_scene(s);
+        let directory = match &*s.route {
+            crate::Route::Session { id, .. } => s.session(id).map(|i| i.directory.clone()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let form = serde_json::json!({
+            "id": "frm_scene_elicitation",
+            "sessionID": "global",
+            "title": "Stage needs you to connect your account",
+            "metadata": { "kind": "mcp-elicitation", "message": "Connect your Stage account in Console to use it here." },
+            "fields": [{ "key": "connect", "type": "external", "title": "Connect Stage", "description": "Opens Console in your browser.", "url": "https://example.com/connect/stage" }],
+            "location": { "directory": directory },
+        });
+        s.apply_event("form.created", &form);
+    }),
 ]);
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [

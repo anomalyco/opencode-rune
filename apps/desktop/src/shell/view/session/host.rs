@@ -170,11 +170,17 @@ impl session_view::TimelineHost for App {
         }
     }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
+        // The turn's own requests say what it waits on. A Location-wide form (`session ==
+        // "global"`, an MCP server's elicitation) is not something this session asked, so it
+        // never makes the status line say the session waits on an answer; official reads only
+        // `data.session.form.list(id)` there (`message-timeline.tsx`'s `blocked`), and the
+        // elicitation has its own card in the composer (`dock::elicitation`).
         let family = self.pending_for(session);
-        if family.iter().any(|p| matches!(p, opencode_kit::model::Pending::Permission { .. })) {
+        let waiting = || family.iter().filter(|p| p.session() != "global");
+        if waiting().any(|p| matches!(p, opencode_kit::model::Pending::Permission { .. })) {
             return Some(session_view::working::Waiting::Approval);
         }
-        if family.iter().any(|p| matches!(p, opencode_kit::model::Pending::Form { .. })) {
+        if waiting().any(|p| matches!(p, opencode_kit::model::Pending::Form { .. })) {
             return Some(session_view::working::Waiting::Answer);
         }
         None

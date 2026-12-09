@@ -745,6 +745,11 @@ fn closed_if_gone<S: DockHost>(s: &mut S, f: &Form, tx: &mut Tx) {
 
 /// A key while the dock shows; false when it isn't the dock's.
 pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // No question stands in the composer's place: the elicitation card takes the dock's keys
+    // (`dock::elicitation`), Esc dismissing it as the question dock's does.
+    if asking(s).is_none() {
+        return super::elicitation::key(s, ev, tx);
+    }
     if classic(s) {
         classic::key(s, ev, tx)
     } else {

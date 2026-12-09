@@ -195,6 +195,11 @@ impl session_view::dock::DockHost for App {
     fn dock_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.shortcut(ev, tx)
     }
+    fn dock_open_external(&mut self, url: &str, tx: &mut Tx) {
+        // The same door every other link in the window takes (`session-elicitation-dock.tsx`
+        // opens an external field with `platform.openExternal`).
+        crate::open_in::open_external(tx, url);
+    }
 }
 
 impl ComposerHost for App {

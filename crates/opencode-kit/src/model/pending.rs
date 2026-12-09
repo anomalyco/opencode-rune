@@ -22,12 +22,17 @@ pub enum Pending {
     /// A form, such as the question tool's or a global MCP elicitation (`session == "global"`).
     /// `directory` preserves `eventLocation.directory` (or the queried `GET /api/form` directory)
     /// so replies to global forms send `x-opencode-directory` (`packages/client/src/solid/data.ts:2320-2352`).
+    /// `message` is `metadata.message`, what a person reads under the title. `links` are the
+    /// form's `type: "external"` fields, which a person visits rather than answers
+    /// (`session-elicitation-dock.tsx` renders them with an Open button).
     Form {
         id: String,
         session: String,
         directory: Option<String>,
         title: String,
+        message: String,
         fields: Vec<Field>,
+        links: Vec<Link>,
         secret: Option<SecretRequestMeta>,
     },
 }
@@ -49,6 +54,17 @@ impl Pending {
             Pending::Form { directory, .. } => directory.as_deref(),
         }
     }
+}
+
+/// A link a form asks a person to open (`Form.ExternalField` in
+/// `packages/schema/src/form.ts`), shown with an Open button instead of an answer
+/// (`session-elicitation-dock.tsx`'s `external` case).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,11 +139,14 @@ pub fn parse_form(v: &Value) -> Option<Pending> {
             .filter(|d| !d.is_empty())
             .map(str::to_owned)
     });
-    let fields = v["fields"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|f| f["hidden"].as_bool() != Some(true) && f["type"] != "external")
+    let visible = || v["fields"].as_array().into_iter().flatten().filter(|f| f["hidden"].as_bool() != Some(true));
+    let links = visible()
+        .filter(|f| f["type"] == "external")
+        .map(|f| Link { key: s(&f["key"]), title: s(&f["title"]), description: s(&f["description"]), url: s(&f["url"]) })
+        .filter(|link| !link.url.is_empty())
+        .collect();
+    let fields = visible()
+        .filter(|f| f["type"] != "external")
         .map(|f| Field {
             key: s(&f["key"]),
             title: s(&f["title"]),
@@ -154,8 +173,9 @@ pub fn parse_form(v: &Value) -> Option<Pending> {
                 .flatten(),
         })
         .collect();
+    let message = s(&v["metadata"]["message"]);
     let secret = parse_secret_request_meta(&v["metadata"]);
-    Some(Pending::Form { id, session: s(&v["sessionID"]), directory, title: s(&v["title"]), fields, secret })
+    Some(Pending::Form { id, session: s(&v["sessionID"]), directory, title: s(&v["title"]), message, fields, links, secret })
 }
 
 fn parse_secret_request_meta(meta: &Value) -> Option<SecretRequestMeta> {

@@ -65,12 +65,19 @@ impl App {
         self.kernel.slots.get_mut(&crate::question::QUESTION).typed_mut(form, key)
     }
 
-    /// The answer to send, or None while a required field is empty.
+    /// The answer to send, or None while a required field is empty. A link the form asked a
+    /// person to visit answers `true` (`buildElicitationAnswer` in
+    /// `packages/app/src/session/requests/elicitation-machine.ts`), so a form of links alone sends
+    /// one `true` per link.
     pub fn form_answer(&self, id: &str) -> Option<Value> {
-        let Some(Pending::Form { fields, .. }) = self.pending.iter().find(|p| p.id() == id) else {
+        let Some(Pending::Form { fields, links, .. }) = self.pending.iter().find(|p| p.id() == id) else {
             return None;
         };
-        self.kernel.slots.get(&crate::question::QUESTION).answer(id, fields)
+        let mut answer = self.kernel.slots.get(&crate::question::QUESTION).answer(id, fields)?;
+        if let Value::Object(map) = &mut answer {
+            map.extend(links.iter().map(|link| (link.key.clone(), Value::Bool(true))));
+        }
+        Some(answer)
     }
 
     pub fn submit_form(&mut self, id: &str) {

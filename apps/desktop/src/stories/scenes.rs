@@ -54,6 +54,7 @@ const ORDER: &[&str] = &[
     "question-composer",
     "question-morph",
     "question-long",
+    "elicitation",
     "sidebar-closed",
     "layout-side-tabs",
     "tab-overflow",
