@@ -217,7 +217,7 @@ impl MdStore {
         self.landed.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         self.id
     }
 

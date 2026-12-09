@@ -14,6 +14,7 @@ struct Scope {
     home: String,
     known_len: Option<usize>,
     bare: Option<Vec<String>>,
+    version: u64,
 }
 
 thread_local! {
@@ -33,8 +34,14 @@ pub fn prepare(host: &dyn FilesHost) {
             return;
         }
         let bare = ws.map(|w| w.known_files.iter().filter(|f| is_bare_word(f)).map(str::to_owned).collect());
-        *sc = Scope { dir, home: home.into_owned(), known_len, bare };
+        let version = sc.version.wrapping_add(1);
+        *sc = Scope { dir, home: home.into_owned(), known_len, bare, version };
     });
+}
+
+/// Monotonic revision bumped whenever [`prepare`] updates the active link-tip scope.
+pub fn version() -> u64 {
+    SCOPE.with_borrow(|sc| sc.version)
 }
 
 /// The tip for `href` in a reply, or in a file at `base` in the open session's folder.

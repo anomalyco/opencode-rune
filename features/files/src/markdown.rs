@@ -295,9 +295,11 @@ pub fn rendered<H: FilesHost + 'static>(
                 .selectable(true)
                 // Official Markdown sets `overflow-wrap: break-word` (`packages/session-ui/src/components/markdown.css:54`).
                 .wrap_anywhere(true)
+                .on_link_key((sid, path))
                 .on_link_tx(move |s: &mut H, url: &str, tx: &mut Tx| {
                     crate::links::open_link(s, &sid_link, Some(&path_link), url, tx);
                 })
+                .link_help_key((base.as_str(), crate::link_tip::version(), opencode_i18n::locale().id()))
                 .link_help({
                     let base = base.clone();
                     move |url| crate::link_tip::tip(url, base.as_str())
