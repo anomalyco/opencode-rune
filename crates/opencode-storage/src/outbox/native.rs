@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{OutboxEntry, OutboxOp, OutboxRead, Written};
 use crate::native::sql;
@@ -27,6 +27,20 @@ pub(crate) fn prepare(op: OutboxOp) -> Prepared {
         OutboxOp::Delete { server, id } => Prepared::Write(Box::new(Written::Delete { server, id }), Vec::new(), Vec::new()),
         OutboxOp::Read { server, adopt, done } => Prepared::Read { server, adopt, done },
     }
+}
+
+/// Whether deleting `(server, id)` may use an unsynced commit. Only rows whose stored `state`
+/// avoids blind auto-resend on reopen (`Sending` and `Unconfirmed` verify server receipts via
+/// `Event::Reopened`; `Accepted` is already acknowledged; `Failed` never auto-sends) qualify.
+/// `Waiting` rows (cancelled or moved back to the composer before dispatch), missing rows,
+/// unknown states, and read errors stay on Tier-0 `synchronous = FULL`.
+pub(crate) fn delete_can_be_unsynced(c: &Connection, server: &str, id: &str) -> bool {
+    let state: Option<String> = c
+        .prepare_cached("SELECT state FROM outbox WHERE server = ?1 AND id = ?2")
+        .and_then(|mut s| s.query_row([server, id], |r| r.get(0)).optional())
+        .ok()
+        .flatten();
+    matches!(state.as_deref(), Some("Sending" | "Unconfirmed" | "Accepted" | "Failed"))
 }
 
 /// Logical bytes and side-table updates committed by [`write`], for write-budget counters.

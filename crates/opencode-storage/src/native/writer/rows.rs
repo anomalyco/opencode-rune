@@ -62,14 +62,11 @@ pub(super) fn apply(tx: &Connection, batch: &Batch, now: i64, touched: &HashMap<
                     stats::record_doc(doc_bytes);
                 }
                 // Write `draft_rev` after `put_document` inside the same transaction so a rev row
-                // never outruns its document. When `document.value` is already identical AND the
-                // live mmap journal holds `rev` (or newer) with the same text, skip dirtying
-                // `draft_rev`; still record `rev` on clears (`None`) or unjournaled entries so an
-                // older ring-buffer record cannot resurrect after a crash.
-                if *rev > 0
-                    && (changed || value.is_none() || !crate::native::journal::holds(key, *rev))
-                    && crate::native::journal::put_rev(tx, key, *rev)?
-                {
+                // never outruns its document. Always advance `draft_rev` when `*rev > 0` (even on
+                // an A -> B -> A revert within `DOCS_MS` where `document.value` matches) so an
+                // older mmap page cannot resurrect over the reverted text after a power cut;
+                // `put_rev`'s `WHERE excluded.rev > draft_rev.rev` still skips redundant writes.
+                if *rev > 0 && crate::native::journal::put_rev(tx, key, *rev)? {
                     stats::record_draft_rev();
                 }
                 if changed && crate::native::search::index::draft(tx, key, now)? {

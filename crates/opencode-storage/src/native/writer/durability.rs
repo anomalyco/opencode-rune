@@ -87,8 +87,8 @@ impl WalFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WalSync {
     /// Every committed frame in the WAL has been synced (via `sync_wal`, a completed `PASSIVE`
-    /// checkpoint, or a synced commit). `base_bytes` is the `-wal` length when synced (0 after a
-    /// completed `PASSIVE` checkpoint, since the next commit restarts `-wal` from 0).
+    /// checkpoint, or a synced commit). `base_bytes` is the live `-wal` file length when synced
+    /// (including after `PASSIVE`, which resets the logical write cursor without truncating).
     Synced { base_bytes: u64 },
     /// At least one unsynced commit landed at `since` and has not been synced or checkpointed yet.
     /// `base_bytes` is the `-wal` length at the previous sync so unsynced growth is bounded past
@@ -134,12 +134,14 @@ pub(super) enum WalEvent {
     /// An unsynced (`synchronous = OFF` or `NORMAL`) commit landed; `wal_bytes` is the `-wal` file length.
     UnsyncedCommitted { boot: bool, now: Instant, wal_bytes: u64 },
     /// `PRAGMA wal_checkpoint(PASSIVE)` checkpointed every frame in the WAL (`busy == 0`,
-    /// `log >= 0`, `checkpointed >= log`).
-    PassiveCheckpointed,
+    /// `log >= 0`, `checkpointed >= log`); `wal_bytes` is the actual `-wal` length afterward.
+    PassiveCheckpointed { wal_bytes: u64 },
     /// `PRAGMA wal_checkpoint(PASSIVE)` errored, was busy, or left frames uncheckpointed.
     PassiveCheckpointIncomplete { now: Instant },
     /// `sync_wal` successfully synced `-wal` to disk (`File::sync_all`) at `wal_bytes`.
-    WalSynced { wal_bytes: u64 },
+    /// `allow_truncate` is `false` for fallback syncs after a failed/incomplete checkpoint so
+    /// `WalSynced` does not trigger a back-to-back `TRUNCATE` stall.
+    WalSynced { wal_bytes: u64, allow_truncate: bool },
     /// `sync_wal` could not open or sync `-wal`; data stays unsynced until a later sync succeeds.
     WalSyncFailed { now: Instant },
     TimerFired { attempt: Attempt },
@@ -156,8 +158,9 @@ pub(super) enum WalEffect {
     CancelTimer,
     /// Run `PRAGMA wal_checkpoint(PASSIVE)` to bound unsynced frames while writes keep coming.
     PassiveCheckpoint,
-    /// Sync `<db>-wal` directly (`File::sync_all`) when a checkpoint could not complete.
-    SyncWal,
+    /// Sync `<db>-wal` directly (`File::sync_all`); when `allow_truncate` is `true`, a completed
+    /// sync with `wal_bytes >= MAX_WAL_BYTES` triggers an idle `TRUNCATE` without boot rebuild.
+    SyncWal { allow_truncate: bool },
     /// Rebuild the boot record first when `rebuild_boot`, then `PRAGMA wal_checkpoint(TRUNCATE)`.
     Checkpoint { rebuild_boot: bool },
 }
@@ -183,7 +186,13 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
             let prev_boot = matches!(s, Wal::BootStale | Wal::Dirty { boot_stale: true, .. });
             let attempt = seq.next();
             *state = Wal::Dirty { attempt, boot_stale: prev_boot || boot, sync: WalSync::Synced { base_bytes: wal_bytes } };
-            Effects::one(WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+            if wal_bytes >= MAX_WAL_BYTES {
+                // Frequent Tier-0 commits (< 30 s apart) keep resetting `Synced { base_bytes }`
+                // before `SyncWal` fires; truncate once `-wal` reaches MAX_WAL_BYTES.
+                Effects::one(WalEffect::Checkpoint { rebuild_boot: false })
+            } else {
+                Effects::one(WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+            }
         }
         (s, WalEvent::UnsyncedCommitted { boot, now, wal_bytes }) => {
             let (prev_boot, since, base_bytes) = match s {
@@ -202,23 +211,34 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
             *state = Wal::Dirty { attempt, boot_stale, sync: WalSync::Unsynced { since, base_bytes } };
             let elapsed = now.saturating_duration_since(since);
             if wal_bytes - base_bytes >= UNSYNCED_BYTES {
-                // Bound unsynced `-wal` growth once it exceeds UNSYNCED_BYTES.
-                Effects::two(WalEffect::PassiveCheckpoint, WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+                if wal_bytes >= MAX_WAL_BYTES {
+                    // Already at ceiling: truncate directly instead of running PASSIVE + TRUNCATE.
+                    Effects::one(WalEffect::Checkpoint { rebuild_boot: false })
+                } else {
+                    // Bound unsynced `-wal` growth once it exceeds UNSYNCED_BYTES.
+                    Effects::two(WalEffect::PassiveCheckpoint, WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+                }
             } else if elapsed >= UNSYNCED_FOR && wal_bytes >= MAX_WAL_BYTES {
                 // Bound total `-wal` size during sustained active runs without rebuilding `boot`.
                 Effects::one(WalEffect::Checkpoint { rebuild_boot: false })
             } else if elapsed >= UNSYNCED_FOR {
                 // Sync `-wal` directly at the 30 s power-cut bound without rewriting main DB pages.
-                Effects::two(WalEffect::SyncWal, WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+                Effects::one(WalEffect::SyncWal { allow_truncate: true })
             } else {
                 let rem = UNSYNCED_FOR.saturating_sub(elapsed).as_millis() as u64;
                 Effects::one(WalEffect::ArmTimer { attempt, delay_ms: rem.clamp(1, IDLE_CHECKPOINT_MS) })
             }
         }
-        (Wal::Dirty { boot_stale, .. }, WalEvent::PassiveCheckpointed) => {
+        (Wal::Dirty { boot_stale, .. }, WalEvent::PassiveCheckpointed { wal_bytes }) => {
             let attempt = seq.next();
-            *state = Wal::Dirty { attempt, boot_stale, sync: WalSync::Synced { base_bytes: 0 } };
-            Effects::one(WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+            // Keep `base_bytes = wal_bytes` because PASSIVE does not shrink `-wal` on disk;
+            // resetting to 0 would fire PASSIVE on every subsequent commit.
+            *state = Wal::Dirty { attempt, boot_stale, sync: WalSync::Synced { base_bytes: wal_bytes } };
+            if wal_bytes >= MAX_WAL_BYTES {
+                Effects::one(WalEffect::Checkpoint { rebuild_boot: false })
+            } else {
+                Effects::one(WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+            }
         }
         (Wal::Dirty { attempt, boot_stale, sync }, WalEvent::PassiveCheckpointIncomplete { now }) => {
             let sync = match sync {
@@ -226,12 +246,12 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
                 WalSync::Synced { base_bytes } => WalSync::Unsynced { since: now, base_bytes },
             };
             *state = Wal::Dirty { attempt, boot_stale, sync };
-            Effects::one(WalEffect::SyncWal)
+            Effects::one(WalEffect::SyncWal { allow_truncate: false })
         }
-        (Wal::Dirty { boot_stale, .. }, WalEvent::WalSynced { wal_bytes }) => {
+        (Wal::Dirty { boot_stale, .. }, WalEvent::WalSynced { wal_bytes, allow_truncate }) => {
             let attempt = seq.next();
             *state = Wal::Dirty { attempt, boot_stale, sync: WalSync::Synced { base_bytes: wal_bytes } };
-            if wal_bytes >= MAX_WAL_BYTES {
+            if allow_truncate && wal_bytes >= MAX_WAL_BYTES {
                 // Steady low-rate writes can grow `-wal` across many 30 s syncs without a 15-min
                 // pause; truncate it once it hits MAX_WAL_BYTES without rebuilding `boot`.
                 Effects::one(WalEffect::Checkpoint { rebuild_boot: false })
@@ -249,9 +269,9 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
         }
         (Wal::Dirty { attempt, sync, .. }, WalEvent::TimerFired { attempt: fired }) if attempt == fired => {
             match sync {
-                WalSync::Unsynced { .. } => Effects::one(WalEffect::SyncWal),
+                WalSync::Unsynced { .. } => Effects::one(WalEffect::SyncWal { allow_truncate: true }),
                 // Boot record is only read at launch: skip rebuilding it mid-session so idle
-                // checkpoints don't rewrite 64-256 KiB of uncompressed boot packet bytes.
+                // checkpoints don't rewrite 64-512 KiB of uncompressed boot packet bytes.
                 WalSync::Synced { .. } => Effects::one(WalEffect::Checkpoint { rebuild_boot: false }),
             }
         }
@@ -271,7 +291,8 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
         }
         // The file was busy or failed: sync `-wal` directly if unsynced frames remain (including
         // a `boot_record::rebuild` or `unstamp` committed at NORMAL just before TRUNCATE failed)
-        // so idle or quit never leaves data unsynced on disk, then retry after a quiet period.
+        // so idle or quit never leaves data unsynced on disk, then back off without immediately
+        // re-triggering TRUNCATE.
         (Wal::BootStale, WalEvent::CheckpointFailed { boot_rebuilt, wrote_wal, now }) => {
             if wrote_wal {
                 let attempt = seq.next();
@@ -280,7 +301,7 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
                     boot_stale: !boot_rebuilt,
                     sync: WalSync::Unsynced { since: now, base_bytes: 0 },
                 };
-                Effects::two(WalEffect::SyncWal, WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+                Effects::one(WalEffect::SyncWal { allow_truncate: false })
             } else {
                 Effects::none()
             }
@@ -295,7 +316,7 @@ fn wal_step(seq: &mut Seq, state: &mut Wal, event: WalEvent) -> Effects<WalEffec
             };
             *state = Wal::Dirty { attempt, boot_stale, sync };
             if matches!(sync, WalSync::Unsynced { .. }) {
-                Effects::two(WalEffect::SyncWal, WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
+                Effects::one(WalEffect::SyncWal { allow_truncate: false })
             } else {
                 Effects::one(WalEffect::ArmTimer { attempt, delay_ms: IDLE_CHECKPOINT_MS })
             }
@@ -469,14 +490,15 @@ impl Writer {
         // No sync at all, not even the WAL header's after a checkpoint (1,400 µs at NORMAL
         // against 145-165 µs, `proof\storage-2\first-commit.txt`): the frames are the operating
         // system's once written; the next checkpoint (at NORMAL) syncs them (`commit`).
-        self.commit(batches);
+        let committed = self.commit(batches);
         if !deferred_docs.is_empty() && !wb::is_closed(&self.docs) {
             for (key, value) in deferred_docs {
                 self.docs_event(WriteBehindEvent::Set { key, value });
             }
-            // Clamp the re-armed `docs` timer to the prior deadline so mixed batches cannot starve
-            // a journaled draft past `DOCS_MS`.
-            if let Some(old_due) = prev_docs_due
+            // Clamp the re-armed `docs` timer to the prior deadline only on commit success so
+            // write failures preserve their exponential retry backoff.
+            if committed
+                && let Some(old_due) = prev_docs_due
                 && let Some(Some((_, due))) = self.timers.get_mut("docs")
                 && *due > old_due
             {
@@ -588,20 +610,23 @@ impl Writer {
                         self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))),
                         Ok((0, log, ckpt)) if log >= 0 && ckpt >= log
                     );
-                    if complete {
+                    let event = if complete {
+                        let wal_bytes = self.wal_file.len(&self.conn);
                         stats::record_passive_ckpt();
-                        self.tracer.reset_wal(0);
-                    }
-                    let event = if complete { WalEvent::PassiveCheckpointed } else { WalEvent::PassiveCheckpointIncomplete { now: Instant::now() } };
+                        self.tracer.reset_wal(wal_bytes);
+                        WalEvent::PassiveCheckpointed { wal_bytes }
+                    } else {
+                        WalEvent::PassiveCheckpointIncomplete { now: Instant::now() }
+                    };
                     queue.extend(wal_step(&mut self.seq, &mut self.wal, event));
                 }
-                WalEffect::SyncWal => {
+                WalEffect::SyncWal { allow_truncate } => {
                     let event = match self.wal_file.sync_all(&self.conn) {
                         Some(wal_bytes) => {
                             rune::marks::mark("wal.synced");
                             stats::record_wal_sync();
                             self.tracer.note_wal(wal_bytes);
-                            WalEvent::WalSynced { wal_bytes }
+                            WalEvent::WalSynced { wal_bytes, allow_truncate }
                         }
                         None => WalEvent::WalSyncFailed { now: Instant::now() },
                     };

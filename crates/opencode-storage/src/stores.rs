@@ -201,7 +201,7 @@ impl WindowStore<'_> {
         self.storage.cache().windows.get(id).copied()
     }
 
-    /// Records the frame (coalesced for 250 ms). Call it when a move or resize settles and on close.
+    /// Records the frame (coalesced for 2 s). Call it when a move or resize settles and on close.
     /// Returns `true` when the frame changed and a write was queued.
     pub fn set_frame(&self, id: &str, frame: WindowFrame) -> bool {
         if self.storage.cache().windows.insert(id.to_owned(), frame) == Some(frame) {

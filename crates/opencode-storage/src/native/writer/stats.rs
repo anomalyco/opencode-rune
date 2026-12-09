@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_INTERVAL_SECS: u64 = 30;
+const MAX_INTERVAL_SECS: u64 = 86_400;
 const KIB: f64 = 1024.0;
 
 struct Counters {
@@ -366,7 +367,7 @@ impl Tracer {
                 interval,
                 started: now,
                 last_at: now,
-                next_report: now + interval,
+                next_report: now.checked_add(interval).unwrap_or(now),
                 start_snap: snap,
                 prev_snap: snap,
                 start_io: io,
@@ -374,6 +375,10 @@ impl Tracer {
             }
         });
         Self { last_wal_bytes: 0, trace }
+    }
+
+    pub(super) fn is_enabled(&self) -> bool {
+        self.trace.is_some()
     }
 
     pub(super) fn note_wal(&mut self, wal_bytes: u64) {
@@ -401,7 +406,7 @@ impl Tracer {
         let io = read_os_io();
         let io_diff = io.delta(t.prev_io);
         t.last_at = now;
-        t.next_report = now + t.interval;
+        t.next_report = now.checked_add(t.interval).unwrap_or(now);
         t.prev_snap = snap;
         t.prev_io = io;
         if diff.is_idle() {
@@ -461,7 +466,11 @@ fn parse_interval() -> Option<Duration> {
     if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
         return Some(Duration::from_secs(DEFAULT_INTERVAL_SECS));
     }
-    let secs = trimmed.parse::<u64>().ok().filter(|&n| n > 0).unwrap_or(DEFAULT_INTERVAL_SECS);
+    let secs = trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .map_or(DEFAULT_INTERVAL_SECS, |n| n.min(MAX_INTERVAL_SECS));
     Some(Duration::from_secs(secs))
 }
 

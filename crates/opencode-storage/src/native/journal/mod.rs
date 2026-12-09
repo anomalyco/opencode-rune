@@ -176,10 +176,12 @@ pub(crate) fn holds(key: &str, rev: u64) -> bool {
 }
 
 /// The revision of draft `key`'s newest change (what a send that takes its words settles).
+/// On lock contention returns the journal's monotonic sequence counter (`>= key`'s latest rev)
+/// instead of `0`, so callers such as `hand_off_doc` never skip `put_rev`/`settle`.
 pub fn latest(key: &str) -> u64 {
     let Some(j) = JOURNAL.get() else { return 0 };
     if j.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return 0;
+        return j.seq.load(Ordering::Acquire);
     }
     // SAFETY: `busy` was acquired with `Acquire`, giving exclusive access to `j.inner` until `busy` is released below.
     #[allow(unsafe_code)]
@@ -304,6 +306,13 @@ impl Inner {
         self.header.seq_hint = j.seq.load(Ordering::Acquire);
         self.region.write_header(&self.header);
         self.head = self.region.start(to);
+        // Clear pointers into the overwritten half so `holds()` never inspects an entry whose
+        // generation was just invalidated.
+        for e in self.index.values_mut() {
+            if matches!(e.at, Some((half, _, _)) if half == to) {
+                e.at = None;
+            }
+        }
         let settled = j.settled.try_lock().ok();
         let mut keep: Vec<(&String, &mut Entry)> = self.index.iter_mut().filter(|(k, e)| e.at.is_some() && *k != except && settled.as_ref().is_none_or(|s| s.get(*k).is_none_or(|r| *r < e.seq))).collect();
         keep.sort_by_key(|(_, e)| std::cmp::Reverse(e.seq));

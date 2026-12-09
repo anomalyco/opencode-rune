@@ -402,8 +402,10 @@ impl Writer {
                     self.flush(FlushReason::Quit, Instant::now());
                     self.repage();
                     self.close_machines();
-                    let wal_bytes = self.wal_file.len(&self.conn);
-                    self.tracer.report_final(wal_bytes);
+                    if self.tracer.is_enabled() {
+                        let wal_bytes = self.wal_file.len(&self.conn);
+                        self.tracer.report_final(wal_bytes);
+                    }
                     rune::marks::mark("writer.stopped");
                     return;
                 }
@@ -480,9 +482,9 @@ impl Writer {
 
     /// Writes `batches` in one transaction, the boot record rebuilt in it when they touch it,
     /// then tells each buffer's machine how its batch went.
-    fn commit(&mut self, batches: Vec<Batch>) {
+    fn commit(&mut self, batches: Vec<Batch>) -> bool {
         if batches.is_empty() {
-            return;
+            return true;
         }
         let now = (self.clock)();
         let boot = batches.iter().any(Batch::touches_boot);
@@ -541,7 +543,7 @@ impl Writer {
             }
         }
         if !ok {
-            return;
+            return false;
         }
         if search_dirty { self.arm_search_index(); }
         super::journal::settle(revs.iter().map(|(k, rev)| (k.as_str(), *rev)));
@@ -552,6 +554,7 @@ impl Writer {
             let effects = draft_gc::step(&mut self.seq, &mut self.gc, DraftGcEvent::DocumentsWritten { at_ms: now });
             self.gc_effects(effects);
         }
+        true
     }
 
     /// Runs `cmd`; returns `true` when it asks for a kill-safe commit (`Cmd::CommitSoon`) after
@@ -611,12 +614,17 @@ impl Writer {
             }
             Cmd::Outbox { op, done } => match outbox::native::prepare(op) {
                 outbox::native::Prepared::Write(w, blobs, clear) => {
-                    // Post-ACK / dismissed deletes are idempotent on relaunch (`Event::Reopened`
-                    // verifies against the server transcript before resending) and immediately
-                    // kill-safe in the OS WAL page cache, so skip `synchronous = FULL` for them.
-                    // Admission (`Put`) and state transitions (`Update`) stay Tier 0 `FULL`.
-                    let is_delete = matches!(*w, outbox::Written::Delete { .. });
-                    let r = if is_delete {
+                    // Post-ACK / `Sending` / `Unconfirmed` / `Failed` deletes cannot cause a blind
+                    // auto-resend after a power cut (`Event::Reopened` verifies `Sending` receipts
+                    // against the server transcript), so skip `synchronous = FULL` for them.
+                    // `Waiting` deletes (cancelled/edited before dispatch), missing/unknown rows,
+                    // `Put`, and `Update` stay Tier 0 `FULL`.
+                    let unsynced_delete = matches!(
+                        &*w,
+                        outbox::Written::Delete { server, id }
+                            if outbox::native::delete_can_be_unsynced(&self.conn, server, id)
+                    );
+                    let r = if unsynced_delete {
                         self.unsynced_write(|c, now| outbox::native::write(c, &w, &blobs, &clear, now))
                     } else {
                         self.durable(false, |c, now| outbox::native::write(c, &w, &blobs, &clear, now))
@@ -630,7 +638,7 @@ impl Writer {
                         outbox::cached(&mut self.cache().outbox, &w);
                         super::journal::settle(clear.iter().filter(|(_, rev)| *rev > 0).map(|(k, rev)| (k.as_str(), *rev)));
                         self.arm_search_index();
-                        if !is_delete {
+                        if !unsynced_delete {
                             rune::marks::mark("outbox.synced");
                         }
                     }
@@ -704,7 +712,7 @@ impl Writer {
     }
 
     fn arm_search_index(&mut self) {
-        if self.search.changed() {
+        if self.search.changed() && self.timers.get("search").is_none_or(Option::is_none) {
             let attempt = self.seq.next();
             self.timers.insert("search", Some((attempt, Instant::now() + SEARCH_INDEX_DELAY)));
         }
