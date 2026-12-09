@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,8 +44,9 @@ pub(crate) enum Msg {
 
 type StateKey = (String, String);
 type Value = Option<Arc<str>>;
-/// A document's text and, for a draft the journal recorded, its revision (0: none).
-type DocValue = (Value, u64);
+type StateValue = (Value, u64);
+/// A document's text, draft journal revision (0: none), and dirty write generation.
+type DocValue = (Value, u64, u64);
 type PreviewKey = (String, String);
 /// A preview's `updated_at` and bytes.
 pub(crate) type Preview = (i64, Arc<[u8]>);
@@ -53,7 +55,7 @@ pub(crate) type CacheEntry = (i64, Arc<[u8]>);
 
 /// A write batch a buffer's machine asked for, tagged with the buffer.
 enum Batch {
-    State(Attempt, IndexMap<StateKey, Value>),
+    State(Attempt, IndexMap<StateKey, StateValue>),
     Docs(Attempt, IndexMap<String, DocValue>),
     Windows(Attempt, IndexMap<String, Option<WindowFrame>>),
     Previews(Attempt, IndexMap<PreviewKey, Option<Preview>>),
@@ -159,7 +161,7 @@ pub(crate) struct Writer {
     search_cache: super::search::index::IndexCache,
     clock: fn() -> i64,
     seq: Seq,
-    state: WriteBehindState<StateKey, Value>,
+    state: WriteBehindState<StateKey, StateValue>,
     docs: WriteBehindState<String, DocValue>,
     windows: WriteBehindState<String, Option<WindowFrame>>,
     previews: WriteBehindState<PreviewKey, Option<Preview>>,
@@ -177,6 +179,7 @@ pub(crate) struct Writer {
     origin: super::search::Origin,
     stamp: Stamp,
     tracer: stats::Tracer,
+    sqlite_bytes: Arc<AtomicUsize>,
 }
 
 /// Whether the stored boot record may still carry the header's generation, which is what a raw
@@ -218,6 +221,7 @@ impl Writer {
     pub(crate) fn new(conn: Connection, cache: Arc<Mutex<Cache>>, clock: fn() -> i64, deferred: Deferred, wal_dirty: bool, journal: OpenJournal, created: bool) -> Writer {
         let seq = Seq::default();
         let boot_stale = journal == OpenJournal::Reserved;
+        let sqlite_bytes = Arc::new(AtomicUsize::new(rows::query_sqlite_memory_estimate(&conn)));
         let mut writer = Writer {
             conn,
             cache,
@@ -245,6 +249,7 @@ impl Writer {
             wal_file: WalFile::Unopened,
             stamp: Stamp::Carried,
             tracer: stats::Tracer::new(),
+            sqlite_bytes,
         };
         if wal_dirty || boot_stale {
             writer.wal_event(WalEvent::OpenedDirty { boot_stale, now: Instant::now() });
@@ -253,9 +258,9 @@ impl Writer {
     }
 
     /// The WAL holds frames to checkpoint (quit has work even with nothing queued).
-    pub(crate) fn wal_dirty(&self) -> bool {
-        !self.wal.is_clean()
-    }
+    pub(crate) fn wal_dirty(&self) -> bool { !self.wal.is_clean() }
+    pub(super) fn sqlite_bytes_handle(&self) -> Arc<AtomicUsize> { self.sqlite_bytes.clone() }
+    pub(super) fn shrink_memory_now(&mut self) { rows::shrink_memory(&self.conn, &self.sqlite_bytes); }
 
     pub(crate) fn run(mut self, rx: Receiver<Msg>, queue: super::SharedQueue, urgent: Arc<std::sync::atomic::AtomicU64>) {
         let (gc, effects) = draft_gc::initial(&mut self.seq, (self.clock)(), STARTUP_COLLECT_DELAY_MS);
@@ -455,7 +460,7 @@ impl Writer {
         }
     }
 
-    fn state_event(&mut self, event: WriteBehindEvent<StateKey, Value>) {
+    fn state_event(&mut self, event: WriteBehindEvent<StateKey, StateValue>) {
         let out = step_buffer(&mut self.seq, &mut self.state, event, STATE_MS, "state", &mut self.timers);
         self.commit(out.into_iter().map(|(a, m)| Batch::State(a, m)).collect());
     }
@@ -493,7 +498,7 @@ impl Writer {
         let revs: Vec<(String, u64)> = batches
             .iter()
             .flat_map(|b| match b {
-                Batch::Docs(_, rows) => rows.iter().filter(|(_, (_, rev))| *rev > 0).map(|(k, (_, rev))| (k.clone(), *rev)).collect(),
+                Batch::Docs(_, rows) => rows.iter().filter(|(_, (_, rev, _))| *rev > 0).map(|(k, (_, rev, _))| (k.clone(), *rev)).collect(),
                 _ => Vec::new(),
             })
             .collect();
@@ -528,6 +533,7 @@ impl Writer {
         }
         note(&result);
         let ok = result.is_ok();
+        if ok { rows::clear_committed_dirty(&self.cache, &batches); self.sqlite_bytes.store(rows::query_sqlite_memory_estimate(&self.conn), Ordering::Relaxed); }
         let error = result.err().map(|e| e.to_string());
         for b in batches {
             let rows = b.len();
@@ -562,10 +568,11 @@ impl Writer {
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::CommitSoon => return true,
-            Cmd::State { name, key, value } => self.state_event(WriteBehindEvent::Set { key: (name, key), value }),
-            Cmd::ClearState { name } => {
+            Cmd::ShrinkMemory => self.shrink_memory_now(),
+            Cmd::State { name, key, value, seq } => self.state_event(WriteBehindEvent::Set { key: (name, key), value: (value, seq) }),
+            Cmd::ClearState { name, seq } => {
                 let n = name.clone();
-                self.state_event(WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &Value| k.0 == n)));
+                self.state_event(WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &StateValue| k.0 == n)));
                 let boot = crate::in_boot_record(&name, "");
                 let unstamp = boot && self.stamp == Stamp::Carried;
                 let done = (|| -> rusqlite::Result<usize> {
@@ -579,6 +586,7 @@ impl Writer {
                 })();
                 note(&done);
                 if let Ok(n) = done {
+                    self.cache().clear_state_dirty(&name, seq);
                     stats::record_tx(n > 0);
                     if n > 0 {
                         stats::record_state(name.len());
@@ -589,7 +597,7 @@ impl Writer {
                     }
                 }
             }
-            Cmd::Doc { key, value, rev } => self.docs_event(WriteBehindEvent::Set { key, value: (value, rev) }),
+            Cmd::Doc { key, value, rev, seq } => self.docs_event(WriteBehindEvent::Set { key, value: (value, rev, seq) }),
             Cmd::Window { id, frame } => self.windows_event(WriteBehindEvent::Set { key: id, value: frame }),
             Cmd::Preview { server, session, value } => self.previews_event(WriteBehindEvent::Set { key: (server, session), value }),
             Cmd::Cache { key, value } => self.caches_event(WriteBehindEvent::Set { key, value }),

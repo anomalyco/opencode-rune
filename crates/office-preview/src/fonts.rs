@@ -4,11 +4,49 @@
 //! and international packs are compiled in. The Chinese, Japanese and Korean pack (27 MB) is not:
 //! it is installed on first need (`cjk.rs`), and until then those scripts fall back to the Latin
 //! faces, as Desktop's do (it ships no CJK faces at all).
+//!
+//! Loaded face bytes are shared process-wide behind `vello::peniko::Blob<u8>` (`Arc`-backed) so
+//! multiple documents, families aliasing the same substitute face, and layout/rendering stages do
+//! not duplicate multi-megabyte font blobs.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use betteroffice_fonts::{BundledFontOptions, BundledFonts, FontFaceHandle, FontLoading, FontManager, FontPack, FontProvider, FontSource, LastResortOffice};
+use vello::peniko::Blob;
+
+/// Cap on process-wide cached font blobs so unexpected font sets cannot grow without bound.
+const MAX_CACHED_FONT_BLOBS: usize = 128;
+
+type BundledBlobKey = (Option<PathBuf>, String, bool, bool);
+
+fn bundled_blobs() -> &'static Mutex<HashMap<BundledBlobKey, Blob<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<BundledBlobKey, Blob<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn system_blobs() -> &'static Mutex<HashMap<PathBuf, Option<Blob<u8>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Blob<u8>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Reads an OS font file at most once per process and shares its bytes as an `Arc`-backed `Blob`.
+pub fn load_system_blob(path: &Path) -> Option<Blob<u8>> {
+    if let Ok(cache) = system_blobs().lock()
+        && let Some(hit) = cache.get(path)
+    {
+        return hit.clone();
+    }
+    let loaded = std::fs::read(path).ok().map(Blob::from);
+    if let Ok(mut cache) = system_blobs().lock() {
+        if cache.len() >= MAX_CACHED_FONT_BLOBS {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), loaded.clone());
+    }
+    loaded
+}
 
 /// The bundled faces, the CJK pack's when it is installed.
 #[derive(Clone)]
@@ -19,16 +57,18 @@ pub struct FontPacks {
 struct Packs {
     compiled: BundledFonts,
     cjk: Option<BundledFonts>,
+    cjk_dir: Option<PathBuf>,
 }
 
 impl FontPacks {
     /// The compiled-in packs, with the CJK pack installed in `cjk` when it is complete there.
     pub fn new(cjk: Option<&Path>) -> FontPacks {
         let compiled = BundledFonts::new(BundledFontOptions { packs: vec![FontPack::Latin, FontPack::Intl], base_url: None }).unwrap_or_default();
-        let cjk = cjk
+        let cjk_fonts = cjk
             .and_then(|dir| BundledFonts::from_pack_directories(vec![(FontPack::Cjk, dir.to_path_buf())]).ok())
             .filter(|b| b.pack_diagnostics().is_empty() && b.bundled_packs().is_some_and(|p| p.contains(&FontPack::Cjk)));
-        FontPacks { provider: Arc::new(Packs { compiled, cjk }) }
+        let cjk_dir = cjk_fonts.as_ref().and_then(|_| cjk.map(Path::to_path_buf));
+        FontPacks { provider: Arc::new(Packs { compiled, cjk: cjk_fonts, cjk_dir }) }
     }
 
     pub fn has_cjk(&self) -> bool {
@@ -52,9 +92,35 @@ impl FontPacks {
         self.provider.resolve_script_fallback(script, bold, false)
     }
 
+    /// Loads `handle`'s bytes into a process-wide shared `Blob<u8>`, returning a cheap `Arc`
+    /// clone on repeat loads of the same face across families or open documents.
+    pub fn load_blob(&self, handle: &FontFaceHandle) -> Option<Blob<u8>> {
+        let key = (self.provider.cjk_dir.clone(), handle.family.clone(), handle.bold, handle.italic);
+        if let Ok(cache) = bundled_blobs().lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Some(hit.clone());
+        }
+        let blob = Blob::from(handle.load().ok()?);
+        if let Ok(mut cache) = bundled_blobs().lock() {
+            if cache.len() >= MAX_CACHED_FONT_BLOBS {
+                cache.clear();
+            }
+            return Some(cache.entry(key).or_insert_with(|| blob).clone());
+        }
+        Some(blob)
+    }
+
+    /// The first face `resolve` gives, loaded as a shared `Blob<u8>`.
+    pub fn face_blob(&self, family: &str, bold: bool, italic: bool, office: LastResortOffice) -> Option<(FontFaceHandle, Blob<u8>)> {
+        self.resolve(family, bold, italic, &[], office)
+            .into_iter()
+            .find_map(|h| self.load_blob(&h).map(|blob| (h, blob)))
+    }
+
     /// The first face `resolve` gives, loaded.
     pub fn face(&self, family: &str, bold: bool, italic: bool, office: LastResortOffice) -> Option<(FontFaceHandle, Vec<u8>)> {
-        self.resolve(family, bold, italic, &[], office).into_iter().find_map(|h| h.load().ok().map(|bytes| (h, bytes)))
+        self.face_blob(family, bold, italic, office).map(|(h, blob)| (h, blob.data().to_vec()))
     }
 }
 

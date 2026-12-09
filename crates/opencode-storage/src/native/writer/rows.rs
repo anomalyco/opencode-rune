@@ -1,12 +1,14 @@
 //! What the writer's commits apply, and how it reports on itself.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rune_core::machine::Attempt;
 use rusqlite::Connection;
 
 use super::{Batch, stats};
+use crate::cache::Cache;
 use crate::native::sql;
 use crate::Cmd;
 use crate::machine::draft_gc::BLOB_GRACE_MS;
@@ -19,7 +21,7 @@ pub(super) fn apply(tx: &Connection, batch: &Batch, now: i64, touched: &HashMap<
     let mut search_dirty = false;
     match batch {
         Batch::State(_, rows) => {
-            for ((name, key), value) in rows {
+            for ((name, key), (value, _)) in rows {
                 let before = tx.total_changes();
                 sql::put_state(tx, name, key, value.as_deref(), now)?;
                 if tx.total_changes() != before {
@@ -37,7 +39,7 @@ pub(super) fn apply(tx: &Connection, batch: &Batch, now: i64, touched: &HashMap<
             }
         }
         Batch::Docs(_, rows) => {
-            for (key, (value, rev)) in rows {
+            for (key, (value, rev, _)) in rows {
                 let (changed, doc_bytes) = match value {
                     None => (sql::put_document(tx, key, None)?, key.len()),
                     Some(text) => {
@@ -153,7 +155,67 @@ pub(super) fn cmd_name(cmd: &Cmd) -> &'static str {
         Cmd::Cache { .. } => "a cache row",
         Cmd::GetCache { .. } => "reading a cache row",
         Cmd::CommitSoon => "a kill-safe commit request",
+        Cmd::ShrinkMemory => "releasing SQLite page cache memory",
     }
+}
+
+/// Clears dirty-write pins in `cache` for namespaces and documents whose latest generation landed
+/// in `batches`, leaving any entry superseded by a newer concurrent write pinned.
+pub(super) fn clear_committed_dirty(cache: &Mutex<Cache>, batches: &[Batch]) {
+    let mut state_max: HashMap<&str, u64> = HashMap::new();
+    let mut doc_gens: Vec<(&str, u64)> = Vec::new();
+    for batch in batches {
+        match batch {
+            Batch::State(_, rows) => {
+                for ((name, _), (_, seq)) in rows {
+                    state_max
+                        .entry(name.as_str())
+                        .and_modify(|g| *g = (*g).max(*seq))
+                        .or_insert(*seq);
+                }
+            }
+            Batch::Docs(_, rows) => {
+                for (key, (_, _, seq)) in rows {
+                    doc_gens.push((key.as_str(), *seq));
+                }
+            }
+            _ => {}
+        }
+    }
+    if state_max.is_empty() && doc_gens.is_empty() {
+        return;
+    }
+    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (name, seq) in state_max {
+        guard.clear_state_dirty(name, seq);
+    }
+    for (key, seq) in doc_gens {
+        guard.clear_doc_dirty(key, seq);
+    }
+}
+
+/// Releases SQLite's idle page-cache memory and refreshes the non-blocking page-cache estimate.
+pub(super) fn shrink_memory(conn: &Connection, sqlite_bytes: &std::sync::atomic::AtomicUsize) {
+    conn.release_memory().ok();
+    conn.execute_batch("PRAGMA shrink_memory").ok();
+    sqlite_bytes.store(query_sqlite_memory_estimate(conn), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Safe pragma-based estimate of SQLite's resident page-cache footprint (zero `unsafe`): bounded
+/// by `min(page_count * page_size, cache_size_bytes)`.
+pub(super) fn query_sqlite_memory_estimate(conn: &Connection) -> usize {
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0)).unwrap_or(0);
+    let page_count: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0)).unwrap_or(0);
+    let cache_size: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0)).unwrap_or(0);
+    let ps = u64::try_from(page_size.max(0)).unwrap_or(0);
+    let pc = u64::try_from(page_count.max(0)).unwrap_or(0);
+    let db_bytes = ps.saturating_mul(pc);
+    let cache_cap = if cache_size < 0 {
+        u64::try_from(cache_size.saturating_neg()).unwrap_or(0).saturating_mul(1024)
+    } else {
+        u64::try_from(cache_size).unwrap_or(0).saturating_mul(ps)
+    };
+    usize::try_from(db_bytes.min(cache_cap)).unwrap_or(usize::MAX)
 }
 
 /// A write's outcome for `write_trouble`: SQLite's own `SQLITE_FULL`, or the OS saying the disk

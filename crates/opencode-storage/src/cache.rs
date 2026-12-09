@@ -69,6 +69,11 @@ pub(crate) struct Cache {
     /// version, and xxh3), so writing an unchanged one costs nothing.
     pub preview_sums: HashMap<(String, String), (i64, u64)>,
     pub cache_sums: HashMap<String, (i64, u64)>,
+    /// Monotonic write generation and uncommitted dirty sets guarding [`Self::trim_cold`]:
+    /// an entry stays pinned in memory until its matching generation commits to backing storage.
+    pub(crate) write_gen: u64,
+    pub(crate) dirty_state: HashMap<String, u64>,
+    pub(crate) dirty_docs: HashMap<String, u64>,
     /// Every namespace is in memory: an in-memory store, or a fresh database.
     pub complete: bool,
     /// Whether every stored document's key is known (the web backend learns them once its
@@ -81,6 +86,19 @@ pub(crate) enum DocsIndex {
     #[default]
     Ready,
     Loading,
+}
+
+fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let target = map.len().saturating_mul(2).max(16);
+    if map.capacity() > target.saturating_add(16) {
+        map.shrink_to(target);
+    }
+}
+
+fn rows_bytes(rows: &BTreeMap<String, Arc<str>>) -> usize {
+    rows.iter()
+        .map(|(k, v)| std::mem::size_of::<(String, Arc<str>)>().saturating_add(k.capacity()).saturating_add(v.len()))
+        .fold(0usize, usize::saturating_add)
 }
 
 impl Cache {
@@ -113,6 +131,91 @@ impl Cache {
         let Some(ns) = self.state.get_mut(name) else { return 0 };
         ns.set(key, value);
         ns.revision()
+    }
+
+    /// Marks `name` as having an uncommitted write at a fresh monotonic generation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mark_state_dirty(&mut self, name: &str) -> u64 {
+        self.write_gen = self.write_gen.wrapping_add(1).max(1);
+        let seq = self.write_gen;
+        self.dirty_state.insert(name.to_owned(), seq);
+        seq
+    }
+
+    /// Marks document `key` as having an uncommitted write at a fresh monotonic generation.
+    pub fn mark_doc_dirty(&mut self, key: &str) -> u64 {
+        self.write_gen = self.write_gen.wrapping_add(1).max(1);
+        let seq = self.write_gen;
+        self.dirty_docs.insert(key.to_owned(), seq);
+        seq
+    }
+
+    /// Clears the dirty pin for `name` only if no newer write superseded `gen`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn clear_state_dirty(&mut self, name: &str, seq: u64) {
+        if self.dirty_state.get(name) == Some(&seq) {
+            self.dirty_state.remove(name);
+        }
+    }
+
+    /// Clears the dirty pin for document `key` only if no newer write superseded `gen`.
+    pub fn clear_doc_dirty(&mut self, key: &str, seq: u64) {
+        if self.dirty_docs.get(key) == Some(&seq) {
+            self.dirty_docs.remove(key);
+        }
+    }
+
+    /// Evicts cold non-boot namespaces (`Loaded` -> `Unloaded`, preserving `revision`) and clean
+    /// hydrated documents (`Doc::Present` -> `Doc::Stored`) so they re-hydrate cleanly from
+    /// backing storage on next read. Never evicts boot namespaces or entries with uncommitted
+    /// writes in `dirty_state` / `dirty_docs`. Returns approximate heap bytes released.
+    pub fn trim_cold(&mut self, evict_state: bool, evict_docs: bool) -> usize {
+        let mut freed = 0usize;
+        if evict_state {
+            for (name, ns) in &mut self.state {
+                if crate::is_boot_namespace(name) || self.dirty_state.contains_key(name) {
+                    continue;
+                }
+                if let Namespace::Loaded { rows, revision } = ns
+                    && !rows.is_empty()
+                {
+                    freed = freed.saturating_add(rows_bytes(rows));
+                    *ns = Namespace::Unloaded { written: BTreeMap::new(), revision: *revision };
+                }
+            }
+            // Drop empty cleared window namespaces whose window frame was already forgotten.
+            let windows = &self.windows;
+            let dirty_state = &self.dirty_state;
+            self.state.retain(|name, ns| {
+                if let Some(wid) = name.strip_prefix("opencode.window.").and_then(|s| s.strip_suffix(".dat"))
+                    && !windows.contains_key(wid)
+                    && !dirty_state.contains_key(name)
+                    && matches!(ns, Namespace::Loaded { rows, .. } if rows.is_empty())
+                {
+                    freed = freed.saturating_add(name.capacity());
+                    return false;
+                }
+                true
+            });
+            shrink_map(&mut self.state);
+        }
+        if evict_docs {
+            for (key, doc) in &mut self.docs {
+                if self.dirty_docs.contains_key(key) {
+                    continue;
+                }
+                if let Doc::Present(text) = doc {
+                    freed = freed.saturating_add(text.len());
+                    *doc = Doc::Stored;
+                }
+            }
+            shrink_map(&mut self.docs);
+        }
+        shrink_map(&mut self.dirty_state);
+        shrink_map(&mut self.dirty_docs);
+        shrink_map(&mut self.preview_sums);
+        shrink_map(&mut self.cache_sums);
+        freed
     }
 
     /// Rows read from disk for `name`: what was written since open wins.
@@ -168,12 +271,7 @@ impl Cache {
             total = total.saturating_add(name.capacity());
             match ns {
                 Namespace::Loaded { rows, .. } => {
-                    for (k, v) in rows {
-                        total = total
-                            .saturating_add(std::mem::size_of::<(String, Arc<str>)>())
-                            .saturating_add(k.capacity())
-                            .saturating_add(v.len());
-                    }
+                    total = total.saturating_add(rows_bytes(rows));
                 }
                 Namespace::Unloaded { written, .. } => {
                     for (k, v) in written {

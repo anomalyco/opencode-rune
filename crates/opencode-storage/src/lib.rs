@@ -221,14 +221,25 @@ pub(crate) use outbox::OutboxOp;
 
 /// What the stores send the storage thread (or the web backend).
 pub(crate) enum Cmd {
-    State { name: String, key: String, value: Option<Arc<str>> },
-    ClearState { name: String },
+    State {
+        name: String,
+        key: String,
+        value: Option<Arc<str>>,
+        #[cfg(not(target_arch = "wasm32"))]
+        seq: u64,
+    },
+    ClearState {
+        name: String,
+        #[cfg(not(target_arch = "wasm32"))]
+        seq: u64,
+    },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
         value: Option<Arc<str>>,
         #[cfg(not(target_arch = "wasm32"))]
         rev: u64,
+        seq: u64,
     },
     Blob { id: String, data: Arc<[u8]> },
     Window { id: String, frame: Option<WindowFrame> },
@@ -244,6 +255,9 @@ pub(crate) enum Cmd {
     GetCache { key: String, min_version: i64, max_version: i64, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
     /// Commit the state, document and window rows set so far at the storage thread's next turn.
     CommitSoon,
+    /// Release SQLite's idle page-cache memory without starting a parked writer thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    ShrinkMemory,
 }
 
 pub(crate) const BUFFER_STATE: u8 = 1;
@@ -351,6 +365,26 @@ impl Storage {
         self.inner.cache.try_lock().map_or(0, |c| c.estimated_bytes())
     }
 
+    /// Evicts cold non-boot namespaces and clean hydrated documents from the in-memory read cache
+    /// (preserving boot state and any uncommitted writes) and asks SQLite to release idle page
+    /// cache memory. Non-blocking: skips if the cache mutex is currently contended.
+    pub fn trim_cold(&self) -> usize {
+        let (evict_state, evict_docs) = self.inner.backend.evictable();
+        if !evict_state && !evict_docs {
+            return 0;
+        }
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_state, evict_docs));
+        self.inner.backend.shrink_memory();
+        freed
+    }
+
+    /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when
+    /// `count_sqlite_memory()` is active on native, otherwise a non-blocking pragma-derived
+    /// page-cache estimate (`0` for in-memory or `wasm32` storage).
+    pub fn sqlite_memory_bytes(&self) -> usize {
+        self.inner.backend.sqlite_memory_bytes()
+    }
+
     pub(crate) fn cache(&self) -> MutexGuard<'_, cache::Cache> {
         self.inner.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -377,4 +411,12 @@ pub fn with_storage(op: StorageOp) {
     if let Some(run) = RUNNER.get() {
         run(op);
     }
+}
+
+/// Evicts cold non-boot namespaces and clean hydrated documents from the host's storage read cache
+/// via the registered storage runner (no-op if not configured or in-memory).
+pub fn trim_cold() {
+    with_storage(Box::new(|s| {
+        let _ = s.trim_cold();
+    }));
 }

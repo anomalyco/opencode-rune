@@ -46,14 +46,25 @@ impl StateStore<'_> {
     }
 
     fn put(&self, name: &str, key: &str, value: Option<Arc<str>>) -> u64 {
-        let revision = {
+        let (revision, _seq) = {
             let mut cache = self.storage.cache();
             if matches!(cache.get(name, key), Lookup::Ready(ref v) if *v == value) {
                 return cache.state.get(name).map_or(0, crate::cache::Namespace::revision);
             }
-            cache.set(name, key.to_owned(), value.clone())
+            let rev = cache.set(name, key.to_owned(), value.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let seq = cache.mark_state_dirty(name);
+            #[cfg(target_arch = "wasm32")]
+            let seq = 0u64;
+            (rev, seq)
         };
-        self.storage.send(Cmd::State { name: name.to_owned(), key: key.to_owned(), value });
+        self.storage.send(Cmd::State {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value,
+            #[cfg(not(target_arch = "wasm32"))]
+            seq: _seq,
+        });
         revision
     }
 
@@ -64,8 +75,20 @@ impl StateStore<'_> {
 
     /// Removes every row of `name` (a window closed for good).
     pub fn clear(&self, name: &str) -> u64 {
-        let revision = self.storage.cache().clear(name);
-        self.storage.send(Cmd::ClearState { name: name.to_owned() });
+        let (revision, _seq) = {
+            let mut cache = self.storage.cache();
+            let rev = cache.clear(name);
+            #[cfg(not(target_arch = "wasm32"))]
+            let seq = cache.mark_state_dirty(name);
+            #[cfg(target_arch = "wasm32")]
+            let seq = 0u64;
+            (rev, seq)
+        };
+        self.storage.send(Cmd::ClearState {
+            name: name.to_owned(),
+            #[cfg(not(target_arch = "wasm32"))]
+            seq: _seq,
+        });
         revision
     }
 
@@ -140,13 +163,14 @@ impl DocumentStore<'_> {
             }
         }
         let value: Option<Arc<str>> = value.map(Into::into);
-        {
+        let seq = {
             let mut cache = self.storage.cache();
             match &value {
                 Some(v) => cache.docs.insert(key.to_owned(), Doc::Present(v.clone())),
                 None => cache.docs.remove(key),
             };
-        }
+            cache.mark_doc_dirty(key)
+        };
         #[cfg(target_arch = "wasm32")]
         let _ = rev;
         self.storage.send(Cmd::Doc {
@@ -154,6 +178,7 @@ impl DocumentStore<'_> {
             value,
             #[cfg(not(target_arch = "wasm32"))]
             rev,
+            seq,
         });
         true
     }

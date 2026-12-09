@@ -160,6 +160,17 @@ impl Backend {
     pub(crate) fn close(&self) -> FlushReport {
         self.flush(FlushReason::Quit, std::time::Duration::ZERO)
     }
+
+    pub(crate) fn evictable(&self) -> (bool, bool) {
+        let docs = self.web.as_ref().is_some_and(|w| matches!(w.borrow().idb, Idb::Open(_)));
+        (false, docs)
+    }
+
+    pub(crate) fn shrink_memory(&self) {}
+
+    pub(crate) fn sqlite_memory_bytes(&self) -> usize {
+        0
+    }
 }
 
 fn offline(cmd: Cmd) {
@@ -187,10 +198,10 @@ fn ls_set(web: &Rc<RefCell<Web>>, key: &str, value: Option<&str>) -> Result<(), 
 
 fn handle(web: &Rc<RefCell<Web>>, cmd: Cmd) {
     match cmd {
-        Cmd::State { name, key, value } => {
+        Cmd::State { name, key, value, .. } => {
             state_event(web, WriteBehindEvent::Set { key: (name, key), value });
         }
-        Cmd::ClearState { name } => {
+        Cmd::ClearState { name, .. } => {
             let n = name.clone();
             state_event(web, WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &Value| k.0 == n)));
             let prefix = format!("{name}:");
@@ -386,8 +397,15 @@ fn idb(web: &Rc<RefCell<Web>>, cmd: Cmd) {
     }
     let now = now_ms();
     match cmd {
-        Cmd::Doc { key, value, .. } => {
-            put(web, "documents", &key, value.map(|v| JsValue::from_str(&v)).as_ref(), None);
+        Cmd::Doc { key, value, seq } => {
+            let cache = web.borrow().cache.clone();
+            let k = key.clone();
+            let done: crate::Done = Box::new(move |r| {
+                if r.is_ok() {
+                    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_doc_dirty(&k, seq);
+                }
+            });
+            put(web, "documents", &key, value.map(|v| JsValue::from_str(&v)).as_ref(), Some(done));
             let effects = {
                 let mut w = web.borrow_mut();
                 let Web { seq, gc, .. } = &mut *w;

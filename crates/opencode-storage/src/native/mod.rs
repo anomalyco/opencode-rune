@@ -18,7 +18,7 @@ mod writer;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub use boot::{BootReport, Opening};
@@ -164,22 +164,50 @@ pub(crate) struct Backend {
     writer: Mutex<Writer>,
     queue: SharedQueue,
     urgent: Arc<AtomicU64>,
+    sqlite_bytes: Arc<AtomicUsize>,
 }
 
 impl Backend {
     pub(crate) fn memory() -> Backend {
-        Backend { writer: Mutex::new(Writer::Off), queue: SharedQueue::default(), urgent: Arc::default() }
+        Backend { writer: Mutex::new(Writer::Off), queue: SharedQueue::default(), urgent: Arc::default(), sqlite_bytes: Arc::new(AtomicUsize::new(0)) }
     }
 
     pub(crate) fn parked(w: writer::Writer) -> Backend {
         let dirty = w.wal_dirty();
-        let backend = Backend { writer: Mutex::new(Writer::Parked(Box::new(w))), queue: SharedQueue::default(), urgent: Arc::default() };
+        let sqlite_bytes = w.sqlite_bytes_handle();
+        let backend = Backend { writer: Mutex::new(Writer::Parked(Box::new(w))), queue: SharedQueue::default(), urgent: Arc::default(), sqlite_bytes };
         if dirty {
             // A database opened dirty has an armed idle-checkpoint timer that needs the writer
             // thread running even if no writes arrive.
             backend.sender();
         }
         backend
+    }
+
+    pub(crate) fn evictable(&self) -> (bool, bool) {
+        let on = !matches!(&*self.lock(), Writer::Off);
+        (on, on)
+    }
+
+    pub(crate) fn shrink_memory(&self) {
+        let mut w = self.lock();
+        match &mut *w {
+            Writer::Running { tx, .. } => {
+                if self.enqueue(Cmd::ShrinkMemory) {
+                    tx.send(writer::Msg::Wake).ok();
+                }
+            }
+            Writer::Parked(parked) => parked.shrink_memory_now(),
+            Writer::Off => {}
+        }
+    }
+
+    pub(crate) fn sqlite_memory_bytes(&self) -> usize {
+        let used = sqlite_memory().0;
+        if used > 0 {
+            return usize::try_from(used).unwrap_or(0);
+        }
+        self.sqlite_bytes.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
@@ -295,6 +323,7 @@ impl Backend {
         // every draft it holds is checkpointed into the database (or the database was clean).
         journal::finish(!report.timed_out && crate::write_trouble().is_none() && (report.clean || report.checkpointed));
         let w = std::mem::replace(&mut *self.lock(), Writer::Off);
+        self.sqlite_bytes.store(0, Ordering::Relaxed);
         if let Writer::Running { tx, join } = w {
             tx.send(writer::Msg::Stop).ok();
             join.join().ok();
