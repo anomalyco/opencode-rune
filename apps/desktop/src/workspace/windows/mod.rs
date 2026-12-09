@@ -568,7 +568,11 @@ impl App {
     /// placement (never called on Wayland, headless, or web). Updates browser minimization and
     /// plugin visibility immediately, and debounces frame persistence without forcing a redraw.
     pub(crate) fn on_window_placement(&mut self, p: rune::WindowPlacement, tx: &mut rune::Tx) -> bool {
-        let (frame, vis_changed) = self.apply_placement(p);
+        // On macOS, AppKit's `isMiniaturized` can stay true briefly into deminiaturize after
+        // `on_visibility(true)` with no later event; keep raw `p` for `Placement::step` and
+        // flush-on-minimize, and gate visibility sync on `!tx.window_visible()`.
+        let effective_minimized = p.minimized && !tx.window_visible();
+        let (frame, vis_changed) = self.apply_placement(p, effective_minimized);
         if vis_changed && let Some(w) = &self.plugins.waker {
             w();
         }
@@ -584,7 +588,7 @@ impl App {
     }
 
     /// Flushes any debounced placement frame on hide/occlusion or rest and cancels its wake.
-    pub(crate) fn flush_pending_placement(&mut self, tx: &mut rune::Tx) {
+    pub(crate) fn flush_pending_placement(&self, tx: &mut rune::Tx) {
         if rune::Tracked::untracked(&self.window).id.is_empty() || !self.persists() {
             return;
         }
@@ -609,11 +613,11 @@ impl App {
         self.run_placement_save(PlacementSaveEvent::Poll { now }, Some(tx));
     }
 
-    fn apply_placement(&mut self, p: rune::WindowPlacement) -> (Option<store::Frame>, bool) {
-        self.set_browser_window_minimized(p.minimized);
+    fn apply_placement(&mut self, p: rune::WindowPlacement, minimized: bool) -> (Option<store::Frame>, bool) {
+        self.set_browser_window_minimized(minimized);
         let vis_changed = crate::plugin_host::services::app_meta::step_visibility(
             self,
-            crate::plugin_host::services::app_meta::VisibilityEvent::Minimized(p.minimized),
+            crate::plugin_host::services::app_meta::VisibilityEvent::Minimized(minimized),
         );
         if vis_changed {
             crate::plugin_host::bump();
@@ -631,7 +635,7 @@ impl App {
     /// moves, where `on_placement` does not re-fire). Returns `None` on Wayland or while minimized.
     fn window_frame(&mut self) -> Option<store::Frame> {
         let p = handle(&rune::Tracked::untracked(&self.window).id)?.placement()?;
-        self.apply_placement(p).0
+        self.apply_placement(p, p.minimized).0
     }
 
     /// The window is closing. Unless it's the last one open or the app is quitting
@@ -640,6 +644,7 @@ impl App {
     pub(crate) fn window_closed(&mut self) {
         let id = rune::Tracked::untracked(&self.window).id.clone();
         if id.is_empty() {
+            self.run_placement_save(PlacementSaveEvent::Close, None);
             return;
         }
         self.window.focused = false;
@@ -648,6 +653,7 @@ impl App {
         if !self.persists() {
             OPEN.with(|o| o.borrow_mut().retain(|w| w.id != id));
             crate::plugin_host::on_host_window_closed(host_window_count());
+            self.run_placement_save(PlacementSaveEvent::Close, None);
             return;
         }
         let save_state = rune::Tracked::untracked(&self.window).placement_save.get();
@@ -657,9 +663,9 @@ impl App {
             let _ = life(&id, life::LifeEvent::Closing { keep: true });
             life(&id, life::LifeEvent::Closed);
             if let Some(frame) = frame.or(latest) {
-                self.run_placement_save(PlacementSaveEvent::RecordSaved(frame), None);
                 store::save_frame(&id, frame);
             }
+            self.run_placement_save(PlacementSaveEvent::Close, None);
             return;
         }
         let last = OPEN.with(|o| !o.borrow().iter().any(|w| w.id != id && w.life.saved()));
@@ -674,13 +680,12 @@ impl App {
             close_settings_window();
         }
         crate::plugin_host::on_host_window_closed(host_window_count());
-        if effect != life::LifeEffect::Keep {
-            return;
-        }
-        if let Some(frame) = frame.or(pending) {
-            self.run_placement_save(PlacementSaveEvent::RecordSaved(frame), None);
+        if effect == life::LifeEffect::Keep
+            && let Some(frame) = frame.or(pending)
+        {
             store::save_frame(&id, frame);
         }
+        self.run_placement_save(PlacementSaveEvent::Close, None);
     }
 
     /// The app starts to quit (`App::on_quit`, in every open window): the open windows' ids,

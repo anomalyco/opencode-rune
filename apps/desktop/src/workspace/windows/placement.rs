@@ -1,9 +1,10 @@
 //! Where a window is, and where it opens again (Desktop's `window-state.ts`): one machine per
 //! window, stepped on Rune's coalesced placement callback (`App::on_window_placement`, plus a
-//! final sample at close and at quit), whose effect is the frame to save. The frame saved is what restoring returns to
-//! (the window's own frame while restored, the system's record while maximized, the frame from
-//! before full screen while full screen), how it was shown, and the display it was on; `fit`
-//! turns it into where a launch opens it on the displays there are then.
+//! final sample at close and at quit), whose effect is the frame to save. The frame saved is
+//! what restoring returns to (the window's own frame while restored, the system's record while
+//! maximized, the frame from before full screen while full screen), how it was shown, and the
+//! display it was on; `fit` turns it into where a launch opens it on the displays there are
+//! then.
 
 use rune::{Display, WindowPlacement};
 
@@ -204,6 +205,9 @@ pub(super) enum PlacementSave {
         pending: Frame,
         due: f64,
     },
+    /// Terminal state after `App::window_closed`: ignores later visibility, rest, or poll events
+    /// so a post-close `on_visibility(false)` cannot write back a forgotten window's row.
+    Closed,
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +216,7 @@ pub(super) enum PlacementSaveEvent {
     Poll { now: f64 },
     Flush,
     RecordSaved(Frame),
+    Close,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -225,7 +230,7 @@ pub(super) enum PlacementSaveEffect {
 impl PlacementSave {
     pub(super) fn latest(self) -> Option<Frame> {
         match self {
-            Self::Unsaved => None,
+            Self::Unsaved | Self::Closed => None,
             Self::Saved(frame) => Some(frame),
             Self::Pending { pending, .. } => Some(pending),
         }
@@ -234,12 +239,21 @@ impl PlacementSave {
     pub(super) fn pending(self) -> Option<Frame> {
         match self {
             Self::Pending { pending, .. } => Some(pending),
-            Self::Unsaved | Self::Saved(_) => None,
+            Self::Unsaved | Self::Saved(_) | Self::Closed => None,
         }
     }
 
     pub(super) fn step(&mut self, event: PlacementSaveEvent) -> PlacementSaveEffect {
         match (*self, event) {
+            (Self::Closed, _) => PlacementSaveEffect::None,
+            (Self::Pending { .. }, PlacementSaveEvent::Close) => {
+                *self = Self::Closed;
+                PlacementSaveEffect::CancelWake
+            }
+            (_, PlacementSaveEvent::Close) => {
+                *self = Self::Closed;
+                PlacementSaveEffect::None
+            }
             (cur, PlacementSaveEvent::Observed { frame, now }) => {
                 let due = now
                     .is_finite()
@@ -281,13 +295,14 @@ impl PlacementSave {
                             PlacementSaveEffect::Save { frame, cancel_wake: true }
                         }
                     }
+                    Self::Closed => PlacementSaveEffect::None,
                 }
             }
             (Self::Pending { pending, due, .. }, PlacementSaveEvent::Poll { now })
                 if !now.is_finite() || now + PLACEMENT_DUE_EPS_SECS >= due =>
             {
                 *self = Self::Saved(pending);
-                PlacementSaveEffect::Save { frame: pending, cancel_wake: now < due }
+                PlacementSaveEffect::Save { frame: pending, cancel_wake: !now.is_finite() || now < due }
             }
             (_, PlacementSaveEvent::Poll { .. }) => PlacementSaveEffect::None,
             (Self::Pending { pending, .. }, PlacementSaveEvent::Flush) => {
