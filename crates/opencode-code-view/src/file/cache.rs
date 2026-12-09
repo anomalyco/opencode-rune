@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use super::state::{CodeDocState, Content, Slab};
 use crate::highlight::{
-    ChunkQuery, FileDocGuard, RefreshOutcome, SessionKey, next_content_id, remove_file_doc,
-    request_settle, settled_epoch, try_refresh_chunk, ui_chunk,
+    ChunkQuery, FileDocGuard, RefreshOutcome, SessionKey, has_job_for, next_content_id,
+    remove_file_doc, request_settle, settled_epoch, try_refresh_chunk, ui_chunk, worker_available,
 };
 use crate::{CHUNK_LINES, HighlightChunk, Prepared, lang_for_path};
 
@@ -232,15 +232,16 @@ impl CodeDocState {
         if !self.has_pending.get() {
             return false;
         }
+        let key = SessionKey::File(self.syntax_doc.id());
         let epoch = settled_epoch();
-        if epoch == self.last_hl_epoch.get() {
+        let job_live = has_job_for(key, self.content_id);
+        if epoch == self.last_hl_epoch.get() && job_live {
             return false;
         }
         let Some(lang) = lang_for_path(&self.path) else {
             self.has_pending.set(false);
             return false;
         };
-        let key = SessionKey::File(self.syntax_doc.id());
         let total = self.source.len().max(1);
         let (vis_lo, vis_hi) = self.mounted_range();
         let vis_c0 = vis_lo.saturating_sub(1) / CHUNK_LINES;
@@ -264,21 +265,34 @@ impl CodeDocState {
             match try_refresh_chunk(key, lang, self.content_id, 1, first_n, last_n) {
                 RefreshOutcome::Chunk(fresh) => {
                     let next_pending = fresh.is_pending();
-                    let differs = cache.get(&c).is_none_or(|old| {
-                        !old.same_hashes(&fresh) || old.is_pending() != next_pending
-                    });
-                    if differs {
-                        cache.insert(c, fresh);
-                        changed = true;
+                    if next_pending && !job_live {
+                        if (vis_c0..=vis_c1).contains(&c) && worker_available() {
+                            if cache.get(&c).is_none_or(|old| !old.same_hashes(&fresh)) {
+                                cache.insert(c, fresh);
+                                changed = true;
+                            }
+                            re_enqueue_last = Some(re_enqueue_last.map_or(last_n, |m| m.max(last_n)));
+                            still_pending = true;
+                        } else {
+                            cache.remove(&c);
+                        }
+                    } else {
+                        let differs = cache.get(&c).is_none_or(|old| {
+                            !old.same_hashes(&fresh) || old.is_pending() != next_pending
+                        });
+                        if differs {
+                            cache.insert(c, fresh);
+                            changed = true;
+                        }
+                        still_pending |= next_pending;
                     }
-                    still_pending |= next_pending;
                 }
                 RefreshOutcome::Busy => {
                     any_busy = true;
                     still_pending = true;
                 }
                 RefreshOutcome::Evicted => {
-                    if (vis_c0..=vis_c1).contains(&c) {
+                    if (vis_c0..=vis_c1).contains(&c) && worker_available() {
                         re_enqueue_last = Some(re_enqueue_last.map_or(last_n, |m| m.max(last_n)));
                         still_pending = true;
                     } else {

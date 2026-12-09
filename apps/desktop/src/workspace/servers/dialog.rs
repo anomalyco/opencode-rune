@@ -57,11 +57,17 @@ impl Session {
         }
     }
 
-    fn take_redeemed_for(&mut self, code: &str) -> Option<(String, pairing::Pairing)> {
-        match self {
-            Self::Closed => None,
-            Self::Open(open) => open.redeemed.take_if(|(saved, _)| saved.as_str() == code),
+    /// Builds a redacted, zeroizing `SecretString` copy of the cached pairing token for `code`
+    /// while retaining `open.redeemed` so a retry after a 75 s timeout (or sleep) does not lose a
+    /// spent single-use pairing code while an earlier request is still blocked.
+    fn redeemed_for(&self, code: &str) -> Option<(String, pairing::Pairing)> {
+        let Self::Open(open) = self else { return None };
+        let (saved, paired) = open.redeemed.as_ref()?;
+        if saved.as_str() != code {
+            return None;
         }
+        let password = paired.password.expose_secret(SecretString::new);
+        Some((saved.clone(), pairing::Pairing { url: paired.url.clone(), password }))
     }
 
     fn step(&mut self, event: SessionEvent) -> Option<Vec<Effect>> {
@@ -247,17 +253,40 @@ fn run(s: &mut App, effect: Effect) {
             });
         }
         Effect::ConnectLink { attempt, link, preferred } => {
-            let code = pairing::pairing_link(&link).map(|l| l.code);
-            let last = code
+            let retry_code = pairing::pairing_link(&link).map(|l| l.code);
+            let last = retry_code
                 .as_deref()
-                .and_then(|c| s.kernel.slots.get_mut(&DIALOG).session.take_redeemed_for(c));
+                .and_then(|c| s.kernel.slots.untracked(&DIALOG).session.redeemed_for(c));
             let deliver = s.deliverer();
             crate::plugin_host::tasks::run(move || {
                 let (event, redeemed) = pair(attempt, &link, preferred, last);
                 deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                    if let Some((code, paired)) = redeemed {
-                        s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed(code, paired));
-                    }
+                    let event = match (redeemed, retry_code, event) {
+                        (Some((code, paired)), _, ev) => {
+                            s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed(code, paired));
+                            ev
+                        }
+                        (None, Some(code), Event::SubmitSucceeded { attempt: done, http }) => {
+                            let matching = s
+                                .kernel
+                                .slots
+                                .untracked(&DIALOG)
+                                .session
+                                .state()
+                                .is_some_and(|st| st.status == machine::Status::Submitting { attempt: done });
+                            if !matching {
+                                // Late success after a 75 s timeout / sleep: save the spent code's
+                                // token so the user's next retry reuses it without cloning.
+                                if let Some(password) = http.password {
+                                    let paired = pairing::Pairing { url: http.url, password };
+                                    s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed(code, paired));
+                                }
+                                return;
+                            }
+                            Event::SubmitSucceeded { attempt: done, http }
+                        }
+                        (None, _, ev) => ev,
+                    };
                     dispatch(s, event, tx);
                 }) as Apply);
             });
@@ -480,6 +509,7 @@ fn secret_field(k: &rune_kit::Kit, secret: &SecretInput, placeholder: &str, disa
         .disabled(disabled)
         .invalid(false)
         .read_only(false)
+        .secure(true)
         .on_change(|s: &mut App, tx: &mut Tx| dispatch(s, Event::PasswordChanged, tx))
         .on_submit(|s: &mut App, tx: &mut Tx| submit_form(s, tx))
         .build();

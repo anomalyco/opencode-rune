@@ -354,7 +354,7 @@ impl DiffDocState {
         self.full_texts.insert(path.to_owned(), SourceLines::new(text));
         let evicted = self.full_texts.evict_over_budget(|p| p == path || active.as_deref() == Some(p));
         self.recompute_metrics();
-        self.reset_syntax_state(16);
+        self.invalidate_syntax_for_paths(path, &evicted);
         for f in 0..self.files.len() {
             let fp = self.files[f].path();
             if evicted.iter().any(|e| e == fp) {

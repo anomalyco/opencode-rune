@@ -7,15 +7,16 @@ use rune_kit::diff::Side;
 
 use super::state::{DiffDocState, hunk_end, hunk_first};
 use crate::highlight::{
-    ChunkQuery, RefreshOutcome, SessionKey, next_content_id, prewarm_diff_chunk, remove_diff_doc,
-    request_settle, settled_epoch, try_refresh_chunk, ui_chunk,
+    ChunkQuery, RefreshOutcome, SessionKey, has_any_diff_job, has_job_for, next_content_id,
+    prewarm_diff_chunk, remove_diff_doc, request_settle, settled_epoch, try_refresh_chunk,
+    ui_chunk, worker_available,
 };
 use crate::{CHUNK_LINES, HighlightChunk, lang_for_path};
 
 /// Maximum line span padded with empty lines when `full_texts` is not loaded for a diff file.
-/// Beyond this (e.g. a synthetic diff with hunks millions of lines apart and unloaded gaps),
-/// chunks highlight independently because empty gap lines carry no multiline lexer context.
-const MAX_SPARSE_DIFF_LINES: u32 = 262_144;
+/// Kept at 16,384 lines so sparse diffs cannot allocate a single multi-tens-of-MiB session past
+/// the 12 MiB pool cap; unloaded gap lines carry no multiline lexer context.
+const MAX_SPARSE_DIFF_LINES: u32 = 16_384;
 
 impl DiffDocState {
     pub(super) fn reset_syntax_state(&mut self, floor: usize) {
@@ -23,6 +24,36 @@ impl DiffDocState {
         remove_diff_doc(self.syntax_doc.id());
         self.content_id = next_content_id();
         crate::clear_shrink_map(&mut self.chunks.borrow_mut(), floor);
+    }
+
+    /// Invalidates pooled diff sessions after `attach_file_text` while keeping existing cached
+    /// chunks as colored `pending = true` fallbacks for affected paths (and untouched for
+    /// unaffected files) so expanding review gaps does not flash plain text.
+    pub(super) fn invalidate_syntax_for_paths(&mut self, changed_path: &str, evicted: &[String]) {
+        remove_diff_doc(self.syntax_doc.id());
+        self.content_id = next_content_id();
+        let mut any_pending = false;
+        {
+            let mut cache = self.chunks.borrow_mut();
+            for (&(f, _, _), chunk) in cache.iter_mut() {
+                let affected = self.files.get(f as usize).is_some_and(|file| {
+                    let fp = file.path();
+                    fp == changed_path || evicted.iter().any(|e| e == fp)
+                });
+                if affected {
+                    if !chunk.is_pending() {
+                        *chunk = chunk.as_pending();
+                    }
+                    any_pending = true;
+                } else if chunk.is_pending() {
+                    any_pending = true;
+                }
+            }
+        }
+        if any_pending {
+            self.last_hl_epoch.set(settled_epoch().wrapping_sub(1));
+        }
+        self.has_pending.set(any_pending);
     }
 
     /// Whether any cached chunk in this diff document still holds `LineStatus::Pending` lines.
@@ -221,12 +252,12 @@ impl DiffDocState {
         if !self.has_pending.get() {
             return false;
         }
-        let epoch = settled_epoch();
-        if epoch == self.last_hl_epoch.get() {
-            return false;
-        }
         let doc_id = self.syntax_doc.id();
         let content_id = self.content_id;
+        let epoch = settled_epoch();
+        if epoch == self.last_hl_epoch.get() && has_any_diff_job(doc_id, content_id) {
+            return false;
+        }
         let pending_keys: Vec<(u32, Side, u32)> = self
             .chunks
             .borrow()
@@ -261,24 +292,43 @@ impl DiffDocState {
                 let first_n = c * CHUNK_LINES + 1;
                 let last_n = (c + 1) * CHUNK_LINES;
                 let skey = SessionKey::Diff { doc: doc_id, file: f, side };
+                let job_live = has_job_for(skey, content_id);
                 match try_refresh_chunk(skey, lang, content_id, base, first_n, last_n) {
                     RefreshOutcome::Chunk(fresh) => {
                         let next_pending = fresh.is_pending();
-                        let differs = cache.get(&key).is_none_or(|old| {
-                            !old.same_hashes(&fresh) || old.is_pending() != next_pending
-                        });
-                        if differs {
-                            cache.insert(key, fresh);
-                            changed = true;
+                        if next_pending && !job_live {
+                            if self.is_chunk_near_viewport(f, c) && worker_available() {
+                                if cache.get(&key).is_none_or(|old| !old.same_hashes(&fresh)) {
+                                    cache.insert(key, fresh);
+                                    changed = true;
+                                }
+                                let capped = last_n.min(end);
+                                if let Some(slot) = re_enqueue.iter_mut().find(|r| r.0 == fi && r.1 == side) {
+                                    slot.5 = slot.5.max(capped);
+                                } else {
+                                    re_enqueue.push((fi, side, lang, base, end, capped));
+                                }
+                                still_pending = true;
+                            } else {
+                                cache.remove(&key);
+                            }
+                        } else {
+                            let differs = cache.get(&key).is_none_or(|old| {
+                                !old.same_hashes(&fresh) || old.is_pending() != next_pending
+                            });
+                            if differs {
+                                cache.insert(key, fresh);
+                                changed = true;
+                            }
+                            still_pending |= next_pending;
                         }
-                        still_pending |= next_pending;
                     }
                     RefreshOutcome::Busy => {
                         any_busy = true;
                         still_pending = true;
                     }
                     RefreshOutcome::Evicted => {
-                        if self.is_chunk_near_viewport(f, c) {
+                        if self.is_chunk_near_viewport(f, c) && worker_available() {
                             let capped = last_n.min(end);
                             if let Some(slot) = re_enqueue.iter_mut().find(|r| r.0 == fi && r.1 == side) {
                                 slot.5 = slot.5.max(capped);

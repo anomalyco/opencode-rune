@@ -9,6 +9,8 @@
 //! lines render preserved or plain spans.
 
 mod pool;
+mod queue;
+mod worker;
 
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -21,15 +23,16 @@ use rune_kit::syntax::{Highlight, LineStatus, Paint, SyntaxSession};
 
 pub use pool::{
     SYNTAX_POOL_ACTIVE_SWEEP_BYTES, SYNTAX_POOL_MAX_BYTES, SYNTAX_POOL_MAX_SESSIONS,
-    register_syntax_waker, sweep_syntax_pool, syntax_pool_overhead_bytes,
-    syntax_pool_session_bytes,
+    sweep_syntax_pool, syntax_pool_overhead_bytes,
 };
+pub use queue::register_syntax_waker;
 #[cfg(target_arch = "wasm32")]
-pub use pool::step_wasm_slice;
-pub(crate) use pool::{
+pub use worker::step_wasm_slice;
+pub(crate) use pool::{remove_diff_doc, remove_file_doc, remove_if_content};
+pub(crate) use queue::{has_any_diff_job, has_job_for, settled_epoch, worker_available};
+pub(crate) use worker::{
     ChunkQuery, FilePrewarm, RefreshOutcome, prewarm_diff_chunk, prewarm_file_chunks,
-    remove_diff_doc, remove_file_doc, remove_if_content, request_settle, settled_epoch,
-    try_refresh_chunk, ui_chunk,
+    request_settle, try_refresh_chunk, ui_chunk,
 };
 
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
@@ -241,8 +244,19 @@ impl HighlightChunk {
         }
         let clean = sanitize_bare_cr(src);
         let mut session = SyntaxSession::new(lang, &clean);
-        drop(session.flush_through(last as usize));
+        let _ = session.flush_through(last as usize);
         Self::from_session(&mut session, first, last)
+    }
+
+    /// Clones this chunk's spans and line hashes marked `pending = true` so callers keep prior
+    /// colors visible while replacement full-text highlighting settles.
+    pub(crate) fn as_pending(&self) -> Arc<Self> {
+        Arc::new(Self {
+            starts: self.starts.clone(),
+            hl: self.hl.clone(),
+            line_hashes: self.line_hashes.clone(),
+            pending: true,
+        })
     }
 
     /// Whether at least one line in this chunk was still [`LineStatus::Pending`] when built.
