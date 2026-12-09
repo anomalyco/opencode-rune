@@ -82,7 +82,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let displayed = s.displayed_session(id);
     let opening_inert = s.opening.as_ref().is_some_and(|o| !o.loading());
     let opening_err = displayed.and_then(|shown| s.opening.as_ref().filter(|o| o.id == shown).and_then(|o| o.error()));
-    let palette_key = (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp());
+    let palette_key = (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp());
     let locale_id = opencode_i18n::locale().id();
     let chrome_now = super::chrome::chrome();
     let device_scale = session_view::scroller::device_scale().to_bits();
@@ -108,6 +108,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             session_view::TimelineHost::more_above(s, shown),
             crate::plugin_host::services::timeline::highlighted_row(s, shown),
             if shown == id { session_ver_id } else { crate::plugin_host::services::session_version(s, shown) },
+            s.session_executing(shown),
         )
     });
     let header_meta = (
@@ -119,8 +120,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         session_ver_id,
         with_header.then(|| super::header::plugins::version(s)),
     );
+    let jump_knobs = session_view::knobs::jump_knobs_stamp(rune::Tracked::untracked(&s.diag.knobs).as_ref());
     let timeline_area_inputs = (
-        (id, displayed, with_header, toggle_in_strip, opening_inert, opening_err),
+        (id, displayed, with_header, toggle_in_strip, opening_inert, opening_err, jump_knobs),
         palette_key,
         locale_id,
         chrome_now,

@@ -1,17 +1,28 @@
 //! "Jump to latest": the arrow over the timeline's bottom edge while you read more than a screen
 //! up (`session/timeline/virtualizer.tsx`, `interaction.ts`). Pressing it glides to the end, and
 //! the timeline follows new content again once it lands.
+pub mod styles;
+
 use std::collections::{HashMap, HashSet};
 
-use rune::{Anim, El, Icon, Live, Tx, col, el, icon, row, spacer};
+use rune::{El, Live, Tx, col, el, row, spacer};
 use rune_kit::ScrollBar;
+use rune_knobs::Group;
 
 use crate::TimelineHost;
-use crate::focus::FocusExt;
 use crate::follow::{self, Effect, Event, Follow};
-use crate::returning::{self, Returning};
+use crate::knobs::{JUMP_IN, JUMP_OUT, JUMP_PLACE, JUMP_RISE, JUMP_STYLE};
 use crate::palette::Pal;
+use crate::returning::{self, Returning};
 use crate::style::{DOCK_SIDE, activity_ring};
+
+/// ⌥⇧⌘K › Jump to latest: visual surface/placement style, horizontal position, and enter/exit motion.
+pub const GROUP: Group = Group::new(
+    "Jump to latest",
+    "jump-latest",
+    &[JUMP_STYLE, JUMP_PLACE, JUMP_IN, JUMP_OUT, JUMP_RISE],
+)
+.under("Timeline");
 
 /// Where the pills over the composer sit (Settings › Preferences › Background activity,
 /// `useComposerLaneAlignment`): at the lane's start, centred, or at its end.
@@ -47,12 +58,6 @@ pub fn lane(pills: bool) -> f32 {
 pub fn fade<S: TimelineHost>(s: &S, lane: f32) -> f32 {
     lane + s.knobs().get(&crate::knobs::COMPOSER_FADE)
 }
-
-static ARROW_DOWN: Icon = Icon {
-    name: "arrow-down",
-    view: 16.0,
-    body: r#"<path d="M12.3333 8.66665L8 13L3.66667 8.66665M8 12.6667V2.83332" stroke="currentColor" stroke-linecap="square"/>"#,
-};
 
 /// Where each session's timeline stands against its end.
 #[derive(Default)]
@@ -447,27 +452,7 @@ fn at_end<S: TimelineHost>(id: &str) -> impl Fn(&mut S, bool) -> bool + 'static 
 /// (`+42–135 MiB`; `+35–85 MiB` on 5K while scrolled up), plus a per-frame backdrop copy/blur
 /// pass on every platform for an almost imperceptible blur under a 92%-opaque pill.
 pub fn face(p: &Pal, radius: f32) -> El {
-    let [far, near, ring, edge] = p.raised;
-    el()
-        .key("jump-latest")
-        .role("button")
-        .label_static(opencode_i18n::t!("session.messages.jumpToLatest"))
-        // `w-8 h-7 rounded-lg` (`packages/app/src/session/timeline/virtualizer.tsx:1194`).
-        .size(32.0, 28.0)
-        .radius(radius)
-        .center()
-        .fill(p.frost)
-        // Bottom first: CSS paints its first shadow on top.
-        .shadow(2.0, 8.0, p.bg_base)
-        .box_shadow(edge)
-        .box_shadow(ring)
-        .box_shadow(near)
-        .box_shadow(far)
-        .focus_default(p)
-        .hover(p.hover)
-        .press(p.pressed)
-        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .child(icon(&ARROW_DOWN, 16.0).color(p.text))
+    styles::face_today(p, radius)
 }
 
 /// Wraps the timeline's `scroll` with its bottom fade, scroll-edge callbacks, and styled
@@ -520,51 +505,137 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
     show_look(s, id, shown);
     let target = format!("scroll-{id}");
     let session = id.to_owned();
-    let mut button = face(p, s.knobs().get(&crate::knobs::CAPSULE_RADIUS))
-        .live_opacity(look.fade.smooth_with(enter).rest_with(leave))
-        .live_offset(look.rise_out.smooth_with(leave))
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            // Hidden, or fading out, it does nothing (`inert`, `virtualizer.tsx:1171`).
-            if !s.ends().far(&session) {
-                return;
-            }
-            // Instant snap under reduced motion (`virtualizer.tsx:1168`); keyboard activation
-            // moves focus to the composer before this button becomes inert (`virtualizer.tsx:1171`).
-            if s.reduced_motion() {
-                s.ends_mut().set_at_end(&session, true);
-                tx.instant();
-                tx.scroll_to_y(target.clone(), f32::MAX);
-            } else {
-                tx.scroll_to_bottom(target.clone());
-            }
-            if tx.by_keys() {
-                s.focus_composer(tx);
-            }
-        });
+    let style = styles::JumpStyle::from_knob(s.knobs().get(&JUMP_STYLE));
+    let executing = s.is_session_executing(id);
+    let mut button = styles::face_styled(
+        p,
+        style,
+        s.knobs(),
+        executing,
+        s.reduced_motion(),
+        shown,
+    )
+    .live_opacity(look.fade.smooth_with(enter).rest_with(leave))
+    .live_offset(look.rise_out.smooth_with(leave))
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        // Hidden, or fading out, it does nothing (`inert`, `virtualizer.tsx:1171`).
+        if !s.ends().far(&session) {
+            return;
+        }
+        // Instant snap under reduced motion (`virtualizer.tsx:1168`); keyboard activation
+        // moves focus to the composer before this button becomes inert (`virtualizer.tsx:1171`).
+        if s.reduced_motion() {
+            s.ends_mut().set_at_end(&session, true);
+            tx.instant();
+            tx.scroll_to_y(target.clone(), f32::MAX);
+        } else {
+            tx.scroll_to_bottom(target.clone());
+        }
+        if tx.by_keys() {
+            s.focus_composer(tx);
+        }
+    });
     // Hidden, it leaves the Tab order, accessibility tree and hit testing (`inert`), so clicks
     // pass through to the timeline while fading out; [`far`] rebuilds when `shown` flips back.
     if !shown {
         button = button.inert();
     }
-    let button = el().key("jump-rise").live_offset(look.rise_in.smooth_with(enter)).child(button);
+    let button = el()
+        .key("jump-rise")
+        .shrink_by(0.0)
+        .live_offset(look.rise_in.smooth_with(enter))
+        .child(button);
+    let pill_count = pills.len();
+    let has_pills = pill_count > 0;
+    let align = s.lane_align();
+    let pills_key = format!("activity-pills-{id}");
+    let quant4 = |r: [f32; 4]| (r[2] * 0.25).ceil() * 4.0;
+    let lane_w = rune::memo::layout_with("activity-lane", quant4)
+        .unwrap_or_else(|| s.content_width() + 2.0 * DOCK_SIDE);
+    let pills_w = if has_pills {
+        rune::memo::layout_with(&pills_key, quant4).unwrap_or(pill_count as f32 * 148.0)
+    } else {
+        0.0
+    };
+    let btn_w = rune::memo::layout_with("jump-latest", quant4)
+        .unwrap_or_else(|| style.approx_width(executing));
+    let clear_lift = lane(true) + 8.0;
+
     // A pill's height whatever shows, so the 28 pt button sits where it does beside the 32 pt
     // capsule and doesn't move 2 pt when one comes or goes.
-    let mut lane = row().key("activity-lane").w_full().max_w(crate::style::dock_w()).min_h(chip_height()).center_y();
+    let mut activity = row().key("activity-lane").w_full().max_w(crate::style::dock_w()).min_h(chip_height()).center_y();
     if !s.reduced_motion() {
-        lane = lane.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
+        activity = activity.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
     }
-    let lane = match s.lane_align() {
-        Align::Start => lane.children(pills).child(spacer()),
-        Align::End => lane.child(spacer()).children(pills),
+    let pill_group = has_pills.then(|| row().key(pills_key).shrink_by(0.0).center_y().children(pills));
+    let activity = match align {
+        Align::Start => activity.children(pill_group).child(spacer()),
+        Align::End => activity.child(spacer()).children(pill_group),
         // Centred on the lane whatever sits at its end: over it, out of its flow.
-        Align::Center => lane.child(spacer()).children((!pills.is_empty()).then(|| row().key("activity-centre").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().children(pills))),
+        Align::Center => activity.child(spacer()).children(pill_group.map(|grp| {
+            row().key("activity-centre").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(grp)
+        })),
     };
-    // Pills at the right end the lane where Desktop's do, at the composer's end, so the button
-    // stands centred above the composer there, as Desktop's always does.
-    let (lane, centred) = if s.knobs().get(&crate::knobs::JUMP_PLACE) as usize == 1 || s.lane_align() == Align::End {
-        (lane, Some(row().key("jump-centre").pin(Some(0.0), None, Some(0.0), Some(LIFT)).center().child(button)))
-    } else {
-        (lane.child(button), None)
+    let (activity, overlay, pills_bottom) = match styles::placement(style) {
+        styles::Placement::Floating { lift } => {
+            let want_centre = s.knobs().get(&JUMP_PLACE) as usize == 1 || align != Align::Start;
+            let inline_fits = !has_pills || pills_w + GAP + btn_w <= lane_w;
+            if !want_centre && inline_fits {
+                (activity.child(button), None, GAP)
+            } else {
+                // Step above the activity capsule whenever horizontal ranges could collide (centred
+                // pills, or narrow widths where start/end pills reach the button's horizontal band).
+                let centre_crowded = has_pills
+                    && (align == Align::Center || 2.0 * (pills_w + GAP) + btn_w > lane_w);
+                let effective_lift = if !want_centre || centre_crowded {
+                    lift.max(clear_lift)
+                } else {
+                    lift.max(0.0 * LIFT)
+                };
+                let centred = row()
+                    .key("jump-centre")
+                    .pin(Some(0.0), None, Some(0.0), Some(effective_lift))
+                    .center()
+                    .child(button);
+                (activity, Some(centred), GAP)
+            }
+        }
+        styles::Placement::ComposerRim { end_inset } => {
+            let tab_span = end_inset + btn_w + GAP;
+            let tab_crowded = has_pills
+                && shown
+                && match align {
+                    Align::End => true,
+                    Align::Center => pills_w + 2.0 * tab_span > lane_w,
+                    Align::Start => pills_w + tab_span > lane_w,
+                };
+            let pills_y = if tab_crowded { styles::TAB_H + 6.0 } else { GAP };
+            // Clip strictly along the composer's top rim (`bottom: 0`) so enter/exit vertical rise
+            // tucks cleanly behind the bezel while preserving upward shadow headroom and RTL mirror.
+            let pad_x = 8.0_f32.min(end_inset);
+            let tab_slot = el()
+                .key("jump-tab-clip")
+                .pt(12.0)
+                .px(pad_x)
+                .mr((end_inset - pad_x).max(0.0))
+                .clip_soft(0.0)
+                .child(button);
+            let dock_tab = row()
+                .key("jump-dock-tab")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .px(DOCK_SIDE)
+                .justify_center()
+                .items_end()
+                .child(
+                    row()
+                        .w_full()
+                        .max_w(crate::style::dock_w())
+                        .items_end()
+                        .child(spacer())
+                        .child(tab_slot),
+                );
+            (activity, Some(dock_tab), pills_y)
+        }
     };
     col()
         .key("timeline-area")
@@ -576,8 +647,8 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
         // Rune's scroll bar, under the jump button and pills, which keep their presses where
         // they overlap it.
         .child(scroll_fade)
-        .child(row().key("jump-lane").pin(Some(0.0), None, Some(0.0), Some(GAP)).px(DOCK_SIDE).center().child(lane))
-        .children(centred)
+        .child(row().key("jump-lane").pin(Some(0.0), None, Some(0.0), Some(pills_bottom)).px(DOCK_SIDE).center().child(activity))
+        .children(overlay)
         // Over the timeline's top edge, not in it: a row there would move what's on screen.
         .children(s.loading_older(id).then(|| row().key("older-loading").pin(Some(0.0), Some(top + 12.0), Some(0.0), None).center()
             .child(activity_ring(p))))
