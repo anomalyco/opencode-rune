@@ -15,6 +15,54 @@ pub const SLOT_H: f32 = ROW_H + REACH * 2.0;
 pub const HEAD_H: f32 = 26.0;
 pub const SECTION_GAP: f32 = 12.0;
 
+/// What ends a section (`⌘⇧K › Side tabs › Section end`): the space, and whether a hairline,
+/// between its last tab and whatever follows. The view syncs it each frame (`set_section_end`),
+/// so drag hit-testing (`measure`) lays the list out exactly as it draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SectionEnd {
+    /// 12 pt clear on every side, nothing drawn (#2707).
+    #[default]
+    Spacing,
+    /// A hairline centred in the same 12 pt.
+    Divider,
+    /// A hairline with 12 pt on each side of it.
+    EvenDivider,
+    /// Nothing after a section: the next header keeps its 12 pt, loose tabs follow at once.
+    LabelOnly,
+}
+
+impl SectionEnd {
+    /// The space after a section's block, whose rows reach `trail` past their last pill, before
+    /// loose tabs (`next_tab`) or the next section's header (which keeps its own 12 pt above).
+    pub fn after(self, next_tab: bool, trail: f32) -> f32 {
+        match (self, next_tab) {
+            (Self::LabelOnly, true) => (REACH - trail).max(0.0),
+            (Self::EvenDivider, true) => 2.0 * SECTION_GAP - trail - REACH,
+            (Self::EvenDivider, false) => SECTION_GAP,
+            (_, true) => SECTION_GAP - trail - REACH,
+            (_, false) => 0.0,
+        }
+    }
+
+    /// Whether a hairline marks the end.
+    pub fn line(self) -> bool {
+        matches!(self, Self::Divider | Self::EvenDivider)
+    }
+}
+
+thread_local! {
+    static SECTION_END: std::cell::Cell<SectionEnd> = const { std::cell::Cell::new(SectionEnd::Spacing) };
+}
+
+/// This frame's section end, from the view.
+pub fn set_section_end(end: SectionEnd) {
+    SECTION_END.set(end);
+}
+
+pub fn section_end() -> SectionEnd {
+    SECTION_END.get()
+}
+
 /// A section: its name, whether it's folded, and its tabs (`Tab::uid`) in the order it shows them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Section {
@@ -383,8 +431,8 @@ pub fn measure(items: &[Item]) -> Layout {
                     0.0
                 };
                 let block_bottom = y;
-                if matches!(items.get(n + 1), Some(Item::Tab(_))) {
-                    y += SECTION_GAP - trail - REACH;
+                if let Some(next) = items.get(n + 1) {
+                    y += section_end().after(matches!(next, Item::Tab(_)), trail);
                 }
                 below = Some(trail);
                 blocks.push(BlockPos::Section {

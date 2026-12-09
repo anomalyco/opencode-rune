@@ -21,6 +21,7 @@ mod retro;
 mod sprites;
 mod pixels;
 mod styles;
+mod tint;
 mod unread;
 
 use std::cell::{Cell, RefCell};
