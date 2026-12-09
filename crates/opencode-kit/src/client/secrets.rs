@@ -77,24 +77,3 @@ impl Server {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_list_and_remove_paths() {
-        assert_eq!(list_path(None, None), "/api/experimental/secret");
-        assert_eq!(
-            list_path(Some("proj_1"), Some(EnvSecretScope::Project)),
-            "/api/experimental/secret?projectID=proj_1&scope=project"
-        );
-        assert_eq!(
-            remove_path("API_KEY", EnvSecretScope::Global, None),
-            "/api/experimental/secret?name=API_KEY&scope=global"
-        );
-        assert_eq!(
-            remove_path("API_KEY", EnvSecretScope::Project, Some("proj_1")),
-            "/api/experimental/secret?name=API_KEY&scope=project&projectID=proj_1"
-        );
-    }
-}

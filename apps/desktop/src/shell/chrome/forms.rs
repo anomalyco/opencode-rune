@@ -91,7 +91,9 @@ impl App {
         call_id: &str,
         name: &str,
     ) -> Option<session_view::dock::secret::PendingSecretForm> {
-        let active = crate::active_session_id(self)?;
+        let crate::Route::Session { id: active, .. } = &*self.route else {
+            return None;
+        };
         let mut by_name = None;
         for p in &self.pending {
             let Pending::Form { id, session, directory, secret: Some(meta), .. } = p else {

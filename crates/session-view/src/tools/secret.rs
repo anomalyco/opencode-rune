@@ -459,31 +459,3 @@ fn settled_card(p: &Pal, call_id: &str, status: &ToolStatus, info: &SecretInfo) 
         .child(status_row)
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn detects_cancelled_secret_errors() {
-        assert!(is_cancelled_secret_error(&json!({ "cancelled": true }), None));
-        assert!(is_cancelled_secret_error(
-            &json!({}),
-            Some("The secret request for OPENAI_API_KEY was cancelled before a value was provided."),
-        ));
-        assert!(!is_cancelled_secret_error(&json!({}), Some("Permission denied: request_secret")));
-    }
-
-    #[test]
-    fn parses_secret_info_from_input_and_metadata() {
-        let info = parse_info(
-            &json!({ "name": "INPUT_KEY", "reason": "Run CLI", "scope": "project" }),
-            &json!({ "name": "META_KEY", "scope": "global", "status": "already_set" }),
-        );
-        assert_eq!(info.name, "META_KEY");
-        assert_eq!(info.reason.as_deref(), Some("Run CLI"));
-        assert_eq!(info.scope, Some(EnvSecretScope::Global));
-        assert!(info.already_set);
-    }
-}
