@@ -257,9 +257,9 @@ impl Session {
     }
 }
 
-/// The sessions whose projections are kept hot, and the subset preserved across idle rest.
+/// The sessions whose projections are kept hot, and the subset preserved across unhinted idle rest.
 const KEPT: usize = 12;
-const REST_KEPT: usize = 1;
+const REST_KEPT: usize = 4;
 
 thread_local! {
     static SESSIONS: RefCell<SessionLru<OwnedSessionKey, Session, KEPT>> = RefCell::new(SessionLru::new());
@@ -713,11 +713,11 @@ fn inbox_hash<S: TimelineHost>(s: &S, t: &Transcript, shown: usize) -> u64 {
     h.finish()
 }
 
-pub(super) fn rest_trim_for(keep_sessions: Option<&[&str]>) -> Vec<(u64, String)> {
-    SESSIONS.with(|c| c.try_borrow_mut().map(|mut m| {
+pub(super) fn rest_trim_for(keep_sessions: Option<&[&str]>) -> Option<Vec<(u64, String)>> {
+    SESSIONS.with(|c| c.try_borrow_mut().ok().map(|mut m| {
         match keep_sessions { Some([]) => m.trim_to(0), Some(ids) => m.retain_and_shrink(|k, _| ids.contains(&k.1.as_str())), None => m.trim_to(REST_KEPT) }
         m.keys().map(|k| (k.0, k.1.clone())).collect()
-    }).unwrap_or_default())
+    }))
 }
 pub(super) fn cache_bytes(seen_rc: &mut std::collections::HashSet<usize>) -> usize {
     SESSIONS.with(|c| c.try_borrow().map_or(0, |m| m.table_bytes().saturating_add(m.iter().fold(0, |a, (k, s)| a.saturating_add(k.1.capacity()).saturating_add(super::tls::session_bytes(s, seen_rc))))))

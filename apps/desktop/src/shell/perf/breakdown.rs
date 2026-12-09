@@ -40,7 +40,7 @@ use crate::App;
 
 /// Collects disjoint, non-zero `("app.*" | "native.*", bytes)` rows for `CaptureExport::with_memory_breakdown`.
 pub(super) fn collect(app: &App) -> Vec<(&'static str, u64)> {
-    let mut out = Vec::with_capacity(36);
+    let mut out = Vec::with_capacity(37);
     let mut push = |key: &'static str, bytes: usize| {
         if bytes > 0 {
             out.push((key, bytes as u64));

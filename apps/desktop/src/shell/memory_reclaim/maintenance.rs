@@ -345,19 +345,20 @@ fn run_quiet_cleanups(s: &mut App) {
 }
 
 /// Trims UI-thread `session-view` timeline and tool TLS caches to the active session(s) shown in
-/// this window (and any sibling windows) so cold tabs drop out while active sessions stay 100% warm.
+/// this window (and any live sibling windows across all servers) so cold tabs drop out while active
+/// sessions stay 100% warm. When another live window is open, downgrades `full_rest` to bounded
+/// maintenance trimming so shared tool/estimate caches are never cleared under an active sibling.
 fn trim_session_view_tls(s: &App, full_rest: bool) {
     let win_id = &Tracked::untracked(&s.window).id;
     if crate::windows::any_other_window_unreported(win_id) {
         return;
     }
+    let full_rest = full_rest && !crate::windows::any_other_live_window(win_id);
     let mut active: Vec<String> = Vec::new();
     if let Route::Session { id, .. } = Tracked::untracked(&s.route) {
         active.push(id.clone());
     }
-    for key in s.checkout.keys() {
-        active.extend(crate::windows::other_windows_shown(win_id, &key));
-    }
+    active.extend(crate::windows::other_windows_all_shown(win_id));
     active.sort_unstable();
     active.dedup();
     let refs: Vec<&str> = active.iter().map(String::as_str).collect();

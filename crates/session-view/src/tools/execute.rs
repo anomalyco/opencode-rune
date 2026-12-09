@@ -525,6 +525,7 @@ pub(super) fn view_code_button<S: TimelineHost>(p: &Pal, session: &str, id: &str
     )
 }
 
+const VIEWABLE_KEPT: usize = 4;
 type ViewableEntry = ((u64, String), u64, std::collections::HashSet<String>);
 
 thread_local! {
@@ -558,8 +559,8 @@ pub(super) fn viewable_rest_trim(keep_sessions: Option<&[&str]>) {
                 });
             }
             None => {
-                if c.len() > 1 {
-                    let drop_n = c.len() - 1;
+                if c.len() > VIEWABLE_KEPT {
+                    let drop_n = c.len() - VIEWABLE_KEPT;
                     c.drain(..drop_n);
                 }
             }
@@ -587,7 +588,7 @@ pub(super) fn viewable_cache_bytes() -> usize {
 /// Indexed once per `(source_id, session, transcript_version)` so groups with dozens of flattened
 /// Code Mode calls pay `O(1)` per lookup instead of `O(calls × messages)`.
 pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> bool {
-    const KEPT: usize = 4;
+    const KEPT: usize = VIEWABLE_KEPT;
     VIEWABLE_REST.with(|d| {
         if !d.get() {
             d.set(true);

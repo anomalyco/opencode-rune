@@ -29,7 +29,7 @@ pub fn tls_cache_bytes() -> usize {
 /// Trims timeline TLS caches to active session(s) (`keep_sessions`) and shrinks map capacities.
 /// When `keep_sessions` is `Some(&[])` (e.g. Home), evicts every cached session.
 pub(crate) fn rest_trim(keep_sessions: Option<&[&str]>, full_rest: bool) {
-    let kept = super::projection::rest_trim_for(keep_sessions);
+    let Some(kept) = super::projection::rest_trim_for(keep_sessions) else { return };
     super::group_hash::rest_trim(&kept, full_rest);
     super::turn_cache::rest_trim(&kept, full_rest);
     super::row_height::rest_trim(!kept.is_empty(), full_rest);

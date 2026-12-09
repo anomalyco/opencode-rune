@@ -135,7 +135,7 @@ thread_local! {
     static OPEN_DIFFS_REST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-const OPEN_DIFFS_MAINT_CAP: usize = 1;
+const OPEN_DIFFS_MAINT_CAP: usize = 2;
 const OPEN_DIFFS_MAINT_BYTES: usize = 512 << 10;
 
 fn rest_open_diffs() { rest_trim(true); }

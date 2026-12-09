@@ -277,7 +277,8 @@ pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
             return;
         }
         m.retain_and_shrink(|k, _| kept.iter().any(|(src, id)| *src == k.0 && id == &k.1));
-        m.trim_to(if full_rest { REST_KEPT } else { REST_KEPT * 2 });
+        let per_session = if full_rest { REST_KEPT } else { REST_KEPT * 2 };
+        m.trim_to(per_session.saturating_mul(kept.len().max(1)));
     });
 }
 
