@@ -155,11 +155,11 @@ pub(crate) fn latest() -> Result<Release, Fault> {
         }
         return Err(Fault::Incompatible { expected: OFFICE_ENGINE_REVISION, served: version });
     }
-    parse_release(release, version, source, source, &trust)
+    parse_release(release, version, source, &trust)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_release(release: &Value, version: Version, manifest_url: &str, source: &str, trust: &Trust) -> Result<Release, Fault> {
+fn parse_release(release: &Value, version: Version, source: &str, trust: &Trust) -> Result<Release, Fault> {
     let target = &release["targets"][TARGET];
     let (Some(url), Some(size), Some(sha256)) = (target["url"].as_str(), target["size"].as_u64(), target["sha256"].as_str()) else {
         return Err(Fault::NotPublished);
@@ -176,7 +176,7 @@ fn parse_release(release: &Value, version: Version, manifest_url: &str, source: 
     {
         return Err(Fault::Untrusted(Distrust::Rule));
     }
-    let resolved = resolve(manifest_url, url);
+    let resolved = resolve(source, url);
     // Never let a remote HTTP/HTTPS index redirect an archive download to a local file:/UNC or
     // loopback URL, and enforce the same scheme/locality rule on the resolved archive URL.
     if (resolved.starts_with("file:") && !source.starts_with("file:")) || (!is_local(source) && is_local(&resolved)) {
@@ -219,17 +219,38 @@ fn is_revoked(revoked: &[String], raw_version: &str, version: Version) -> bool {
     revoked.iter().any(|entry| entry == raw_version || Version::parse(entry) == Some(version))
 }
 
+/// Extracts the explicit revocation list from the live channel manifest. Fails closed (`None`)
+/// unless at least one of `index["release"]["revoked_versions"]` or `index["revoked_versions"]`
+/// is an explicit JSON array of strings (unioning both if both are present), and rejects any
+/// non-array value or non-string entry so malformed manifests never fail open.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_revoked_versions(index: &Value) -> Option<Vec<String>> {
+    let mut revoked = Vec::new();
+    let mut has_array = false;
+    for slot in [index["release"].get("revoked_versions"), index.get("revoked_versions")] {
+        match slot {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) => {
+                has_array = true;
+                for entry in arr {
+                    revoked.push(entry.as_str()?.to_owned());
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+    has_array.then_some(revoked)
+}
+
 /// Walks back through the release service's immutable history manifests
 /// (`<app_prefix>/history/<artifact>/<channel>/<seq>.json`) when the live channel has already
 /// advanced to a newer `OFFICE_ENGINE_REVISION`, selecting the newest non-revoked compatible
-/// engine that still satisfies this build's trust rule.
+/// engine that still satisfies this build's trust rule. Fails closed when the live manifest does
+/// not explicitly publish a `revoked_versions` array.
 #[cfg(not(target_arch = "wasm32"))]
 fn find_compatible_in_history(index: &Value, source: &str, trust: &Trust) -> Option<Release> {
     let (app_prefix, app, artifact, channel, latest_seq) = history_spec(source, index)?;
-    let revoked: Vec<String> = index["release"]["revoked_versions"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default();
+    let revoked = parse_revoked_versions(index)?;
     let min_seq = latest_seq.saturating_sub(MAX_HISTORY_LOOKBACK).max(1);
     let started = Instant::now();
 
@@ -269,7 +290,7 @@ fn find_compatible_in_history(index: &Value, source: &str, trust: &Trust) -> Opt
         if !version.accepted() || is_revoked(&revoked, raw_version, version) {
             continue;
         }
-        if let Ok(found) = parse_release(release, version, &history_url, source, trust) {
+        if let Ok(found) = parse_release(release, version, source, trust) {
             return Some(found);
         }
     }
