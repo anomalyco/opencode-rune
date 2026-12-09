@@ -3,53 +3,85 @@
 
 #![forbid(unsafe_code)]
 
+use std::time::Duration;
+
+use rune::Tx;
 use rune::machine::Effects;
+use rune::time::Instant;
 
 use crate::{TerminalPane, TerminalSurfaceHost, TerminalTab, TerminalWorkspace, grid, ops, persist};
 
-/// Seconds a hidden terminal tab retains its shaped `GRID_ROWS` before automatic eviction.
-pub const HIDDEN_GRID_TRIM_DELAY: f64 = 10.0;
+/// Grace period a hidden terminal tab retains its shaped `GRID_ROWS` before automatic eviction.
+pub const HIDDEN_GRID_TRIM_DELAY: Duration = Duration::from_secs(10);
 
-/// Explicit rest/idle trim state for hidden `GRID_ROWS` caches.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Explicit rest/idle eviction machine for hidden `GRID_ROWS` caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GridTrim {
-    /// All cached `GRID_ROWS` belong to currently visible tabs (or the cache is empty).
+    /// No hidden tabs in this window hold cached `GRID_ROWS`.
     #[default]
     Clean,
-    /// At least one hidden tab still holds cached `GRID_ROWS`; waiting until `trim_at`
-    /// (`host.clock()`) before evicting hidden caches so rapid tab switches stay instant.
-    Waiting { trim_at: f64 },
+    /// At least one hidden tab holds cached `GRID_ROWS`; scheduled to wake and evict at `trim_at`.
+    Waiting { trim_at: Instant },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridTrimEvent {
-    Tick { has_hidden: bool, now: f64 },
+    /// Evaluated on poll with whether any hidden tab's grace window expired and the earliest
+    /// expiry instant among remaining hidden tabs.
+    Tick { has_expired: bool, next_future: Option<Instant>, now: Instant },
+    /// Explicit rest/clear hook flushed hidden caches directly.
     Cleared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridTrimEffect {
-    TrimHidden,
+    /// Evict hidden tabs owned by this window whose grace deadline has elapsed.
+    TrimExpired,
+    /// Schedule a one-shot wake so eviction still runs when the window goes idle.
+    Wake(Duration),
 }
 
 impl GridTrim {
     pub fn step(&mut self, event: GridTrimEvent) -> Effects<GridTrimEffect> {
         match (*self, event) {
-            (_, GridTrimEvent::Cleared) | (_, GridTrimEvent::Tick { has_hidden: false, .. }) => {
+            (_, GridTrimEvent::Cleared)
+            | (_, GridTrimEvent::Tick { has_expired: false, next_future: None, .. }) => {
                 *self = Self::Clean;
                 Effects::none()
             }
-            (Self::Clean, GridTrimEvent::Tick { has_hidden: true, now }) => {
-                *self = Self::Waiting { trim_at: now + HIDDEN_GRID_TRIM_DELAY };
-                Effects::none()
+            (prev, GridTrimEvent::Tick { has_expired: false, next_future: Some(at), now }) => {
+                *self = Self::Waiting { trim_at: at };
+                if prev == (Self::Waiting { trim_at: at }) {
+                    Effects::none()
+                } else {
+                    Effects::one(GridTrimEffect::Wake(at.saturating_duration_since(now)))
+                }
             }
-            (Self::Waiting { trim_at }, GridTrimEvent::Tick { has_hidden: true, now }) if now >= trim_at => {
+            (_, GridTrimEvent::Tick { has_expired: true, next_future: None, .. }) => {
                 *self = Self::Clean;
-                Effects::one(GridTrimEffect::TrimHidden)
+                Effects::one(GridTrimEffect::TrimExpired)
             }
-            (Self::Waiting { .. }, GridTrimEvent::Tick { has_hidden: true, .. }) => Effects::none(),
+            (_, GridTrimEvent::Tick { has_expired: true, next_future: Some(at), now }) => {
+                *self = Self::Waiting { trim_at: at };
+                Effects::two(GridTrimEffect::TrimExpired, GridTrimEffect::Wake(at.saturating_duration_since(now)))
+            }
         }
     }
+}
+
+/// Zero-allocation lookup of the host window's active terminal workspace.
+fn active_workspace(host: &dyn TerminalSurfaceHost) -> Option<&TerminalWorkspace> {
+    let pane = host.terminal();
+    if host.is_story_stage() {
+        return pane.workspaces.get(host.story_workspace_key());
+    }
+    let sid = host.active_session_id()?;
+    let srv = ops::server_id_str(host);
+    let root = host.panel_root(sid);
+    pane.workspaces
+        .iter()
+        .find(|(k, _)| k.split_once('\0') == Some((srv, root)))
+        .map(|(_, ws)| ws)
 }
 
 fn is_tab_visible(host: &dyn TerminalSurfaceHost, active_ws: Option<&TerminalWorkspace>, tab_id: &str, pkey: &str) -> bool {
@@ -62,31 +94,42 @@ fn is_tab_visible(host: &dyn TerminalSurfaceHost, active_ws: Option<&TerminalWor
 }
 
 /// Zero-allocation per-frame check that evicts hidden tabs' `GRID_ROWS` caches after
-/// [`HIDDEN_GRID_TRIM_DELAY`] seconds while keeping active visible terminal tabs 100% warm.
-pub(crate) fn poll_hidden_grid_trim(host: &mut dyn TerminalSurfaceHost, now: f64) {
+/// [`HIDDEN_GRID_TRIM_DELAY`] while keeping active visible tabs (including narrow-mode and
+/// multi-window visible tabs) 100% warm. Schedules a one-shot wake so idle windows still trim.
+pub(crate) fn poll_hidden_grid_trim(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) {
     if !grid::has_cached_rows() {
         if host.terminal().grid_trim != GridTrim::Clean {
             drop(host.terminal_mut().grid_trim.step(GridTrimEvent::Cleared));
         }
         return;
     }
-    let active_key = ops::active_terminal_workspace_key(host);
-    let has_hidden = {
-        let active_ws = active_key.as_deref().and_then(|k| host.terminal().workspaces.get(k));
-        grid::any_hidden_rows(|tab_id, pkey| is_tab_visible(host, active_ws, tab_id, pkey))
+    let now = Instant::now();
+    let (has_expired, next_future) = {
+        let active_ws = active_workspace(host);
+        grid::scan_hidden_rows(
+            host.terminal(),
+            |tab_id, pkey| is_tab_visible(host, active_ws, tab_id, pkey),
+            now,
+            HIDDEN_GRID_TRIM_DELAY,
+        )
     };
-    match (host.terminal().grid_trim, has_hidden) {
-        (GridTrim::Clean, false) => return,
-        (GridTrim::Waiting { trim_at }, true) if now < trim_at => return,
-        _ => {}
+    let cur = host.terminal().grid_trim;
+    let steady = !has_expired
+        && match (cur, next_future) {
+            (GridTrim::Clean, None) => true,
+            (GridTrim::Waiting { trim_at }, Some(at)) if trim_at == at => true,
+            _ => false,
+        };
+    if steady {
+        return;
     }
-    let effects = host.terminal_mut().grid_trim.step(GridTrimEvent::Tick { has_hidden, now });
+    let effects = host.terminal_mut().grid_trim.step(GridTrimEvent::Tick { has_expired, next_future, now });
     for effect in effects {
         match effect {
-            GridTrimEffect::TrimHidden => {
-                let active_ws = active_key.as_deref().and_then(|k| host.terminal().workspaces.get(k));
-                let _ = grid::trim_hidden_rows_with_key(|tab_id, pkey| is_tab_visible(host, active_ws, tab_id, pkey));
+            GridTrimEffect::TrimExpired => {
+                let _ = grid::evict_expired_rows(host.terminal(), now, HIDDEN_GRID_TRIM_DELAY);
             }
+            GridTrimEffect::Wake(after) => tx.wake_after(after),
         }
     }
 }
@@ -110,13 +153,17 @@ impl TerminalPane {
         grid::clear_idle_rows(keep)
     }
 
-    /// Host-aware rest hook: drops cached `GRID_ROWS` for every tab not currently visible in a
-    /// side/split/bottom pane, keeping visible terminal tabs 100% warm.
+    /// Host-aware rest hook: drops cached `GRID_ROWS` for every tab owned by this window that is
+    /// not currently visible in a side/split/bottom/narrow pane, preserving other windows' tabs.
     pub fn trim_hidden_for_host(host: &mut dyn TerminalSurfaceHost) -> usize {
         drop(host.terminal_mut().grid_trim.step(GridTrimEvent::Cleared));
-        let active_key = ops::active_terminal_workspace_key(host);
-        let active_ws = active_key.as_deref().and_then(|k| host.terminal().workspaces.get(k));
-        grid::trim_hidden_rows_with_key(|tab_id, pkey| is_tab_visible(host, active_ws, tab_id, pkey))
+        let active_ws = active_workspace(host);
+        grid::trim_hidden_rows_for_pane(
+            host.terminal(),
+            |tab_id, pkey| is_tab_visible(host, active_ws, tab_id, pkey),
+            Instant::now(),
+            HIDDEN_GRID_TRIM_DELAY,
+        )
     }
 
     /// Approximate total heap bytes retained across live terminal sessions, unhydrated `stored`

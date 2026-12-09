@@ -641,6 +641,10 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
         None
     }
+    /// Background-thread row reader used on demand to preserve persisted VT buffers on fallback paths.
+    fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
+        None
+    }
 
     /// Opens a file or `file://` link clicked in terminal output for session `sid`.
     fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {

@@ -19,6 +19,10 @@ const LEN_MASK: u32 = (1 << LEN_BITS) - 1;
 ///   with zero heap allocation and O(1) extraction.
 /// - `bit 31 == 1`: byte slice `(start, len)` inside the owning [`crate::TerminalRow::text`] for
 ///   combining-mark sequences, ZWJ emoji, variation selectors, or NUL.
+///
+/// Note on `PartialEq` / `Eq` / `Hash`: inline scalars compare by codepoint, while slice handles
+/// compare their `(start, len)` byte offset within the owning row's `text` rather than resolved
+/// UTF-8 contents across distinct rows.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Grapheme(u32);
 

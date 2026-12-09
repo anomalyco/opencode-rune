@@ -511,7 +511,7 @@ impl Screen {
     /// Advances the idle scrollback compression and off-screen `row_cache` trimming machine.
     pub(crate) fn tick_idle(&mut self, shared: &SharedState) {
         compress::run(&mut self.compress, &mut self.core);
-        shared.worker_cache_bytes.store(self.core.cached_row_bytes(), Ordering::Relaxed);
+        self.core.sync_cache_bytes(shared);
     }
 
     /// Re-arms idle compression after a formatter/selection read that may decompress pages without
@@ -553,7 +553,7 @@ impl Screen {
         if !shared.revealed.load(Ordering::Acquire) && snap.screen_rows.iter().any(|r| !r.trimmed_text().is_empty()) {
             shared.revealed.store(true, Ordering::Release);
         }
-        shared.worker_cache_bytes.store(self.core.cached_row_bytes(), Ordering::Relaxed);
+        self.core.sync_cache_bytes(shared);
         *shared.snapshot.lock() = snap;
         shared.generation.fetch_add(1, Ordering::Release);
         waker();

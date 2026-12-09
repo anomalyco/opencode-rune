@@ -123,8 +123,6 @@ pub struct RenderedCell {
     pub selected: bool,
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<RenderedCell>() <= 24);
 const _: () = assert!(std::mem::size_of::<RenderedCell>() == 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

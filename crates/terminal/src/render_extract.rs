@@ -62,6 +62,7 @@ impl VtCore {
                     ));
                     if !self.has_selection {
                         cache_row(&mut self.row_cache, &mut self.row_lru, id, built.clone());
+                        self.cache_bytes_dirty = true;
                     }
                     built
                 }

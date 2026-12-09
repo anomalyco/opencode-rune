@@ -23,9 +23,24 @@ use crate::{
 /// The storage namespace the workspaces live in (Desktop's terminal plugin's), one row each.
 pub const NAMESPACE: &str = "plugin.terminal";
 
-/// Background-thread callback that replaces every row of `namespace` starting with `prefix`:
-/// keys omitted from `rows` are deleted (evicted workspaces), `Some(v)` sets, and `None` deletes.
-pub type StorageBatchWriter = fn(namespace: &'static str, prefix: String, rows: Vec<(String, Option<String>)>);
+/// Per-row action in a `plugin.terminal` batch save: `Keep` preserves an unchanged workspace row
+/// on disk without rewriting or evicting it, `Set` writes new JSON, and `Delete` removes the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchRow {
+    Keep,
+    Set(String),
+    Delete,
+}
+
+/// Background-thread callback that updates every row of `namespace` starting with `prefix`:
+/// keys omitted from `rows` are deleted (evicted workspaces), [`BatchRow::Keep`] leaves the
+/// existing row untouched, [`BatchRow::Set`] writes new JSON, and [`BatchRow::Delete`] deletes.
+pub type StorageBatchWriter = fn(namespace: &'static str, prefix: String, rows: Vec<(String, BatchRow)>);
+
+/// Background-thread callback that reads one existing JSON row from `namespace` on demand
+/// (used only to preserve surviving VT buffers on unhydrated edits, title-only patches, or live
+/// `capture()` timeouts / `wasm32`).
+pub type StorageRowReader = fn(namespace: &'static str, key: &str) -> Option<Value>;
 
 #[derive(Clone)]
 struct PendingTabCapture {
@@ -68,6 +83,11 @@ impl WorkspaceMeta {
 
     fn from_pending(ws: &PendingWorkspaceCapture) -> Self {
         Self::from_iter(ws.active.as_deref(), ws.tabs.iter().map(|t| (t.id.as_str(), t.title.as_str(), t.title_number, t.custom_title)))
+    }
+
+    /// True when tab IDs, order, and active selection match (only tab titles/flags changed).
+    fn is_title_only_diff(&self, other: &Self) -> bool {
+        self.active == other.active && self.tabs.len() == other.tabs.len() && self.tabs.iter().zip(&other.tabs).all(|(a, b)| a.0 == b.0)
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -149,16 +169,60 @@ pub(crate) fn cache_estimated_bytes() -> usize {
     cache_bytes.saturating_add(pending_bytes)
 }
 
+fn read_prev_tabs(reader: Option<StorageRowReader>, key: &str) -> HashMap<String, StoredPty> {
+    reader
+        .and_then(|r| r(NAMESPACE, key))
+        .map(|v| StoredWorkspace::from_json(&v).all.into_iter().map(|p| (p.id.clone(), p)).collect())
+        .unwrap_or_default()
+}
+
+fn patch_tab(mut p: StoredPty, t: &PendingTabCapture) -> StoredPty {
+    (p.title, p.title_number, p.custom_title) = (t.title.clone(), t.title_number, t.custom_title);
+    p
+}
+
+/// Preserves persisted VT buffers on surviving tabs when writing a mutated unhydrated workspace
+/// (for example after `remove_exited_pty` removes a single exited tab from `pane.stored`).
+fn hydrate_unhydrated_buffers(reader: Option<StorageRowReader>, key: &str, sw: &StoredWorkspace) -> StoredWorkspace {
+    let mut merged = sw.clone();
+    if merged.all.iter().any(|p| p.buffer.is_none()) {
+        let mut prev = read_prev_tabs(reader, key);
+        for item in &mut merged.all {
+            if item.buffer.is_none()
+                && let Some(old) = prev.remove(&item.id)
+            {
+                item.buffer = old.buffer;
+            }
+        }
+    }
+    merged
+}
+
 /// Builds a `StoredWorkspace` from live terminal tabs and reports whether any native capture timed out.
-fn materialize_workspace(ws: &PendingWorkspaceCapture, timeout: Duration) -> (StoredWorkspace, bool) {
+/// When `patch_only` is `true` or `capture()` returns `None` (timeout / `wasm32`), previously stored
+/// tab scrollback and geometry are read lazily via `reader` instead of clobbering them with `None`.
+fn materialize_workspace(
+    reader: Option<StorageRowReader>,
+    key: &str,
+    ws: &PendingWorkspaceCapture,
+    patch_only: bool,
+    timeout: Duration,
+) -> (StoredWorkspace, bool) {
+    let mut prev: Option<HashMap<String, StoredPty>> = patch_only.then(|| read_prev_tabs(reader, key));
     let mut had_timeout = false;
     let all: Vec<StoredPty> = ws
         .tabs
         .iter()
         .map(|t| {
+            if patch_only && let Some(p) = prev.as_mut().and_then(|m| m.remove(&t.id)) {
+                return patch_tab(p, t);
+            }
             let snap = t.handle.capture(timeout);
             if snap.is_none() {
                 had_timeout |= cfg!(not(target_arch = "wasm32"));
+                if let Some(p) = prev.get_or_insert_with(|| read_prev_tabs(reader, key)).remove(&t.id) {
+                    return patch_tab(p, t);
+                }
             }
             StoredPty {
                 id: t.id.clone(),
@@ -193,6 +257,7 @@ struct Snapshot {
     live: Vec<PendingWorkspaceCapture>,
     empty: Vec<String>,
     writer: StorageBatchWriter,
+    reader: Option<StorageRowReader>,
     urgency: SaveUrgency,
     storage_ready: bool,
 }
@@ -218,13 +283,14 @@ impl Snapshot {
     }
 
     /// Captures dirty open terminals (or all on explicit close/quit `full_capture`) and writes
-    /// only when serialized row digests or the row set changed. Returns `true` when `writer` ran.
+    /// only when serialized row digests or the row set changed. Unchanged workspaces emit
+    /// [`BatchRow::Keep`] so their on-disk VT buffers stay untouched without re-capture.
     fn write(&self, full_capture: bool) -> bool {
         let timeout = Duration::from_millis(100);
         let mut deleted: HashSet<String> = self.empty.iter().map(|d| row_key(&self.server, d)).collect();
         let live_keys: HashSet<String> =
             self.live.iter().map(|p| row_key(&self.server, &p.directory)).filter(|k| !deleted.contains(k)).collect();
-        let (mut reused_unh, mut reused_live, mut stale, mut plan) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut reused, mut stale, mut plan) = (Vec::new(), Vec::new(), Vec::new());
 
         with_cache(|map| {
             let prev = map.get(&self.server);
@@ -233,7 +299,7 @@ impl Snapshot {
                 if deleted.contains(&key) || live_keys.contains(&key) { continue; }
                 let meta = WorkspaceMeta::from_stored(sw);
                 if prev.and_then(|c| c.rows.get(&key)).is_some_and(|r| r.meta == meta) {
-                    reused_unh.push((key, meta, sw));
+                    reused.push(key);
                 } else {
                     stale.push((key, meta, sw));
                 }
@@ -242,28 +308,32 @@ impl Snapshot {
                 let key = row_key(&self.server, &pending.directory);
                 if deleted.contains(&key) { continue; }
                 let meta = WorkspaceMeta::from_pending(pending);
-                if !full_capture
-                    && let Some(c) = prev.and_then(|s| s.rows.get(&key))
-                    && c.meta == meta
-                    && (!c.incomplete || self.urgency == SaveUrgency::Title)
-                {
-                    reused_live.push((key, pending));
-                    continue;
+                if !full_capture && let Some(c) = prev.and_then(|s| s.rows.get(&key)) {
+                    if c.meta == meta && (!c.incomplete || self.urgency == SaveUrgency::Title) {
+                        reused.push(key);
+                        continue;
+                    }
+                    if self.urgency == SaveUrgency::Title || (!c.incomplete && c.meta.is_title_only_diff(&meta)) {
+                        plan.push((key, true, c.incomplete, pending));
+                        continue;
+                    }
                 }
-                plan.push((key, pending));
+                plan.push((key, false, false, pending));
             }
         });
 
         let mut updated: BTreeMap<String, Option<(CachedRow, String)>> = stale
             .into_iter()
             .map(|(k, meta, sw)| {
-                let json = sw.to_json().to_string();
+                let merged = hydrate_unhydrated_buffers(self.reader, &k, sw);
+                let json = merged.to_json().to_string();
                 let digest = RowDigest::of(&json);
                 (k, Some((CachedRow { meta, digest, incomplete: false }, json)))
             })
             .collect();
-        for (key, pending) in plan {
-            let (sw, incomplete) = materialize_workspace(pending, timeout);
+        for (key, patch_only, was_incomplete, pending) in plan {
+            let (sw, had_timeout) = materialize_workspace(self.reader, &key, pending, patch_only, timeout);
+            let incomplete = had_timeout || (patch_only && was_incomplete);
             let row = (!sw.all.is_empty()).then(|| {
                 let json = sw.to_json().to_string();
                 let digest = RowDigest::of(&json);
@@ -272,15 +342,10 @@ impl Snapshot {
             updated.insert(key, row);
         }
 
-        let kept = with_cache(|map| {
+        let rows_to_write = with_cache(|map| {
             let entry = map.entry(self.server.clone()).or_default();
-            let mut kept: HashSet<String> = reused_unh
-                .iter()
-                .map(|(k, _, _)| k)
-                .chain(reused_live.iter().map(|(k, _)| k))
-                .filter(|k| entry.rows.contains_key(*k))
-                .cloned()
-                .collect();
+            let reused_kept: Vec<String> = reused.into_iter().filter(|k| entry.rows.contains_key(k)).collect();
+            let mut kept: HashSet<String> = reused_kept.iter().cloned().collect();
             kept.extend(updated.iter().filter_map(|(k, v)| v.as_ref().map(|_| k.clone())));
             let changed = !entry.synced
                 || entry.had_skipped_rows
@@ -298,49 +363,26 @@ impl Snapshot {
                 }
                 return None;
             }
-            Some(kept)
-        });
-        let Some(kept) = kept else { return false };
-
-        // Only serialize/capture reused rows when the batch actually writes (`StorageBatchWriter` deletes omitted keys).
-        let mut carried: Vec<(String, CachedRow, String)> = Vec::with_capacity(reused_unh.len() + reused_live.len());
-        for (key, meta, sw) in reused_unh {
-            if !kept.contains(&key) { continue; }
-            let json = sw.to_json().to_string();
-            let digest = RowDigest::of(&json);
-            carried.push((key, CachedRow { meta, digest, incomplete: false }, json));
-        }
-        for (key, pending) in reused_live {
-            if !kept.contains(&key) { continue; }
-            let (sw, incomplete) = materialize_workspace(pending, timeout);
-            if sw.all.is_empty() { continue; }
-            let json = sw.to_json().to_string();
-            let digest = RowDigest::of(&json);
-            carried.push((key, CachedRow { meta: WorkspaceMeta::from_stored(&sw), digest, incomplete }, json));
-        }
-
-        let rows = with_cache(|map| {
-            let entry = map.entry(self.server.clone()).or_default();
             entry.rows.retain(|k, _| kept.contains(k));
-            let mut rows = Vec::with_capacity(updated.len() + carried.len() + deleted.len());
-            for (k, row, json) in carried {
-                entry.rows.insert(k.clone(), row);
-                rows.push((k, Some(json)));
+            let mut rows = Vec::with_capacity(reused_kept.len() + updated.len() + deleted.len());
+            for k in reused_kept {
+                rows.push((k, BatchRow::Keep));
             }
             for (k, opt) in updated {
                 if let Some((row, json)) = opt {
                     entry.rows.insert(k.clone(), row);
-                    rows.push((k, Some(json)));
+                    rows.push((k, BatchRow::Set(json)));
                 } else {
                     deleted.insert(k);
                 }
             }
             entry.last_writer = Some(self.writer);
             if self.storage_ready { (entry.synced, entry.had_skipped_rows) = (true, false); }
-            rows.extend(deleted.into_iter().map(|k| (k, None)));
-            rows
+            rows.extend(deleted.into_iter().map(|k| (k, BatchRow::Delete)));
+            Some(rows)
         });
 
+        let Some(rows) = rows_to_write else { return false };
         (self.writer)(NAMESPACE, format!("workspace:{}:", self.server), rows);
         true
     }
@@ -557,6 +599,7 @@ fn queue_terminal_save_with(host: &mut dyn TerminalSurfaceHost, urgency: SaveUrg
     let Some(writer) = host.terminal_storage_writer() else {
         return;
     };
+    let reader = host.terminal_storage_reader();
     let server_base = server.base.clone();
     let prefix = format!("{server_base}\0");
     let pane = host.terminal();
@@ -592,7 +635,7 @@ fn queue_terminal_save_with(host: &mut dyn TerminalSurfaceHost, urgency: SaveUrg
         });
     }
     let storage_ready = !matches!(pane.saved, Saved::Waiting { .. });
-    save(Snapshot { server: server_base, unhydrated, live, empty, writer, urgency, storage_ready }, urgency);
+    save(Snapshot { server: server_base, unhydrated, live, empty, writer, reader, urgency, storage_ready }, urgency);
 }
 
 /// Loads a workspace on first dock access: on a live server, the session's running

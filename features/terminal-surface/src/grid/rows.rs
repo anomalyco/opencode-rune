@@ -3,8 +3,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use opencode_ui::palette::Pal;
+use rune::time::Instant;
 use rune::{Color, GridRow, LineCap, Shape, Span, TextStyle};
 use terminal::{CellFlags, RenderedCell, TerminalRow, TerminalSnapshot, UnderlineKind};
 
@@ -19,9 +21,18 @@ struct CachedGridRow {
     est_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabVis {
+    /// Tab is visible in a wide/story pane (`narrow == false`), or was drawn in narrow mode at `at`.
+    Shown { at: Instant, narrow: bool },
+    /// Tab has been hidden since `since`; eligible for eviction once `now >= since + delay`.
+    Hidden { since: Instant },
+}
+
 struct TabGridCache {
     /// Pre-built `"terminal:{tab_id}"` panel key for zero-allocation visibility checks.
     panel_key: String,
+    vis: TabVis,
     rows: HashMap<RowKey, CachedGridRow>,
 }
 
@@ -37,6 +48,10 @@ fn shrink_outer(cache: &mut HashMap<String, TabGridCache>) {
     } else if cache.capacity() > cache.len().saturating_mul(2).max(4) {
         cache.shrink_to(cache.len().max(4));
     }
+}
+
+fn pane_owns_tab(pane: &TerminalPane, tab_id: &str) -> bool {
+    pane.workspaces.values().any(|ws| ws.tabs.iter().any(|t| t.id == tab_id))
 }
 
 /// Drops cached `GRID_ROWS` for every tab where `is_visible(tab_id)` returns `false`,
@@ -59,11 +74,21 @@ pub fn clear_idle_rows(keep_tab: Option<&str>) -> usize {
     trim_hidden_rows(|tab_id| keep_tab.is_some_and(|keep| keep == tab_id))
 }
 
-/// Immediately drops cached `GRID_ROWS` for a closed or exited tab.
+/// Immediately drops cached `GRID_ROWS` for a closed, exited, or LRU-evicted tab.
 pub(crate) fn evict_tab_rows(tab_id: &str) {
     GRID_ROWS.with_borrow_mut(|cache| {
         if cache.remove(tab_id).is_some() {
             shrink_outer(cache);
+        }
+    });
+}
+
+/// Marks `tab_id` as actively rendered in narrow mobile mode so wide-pane visibility checks do
+/// not evict it while shown.
+pub(crate) fn mark_tab_narrow_shown(tab_id: &str) {
+    GRID_ROWS.with_borrow_mut(|cache| {
+        if let Some(entry) = cache.get_mut(tab_id) {
+            entry.vis = TabVis::Shown { at: Instant::now(), narrow: true };
         }
     });
 }
@@ -73,21 +98,83 @@ pub(crate) fn has_cached_rows() -> bool {
     GRID_ROWS.with_borrow(|cache| !cache.is_empty())
 }
 
-/// Zero-allocation check for whether any cached tab in `GRID_ROWS` is currently hidden.
-/// Passes `(tab_id, panel_key)` to `is_visible`.
-pub(crate) fn any_hidden_rows(is_visible: impl Fn(&str, &str) -> bool) -> bool {
-    GRID_ROWS.with_borrow(|cache| {
-        cache
-            .iter()
-            .any(|(tab_id, entry)| !is_visible(tab_id.as_str(), entry.panel_key.as_str()))
+/// Zero-allocation visibility scan across tabs owned by `pane` (tabs owned by other windows in a
+/// multi-window session are left untouched). Returns `(has_expired, next_future_expiry)`.
+pub(crate) fn scan_hidden_rows(
+    pane: &TerminalPane,
+    is_host_visible: impl Fn(&str, &str) -> bool,
+    now: Instant,
+    delay: Duration,
+) -> (bool, Option<Instant>) {
+    GRID_ROWS.with_borrow_mut(|cache| {
+        let mut has_expired = false;
+        let mut next_future: Option<Instant> = None;
+        for (tab_id, entry) in cache.iter_mut() {
+            if !pane_owns_tab(pane, tab_id) {
+                continue;
+            }
+            if is_host_visible(tab_id.as_str(), entry.panel_key.as_str()) {
+                entry.vis = TabVis::Shown { at: now, narrow: false };
+                continue;
+            }
+            let expire = match entry.vis {
+                TabVis::Shown { at, narrow: true } => at + delay,
+                TabVis::Shown { narrow: false, .. } => {
+                    entry.vis = TabVis::Hidden { since: now };
+                    now + delay
+                }
+                TabVis::Hidden { since } => since + delay,
+            };
+            if now >= expire {
+                has_expired = true;
+            } else {
+                next_future = Some(next_future.map_or(expire, |prev| prev.min(expire)));
+            }
+        }
+        (has_expired, next_future)
     })
 }
 
-/// Drops cached `GRID_ROWS` for every tab where `is_visible(tab_id, panel_key)` returns `false`.
-pub(crate) fn trim_hidden_rows_with_key(is_visible: impl Fn(&str, &str) -> bool) -> usize {
+/// Evicts expired hidden tabs owned by `pane`, preserving active visible tabs and tabs belonging
+/// to other windows. Returns the number of evicted tab caches.
+pub(crate) fn evict_expired_rows(pane: &TerminalPane, now: Instant, delay: Duration) -> usize {
     GRID_ROWS.with_borrow_mut(|cache| {
         let before = cache.len();
-        cache.retain(|tab_id, entry| is_visible(tab_id.as_str(), entry.panel_key.as_str()));
+        cache.retain(|tab_id, entry| {
+            if !pane_owns_tab(pane, tab_id) {
+                return true;
+            }
+            match entry.vis {
+                TabVis::Shown { narrow: false, .. } => true,
+                TabVis::Shown { at, narrow: true } => now < at + delay,
+                TabVis::Hidden { since } => now < since + delay,
+            }
+        });
+        let dropped = before.saturating_sub(cache.len());
+        if dropped > 0 {
+            shrink_outer(cache);
+        }
+        dropped
+    })
+}
+
+/// Drops cached `GRID_ROWS` for every tab owned by `pane` where `is_visible(tab_id, panel_key)`
+/// returns `false`, preserving visible tabs and tabs belonging to other windows.
+pub(crate) fn trim_hidden_rows_for_pane(
+    pane: &TerminalPane,
+    is_visible: impl Fn(&str, &str) -> bool,
+    now: Instant,
+    narrow_grace: Duration,
+) -> usize {
+    GRID_ROWS.with_borrow_mut(|cache| {
+        let before = cache.len();
+        cache.retain(|tab_id, entry| {
+            if !pane_owns_tab(pane, tab_id) {
+                return true;
+            }
+            is_visible(tab_id.as_str(), entry.panel_key.as_str())
+                || matches!(entry.vis, TabVis::Shown { at, narrow: true } if now < at + narrow_grace)
+        });
         let dropped = before.saturating_sub(cache.len());
         if dropped > 0 {
             shrink_outer(cache);
@@ -122,7 +209,6 @@ pub(crate) fn estimated_bytes() -> usize {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_rows(
-    pane: &TerminalPane,
     tab_id: &str,
     snap: &TerminalSnapshot,
     p: &Pal,
@@ -132,16 +218,20 @@ pub(super) fn build_rows(
     cell_h: f32,
     scale: f32,
     slot_rows: usize,
+    shown: bool,
 ) -> Vec<Rc<GridRow>> {
+    let now = Instant::now();
     GRID_ROWS.with_borrow_mut(|cache| {
-        // A closed terminal's rows go with it.
-        cache.retain(|id, _| {
-            id == tab_id || pane.workspaces.values().any(|ws| ws.tabs.iter().any(|t| &t.id == id))
-        });
         let tab_cache = cache.entry(tab_id.to_owned()).or_insert_with(|| TabGridCache {
             panel_key: panel_key(tab_id),
+            vis: if shown { TabVis::Shown { at: now, narrow: false } } else { TabVis::Hidden { since: now } },
             rows: HashMap::new(),
         });
+        if shown {
+            tab_cache.vis = TabVis::Shown { at: now, narrow: false };
+        } else if matches!(tab_cache.vis, TabVis::Shown { .. }) {
+            tab_cache.vis = TabVis::Hidden { since: now };
+        }
         let mut kept: HashMap<RowKey, CachedGridRow> = HashMap::with_capacity(slot_rows);
         let key_of = |id: u128, hash: u64| (id, hash, style_key, p.dark);
         let rows: Vec<Rc<GridRow>> = (0..slot_rows)
