@@ -184,7 +184,6 @@ impl App {
     pub(crate) fn resync_shared(&mut self) {
         self.refresh_recent();
         crate::inbox_model::reset_archived(self);
-        self.forget_refreshed_worktrees();
         crate::reconnect::request_active(self, true);
         crate::reconnect::request_shared(self);
         let need_default_dir = crate::start_location::server_directory(self).is_none()
@@ -194,10 +193,11 @@ impl App {
         }
     }
 
-    /// The event stream came back, in each window: reset per-window request marks, then re-read
-    /// the open session's inbox, requests, shells, worktrees, latest page, and subagents' pages.
+    /// The event stream came back, in each window: reset per-window request and worktree marks,
+    /// then re-read the open session's inbox, requests, shells, worktrees, latest page, and subagents' pages.
     pub(crate) fn resync_view(&mut self) {
         self.forget_request_reads();
+        self.forget_refreshed_worktrees();
         crate::subagents::shells::forget_lists(self);
         crate::subagents::jobs::reset(self);
         let active_srv = crate::servers::runtime::active(self).clone();

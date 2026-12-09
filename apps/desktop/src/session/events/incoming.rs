@@ -113,7 +113,6 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             tx.animated();
             crate::connect::picker_reads::refresh(s);
             s.windows_forgotten();
-            crate::session_state::reconnected(s, tx);
             crate::location_missing::reconnected(s, tx);
             let active_server = crate::servers::runtime::active(s).clone();
             s.sidebar_inbox.branches.reconnected(&active_server);
@@ -130,6 +129,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.check_sends();
             s.reconnected_starts(tx);
             s.resync_view();
+            crate::session_state::reconnected(s, tx);
             crate::settings::pages::extensions::on_server_reconnected(s, &active_server);
             crate::session::meta::flags::reset_server(s);
             #[cfg(not(target_arch = "wasm32"))]

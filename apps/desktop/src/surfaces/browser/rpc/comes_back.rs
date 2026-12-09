@@ -160,8 +160,12 @@ fn dispose_keys(app: &mut App, drop_keys: Vec<Key>) {
         for key in drop_keys {
             st.routed_sessions.remove(&key);
             if let Some(mut old) = st.sessions.remove(&key) {
+                let replaced = matches!(
+                    old.attach.state,
+                    AttachState::Blocked { reason: BlockReason::Replaced }
+                );
                 let _ = old.attach.step(AttachEvent::Dispose, now);
-                disposed.push(old);
+                disposed.push((old, replaced));
             }
         }
         st.reconcile_stamp.set(None);
@@ -169,17 +173,32 @@ fn dispose_keys(app: &mut App, drop_keys: Vec<Key>) {
     if disposed.is_empty() {
         return;
     }
-    for mut old in disposed {
+    let active_srv = crate::servers::runtime::active(app).clone();
+    let clear_indices: Vec<usize> = disposed
+        .iter()
+        .filter(|(old, replaced)| !*replaced && old.server_key == active_srv)
+        .filter_map(|(old, _)| app.session_index(&old.session_id))
+        .filter(|&idx| rune::Tracked::untracked(&app.sessions)[idx].browser == BrowserGrant::Held)
+        .collect();
+    if !clear_indices.is_empty() {
+        let sessions = &mut *app.sessions;
+        for idx in clear_indices {
+            sessions[idx].browser = BrowserGrant::Free;
+        }
+        crate::windows::peer::touch(app);
+    }
+    for (mut old, _) in disposed {
         old.dispose_cleanup(app);
     }
     super::suppression::sync_mcp_suppression(app);
     super::tunnel::sync_remote_tunnels(app);
 }
 
-/// Drops idle off-screen attachments on `server_key` across SSE drops/reconnects so hidden tabs do
-/// not fire `browser/attach` herds during restart drains or cold Location recovery; visible tabs,
-/// active recordings/commands, and running background subagents stay attached and hidden tabs
-/// re-attach lazily on focus or authoritative background execution (`unopened`).
+/// Drops genuinely idle text-only off-screen attachments on `server_key` across SSE
+/// drops/reconnects so hidden tabs do not fire `browser/attach` herds during restart drains or
+/// cold Location recovery; visible tabs, running sessions, attachments owning browser tabs or
+/// captures, and active recordings/commands stay attached, while pruned tabs re-attach lazily on
+/// focus or authoritative background execution (`unopened`).
 pub(super) fn prune_offscreen(app: &mut App, server_key: &ServerKey) {
     let mut visible: std::collections::HashSet<String> = crate::windows::other_windows_shown(&app.window.id, server_key)
         .into_iter()
@@ -198,11 +217,12 @@ pub(super) fn prune_offscreen(app: &mut App, server_key: &ServerKey) {
         .iter()
         .filter(|((k, sid), att)| {
             let root = session_root_on(app, server_key, sid);
-            let running_subagent = root != *sid && session_running_on(app, server_key, sid);
             k == server_key
                 && !visible.contains(sid.as_str())
                 && !visible.contains(&root)
-                && !running_subagent
+                && !session_running_on(app, server_key, sid)
+                && att.host_to_wire.is_empty()
+                && att.captures.is_empty()
                 && !has_active_work(att)
         })
         .map(|(k, _)| k.clone())
