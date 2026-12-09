@@ -146,8 +146,8 @@ fn step_focus(state: &mut WindowFocus, event: FocusEvent) -> FocusEffect {
 enum PillState {
     #[default]
     Unarmed,
-    /// Playing a 3-cycle `burst` until scaled animation time `due_t`.
-    Playing { identity: Identity, burst: u64, due_t: f64 },
+    /// Playing a 3-cycle `burst` until monotonic `due_clock` on `tx.clock()`.
+    Playing { identity: Identity, burst: u64, due_clock: f64 },
     /// Resting at 0 Hz after 3 cycles finished; refocusing after >= 1h away starts `burst + 1`.
     Resting { identity: Identity, burst: u64 },
     /// Hovered or pressed before any render deposited `Identity`; binds on first observation.
@@ -173,9 +173,9 @@ impl PillState {
 }
 
 enum PillEvent {
-    Observed { identity: Identity, period: Option<f64>, repeat: Repeat, t: f64 },
-    Sync { period: Option<f64>, repeat: Repeat, knob_rearm: bool, in_story: bool, t: f64 },
-    ReplayAfterAway { period: Option<f64>, repeat: Repeat, t: f64 },
+    Observed { identity: Identity, period: Option<f64>, repeat: Repeat, started_clock: f64, clock: f64, scale: f64 },
+    Sync { period: Option<f64>, repeat: Repeat, knob_rearm: bool, in_story: bool, clock: f64, scale: f64 },
+    ReplayAfterAway { period: Option<f64>, repeat: Repeat, clock: f64, scale: f64 },
     Interacted { known_identity: Option<Identity> },
     #[cfg(feature = "stories")]
     Reset,
@@ -184,27 +184,35 @@ enum PillEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PillEffect {
     None,
-    Armed { wake_due_t: f64 },
-    Changed { wake_due_t: Option<f64> },
+    Armed { wake_due_clock: f64 },
+    Changed { wake_due_clock: Option<f64> },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn arm_or_rest(
     state: &mut PillState,
     identity: Identity,
     burst: u64,
     repeat: Repeat,
     period: Option<f64>,
-    t: f64,
+    started_clock: f64,
+    now_clock: f64,
+    scale: f64,
 ) -> PillEffect {
     match (repeat, period) {
         (Repeat::ThreeTimes, Some(p)) => {
-            let due_t = t + p * f64::from(BURST_CYCLES);
-            *state = PillState::Playing { identity, burst, due_t };
-            PillEffect::Changed { wake_due_t: Some(due_t) }
+            let due_clock = started_clock + p * f64::from(BURST_CYCLES) / scale;
+            if now_clock + 1e-6 >= due_clock {
+                *state = PillState::Resting { identity, burst };
+                PillEffect::Changed { wake_due_clock: None }
+            } else {
+                *state = PillState::Playing { identity, burst, due_clock };
+                PillEffect::Changed { wake_due_clock: Some(due_clock) }
+            }
         }
         _ => {
             *state = PillState::Resting { identity, burst };
-            PillEffect::Changed { wake_due_t: None }
+            PillEffect::Changed { wake_due_clock: None }
         }
     }
 }
@@ -217,27 +225,44 @@ fn step_pill(state: &mut PillState, event: PillEvent) -> PillEffect {
                 PillEffect::None
             } else {
                 *state = PillState::Unarmed;
-                PillEffect::Changed { wake_due_t: None }
+                PillEffect::Changed { wake_due_clock: None }
             }
         }
         PillEvent::Interacted { known_identity } => match state {
-            PillState::Dismissed { .. } | PillState::DismissedPending { .. } => PillEffect::None,
+            PillState::DismissedPending { burst } => {
+                if let Some(identity) = known_identity {
+                    *state = PillState::Dismissed { identity, burst: *burst };
+                }
+                PillEffect::None
+            }
+            PillState::Dismissed { identity, burst } => match known_identity {
+                Some(id) if id != *identity => {
+                    *state = PillState::Dismissed { identity: id, burst: burst.wrapping_add(1) };
+                    PillEffect::Changed { wake_due_clock: None }
+                }
+                _ => PillEffect::None,
+            },
             PillState::Playing { identity, burst, .. } | PillState::Resting { identity, burst } => {
                 let id = known_identity.unwrap_or_else(|| identity.clone());
                 *state = PillState::Dismissed { identity: id, burst: *burst };
-                PillEffect::Changed { wake_due_t: None }
+                PillEffect::Changed { wake_due_clock: None }
             }
             PillState::Unarmed => {
                 *state = match known_identity {
                     Some(identity) => PillState::Dismissed { identity, burst: 0 },
                     None => PillState::DismissedPending { burst: 0 },
                 };
-                PillEffect::Changed { wake_due_t: None }
+                PillEffect::Changed { wake_due_clock: None }
             }
         },
-        PillEvent::Observed { identity, period, repeat, t } => match state {
-            PillState::Playing { identity: cur, due_t, .. } if *cur == identity => {
-                PillEffect::Armed { wake_due_t: *due_t }
+        PillEvent::Observed { identity, period, repeat, started_clock, clock, scale } => match state {
+            PillState::Playing { identity: cur, burst, due_clock } if *cur == identity => {
+                if repeat != Repeat::ThreeTimes || period.is_none() || clock + 1e-6 >= *due_clock {
+                    *state = PillState::Resting { identity, burst: *burst };
+                    PillEffect::Changed { wake_due_clock: None }
+                } else {
+                    PillEffect::Armed { wake_due_clock: *due_clock }
+                }
             }
             PillState::Resting { identity: cur, .. }
             | PillState::Dismissed { identity: cur, .. }
@@ -249,22 +274,22 @@ fn step_pill(state: &mut PillState, event: PillEvent) -> PillEffect {
                 *state = PillState::Dismissed { identity, burst: *burst };
                 PillEffect::None
             }
-            _ => arm_or_rest(state, identity, state.next_burst(), repeat, period, t),
+            _ => arm_or_rest(state, identity, state.next_burst(), repeat, period, started_clock, clock, scale),
         },
-        PillEvent::ReplayAfterAway { period, repeat, t } => match state {
+        PillEvent::ReplayAfterAway { period, repeat, clock, scale } => match state {
             PillState::Unarmed
             | PillState::DismissedPending { .. }
             | PillState::Dismissed { .. } => PillEffect::None,
             PillState::Playing { identity, burst, .. } | PillState::Resting { identity, burst } => {
                 if repeat == Repeat::ThreeTimes && period.is_some() {
                     let (id, next_b) = (identity.clone(), burst.wrapping_add(1));
-                    arm_or_rest(state, id, next_b, repeat, period, t)
+                    arm_or_rest(state, id, next_b, repeat, period, clock, clock, scale)
                 } else {
                     PillEffect::None
                 }
             }
         },
-        PillEvent::Sync { period, repeat, knob_rearm, in_story, t } => {
+        PillEvent::Sync { period, repeat, knob_rearm, in_story, clock, scale } => {
             if knob_rearm {
                 let was_playing = state.is_playing();
                 match state {
@@ -275,19 +300,19 @@ fn step_pill(state: &mut PillState, event: PillEvent) -> PillEffect {
                     | PillState::Resting { identity, burst } => {
                         let (id, b) = (identity.clone(), *burst);
                         if repeat == Repeat::ThreeTimes && period.is_some() {
-                            arm_or_rest(state, id, b.wrapping_add(1), repeat, period, t)
+                            arm_or_rest(state, id, b.wrapping_add(1), repeat, period, clock, clock, scale)
                         } else {
                             *state = PillState::Resting { identity: id, burst: b };
-                            if was_playing { PillEffect::Changed { wake_due_t: None } } else { PillEffect::None }
+                            if was_playing { PillEffect::Changed { wake_due_clock: None } } else { PillEffect::None }
                         }
                     }
                 }
-            } else if let PillState::Playing { identity, burst, due_t } = state {
-                if repeat != Repeat::ThreeTimes || period.is_none() || t + 1e-6 >= *due_t {
+            } else if let PillState::Playing { identity, burst, due_clock } = state {
+                if repeat != Repeat::ThreeTimes || period.is_none() || clock + 1e-6 >= *due_clock {
                     *state = PillState::Resting { identity: identity.clone(), burst: *burst };
-                    PillEffect::Changed { wake_due_t: None }
+                    PillEffect::Changed { wake_due_clock: None }
                 } else {
-                    PillEffect::Armed { wake_due_t: *due_t }
+                    PillEffect::Armed { wake_due_clock: *due_clock }
                 }
             } else {
                 PillEffect::None
@@ -302,9 +327,8 @@ pub(crate) struct AttentionRuntime {
     focus: Cell<WindowFocus>,
     last_knobs: Option<(Style, Repeat)>,
     version: u64,
-    last_t: Cell<Option<f64>>,
     known: RefCell<BTreeMap<&'static str, Identity>>,
-    observed: RefCell<Vec<(&'static str, Identity)>>,
+    observed: RefCell<Vec<(&'static str, Identity, f64)>>,
 }
 
 fn current_knobs(app: &App) -> (Style, Repeat) {
@@ -312,26 +336,20 @@ fn current_knobs(app: &App) -> (Style, Repeat) {
     (Style::of(k.get(&ATTENTION)), Repeat::of(k.get(&REPEAT)))
 }
 
-fn arm_wake(app: &App, due_t: f64, t_advanced: bool, tx: &mut Tx) {
-    if !t_advanced {
-        return;
-    }
-    let scale = f64::from(crate::knobs::time_scale(app));
-    if scale > 0.0 {
-        tx.wake_at(tx.clock() + (due_t - tx.t()).max(0.0) / scale);
-    }
+fn time_scale(app: &App) -> f64 {
+    f64::from(crate::knobs::time_scale(app)).max(1e-3)
 }
 
 fn collect_effect(fx: PillEffect, changed: &mut bool, earliest_due: &mut Option<f64>) {
     match fx {
-        PillEffect::Changed { wake_due_t } => {
+        PillEffect::Changed { wake_due_clock } => {
             *changed = true;
-            if let Some(due) = wake_due_t {
+            if let Some(due) = wake_due_clock {
                 *earliest_due = Some(earliest_due.map_or(due, |cur| cur.min(due)));
             }
         }
-        PillEffect::Armed { wake_due_t } => {
-            *earliest_due = Some(earliest_due.map_or(wake_due_t, |cur| cur.min(wake_due_t)));
+        PillEffect::Armed { wake_due_clock } => {
+            *earliest_due = Some(earliest_due.map_or(wake_due_clock, |cur| cur.min(wake_due_clock)));
         }
         PillEffect::None => {}
     }
@@ -356,7 +374,10 @@ pub fn on_window_focus(app: &mut App, focused: bool, tx: &mut Tx) {
         };
         let fx = step_focus(&mut focus, ev);
         rt.focus.set(focus);
-        if fx == FocusEffect::ReplayAfterAway && rt.pills.is_empty() {
+        if fx == FocusEffect::ReplayAfterAway
+            && rt.pills.is_empty()
+            && rt.observed.borrow().is_empty()
+        {
             return;
         }
         fx
@@ -366,6 +387,28 @@ pub fn on_window_focus(app: &mut App, focused: bool, tx: &mut Tx) {
     }
     let (style, repeat) = current_knobs(app);
     let period = style.period();
+    let scale = time_scale(app);
+    let pending = {
+        let rt = app.kernel.slots.untracked(&PILL_ATTENTION);
+        let has_obs = !rt.observed.borrow().is_empty();
+        if has_obs { std::mem::take(&mut *rt.observed.borrow_mut()) } else { Vec::new() }
+    };
+    let mut changed = false;
+    if !pending.is_empty() {
+        let rt = app.kernel.slots.get_mut(&PILL_ATTENTION);
+        if rt.last_knobs.is_none() {
+            rt.last_knobs = Some((style, repeat));
+        }
+        let mut obs_due = None;
+        for (key, identity, started_clock) in pending {
+            let state = rt.pills.entry(key).or_default();
+            let fx = step_pill(
+                state,
+                PillEvent::Observed { identity, period, repeat, started_clock, clock, scale },
+            );
+            collect_effect(fx, &mut changed, &mut obs_due);
+        }
+    }
     let can_replay = repeat == Repeat::ThreeTimes
         && period.is_some()
         && app
@@ -375,44 +418,49 @@ pub fn on_window_focus(app: &mut App, focused: bool, tx: &mut Tx) {
             .pills
             .values()
             .any(|st| matches!(st, PillState::Playing { .. } | PillState::Resting { .. }));
-    if !can_replay {
-        return;
-    }
-    let t = tx.t();
-    let (mut changed, mut earliest_due) = (false, None);
-    {
+    let mut earliest_due = None;
+    if can_replay {
         let rt = app.kernel.slots.get_mut(&PILL_ATTENTION);
         for state in rt.pills.values_mut() {
-            let fx = step_pill(state, PillEvent::ReplayAfterAway { period, repeat, t });
+            let fx = step_pill(state, PillEvent::ReplayAfterAway { period, repeat, clock, scale });
             collect_effect(fx, &mut changed, &mut earliest_due);
         }
-        if changed {
-            rt.version = rt.version.wrapping_add(1);
-        }
     }
-    if let Some(due_t) = earliest_due {
-        arm_wake(app, due_t, true, tx);
+    if changed {
+        let rt = app.kernel.slots.get_mut(&PILL_ATTENTION);
+        rt.version = rt.version.wrapping_add(1);
+    }
+    if let Some(due_clock) = earliest_due {
+        tx.wake_at(due_clock);
     }
 }
 
 /// Marks `key` as hovered or pressed for its current update so it never pulses again for it.
-pub(crate) fn interact(app: &mut App, key: &'static str) {
-    let already_dismissed = app
-        .kernel
-        .slots
-        .untracked(&PILL_ATTENTION)
-        .pills
-        .get(key)
-        .is_some_and(|st| matches!(st, PillState::Dismissed { .. } | PillState::DismissedPending { .. }));
-    if already_dismissed {
-        return;
-    }
-    let known_identity = app.kernel.slots.untracked(&PILL_ATTENTION).known.borrow().get(key).cloned();
+pub(crate) fn interact(app: &mut App, key: &'static str) -> bool {
+    let known_identity = {
+        let rt = app.kernel.slots.untracked(&PILL_ATTENTION);
+        let known = rt.known.borrow();
+        let cur_known = known.get(key);
+        let already_dismissed = match rt.pills.get(key) {
+            Some(PillState::DismissedPending { .. }) => cur_known.is_none(),
+            Some(PillState::Dismissed { identity, .. }) => cur_known.is_none_or(|id| id == identity),
+            _ => false,
+        };
+        if already_dismissed {
+            return false;
+        }
+        cur_known.cloned()
+    };
     let rt = app.kernel.slots.get_mut(&PILL_ATTENTION);
     let state = rt.pills.entry(key).or_default();
-    if matches!(step_pill(state, PillEvent::Interacted { known_identity }), PillEffect::Changed { .. }) {
+    let changed = matches!(
+        step_pill(state, PillEvent::Interacted { known_identity }),
+        PillEffect::Changed { .. }
+    );
+    if changed {
         rt.version = rt.version.wrapping_add(1);
     }
+    changed
 }
 
 /// Resets attention state for storybook `Replay` (`R`).
@@ -434,7 +482,7 @@ pub(crate) fn clear_plugin(app: &mut App, plugin: &str) {
     let has_any = {
         let rt = app.kernel.slots.untracked(&PILL_ATTENTION);
         rt.known.borrow_mut().retain(|k, _| !super::key_owned_by(k, plugin));
-        rt.observed.borrow_mut().retain(|(k, _)| !super::key_owned_by(k, plugin));
+        rt.observed.borrow_mut().retain(|(k, _, _)| !super::key_owned_by(k, plugin));
         rt.pills.keys().any(|k| super::key_owned_by(k, plugin))
     };
     if has_any {
@@ -447,11 +495,9 @@ pub(crate) fn clear_plugin(app: &mut App, plugin: &str) {
 /// Steps active 3-cycle attention bursts and drains new update observations.
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let (style, repeat) = current_knobs(app);
-    let t = tx.t();
-    let (pending, knob_changed, has_playing, t_advanced) = {
+    let clock = tx.clock();
+    let (pending, knob_changed, has_playing) = {
         let rt = app.kernel.slots.untracked(&PILL_ATTENTION);
-        let prev_t = rt.last_t.replace(Some(t));
-        let t_adv = prev_t.is_none_or(|p| (t - p).abs() > 1e-9);
         let has_obs = !rt.observed.borrow().is_empty();
         let kc = !rt.pills.is_empty() && rt.last_knobs != Some((style, repeat));
         let hp = rt.pills.values().any(PillState::is_playing);
@@ -459,7 +505,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             return false;
         }
         let obs = if has_obs { std::mem::take(&mut *rt.observed.borrow_mut()) } else { Vec::new() };
-        (obs, kc, hp, t_adv)
+        (obs, kc, hp)
     };
     let period = style.period();
     let in_story = app.fixture_run.stage.is_some();
@@ -475,38 +521,49 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     if pending.is_empty() && !knob_changed {
         let rt = app.kernel.slots.untracked(&PILL_ATTENTION);
         let expired = rt.pills.values().any(|st| {
-            matches!(st, PillState::Playing { due_t, .. } if repeat != Repeat::ThreeTimes || period.is_none() || t + 1e-6 >= *due_t)
+            matches!(
+                st,
+                PillState::Playing { due_clock, .. }
+                    if repeat != Repeat::ThreeTimes || period.is_none() || clock + 1e-6 >= *due_clock
+            )
         });
         if !expired {
             let earliest = rt
                 .pills
                 .values()
                 .filter_map(|st| match st {
-                    PillState::Playing { due_t, .. } => Some(*due_t),
+                    PillState::Playing { due_clock, .. } => Some(*due_clock),
                     _ => None,
                 })
                 .reduce(f64::min);
-            if let Some(due_t) = earliest {
-                arm_wake(app, due_t, t_advanced, tx);
+            if let Some(due_clock) = earliest {
+                tx.wake_at(due_clock);
             }
             return false;
         }
     }
 
+    let scale = time_scale(app);
     let (mut changed, mut earliest_due) = (false, None);
     {
         let rt = app.kernel.slots.get_mut(&PILL_ATTENTION);
         rt.last_knobs = Some((style, repeat));
         let mut stepped_keys: Vec<&'static str> = Vec::with_capacity(pending.len());
-        for (key, identity) in pending {
+        for (key, identity, started_clock) in pending {
             stepped_keys.push(key);
             let state = rt.pills.entry(key).or_default();
-            let fx = step_pill(state, PillEvent::Observed { identity, period, repeat, t });
+            let fx = step_pill(
+                state,
+                PillEvent::Observed { identity, period, repeat, started_clock, clock, scale },
+            );
             collect_effect(fx, &mut changed, &mut earliest_due);
         }
         for (&key, state) in rt.pills.iter_mut() {
             if !stepped_keys.contains(&key) {
-                let fx = step_pill(state, PillEvent::Sync { period, repeat, knob_rearm, in_story, t });
+                let fx = step_pill(
+                    state,
+                    PillEvent::Sync { period, repeat, knob_rearm, in_story, clock, scale },
+                );
                 collect_effect(fx, &mut changed, &mut earliest_due);
             }
         }
@@ -514,8 +571,8 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             rt.version = rt.version.wrapping_add(1);
         }
     }
-    if let Some(due_t) = earliest_due {
-        arm_wake(app, due_t, t_advanced, tx);
+    if let Some(due_clock) = earliest_due {
+        tx.wake_at(due_clock);
     }
     changed
 }
@@ -583,6 +640,7 @@ impl Cue {
         let style = Style::of(app.diag.knobs.get(&ATTENTION));
         let repeat = Repeat::of(app.diag.knobs.get(&REPEAT));
         let rt = app.kernel.slots.get(&PILL_ATTENTION);
+        let mut wake = !rt.pills.is_empty() && rt.last_knobs.is_some_and(|last| last != (style, repeat));
         if !busy {
             rt.known.borrow_mut().insert(key, identity.clone());
             let settled = matches!(
@@ -594,13 +652,22 @@ impl Cue {
                 ) if *cur == identity
             );
             if !settled {
+                let started_clock = *app.clock;
                 let mut obs = rt.observed.borrow_mut();
-                if let Some(slot) = obs.iter_mut().find(|(k, _)| *k == key) {
-                    slot.1 = identity.clone();
+                if let Some(slot) = obs.iter_mut().find(|(k, _, _)| *k == key) {
+                    if slot.1 != identity {
+                        slot.1 = identity.clone();
+                        slot.2 = started_clock;
+                        wake = true;
+                    }
                 } else {
-                    obs.push((key, identity.clone()));
+                    obs.push((key, identity.clone(), started_clock));
+                    wake = true;
                 }
             }
+        }
+        if wake && let Some(w) = rune::Tracked::untracked(&app.waker).as_ref() {
+            w();
         }
         if open || busy || *app.appearance_state.reduced_motion || style == Style::Static {
             return Self(None);

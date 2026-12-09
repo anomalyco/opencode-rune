@@ -145,6 +145,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let mut inner = match *s.fixture_run.stage {
         Some(st) => {
             crate::shell::perf::note_slot_display(s, crate::shell::perf::SlotDisplay::Hidden, None);
+            cx.time_scale(crate::knobs::time_scale(s));
             cx.reduced_motion(*s.appearance_state.reduced_motion);
             crate::stories::page(s, p, st)
         }

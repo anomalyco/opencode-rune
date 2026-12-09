@@ -104,12 +104,15 @@ fn mix_srgb(a: rune::Color, b: rune::Color, n: f32) -> rune::Color {
 /// The pointer entered (`inside`) or left pill `key`: snaps open or shut at once, and entering
 /// dismisses the attention cue for the current update.
 pub fn hover(s: &mut App, key: &'static str, inside: bool, tx: &mut Tx) {
-    if inside {
-        attention::interact(s, key);
-    }
+    let interacted = inside && attention::interact(s, key);
     let now = inside.then_some(key);
     if s.plugins.titlebar_hover == now || !(inside || s.plugins.titlebar_hover == Some(key)) {
-        return tx.live_only();
+        if interacted {
+            tx.instant();
+        } else {
+            tx.live_only();
+        }
+        return;
     }
     s.plugins.titlebar_hover = now;
     tx.instant();
@@ -202,7 +205,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         button = button.layer_opacity(0.6).disabled(true);
     } else if let Some(press) = press {
         button = button.on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            attention::interact(s, key);
+            let _ = attention::interact(s, key);
             press(s, tx);
         });
     }
