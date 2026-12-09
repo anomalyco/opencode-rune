@@ -196,8 +196,13 @@ pub(crate) fn draft(tx: &Connection, key: &str, now: i64) -> rusqlite::Result<bo
         return Ok(false);
     };
     let dirty_key = format!("d\n{key}");
-    // Never let a corrupt derived `search_meta` page fail Tier-0 outbox sends or draft saves.
-    if draft_unchanged(tx, key, tab).unwrap_or(false) {
+    // Never let a corrupt derived `search_meta` page fail Tier-0 outbox sends or draft saves,
+    // unless SQLite already rolled back the enclosing transaction (e.g. IOERR / NOMEM).
+    let same = match draft_unchanged(tx, key, tab) {
+        Err(e) if tx.is_autocommit() => return Err(e),
+        r => r.unwrap_or(false),
+    };
+    if same {
         clear_dirty(tx, &dirty_key)?;
         return Ok(false);
     }
