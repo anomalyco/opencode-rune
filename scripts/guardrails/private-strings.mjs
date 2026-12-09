@@ -1,11 +1,12 @@
 // Prevents private machine hostnames, tailnet literals, CGNAT/Tailscale IPv4 literals, personal
-// `/Users/<name>` paths, and machine-specific `hostname` guards from landing in script, config,
-// and TypeScript/JavaScript files (`*.sh`, `*.json`, `*.jsonl`, `*.ts`, `*.tsx`, `*.mjs`, `*.cjs`,
-// `*.js`, `*.ps1`, `*.py`, and extensionless scripts under `scripts/` or `*/scripts/`).
+// `/Users/<name>` or `C:\Users\<name>` paths, and machine-specific `hostname` guards from landing
+// in script, config, and TypeScript/JavaScript files (`*.sh`, `*.json`, `*.jsonl`, `*.ts`, `*.tsx`,
+// `*.mjs`, `*.cjs`, `*.js`, `*.ps1`, `*.py`, and extensionless scripts under `scripts/` or `*/scripts/`).
 //
 // Allowed generic placeholders:
 //   - `*.example.ts.net` (per AGENTS.md convention)
-//   - `/Users/demo`, `/Users/runner`, `/Users/Shared` (fixture data, CI runners, macOS shared dir)
+//   - `/Users/demo`, `/Users/runner`, `/Users/Shared`, `C:\Users\Public`, `C:\Users\Default`,
+//     `C:\Users\runneradmin` (fixture data, CI runners, OS shared/default dirs)
 //
 // Runs on Bun or Node >= 18. Usage: node scripts/guardrails/private-strings.mjs
 import { execFileSync } from "node:child_process";
@@ -19,8 +20,9 @@ const SELF = "scripts/guardrails/private-strings.mjs";
 const SKIP_DIR_RE = /^(?:vendor|target|captures|node_modules)\/|\/(?:node_modules|target)\//;
 const TARGET_FILE_RE = /\.(?:sh|json|jsonl|ts|tsx|mjs|cjs|js|ps1|py)$|(?:^|\/)scripts\/[^/]+$/;
 const NON_SCRIPT_ASSET_RE = /\.(?:txt|profdata|png|icns|ico|ttf|otf|wav|woff2)$/;
+const DATA_FILE_RE = /\.(?:json|jsonl)$/;
 
-const ALLOWED_USER_DIRS = new Set(["demo", "runner", "shared"]);
+const ALLOWED_USER_DIRS = new Set(["demo", "runner", "shared", "public", "default", "runneradmin"]);
 
 // 1. Tailnet hostnames (`<host>.ts.net`, except `*.example.ts.net`).
 const TAILNET_RE = /\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.ts\.net\b/gi;
@@ -31,17 +33,79 @@ const CGNAT_IPV4_RE =
 
 // 3. Personal `/Users/<name>` or `C:\Users\<name>` home paths.
 const USERS_PATH_RE =
-  /(?:(?<![A-Za-z0-9_.-])\/Users\/|\b[A-Za-z]:(?:\/|\\+)Users(?:\/|\\+))([A-Za-z0-9_][A-Za-z0-9._-]*)(?=$|[\/\\"'`\s,;)\]}:])/g;
+  /(?:(?<![A-Za-z0-9_.-])\/Users\/|\b[A-Za-z]:(?:\/|\\+)[Uu]sers(?:\/|\\+))([A-Za-z0-9_][A-Za-z0-9._-]*)(?![A-Za-z0-9._$%{-])/g;
 
 // 4. Machine-specific `hostname` / host-identity checks across shell, JS/TS, Python, and PowerShell.
-const HOSTNAME_SUBST_OR_GUARD_RE =
-  /\$\(\s*(?:\/usr\/bin\/|\/bin\/)?hostname(?:\s+-[A-Za-z0-9-]+)*\s*\)|`\s*(?:\/usr\/bin\/|\/bin\/)?hostname(?:\s+-[A-Za-z0-9-]+)*\s*`|\$\(\s*uname\s+-n\s*\)|`\s*uname\s+-n\s*`|\bscutil\s+--get\s+(?:ComputerName|LocalHostName|HostName)\b|\bcase\s+(?:\\?["'])?\$\{?HOST(?:NAME)?\}?(?:\\?["'])?\s+in\b|\[\[?\s*(?:\\?["'])?\$\{?HOST(?:NAME)?\}?(?:\\?["'])?\s*(?:=|==|!=|=~)/;
+const HOSTNAME_SCUTIL_RE = /\bscutil\s+--get\s+(?:ComputerName|LocalHostName|HostName)\b/;
+const HOSTNAME_DOLLAR_SUBST_RE =
+  /\$\(\s*(?:(?:\/usr\/bin\/|\/bin\/)?hostname(?:\.exe)?(?:\s+-[A-Za-z0-9-]+)*|(?:\/usr\/bin\/|\/bin\/)?uname\s+-n)\s*\)/;
+const HOSTNAME_SH_GUARD_RE =
+  /`\s*(?:(?:\/usr\/bin\/|\/bin\/)?hostname(?:\s+-[A-Za-z0-9-]+)*|(?:\/usr\/bin\/|\/bin\/)?uname\s+-n)\s*`|\bcase\s+(?:\\?["'])?\$(?:HOST(?:NAME)?\b|\{HOST(?:NAME)?(?::?[-+?][^}]*)?\})(?:\\?["'])?\s+in\b|\[\[?\s*(?:!\s+)?(?:\\?["'])?\$(?:HOST(?:NAME)?\b|\{HOST(?:NAME)?(?::?[-+?][^}]*)?\})(?:\\?["'])?\s*(?:==|!=|=~|=)/;
 const HOSTNAME_SH_CMD_RE =
-  /(?:^|[;|&]\s*)(?:if\s+|elif\s+|!\s*)?(?:\/usr\/bin\/|\/bin\/)?hostname(?:\s+-[A-Za-z0-9-]+)*\s*(?:$|[|;&><])/;
+  /(?:^|[;|&(])\s*(?:(?:if|elif)\s+)?(?:!\s*)?(?:\/usr\/bin\/|\/bin\/)?(?:hostname(?:\s+-[A-Za-z0-9-]+)*|uname\s+-n)\s*(?:$|[|;&><)])/;
+const JS_OS_IMPORT_RE = /\b(?:from|require\s*\()\s*["'](?:node:)?os["']/;
 const HOSTNAME_JS_RE =
-  /\bos\.hostname\s*\(\s*\)|(?<![.\w$])hostname\s*\(\s*\)|\bimport\s*\{[^}]*\bhostname\b[^}]*\}\s*from\s*["'](?:node:)?os["']|\b(?:process|Bun)\.env\.HOST(?:NAME)?\b|\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\(\s*\[?\s*["'](?:\/usr\/bin\/|\/bin\/)?hostname["']|\$`\s*hostname\b/;
+  /\bos\.hostname\s*\(\s*\)|\bimport\s*\{[^}]*\bhostname\b[^}]*\}\s*from\s*["'](?:node:)?os["']|\b\{[^}]*\bhostname\b[^}]*\}\s*=\s*require\s*\(\s*["'](?:node:)?os["']\s*\)|\b(?:process|Bun)\.env\.HOSTNAME\b|\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\(\s*\[?\s*["'](?:\/usr\/bin\/|\/bin\/)?hostname["']|\$`\s*hostname\b/;
+const HOSTNAME_JS_BARE_CALL_RE = /(?<![.\w$])hostname\s*\(\s*\)/;
 const HOSTNAME_PY_RE = /\bsocket\.gethostname\s*\(|\bplatform\.node\s*\(|\b\.nodename\b/;
-const HOSTNAME_PS1_RE = /\$env:COMPUTERNAME\b|\[\s*(?:System\.)?Net\.Dns\s*\]::GetHostName\s*\(/i;
+const HOSTNAME_PS1_RE =
+  /\$env:COMPUTERNAME\b|\[\s*(?:System\.)?Net\.Dns\s*\]::GetHostName\s*\(|\[\s*(?:System\.)?Environment\s*\]::MachineName\b|(?:^|[;|&(=])\s*hostname(?:\.exe)?\s*(?:$|[|;&)])/i;
+
+function findRegexEnd(line, start) {
+  let inClass = false;
+  for (let j = start + 1; j < line.length; j++) {
+    const c = line[j];
+    if (c === "\\") {
+      j++;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) return j;
+  }
+  return -1;
+}
+
+function stripLineComment(line, mode) {
+  let quote = "";
+  let prevNonSpace = "";
+  const esc = mode === "ps1" ? "`" : "\\";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === esc && quote !== "'") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'" || (mode === "slash" && ch === "`")) {
+      quote = ch;
+      prevNonSpace = ch;
+      continue;
+    }
+    if (mode === "slash") {
+      if (ch === "/" && line[i + 1] === "/") {
+        return line.slice(0, i);
+      }
+      if (ch === "/" && (!prevNonSpace || /[=(,[!&|?:;{}~^+*%<>-]/.test(prevNonSpace))) {
+        const end = findRegexEnd(line, i);
+        if (end > i) {
+          i = end;
+          prevNonSpace = "/";
+          continue;
+        }
+      }
+    } else if (ch === "#") {
+      if (mode === "py" || mode === "ps1" || i === 0 || /[\s;|&()]/.test(line[i - 1])) {
+        return line.slice(0, i);
+      }
+    }
+    if (!/\s/.test(ch)) prevNonSpace = ch;
+  }
+  return line;
+}
 
 const allFiles = execFileSync(
   "git",
@@ -80,10 +144,14 @@ for (const file of targetFiles) {
   const text = readFileSync(full, "utf8");
   scanned++;
 
+  const isData = DATA_FILE_RE.test(file);
   const isShell = file.endsWith(".sh") || /^#!.*\b(?:sh|bash|zsh)\b/.test(text);
-  const isJsTs = /\.(?:ts|tsx|mjs|cjs|js)$/.test(file);
+  const isJsTs = /\.(?:ts|tsx|mjs|cjs|js)$/.test(file) || /^#!.*\b(?:node|bun|deno|tsx)\b/.test(text);
   const isPy = file.endsWith(".py") || /^#!.*\bpython[0-9.]*\b/.test(text);
-  const isPs1 = file.endsWith(".ps1");
+  const isPs1 = file.endsWith(".ps1") || /^#!.*\b(?:pwsh|powershell)\b/i.test(text);
+  const isSlashComment = isJsTs || /\.(?:swift|c|cc|cpp|h|rs|go|java|kt)$/.test(file);
+  const commentMode = isSlashComment ? "slash" : isPy ? "py" : isPs1 ? "ps1" : "hash";
+  const hasOsImport = isJsTs && JS_OS_IMPORT_RE.test(text);
 
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -91,7 +159,7 @@ for (const file of targetFiles) {
     const lineNo = i + 1;
     const seenOnLine = new Set();
     const emitOnce = (kind, matched, detail) => {
-      const key = `${kind}|${matched}`;
+      const key = kind === "hostname-guard" ? kind : `${kind}|${matched}`;
       if (seenOnLine.has(key)) return;
       seenOnLine.add(key);
       report(file, lineNo, kind, matched, detail, line);
@@ -113,33 +181,44 @@ for (const file of targetFiles) {
       emitOnce("personal-path", m[0], "do not commit personal /Users/<name> home paths (use $HOME, ~, or /Users/demo)");
     }
 
-    const substM = line.match(HOSTNAME_SUBST_OR_GUARD_RE);
-    if (substM) {
-      emitOnce("hostname-guard", substM[0].trim(), "do not branch on or query machine hostnames in scripts");
+    if (isData) continue;
+
+    const noComment = lineNo === 1 && line.startsWith("#!") ? "" : stripLineComment(line, commentMode);
+    if (!noComment.trim()) continue;
+
+    const scutilM = noComment.match(HOSTNAME_SCUTIL_RE);
+    if (scutilM) {
+      emitOnce("hostname-guard", scutilM[0].trim(), "do not branch on or query machine hostnames in scripts");
+    }
+    if (!isJsTs) {
+      const substM = noComment.match(HOSTNAME_DOLLAR_SUBST_RE);
+      if (substM) {
+        emitOnce("hostname-guard", substM[0].trim(), "do not branch on or query machine hostnames in scripts");
+      }
     }
     if (isShell) {
-      const noComment = line.replace(/^\s*#.*$/, "").replace(/\s+#.*$/, "");
+      const guardM = noComment.match(HOSTNAME_SH_GUARD_RE);
+      if (guardM) {
+        emitOnce("hostname-guard", guardM[0].trim(), "do not branch on or query machine hostnames in scripts");
+      }
       const shM = noComment.match(HOSTNAME_SH_CMD_RE);
       if (shM) {
         emitOnce("hostname-guard", shM[0].trim(), "do not invoke machine hostname checks in shell scripts");
       }
     }
     if (isJsTs) {
-      const noComment = line.replace(/^\s*\/\/.*$/, "");
-      const jsM = noComment.match(HOSTNAME_JS_RE);
+      const jsM = noComment.match(HOSTNAME_JS_RE) || (hasOsImport && noComment.match(HOSTNAME_JS_BARE_CALL_RE));
       if (jsM) {
         emitOnce("hostname-guard", jsM[0].trim(), "do not query machine hostnames in JS/TS scripts");
       }
     }
     if (isPy) {
-      const noComment = line.replace(/^\s*#.*$/, "");
       const pyM = noComment.match(HOSTNAME_PY_RE);
       if (pyM) {
         emitOnce("hostname-guard", pyM[0].trim(), "do not query machine hostnames in Python scripts");
       }
     }
     if (isPs1) {
-      const noComment = line.replace(/^\s*#.*$/, "");
       const psM = noComment.match(HOSTNAME_PS1_RE);
       if (psM) {
         emitOnce("hostname-guard", psM[0].trim(), "do not query machine hostnames in PowerShell scripts");
