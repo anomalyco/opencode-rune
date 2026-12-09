@@ -51,14 +51,13 @@ use super::WorkerMsg;
 use super::session::SessionAttachment;
 
 /// Stack reservation for each held `browser-rpc-attach` blocking HTTP thread.
-/// Rust's `std::thread` defaults to `2 MiB` on Windows when no size is given; `1 MiB` in release
-/// halves per-attachment virtual address space while leaving headroom for `ureq` + `rustls` /
-/// `webpki` (`net-trust`). Debug keeps `2 MiB` for unoptimized (`opt-level = 0`) frames and
-/// `net_trust::roots()` initialization.
+/// Release uses `256 KiB` (enough headroom for steady-state `ureq` + `rustls` handshakes and
+/// resolver frames, while `net-trust` initializes the OS root certificate store once on a
+/// default-stack helper thread). Debug keeps `2 MiB` for unoptimized (`opt-level = 0`) frames.
 #[cfg(debug_assertions)]
 const ATTACH_STACK_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
-const ATTACH_STACK_BYTES: usize = 1024 * 1024;
+const ATTACH_STACK_BYTES: usize = 256 * 1024;
 
 /// Starts the held `attach` call for `attempt`, ending any earlier one.
 pub(super) fn attach(att: &mut SessionAttachment, attempt: u64, connection_id: String, tx: Sender<WorkerMsg>, wake: Option<Waker>) {

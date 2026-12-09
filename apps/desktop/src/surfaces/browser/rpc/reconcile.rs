@@ -367,6 +367,7 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
     sync_mcp_suppression(app);
     tunnel::sync_remote_tunnels(app);
     drain_start_waiters(app);
+    super::idle_prune::sync_on_reconcile(app, now);
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
     st.reconcile_stamp.set(Some(stamp::reconcile_stamp(app, st)));
     changed
@@ -436,6 +437,7 @@ pub fn dispose_all(app: &mut App) {
         }
         st.reconcile_stamp.set(None);
         st.tabs_sync_stamp.set(None);
+        super::idle_prune::reset(st);
     }
     for mut old in disposed {
         old.dispose_cleanup(app);

@@ -105,7 +105,7 @@ fn push_server_busy_seeds(
     }
 }
 
-fn subagent_busy_or_unsynced(
+pub(super) fn subagent_busy_or_unsynced(
     app: &App,
     st: &BrowserRpcState,
     key: &Key,
@@ -402,7 +402,7 @@ pub fn person_came(app: &mut App, session_id: &str) {
     }
 }
 
-fn dispose_keys(app: &mut App, drop_keys: Vec<Key>) {
+pub(super) fn dispose_keys(app: &mut App, drop_keys: Vec<Key>) {
     if drop_keys.is_empty() {
         return;
     }
