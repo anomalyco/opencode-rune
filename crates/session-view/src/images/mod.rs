@@ -389,7 +389,7 @@ impl MediaStore {
             return;
         }
         let mut images = self.slot.images.borrow_mut();
-        images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > 1);
+        images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > cache::self_byte_refs(&e.prepared.image));
         let parked = self.slot.residency.get() == Residency::Parked;
         let now = budget::next_tick();
         if !parked {
@@ -519,7 +519,7 @@ impl MediaStore {
         {
             let mut images = self.slot.images.borrow_mut();
             if images.len() >= 4 {
-                images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > 1);
+                images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > cache::self_byte_refs(&e.prepared.image));
             }
             images.insert(key, InlineEntry { prepared, last_used: now, last_frame: cur_frame });
         }

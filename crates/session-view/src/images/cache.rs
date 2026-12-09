@@ -111,18 +111,24 @@ fn step_media_idle(state: &mut MediaIdle, event: MediaIdleEvent) -> MediaIdleSte
         (MediaIdle::Clean { .. }, MediaIdleEvent::Empty { .. }) => MediaIdleStep::Park,
     }
 }
-/// Decoded animation byte threshold above which animated GIF/WebP/APNG images stream frames on
-/// demand (frame 0 + up to 2 resident frames) instead of eagerly decoding every frame up to
-/// Rune's 256 MiB ceiling. Small animations (`<= 4 MiB`) stay eagerly decoded for smooth playback.
+/// Decoded animation byte threshold above which native animated GIF/WebP/APNG images stream frames
+/// on demand (frame 0 + up to 2 resident frames) instead of eagerly decoding every frame up to
+/// Rune's 256 MiB cap. Small animations (`<= 4 MiB`) stay eagerly decoded for smooth playback.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const STREAM_ANIMATIONS_OVER_BYTES: u64 = 4 << 20;
 
-/// Per-load decode limits for `session-view` images that may animate.
+/// Per-load decode limits for `session-view` animated images: native streams over 4 MiB; `wasm32`
+/// has no streaming decoder so `u64::MAX` (clamped to 256 MiB) keeps scaled web animations playing.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ANIM_STREAM_LIMITS: ImageLimits =
     ImageLimits::new().with_stream_animations_over(STREAM_ANIMATIONS_OVER_BYTES);
+#[cfg(target_arch = "wasm32")]
+pub(crate) const ANIM_STREAM_LIMITS: ImageLimits =
+    ImageLimits::new().with_stream_animations_over(u64::MAX);
 
 /// Maximum pixel count (width × height) for inline timeline animations kept animated via
 /// `load_scaled_with_limits`. Above this (e.g. a 4K animated WebP), thumbnails decode frame 0
-/// still via `load_scaled` and full animation streams on demand in the lightbox viewer.
+/// still via `load_scaled` and full animation plays on demand in the lightbox viewer.
 const MAX_INLINE_ANIM_PIXELS: u64 = 2_000_000;
 
 /// Current display scale factor for thumbnail sizing, clamped to a safe range.
@@ -167,28 +173,36 @@ pub(crate) fn scaled_weight(size: Option<[u32; 2]>, max_px: u32) -> usize {
     (nw.saturating_mul(nh).saturating_mul(16) / 3).max(4096)
 }
 
-/// Actual decoded pixel weight once `image` is ready, using `Image::decoded_bytes()` so eager
-/// multi-frame animations and streamed animations (frame 0 + up to 2 resident frames) are
-/// accounted accurately. Subtracts shared `encoded_bytes` for streamed animations because the
-/// caller's `Arc<[u8]>` is already counted separately (`Attachment.bytes` / `ref_bytes` /
-/// `md_bytes`). Falls back to `fallback` while decode is still pending.
+/// Whether `image` is a native streamed animation retaining an internal `Arc<[u8]>` clone of its
+/// encoded bytes (`StreamMotion::bytes`). Always `false` on `wasm32` (no streaming decoder).
+pub(crate) fn is_streamed_anim(image: &Image) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        image.is_animated()
+            && image.size().is_some_and(|[w, h]| {
+                let per_frame = (u64::from(w) * u64::from(h) * 16 / 3).max(1);
+                (image.frame_count() as u64).saturating_mul(per_frame) > STREAM_ANIMATIONS_OVER_BYTES
+            })
+    }
+    #[cfg(target_arch = "wasm32")]
+    { let _ = image; false }
+}
+
+/// Internal `Arc<[u8]>` refcount held by an inline entry's own `(bytes, image)` pair: `1` for
+/// `bytes` plus `1` when `image` is a streamed animation holding `StreamMotion::bytes`.
+pub(crate) fn self_byte_refs(image: &Image) -> usize {
+    1 + usize::from(is_streamed_anim(image))
+}
+
+/// Actual decoded pixel weight once `image` is ready, using `Image::decoded_bytes()`. Subtracts
+/// shared `encoded_bytes` for streamed animations (already counted in `Attachment.bytes` /
+/// `ref_bytes` / `md_bytes`). Falls back to `fallback` while decode is still pending.
 pub(crate) fn live_weight(image: &Image, encoded_bytes: usize, fallback: usize) -> usize {
     let decoded = image.decoded_bytes();
     if decoded == 0 {
         return if image.is_ready() { 0 } else { fallback };
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if image.is_animated()
-        && image.size().is_some_and(|[w, h]| {
-            let per_frame = (u64::from(w) * u64::from(h) * 16 / 3).max(1);
-            (image.frame_count() as u64).saturating_mul(per_frame) > STREAM_ANIMATIONS_OVER_BYTES
-        })
-    {
-        return decoded.saturating_sub(encoded_bytes);
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = encoded_bytes;
-    decoded
+    if is_streamed_anim(image) { decoded.saturating_sub(encoded_bytes) } else { decoded }
 }
 
 /// Content-sniffed SVG / SVGZ check (handles extensionless URLs like shields.io badges).
@@ -208,7 +222,8 @@ pub(crate) fn is_svg_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Sniffs whether `bytes` is an animated PNG (APNG `acTL` chunk before `IDAT`), animated WebP
-/// (`ANIM` chunk), or GIF (so APNGs served as `image/png` keep animating in the timeline).
+/// (RFC 9649 `VP8X` animation flag or `ANIM` chunk), or GIF (so APNGs served as `image/png` keep
+/// animating in the timeline).
 fn is_animated_bytes(bytes: &[u8], mime: &str) -> bool {
     if matches!(mime, "image/gif" | "image/apng") || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return true;
@@ -230,10 +245,10 @@ fn is_animated_bytes(bytes: &[u8], mime: &str) -> bool {
         }
         return false;
     }
-    // WebP: check RFC 9649 VP8X animation flag (handles ICCP before ANIM) or `ANIM` chunk.
+    // WebP: check RFC 9649 VP8X animation flag directly; fall back to `ANIM` chunk scan otherwise.
     if bytes.len() >= 20 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        if bytes.len() >= 21 && &bytes[12..16] == b"VP8X" && (bytes[20] & 0x02) != 0 {
-            return true;
+        if bytes.len() >= 21 && &bytes[12..16] == b"VP8X" {
+            return (bytes[20] & 0x02) != 0;
         }
         let head = &bytes[12..bytes.len().min(64)];
         return head.windows(4).any(|w| w == b"ANIM");
@@ -253,7 +268,8 @@ pub(crate) fn md_effective_pt(size: Option<[u32; 2]>, max_pt: f32) -> f32 {
 /// Decodes a thumbnail into `cache`, downscaling oversized rasters before mipmap generation via
 /// `ImageCache::load_scaled`. SVGs (by MIME or content sniff) keep `load` so small badges stay at
 /// natural 2× size; animations <= 2 MP use `load_scaled_with_limits` with `ANIM_STREAM_LIMITS` so
-/// small GIF/WebP/APNGs play eagerly from memory while larger ones stream at thumbnail scale.
+/// small GIF/WebP/APNGs play eagerly while larger native ones stream at thumbnail scale (on
+/// `wasm32`, `ANIM_STREAM_LIMITS` keeps scaled web animations eager up to Rune's 256 MiB cap).
 pub(crate) fn load_thumb(
     cache: &ImageCache,
     bytes: Arc<[u8]>,
@@ -277,10 +293,15 @@ pub(crate) fn load_thumb(
     (image, max_px)
 }
 
-/// Decodes an image at full source resolution for the lightbox viewer, streaming animated
-/// GIF/WebP/APNG payloads whose full decoded frame set exceeds `STREAM_ANIMATIONS_OVER_BYTES`.
+/// Decodes an image at full source resolution for the lightbox viewer. On native, animated
+/// GIF/WebP/APNG payloads use `load_with_limits` with `ANIM_STREAM_LIMITS` to stream over 4 MiB;
+/// SVGs, static rasters, and `wasm32` loads use plain `load` to share cached `ImageCache` entries.
 pub(crate) fn load_full(cache: &ImageCache, bytes: Arc<[u8]>) -> Image {
-    cache.load_with_limits(bytes, ANIM_STREAM_LIMITS)
+    #[cfg(not(target_arch = "wasm32"))]
+    if !is_svg_bytes(&bytes) && is_animated_bytes(&bytes, "") {
+        return cache.load_with_limits(bytes, ANIM_STREAM_LIMITS);
+    }
+    cache.load(bytes)
 }
 
 /// Unified per-ref entry state inside `MediaStore`.
@@ -567,28 +588,34 @@ pub(crate) fn prune_orphan_inline(
     }
     let needs_ref_scan = !refs.is_empty()
         && images.values().any(|e| {
+            let own = self_byte_refs(&e.prepared.image);
             let c = Arc::strong_count(&e.prepared.bytes);
-            c > 1 && c <= 3
+            c > own && c <= own + 3
         });
     if !needs_ref_scan {
-        images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > 1);
+        images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > self_byte_refs(&e.prepared.image));
         return;
     }
     let state = media_state.lock().unwrap_or_else(|e| e.into_inner());
     images.retain(|_, e| {
+        let own = self_byte_refs(&e.prepared.image);
         let count = Arc::strong_count(&e.prepared.bytes);
-        if count <= 1 {
+        if count <= own {
             return false;
         }
-        let in_refs = refs.values().filter(|s| Arc::ptr_eq(s.bytes(), &e.prepared.bytes)).count();
+        let own_id = is_streamed_anim(&e.prepared.image).then(|| e.prepared.image.id());
+        let (mut in_refs, mut ref_streamed) = (0usize, 0usize);
+        for s in refs.values().filter(|s| Arc::ptr_eq(s.bytes(), &e.prepared.bytes)) {
+            in_refs += 1;
+            if let RefSlot::Decoded { image, .. } = s && is_streamed_anim(image) && own_id != Some(image.id()) {
+                ref_streamed += 1;
+            }
+        }
         if in_refs == 0 {
             return true;
         }
-        let in_ready = state
-            .values()
-            .filter(|v| matches!(v, Fetched::Ready(b) if Arc::ptr_eq(b, &e.prepared.bytes)))
-            .count();
-        count > 1 + in_refs + in_ready
+        let in_ready = state.values().filter(|v| matches!(v, Fetched::Ready(b) if Arc::ptr_eq(b, &e.prepared.bytes))).count();
+        count > own + in_refs + ref_streamed + in_ready
     });
 }
 
@@ -607,7 +634,7 @@ pub(crate) fn take_inline_copy(
             .or_insert_with(|| format!("{:x}", Sha256::digest(&e.prepared.bytes)));
         (digest == hash).then_some(k)
     })?;
-    if Arc::strong_count(&images[&key].prepared.bytes) == 1 {
+    if Arc::strong_count(&images[&key].prepared.bytes) <= self_byte_refs(&images[&key].prepared.image) {
         return images.remove(&key).map(|e| {
             shas.remove(&e.prepared.image.id());
             e.prepared
