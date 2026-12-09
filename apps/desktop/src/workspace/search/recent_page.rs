@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use rune::time::Instant;
 use opencode_kit::client::Request;
-use opencode_kit::model::{OptTimestamp, SessionInfo};
+use opencode_kit::model::{OptTimestamp, SessionInfo, SharedStr};
 use serde_json::Value;
 use crate::{App, Source};
 
@@ -216,13 +216,16 @@ impl App {
         let prev_listed: HashSet<Arc<str>> = self.recent_page.entries.keys().cloned().collect();
         let incoming_len = list.len();
         let complete = incoming_len < opencode_kit::client::SESSION_INDEX_LIMIT;
+        let viewed: HashMap<Arc<str>, OptTimestamp> = self.sessions.iter().map(|s| (s.id.clone_arc(), s.viewed)).collect();
+        for info in &mut list {
+            if let Some((existing_id, &old)) = viewed.get_key_value(info.id.as_str()) {
+                info.id = SharedStr::from(Arc::clone(existing_id));
+                info.viewed = info.viewed.max(old);
+            }
+        }
         self.recent_page.listed(&list);
         let new_oldest = self.recent_page.range.map(|(min, _)| min);
         self.recent_reload.step(Event::Listed, Instant::now());
-        let viewed: HashMap<Arc<str>, OptTimestamp> = self.sessions.iter().map(|s| (s.id.clone_arc(), s.viewed)).collect();
-        for info in &mut list {
-            if let Some(&old) = viewed.get(info.id.as_str()) { info.viewed = info.viewed.max(old); }
-        }
         let here = crate::servers::runtime::active(self).clone();
         let mut verify = Vec::new();
         for old in self.sessions.drain(..) {

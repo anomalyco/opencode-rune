@@ -583,7 +583,10 @@ fn ensure_sweep<'s, 'a>(
     if slot.rows.len() == app.sessions.len()
         && slot.rows.iter().zip(app.sessions.iter()).all(|((id, _), s)| &**id == s.id.as_str())
     {
-        for ((_, v), s) in slot.rows.iter_mut().zip(app.sessions.iter()) {
+        for ((id, v), s) in slot.rows.iter_mut().zip(app.sessions.iter()) {
+            if !Arc::ptr_eq(id, s.id.as_arc()) {
+                *id = s.id.clone_arc();
+            }
             let next_v = compute(s, &mut dir_cache);
             next_v.hash(&mut h);
             *v = next_v;

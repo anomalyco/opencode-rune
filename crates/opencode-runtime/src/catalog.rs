@@ -34,7 +34,11 @@ impl Snapshot {
         }
         let same_ids = self.row.len() == sessions.len()
             && sessions.iter().enumerate().all(|(i, s)| {
-                u32::try_from(i).ok().is_some_and(|idx| self.row.get(s.id.as_str()) == Some(&idx))
+                u32::try_from(i).ok().is_some_and(|idx| {
+                    self.row
+                        .get_key_value(s.id.as_str())
+                        .is_some_and(|(k, &v)| v == idx && Arc::ptr_eq(k, s.id.as_arc()))
+                })
             });
         if !same_ids {
             self.row.clear();

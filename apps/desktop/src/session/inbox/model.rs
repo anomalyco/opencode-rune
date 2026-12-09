@@ -781,7 +781,7 @@ fn scene(s: &mut App) {
         }
     }
     if let Some(info) = s.sessions.iter_mut().find(|i| i.id == "ses_fx0007aaaaaaaaaaaaaaaaaa") {
-        info.outcome = opencode_kit::model::SessionOutcome::Failed;
+        info.set_outcome(Some("failed"));
     }
 }
 

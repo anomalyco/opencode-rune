@@ -247,6 +247,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                         || old.agent != info.agent;
                     let any = meta || !crate::session_cost::session_info_eq(old, &info);
                     if any {
+                        info.id = old.id.clone();
                         s.sessions[idx] = info;
                     }
                     (any, meta)

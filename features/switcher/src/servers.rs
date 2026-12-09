@@ -9,6 +9,7 @@
 //! server finds for the query.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use opencode_kit::client::Server;
 use opencode_kit::model::{self, OptTimestamp, Project, SessionInfo};
@@ -28,7 +29,7 @@ pub struct RemoteSeed {
     /// Its root sessions loaded when the search opened.
     pub known: Vec<SessionInfo>,
     /// Clamped recency `(active_ms, idle)` indexed per session id from that server's `recent_page`.
-    pub indexed: HashMap<String, (i64, i64)>,
+    pub indexed: HashMap<Arc<str>, (i64, i64)>,
     /// Its projects, for each row's name and avatar.
     pub projects: Vec<Project>,
     /// What Quick Open lists of them: this client's used projects, most recently active first,
@@ -46,7 +47,7 @@ pub(crate) struct Remote {
     /// Its root sessions loaded when the search opened, and those its server found since.
     known: Vec<SessionInfo>,
     /// Clamped recency `(active_ms, idle)` indexed per session id (`mergeRootSessionIndex`).
-    indexed: HashMap<String, (i64, i64)>,
+    indexed: HashMap<Arc<str>, (i64, i64)>,
     /// Its projects, for each row's name and avatar.
     pub projects: Vec<Project>,
     /// Its used projects and the others, for Quick Open.
@@ -211,7 +212,7 @@ pub(crate) fn poll_remotes(host: &mut dyn SwitcherHost, now: f64, tx: &mut Tx) -
                     for s in &roots {
                         let next_idle = s.idle.unwrap_or(0);
                         r.indexed
-                            .entry(s.id.to_string())
+                            .entry(s.id.clone_arc())
                             .and_modify(|(t, idle)| {
                                 if next_idle > *idle {
                                     *t = s.active_ms();

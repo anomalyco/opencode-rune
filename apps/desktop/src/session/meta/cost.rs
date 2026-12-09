@@ -135,7 +135,7 @@ impl App {
         let mut iter = sessions.into_iter();
         // Fast path: stay read-only on `self.sessions` while every child matches so `CATALOG`
         // stays warm with zero heap allocations and zero `DerefMut` bumps.
-        let (first_info, first_idx) = loop {
+        let (mut first_info, first_idx) = loop {
             let Some(mut info) = iter.next() else {
                 return changed;
             };
@@ -167,7 +167,10 @@ impl App {
         let track_pushed = !rest.is_empty();
         let rows = &mut *self.sessions;
         match first_idx {
-            Some(idx) => rows[idx] = first_info,
+            Some(idx) => {
+                first_info.id = rows[idx].id.clone();
+                rows[idx] = first_info;
+            }
             None => {
                 if track_pushed {
                     pushed.insert(first_info.id.to_string(), rows.len());
@@ -184,6 +187,7 @@ impl App {
                     let old = &rows[idx];
                     info.viewed = info.viewed.max(old.viewed);
                     if !session_info_eq(old, &info) {
+                        info.id = old.id.clone();
                         rows[idx] = info;
                     }
                 }
@@ -238,6 +242,7 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         cold,
         browser,
     } = a;
+    let _ = (outcome, cold);
     *id == b.id
         && *parent == b.parent
         && *project == b.project
@@ -251,9 +256,9 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && *busy == b.busy
         && *agent == b.agent
         && *created == b.created
-        && *outcome == b.outcome
+        && a.outcome_str() == b.outcome_str()
+        && a.revert() == b.revert()
         && *archived == b.archived
         && *metadata == b.metadata
-        && *cold == b.cold
         && *browser == b.browser
 }

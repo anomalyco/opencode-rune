@@ -368,11 +368,8 @@ impl SessionInfo {
     #[inline]
     pub fn outcome_str(&self) -> Option<&str> {
         match self.outcome {
-            SessionOutcome::None => None,
-            SessionOutcome::Succeeded => Some("succeeded"),
-            SessionOutcome::Failed => Some("failed"),
-            SessionOutcome::Interrupted => Some("interrupted"),
             SessionOutcome::Custom => self.cold.as_deref().and_then(|c| c.custom_outcome.as_deref()),
+            other => other.as_known_str(),
         }
     }
 
