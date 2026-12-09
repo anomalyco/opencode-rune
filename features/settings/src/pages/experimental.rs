@@ -24,7 +24,7 @@ fn question_composer_visible(_: &Settings, _: &dyn SettingsHost) -> bool {
 }
 
 /// Handwritten one-time migration and seeding for the New navigation experiment (`opencode#67793`).
-fn set_new_navigation(s: &mut dyn SettingsHost, enable: bool, tx: &mut Tx) {
+pub fn set_new_navigation(s: &mut dyn SettingsHost, enable: bool, tx: &mut Tx) {
     if enable && !s.settings().new_navigation.seeded {
         s.migrate_new_navigation();
     }
@@ -44,7 +44,7 @@ fn set_new_navigation(s: &mut dyn SettingsHost, enable: bool, tx: &mut Tx) {
     s.sync_tab_layout(tx);
 }
 
-fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
+pub fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
     change_settings(s, |x| x.sidebar_organize = Organize::parse(Some(id)));
     s.sync_tab_layout(tx);
 }
