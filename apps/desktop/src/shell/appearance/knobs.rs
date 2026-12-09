@@ -402,6 +402,7 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
     let mut st_moved_mask = 0u64;
     let mut frame_mask = 0u64;
     let mut any_k_moved = false;
+    let mut any_undo_matched = false;
 
     for (i, entry) in mirrors().iter().enumerate() {
         let st_val = entry.read(rune::Tracked::untracked(&s.settings));
@@ -418,12 +419,10 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
         } else if k_moved {
             any_k_moved = true;
             let bit = 1u64 << i;
-            let allowed = in_experimental
-                && !other_group_moved
-                && (!is_undo
-                    || undo_top.is_some_and(|(snap, mask)| {
-                        (mask & bit) != 0 && (k_val - snap[i]).abs() <= 1e-4
-                    }));
+            let matches_top = undo_top
+                .is_some_and(|(snap, mask)| (mask & bit) != 0 && (k_val - snap[i]).abs() <= 1e-4);
+            any_undo_matched |= matches_top;
+            let allowed = in_experimental && !other_group_moved && (!is_undo || matches_top);
             if allowed && entry.is_visible(s) {
                 entry.write(s, k_val, tx);
                 let after = entry.read(rune::Tracked::untracked(&s.settings));
@@ -436,6 +435,9 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
                 prev[i] = after;
                 changed = true;
             } else {
+                if is_undo && !other_group_moved && matches_top {
+                    st_moved_mask |= bit;
+                }
                 if mirror_set(s, &entry.knob, st_val) {
                     changed = true;
                 }
@@ -456,7 +458,7 @@ pub fn sync(s: &mut App, tx: &mut Tx) -> bool {
         if !can_undo {
             stack.clear();
         } else {
-            if is_undo && !other_group_moved && any_k_moved {
+            if is_undo && !other_group_moved && any_undo_matched {
                 stack.pop();
             }
             if st_moved_mask != 0 {
