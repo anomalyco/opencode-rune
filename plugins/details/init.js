@@ -57,6 +57,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (_lists === null) {
             _lists = require("./lists.js");
             _lists.init(Theme);
+            // `lists.js` eagerly requires `./mcp`, so populating `_mcp` here costs nothing and
+            // keeps `editor.*` and `onDismiss` handlers in sync with sign-ins started from lists.
+            _mcp = _mcp || require("./mcp.js");
         }
         return _lists;
     }
@@ -98,13 +101,13 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     editor.Changed.Connect((text) => {
-        if (_mcp !== null) {
-            _mcp.signInStep(mcpEnv, { type: "paste.changed", value: text });
+        if (_mcp !== null || _lists !== null) {
+            getMcp().signInStep(mcpEnv, { type: "paste.changed", value: text });
         }
     });
     editor.Submitted.Connect(() => {
-        if (_mcp !== null) {
-            _mcp.signInStep(mcpEnv, { type: "paste.submitted" });
+        if (_mcp !== null || _lists !== null) {
+            getMcp().signInStep(mcpEnv, { type: "paste.submitted" });
         }
     });
 
@@ -332,12 +335,13 @@ module.exports = plugin.defineWindow((ctx) => {
             return getMcp().renderError(mcpEnv, view, data, status);
         },
         onDismiss: () => {
-            if (_mcp === null) {
+            if (_mcp === null && _lists === null) {
                 return;
             }
+            const mcp = getMcp();
             for (const [directory, s] of Object.entries(mcpEnv.states)) {
                 if (s.dialog.status === "open") {
-                    _mcp.dispatch(mcpEnv, directory, { type: "error.dismissed", attempt: s.dialog.attempt });
+                    mcp.dispatch(mcpEnv, directory, { type: "error.dismissed", attempt: s.dialog.attempt });
                 }
             }
         },
@@ -348,8 +352,8 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "mcp-sign-in",
         render: (view, _props) => getMcp().renderSignIn(mcpEnv, view),
         onDismiss: () => {
-            if (_mcp !== null) {
-                _mcp.signInDismissed(mcpEnv);
+            if (_mcp !== null || _lists !== null) {
+                getMcp().signInDismissed(mcpEnv);
             }
         },
     });

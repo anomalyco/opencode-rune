@@ -244,6 +244,7 @@ pub fn sleep_unused(app: &mut App) {
         let Some(record) = app.plugins.dormant.record(&id, &hash) else { continue };
         sleep_one(app, i, &id, record, now, "nothing shows it");
     }
+    reclaim_orphaned_app_halves(app);
 }
 
 /// Runs at the end of `lifecycle::poll` (after server event delivery and `requests::carry_out`):
@@ -291,11 +292,20 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
         }
     }
     drop(warmth);
-    let Some((i, id, _)) = coldest else { return false };
-    let p = &app.plugins.list[i];
-    let Some(hash) = super::sources::files_hash(&id, &p.origin, p.tier) else { return false };
-    let Some(record) = app.plugins.dormant.record(&id, &hash) else { return false };
-    sleep_one(app, i, &id, record, now, "cold while active");
+    let mut slept = false;
+    if let Some((i, id, _)) = coldest {
+        let p = &app.plugins.list[i];
+        if let Some(hash) = super::sources::files_hash(&id, &p.origin, p.tier)
+            && let Some(record) = app.plugins.dormant.record(&id, &hash)
+        {
+            sleep_one(app, i, &id, record, now, "cold while active");
+            slept = true;
+        }
+    }
+    let reclaimed = reclaim_orphaned_app_halves(app);
+    if !slept && !reclaimed {
+        return false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     crate::purge_free_pages_soft();
     true
@@ -494,7 +504,13 @@ fn app_half_busy(app: &App, id: &str) -> bool {
     })
     .into_iter()
     .any(|b| b);
-    let app_io_busy = super::app_half::each(|a| {
+    app_mcp_busy || (app_has_source && source_active(id)) || app_io_busy(id)
+}
+
+/// Whether plugin `id`'s running `app_half` has active processes, sockets, watchers, held refs,
+/// or unsettled host async Promises in flight.
+fn app_io_busy(id: &str) -> bool {
+    super::app_half::each(|a| {
         (&*a.half.id == id).then(|| {
             a.half.procs.is_busy()
                 || a.half.sockets.is_busy()
@@ -504,8 +520,35 @@ fn app_half_busy(app: &App, id: &str) -> bool {
         })
     })
     .into_iter()
-    .any(|b| b);
-    app_mcp_busy || (app_has_source && source_active(id)) || app_io_busy
+    .any(|b| b)
+}
+
+/// When no sibling window remains, stops any running bundled `app_half` whose `window_half` is
+/// not active in this window (kept alive earlier for a sibling window) and is no longer busy.
+fn reclaim_orphaned_app_halves(app: &App) -> bool {
+    if app.any_other_live_window() {
+        return false;
+    }
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let candidates: Vec<String> = super::app_half::each(|a| {
+        if a.half.tier != Tier::Bundled {
+            return None;
+        }
+        let id = &*a.half.id;
+        let active_in_window = plugins.find(id).is_some_and(|i| {
+            matches!(plugins.list[i].life, Life::Loading | Life::Running(_) | Life::Reloading(_))
+        });
+        (!active_in_window && !super::boot::background(id)).then(|| id.to_owned())
+    });
+    let mut stopped = false;
+    for id in candidates {
+        if !app_half_busy(app, &id) {
+            super::app_half::stop(&id);
+            eprintln!("plugins: {id} app half stops (orphaned)");
+            stopped = true;
+        }
+    }
+    stopped
 }
 
 /// Whether plugin `i`'s private `window_half` VM is doing something a stop would end.
@@ -539,23 +582,35 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
     drop(calls);
     // `server_sources::call` and `surfaces::server_cover` only inspect running window halves
     // (without waking dormant plugins). Keep a window half awake while its server source is active
-    // if it owns `cover`, `connect`, `reconnect`, or `remove` (e.g. `ssh`). Window halves that
-    // only render Settings › Servers `row` (e.g. `wsl`) sleep freely while `app_half` keeps
-    // watching servers, and `dormant::wake_settings` wakes them when Settings opens.
-    let window_source_has_runtime_hook = half.contribs.borrow().server_sources.iter().any(|c| {
-        c.f("cover").is_some()
-            || c.f("connect").is_some()
-            || c.f("reconnect").is_some()
-            || c.f("remove").is_some()
-    });
-    let source_busy = window_source_has_runtime_hook && source_active(id);
-    // `opencode_plugin_runtime::contracts::CONTRACTS` is thread-local and `lifecycle::stop` calls
-    // `withdraw_owner(id, Kind::Window, None)`; keep `review` awake while another live window
-    // exists so sleeping it here cannot withdraw a sibling window's `review.changes` / `review.details`.
+    // if it owns `cover`, `connect`, `reconnect`, or `remove` (e.g. `ssh`), while its `app_half`
+    // has in-flight I/O (e.g. `wsl` install/retry settling error toasts), or while Settings is open
+    // with an active source. Otherwise row-only window halves sleep freely while `app_half` watches.
+    let (has_server_source, window_source_has_runtime_hook) = {
+        let sources = &half.contribs.borrow().server_sources;
+        (
+            !sources.is_empty(),
+            sources.iter().any(|c| {
+                c.f("cover").is_some()
+                    || c.f("connect").is_some()
+                    || c.f("reconnect").is_some()
+                    || c.f("remove").is_some()
+            }),
+        )
+    };
+    let source_busy = (window_source_has_runtime_hook && source_active(id))
+        || (has_server_source && (app_io_busy(id) || (app.settings_open() && source_active(id))));
+    // `opencode_plugin_runtime::contracts::CONTRACTS` is thread-local: if this window's VM is the
+    // active provider of any `Kind::Window` contract (e.g. `review.*`, `browser.chrome`), keep it
+    // awake while another live window exists so sleeping it cannot withdraw a sibling window's
+    // contract. Non-provider VMs sleep freely because `lifecycle::stop` withdraws only `vm`.
     let shared_window_contract_busy = app.any_other_live_window()
-        && id == "review"
-        && (crate::plugin_host::services::store::contract_generation("review.changes") > 0
-            || crate::plugin_host::services::store::contract_generation("review.details") > 0);
+        && half.adopted_vm.get().is_some_and(|vm| {
+            crate::plugin_host::services::store::owns_contract_from_vm(
+                id,
+                crate::plugin_host::plugin::Kind::Window,
+                vm,
+            )
+        });
     half.procs.is_busy()
         || half.sockets.is_busy()
         || half.watchers.is_busy()
