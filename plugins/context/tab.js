@@ -118,60 +118,104 @@ function hoverId(h) {
     return h && h.kind !== "idle" ? h.id : null;
 }
 
-function stepHover(h, ev, onExpire, delayMs) {
+// Pure transition for the explicit hover state machine (`idle | active | leaving`).
+// Returns `{ state, effects }`; callers execute timer and redraw effects.
+function stepHover(h, ev) {
     const cur = h || HOVER_IDLE;
     if (ev.type === "clear") {
-        if (cur.kind === "leaving") clearTimeout(cur.timer);
-        return { state: HOVER_IDLE, changed: cur.kind !== "idle" };
+        const effects = [];
+        if (cur.kind === "leaving" && cur.timer != null) effects.push({ kind: "cancel", timer: cur.timer });
+        if (cur.kind !== "idle") effects.push({ kind: "redraw" });
+        return { state: HOVER_IDLE, effects };
     }
-    if (ev.type === "cancelLeave") {
-        if (cur.kind === "leaving") {
-            clearTimeout(cur.timer);
-            return { state: { kind: "active", id: cur.id }, changed: false };
+    if (ev.type === "select") {
+        if (cur.kind !== "leaving") return { state: cur, effects: [] };
+        const effects = cur.timer != null ? [{ kind: "cancel", timer: cur.timer }] : [];
+        if (cur.id === ev.id) {
+            return { state: { kind: "active", id: cur.id }, effects };
         }
-        return { state: cur, changed: false };
+        effects.push({ kind: "redraw" });
+        return { state: HOVER_IDLE, effects };
     }
     if (ev.type === "enter") {
-        const prev = hoverId(cur);
-        if (cur.kind === "leaving") clearTimeout(cur.timer);
-        if (cur.kind === "active" && cur.id === ev.id) return { state: cur, changed: false };
-        return { state: { kind: "active", id: ev.id }, changed: prev !== ev.id };
+        if (cur.kind === "active" && cur.id === ev.id) return { state: cur, effects: [] };
+        const effects = [];
+        if (cur.kind === "leaving" && cur.timer != null) effects.push({ kind: "cancel", timer: cur.timer });
+        if (hoverId(cur) !== ev.id) effects.push({ kind: "redraw" });
+        return { state: { kind: "active", id: ev.id }, effects };
     }
     if (ev.type === "leave") {
         if (cur.kind === "active" && cur.id === ev.id) {
-            const leaving = ev.id;
-            const timer = setTimeout(() => onExpire(leaving), delayMs);
-            return { state: { kind: "leaving", id: leaving, timer }, changed: false };
+            return {
+                state: { kind: "leaving", id: ev.id, timer: null },
+                effects: [{ kind: "arm", id: ev.id }],
+            };
         }
-        return { state: cur, changed: false };
+        return { state: cur, effects: [] };
+    }
+    if (ev.type === "timerArmed") {
+        if (cur.kind === "leaving" && cur.id === ev.id && cur.timer == null) {
+            return { state: { kind: "leaving", id: cur.id, timer: ev.timer }, effects: [] };
+        }
+        return { state: cur, effects: ev.timer != null ? [{ kind: "cancel", timer: ev.timer }] : [] };
     }
     if (ev.type === "expire") {
         if (cur.kind === "leaving" && cur.id === ev.id) {
-            return { state: HOVER_IDLE, changed: true };
+            return { state: HOVER_IDLE, effects: [{ kind: "redraw" }] };
         }
-        return { state: cur, changed: false };
+        return { state: cur, effects: [] };
     }
-    return { state: cur, changed: false };
+    return { state: cur, effects: [] };
+}
+
+function runHoverEffects(holder, effects, onExpire, delayMs) {
+    let redraw = false;
+    for (let i = 0; i < effects.length; i++) {
+        const fx = effects[i];
+        if (fx.kind === "cancel") {
+            clearTimeout(fx.timer);
+        } else if (fx.kind === "arm") {
+            const leaving = fx.id;
+            const timer = setTimeout(() => onExpire(leaving), delayMs);
+            const armed = stepHover(holder.hover, { type: "timerArmed", id: leaving, timer });
+            holder.hover = armed.state;
+            for (let j = 0; j < armed.effects.length; j++) {
+                if (armed.effects[j].kind === "cancel") clearTimeout(armed.effects[j].timer);
+            }
+        } else if (fx.kind === "redraw") {
+            redraw = true;
+        }
+    }
+    return redraw;
+}
+
+function clearHover(holder) {
+    const res = stepHover(holder.hover, { type: "clear" });
+    holder.hover = res.state;
+    return runHoverEffects(holder, res.effects);
 }
 
 function setHover(env, catId, ev) {
     const event = ev && ev.entered ? { type: "enter", id: catId } : { type: "leave", id: catId };
-    const res = stepHover(
-        env.state.hover,
-        event,
+    const res = stepHover(env.state.hover, event);
+    env.state.hover = res.state;
+    const redraw = runHoverEffects(
+        env.state,
+        res.effects,
         (leaving) => {
             const exp = stepHover(env.state.hover, { type: "expire", id: leaving });
             env.state.hover = exp.state;
-            if (exp.changed) bump(env);
+            if (runHoverEffects(env.state, exp.effects)) bump(env);
         },
         HOVER_LEAVE_MS
     );
-    env.state.hover = res.state;
-    if (res.changed) bump(env);
+    if (redraw) bump(env);
 }
 
 function toggleSelect(env, catId) {
-    env.state.hover = stepHover(env.state.hover, { type: "cancelLeave" }).state;
+    const res = stepHover(env.state.hover, { type: "select", id: catId });
+    env.state.hover = res.state;
+    runHoverEffects(env.state, res.effects);
     env.state.selectedCat = env.state.selectedCat === catId ? null : catId;
     bump(env);
 }
@@ -198,9 +242,9 @@ function newState() {
         timeMode: "added", // "added" | "total" | "cache"
         showAllCats: Object.create(null),
         showAllRev: 0,
+        rawOpenSeq: 0,
         rawOpening: 0,
         rawModal: null,
-        rev: 0,
         export: { kind: "idle" },
         db: Object.create(null),
         cache: sprites.newCache(),
@@ -301,7 +345,6 @@ function getDerived(state, snap) {
 }
 
 function bump(env) {
-    env.state.rev += 1;
     env.refresh();
 }
 
@@ -364,7 +407,7 @@ function layoutTreemap(items, x0, y0, w0, h0) {
     return out;
 }
 
-const rawModal = rawModalMod.create({ CAT_ICON, SUB, rText, compact, bump, fmtNum, HOVER_IDLE, hoverId, stepHover });
+const rawModal = rawModalMod.create({ CAT_ICON, SUB, rText, compact, bump, fmtNum, HOVER_IDLE, hoverId, stepHover, runHoverEffects, clearHover });
 
 // ============================================================================
 // COMPACT PROPORTIONAL MAP
@@ -1138,7 +1181,8 @@ function panel(env, view, props) {
     const sid = props.sessionId || "";
     if (env.state.lastSid !== sid) {
         env.state.lastSid = sid;
-        env.state.hover = stepHover(env.state.hover, { type: "clear" }).state;
+        clearHover(env.state);
+        env.state.rawOpening = 0;
         env.state.selectedCat = null;
         env.state.lastLoaded = Object.create(null);
     }

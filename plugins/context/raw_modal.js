@@ -219,7 +219,7 @@ function applyLoadedPart(env, rm, part, res) {
 }
 
 function loadRawPart(env, rm, part, scrollIntoView) {
-    if (!rm || !part) return;
+    if (!rm || !part || env.state.rawModal !== rm) return;
     rm.selectedIdx = part.idx;
     rm.toolTab = "all";
     rm.toolScrollSec = "input";
@@ -230,6 +230,7 @@ function loadRawPart(env, rm, part, scrollIntoView) {
         rm.scrollToRow = undefined;
     }
 
+    const pSeq = (rm.partSeq = (rm.partSeq || 0) + 1);
     const cached = rm.partCache[part.idx];
     if (cached && !cached.hasImgs) {
         releaseRawPreviews(env, rm);
@@ -239,12 +240,11 @@ function loadRawPart(env, rm, part, scrollIntoView) {
         S.bump(env);
         return;
     }
-    const pSeq = (rm.partSeq = (rm.partSeq || 0) + 1);
     rm.partLoading = true;
     S.bump(env);
     task.spawn(async () => {
         const res = await analyze.fetchItemText(env, rm.sid, part, rm.data && rm.data.throughSeq);
-        if (!env.state.rawModal || env.state.rawModal.seq !== rm.seq || rm.partSeq !== pSeq) return;
+        if (env.state.rawModal !== rm || rm.partSeq !== pSeq) return;
         rm.partLoading = false;
         applyLoadedPart(env, rm, part, res);
         S.bump(env);
@@ -252,24 +252,30 @@ function loadRawPart(env, rm, part, scrollIntoView) {
 }
 
 function selectPartFromNav(env, rm, target) {
-    if (rm.filter !== "all" && rm.filter !== target.slot) rm.filter = "all";
+    if (env.state.rawModal !== rm) return;
+    if (rm.filter !== "all" && rm.filter !== target.slot) {
+        S.clearHover(rm);
+        rm.filter = "all";
+    }
     loadRawPart(env, rm, target, true);
 }
 
 function applyRawHover(env, rm, event) {
-    const res = S.stepHover(
-        rm.hover,
-        event,
+    if (env.state.rawModal !== rm) return;
+    const res = S.stepHover(rm.hover, event);
+    rm.hover = res.state;
+    const redraw = S.runHoverEffects(
+        rm,
+        res.effects,
         (leaving) => {
-            if (!env.state.rawModal || env.state.rawModal.seq !== rm.seq) return;
+            if (env.state.rawModal !== rm) return;
             const exp = S.stepHover(rm.hover, { type: "expire", id: leaving });
             rm.hover = exp.state;
-            if (exp.changed) S.bump(env);
+            if (S.runHoverEffects(rm, exp.effects)) S.bump(env);
         },
         RAW_HOVER_LEAVE_MS
     );
-    rm.hover = res.state;
-    if (res.changed) S.bump(env);
+    if (redraw) S.bump(env);
 }
 
 function hoverHandler(env, view, rm, idx) {
@@ -280,7 +286,9 @@ function hoverHandler(env, view, rm, idx) {
 
 function openRawModal(env, sid, targetItem) {
     if (!sid) return;
-    const seq = (env.state.rawOpening = (env.state.rawOpening || 0) + 1);
+    // Monotonic `rawOpenSeq` never resets to 0 so `rm.seq` memo keys stay unique across close+reopen.
+    const seq = (env.state.rawOpenSeq = (env.state.rawOpenSeq || 0) + 1);
+    env.state.rawOpening = seq;
     S.bump(env);
     task.spawn(async () => {
         const idxRes = await analyze.fetchRawIndex(env, sid);
@@ -295,7 +303,10 @@ function openRawModal(env, sid, targetItem) {
         const picked = items.length > 0 ? (targetItem ? findMatchingRawPart(items, targetItem) : items[0]) : null;
         const partRes = picked ? await analyze.fetchItemText(env, sid, picked, idxRes.throughSeq) : null;
         if (env.state.rawOpening !== seq) return;
-        if (env.state.rawModal) releaseRawPreviews(env, env.state.rawModal);
+        if (env.state.rawModal) {
+            S.clearHover(env.state.rawModal);
+            releaseRawPreviews(env, env.state.rawModal);
+        }
 
         const rm = {
             seq,
@@ -330,9 +341,10 @@ function openRawModal(env, sid, targetItem) {
 
 function closeRawModal(env) {
     if (env.state.rawModal) {
-        env.state.rawModal.hover = S.stepHover(env.state.rawModal.hover, { type: "clear" }).state;
+        S.clearHover(env.state.rawModal);
         releaseRawPreviews(env, env.state.rawModal);
         env.state.rawModal = null;
+        S.bump(env);
     }
 }
 
@@ -530,11 +542,9 @@ function buildOrderTape(env, view, pal, rm, allItems, totalTok, hovIdx) {
     return ui.col({ w: "full", gap: 6, shrink: false }, [tapeBar, readout]);
 }
 
+// Linear in PsychoScript even on non-ASCII / truncated `\u2026` strings (`charCodeAt(i)` is O(N^2)).
 function countLines(s) {
-    if (!s) return 1;
-    let n = 1;
-    for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n += 1;
-    return n + Math.floor(s.length / 72);
+    return s ? s.split("\n").length + Math.floor(s.length / 72) : 1;
 }
 
 function buildToolInfo(inp, out, err, inTok, outTok, errTok) {
@@ -639,21 +649,24 @@ function rawDialog(env, view) {
                     ]
                 );
             };
-            return ui.virtualList({
-                key: `rr-vlist-${rm.filter}`,
-                w: 276,
-                shrink: false,
-                h: "full",
-                pr: 4,
-                gap: 1,
-                count: railEntries.length,
-                estimatedRowHeight: 32,
-                version: `${rm.seq}:${rm.filter}:${railEntries.length}:${pal.key}`,
-                rowVersions: rc.rowVersions,
-                rowKey: (ri) => (railEntries[ri] ? railEntries[ri].key : String(ri)),
-                renderRow: renderRailRow,
-                scrollToIndex: rm.scrollToRow,
-            });
+            // Wrap `ui.virtualList` so `view.Memo`'s root `.key(...)` does not overwrite `rr-vlist-*`
+            // (preserving per-filter `scrollToIndex` tracking in `rune-psychoscript`).
+            return ui.col({ w: 276, h: "full", minH: 0, shrink: false }, [
+                ui.virtualList({
+                    key: `rr-vlist-${rm.filter}`,
+                    w: "full",
+                    h: "full",
+                    pr: 4,
+                    gap: 1,
+                    count: railEntries.length,
+                    estimatedRowHeight: 32,
+                    version: `${rm.seq}:${rm.filter}:${railEntries.length}:${pal.key}`,
+                    rowVersions: rc.rowVersions,
+                    rowKey: (ri) => (railEntries[ri] ? railEntries[ri].key : String(ri)),
+                    renderRow: renderRailRow,
+                    scrollToIndex: rm.scrollToRow,
+                }),
+            ]);
         }
     );
 
@@ -712,6 +725,7 @@ function rawDialog(env, view) {
             }
             const scrollHandler = tMode === "all"
                 ? view.Handler((ev) => {
+                    if (env.state.rawModal !== rm) return;
                     const fy = ev && typeof ev.fy === "number" ? ev.fy : 0;
                     const sec = toolView.err && fy >= Math.max(0.05, toolView.errFrac - 0.04)
                         ? "error"
@@ -738,7 +752,7 @@ function rawDialog(env, view) {
                 const fg = danger ? (active || scrollHere ? "status-danger" : "text-faint") : (active || scrollHere ? "text-chrome" : "text-faint");
                 return pillBtn(
                     view,
-                    { key, label, h: 22, px: 6, gap: 5, radius: 4, active, transition: 0, onPress: () => { rm.toolTab = id === "all" || active ? "all" : id; S.bump(env); } },
+                    { key, label, h: 22, px: 6, gap: 5, radius: 4, active, transition: 0, onPress: () => { if (env.state.rawModal !== rm) return; rm.toolTab = id === "all" || active ? "all" : id; S.bump(env); } },
                     S.compact([
                         ui.text(label, { size: 11, weight: active || scrollHere ? "medium" : "regular", color: fg, noWrap: true }),
                         tok > 0 && ui.text(analyze.fmtTok(tok), { size: 10.5, tabular: true, color: "text-faint", opacity: active || scrollHere ? 0.9 : 0.6, noWrap: true }),
@@ -801,7 +815,7 @@ function rawDialog(env, view) {
                                     gap: 5,
                                     disabled: !(ps && ps.status === "ready" && copyText),
                                     onPress: () => {
-                                        if (!copyText) return;
+                                        if (env.state.rawModal !== rm || !copyText) return;
                                         env.System.CopyText(copyText);
                                         env.Toast.Info(toolView && tMode !== "all" ? `Copied ${tMode}` : "Copied part", sel.title);
                                     },
@@ -834,6 +848,8 @@ function rawDialog(env, view) {
                     px: 8,
                     active,
                     onPress: () => {
+                        if (env.state.rawModal !== rm) return;
+                        S.clearHover(rm);
                         rm.filter = id;
                         rm.scrollToRow = keepSelection ? (getRailCache(rm, allItems, id).partToRow[rm.selectedIdx] ?? (id === "all" ? undefined : 0)) : 0;
                         S.bump(env);
