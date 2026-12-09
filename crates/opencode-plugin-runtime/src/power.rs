@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use rune::{KeepAwakeError, KeepAwakeGuard};
 use rune_psychoscript::JsResult;
@@ -67,8 +68,13 @@ impl Blocker {
 
 thread_local! {
     static BLOCKER: RefCell<Blocker> = const { RefCell::new(Blocker::Released) };
-    static GUARD: RefCell<Option<KeepAwakeGuard>> = const { RefCell::new(None) };
 }
+
+/// Held in a non-dropping `static` rather than TLS so Windows `ExitProcess` never runs
+/// `KeepAwakeGuard::drop` against a torn-down idle-inhibit worker thread on panic/error exit.
+/// Normal [`release`] still drops the inner guard when the last lease ends, and the OS releases
+/// any remaining hold automatically when the process exits.
+static GUARD: Mutex<Option<KeepAwakeGuard>> = Mutex::new(None);
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -95,10 +101,13 @@ fn dispatch(event: Event) {
                     None
                 }
             };
-            drop(GUARD.with_borrow_mut(|slot| std::mem::replace(slot, guard)));
+            let prev =
+                std::mem::replace(&mut *GUARD.lock().unwrap_or_else(PoisonError::into_inner), guard);
+            drop(prev);
         }
         Some(Effect::Let) => {
-            drop(GUARD.with_borrow_mut(Option::take));
+            let prev = GUARD.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(prev);
         }
         None => {}
     }
