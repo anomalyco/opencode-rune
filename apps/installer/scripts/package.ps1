@@ -95,6 +95,9 @@ if ($Payload) {
     $wantNoPgo = $NoPgo -or $env:OPENCODE_NO_PGO -eq '1' -or $env:OPENCODE_RUNE_PGO_USE -eq '0' -or $env:GITHUB_HEAD_REF -match 'no-profile'
     $wantOneFile = $env:OPENCODE_RUNE_ONE_FILE -eq '1' -or $env:GITHUB_HEAD_REF -match 'one-file'
 
+    if ($Profile -ne 'release' -and ($PgoTrain -or $NoPgo -or $PgoProfile -or $PgoStamp)) {
+        throw "PGO switches (-PgoTrain, -NoPgo, -PgoProfile, -PgoStamp) require -Profile release (got -Profile $Profile)."
+    }
     if ($isTrain -and $wantNoPgo) {
         throw 'Cannot combine PGO training (-PgoTrain / OPENCODE_RUNE_PGO_GENERATE=1) with PGO-off (-NoPgo / OPENCODE_NO_PGO=1 / OPENCODE_RUNE_PGO_USE=0).'
     }

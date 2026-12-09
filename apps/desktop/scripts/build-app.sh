@@ -94,6 +94,13 @@ esac
 
 PGO_PROFILE=${OPENCODE_RUNE_PGO_PROFILE:-}
 PGO_STAMP=${OPENCODE_RUNE_PGO_STAMP:-}
+if [ -n "$PGO_STAMP" ]; then
+  case "$PGO_STAMP" in
+    /*) ;;
+    *) PGO_STAMP="$ROOT/$PGO_STAMP" ;;
+  esac
+  [ -f "$PGO_STAMP" ] || { echo "PGO stamp not found: $PGO_STAMP" >&2; exit 1; }
+fi
 
 if [ "$TRAIN" = 1 ] && [ "$PGO_USE" != 1 ]; then
   echo "Cannot combine PGO training (OPENCODE_RUNE_PGO_TRAIN=1) with PGO-off ($off_reason)" >&2
@@ -220,9 +227,9 @@ if [ "${OPENCODE_RUNE_SKIP_CARGO_BUILD:-0}" != "1" ]; then
       stamp_rune="?"
       total_fns="?"
       if [ -f "$stamp_path" ]; then
-        stamp_commit=$(sed -n 's/^commit //p' "$stamp_path" | head -n 1 | cut -c1-12)
-        stamp_rune=$(sed -n 's/^rune //p' "$stamp_path" | head -n 1 | cut -c1-8)
-        total_fns=$(sed -n 's/^Total functions: *//p' "$stamp_path" | head -n 1)
+        stamp_commit=$(sed -n 's/^commit //p' "$stamp_path" | head -n 1 | cut -c1-12 || true)
+        stamp_rune=$(sed -n 's/^rune //p' "$stamp_path" | head -n 1 | cut -c1-8 || true)
+        total_fns=$(sed -n 's/^Total functions: *//p' "$stamp_path" | head -n 1 || true)
       fi
       profdata_tool=${LLVM_PROFDATA:-$(rustc --print sysroot)/lib/rustlib/$host_triple/bin/llvm-profdata}
       fn_src="stamp"
@@ -392,8 +399,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHumanReadableCopyright</key><string>Copyright © $(date +%Y) OpenCode</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSDesktopFolderUsageDescription</key><string>OpenCode (Rune) uses files on your Desktop for projects you open and commands you run there.</string>
-  <key>NSDocumentsFolderUsageDescription</key><string>OpenCode (Rune) uses files on your Documents folder for projects you open and commands you run there.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>OpenCode (Rune) uses files on your Downloads folder for projects you open and commands you run there.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>OpenCode (Rune) uses files in your Documents folder for projects you open and commands you run there.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>OpenCode (Rune) uses files in your Downloads folder for projects you open and commands you run there.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>OpenCode (Rune) uses files on network volumes for projects you open and commands you run there.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>OpenCode (Rune) uses files on removable volumes for projects you open and commands you run there.</string>
 </dict></plist>

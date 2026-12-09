@@ -225,7 +225,8 @@ Get-Content "$work\coverage.json"
    $rows | Export-Csv "$work\offline-first-frame.csv" -NoTypeInformation
    $rows | Format-Table
    ```
-3. **Held-out representative fixture frame timing:** replay fixed interactive scripts (not reused as training input, e.g. streaming+scroll via `--fixture apps/desktop/assets/fixture.json --scene demo --window-script apps/desktop/scripts/send.json` and scrolled sessions via `apps/desktop/scripts/scroll.json`) against the same packaged loader (`opencode-desktop.exe` + `opencode-desktop.dll`), holding window size, display, and power plan constant. Normalize host UI thread CPU by actual presented frames and record per-frame p50/p95 elapsed work separately from sidecar CPU (Office/CEF).
+3. **Held-out representative fixture frame timing:** replay fixed interactive scripts excluded from the training driver (for example, `--fixture apps/desktop/assets/fixture.json --scene demo --window-script apps/desktop/scripts/send.json` and `apps/desktop/scripts/scroll.json` are held-out only when not run by your training command; note `pgo-train-macos.sh` already runs both in headless macOS training, so macOS evaluations should use separate held-out scripts) against the same packaged loader (`opencode-desktop.exe` + `opencode-desktop.dll`), holding window size, display, and power plan constant. Normalize host UI thread CPU by actual presented frames and record per-frame p50/p95 elapsed work separately from sidecar CPU (Office/CEF).
+4. **Path resolution:** PowerShell script parameters (`-PgoProfile`, `-PgoStamp`, `-OutProfile`, `-CoverageReport`, `-RawDir`) resolve relative paths against the current working directory, whereas `build-app.sh` resolves relative `OPENCODE_RUNE_PGO_PROFILE` / `OPENCODE_RUNE_PGO_STAMP` against the repository root. Pass absolute paths when invoking from outside the repo root.
 
 ### 4. macOS `release-thin` thin-vs-thin A/B
 

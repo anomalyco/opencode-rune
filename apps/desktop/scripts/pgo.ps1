@@ -76,7 +76,10 @@ $sealedRoot = Join-Path $runRoot 'sealed'
 $stageDir = Join-Path $runRoot 'stage'
 
 Remove-Item -Recurse -Force $runRoot -ErrorAction SilentlyContinue
-if ($RawDir) { Remove-Item -Recurse -Force $raw -ErrorAction SilentlyContinue }
+if ($RawDir -and (Test-Path -LiteralPath $raw -PathType Container)) {
+    # Never delete unrelated files in a caller-supplied -RawDir; clear only stale .profraw files.
+    Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+}
 New-Item -ItemType Directory -Force $raw, $sealedRoot | Out-Null
 foreach ($sub in 'home', 'tmp', 'xdg/config/opencode', 'xdg/state', 'xdg/data', 'xdg/cache') {
     New-Item -ItemType Directory -Force (Join-Path $sealedRoot $sub) | Out-Null
@@ -248,7 +251,9 @@ $lines = @(
 if (-not $KeepStage) {
     Remove-Item -Recurse -Force $stageDir, $sealedRoot -ErrorAction SilentlyContinue
     if (-not $RawDir) { Remove-Item -Recurse -Force $raw -ErrorAction SilentlyContinue }
-    if (-not $CoverageReport) { Remove-Item -Recurse -Force $runRoot -ErrorAction SilentlyContinue }
+    if ((Test-Path -LiteralPath $runRoot -PathType Container) -and @(Get-ChildItem -LiteralPath $runRoot -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+        Remove-Item -Force $runRoot -ErrorAction SilentlyContinue
+    }
 }
 
 $coverageSummary = if ($coverage -and $coverage.new_build_functions -gt 0) {

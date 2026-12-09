@@ -69,8 +69,8 @@ if ($explicitInstrument -and $wantOff) {
 if ($profileOverride -and $wantOff) {
     throw 'Cannot combine a candidate profile override (-PgoProfile / OPENCODE_RUNE_PGO_PROFILE) with PGO-off (-NoPgo / OPENCODE_NO_PGO=1 / OPENCODE_RUNE_PGO_USE=0).'
 }
-if ($profileOverride -and $explicitInstrument) {
-    throw 'Cannot combine a candidate profile override (-PgoProfile / OPENCODE_RUNE_PGO_PROFILE) with PGO instrumentation (-Instrument / OPENCODE_RUNE_PGO_GENERATE=1).'
+if ($profileOverride -and ($explicitInstrument -or $branchInstrument)) {
+    throw 'Cannot combine a candidate profile override (-PgoProfile / OPENCODE_RUNE_PGO_PROFILE) with PGO instrumentation (-Instrument / OPENCODE_RUNE_PGO_GENERATE=1 / pgo-train/ branch).'
 }
 
 if ($profileOverride) {
