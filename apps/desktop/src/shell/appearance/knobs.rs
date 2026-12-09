@@ -93,7 +93,8 @@ fn note_cli_override(s: &mut App, group: &Group, knob: &Knob) {
     if !persists_knob(group, knob) {
         return;
     }
-    let val = stored_value(rune::Tracked::untracked(&s.diag.knobs), knob);
+    let knobs = rune::Tracked::untracked(&s.diag.knobs);
+    let val = stored_value(knobs, knob);
     let cli = &mut s.kernel.slots.get_mut(&SAVED_KNOBS).cli;
     if let Some(entry) = cli.iter_mut().find(|(g, k, _)| *g == group.name && *k == knob.name) {
         entry.2 = val;
