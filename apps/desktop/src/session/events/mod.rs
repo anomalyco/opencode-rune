@@ -358,7 +358,8 @@ impl App {
             }
         }
         // A user's message can reach the transcript before the separate inbox delivery.
-        // Once the echo landed, the steer is that row, not another copy below Working.
+        // Once the echo landed, the steer is that row, not another copy below Working; mark
+        // `steer_delivery` so `react_live` animates `PendingFooter`'s exit fade.
         if done.transcript && matches!(ty, "session.user.message" | "session.prompted")
             && let Some(id) = data["messageID"].as_str()
             && self.inboxes.get(&sid).is_some_and(|i| i.steering().any(|item| item.id == id))
@@ -367,6 +368,7 @@ impl App {
             if !item.files.is_empty() { opencode_kit::model::set_user_files(id, item.files); }
             self.prune_empty_inbox(&sid);
             done.inbox = true;
+            done.steer_delivery = true;
         }
         if !sid.is_empty()
             && (done.transcript || !self.transcripts.contains_key(&sid))
@@ -560,7 +562,9 @@ impl App {
         crate::sounds::event(self, e, &sid);
         crate::speech::event(self, ty, data, &sid);
         if ty.starts_with("session.inbox.") && !sid.is_empty() {
-            changed |= done.inbox | self.inbox_landed(ty, data, &sid);
+            let landed = self.inbox_landed(ty, data, &sid);
+            if landed { self.tail_moves(&sid); }
+            changed |= done.inbox | landed;
             crate::background::admitted(self, ty, data, &sid);
         }
         if ty.starts_with("shell.") {

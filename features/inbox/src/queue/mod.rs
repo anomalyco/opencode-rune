@@ -528,6 +528,17 @@ pub fn apply_inbox(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value,
     } else {
         false
     };
+    if ty != "session.inbox.enqueued" {
+        let id = data["inboxID"].as_str().unwrap_or("");
+        let relevant = host.inboxes().get(sid).is_some_and(|inbox| {
+            inbox.items.iter().any(|i| i.id == id)
+                || inbox.waiting_notices().any(|n| n.id == id)
+                || inbox.compaction.as_deref() == Some(id)
+        });
+        if !relevant {
+            return accepted;
+        }
+    }
     let change = host.inboxes_mut().entry(sid.to_owned()).or_default().apply(ty, data);
     finish_inbox(host, sid, change) || accepted
 }
