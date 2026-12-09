@@ -56,30 +56,6 @@ impl PreferenceKey {
     }
 }
 
-/// Reference to where a preference persists in `opencode.global.dat` (`stored.rs`).
-///
-/// Metadata only: `Settings::{to_json, from_json}` and `stored.rs` remain the handwritten codecs
-/// preserving unknown JSON fields, namespace splits, `Option<bool>` presence, and migrations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StorageRef {
-    /// Shared with official Desktop in `settings.v3` (`section` is `""` for top-level keys).
-    SharedV3 { flat: &'static str, section: &'static str, key: &'static str },
-    /// Rune-specific entry in `rune.settings` (dot path when nested, e.g. `"terminal.optionAsMeta"`).
-    Rune { flat: &'static str },
-    /// Official Desktop's separate `language` store record (`{ "locale": ... }`).
-    Language,
-}
-
-impl StorageRef {
-    pub const fn shared(flat: &'static str, section: &'static str, key: &'static str) -> Self {
-        Self::SharedV3 { flat, section, key }
-    }
-
-    pub const fn rune(flat: &'static str) -> Self {
-        Self::Rune { flat }
-    }
-}
-
 /// Description rendered beneath a preference row's title.
 #[derive(Clone, Copy)]
 pub enum RowDescription {
@@ -130,23 +106,6 @@ pub struct SwitchControl {
     pub label_static: bool,
 }
 
-impl SwitchControl {
-    /// Sets the switch preference to `on`, routing plain updates through [`crate::change_settings`].
-    pub fn apply(&self, host: &mut dyn SettingsHost, on: bool, tx: &mut Tx) {
-        match self.set {
-            SwitchWrite::Setting(write) => crate::change_settings(host, |x| write(x, on)),
-            SwitchWrite::Host(write) => write(host, on),
-            SwitchWrite::HostTx(write) => write(host, on, tx),
-        }
-    }
-
-    /// Toggles the switch preference from its current effective value.
-    pub fn toggle(&self, host: &mut dyn SettingsHost, tx: &mut Tx) {
-        let next = !(self.get)(host.settings());
-        self.apply(host, next, tx);
-    }
-}
-
 /// Reads a choice preference's active option ID without allocating.
 #[derive(Clone, Copy)]
 pub enum ChoiceCurrent {
@@ -194,10 +153,6 @@ impl ChoiceControl {
         }
     }
 
-    /// Applies option `id`, routing plain updates through [`crate::change_settings`].
-    pub fn apply(&self, host: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
-        self.set.apply(host, id, tx);
-    }
 }
 
 /// Typed UI control attached to a [`PreferenceRow`].
@@ -217,7 +172,6 @@ pub struct PreferenceRow {
     pub description: RowDescription,
     pub visible: fn(&Settings, &dyn SettingsHost) -> bool,
     pub search: Option<PreferenceSearch>,
-    pub storage: Option<StorageRef>,
     pub control: PreferenceControl,
 }
 
@@ -244,7 +198,6 @@ impl PreferenceRow {
             description,
             visible: always_visible,
             search: Some(PreferenceSearch { description: SearchDescription::SameAsRow, keywords: "" }),
-            storage: None,
             control,
         }
     }
@@ -346,11 +299,6 @@ impl PreferenceRow {
         self
     }
 
-    pub const fn storage(mut self, storage: StorageRef) -> Self {
-        self.storage = Some(storage);
-        self
-    }
-
     pub const fn omit_search_description(mut self) -> Self {
         if let Some(mut search) = self.search {
             search.description = SearchDescription::Omit;
@@ -437,11 +385,6 @@ pub const GROUPS: &[&[PreferenceRow]] = &[
 /// Iterates every static [`PreferenceRow`] descriptor without allocating.
 pub fn all() -> impl Iterator<Item = &'static PreferenceRow> {
     GROUPS.iter().flat_map(|group| group.iter())
-}
-
-/// Looks up a static [`PreferenceRow`] by its stable target ID (e.g. `"settings-tab-groups"`).
-pub fn by_target(target: &str) -> Option<&'static PreferenceRow> {
-    all().find(|row| row.key.target == target)
 }
 
 fn toggle_setting(get: fn(&Settings) -> bool, write: fn(&mut Settings, bool), host: &mut dyn SettingsHost) {

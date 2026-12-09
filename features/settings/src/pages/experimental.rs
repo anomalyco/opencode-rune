@@ -8,7 +8,7 @@ use rune::{El, Tx, col};
 
 use super::{header, page};
 use crate::host::SettingsHost;
-use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, StorageRef, map_options};
+use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, map_options};
 use crate::{Choice as _, Organize, Settings, change_settings, list};
 
 fn legacy_sidebar(st: &Settings, _: &dyn SettingsHost) -> bool {
@@ -60,8 +60,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         set_new_navigation,
     )
     .keywords("new navigation sidebar tabs sessions experiment")
-    .visible(new_navigation_available)
-    .storage(StorageRef::shared("newNavigation", "", "navigation")),
+    .visible(new_navigation_available),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-tab-groups", "tab-groups-switch"),
@@ -71,8 +70,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.tab_groups = Some(on),
     )
     .keywords("tab groups server project colors drag organize search sessions")
-    .visible(legacy_sidebar)
-    .storage(StorageRef::shared("tabGroups", "general", "tabGroups")),
+    .visible(legacy_sidebar),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-sidebar-sections", "sidebar-sections-switch"),
@@ -82,8 +80,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.sidebar_sections = Some(on),
     )
     .keywords("sections select multiple batch group headers collapse side tabs")
-    .visible(legacy_sidebar)
-    .storage(StorageRef::rune("sidebarSections")),
+    .visible(legacy_sidebar),
     PreferenceRow::select(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-sidebar-organize", "settings-sidebar-organize-select"),
@@ -94,8 +91,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         ChoiceWrite::Host(pick_organize),
     )
     .keywords("vertical side tabs projects recents organize sidebar")
-    .visible(legacy_sidebar)
-    .storage(StorageRef::shared("sidebarOrganize", "general", "sidebarOrganize")),
+    .visible(legacy_sidebar),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-question-composer", "question-composer-switch"),
@@ -105,8 +101,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.question_composer = Some(on),
     )
     .keywords("question answers composer dock redesign")
-    .visible(question_composer_visible)
-    .storage(StorageRef::shared("questionComposer", "general", "questionComposer")),
+    .visible(question_composer_visible),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-new-code-mode-timeline", "new-code-mode-timeline-switch"),
@@ -115,8 +110,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         Settings::new_code_mode_timeline,
         |x, on| x.new_code_mode_timeline = Some(on),
     )
-    .keywords("new code mode timeline flatten execute scripts tools")
-    .storage(StorageRef::rune("newCodeModeTimeline")),
+    .keywords("new code mode timeline flatten execute scripts tools"),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-timeline-tiles", "timeline-tiles-switch"),
@@ -125,8 +119,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         Settings::timeline_tiles,
         |x, on| x.timeline_tiles = Some(on),
     )
-    .keywords("timeline icon tiles squircle pip subagent script shell notice")
-    .storage(StorageRef::rune("timelineTiles")),
+    .keywords("timeline icon tiles squircle pip subagent script shell notice"),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-readability", "readability-switch"),
@@ -135,8 +128,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         Settings::readability,
         |x, on| x.readability = Some(on),
     )
-    .keywords("readability contrast line width measure typography halation font")
-    .storage(StorageRef::rune("readability")),
+    .keywords("readability contrast line width measure typography halation font"),
     PreferenceRow::switch(
         PreferencePage::Experimental,
         PreferenceKey::new("settings-snooze-tabs", "snooze-tabs-switch"),
@@ -145,8 +137,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         Settings::snooze_tabs,
         |x, on| x.snooze_tabs = Some(on),
     )
-    .keywords("snooze later remind hide tabs away come back timer")
-    .storage(StorageRef::rune("snoozeTabs")),
+    .keywords("snooze later remind hide tabs away come back timer"),
     #[cfg(target_os = "macos")]
     PreferenceRow::switch(
         PreferencePage::Experimental,
@@ -156,8 +147,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         Settings::styled_menus,
         |x, on| x.styled_menus = Some(on),
     )
-    .keywords("styled menus drawn popover native nsmenu context menu")
-    .storage(StorageRef::rune("styledMenus")),
+    .keywords("styled menus drawn popover native nsmenu context menu"),
 ];
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {

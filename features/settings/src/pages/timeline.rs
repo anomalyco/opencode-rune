@@ -12,7 +12,7 @@ use opencode_runtime::detail::{Activity, Category, Detail, PRESETS, Placement, p
 use opencode_ui::palette::{Elevate as _, Pal};
 
 use crate::host::SettingsHost;
-use crate::preferences::{self, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, StorageRef};
+use crate::preferences::{self, PreferenceKey, PreferencePage, PreferenceRow, RowDescription};
 use crate::{BackgroundActivity, Choice as _, TimelineWidth, change_settings, list, neutral_lift, switch};
 
 const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
@@ -64,8 +64,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |x, id| x.timeline_width = TimelineWidth::parse(Some(id)),
     )
     .section(TIMELINE)
-    .keywords("column line length measure narrow focused comfortable wide readability")
-    .storage(StorageRef::shared("timelineWidth", "general", "timelineWidth")),
+    .keywords("column line length measure narrow focused comfortable wide readability"),
     PreferenceRow::choice::<BackgroundActivity>(
         PreferencePage::General,
         PreferenceKey::new("settings-background-activity", "settings-background-activity-select"),
@@ -75,8 +74,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |x, id| x.background_activity = BackgroundActivity::parse(Some(id)),
     )
     .section(TIMELINE)
-    .keywords("capsule panel subagent shell background activity position alignment hidden left center right")
-    .storage(StorageRef::shared("backgroundActivity", "general", "backgroundActivity")),
+    .keywords("capsule panel subagent shell background activity position alignment hidden left center right"),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-fold-user-messages", "fold-user-switch"),
@@ -87,8 +85,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
     )
     .section(TIMELINE)
     .keywords("fold collapse long messages prompts read more")
-    .label_static()
-    .storage(StorageRef::shared("foldUserMessages", "general", "foldUserMessages")),
+    .label_static(),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-show-turn-diffs", "turn-diffs-switch"),
@@ -97,8 +94,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |s| s.turn_diffs,
         |x, on| x.turn_diffs = on,
     )
-    .section(TIMELINE)
-    .storage(StorageRef::shared("showTurnDiffs", "general", "showTurnDiffs")),
+    .section(TIMELINE),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-wrap-code-blocks", "wrap-code-blocks-switch"),
@@ -109,8 +105,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
     )
     .section(TIMELINE)
     .keywords("code wrap lines horizontal scroll")
-    .label_static()
-    .storage(StorageRef::shared("wrapCodeBlocks", "general", "wrapCodeBlocks")),
+    .label_static(),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-scroll-to-bottom-on-submit", "scroll-to-bottom-on-submit-switch"),
@@ -121,8 +116,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
     )
     .section(TIMELINE)
     .keywords("scroll bottom jump submit send stay in place")
-    .label_static()
-    .storage(StorageRef::rune("scrollToBottomOnSubmit")),
+    .label_static(),
     // A reveal needs this machine's file manager: the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
     PreferenceRow::choice::<crate::FileLinks>(
@@ -134,8 +128,7 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
         |x, id| x.file_links = crate::FileLinks::parse(Some(id)),
     )
     .section(TIMELINE)
-    .keywords("file link click open reveal finder explorer folder side panel viewer")
-    .storage(StorageRef::rune("fileLinks")),
+    .keywords("file link click open reveal finder explorer folder side panel viewer"),
 ];
 
 fn drag_scale(s: &mut dyn SettingsHost, g: &Drag, tx: &mut Tx) {

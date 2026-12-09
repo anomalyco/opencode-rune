@@ -15,11 +15,10 @@ use crate::mode_card::{GAP, Sketch, card};
 use crate::new_navigation::{
     AutoArchive, GroupBy, NavMode, RowAction, RowDetails, ShowCount, TabPosition, toggle_row_action,
 };
-use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, StorageRef, map_options};
+use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, map_options};
 use crate::{Settings, change_settings, setting, setting_at};
 
 const NAV_SECTION: opencode_i18n::Key = key!("navigation.page.title");
-const NAV_STORAGE: StorageRef = StorageRef::shared("newNavigation", "", "navigation");
 
 fn nav_tabs(st: &Settings, _: &dyn SettingsHost) -> bool {
     st.new_navigation_enabled() && st.new_navigation.mode == NavMode::Tabs
@@ -78,8 +77,7 @@ const TAB_POSITION: PreferenceRow = PreferenceRow::select(
 )
 .section(NAV_SECTION)
 .keywords("top side tabs position")
-.visible(nav_tabs)
-.storage(NAV_STORAGE);
+.visible(nav_tabs);
 
 const GROUP_BY: PreferenceRow = PreferenceRow::select(
     PreferencePage::General,
@@ -92,8 +90,7 @@ const GROUP_BY: PreferenceRow = PreferenceRow::select(
 )
 .section(NAV_SECTION)
 .keywords("group status project server")
-.visible(nav_sessions)
-.storage(NAV_STORAGE);
+.visible(nav_sessions);
 
 const SHOW: PreferenceRow = PreferenceRow::select(
     PreferencePage::General,
@@ -106,8 +103,7 @@ const SHOW: PreferenceRow = PreferenceRow::select(
 )
 .section(NAV_SECTION)
 .keywords("show count sessions week all")
-.visible(nav_sessions)
-.storage(NAV_STORAGE);
+.visible(nav_sessions);
 
 const SUBAGENTS: PreferenceRow = PreferenceRow::switch(
     PreferencePage::General,
@@ -119,8 +115,7 @@ const SUBAGENTS: PreferenceRow = PreferenceRow::switch(
 )
 .section(NAV_SECTION)
 .keywords("subagents children nested")
-.visible(nav_sessions)
-.storage(NAV_STORAGE);
+.visible(nav_sessions);
 
 const ARCHIVED: PreferenceRow = PreferenceRow::switch(
     PreferencePage::General,
@@ -132,8 +127,7 @@ const ARCHIVED: PreferenceRow = PreferenceRow::switch(
 )
 .section(NAV_SECTION)
 .keywords("archived hidden sessions")
-.visible(nav_sessions)
-.storage(NAV_STORAGE);
+.visible(nav_sessions);
 
 const RUNNING_AT_BOTTOM: PreferenceRow = PreferenceRow::switch(
     PreferencePage::General,
@@ -145,8 +139,7 @@ const RUNNING_AT_BOTTOM: PreferenceRow = PreferenceRow::switch(
 )
 .section(NAV_SECTION)
 .keywords("running working bottom shelf")
-.visible(nav_sessions)
-.storage(NAV_STORAGE);
+.visible(nav_sessions);
 
 const AUTO_ARCHIVE: PreferenceRow = PreferenceRow::select(
     PreferencePage::General,
@@ -159,8 +152,7 @@ const AUTO_ARCHIVE: PreferenceRow = PreferenceRow::select(
 )
 .section(NAV_SECTION)
 .keywords("auto archive days inactive")
-.visible(nav_sessions)
-.storage(NAV_STORAGE);
+.visible(nav_sessions);
 
 const SESSIONS_TAIL: &[PreferenceRow] = &[SUBAGENTS, ARCHIVED, RUNNING_AT_BOTTOM, AUTO_ARCHIVE];
 

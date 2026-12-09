@@ -9,15 +9,13 @@ use rune::{El, col};
 
 use super::{header, page_with};
 use crate::host::SettingsHost;
-use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, StorageRef};
+use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription};
 use crate::prefs;
 use crate::types::NotifyKind;
 use crate::{change_settings, list};
 
 const NOTIFICATIONS: opencode_i18n::Key = key!("settings.general.section.notifications");
 const SOUNDS: opencode_i18n::Key = key!("settings.general.section.sounds");
-const NOTIFY_STORAGE: StorageRef = StorageRef::shared("notifications", "", "notifications");
-const SOUNDS_STORAGE: StorageRef = StorageRef::shared("sounds", "", "sounds");
 
 fn preview_sound(s: &mut dyn SettingsHost, id: &str) {
     if id != "none" {
@@ -55,8 +53,7 @@ pub(crate) const NOTIFY_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.notify.set(NotifyKind::Agent, on),
     )
     .section(NOTIFICATIONS)
-    .keywords("desktop notifications agent")
-    .storage(NOTIFY_STORAGE),
+    .keywords("desktop notifications agent"),
     PreferenceRow::switch(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-notifications-permissions", "notify-permissions"),
@@ -66,8 +63,7 @@ pub(crate) const NOTIFY_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.notify.set(NotifyKind::Permission, on),
     )
     .section(NOTIFICATIONS)
-    .keywords("desktop notifications permissions")
-    .storage(NOTIFY_STORAGE),
+    .keywords("desktop notifications permissions"),
     PreferenceRow::switch(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-notifications-questions", "notify-questions"),
@@ -77,8 +73,7 @@ pub(crate) const NOTIFY_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.notify.set(NotifyKind::Question, on),
     )
     .section(NOTIFICATIONS)
-    .keywords("desktop notifications questions mcp elicitation input")
-    .storage(NOTIFY_STORAGE),
+    .keywords("desktop notifications questions mcp elicitation input"),
     PreferenceRow::switch(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-notifications-errors", "notify-errors"),
@@ -88,8 +83,7 @@ pub(crate) const NOTIFY_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.notify.set(NotifyKind::Error, on),
     )
     .section(NOTIFICATIONS)
-    .keywords("desktop notifications errors")
-    .storage(NOTIFY_STORAGE),
+    .keywords("desktop notifications errors"),
 ];
 
 pub(crate) const SOUND_PREFERENCES: &[PreferenceRow] = &[
@@ -104,8 +98,7 @@ pub(crate) const SOUND_PREFERENCES: &[PreferenceRow] = &[
     )
     .section(SOUNDS)
     .keywords("sound audio agent")
-    .preview(preview_sound)
-    .storage(SOUNDS_STORAGE),
+    .preview(preview_sound),
     PreferenceRow::select(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-sounds-permissions", "settings-sounds-permissions-select"),
@@ -117,8 +110,7 @@ pub(crate) const SOUND_PREFERENCES: &[PreferenceRow] = &[
     )
     .section(SOUNDS)
     .keywords("sound audio permissions")
-    .preview(preview_sound)
-    .storage(SOUNDS_STORAGE),
+    .preview(preview_sound),
     PreferenceRow::select(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-sounds-questions", "settings-sounds-questions-select"),
@@ -130,8 +122,7 @@ pub(crate) const SOUND_PREFERENCES: &[PreferenceRow] = &[
     )
     .section(SOUNDS)
     .keywords("sound audio questions mcp elicitation input")
-    .preview(preview_sound)
-    .storage(SOUNDS_STORAGE),
+    .preview(preview_sound),
     PreferenceRow::select(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-sounds-errors", "settings-sounds-errors-select"),
@@ -143,8 +134,7 @@ pub(crate) const SOUND_PREFERENCES: &[PreferenceRow] = &[
     )
     .section(SOUNDS)
     .keywords("sound audio errors")
-    .preview(preview_sound)
-    .storage(SOUNDS_STORAGE),
+    .preview(preview_sound),
     PreferenceRow::switch(
         PreferencePage::Notifications,
         PreferenceKey::new("settings-sounds-interface", "sounds-interface-switch"),
@@ -154,8 +144,7 @@ pub(crate) const SOUND_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.sounds.interface = on,
     )
     .section(SOUNDS)
-    .keywords("sound audio interface effects wordmark logo")
-    .storage(SOUNDS_STORAGE),
+    .keywords("sound audio interface effects wordmark logo"),
 ];
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {

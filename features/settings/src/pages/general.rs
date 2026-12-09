@@ -15,11 +15,9 @@ use rune::{Color, El, Tx, col, row, text};
 
 use super::{header_with, page_with};
 use crate::host::SettingsHost;
-use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, StorageRef, map_options};
+use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, map_options};
 use crate::types::{DockPlacement, TabLayout, TerminalMarkShell};
 use crate::{Choice as _, FollowUp, Navigation, QuestionSubmitKey, Settings, StartIn, TabGrouping, TitlebarPosition, Worktree, change_settings, list, set_terminal_placement, setting, setting_at, switch};
-
-const WORKSPACES_STORAGE: StorageRef = StorageRef::shared("workspaces", "", "workspaces");
 
 fn proto_tabs(st: &Settings, _: &dyn SettingsHost) -> bool {
     st.navigation_prototype() && st.navigation() == Navigation::Tabs
@@ -87,8 +85,7 @@ pub(crate) const PROTO_PREFERENCES: &[PreferenceRow] = &[
         ChoiceWrite::Host(|s, id, tx| s.set_tab_layout(TabLayout::parse(Some(id)), tx)),
     )
     .keywords("top side tabs position vertical horizontal")
-    .visible(proto_tabs)
-    .storage(StorageRef::shared("tabLayout", "appearance", "tabLayout")),
+    .visible(proto_tabs),
     PreferenceRow::choice::<TabGrouping>(
         PreferencePage::General,
         PreferenceKey::new("settings-tab-grouping", "settings-tab-grouping"),
@@ -98,8 +95,7 @@ pub(crate) const PROTO_PREFERENCES: &[PreferenceRow] = &[
         |x, id| x.tab_grouping = TabGrouping::parse(Some(id)),
     )
     .keywords("group tabs project server none")
-    .visible(proto_tabs)
-    .storage(StorageRef::shared("tabGrouping", "appearance", "tabGrouping")),
+    .visible(proto_tabs),
 ];
 
 /// Primary General section switch and choice rows in rendered order.
@@ -113,8 +109,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         ChoiceCurrent::Borrowed(current_locale),
         ChoiceWrite::Host(|s, id, _| s.set_language(id)),
     )
-    .omit_search_description()
-    .storage(StorageRef::Language),
+    .omit_search_description(),
     PreferenceRow::choice::<StartIn>(
         PreferencePage::General,
         PreferenceKey::new("settings-new-session-start", "settings-new-session-start-select"),
@@ -124,8 +119,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |x, id| x.start_in = StartIn::parse(Some(id)),
     )
     .search_description(key!("rune.settings.newSession.startIn.description"))
-    .keywords("new session start project default directory folder")
-    .storage(WORKSPACES_STORAGE),
+    .keywords("new session start project default directory folder"),
     PreferenceRow::choice::<Worktree>(
         PreferencePage::General,
         PreferenceKey::new("settings-new-session-worktree", "settings-new-session-worktree-select"),
@@ -136,8 +130,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
     )
     .search_description(key!("rune.settings.newSession.worktree.defaultDescription"))
     .keywords("worktree workspace checkout new last used")
-    .visible(|st, _| st.start_in == StartIn::Project)
-    .storage(WORKSPACES_STORAGE),
+    .visible(|st, _| st.start_in == StartIn::Project),
     PreferenceRow::switch_host(
         PreferencePage::General,
         PreferenceKey::new("settings-auto-accept-permissions", "auto-accept-switch"),
@@ -146,8 +139,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |s| s.auto_accept,
         |s, on| s.set_auto_accept(on),
     )
-    .keywords("permissions approve allow auto accept default")
-    .storage(StorageRef::shared("permissions.autoApprove", "permissions", "autoApprove")),
+    .keywords("permissions approve allow auto accept default"),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-show-custom-agents", "show-agent"),
@@ -156,8 +148,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |s| s.show_agent,
         |x, on| x.show_agent = on,
     )
-    .omit_search_description()
-    .storage(StorageRef::shared("showAgentPicker", "general", "showCustomAgents")),
+    .omit_search_description(),
     PreferenceRow::choice::<FollowUp>(
         PreferencePage::General,
         PreferenceKey::new("settings-follow-up-behavior", "settings-follow-up-behavior-select"),
@@ -167,8 +158,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |x, id| x.follow_up = FollowUp::parse(Some(id)),
     )
     .keywords("queue steer follow up")
-    .omit_search_description()
-    .storage(StorageRef::shared("followUpBehavior", "general", "followUpBehavior")),
+    .omit_search_description(),
     // Moved below Follow-up behavior (`packages/app/src/settings/general/general.tsx:327-337`, `opencode#67951`).
     PreferenceRow::switch(
         PreferencePage::General,
@@ -178,8 +168,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |s| s.shared_side_panel,
         |x, on| x.shared_side_panel = on,
     )
-    .keywords("right side panel review sidebar persist keep open sessions switch")
-    .storage(StorageRef::shared("sharedSidePanel", "general", "sharedSidePanel")),
+    .keywords("right side panel review sidebar persist keep open sessions switch"),
     // `QuestionSubmitKeySetting` (`settings/general/general.tsx:140-168`): only shown for Classic
     // question UI; the New question UI always sends with Enter (`general.tsx:339-341`, `opencode#68047`).
     PreferenceRow::select(
@@ -193,8 +182,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
     )
     .keywords("question answer enter shift submit send keyboard newline multiline custom")
     .visible(|st, _| !st.question_composer())
-    .omit_search_description()
-    .storage(StorageRef::shared("questionSubmitKey", "general", "questionSubmitKey")),
+    .omit_search_description(),
     PreferenceRow::switch_host_tx(
         PreferencePage::General,
         PreferenceKey::new("settings-pinch-zoom", "pinch-zoom-switch"),
@@ -203,8 +191,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |s| s.pinch_zoom,
         |s, on, tx| s.set_pinch_zoom(on, tx),
     )
-    .omit_search_description()
-    .storage(StorageRef::rune("pinchZoom")),
+    .omit_search_description(),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-spellcheck", "spellcheck-switch"),
@@ -214,8 +201,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.spellcheck = on,
     )
     .keywords("spelling spell check dictionary")
-    .omit_search_description()
-    .storage(StorageRef::rune("spellcheck")),
+    .omit_search_description(),
     // Official Settings > General (`settings/general/general.tsx:354-361`, opencode#66499).
     #[cfg(not(target_arch = "wasm32"))]
     PreferenceRow::switch_host(
@@ -227,8 +213,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |s, on| s.set_keep_service_running(on),
     )
     .keywords("background service server quit exit close tray stop")
-    .omit_search_description()
-    .storage(StorageRef::rune("keepServiceRunning")),
+    .omit_search_description(),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-mobile-diff-wrap", "mobile-diff-wrap-switch"),
@@ -238,8 +223,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.mobile_diff_wrap = on,
     )
     .keywords("diff wrap lines")
-    .omit_search_description()
-    .storage(StorageRef::shared("mobileDiffWrap", "general", "mobileDiffWrap")),
+    .omit_search_description(),
     PreferenceRow::switch(
         PreferencePage::General,
         PreferenceKey::new("settings-mobile-titlebar-bottom", "mobile-titlebar-bottom-switch"),
@@ -249,8 +233,7 @@ pub(crate) const MAIN_PREFERENCES: &[PreferenceRow] = &[
         |x, on| x.mobile_titlebar = if on { TitlebarPosition::Bottom } else { TitlebarPosition::Top },
     )
     .visible(|_, s| s.narrow())
-    .unindexed()
-    .storage(StorageRef::shared("mobileTitlebarPosition", "general", "mobileTitlebarPosition")),
+    .unindexed(),
 ];
 
 /// Platform-specific terminal switch rendered below the segmented `terminal-placement` row.
@@ -265,8 +248,7 @@ pub(crate) const TAIL_PREFERENCES: &[PreferenceRow] = &[
     )
     .keywords("terminal option alt meta esc keyboard")
     .visible(is_macos)
-    .omit_search_description()
-    .storage(StorageRef::rune("terminal.optionAsMeta")),
+    .omit_search_description(),
 ];
 
 fn interface_rows<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> Vec<(&'static str, El)> {

@@ -12,7 +12,7 @@ use opencode_ui::palette::Pal;
 
 use super::{BODY, header, page, select, select_some, text_field};
 use crate::host::SettingsHost;
-use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, StorageRef, map_options};
+use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, map_options};
 use crate::types::{CODE_FONTS, ReduceMotion, Scheme, TERMINAL_FONTS, TextRenderer, UI_FONTS, ZOOM_LEVELS};
 use crate::{Settings, list, setting, setting_with};
 
@@ -128,8 +128,7 @@ const COLOR_SCHEME: PreferenceRow = PreferenceRow::select(
     ChoiceWrite::Host(|s, id, tx| s.set_scheme(Scheme::parse(id), tx)),
 )
 .keywords("dark mode light mode system")
-.omit_search_description()
-.storage(StorageRef::rune("appearance"));
+.omit_search_description();
 
 const REDUCE_MOTION: PreferenceRow = PreferenceRow::select(
     PreferencePage::Appearance,
@@ -141,8 +140,7 @@ const REDUCE_MOTION: PreferenceRow = PreferenceRow::select(
     ChoiceWrite::Host(|s, id, _| s.set_reduce_motion(ReduceMotion::parse(Some(id)))),
 )
 .keywords("animation accessibility")
-.omit_search_description()
-.storage(StorageRef::shared("reduceMotion", "appearance", "reduceMotion"));
+.omit_search_description();
 
 const SMOOTH_TIMELINE: PreferenceRow = PreferenceRow::switch(
     PreferencePage::Appearance,
@@ -152,8 +150,7 @@ const SMOOTH_TIMELINE: PreferenceRow = PreferenceRow::switch(
     Settings::smooth_timeline,
     |x, on| x.smooth_timeline = Some(on),
 )
-.keywords("motion animation pending working queue steer tray delivery")
-.storage(StorageRef::rune("smoothTimelineV2"));
+.keywords("motion animation pending working queue steer tray delivery");
 
 pub(crate) const PREFERENCES: &[PreferenceRow] = &[COLOR_SCHEME, REDUCE_MOTION, SMOOTH_TIMELINE];
 

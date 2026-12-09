@@ -687,10 +687,6 @@ pub fn set_fold_user(host: &mut dyn SettingsHost, on: bool) {
     change_settings(host, |s| s.fold_user = on);
 }
 
-pub fn set_notify(host: &mut dyn SettingsHost, kind: NotifyKind, on: bool) {
-    change_settings(host, |s| s.notify.set(kind, on));
-}
-
 pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme, tx: &mut Tx) {
     tx.instant();
     change_settings(host, |s| s.scheme = scheme);
