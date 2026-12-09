@@ -45,9 +45,9 @@ const HOSTNAME_SH_CMD_RE =
   /(?:^|[;|&(])\s*(?:(?:if|elif)\s+)?(?:!\s*)?(?:\/usr\/bin\/|\/bin\/)?(?:hostname(?:\s+-[A-Za-z0-9-]+)*|uname\s+-n)\s*(?:$|[|;&><)])/;
 const JS_OS_IMPORT_RE = /\b(?:from|require\s*\()\s*["'](?:node:)?os["']/;
 const HOSTNAME_JS_RE =
-  /\bos\.hostname\s*\(\s*\)|\bimport\s*\{[^}]*\bhostname\b[^}]*\}\s*from\s*["'](?:node:)?os["']|\b\{[^}]*\bhostname\b[^}]*\}\s*=\s*require\s*\(\s*["'](?:node:)?os["']\s*\)|\b(?:process|Bun)\.env\.HOSTNAME\b|\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\(\s*\[?\s*["'](?:\/usr\/bin\/|\/bin\/)?hostname["']|\$`\s*hostname\b/;
+  /\bos\.hostname\s*\(\s*\)|\bimport\s*\{[^}]*\bhostname\b[^}]*\}\s*from\s*["'](?:node:)?os["']|\{[^}]*\bhostname\b[^}]*\}\s*=\s*require\s*\(\s*["'](?:node:)?os["']\s*\)|\b(?:process|Bun)\.env\.HOSTNAME\b|\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\(\s*\[?\s*["'](?:\/usr\/bin\/|\/bin\/)?hostname(?:\.exe)?(?:\s+-[A-Za-z0-9-]+)*["']|\$`\s*hostname\b/;
 const HOSTNAME_JS_BARE_CALL_RE = /(?<![.\w$])hostname\s*\(\s*\)/;
-const HOSTNAME_PY_RE = /\bsocket\.gethostname\s*\(|\bplatform\.node\s*\(|\b\.nodename\b/;
+const HOSTNAME_PY_RE = /\bsocket\.gethostname\s*\(|\bplatform\.node\s*\(|\.nodename\b/;
 const HOSTNAME_PS1_RE =
   /\$env:COMPUTERNAME\b|\[\s*(?:System\.)?Net\.Dns\s*\]::GetHostName\s*\(|\[\s*(?:System\.)?Environment\s*\]::MachineName\b|(?:^|[;|&(=])\s*hostname(?:\.exe)?\s*(?:$|[|;&)])/i;
 
@@ -73,7 +73,7 @@ function stripLineComment(line, mode) {
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote) {
-      if (ch === esc && quote !== "'") {
+      if (ch === esc && (quote !== "'" || mode === "slash" || mode === "py")) {
         i++;
         continue;
       }
