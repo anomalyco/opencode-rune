@@ -255,11 +255,7 @@ pub fn dispose_window(app: &mut App, reason: opencode_plugin_spec::DisposeReason
     *slot = WindowDisposePhase::Disposed;
     #[cfg(target_os = "macos")]
     if reason == opencode_plugin_spec::DisposeReason::WindowClose && !app.any_other_live_window() {
-        let ids: Vec<String> = app.plugins.dormant.asleep.iter()
-            .filter(|(_, a)| a.record.app.get("menubar_items").is_some_and(|es| !es.is_empty()))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids { let _ = start_app_half(app, &id); }
+        app_half::ensure_menubar_halves(app);
     }
     for i in 0..app.plugins.list.len() {
         let half = app.plugins.list[i].half.clone();
