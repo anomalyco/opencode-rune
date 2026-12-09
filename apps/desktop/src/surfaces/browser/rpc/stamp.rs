@@ -170,6 +170,7 @@ pub(super) struct HoldsQuietStamp {
     running: (u64, u64),
     inboxes: (u64, u64),
     starts: (u64, u64),
+    unsent: (u64, u64),
     transcripts: (u64, u64),
     parked_stamp: u64,
 }
@@ -332,6 +333,7 @@ pub(super) fn step4_quiet(
             running: cell(&app.running),
             inboxes: cell(&app.inboxes),
             starts: cell(&app.queue.starts),
+            unsent: cell(&app.unsent),
             transcripts: cell(&app.transcripts),
             parked_stamp: app.checkout.parked_browser_rpc_stamp(),
         };

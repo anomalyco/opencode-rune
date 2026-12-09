@@ -4,7 +4,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::num::NonZeroU16;
 
 use browser_policy::extension_origin;
 use serde_json::{Value, json};
@@ -57,7 +56,7 @@ impl ConsoleEntry {
     }
 }
 
-/// Compact sorted header slice (0 B heap when empty, single flat slice allocation when populated).
+/// Compact sorted header slice (entries sorted ascending by lowercase key with unique keys; 0 B heap when empty, single flat allocation when populated).
 pub type HeaderSlice = Box<[(Box<str>, Box<str>)]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +115,9 @@ pub enum HopPhase { Pending { started: f64 }, Completed { duration_ms: f64 }, Fa
 #[derive(Clone, Debug, Default)]
 struct HopCold { session_id: Option<Box<str>>, post_data: Option<Box<str>>, custom_method: Option<Box<str>> }
 
+const FLAG_EXTENSION: u8 = 1 << 0; const FLAG_HEADERS_TRUNCATED: u8 = 1 << 1;
+const FLAG_HAS_POST_DATA: u8 = 1 << 2; const FLAG_POST_DATA_TRUNCATED: u8 = 1 << 3;
+
 #[derive(Clone, Debug)]
 pub struct NetworkHop {
     pub id: Box<str>,
@@ -127,19 +129,20 @@ pub struct NetworkHop {
     pub phase: HopPhase,
     pub timestamp_ms: f64,
     cold: Option<Box<HopCold>>,
-    pub status_code: Option<NonZeroU16>,
+    pub status_code: Option<u16>,
     pub method: HttpMethod,
     pub resource_type: ResourceType,
-    pub extension: bool,
-    pub headers_truncated: bool,
-    pub has_post_data: bool,
-    pub post_data_truncated: bool,
+    flags: u8,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<NetworkHop>() == 136);
 
 impl NetworkHop {
+    pub fn is_extension(&self) -> bool { self.flags & FLAG_EXTENSION != 0 }
+    pub fn headers_truncated(&self) -> bool { self.flags & FLAG_HEADERS_TRUNCATED != 0 }
+    pub fn has_post_data(&self) -> bool { self.flags & FLAG_HAS_POST_DATA != 0 }
+    pub fn post_data_truncated(&self) -> bool { self.flags & FLAG_POST_DATA_TRUNCATED != 0 }
     pub fn session_id(&self) -> Option<&str> { self.cold.as_ref().and_then(|c| c.session_id.as_deref()) }
     pub fn post_data(&self) -> Option<&str> { self.cold.as_ref().and_then(|c| c.post_data.as_deref()) }
     pub fn method_str(&self) -> &str {
@@ -169,7 +172,7 @@ impl NetworkHop {
             "id": &*self.id, "url": &*self.url, "method": self.method_str(),
             "resourceType": self.resource_type.as_str(), "timestampMs": self.timestamp_ms,
         });
-        if let Some(code) = self.status_code { obj["statusCode"] = json!(code.get()); }
+        if let Some(code) = self.status_code { obj["statusCode"] = json!(code); }
         match &self.phase {
             HopPhase::Pending { .. } => { obj["state"] = json!("pending"); }
             HopPhase::Completed { duration_ms } => { obj["state"] = json!("completed"); obj["durationMs"] = json!(duration_ms); }
@@ -338,7 +341,7 @@ impl TabDiagnostics {
                         if let HopPhase::Pending { started } = prev.phase {
                             let ts = params.get("timestamp").and_then(Value::as_f64).unwrap_or(started);
                             let (headers, trunc) = redact_headers(redirect.get("headers"));
-                            prev.headers_truncated |= merge_headers(&mut prev.response_headers, headers) || trunc;
+                            if merge_headers(&mut prev.response_headers, headers) || trunc { prev.flags |= FLAG_HEADERS_TRUNCATED; }
                             prev.status_code = prev.status_code.or_else(|| parse_status_code(redirect.get("status")));
                             prev.mime_type = truncate_chars(redirect.get("mimeType").and_then(Value::as_str).unwrap_or(""), MAX_MIME_LEN).into_boxed_str();
                             prev.phase = HopPhase::Completed { duration_ms: ((ts - started) * 1000.0).max(0.0) };
@@ -369,10 +372,10 @@ impl TabDiagnostics {
                     status_code: None,
                     method,
                     resource_type: ResourceType::from_raw(params.get("type").and_then(Value::as_str).unwrap_or("other")),
-                    extension: ext,
-                    headers_truncated: trunc,
-                    has_post_data: req.get("hasPostData").and_then(Value::as_bool).unwrap_or(false),
-                    post_data_truncated: post_trunc,
+                    flags: (u8::from(ext) * FLAG_EXTENSION)
+                        | (u8::from(trunc) * FLAG_HEADERS_TRUNCATED)
+                        | (u8::from(req.get("hasPostData").and_then(Value::as_bool).unwrap_or(false)) * FLAG_HAS_POST_DATA)
+                        | (u8::from(post_trunc) * FLAG_POST_DATA_TRUNCATED),
                 };
                 self.request_bytes = self.request_bytes.saturating_add(hop.estimated_bytes());
                 self.requests.push_back(hop);
@@ -392,7 +395,7 @@ impl TabDiagnostics {
             "Network.requestWillBeSentExtraInfo" => {
                 if !self.mutate_native(params, session_id, |hop| {
                     let (extra, trunc) = redact_headers(params.get("headers"));
-                    hop.headers_truncated |= merge_headers(&mut hop.request_headers, extra) || trunc;
+                    if merge_headers(&mut hop.request_headers, extra) || trunc { hop.flags |= FLAG_HEADERS_TRUNCATED; }
                 }) {
                     self.stash(method, params, session_id);
                 }
@@ -401,7 +404,7 @@ impl TabDiagnostics {
                 if let Some(resp) = params.get("response") {
                     self.mutate_native(params, session_id, |hop| {
                         let (headers, trunc) = redact_headers(resp.get("headers"));
-                        hop.headers_truncated |= merge_headers(&mut hop.response_headers, headers) || trunc;
+                        if merge_headers(&mut hop.response_headers, headers) || trunc { hop.flags |= FLAG_HEADERS_TRUNCATED; }
                         if hop.status_code.is_none() {
                             hop.status_code = parse_status_code(resp.get("status"));
                         }
@@ -412,7 +415,7 @@ impl TabDiagnostics {
             "Network.responseReceivedExtraInfo" => {
                 if !self.mutate_native(params, session_id, |hop| {
                     let (extra, trunc) = redact_headers(params.get("headers"));
-                    hop.headers_truncated |= merge_headers(&mut hop.response_headers, extra) || trunc;
+                    if merge_headers(&mut hop.response_headers, extra) || trunc { hop.flags |= FLAG_HEADERS_TRUNCATED; }
                     if let Some(code) = parse_status_code(params.get("statusCode")) {
                         hop.status_code = Some(code);
                     }
@@ -570,7 +573,7 @@ impl TabDiagnostics {
             .requests
             .iter()
             .filter(|h| {
-                !h.extension
+                !h.is_extension()
                     && url_contains.is_none_or(|sub| h.url.contains(sub))
                     && resource_type.is_none_or(|rt| h.resource_type.as_str() == rt)
             })
@@ -581,7 +584,7 @@ impl TabDiagnostics {
     }
 
     pub fn network_hop(&self, id: &str) -> Option<&NetworkHop> {
-        self.requests.iter().find(|h| !h.extension && h.id.as_ref() == id)
+        self.requests.iter().find(|h| !h.is_extension() && h.id.as_ref() == id)
     }
 
     pub fn format_network_get(
@@ -596,9 +599,9 @@ impl TabDiagnostics {
         let req_body = if !include_body {
             json!({ "state": "notRequested" })
         } else if let Some(data) = hop.post_data() {
-            let truncated = hop.post_data_truncated || data.chars().count() > max_body_chars;
+            let truncated = hop.post_data_truncated() || data.chars().count() > max_body_chars;
             json!({ "state": "text", "text": truncate_chars(data, max_body_chars), "truncated": truncated })
-        } else if hop.has_post_data {
+        } else if hop.has_post_data() {
             json!({ "state": "unavailable", "reason": "notCaptured" })
         } else {
             json!({ "state": "empty" })
@@ -627,7 +630,7 @@ impl TabDiagnostics {
             "request": hop.summary_json(),
             "requestHeaders": req_headers,
             "responseHeaders": resp_headers,
-            "headersTruncated": hop.headers_truncated,
+            "headersTruncated": hop.headers_truncated(),
             "requestBody": req_body,
             "responseBody": resp_body,
         })
@@ -635,8 +638,8 @@ impl TabDiagnostics {
 }
 
 #[inline]
-fn parse_status_code(v: Option<&Value>) -> Option<NonZeroU16> {
-    v.and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()).and_then(NonZeroU16::new)
+fn parse_status_code(v: Option<&Value>) -> Option<u16> {
+    v.and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok())
 }
 
 /// Redacts sensitive headers (`cookie`, `set-cookie`, `authorization`, `proxy-authorization`) to
@@ -679,8 +682,7 @@ pub fn redact_headers(raw: Option<&Value>) -> (HeaderSlice, bool) {
 /// Merges sorted `extra` (already redacted) under the sorted headers a hop holds (which win) and
 /// bounds the result as one set (`diagnostics-machine.ts:148,165,182` `trimHeaders({ ...extra, ...latest })`).
 fn merge_headers(dst: &mut HeaderSlice, extra: HeaderSlice) -> bool {
-    if extra.is_empty() { return false; }
-    if dst.is_empty() { *dst = extra; return false; }
+    if dst.is_empty() && extra.is_empty() { return false; }
     let mut a = std::mem::take(dst).into_vec().into_iter().peekable();
     let mut b = extra.into_vec().into_iter().peekable();
     let mut merged = Vec::with_capacity((a.len() + b.len()).min(MAX_HEADER_COUNT));
