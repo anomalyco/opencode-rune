@@ -365,7 +365,10 @@ pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bo
             pre_ver,
             rune::Tracked::version(&app.workspace_panes.browser),
         );
-        return CdpDispatchOutcome { yielded: false, unblocked_ui_cdp: false };
+        return CdpDispatchOutcome {
+            yielded: false,
+            unblocked_ui_cdp: has_unblocked_ui_cdp_waiters(app),
+        };
     }
     let pre_cdp_rpc_ver = app.kernel.slots.version(&BROWSER_RPC);
     let mut oopif_enables: Vec<(u64, String)> = Vec::new();
@@ -501,19 +504,21 @@ pub(super) fn dispatch_cdp_events(app: &mut App, started: Instant, has_waker: bo
         app.kernel.slots.version(&BROWSER_RPC),
         !any_dirty_sync,
     );
-    let unblocked_ui_cdp = popped_any && {
-        let b = rune::Tracked::untracked(&app.workspace_panes.browser);
-        b.host.has_ready_cdp_responses()
-            && (!b.devtools.is_empty()
-                || !matches!(b.overlay.state, super::super::comment::Overlay::Idle)
-                || !app
-                    .kernel
-                    .slots
-                    .untracked(&crate::plugin_host::native::embeds::EMBEDS)
-                    .pending_cdp
-                    .is_empty())
-    };
+    let unblocked_ui_cdp = popped_any && has_unblocked_ui_cdp_waiters(app);
     CdpDispatchOutcome { yielded, unblocked_ui_cdp }
+}
+
+fn has_unblocked_ui_cdp_waiters(app: &App) -> bool {
+    let b = rune::Tracked::untracked(&app.workspace_panes.browser);
+    (!b.devtools.is_empty()
+        || !matches!(b.overlay.state, super::super::comment::Overlay::Idle)
+        || !app
+            .kernel
+            .slots
+            .untracked(&crate::plugin_host::native::embeds::EMBEDS)
+            .pending_cdp
+            .is_empty())
+        && b.host.has_ready_cdp_responses()
 }
 
 pub(super) type FetchedCommand = (SessionKey, String, String, Result<Command, RpcCallError>);

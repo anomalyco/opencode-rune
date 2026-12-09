@@ -51,7 +51,6 @@ const HELD_SHRINK_THRESHOLD: usize = 8;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PollFlags(u8);
 
-
 /// Explicit batching and wake re-arm state machine for one bounded `BrowserHost::poll_slice` pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PollBatchState {
