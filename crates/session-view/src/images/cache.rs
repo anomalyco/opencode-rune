@@ -11,7 +11,7 @@ use std::sync::Condvar;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use rune::{Image, ImageCache, Waker};
+use rune::{Image, ImageCache, ImageLimits, Waker};
 
 use super::{Fetch, Fetched};
 
@@ -111,9 +111,18 @@ fn step_media_idle(state: &mut MediaIdle, event: MediaIdleEvent) -> MediaIdleSte
         (MediaIdle::Clean { .. }, MediaIdleEvent::Empty { .. }) => MediaIdleStep::Park,
     }
 }
-/// Maximum pixel count (width × height) for inline timeline animations kept animated via `load`.
-/// Above this (e.g. a 4K animated WebP that could allocate 256 MiB of mip frames), thumbnails
-/// decode frame 0 via `load_scaled` and full animation plays on demand in the lightbox viewer.
+/// Decoded animation byte threshold above which animated GIF/WebP/APNG images stream frames on
+/// demand (frame 0 + up to 2 resident frames) instead of eagerly decoding every frame up to
+/// Rune's 256 MiB ceiling. Small animations (`<= 4 MiB`) stay eagerly decoded for smooth playback.
+pub(crate) const STREAM_ANIMATIONS_OVER_BYTES: u64 = 4 << 20;
+
+/// Per-load decode limits for `session-view` images that may animate.
+pub(crate) const ANIM_STREAM_LIMITS: ImageLimits =
+    ImageLimits::new().with_stream_animations_over(STREAM_ANIMATIONS_OVER_BYTES);
+
+/// Maximum pixel count (width × height) for inline timeline animations kept animated via
+/// `load_scaled_with_limits`. Above this (e.g. a 4K animated WebP), thumbnails decode frame 0
+/// still via `load_scaled` and full animation streams on demand in the lightbox viewer.
 const MAX_INLINE_ANIM_PIXELS: u64 = 2_000_000;
 
 /// Current display scale factor for thumbnail sizing, clamped to a safe range.
@@ -158,13 +167,28 @@ pub(crate) fn scaled_weight(size: Option<[u32; 2]>, max_px: u32) -> usize {
     (nw.saturating_mul(nh).saturating_mul(16) / 3).max(4096)
 }
 
-/// Actual decoded pixel weight once `image` is ready (reconciles SVGs/AVIFs whose header
-/// `dimensions()` returned `None`).
-pub(crate) fn live_weight(image: &Image, fallback: usize) -> usize {
-    match image.size() {
-        Some([w, h]) if w > 0 && h > 0 => (w as usize).saturating_mul(h as usize).saturating_mul(16) / 3,
-        _ => fallback,
+/// Actual decoded pixel weight once `image` is ready, using `Image::decoded_bytes()` so eager
+/// multi-frame animations and streamed animations (frame 0 + up to 2 resident frames) are
+/// accounted accurately. Subtracts shared `encoded_bytes` for streamed animations because the
+/// caller's `Arc<[u8]>` is already counted separately (`Attachment.bytes` / `ref_bytes` /
+/// `md_bytes`). Falls back to `fallback` while decode is still pending.
+pub(crate) fn live_weight(image: &Image, encoded_bytes: usize, fallback: usize) -> usize {
+    let decoded = image.decoded_bytes();
+    if decoded == 0 {
+        return if image.is_ready() { 0 } else { fallback };
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if image.is_animated()
+        && image.size().is_some_and(|[w, h]| {
+            let per_frame = (u64::from(w) * u64::from(h) * 16 / 3).max(1);
+            (image.frame_count() as u64).saturating_mul(per_frame) > STREAM_ANIMATIONS_OVER_BYTES
+        })
+    {
+        return decoded.saturating_sub(encoded_bytes);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = encoded_bytes;
+    decoded
 }
 
 /// Content-sniffed SVG / SVGZ check (handles extensionless URLs like shields.io badges).
@@ -206,8 +230,11 @@ fn is_animated_bytes(bytes: &[u8], mime: &str) -> bool {
         }
         return false;
     }
-    // WebP: check RIFF/WEBP header for `ANIM` chunk in the first 64 bytes.
+    // WebP: check RFC 9649 VP8X animation flag (handles ICCP before ANIM) or `ANIM` chunk.
     if bytes.len() >= 20 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if bytes.len() >= 21 && &bytes[12..16] == b"VP8X" && (bytes[20] & 0x02) != 0 {
+            return true;
+        }
         let head = &bytes[12..bytes.len().min(64)];
         return head.windows(4).any(|w| w == b"ANIM");
     }
@@ -224,8 +251,9 @@ pub(crate) fn md_effective_pt(size: Option<[u32; 2]>, max_pt: f32) -> f32 {
 }
 
 /// Decodes a thumbnail into `cache`, downscaling oversized rasters before mipmap generation via
-/// `ImageCache::load_scaled`. SVGs (by MIME or content sniff) and animations <= 2 MP keep `load`
-/// so small badges stay at natural 2× size and normal GIF/WebP/APNG timelines animate smoothly.
+/// `ImageCache::load_scaled`. SVGs (by MIME or content sniff) keep `load` so small badges stay at
+/// natural 2× size; animations <= 2 MP use `load_scaled_with_limits` with `ANIM_STREAM_LIMITS` so
+/// small GIF/WebP/APNGs play eagerly from memory while larger ones stream at thumbnail scale.
 pub(crate) fn load_thumb(
     cache: &ImageCache,
     bytes: Arc<[u8]>,
@@ -239,8 +267,20 @@ pub(crate) fn load_thumb(
     let is_anim = !is_svg
         && is_animated_bytes(&bytes, mime)
         && size.is_some_and(|[w, h]| u64::from(w) * u64::from(h) <= MAX_INLINE_ANIM_PIXELS);
-    let image = if is_svg || is_anim { cache.load(bytes) } else { cache.load_scaled(bytes, max_pt, scale) };
+    let image = if is_svg {
+        cache.load(bytes)
+    } else if is_anim {
+        cache.load_scaled_with_limits(bytes, max_pt, scale, ANIM_STREAM_LIMITS)
+    } else {
+        cache.load_scaled(bytes, max_pt, scale)
+    };
     (image, max_px)
+}
+
+/// Decodes an image at full source resolution for the lightbox viewer, streaming animated
+/// GIF/WebP/APNG payloads whose full decoded frame set exceeds `STREAM_ANIMATIONS_OVER_BYTES`.
+pub(crate) fn load_full(cache: &ImageCache, bytes: Arc<[u8]>) -> Image {
+    cache.load_with_limits(bytes, ANIM_STREAM_LIMITS)
 }
 
 /// Unified per-ref entry state inside `MediaStore`.
@@ -281,7 +321,7 @@ impl RefSlot {
     pub(crate) fn pixel_weight(&self) -> usize {
         match self {
             RefSlot::Held { .. } => 0,
-            RefSlot::Decoded { image, weight, .. } => live_weight(image, *weight),
+            RefSlot::Decoded { image, bytes, weight, .. } => live_weight(image, bytes.len(), *weight),
         }
     }
 
@@ -289,7 +329,7 @@ impl RefSlot {
         match self {
             RefSlot::Held { .. } => 0,
             RefSlot::Decoded { image, bytes, size, weight, last_used, .. } => {
-                let freed = live_weight(image, *weight);
+                let freed = live_weight(image, bytes.len(), *weight);
                 let sz = (*size).or_else(|| image.size());
                 *self = RefSlot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
                 freed
