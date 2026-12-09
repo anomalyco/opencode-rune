@@ -320,7 +320,7 @@ pub use super::window_slots::{WindowSlotRender, invalidate_perf_window_slots, wi
 
 // ---- Popovers and dialogs ----------------------------------------------------------------------
 
-pub use super::overlays::{dialog_card, dialog_layer, dialog_view, dialog_view_in, popover_view};
+pub use super::overlays::{dialog_card, dialog_view_in, popover_view};
 
 /// A server source's entry `rec` (key `key`), as its window half's `row` draws it in
 /// Settings › Servers, with its latest health check.

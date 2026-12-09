@@ -181,7 +181,7 @@ fn dialog_card_at(app: &App, p: &Pal, win: [f32; 2]) -> Option<(&'static str, El
 
 /// Which modal overlay layer the currently open plugin dialog belongs to (defaulting to
 /// `DialogLayer::Elevated` when omitted on `DialogSpec`).
-pub fn dialog_layer(app: &App) -> Option<opencode_plugin_spec::DialogLayer> {
+fn dialog_layer(app: &App) -> Option<opencode_plugin_spec::DialogLayer> {
     let open = app.plugins.dialog.as_ref()?;
     let (i, _) = app.plugins.running().find(|(_, pl)| pl.half.id == open.plugin)?;
     let layer = app.plugins.list[i]
@@ -202,7 +202,7 @@ pub fn dialog_layer(app: &App) -> Option<opencode_plugin_spec::DialogLayer> {
 /// content (`<Dialog fit>`), a tall one as tall as its content up to its size's height with its top
 /// edge kept, a large or x-large one its size's height, each of those on bg-base with 12 pt corners.
 /// Esc or a press outside closes it and runs its `onDismiss`.
-pub fn dialog_view(app: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
+fn dialog_view(app: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     let Some((key, card, top)) = dialog_card_at(app, p, crate::widgets::dialog_window(cx, *app.zoom)) else { return Vec::new() };
     let card = card.modal_tx(true, requests::dismiss_dialog);
     crate::widgets::modal(&format!("plugin-dialog-modal-{key}"), p, card, top)
