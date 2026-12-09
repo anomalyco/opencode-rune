@@ -19,7 +19,7 @@ pub use codemode::{
     ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, current_tool_name,
     normalize_codemode_tool_name, split_tool_namespace,
 };
-use codemode::shared_raw_json;
+use codemode::{is_shared_raw_json, shared_raw_json};
 pub use summary::{
     CustomInputSummary, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary,
     ToolFileSummary, ToolSummary, is_chainable_patch, one_line_prefix,
@@ -242,8 +242,8 @@ impl ToolPayload {
     #[inline]
     pub fn retained_bytes(&self) -> usize {
         let i = &self.0;
-        let input_len = if matches!(&*i.input, "{}" | "null") { 0 } else { i.input.len() };
-        let meta_len = if matches!(&*i.metadata, "{}" | "null") { 0 } else { i.metadata.len() };
+        let input_len = if is_shared_raw_json(&i.input) { 0 } else { i.input.len() };
+        let meta_len = if is_shared_raw_json(&i.metadata) { 0 } else { i.metadata.len() };
         std::mem::size_of::<ToolPayloadInner>()
             .saturating_add(i.summary.boxed_bytes())
             .saturating_add(input_len)
@@ -259,8 +259,8 @@ impl ToolPayload {
     /// over-counts.
     pub fn heap_bytes(&self) -> usize {
         let i = &self.0;
-        let input_len = if matches!(&*i.input, "{}" | "null") { 0 } else { i.input.len() };
-        let meta_len = if matches!(&*i.metadata, "{}" | "null") { 0 } else { i.metadata.len() };
+        let input_len = if is_shared_raw_json(&i.input) { 0 } else { i.input.len() };
+        let meta_len = if is_shared_raw_json(&i.metadata) { 0 } else { i.metadata.len() };
         std::mem::size_of::<ToolPayloadInner>()
             .saturating_add(i.summary.heap_bytes())
             .saturating_add(input_len)

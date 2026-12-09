@@ -489,7 +489,7 @@ impl Part {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<Part>() <= 40);
-    assert!(size_of::<ToolPart>() <= 64);
+    assert!(size_of::<ToolPart>() == 56);
 };
 
 /// The child session a subagent call runs in, once the call names it.

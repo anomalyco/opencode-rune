@@ -574,6 +574,7 @@ fn part(w: &mut W, p: &Part) {
                 ToolStatus::Completed => 2,
                 ToolStatus::Error => 3,
             });
+            // Retain derived title in v7 wire format so older preview readers decode cleanly.
             w.s(&tool.title());
             files(w, tool.files());
             tool.payload.write_preview(w);

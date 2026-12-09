@@ -740,7 +740,7 @@ fn part_eq(a: &Part, b: &Part) -> bool {
         (Part::Text { text: x }, Part::Text { text: y }) => x == y,
         (Part::Reasoning { text: xt, started: xs, completed: xc }, Part::Reasoning { text: yt, started: ys, completed: yc }) => xt == yt && xs == ys && xc == yc,
         (Part::Tool(x), Part::Tool(y)) => {
-            x.id == y.id && x.name == y.name && x.status == y.status && x.files == y.files && x.payload == y.payload
+            x.id == y.id && x.name == y.name && x.status == y.status && x.files() == y.files() && x.payload == y.payload
         }
         _ => false,
     }
