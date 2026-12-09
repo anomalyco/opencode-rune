@@ -97,6 +97,7 @@ pub(super) fn collect(app: &App) -> Vec<(&'static str, u64)> {
     }
 
     push("app.storage.cache", crate::storage::cache_bytes());
+    push("app.ui.terminal_fonts", opencode_ui::terminal_font::interned_bytes());
     push("app.turn_diffs", Tracked::untracked(&app.turn_diffs).estimated_bytes());
 
     let connect_catalogs = picker_catalogs
@@ -135,7 +136,8 @@ fn collect_servers(app: &App, seen_bytes: &mut HashSet<usize>) -> ServerBreakdow
         .saturating_add(cold_flags.keys().fold(0usize, |a, k| a.saturating_add(k.capacity())));
 
     let mut out = ServerBreakdown {
-        transcripts: transcripts_bytes(Tracked::untracked(&app.transcripts), seen_bytes),
+        transcripts: transcripts_bytes(Tracked::untracked(&app.transcripts), seen_bytes)
+            .saturating_add(app.transcript_edits.estimated_bytes()),
         pages: pages_bytes(Tracked::untracked(&app.pages), seen_bytes).saturating_add(cold_flags_bytes),
         sessions: sessions_vec_bytes(Tracked::untracked(&app.sessions), seen_bytes),
         pickers: Tracked::untracked(&app.composer_ext.pickers.catalog).estimated_bytes(&mut seen_pickers),
