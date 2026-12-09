@@ -541,31 +541,22 @@ pub fn invalidate_mark_device(mark: u32, stale_device: rune::compose::DeviceKey)
 }
 
 /// Returns approximate CPU heap bytes retained by open Office documents: `(doc_bytes, rgba_bitmap_bytes)`.
-/// Raw OOXML bytes are counted only while pre-open; opened documents retain only compact metadata
-/// (`Open`) on the host. Shared/imported GPU frames contribute `0` CPU pixel bytes.
+/// Shared/imported GPU frames contribute `0` CPU pixel bytes.
 pub fn memory_bytes() -> (usize, usize) {
     REGISTRY.with_borrow(|r| {
         let mut docs = 0usize;
         let mut bitmaps = 0usize;
         for doc in r.docs.values() {
-            match &doc.state {
-                State::WaitingForEngine { bytes, .. } | State::Opening { bytes, .. } => {
-                    docs = docs.saturating_add(bytes.capacity());
-                }
-                State::Open(open) => {
-                    docs = docs.saturating_add(std::mem::size_of::<Open>()).saturating_add(
-                        open.sheets.iter().map(String::capacity).fold(0usize, usize::saturating_add),
-                    );
-                    for slot in open.bitmaps.values() {
-                        if let Some(bmp) = &slot.bitmap {
-                            bitmaps = bitmaps.saturating_add(bmp.heap_bytes());
-                        }
-                    }
-                    if let Some(frame) = &open.sheet.frame {
-                        bitmaps = bitmaps.saturating_add(frame.bitmap.heap_bytes());
+            docs = docs.saturating_add(doc.bytes.capacity());
+            if let State::Open(open) = &doc.state {
+                for slot in open.bitmaps.values() {
+                    if let Some(bmp) = &slot.bitmap {
+                        bitmaps = bitmaps.saturating_add(bmp.heap_bytes());
                     }
                 }
-                State::RenderFailed(_) | State::Failed => {}
+                if let Some(frame) = &open.sheet.frame {
+                    bitmaps = bitmaps.saturating_add(frame.bitmap.heap_bytes());
+                }
             }
         }
         (docs, bitmaps)

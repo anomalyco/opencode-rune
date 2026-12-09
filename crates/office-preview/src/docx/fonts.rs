@@ -25,7 +25,7 @@ pub struct FontRegistry {
     /// Faces in the exact order registered with `docx_layout`, so lazy `store` construction
     /// reproduces identical `FontId` assignments without duplicating font bytes upfront.
     registered: Vec<(u32, Blob<u8>)>,
-    store: OnceLock<FontStore>,
+    store: OnceLock<Result<FontStore, String>>,
     pub chains: FontChains,
     pub chain_ids: BTreeMap<String, Vec<u32>>,
 }
@@ -77,20 +77,31 @@ impl FontRegistry {
         self.faces.get(&id)
     }
 
-    fn fallback_store(&self) -> &FontStore {
-        self.store.get_or_init(|| {
-            let mut store = FontStore::new();
-            for (_, blob) in &self.registered {
-                let _ = store.register_slice(blob.data());
-            }
-            store
-        })
+    fn fallback_store(&self) -> Result<&FontStore> {
+        self.store
+            .get_or_init(|| {
+                let mut store = FontStore::new();
+                for (expected_id, blob) in &self.registered {
+                    let raster = store
+                        .register_slice(blob.data())
+                        .map_err(|e| format!("register fallback font {expected_id}: {e}"))?;
+                    if raster.to_u32() != *expected_id {
+                        return Err(format!(
+                            "font registry ids diverged: expected {expected_id}, got {}",
+                            raster.to_u32()
+                        ));
+                    }
+                }
+                Ok(store)
+            })
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))
     }
 
     /// Shapes a text run the layout left unshaped (its CSS `font` shorthand), through the
     /// requirement's chain, character by character to the first face that has the glyph.
     pub fn shape_fallback(&self, text: &str, font: &str, rtl: bool, small_caps: bool, letter_spacing: f32, word_spacing: f32) -> Result<(f32, ShapedRuns)> {
-        let store = self.fallback_store();
+        let store = self.fallback_store()?;
         let spec = parse_css_font(font)?;
         let key = format!("{}|{}|{}", spec.family.to_lowercase(), u8::from(spec.bold), u8::from(spec.italic));
         let chain = self.chains.get(&key).cloned().unwrap_or_else(|| vec![FontId::base_latin(spec.bold, spec.italic)]);

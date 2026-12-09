@@ -5,45 +5,73 @@
 //! it is installed on first need (`cjk.rs`), and until then those scripts fall back to the Latin
 //! faces, as Desktop's do (it ships no CJK faces at all).
 //!
-//! Loaded face bytes are shared process-wide behind `vello::peniko::Blob<u8>` (`Arc`-backed) so
-//! multiple documents, families aliasing the same substitute face, and layout/rendering stages do
-//! not duplicate multi-megabyte font blobs.
+//! Loaded face bytes are deduplicated process-wide behind weak `vello::peniko::WeakBlob<u8>`
+//! entries so active documents and aliased families share one `Blob<u8>` allocation while font
+//! memory frees automatically as soon as the last document referencing a face closes.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use betteroffice_fonts::{BundledFontOptions, BundledFonts, FontFaceHandle, FontLoading, FontManager, FontPack, FontProvider, FontSource, LastResortOffice};
-use vello::peniko::Blob;
+use vello::peniko::{Blob, WeakBlob};
 
-/// Cap on process-wide cached font blobs so unexpected font sets cannot grow without bound.
-const MAX_CACHED_FONT_BLOBS: usize = 128;
+/// Threshold at which dead weak entries are swept from the process-wide font tables.
+const PRUNE_THRESHOLD: usize = 64;
 
 type BundledBlobKey = (Option<PathBuf>, String, bool, bool);
 
-fn bundled_blobs() -> &'static Mutex<HashMap<BundledBlobKey, Blob<u8>>> {
-    static CACHE: OnceLock<Mutex<HashMap<BundledBlobKey, Blob<u8>>>> = OnceLock::new();
+enum SystemEntry {
+    Missing,
+    Loaded(WeakBlob<u8>),
+}
+
+fn bundled_blobs() -> &'static Mutex<HashMap<BundledBlobKey, WeakBlob<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<BundledBlobKey, WeakBlob<u8>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn system_blobs() -> &'static Mutex<HashMap<PathBuf, Option<Blob<u8>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Blob<u8>>>>> = OnceLock::new();
+fn system_blobs() -> &'static Mutex<HashMap<PathBuf, SystemEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SystemEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Reads an OS font file at most once per process and shares its bytes as an `Arc`-backed `Blob`.
+/// Reads an OS font file and shares its bytes as a weak-cached `Blob<u8>` while any open
+/// document holds it; frees automatically when all referencing documents close.
 pub fn load_system_blob(path: &Path) -> Option<Blob<u8>> {
-    if let Ok(cache) = system_blobs().lock()
-        && let Some(hit) = cache.get(path)
-    {
-        return hit.clone();
+    if let Ok(cache) = system_blobs().lock() {
+        match cache.get(path) {
+            Some(SystemEntry::Missing) => return None,
+            Some(SystemEntry::Loaded(weak)) => {
+                if let Some(blob) = weak.upgrade() {
+                    return Some(blob);
+                }
+            }
+            None => {}
+        }
     }
     let loaded = std::fs::read(path).ok().map(Blob::from);
     if let Ok(mut cache) = system_blobs().lock() {
-        if cache.len() >= MAX_CACHED_FONT_BLOBS {
-            cache.clear();
+        if cache.len() >= PRUNE_THRESHOLD {
+            cache.retain(|_, entry| match entry {
+                SystemEntry::Missing => true,
+                SystemEntry::Loaded(w) => w.upgrade().is_some(),
+            });
         }
-        cache.insert(path.to_path_buf(), loaded.clone());
+        match &loaded {
+            Some(blob) => {
+                // Another thread may have inserted while we read from disk; prefer the live one.
+                if let Some(SystemEntry::Loaded(existing)) = cache.get(path)
+                    && let Some(live) = existing.upgrade()
+                {
+                    return Some(live);
+                }
+                cache.insert(path.to_path_buf(), SystemEntry::Loaded(blob.downgrade()));
+            }
+            None => {
+                cache.insert(path.to_path_buf(), SystemEntry::Missing);
+            }
+        }
     }
     loaded
 }
@@ -92,21 +120,25 @@ impl FontPacks {
         self.provider.resolve_script_fallback(script, bold, false)
     }
 
-    /// Loads `handle`'s bytes into a process-wide shared `Blob<u8>`, returning a cheap `Arc`
-    /// clone on repeat loads of the same face across families or open documents.
+    /// Loads `handle`'s bytes into a process-wide weak-cached `Blob<u8>`, sharing one allocation
+    /// across aliased families and concurrent open documents without pinning closed fonts in RAM.
     pub fn load_blob(&self, handle: &FontFaceHandle) -> Option<Blob<u8>> {
         let key = (self.provider.cjk_dir.clone(), handle.family.clone(), handle.bold, handle.italic);
         if let Ok(cache) = bundled_blobs().lock()
-            && let Some(hit) = cache.get(&key)
+            && let Some(weak) = cache.get(&key)
+            && let Some(hit) = weak.upgrade()
         {
-            return Some(hit.clone());
+            return Some(hit);
         }
         let blob = Blob::from(handle.load().ok()?);
         if let Ok(mut cache) = bundled_blobs().lock() {
-            if cache.len() >= MAX_CACHED_FONT_BLOBS {
-                cache.clear();
+            if let Some(existing) = cache.get(&key).and_then(WeakBlob::upgrade) {
+                return Some(existing);
             }
-            return Some(cache.entry(key).or_insert_with(|| blob).clone());
+            if cache.len() >= PRUNE_THRESHOLD {
+                cache.retain(|_, w| w.upgrade().is_some());
+            }
+            cache.insert(key, blob.downgrade());
         }
         Some(blob)
     }

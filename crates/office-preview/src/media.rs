@@ -5,13 +5,19 @@
 //! proportionally while preserving normalized crop coordinates), and bounds resident decoded RGBA8
 //! buffers per open document to [`DECODED_IMAGE_CACHE_BYTES`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 
 use docx_raster::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 use image::ImageDecoder as _;
 use image::imageops::FilterType;
+use sha2::{Digest as _, Sha256};
 use vello::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
+
+/// Keys longer than this (such as multi-megabyte inline `data:` URLs) are hashed before storing
+/// in the LRU map so encoded payloads are never retained as map keys.
+const MAX_RAW_KEY_BYTES: usize = 256;
 
 /// Maximum decoded RGBA8 bytes kept resident in a single document's lazy media cache (`16 MiB`).
 pub const DECODED_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -107,14 +113,23 @@ impl DecodedImageCache {
 
     /// Returns a cached decoded image (cheap `Blob` `Arc` clone) or decodes lazily via `decode`,
     /// evicting the least-recently-used entries to stay within `max_bytes`.
+    fn compact_key(key: &str) -> Cow<'_, str> {
+        if key.len() <= MAX_RAW_KEY_BYTES {
+            return Cow::Borrowed(key);
+        }
+        let digest: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        Cow::Owned(format!("sha256:{digest}"))
+    }
+
     pub fn get_or_decode(
         &mut self,
         key: &str,
         decode: impl FnOnce() -> Result<ImageData, String>,
     ) -> Result<ImageData, String> {
+        let key = Self::compact_key(key);
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        if let Some(entry) = self.entries.get_mut(key) {
+        if let Some(entry) = self.entries.get_mut(key.as_ref()) {
             entry.last_used = tick;
             return entry.result.clone();
         }
@@ -126,7 +141,7 @@ impl DecodedImageCache {
                     self.evict_for(bytes);
                     self.total_bytes = self.total_bytes.saturating_add(bytes);
                     self.entries.insert(
-                        key.to_owned(),
+                        key.into_owned(),
                         CacheEntry { result: result.clone(), bytes, last_used: tick },
                     );
                 }
@@ -137,7 +152,7 @@ impl DecodedImageCache {
                 }
                 self.error_count += 1;
                 self.entries.insert(
-                    key.to_owned(),
+                    key.into_owned(),
                     CacheEntry { result: result.clone(), bytes: 0, last_used: tick },
                 );
             }

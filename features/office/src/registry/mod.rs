@@ -87,6 +87,8 @@ impl PageDraw {
 
 pub(super) struct Doc {
     kind: Kind,
+    /// Original OOXML bytes retained so the document can reopen on engine restart/retry.
+    pub(super) bytes: Arc<Vec<u8>>,
     pub(super) state: State,
     pub(super) version: u64,
     zoom: f32,
@@ -112,13 +114,12 @@ pub struct OpenAnswer {
 
 type OpenCallback = Box<dyn FnOnce(OpenAnswer)>;
 
-/// Explicit lifecycle state machine for one Office file. Raw OOXML bytes live only in
-/// pre-open states and drop as soon as the sidecar confirms `Response::Opened`.
+/// Explicit lifecycle state machine for one Office file.
 pub(super) enum State {
     /// Waiting for opencode-office-engine to download/verify/start (or waiting for Retry after failure).
-    WaitingForEngine { waiters: Vec<(OpenCallback, usize)>, bytes: Arc<Vec<u8>> },
+    WaitingForEngine { waiters: Vec<(OpenCallback, usize)> },
     /// Sent Request::Open to the running sidecar; waiting for Response::Opened or Response::Failed.
-    Opening { waiters: Vec<(OpenCallback, usize)>, bytes: Arc<Vec<u8>> },
+    Opening { waiters: Vec<(OpenCallback, usize)> },
     Open(Box<Open>),
     RenderFailed(String),
     Failed,
@@ -225,7 +226,8 @@ pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>,
                     id,
                     Doc {
                         kind,
-                        state: State::Opening { waiters: vec![(Box::new(done), size)], bytes },
+                        bytes,
+                        state: State::Opening { waiters: vec![(Box::new(done), size)] },
                         version: 1,
                         zoom: 1.0,
                         width: 0.0,
@@ -238,7 +240,8 @@ pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>,
                     id,
                     Doc {
                         kind,
-                        state: State::WaitingForEngine { waiters: vec![(Box::new(done), size)], bytes },
+                        bytes,
+                        state: State::WaitingForEngine { waiters: vec![(Box::new(done), size)] },
                         version: 1,
                         zoom: 1.0,
                         width: 0.0,
@@ -252,7 +255,8 @@ pub fn open(kind: Kind, bytes: Vec<u8>, size: usize, waker: Option<rune::Waker>,
                     id,
                     Doc {
                         kind,
-                        state: State::WaitingForEngine { waiters: Vec::new(), bytes },
+                        bytes,
+                        state: State::WaitingForEngine { waiters: Vec::new() },
                         version: 1,
                         zoom: 1.0,
                         width: 0.0,
@@ -328,11 +332,10 @@ fn on_engine_status(r: &mut Registry, status: EngineStatus) -> bool {
     match status {
         EngineStatus::Ready => {
             for (id, doc) in r.docs.iter_mut() {
-                if matches!(doc.state, State::WaitingForEngine { .. })
-                    && let State::WaitingForEngine { waiters, bytes } = std::mem::replace(&mut doc.state, State::Failed)
-                {
-                    send_open(*id, doc.kind, &bytes);
-                    doc.state = State::Opening { waiters, bytes };
+                if let State::WaitingForEngine { waiters } = &mut doc.state {
+                    let waiters = std::mem::take(waiters);
+                    send_open(*id, doc.kind, &doc.bytes);
+                    doc.state = State::Opening { waiters };
                     doc.version += 1;
                     changed = true;
                 }
@@ -342,8 +345,8 @@ fn on_engine_status(r: &mut Registry, status: EngineStatus) -> bool {
             let _ = crate::gpu_lane::on_engine_stopped();
             let reason = fault.to_string();
             for (id, doc) in r.docs.iter_mut() {
-                match std::mem::replace(&mut doc.state, State::Failed) {
-                    State::WaitingForEngine { mut waiters, bytes } | State::Opening { mut waiters, bytes } => {
+                match &mut doc.state {
+                    State::WaitingForEngine { waiters } | State::Opening { waiters } => {
                         for (done, size) in waiters.drain(..) {
                             done(OpenAnswer {
                                 size,
@@ -351,19 +354,17 @@ fn on_engine_status(r: &mut Registry, status: EngineStatus) -> bool {
                                 error: None,
                             });
                         }
-                        doc.state = State::WaitingForEngine { waiters: Vec::new(), bytes };
+                        doc.state = State::WaitingForEngine { waiters: Vec::new() };
                         doc.version += 1;
                         changed = true;
                     }
                     State::Open(_) => {
                         eprintln!("office: sidecar stopped while viewing doc {id}: {reason}");
-                        doc.state = State::RenderFailed(reason.clone());
+                        doc.state = State::WaitingForEngine { waiters: Vec::new() };
                         doc.version += 1;
                         changed = true;
                     }
-                    other @ (State::RenderFailed(_) | State::Failed) => {
-                        doc.state = other;
-                    }
+                    State::RenderFailed(_) | State::Failed => {}
                 }
             }
         }
@@ -405,14 +406,14 @@ fn on_message(r: &mut Registry, resp: Response, payload: Vec<u8>) -> bool {
         doc.version += 1;
     }
     if changed && is_bitmap {
-        bitmaps::enforce_global_budget(r, doc_id);
+        bitmaps::enforce_global_budget(r, Some(doc_id));
     }
     changed
 }
 
 fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
     match (&mut doc.state, resp) {
-        (State::Opening { waiters, .. }, Response::Opened { opened, .. }) => {
+        (State::Opening { waiters }, Response::Opened { opened, .. }) => {
             if opened.wants_cjk {
                 super::cjk::want();
             }
@@ -438,7 +439,7 @@ fn step_doc(id: u64, doc: &mut Doc, resp: Response, payload: Vec<u8>) -> bool {
             }));
             true
         }
-        (State::Opening { waiters, .. }, Response::Failed { error, .. }) => {
+        (State::Opening { waiters }, Response::Failed { error, .. }) => {
             eprintln!("office: {error}");
             if waiters.is_empty() {
                 doc.state = State::RenderFailed(error);

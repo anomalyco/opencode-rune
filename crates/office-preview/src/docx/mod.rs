@@ -42,8 +42,8 @@ impl Docx {
                 docx_layout::clear_measure_fonts();
             }
         }
-        let fonts = fonts::FontRegistry::load(&requirements, packs)?;
         let _clear_measure_fonts = MeasureFontsGuard;
+        let fonts = fonts::FontRegistry::load(&requirements, packs)?;
         let request = region_request(&package, Some(&fonts.chain_ids))?;
         engine.layout_document_with_regions_retained_json(&request.to_string()).map_err(anyhow::Error::msg)?;
         engine.build_display_list_frame(&json!({ "fontChains": fonts.chain_ids }).to_string(), 0).map_err(anyhow::Error::msg)?;

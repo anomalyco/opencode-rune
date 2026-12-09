@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::import::{self, Deferred};
 use super::sql;
-use crate::cache::{Cache, Doc, OutboxCache};
+use crate::cache::{Cache, OutboxCache};
 use crate::machine::draft_gc::{self, DraftGcEvent, DraftGcState, STARTUP_COLLECT_DELAY_MS};
 use crate::machine::write_behind::{self as wb, WriteBehindEffect, WriteBehindEvent, WriteBehindState};
 use crate::outbox;
@@ -44,7 +44,6 @@ pub(crate) enum Msg {
 
 type StateKey = (String, String);
 type Value = Option<Arc<str>>;
-type StateValue = (Value, u64);
 /// A document's text, draft journal revision (0: none), and dirty write generation.
 type DocValue = (Value, u64, u64);
 type PreviewKey = (String, String);
@@ -55,7 +54,7 @@ pub(crate) type CacheEntry = (i64, Arc<[u8]>);
 
 /// A write batch a buffer's machine asked for, tagged with the buffer.
 enum Batch {
-    State(Attempt, IndexMap<StateKey, StateValue>),
+    State(Attempt, IndexMap<StateKey, Value>),
     Docs(Attempt, IndexMap<String, DocValue>),
     Windows(Attempt, IndexMap<String, Option<WindowFrame>>),
     Previews(Attempt, IndexMap<PreviewKey, Option<Preview>>),
@@ -161,7 +160,7 @@ pub(crate) struct Writer {
     search_cache: super::search::index::IndexCache,
     clock: fn() -> i64,
     seq: Seq,
-    state: WriteBehindState<StateKey, StateValue>,
+    state: WriteBehindState<StateKey, Value>,
     docs: WriteBehindState<String, DocValue>,
     windows: WriteBehindState<String, Option<WindowFrame>>,
     previews: WriteBehindState<PreviewKey, Option<Preview>>,
@@ -260,7 +259,6 @@ impl Writer {
     /// The WAL holds frames to checkpoint (quit has work even with nothing queued).
     pub(crate) fn wal_dirty(&self) -> bool { !self.wal.is_clean() }
     pub(super) fn sqlite_bytes_handle(&self) -> Arc<AtomicUsize> { self.sqlite_bytes.clone() }
-    pub(super) fn shrink_memory_now(&mut self) { rows::shrink_memory(&self.conn, &self.sqlite_bytes); }
 
     pub(crate) fn run(mut self, rx: Receiver<Msg>, queue: super::SharedQueue, urgent: Arc<std::sync::atomic::AtomicU64>) {
         let (gc, effects) = draft_gc::initial(&mut self.seq, (self.clock)(), STARTUP_COLLECT_DELAY_MS);
@@ -460,7 +458,7 @@ impl Writer {
         }
     }
 
-    fn state_event(&mut self, event: WriteBehindEvent<StateKey, StateValue>) {
+    fn state_event(&mut self, event: WriteBehindEvent<StateKey, Value>) {
         let out = step_buffer(&mut self.seq, &mut self.state, event, STATE_MS, "state", &mut self.timers);
         self.commit(out.into_iter().map(|(a, m)| Batch::State(a, m)).collect());
     }
@@ -568,11 +566,11 @@ impl Writer {
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::CommitSoon => return true,
-            Cmd::ShrinkMemory => self.shrink_memory_now(),
-            Cmd::State { name, key, value, seq } => self.state_event(WriteBehindEvent::Set { key: (name, key), value: (value, seq) }),
-            Cmd::ClearState { name, seq } => {
+            Cmd::ShrinkMemory => rows::shrink_memory(&self.conn, &self.sqlite_bytes),
+            Cmd::State { name, key, value } => self.state_event(WriteBehindEvent::Set { key: (name, key), value }),
+            Cmd::ClearState { name } => {
                 let n = name.clone();
-                self.state_event(WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &StateValue| k.0 == n)));
+                self.state_event(WriteBehindEvent::Drop(Box::new(move |k: &StateKey, _: &Value| k.0 == n)));
                 let boot = crate::in_boot_record(&name, "");
                 let unstamp = boot && self.stamp == Stamp::Carried;
                 let done = (|| -> rusqlite::Result<usize> {
@@ -586,7 +584,6 @@ impl Writer {
                 })();
                 note(&done);
                 if let Ok(n) = done {
-                    self.cache().clear_state_dirty(&name, seq);
                     stats::record_tx(n > 0);
                     if n > 0 {
                         stats::record_state(name.len());
@@ -676,21 +673,7 @@ impl Writer {
                 }
                 ran(done);
             }
-            Cmd::LoadDocs { keys, done } => {
-                for key in keys {
-                    if !matches!(self.cache().docs.get(&key), Some(Doc::Stored)) {
-                        continue;
-                    }
-                    if let Ok(Some(text)) = sql::read_document(&self.conn, &key) {
-                        let mut cache = self.cache();
-                        // A write since the request already put the newer text in memory.
-                        if matches!(cache.docs.get(&key), Some(Doc::Stored)) {
-                            cache.docs.insert(key, Doc::Present(text.into()));
-                        }
-                    }
-                }
-                ran(done);
-            }
+            Cmd::LoadDocs { keys, done } => rows::load_docs(&self.conn, &self.cache, keys, done),
             Cmd::LoadOutbox { done } => {
                 if let Ok(all) = sql::read_outbox(&self.conn) {
                     let mut cache = self.cache();

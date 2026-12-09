@@ -221,18 +221,8 @@ pub(crate) use outbox::OutboxOp;
 
 /// What the stores send the storage thread (or the web backend).
 pub(crate) enum Cmd {
-    State {
-        name: String,
-        key: String,
-        value: Option<Arc<str>>,
-        #[cfg(not(target_arch = "wasm32"))]
-        seq: u64,
-    },
-    ClearState {
-        name: String,
-        #[cfg(not(target_arch = "wasm32"))]
-        seq: u64,
-    },
+    State { name: String, key: String, value: Option<Arc<str>> },
+    ClearState { name: String },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
@@ -365,17 +355,21 @@ impl Storage {
         self.inner.cache.try_lock().map_or(0, |c| c.estimated_bytes())
     }
 
-    /// Evicts cold non-boot namespaces and clean hydrated documents from the in-memory read cache
-    /// (preserving boot state and any uncommitted writes) and asks SQLite to release idle page
-    /// cache memory. Non-blocking: skips if the cache mutex is currently contended.
+    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored`, drops empty
+    /// forgotten window namespaces, shrinks over-allocated maps, and asynchronously asks a running
+    /// SQLite writer thread to release idle page-cache memory. Never downgrades loaded state
+    /// namespaces and never blocks on SQLite or cache contention.
     pub fn trim_cold(&self) -> usize {
-        let (evict_state, evict_docs) = self.inner.backend.evictable();
-        if !evict_state && !evict_docs {
-            return 0;
+        let evict_docs = self.inner.backend.evictable();
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs));
+        if evict_docs {
+            self.inner.backend.shrink_memory();
         }
-        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_state, evict_docs));
-        self.inner.backend.shrink_memory();
         freed
+    }
+
+    pub(crate) fn tracks_dirty_docs(&self) -> bool {
+        self.inner.backend.tracks_dirty_docs()
     }
 
     /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when

@@ -21,7 +21,7 @@ pub(super) fn apply(tx: &Connection, batch: &Batch, now: i64, touched: &HashMap<
     let mut search_dirty = false;
     match batch {
         Batch::State(_, rows) => {
-            for ((name, key), (value, _)) in rows {
+            for ((name, key), value) in rows {
                 let before = tx.total_changes();
                 sql::put_state(tx, name, key, value.as_deref(), now)?;
                 if tx.total_changes() != before {
@@ -159,38 +159,57 @@ pub(super) fn cmd_name(cmd: &Cmd) -> &'static str {
     }
 }
 
-/// Clears dirty-write pins in `cache` for namespaces and documents whose latest generation landed
-/// in `batches`, leaving any entry superseded by a newer concurrent write pinned.
+/// Clears dirty-write pins in `cache` for documents whose latest generation landed in `batches`,
+/// leaving any document superseded by a newer concurrent write pinned.
 pub(super) fn clear_committed_dirty(cache: &Mutex<Cache>, batches: &[Batch]) {
-    let mut state_max: HashMap<&str, u64> = HashMap::new();
     let mut doc_gens: Vec<(&str, u64)> = Vec::new();
     for batch in batches {
-        match batch {
-            Batch::State(_, rows) => {
-                for ((name, _), (_, seq)) in rows {
-                    state_max
-                        .entry(name.as_str())
-                        .and_modify(|g| *g = (*g).max(*seq))
-                        .or_insert(*seq);
-                }
-            }
-            Batch::Docs(_, rows) => {
-                for (key, (_, _, seq)) in rows {
+        if let Batch::Docs(_, rows) = batch {
+            for (key, (_, _, seq)) in rows {
+                if *seq > 0 {
                     doc_gens.push((key.as_str(), *seq));
                 }
             }
-            _ => {}
         }
     }
-    if state_max.is_empty() && doc_gens.is_empty() {
+    if doc_gens.is_empty() {
         return;
     }
     let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (name, seq) in state_max {
-        guard.clear_state_dirty(name, seq);
-    }
     for (key, seq) in doc_gens {
         guard.clear_doc_dirty(key, seq);
+    }
+}
+
+/// Hydrates `keys` from SQLite while pinning them against concurrent `trim_cold` until `done` runs.
+pub(super) fn load_docs(conn: &Connection, cache: &Mutex<Cache>, keys: Vec<String>, done: Option<crate::Loaded>) {
+    let mut pinned = Vec::new();
+    for key in keys {
+        let is_stored = {
+            let guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            matches!(guard.docs.get(&key), Some(crate::cache::Doc::Stored))
+        };
+        if !is_stored {
+            continue;
+        }
+        if let Ok(Some(text)) = sql::read_document(conn, &key) {
+            let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A write since the request already put the newer text in memory.
+            if matches!(guard.docs.get(&key), Some(crate::cache::Doc::Stored)) {
+                guard.pin_doc_load(&key);
+                guard.docs.insert(key.clone(), crate::cache::Doc::Present(text.into()));
+                pinned.push(key);
+            }
+        }
+    }
+    if let Some(done) = done {
+        done();
+    }
+    if !pinned.is_empty() {
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in &pinned {
+            guard.finish_doc_load(key);
+        }
     }
 }
 

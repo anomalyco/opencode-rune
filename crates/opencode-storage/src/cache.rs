@@ -49,6 +49,18 @@ pub(crate) enum Doc {
     Stored,
 }
 
+/// Explicit eviction guard for freshly loaded documents so `trim_cold` never drops a document
+/// while an active `LoadDocs` callback or woken UI frame is about to read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocGuard {
+    /// Protected while `count` in-flight `LoadDocs` callbacks are running; `read` records whether
+    /// a callback already consumed the loaded text.
+    Pinned { count: u32, read: bool },
+    /// Delivered to cache by `LoadDocs` without yet being read by the woken caller; one rest pass
+    /// clears this guard instead of evicting immediately.
+    JustLoaded,
+}
+
 /// What the outbox holds in memory.
 #[derive(Debug, Default)]
 pub(crate) enum OutboxCache {
@@ -69,11 +81,11 @@ pub(crate) struct Cache {
     /// version, and xxh3), so writing an unchanged one costs nothing.
     pub preview_sums: HashMap<(String, String), (i64, u64)>,
     pub cache_sums: HashMap<String, (i64, u64)>,
-    /// Monotonic write generation and uncommitted dirty sets guarding [`Self::trim_cold`]:
-    /// an entry stays pinned in memory until its matching generation commits to backing storage.
+    /// Monotonic write generation and uncommitted document dirty set guarding [`Self::trim_cold`]:
+    /// a document stays pinned until its matching generation commits to backing storage.
     pub(crate) write_gen: u64,
-    pub(crate) dirty_state: HashMap<String, u64>,
     pub(crate) dirty_docs: HashMap<String, u64>,
+    pub(crate) doc_guards: HashMap<String, DocGuard>,
     /// Every namespace is in memory: an in-memory store, or a fresh database.
     pub complete: bool,
     /// Whether every stored document's key is known (the web backend learns them once its
@@ -133,76 +145,91 @@ impl Cache {
         ns.revision()
     }
 
-    /// Marks `name` as having an uncommitted write at a fresh monotonic generation.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn mark_state_dirty(&mut self, name: &str) -> u64 {
-        self.write_gen = self.write_gen.wrapping_add(1).max(1);
-        let seq = self.write_gen;
-        self.dirty_state.insert(name.to_owned(), seq);
-        seq
-    }
-
     /// Marks document `key` as having an uncommitted write at a fresh monotonic generation.
     pub fn mark_doc_dirty(&mut self, key: &str) -> u64 {
         self.write_gen = self.write_gen.wrapping_add(1).max(1);
         let seq = self.write_gen;
         self.dirty_docs.insert(key.to_owned(), seq);
+        if matches!(self.doc_guards.get(key), Some(DocGuard::JustLoaded)) {
+            self.doc_guards.remove(key);
+        }
         seq
     }
 
-    /// Clears the dirty pin for `name` only if no newer write superseded `gen`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn clear_state_dirty(&mut self, name: &str, seq: u64) {
-        if self.dirty_state.get(name) == Some(&seq) {
-            self.dirty_state.remove(name);
-        }
-    }
-
-    /// Clears the dirty pin for document `key` only if no newer write superseded `gen`.
+    /// Clears the dirty pin for document `key` only if no newer write superseded `seq`.
     pub fn clear_doc_dirty(&mut self, key: &str, seq: u64) {
         if self.dirty_docs.get(key) == Some(&seq) {
             self.dirty_docs.remove(key);
         }
     }
 
-    /// Evicts cold non-boot namespaces (`Loaded` -> `Unloaded`, preserving `revision`) and clean
-    /// hydrated documents (`Doc::Present` -> `Doc::Stored`) so they re-hydrate cleanly from
-    /// backing storage on next read. Never evicts boot namespaces or entries with uncommitted
-    /// writes in `dirty_state` / `dirty_docs`. Returns approximate heap bytes released.
-    pub fn trim_cold(&mut self, evict_state: bool, evict_docs: bool) -> usize {
-        let mut freed = 0usize;
-        if evict_state {
-            for (name, ns) in &mut self.state {
-                if crate::is_boot_namespace(name) || self.dirty_state.contains_key(name) {
-                    continue;
-                }
-                if let Namespace::Loaded { rows, revision } = ns
-                    && !rows.is_empty()
-                {
-                    freed = freed.saturating_add(rows_bytes(rows));
-                    *ns = Namespace::Unloaded { written: BTreeMap::new(), revision: *revision };
-                }
+    /// Pins `key` while `LoadDocs` runs its completion callback so `trim_cold` cannot evict it.
+    pub fn pin_doc_load(&mut self, key: &str) {
+        match self.doc_guards.get_mut(key) {
+            Some(DocGuard::Pinned { count, .. }) => *count = count.saturating_add(1),
+            _ => {
+                self.doc_guards.insert(key.to_owned(), DocGuard::Pinned { count: 1, read: false });
             }
-            // Drop empty cleared window namespaces whose window frame was already forgotten.
-            let windows = &self.windows;
-            let dirty_state = &self.dirty_state;
-            self.state.retain(|name, ns| {
-                if let Some(wid) = name.strip_prefix("opencode.window.").and_then(|s| s.strip_suffix(".dat"))
-                    && !windows.contains_key(wid)
-                    && !dirty_state.contains_key(name)
-                    && matches!(ns, Namespace::Loaded { rows, .. } if rows.is_empty())
-                {
-                    freed = freed.saturating_add(name.capacity());
-                    return false;
-                }
-                true
-            });
-            shrink_map(&mut self.state);
         }
+    }
+
+    /// Releases a `LoadDocs` pin: if the callback already read `key`, makes it evictable at once;
+    /// otherwise keeps a one-pass `JustLoaded` grace so a woken UI frame reads it reliably.
+    pub fn finish_doc_load(&mut self, key: &str) {
+        match self.doc_guards.get_mut(key) {
+            Some(DocGuard::Pinned { count, .. }) if *count > 1 => *count -= 1,
+            Some(DocGuard::Pinned { read: true, .. }) => {
+                self.doc_guards.remove(key);
+            }
+            Some(DocGuard::Pinned { read: false, .. }) => {
+                self.doc_guards.insert(key.to_owned(), DocGuard::JustLoaded);
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that a caller read `Doc::Present` for `key`, clearing any `JustLoaded` grace.
+    pub fn note_doc_read(&mut self, key: &str) {
+        match self.doc_guards.get_mut(key) {
+            Some(DocGuard::Pinned { read, .. }) => *read = true,
+            Some(DocGuard::JustLoaded) => {
+                self.doc_guards.remove(key);
+            }
+            None => {}
+        }
+    }
+
+    /// Evicts clean, delivered `Doc::Present` entries to `Doc::Stored` (preserving uncommitted
+    /// `dirty_docs`, active `LoadDocs` pins, and one grace pass for `JustLoaded` docs), prunes
+    /// empty forgotten `opencode.window.*` namespaces, and shrinks over-allocated maps.
+    /// Loaded `state` namespaces are never downgraded to `Unloaded`.
+    pub fn trim_cold(&mut self, evict_docs: bool) -> usize {
+        let mut freed = 0usize;
+        // Drop empty cleared window namespaces whose window frame was already forgotten.
+        let windows = &self.windows;
+        self.state.retain(|name, ns| {
+            if let Some(wid) = name.strip_prefix("opencode.window.").and_then(|s| s.strip_suffix(".dat"))
+                && !windows.contains_key(wid)
+                && matches!(ns, Namespace::Loaded { rows, .. } if rows.is_empty())
+            {
+                freed = freed.saturating_add(name.capacity());
+                return false;
+            }
+            true
+        });
+        shrink_map(&mut self.state);
         if evict_docs {
             for (key, doc) in &mut self.docs {
                 if self.dirty_docs.contains_key(key) {
                     continue;
+                }
+                match self.doc_guards.get(key).copied() {
+                    Some(DocGuard::Pinned { .. }) => continue,
+                    Some(DocGuard::JustLoaded) => {
+                        self.doc_guards.remove(key);
+                        continue;
+                    }
+                    None => {}
                 }
                 if let Doc::Present(text) = doc {
                     freed = freed.saturating_add(text.len());
@@ -211,8 +238,8 @@ impl Cache {
             }
             shrink_map(&mut self.docs);
         }
-        shrink_map(&mut self.dirty_state);
         shrink_map(&mut self.dirty_docs);
+        shrink_map(&mut self.doc_guards);
         shrink_map(&mut self.preview_sums);
         shrink_map(&mut self.cache_sums);
         freed
