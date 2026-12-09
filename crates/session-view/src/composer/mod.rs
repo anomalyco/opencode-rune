@@ -27,15 +27,19 @@ pub const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 /// Shell mode's editor (`editor.tsx:322`): the prompt's 13/20 at 440 in the mono face, -0.04 tracking.
 pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
-/// Where sent prompt `local` shows up. Near the timeline's end (`at_end`, or detached within the
-/// Jump-to-latest threshold), every prompt — short, wrapped, attachment-only, or scrolled past
-/// `COMPOSER_MAX_H` — rises cleanly out of the composer on one unified `SLIDE` spring while
-/// `scroll_to_y(..., f32::MAX)` re-attaches `stick_bottom` (remounting any culled virtual rows
-/// under `Commit::Instant` inside Rune's `scroll_to_offsets`). Read past the Jump-to-latest
-/// threshold (`far`), the timeline cuts straight to its end while the composer shrinks smoothly.
+/// Where sent prompt `local` shows up. When the tail sits inside the mounted `0.5`-viewport
+/// bottom overscan (`at_end`, or detached close enough that the new row mounts in `commit_for`),
+/// every prompt rises cleanly out of the composer on `SLIDE` while `scroll_to_y(..., f32::MAX)`
+/// re-attaches `stick_bottom`. Further up, the timeline cuts straight to its end (remounting
+/// culled virtual rows under `Commit::Instant`) while the composer shrinks smoothly.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     let at_end = s.ends().at_end(session);
-    let was_far = !at_end && s.ends().far(session);
+    let has_attachments = !opencode_kit::mention::user_path_attachments(local).is_empty()
+        || !opencode_kit::model::user_files(local).is_empty();
+    let reserve = if has_attachments { 80.0 } else { 0.0 };
+    let tail_mounted = at_end
+        || (!s.ends().far(session)
+            && s.ends().recall.marks(session).tail_in_overscan(crate::timeline::BOTTOM_OVERSCAN, reserve));
     if !at_end {
         s.ends_mut().set_at_end(session, true);
         tx.scroll_to_y(format!("scroll-{session}"), f32::MAX);
@@ -46,14 +50,11 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
         tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
         tx.follow_edge();
-        if was_far {
-            s.working_state().fades.cut();
-        } else {
-            if !at_end {
-                s.working_state().fades.note_near_tail(session, s.clock());
-            }
+        if tail_mounted {
             tx.unclipped_flights();
             attachments::launch_prompt(s, session, local, from, tx);
+        } else {
+            s.working_state().fades.cut();
         }
     } else {
         s.working_state().fades.cut();

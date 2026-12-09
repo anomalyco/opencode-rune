@@ -115,8 +115,7 @@ pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(Que
             srv.rewrite_queue(&session, None, Some(&replace), &abort, &mut progress)
         }
         Operation::Edit(e) => {
-            let id = moved_id(e);
-            srv.steer_edit(&session, &e.original, &id, &e.admission, &abort, &mut progress)
+            srv.steer_edit(&session, &e.original, &e.moved_id, &e.admission, &abort, &mut progress)
         }
         _ => Ok(()),
     };
@@ -222,7 +221,7 @@ fn queue_progress(host: &mut dyn QueueHost, session: &str, attempt: Attempt, pro
                 .get(session)
                 .and_then(|q| q.running())
                 .and_then(|(a, o)| match o {
-                    Operation::Edit(e) if a == attempt && e.delivery == Delivery::Steer => Some(moved_id(e)),
+                    Operation::Edit(e) if a == attempt && e.delivery == Delivery::Steer => Some(e.moved_id.clone()),
                     _ => None,
                 });
             if let Some(id) = steered_id {
@@ -283,12 +282,12 @@ fn fixture_rewrite(host: &mut dyn QueueHost, session: &str, operation: &Operatio
 }
 
 fn optimistic_steer_edit(host: &mut dyn QueueHost, session: &str, e: &EditOp, remove_original: bool) {
-    let id = moved_id(e);
-    opencode_kit::model::set_user_files(&id, e.prompt.files.clone());
-    opencode_kit::mention::set_user_path_attachments(&id, e.prompt.paths.clone());
+    let id = &e.moved_id;
+    opencode_kit::model::set_user_files(id, e.prompt.files.clone());
+    opencode_kit::mention::set_user_path_attachments(id, e.prompt.paths.clone());
     let comments = opencode_kit::model::user_comments(&e.original).to_vec();
     if !comments.is_empty() {
-        opencode_kit::model::set_user_comments(&id, comments);
+        opencode_kit::model::set_user_comments(id, comments);
     }
     {
         let inbox = host.inboxes_mut().entry(session.to_owned()).or_default();
@@ -302,7 +301,7 @@ fn optimistic_steer_edit(host: &mut dyn QueueHost, session: &str, e: &EditOp, re
             files: e.prompt.files.clone(),
         });
     }
-    host.on_steered(session, &id);
+    host.on_steered(session, id);
 }
 
 pub(super) fn rollback_optimistic_op(
@@ -316,23 +315,24 @@ pub(super) fn rollback_optimistic_op(
             if let Some(inbox) = host.inboxes_mut().get_mut(session) {
                 inbox.set_delivery(id, Delivery::Queue);
             }
+            if !host.transcripts().get(session).is_some_and(|t| t.contains_id(id)) {
+                host.on_steer_reverted(session, id);
+            }
         }
         Operation::Edit(e) if e.delivery == Delivery::Steer && !e.admitted => {
-            let id = moved_id(e);
+            let id = e.moved_id.clone();
             if !keep_listed && let Some(inbox) = host.inboxes_mut().get_mut(session) {
                 inbox.remove(&id);
             }
-            if !host.transcripts().get(session).is_some_and(|t| t.contains_id(&id)) {
+            let still_present = host.transcripts().get(session).is_some_and(|t| t.contains_id(&id))
+                || host.inboxes().get(session).is_some_and(|ib| ib.items.iter().any(|i| i.id == id));
+            if !still_present {
                 opencode_kit::model::set_user_files(&id, Vec::new());
                 opencode_kit::mention::set_user_path_attachments(&id, Vec::new());
                 opencode_kit::model::set_user_comments(&id, Vec::new());
+                host.on_steer_reverted(session, &id);
             }
         }
         _ => {}
     }
-}
-
-/// The id a steered edit's replacement goes under.
-pub(super) fn moved_id(e: &EditOp) -> String {
-    e.moved.iter().find(|(o, _)| *o == e.original).map_or_else(opencode_kit::client::message_id, |(_, n)| n.clone())
 }

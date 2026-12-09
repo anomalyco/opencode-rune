@@ -23,7 +23,7 @@ pub mod view;
 pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, park_edit, resume_edit, rows};
 pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
-pub use view::{alternate_hint, alternate_hint_for_room, panel, pending_label, row_key};
+pub use view::{alternate_hint, alternate_hint_for_room, launch_row_steer, panel, pending_label, row_key};
 
 use crate::send_failed::{self, SendFailedHost, Sent, State as SendState};
 use machine::{Effect, Event, Operation, Stage};
@@ -190,6 +190,10 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// Notified when a steer prompt or steered edit is admitted for `session`.
     fn on_steered(&mut self, session: &str, id: &str) {
+        let _ = (session, id);
+    }
+    /// Notified when an optimistic steer or steered edit is rolled back before server admission.
+    fn on_steer_reverted(&mut self, session: &str, id: &str) {
         let _ = (session, id);
     }
     /// Notified when an own user prompt is enqueued via SSE (for recent-session recency).
@@ -603,7 +607,7 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
         && let Some((_, Operation::Edit(e))) = &inflight
         && e.delivery == Delivery::Steer
     {
-        let id = run::moved_id(e);
+        let id = e.moved_id.clone();
         if !already_delivered(&id) {
             keep_steer_edit = Some(InboxItem {
                 id,

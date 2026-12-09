@@ -45,7 +45,6 @@ pub struct Fades {
 struct Launched {
     count: u64,
     prompt: String,
-    near_tail: Option<(String, f64)>,
 }
 
 impl Default for Fades {
@@ -107,19 +106,6 @@ impl Fades {
         let l = self.launched.borrow();
         (l.prompt == prompt).then(|| l.count.saturating_sub(1))
     }
-    /// Marks a near-bottom (`!at_end && !far`) submit on `session` at `now` so `timeline::view`
-    /// widens bottom overscan on that commit frame alone to mount the destination row before jump.
-    pub fn note_near_tail(&self, session: &str, now: f64) {
-        self.launched.borrow_mut().near_tail = Some((session.to_owned(), now));
-    }
-    /// Whether `session` is committing a near-bottom submit at `now`.
-    pub fn near_tail(&self, session: &str, now: f64) -> bool {
-        self.launched
-            .borrow()
-            .near_tail
-            .as_ref()
-            .is_some_and(|(s, at)| s == session && (now - *at).abs() < 1e-6)
-    }
     /// Bumps the status-line match epoch without holding [`Self::pending_gate`]: for a
     /// scrolled-up submit that cuts the timeline straight to the bottom while the composer
     /// shrinks smoothly.
@@ -127,7 +113,6 @@ impl Fades {
         let mut l = self.launched.borrow_mut();
         l.count += 1;
         l.prompt.clear();
-        l.near_tail = None;
     }
     /// How many bubbles have launched, which keys the status line's match.
     pub fn launches(&self) -> u64 {

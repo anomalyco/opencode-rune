@@ -234,22 +234,21 @@ pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) -> ConfirmedEdit 
                 .get(&session)
                 .is_some_and(|i| i.items.iter().any(|it| it.id == cid && it.delivery == Delivery::Steer))
         };
-        if let Some(nid) = first_new_id.filter(|nid| is_steered(nid)) {
-            return ConfirmedEdit::Steered { id: nid };
+        if let Some(nid) = first_new_id.as_ref().filter(|nid| is_steered(nid)) {
+            return ConfirmedEdit::Steered { id: nid.clone() };
         }
         if is_steered(&original) {
             return ConfirmedEdit::Steered { id: original };
         }
-        return ConfirmedEdit::None;
     }
     let current = rows(host, &session);
-    let Some((k, row)) = current.iter().enumerate().find(|(_, r)| {
+    let Some((k, _)) = current.iter().enumerate().find(|(_, r)| {
         r.id == original || first_new_id.as_deref().is_some_and(|nid| r.id == nid)
     }) else {
         return ConfirmedEdit::None;
     };
     let parked = !host.queue_can_wait(&session) && k == 0;
-    let also_full = !row.pending && !parked && !opencode_ui::style::hover_none();
+    let also_full = !parked && !opencode_ui::style::hover_none();
     ConfirmedEdit::Queued { row_key: format!("queued-{origin}"), also_full }
 }
 

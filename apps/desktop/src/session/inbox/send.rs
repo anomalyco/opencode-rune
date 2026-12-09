@@ -46,12 +46,7 @@ impl App {
                 return;
             }
             if q.editing().is_some() {
-                let from = match self.kernel.slots.get(&crate::quote::QUOTE).items.first() {
-                    Some(qc) if self.composer.text.trim().is_empty() => {
-                        format!("{}/card/title", crate::quote_cards::chip_key(qc.key))
-                    }
-                    _ => "prompt".to_owned(),
-                };
+                let from = self.composer_launch_from(&self.composer.text);
                 match self.confirm_queue_edit(alternate) {
                     crate::queue::ConfirmedEdit::Steered { id: steered } => {
                         let stay_in_place =
@@ -62,28 +57,19 @@ impl App {
                             session_view::composer::land(self, &id, &steered, &from, tx);
                         }
                     }
-                    crate::queue::ConfirmedEdit::Queued { row_key, also_full } => {
+                    other => {
                         if session_view::TimelineHost::smooth_timeline(self)
                             && !session_view::TimelineHost::reduced_motion(self)
                         {
                             tx.animated();
                             tx.motion(opencode_ui::roll::SLIDE);
                             tx.follow_edge();
-                            tx.launch(from.as_str(), format!("{row_key}/edit"));
-                            if also_full {
-                                tx.launch(from.as_str(), format!("{row_key}/full"));
+                            if let crate::queue::ConfirmedEdit::Queued { row_key, also_full } = other {
+                                tx.launch(from.as_str(), format!("{row_key}/edit"));
+                                if also_full {
+                                    tx.launch(from.as_str(), format!("{row_key}/full/words"));
+                                }
                             }
-                        } else {
-                            tx.instant();
-                        }
-                    }
-                    crate::queue::ConfirmedEdit::None => {
-                        if session_view::TimelineHost::smooth_timeline(self)
-                            && !session_view::TimelineHost::reduced_motion(self)
-                        {
-                            tx.animated();
-                            tx.motion(opencode_ui::roll::SLIDE);
-                            tx.follow_edge();
                         } else {
                             tx.instant();
                         }
@@ -111,18 +97,9 @@ impl App {
             {
                 // The row `steer_first` will steer, from the key it shows under: none while a change
                 // is on its way or the first row is pending, so no flight launches for nothing.
-                if session_view::TimelineHost::smooth_timeline(self)
-                    && !session_view::TimelineHost::reduced_motion(self)
-                    && self.timeline_fx.ends.at_end(&id)
-                    && let Some(first) = crate::queue::first_steerable(self, &id)
-                {
+                if let Some(first) = crate::queue::first_steerable(self, &id) {
                     let from = crate::queue::row_key(self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id), &first);
-                    tx.animated();
-                    tx.motion(opencode_ui::roll::SLIDE);
-                    tx.follow_edge();
-                    tx.unclipped_flights();
-                    let gate = session_view::TimelineHost::working_state(self).fades.launch(&first.id);
-                    tx.launch_gated(from, first.steer_target_key(), gate);
+                    crate::queue::launch_row_steer(self, &id, &from, &first.id, &first.steer_target_key(), tx);
                 } else {
                     tx.instant();
                 }
@@ -149,7 +126,9 @@ impl App {
             return self.submit_shell(alternate, tx);
         }
         if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() {
-            if session_view::TimelineHost::smooth_timeline(self) {
+            if session_view::TimelineHost::smooth_timeline(self)
+                && !session_view::TimelineHost::reduced_motion(self)
+            {
                 tx.animated();
                 tx.motion(opencode_ui::roll::SLIDE);
                 if mode != SubmitMode::InPlace && self.settings.scroll_to_bottom_on_submit {
@@ -173,14 +152,16 @@ impl App {
         let has_slash_args = trimmed.contains(char::is_whitespace);
         let is_cd = matches!(trimmed.split_whitespace().next(), Some("/cd"));
         if self.run_slash(&wire.text, tx) {
-            if has_slash_args
-                && !is_cd
-                && self.composer.text.is_empty()
-                && session_view::TimelineHost::smooth_timeline(self)
-            {
-                tx.animated();
-                tx.motion(opencode_ui::roll::SLIDE);
-                tx.follow_edge();
+            if has_slash_args && !is_cd && self.composer.text.is_empty() {
+                if session_view::TimelineHost::smooth_timeline(self)
+                    && !session_view::TimelineHost::reduced_motion(self)
+                {
+                    tx.animated();
+                    tx.motion(opencode_ui::roll::SLIDE);
+                    tx.follow_edge();
+                } else {
+                    tx.instant();
+                }
             }
             return;
         }
@@ -208,13 +189,7 @@ impl App {
         };
         // Direct sends from a floating/inline comment field launch from that field; otherwise a
         // prompt of only composer quote chips leaves from its first chip, and any other from `"prompt"`.
-        let from = match launch_from {
-            Some(src) => src.to_owned(),
-            None => match self.kernel.slots.get(&crate::quote::QUOTE).items.first() {
-                Some(q) if wire.display.trim().is_empty() => format!("{}/card/title", crate::quote_cards::chip_key(q.key)),
-                _ => "prompt".to_owned(),
-            },
-        };
+        let from = launch_from.map_or_else(|| self.composer_launch_from(&wire.display), str::to_owned);
         let (agent, model) = self.picked_choice();
         // The server's user message takes this id, so it replaces the local copy below.
         let prompt = Prompt {
@@ -445,6 +420,15 @@ impl App {
         self.composer_ext.attach.paths = paths;
         self.composer_ext.attach.context = context;
         went.then(|| self.newest_send(before.as_deref()))
+    }
+
+    fn composer_launch_from(&self, text: &str) -> String {
+        match self.kernel.slots.get(&crate::quote::QUOTE).items.first() {
+            Some(q) if text.trim().is_empty() => {
+                format!("{}/card/title", crate::quote_cards::chip_key(q.key))
+            }
+            _ => "prompt".to_owned(),
+        }
     }
 
     /// Steers still wait after their run stopped: the server delivers them before any later

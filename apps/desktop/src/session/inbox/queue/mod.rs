@@ -230,6 +230,10 @@ impl QueueHost for App {
         self.steered(session, id);
     }
 
+    fn on_steer_reverted(&mut self, session: &str, id: &str) {
+        self.steer_reverted(session, id);
+    }
+
     fn on_prompt_accepted(&mut self, session: &str, id: &str) -> bool {
         self.prompt_accepted(session, id)
     }
