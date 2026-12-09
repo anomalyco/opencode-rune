@@ -646,7 +646,9 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
     let parked_len = s.checkout.slot.parked.len();
-    if parked_len > 0 {
+    if parked_len == 0 {
+        crate::tick::cancel_bg_servers_wake(s, tx);
+    } else {
         let poll_bg = crate::tick::should_poll_bg_servers(s, *s.clock, tx);
         let boot_ready = s.checkout.state_untracked().boot == Boot::Ready;
         if poll_bg || boot_ready {

@@ -78,16 +78,16 @@ pub(crate) mod stage {
     ];
 }
 
-/// Maximum interval (seconds) between full background polls during active resize drags.
 /// Minimum interval (seconds) between launch first-screen snapshot writes (`saved_list`,
 /// `saved_catalog`, `saved_gutters`) triggered by window hide / occlusion (`Cmd+Tab`).
 /// `save_on_close` and `save_on_quit` always save unconditionally.
 const HIDE_SNAPSHOT_COOLDOWN_SECS: f64 = 180.0;
 
 use crate::shell::tick_cadence::{
-    BG_SRV_WAKE_KEY, BgServerCadence, CADENCE_WAKE_KEY, PollCadence, PollCadenceDecision,
-    PollCadenceInput, PollMode, QuietStamp, apply_wake, capture_quiet_stamp, skip_mask_for,
-    step_bg_server_cadence, step_poll_cadence, system_skip_flags,
+    BG_SRV_WAKE_KEY, BgServerCadence, BgServerEvent, CADENCE_WAKE_KEY, PollCadence,
+    PollCadenceDecision, PollCadenceEvent, PollCadenceInput, PollMode, QuietStamp, apply_wake,
+    capture_quiet_stamp, skip_mask_for, step_bg_server_cadence, step_poll_cadence,
+    system_skip_flags,
 };
 
 /// Precomputed per-system deferral bitmasks (`1 B` per system) keyed by resolved `schedule_id`.
@@ -134,12 +134,6 @@ pub(crate) fn is_resize_dragging(s: &App) -> bool {
         )
 }
 
-/// True when the active `tick::poll` pass is throttled (`Quiet`, `Drag`, or `SameFrame`).
-#[inline]
-pub(crate) fn is_quiet_poll(s: &App) -> bool {
-    s.kernel.slots.try_untracked(&TICK_FRAME).is_some_and(|tf| tf.current_mode.get() != PollMode::Full)
-}
-
 #[inline]
 fn can_throttle(s: &App) -> bool {
     s.live() && !headless() && s.fixture_run.stage.is_none()
@@ -157,29 +151,56 @@ pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, tx: &mut Tx) -> bool
     let (dragging, throttle) = (is_resize_dragging(s), can_throttle(s));
     let tf = ensure_tick_frame(s);
     let mut state = tf.bg_srv_cadence.get();
-    let (should_poll, wake) = step_bg_server_cadence(&mut state, now, throttle, dragging, tf.current_mode.get());
+    let event = BgServerEvent::Poll { now, throttle, dragging, mode: tf.current_mode.get() };
+    let (should_poll, wake) = step_bg_server_cadence(&mut state, event);
     tf.bg_srv_cadence.set(state);
     apply_wake(tx, BG_SRV_WAKE_KEY, wake);
     should_poll
 }
 
+/// Resets [`BgServerCadence`] and cancels any pending `BG_SRV_WAKE_KEY` when zero parked servers remain.
+pub(crate) fn cancel_bg_servers_wake(s: &mut App, tx: &mut Tx) {
+    let Some(tf) = s.kernel.slots.try_untracked(&TICK_FRAME) else { return };
+    let mut state = tf.bg_srv_cadence.get();
+    let (_, wake) = step_bg_server_cadence(&mut state, BgServerEvent::Empty);
+    tf.bg_srv_cadence.set(state);
+    apply_wake(tx, BG_SRV_WAKE_KEY, wake);
+}
+
 fn select_poll_cadence(s: &mut App, now: f64, tx: &mut Tx) -> (PollCadenceDecision, QuietStamp) {
     let stamp = capture_quiet_stamp(s, tx);
+    let settings_busy = s
+        .kernel
+        .slots
+        .try_untracked(&crate::settings::SETTINGS_PAGES)
+        .is_some_and(|sp| sp.has_background_work());
     let input = PollCadenceInput {
         now,
         throttle: can_throttle(s),
         dragging: is_resize_dragging(s),
         input_active: tx.input_waiting() || tx.is_app_dragging(),
-        settings_open: s.settings_open(),
+        settings_active: s.settings_open() || settings_busy,
         stamp,
     };
     let tf = ensure_tick_frame(s);
     let mut state = tf.cadence.get();
-    let decision = step_poll_cadence(&mut state, input);
+    let decision = step_poll_cadence(&mut state, PollCadenceEvent::Begin(input));
     tf.cadence.set(state);
     tf.current_mode.set(decision.mode);
     apply_wake(tx, CADENCE_WAKE_KEY, decision.wake);
     (decision, stamp)
+}
+
+fn finish_poll_cadence(s: &mut App, now: f64, mode: PollMode, pre_stamp: QuietStamp, tx: &mut Tx) {
+    let post_stamp = capture_quiet_stamp(s, tx);
+    let tf = ensure_tick_frame(s);
+    let mut state = tf.cadence.get();
+    let decision = step_poll_cadence(
+        &mut state,
+        PollCadenceEvent::Finished { now, mode, pre_stamp, post_stamp },
+    );
+    tf.cadence.set(state);
+    apply_wake(tx, CADENCE_WAKE_KEY, decision.wake);
 }
 
 fn take_skip_plan(s: &mut App, scheduler: &LifecycleScheduler<App>) -> SkipPlan {
@@ -584,15 +605,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         };
         (app_changed, run_poll_tail(s, tx, app_changed))
     };
-    let post_stamp = capture_quiet_stamp(s, tx);
-    if decision.mode == PollMode::Full {
-        let tf = ensure_tick_frame(s);
-        if let PollCadence::Active { last_full_at, last_poll_at, settings, .. } = tf.cadence.get() {
-            tf.cadence.set(PollCadence::Active { last_full_at, last_poll_at, last_full_stamp: post_stamp, settings });
-        }
-    } else if matches!(decision.mode, PollMode::Quiet | PollMode::SameFrame) && post_stamp != pre_stamp {
-        tx.wake_at_key(CADENCE_WAKE_KEY, now);
-    }
+    finish_poll_cadence(s, now, decision.mode, pre_stamp, tx);
     if app_changed {
         return true;
     }

@@ -28,8 +28,9 @@ pub(crate) enum PollMode {
     SameFrame,
 }
 
-/// Explicit gate tracking Settings open/close so `Open -> Closed` flushes one cleanup pass and
-/// steady-state closed ticks skip all `settings.*` systems even in `PollMode::Full`.
+/// Explicit gate tracking Settings open/close and in-flight Settings background work so
+/// `Open -> Closed` flushes one cleanup pass, in-flight worktree deletes / server retries keep
+/// polling, and steady-state idle closed ticks skip all `settings.*` systems even in `Full`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SettingsGate {
     #[default]
@@ -38,8 +39,8 @@ pub(crate) enum SettingsGate {
 }
 
 #[inline]
-const fn step_settings_gate(prev: SettingsGate, open: bool) -> (SettingsGate, bool) {
-    match (prev, open) {
+const fn step_settings_gate(prev: SettingsGate, active: bool) -> (SettingsGate, bool) {
+    match (prev, active) {
         (_, true) => (SettingsGate::Open, false),
         (SettingsGate::Open, false) => (SettingsGate::Closed, false),
         (SettingsGate::Closed, false) => (SettingsGate::Closed, true),
@@ -79,7 +80,9 @@ pub(crate) fn capture_quiet_stamp(s: &App, tx: &Tx) -> QuietStamp {
     let sl = &s.kernel.slots;
     let sess = crate::session_cost::sessions_structural_version(s);
     let side = crate::panels::structural_version(s);
-    let flags = u8::from(s.settings_open()) | (u8::from(s.plugins.window_blurred.get()) << 1) | (u8::from(s.narrow()) << 2);
+    let flags = u8::from(s.settings_open())
+        | (u8::from(s.plugins.window_blurred.get()) << 1)
+        | (u8::from(s.narrow()) << 2);
     QuietStamp {
         cells: [
             Tracked::version(&s.route),
@@ -148,8 +151,14 @@ pub(crate) struct PollCadenceInput {
     pub(crate) throttle: bool,
     pub(crate) dragging: bool,
     pub(crate) input_active: bool,
-    pub(crate) settings_open: bool,
+    pub(crate) settings_active: bool,
     pub(crate) stamp: QuietStamp,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PollCadenceEvent {
+    Begin(PollCadenceInput),
+    Finished { now: f64, mode: PollMode, pre_stamp: QuietStamp, post_stamp: QuietStamp },
 }
 
 #[derive(Clone, Copy)]
@@ -161,13 +170,44 @@ pub(crate) struct PollCadenceDecision {
 
 pub(crate) fn step_poll_cadence(
     state: &mut PollCadence,
-    i: PollCadenceInput,
+    event: PollCadenceEvent,
 ) -> PollCadenceDecision {
+    match event {
+        PollCadenceEvent::Finished { now, mode, pre_stamp, post_stamp } => {
+            if mode == PollMode::Full {
+                if let PollCadence::Active { last_full_at, last_poll_at, settings, .. } = *state {
+                    *state = PollCadence::Active {
+                        last_full_at,
+                        last_poll_at,
+                        last_full_stamp: post_stamp,
+                        settings,
+                    };
+                }
+                return PollCadenceDecision {
+                    mode,
+                    skip_settings: false,
+                    wake: WakeEffect::None,
+                };
+            }
+            let wake = if matches!(mode, PollMode::Quiet | PollMode::SameFrame)
+                && post_stamp != pre_stamp
+            {
+                WakeEffect::At(now)
+            } else {
+                WakeEffect::None
+            };
+            PollCadenceDecision { mode, skip_settings: false, wake }
+        }
+        PollCadenceEvent::Begin(i) => step_poll_begin(state, i),
+    }
+}
+
+fn step_poll_begin(state: &mut PollCadence, i: PollCadenceInput) -> PollCadenceDecision {
     let prev_settings = match *state {
         PollCadence::Initial => SettingsGate::Closed,
         PollCadence::Active { settings, .. } | PollCadence::Dragging { settings, .. } => settings,
     };
-    let (settings, skip_settings) = step_settings_gate(prev_settings, i.settings_open);
+    let (settings, skip_settings) = step_settings_gate(prev_settings, i.settings_active);
     if !i.throttle {
         *state = if i.dragging {
             PollCadence::Dragging { last_full_at: i.now, settings }
@@ -224,10 +264,12 @@ pub(crate) fn step_poll_cadence(
             if quiet_state && i.now.to_bits() == last_poll_at.to_bits() {
                 *state =
                     PollCadence::Active { last_full_at, last_poll_at, last_full_stamp, settings };
+                let due =
+                    (last_full_at + QUIET_FULL_INTERVAL_SECS).max(i.now + SAME_FRAME_FLUSH_DELAY_SECS);
                 PollCadenceDecision {
                     mode: PollMode::SameFrame,
                     skip_settings,
-                    wake: WakeEffect::At(i.now + SAME_FRAME_FLUSH_DELAY_SECS),
+                    wake: WakeEffect::At(due),
                 }
             } else if quiet_state
                 && i.now >= last_full_at
@@ -269,13 +311,25 @@ pub(crate) enum BgServerCadence {
     Dragging { last_polled_at: f64 },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BgServerEvent {
+    Poll { now: f64, throttle: bool, dragging: bool, mode: PollMode },
+    Empty,
+}
+
 pub(crate) fn step_bg_server_cadence(
     state: &mut BgServerCadence,
-    now: f64,
-    throttle: bool,
-    dragging: bool,
-    mode: PollMode,
+    event: BgServerEvent,
 ) -> (bool, WakeEffect) {
+    let BgServerEvent::Poll { now, throttle, dragging, mode } = event else {
+        let wake = if matches!(*state, BgServerCadence::Initial) {
+            WakeEffect::None
+        } else {
+            *state = BgServerCadence::Initial;
+            WakeEffect::Cancel
+        };
+        return (false, wake);
+    };
     if !throttle {
         *state = if dragging {
             BgServerCadence::Dragging { last_polled_at: now }
@@ -345,98 +399,52 @@ pub(crate) const fn skip_mask_for(mode: PollMode, skip_settings: bool) -> u8 {
 }
 
 /// Per-system deferral bitmasks evaluated once per resolved schedule into `SkipPlan`.
-/// `tab-groups.poll` stays always-live (O(1) via `AutoGroupStamp`); `files.poll` and
-/// `dictation.poll` stay live during `Quiet` (deferred only in `Drag`) so active video playback
-/// and live dictation meters run at full frame rate.
+/// Interactive typeahead pickers, agent RPC/MCP executors, and frame-stepped animations stay live
+/// during `Quiet` (each has an O(1) idle fast path), while purely periodic/background systems
+/// defer cleanly to the 80 ms `Full` cadence.
 pub(crate) fn system_skip_flags(name: &'static str) -> u8 {
     match name {
         "windows.persist" | "tab_hibernate.poll" | "annotations.poll_saved"
         | "updater.poll_owed" | "windows.peer.behind" | "reconnect.audit"
-        | "free_limit.poll" | "servers.health" | "projects.home" | "project_switcher.poll"
-        | "launch.trace" | "appearance.poll" | "text_rendering.poll" | "language.poll"
-        | "export_logs.poll" | "updater.poll" | "egg.poll" | "office.poll" | "glitch.poll"
-        | "open_in.poll" | "tips.poll" | "automations.poll" | "auto_tab_groups.poll"
-        | "snooze-tabs.poll" | "workspace_tools.rune_mcp" => SKIP_SAME_FRAME,
+        | "free_limit.poll" | "servers.health" | "projects.home" | "launch.trace"
+        | "appearance.poll" | "text_rendering.poll" | "language.poll" | "export_logs.poll"
+        | "updater.poll" | "office.poll" | "glitch.poll" | "open_in.poll" | "tips.poll"
+        | "automations.poll" | "auto_tab_groups.poll" | "snooze-tabs.poll" => SKIP_SAME_FRAME,
         "settings.search" | "settings.servers_unavailable" | "settings.worktrees"
         | "settings.project" | "settings.about" | "settings.theme_picker"
         | "settings.projects" => SKIP_SETTINGS_CLOSED,
         "restore.persist" | "session_menu.unread" | "session_menu.preferences"
         | "restore.places" | "restore.undo" | "appearance.icons" | "speech.poll"
         | "notifications.poll" | "deep_links.drain" | "flags.poll" | "quote.poll"
-        | "line_comments.poll" | "history.message_nav" | "files.reply_links"
-        | "turn_errors.poll" | "copied.poll" | "diagram.poll" | "model_picker.hover"
-        | "background.poll" | "find.poll" | "workspace_tools.home_search" | "switcher.poll"
-        | "location_missing.poll" | "mentions.poll" | "session_menu.poll_rename"
-        | "session_menu.poll_delete" | "workspace_tools.branch_picker" | "browser_rpc.poll"
-        | "turn_diffs.poll" | "review.poll" | "plugin_host.inspector.poll"
-        | "tab_hints.poll" | "tab_preview.poll" | "sidebar-sections.poll"
-        | "new_navigation.poll" | "inbox_model.poll" | "session_status.poll" => SKIP_QUIET,
-        "dictation.poll" | "files.poll" => SKIP_DRAG,
+        | "line_comments.poll" | "files.reply_links" | "turn_errors.poll" | "copied.poll"
+        | "diagram.poll" | "background.poll" | "location_missing.poll"
+        | "session_menu.poll_rename" | "session_menu.poll_delete" | "turn_diffs.poll"
+        | "review.poll" | "plugin_host.inspector.poll" | "tab_hints.poll" | "tab_preview.poll"
+        | "sidebar-sections.poll" | "new_navigation.poll" | "inbox_model.poll"
+        | "session_status.poll" => SKIP_QUIET,
+        "dictation.poll" | "files.poll" | "switcher.poll" | "mentions.poll"
+        | "workspace_tools.home_search" | "workspace_tools.branch_picker" | "find.poll"
+        | "project_switcher.poll" | "browser_rpc.poll" | "egg.poll" | "history.message_nav"
+        | "model_picker.hover" => SKIP_DRAG,
         _ => 0,
     }
 }
-/// Idle window (seconds) after the last plugin VM activity before quiet animation ticks defer
-/// `script.poll` to the next full poll pass (`QUIET_FULL_INTERVAL_SECS`).
-const VM_IDLE_SETTLE_SECS: f64 = 0.25;
 
-#[derive(Clone, Copy)]
-pub(crate) enum VmPollState {
-    Active { until: f64, vm_calls: u64, renders: u64, version: u64 },
-    Idle { vm_calls: u64, renders: u64, version: u64 },
-}
-
-#[derive(Default)]
-pub(crate) struct VmPollTable(pub(crate) std::cell::RefCell<std::collections::HashMap<u64, VmPollState>>);
-
-pub(crate) static VM_POLL_TABLE: opencode_kernel::Slot<VmPollTable> = opencode_kernel::Slot::new();
-
-#[inline]
-pub(crate) fn step_vm_should_poll(
-    state: Option<VmPollState>,
-    quiet_tick: bool,
-    busy: bool,
-    sig: (u64, u64, u64),
-) -> bool {
-    if !quiet_tick || busy {
-        return true;
-    }
-    !matches!(
-        state,
-        Some(VmPollState::Idle { vm_calls, renders, version }) if (vm_calls, renders, version) == sig
-    )
-}
-
-#[inline]
-pub(crate) fn next_vm_poll_state(
-    prev: Option<VmPollState>,
-    now: f64,
-    active: bool,
-    sig: (u64, u64, u64),
-) -> VmPollState {
-    let (vm_calls, renders, version) = sig;
-    let sig_changed = match prev {
-        Some(VmPollState::Active { vm_calls: c, renders: r, version: v, .. })
-        | Some(VmPollState::Idle { vm_calls: c, renders: r, version: v }) => (c, r, v) != sig,
-        None => true,
-    };
-    if active || sig_changed {
-        return VmPollState::Active { until: now + VM_IDLE_SETTLE_SECS, vm_calls, renders, version };
-    }
-    match prev {
-        Some(VmPollState::Active { until, .. }) if now < until => {
-            VmPollState::Active { until, vm_calls, renders, version }
-        }
-        _ => VmPollState::Idle { vm_calls, renders, version },
-    }
-}
-
-/// Cooldown between 1 Hz OS sampler mutex probes in `perf::poll`.
-pub(crate) const PERF_INGEST_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Explicit gate throttling 1 Hz OS sample ingest locks and skipping same-clock quiet re-polls.
+/// Explicit same-clock short-circuit state for [`crate::shell::perf::poll`].
 #[derive(Clone, Copy, Default)]
-pub(crate) enum PerfIngestGate {
+pub(crate) enum PerfPollClock {
     #[default]
-    Due,
-    Settled { last_clock_bits: u64, last_drawn_seq: u64, next_ingest_at: rune::time::Instant },
+    Unpolled,
+    Polled { last_clock_bits: u64, last_drawn_seq: u64 },
+}
+
+impl PerfPollClock {
+    #[inline]
+    pub(crate) fn matches_same_clock(self, clock: f64, drawn_seq: u64) -> bool {
+        matches!(
+            self,
+            Self::Polled { last_clock_bits, last_drawn_seq }
+                if last_clock_bits == clock.to_bits() && last_drawn_seq == drawn_seq
+        )
+    }
 }

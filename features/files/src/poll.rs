@@ -50,9 +50,7 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
         changed = true;
     }
     // A picture's size is known once it decodes: its stage lays out again.
-    if host.files().images.is_some()
-        && host.files().sessions.values().any(|ws| ws.images.values().any(image::FileImage::lands))
-    {
+    if host.files().sessions.values().any(|ws| ws.images.values().any(image::FileImage::lands)) {
         for ws in host.files_mut().sessions.values_mut() {
             changed |= ws.images.values_mut().fold(false, |any, i| i.landed() | any);
         }
