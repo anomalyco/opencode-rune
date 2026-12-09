@@ -147,8 +147,6 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
     *s.composer = TextEdit::new("");
     s.composer.focused = false;
-    let id = sid(s);
-    let _ = id;
     match *s.fixture_run.variant {
         1 => {
             seed_code_turn(s);
