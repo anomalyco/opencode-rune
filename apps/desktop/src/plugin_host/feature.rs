@@ -213,10 +213,12 @@ impl PluginHostFeature {
         Self::prune_caches_with_mode(s, keep, mode)
     }
 
-    /// Quiet 5-minute maintenance prune: runs active session retention and also drops `> 256`
-    /// `slot:session.message.menu:` entries when no popup/context menu is open. Keeps source-keyed
-    /// plugin images (`trim_sources` lacks frame pins) and `slot:session.message.footer:` entries
-    /// (visible timeline rows; wiping `empty` bumps `half.epoch`) strictly on `full_rest`.
+    /// Quiet 5-minute maintenance prune: runs active session retention and also drops
+    /// `slot:session.message.menu:` entries from `reads` when more than 256 menu entries exist and
+    /// no popup/context menu is open. Preserves `failed` (suppresses failing renderers until reload,
+    /// `surfaces.rs:33-36`) and `empty` (avoids bumping `half.epoch` and invalidating visible footer
+    /// memos); keeps source-keyed plugin images (`trim_sources` lacks frame pins) and
+    /// `slot:session.message.footer:` entries strictly on `full_rest`.
     pub(crate) fn prune_caches_maintenance(s: &mut App, keep: &dyn Fn(&str) -> bool) -> bool {
         Self::prune_caches_with_mode(s, keep, CachePruneMode::QuietMaintenance)
     }
@@ -226,13 +228,10 @@ impl PluginHostFeature {
         if !popup_open {
             crate::popup::context::clear_message_menu_snapshot(s);
         }
-        let msg_slot_prefix = match mode {
-            CachePruneMode::FullRest => Some("slot:session.message."),
-            CachePruneMode::QuietMaintenance if !popup_open => Some("slot:session.message.menu:"),
-            CachePruneMode::Active | CachePruneMode::QuietMaintenance => None,
-        };
+        let full_rest = mode == CachePruneMode::FullRest;
+        let prune_menu_reads = mode == CachePruneMode::QuietMaintenance && !popup_open;
         let plugins = rune::Tracked::untracked(&s.plugins);
-        if mode == CachePruneMode::FullRest {
+        if full_rest {
             plugins.shared.images.borrow_mut().rest();
         }
         let mut pruned = false;
@@ -292,8 +291,13 @@ impl PluginHostFeature {
             let mut reads = p.half.reads.borrow_mut();
             let reads_before = reads.len();
             reads.retain(|key, _| keep_surface(key));
-            if let Some(prefix) = msg_slot_prefix && reads.len() > 256 {
-                reads.retain(|key, _| !key.starts_with(prefix));
+            if full_rest && reads.len() > 256 {
+                reads.retain(|key, _| !key.starts_with("slot:session.message."));
+            } else if prune_menu_reads
+                && reads.len() > 256
+                && reads.keys().filter(|k| k.starts_with("slot:session.message.menu:")).count() > 256
+            {
+                reads.retain(|key, _| !key.starts_with("slot:session.message.menu:"));
             }
             if reads.len() != reads_before {
                 pruned = true;
@@ -303,16 +307,16 @@ impl PluginHostFeature {
             let mut failed = p.half.failed.borrow_mut();
             let failed_before = failed.len();
             failed.retain(|key| keep_surface(key));
-            if let Some(prefix) = msg_slot_prefix && failed.len() > 256 {
-                failed.retain(|key| !key.starts_with(prefix));
+            if full_rest && failed.len() > 256 {
+                failed.retain(|key| !key.starts_with("slot:session.message."));
             }
             pruned |= failed.len() != failed_before;
             drop(failed);
             let mut empty = p.half.empty.borrow_mut();
             let before = empty.len();
             empty.retain(|key| keep_surface(key));
-            if let Some(prefix) = msg_slot_prefix && empty.len() > 256 {
-                empty.retain(|key| !key.starts_with(prefix));
+            if full_rest && empty.len() > 256 {
+                empty.retain(|key| !key.starts_with("slot:session.message."));
             }
             if empty.len() != before {
                 pruned = true;

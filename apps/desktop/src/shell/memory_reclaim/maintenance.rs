@@ -34,9 +34,10 @@
 //!    `cache` snapshots (up to `4 MiB`), `vcs_cache` entries, orphaned `waiting` keys, and unkept
 //!    `full_texts` left behind after `on_tab_closed` / `evict_inactive_sessions`, dropping evicted
 //!    `CachedReview` off the UI thread while keeping every open sidebar tab instant (`0 ms` switch).
-//! 6. **`plugin_host` closed message-menu slots** (`CachePruneMode::QuietMaintenance`) — drops
-//!    `> 256` `slot:session.message.menu:` entries from `reads`/`failed`/`empty` while
-//!    `!s.popup.is_open()`.
+//! 6. **`plugin_host` closed message-menu `reads`** (`CachePruneMode::QuietMaintenance`) — drops
+//!    `slot:session.message.menu:` entries from `reads` when more than 256 menu entries exist and
+//!    `!s.popup.is_open()`, preserving `failed` (suppresses failing renderers until reload) and
+//!    `empty` (avoids bumping `half.epoch` and invalidating visible footer memos).
 //!
 //! Intentionally kept strictly `full_rest`-only:
 //! - Active-server `composer_ext.attach.store.rest()` (`is_initial`): spinner redraws bump
@@ -96,6 +97,9 @@ pub(super) enum MaintenanceEvent {
     Activity { now: f64 },
     /// A periodic 30-second active sweep is running (never emitted for 5-second fast-drop sweeps).
     PeriodicSweep { now: f64, input_waiting: bool },
+    /// A poll ran while `MemorySweep` was `Rested` (`!changed && running.is_empty()`, e.g. under
+    /// visual-only redraws starving `App::on_rest`); never arms from `Rested`.
+    RestedPoll { now: f64, input_waiting: bool },
     /// A full `App::on_rest` pass started; resets the 5-minute window.
     FullRest,
 }
@@ -120,12 +124,15 @@ pub(super) fn step_maintenance(
             *state = MaintenanceState::Armed { due: now + MAINTENANCE_INTERVAL_SECS };
             MaintenanceEffect::None
         }
-        (MaintenanceState::Armed { .. } | MaintenanceState::Deferred, MaintenanceEvent::Activity { .. }) => {
+        (MaintenanceState::Rested, MaintenanceEvent::RestedPoll { .. })
+        | (MaintenanceState::Armed { .. } | MaintenanceState::Deferred, MaintenanceEvent::Activity { .. }) => {
             MaintenanceEffect::None
         }
-        (MaintenanceState::Armed { due }, MaintenanceEvent::PeriodicSweep { now, input_waiting })
-            if now + 1e-6 >= due =>
-        {
+        (
+            MaintenanceState::Armed { due },
+            MaintenanceEvent::PeriodicSweep { now, input_waiting }
+            | MaintenanceEvent::RestedPoll { now, input_waiting },
+        ) if now + 1e-6 >= due => {
             if input_waiting {
                 *state = MaintenanceState::Deferred;
                 MaintenanceEffect::None
@@ -134,16 +141,23 @@ pub(super) fn step_maintenance(
                 MaintenanceEffect::Run
             }
         }
-        (MaintenanceState::Armed { .. }, MaintenanceEvent::PeriodicSweep { .. }) => {
-            MaintenanceEffect::None
-        }
-        (MaintenanceState::Deferred, MaintenanceEvent::PeriodicSweep { now, input_waiting: false }) => {
+        (
+            MaintenanceState::Armed { .. },
+            MaintenanceEvent::PeriodicSweep { .. } | MaintenanceEvent::RestedPoll { .. },
+        ) => MaintenanceEffect::None,
+        (
+            MaintenanceState::Deferred,
+            MaintenanceEvent::PeriodicSweep { now, input_waiting: false }
+            | MaintenanceEvent::RestedPoll { now, input_waiting: false },
+        ) => {
             *state = MaintenanceState::Armed { due: now + MAINTENANCE_INTERVAL_SECS };
             MaintenanceEffect::Run
         }
-        (MaintenanceState::Deferred, MaintenanceEvent::PeriodicSweep { input_waiting: true, .. }) => {
-            MaintenanceEffect::None
-        }
+        (
+            MaintenanceState::Deferred,
+            MaintenanceEvent::PeriodicSweep { input_waiting: true, .. }
+            | MaintenanceEvent::RestedPoll { input_waiting: true, .. },
+        ) => MaintenanceEffect::None,
     }
 }
 
@@ -232,6 +246,30 @@ pub(super) fn take_periodic_mode(s: &mut App, now: f64, input_waiting: bool) -> 
         MaintenanceEffect::Run => SweepMode::Maintenance,
         MaintenanceEffect::None => SweepMode::Active,
     }
+}
+
+/// Checks an already-armed or deferred maintenance deadline while `MemorySweep` is `Rested`
+/// (`!changed && running.is_empty()`, e.g. visual-only redraws starving `App::on_rest`) without
+/// arming any extra timer. Fast-paths to `false` with one untracked read when not due.
+pub(super) fn take_rested_due(s: &mut App, now: f64, tx: &rune::Tx) -> bool {
+    let Some(prev) = s.kernel.slots.try_untracked(&super::SWEEP).map(|sl| sl.maintenance) else {
+        return false;
+    };
+    let due_now = match prev {
+        MaintenanceState::Rested => false,
+        MaintenanceState::Armed { due } => now + 1e-6 >= due,
+        MaintenanceState::Deferred => true,
+    };
+    if !due_now {
+        return false;
+    }
+    let input_waiting = tx.input_waiting();
+    let mut next = prev;
+    let eff = step_maintenance(&mut next, MaintenanceEvent::RestedPoll { now, input_waiting });
+    if next != prev {
+        s.kernel.slots.get_or_default(&super::SWEEP).maintenance = next;
+    }
+    eff == MaintenanceEffect::Run
 }
 
 /// Runs post-server rest/maintenance/active hooks: browser history index eviction, inactive Office

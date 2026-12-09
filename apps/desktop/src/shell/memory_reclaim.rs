@@ -17,7 +17,7 @@ use self::keep::{
 };
 use self::maintenance::{
     MaintenanceState, SweepMode, commit_phase, prune_review, reset_on_rest, run_tail_hooks,
-    take_periodic_mode,
+    take_periodic_mode, take_rested_due,
 };
 use crate::{App, Route, files, windows};
 
@@ -523,6 +523,9 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
     };
     if next != prev { commit_phase(s, prev, next, now); }
     match effect {
+        SweepEffect::None if matches!(next, MemorySweep::Rested) && take_rested_due(s, now, tx) => {
+            sweep_all(s, SweepMode::Maintenance, false);
+        }
         SweepEffect::None => {}
         SweepEffect::Schedule(due) => tx.wake_at(due),
         SweepEffect::Run { reschedule } => {
