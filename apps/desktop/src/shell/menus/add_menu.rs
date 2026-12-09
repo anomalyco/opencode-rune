@@ -302,7 +302,7 @@ impl App {
                     prompt.delivery = Some(if queue { Delivery::Queue } else { Delivery::Steer });
                 }
                 let switched = (prompt.delivery != Some(Delivery::Queue)).then(|| prompt.model.clone()).flatten();
-                let staged = self.session(&id).and_then(|i| i.revert.as_ref()).is_some();
+                let staged = self.session(&id).is_some_and(opencode_kit::model::SessionInfo::has_revert);
                 let w = if staged {
                     Write::SendFromRevert { session: id.clone(), prompt }
                 } else {
@@ -478,8 +478,9 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
         .on_press(|_: &mut App| {});
     for item in Item::ALL {
         if item == Item::Commands {
-            // `menu-v2-separator`: edge to edge, through the menu's 2 pt inset.
-            menu = menu.child(el().key("add-separator").h(1.0).mt(2.0).mb(2.0).ml(-2.0).mr(-2.0).fill(p.border_muted));
+            // Edge-to-edge hairline through the menu's 2 pt inset with 4 pt vertical breathing room
+            // so a hovered neighbor row does not visually double against a 1 pt bar.
+            menu = menu.child(rune::hairline(p.border_muted).key("add-separator").my(4.0).mx(-2.0));
         }
         let active = s.kernel.slots.get(&ADD_MENU).active() == Some(item);
         menu = menu.child(
