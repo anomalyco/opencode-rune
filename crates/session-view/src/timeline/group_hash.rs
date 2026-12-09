@@ -638,7 +638,7 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
 
 pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, bool, u64);
 pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 3], bool);
-pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 6], u8);
+pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 6], u16);
 pub(super) type SubagentRowStamp = (Option<String>, bool, Option<(u8, Option<i64>, bool)>);
 pub(super) type GroupInnerStamp = (u64, u64, u64);
 pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, Option<GroupInnerStamp>, u64, u64);
@@ -692,9 +692,9 @@ impl<'a> RowMemoContext<'a> {
             k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
         ];
         let tiles = s.timeline_tiles();
-        let tile_frame = if tiles { crate::activity::tiles::frame_of(k) as u8 } else { 0 };
+        let tile_knobs = if tiles { crate::activity::tiles::knobs_stamp(k) } else { 0 };
         let flags = [script_diffs, flatten_cm, s.wrap_code_blocks(), s.reduced_motion(), s.smooth_timeline(), tiles];
-        (self.base, fold, detail, flags, tile_frame)
+        (self.base, fold, detail, flags, tile_knobs)
     }
 
     pub(super) fn tools_aux<'s, S: TimelineHost>(
@@ -765,7 +765,8 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             crate::subagent_card::State::Failed => 3,
             crate::subagent_card::State::Steered => 4,
         } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
-        (resolved, can_open, Some((tag, run.ms, waiting)))
+        let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, run.state == crate::subagent_card::State::Running);
+        (resolved, can_open, Some((tag, ms, waiting)))
     } else {
         let ms = resolved
             .as_deref()
