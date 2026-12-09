@@ -36,8 +36,10 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
 
     // Live charts repaint strictly via passive `shape_with_rev` cells (`drawn_gen`, `stage_gen`,
     // `mem_gen`), so check `live_chart_source` BEFORE `cx::read(Dep::Perf)` to avoid subscribing
-    // live chart subtrees to 1 Hz snapshot invalidations. (`work_budget` is immutable; `Live ->
-    // Seeded` only runs in headless `--snap` scenes and also flips the `seeded` memo key in JS.)
+    // live chart subtrees to 1 Hz snapshot invalidations. Keeping `memorySpark*` passive is
+    // intentional so quiet sub-MB noise (identical rounded labels) preserves idle-paint skips and
+    // `App::on_rest`; any label change or real draw repaints it immediately. (`work_budget` is
+    // immutable; `Live -> Seeded` flips the monotonic `seeded` rev key in JS.)
     if let Some(src) = cx::with_app(|app| crate::shell::perf::live_chart_source(app, kind)).flatten() {
         let base = el().role("img").label(label).w_full().h_full().paint_contained_self();
         return Ok(match src {

@@ -469,8 +469,8 @@ mod web {
         PerfProcess::unsupported()
     }
 
-    pub fn snapshot_if_changed(_prev_rev: u64) -> Option<PerfProcess> {
-        Some(PerfProcess::unsupported())
+    pub fn snapshot_if_changed(prev_rev: u64) -> Option<PerfProcess> {
+        (prev_rev != 0).then(PerfProcess::unsupported)
     }
 
     pub fn clone_history() -> Option<rune_perf_monitor::ProcessHistory> {

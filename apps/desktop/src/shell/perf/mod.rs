@@ -152,7 +152,8 @@ struct PublishedChartCell {
 impl PublishedChartCell {
     fn update(&self, next: &Rc<PerfSnapshot>) {
         let Ok(mut slot) = self.snap.try_borrow_mut() else { return };
-        if slot.as_ref().is_none_or(|p| p.window.revision != next.window.revision) { bump_cell(&self.stage_gen); }
+        // Always bump `stage_gen`: self-draw publishes can shift `mean_stages`/`worst` without bumping `win_rev`.
+        bump_cell(&self.stage_gen);
         if slot.as_ref().is_none_or(|p| p.process.revision != next.process.revision) { bump_cell(&self.mem_gen); }
         *slot = Some(Rc::clone(next));
     }
@@ -292,8 +293,7 @@ pub(crate) fn live_chart_source(app: &App, kind: PerfChartKind) -> Option<LiveCh
         }
         PerfChartKind::StageRing | PerfChartKind::MemorySpark | PerfChartKind::MemorySparkMini => {
             if slot.published.snap.try_borrow().ok()?.is_none() {
-                let initial = snapshot_for_window(app);
-                if let Ok(mut g) = slot.published.snap.try_borrow_mut() { *g = Some(initial); }
+                slot.published.update(&snapshot_for_window(app));
             }
             let rev = if kind == PerfChartKind::StageRing { &slot.published.stage_gen } else { &slot.published.mem_gen };
             Some(LiveChartSource::Snap { rev: Rc::clone(rev), snap: Rc::clone(&slot.published.snap) })
@@ -771,6 +771,7 @@ pub fn seed_view_data(app: &App) -> Data {
         ("edge", Data::String(edge.to_owned())),
         ("compact", Data::Bool(seed.compact)),
         ("stageMode", Data::String(stage_mode.to_owned())),
+        ("rev", Data::Number(pub_version(app) as f64)),
     ])
 }
 

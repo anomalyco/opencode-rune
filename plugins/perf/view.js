@@ -1573,7 +1573,7 @@ function renderFrameSection(env, v, snap, dark, themeId, plotW, plotH, allocH, o
 
     const budgetLabel = Number.isInteger(budget) ? String(budget) : budget.toFixed(1);
     const axisW = budgetLabel.length >= 3 ? 21 : ceil >= 10 ? 17 : 14;
-    const seedTag = seeded ? `s:${w.revision}` : "live";
+    const seedTag = seeded ? `s:${seeded}:${w.revision}` : "live";
 
     const hdrKey =
         `${actKind}|${actText}|${l.verdict}|${w.capture}|` +
@@ -1787,7 +1787,7 @@ function renderStageSection(env, v, snap, dark, themeId, ringSize, showInlineCac
     // never keyed on `ms.toFixed(2)` / `centerMs.toFixed(2)`. Wrapped in `ui.box` so `v.Memo` does
     // not overwrite the inner `ui.perfChart`'s explicit `key`.
     const ringChartKey =
-        `${seeded ? `s:${w.revision}:${stageRingKey(data, mode, rs, themeTag, activeCulpritKey)}` : "live"}|` +
+        `${seeded ? `s:${seeded}:${w.revision}:${stageRingKey(data, mode, rs, themeTag, activeCulpritKey)}` : "live"}|` +
         `${mode}|${rs}|${sw}|${activeCulpritKey || "none"}|${themeTag}`;
     const ringChartEl = memo(v, `${keyPrefix}-ring-chart-m`, ringChartKey, () =>
         ui.box({ w: rs, h: rs }, [
@@ -2074,8 +2074,9 @@ function renderMemorySection(env, v, snap, dark, themeId, sparkW, sparkH, keyPre
     });
 
     // Structural chart memo: live `memorySpark` updates in place inside paint via passive `mem_gen`,
-    // never keyed on monotonic 1 Hz `p.revision` or `memTip`.
-    const sparkKey = `${seeded ? `s:${p ? p.revision : 0}` : "live"}|${pm.kind}|${themeId}|${themeTag}`;
+    // never keyed on monotonic 1 Hz `p.revision` or `memTip`. Staying passive intentionally lets
+    // quiet sub-MB noise (identical rounded labels) preserve idle-paint skips and `App::on_rest`.
+    const sparkKey = `${seeded ? `s:${seeded}:${p ? p.revision : 0}` : "live"}|${pm.kind}|${themeId}|${themeTag}`;
     const sparkTrayEl = memo(v, `${keyPrefix}-mem-spark-m`, sparkKey, () =>
         chartTray(
             `${keyPrefix}-tray`,
@@ -2412,7 +2413,7 @@ function renderBottomTapeBody(env, v, snap, winW, dark, themeId, forcedCompact, 
     if (showTray) {
         // Structural chart memo: live `tapeH` updates inside paint via passive `drawn_gen`,
         // never remounted when 1 Hz KPI text (`p995`, `act`, `stageKey`, `memStr`, `memTip`) changes.
-        const trayKey = `${seeded ? `s:${w.revision}` : "live"}|${ceil}|${tapeH}|${themeId}|${themeTag}`;
+        const trayKey = `${seeded ? `s:${seeded}:${w.revision}` : "live"}|${ceil}|${tapeH}|${themeId}|${themeTag}`;
         rowChildren.push(
             memo(v, "bt-tray-m", trayKey, () =>
                 chartTray(
@@ -2667,7 +2668,7 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId, seeded) {
 
     // Structural chart memo: live `tapeV` updates inside paint via passive `drawn_gen` (including
     // the triggering breach frame on armed freeze and `Clear` resets).
-    const trayKey = `${seeded ? `s:${w.revision}` : "live"}:${ceil}:${themeId}:${themeTag}:${trackW}`;
+    const trayKey = `${seeded ? `s:${seeded}:${w.revision}` : "live"}:${ceil}:${themeId}:${themeTag}:${trackW}`;
     const trayEl = memo(v, "rt-tray-memo", trayKey, () =>
         chartTray(
             "rt-tray",
@@ -2701,7 +2702,7 @@ function renderRightTapeBody(env, v, snap, availH, dark, themeId, seeded) {
             ),
         ];
         if (showMiniSpark) {
-            const miniKey = `${seeded ? `s:${p ? p.revision : 0}` : "live"}|${pm.kind}|${trackW}|${themeId}|${themeTag}`;
+            const miniKey = `${seeded ? `s:${seeded}:${p ? p.revision : 0}` : "live"}|${pm.kind}|${trackW}|${themeId}|${themeTag}`;
             memItems.push(
                 memo(v, "rt-mem-chart-m", miniKey, () =>
                     chartTray(
@@ -2808,11 +2809,16 @@ function renderSlot(env, v, props, edge, compact) {
 
     const availW = props && typeof props.width === "number" && props.width > 0 ? props.width : 1280;
     const availH = props && typeof props.height === "number" && props.height > 0 ? props.height : 760;
-    const seeded = !!(
-        env.Diagnostics &&
-        typeof env.Diagnostics.Get === "function" &&
-        env.Diagnostics.Get("perf.seed")
-    );
+    const seedInfo =
+        env.Diagnostics && typeof env.Diagnostics.Get === "function"
+            ? env.Diagnostics.Get("perf.seed")
+            : null;
+    const seeded =
+        seedInfo && typeof seedInfo === "object"
+            ? typeof seedInfo.rev === "number" && seedInfo.rev > 0
+                ? seedInfo.rev
+                : 1
+            : 0;
     const dir =
         env.Diagnostics.Get("direction") ||
         (env.I18n && typeof env.I18n.Direction === "function" ? env.I18n.Direction() : "ltr");
