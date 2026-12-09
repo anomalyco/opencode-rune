@@ -137,10 +137,6 @@ impl State {
         self.pool.as_ref().is_some_and(|p| p.is_fetching_newest(id))
     }
 
-    pub(crate) fn peek(&self, id: &str) -> Option<Arc<Page>> {
-        self.pool.as_ref().and_then(|p| p.peek(id))
-    }
-
     pub(crate) fn set_active(&self, id: Option<&str>) {
         if let Some(pool) = &self.pool {
             pool.set_active(id);
@@ -235,6 +231,7 @@ struct Job {
     cursor: Option<String>,
     limit: usize,
     lane: Lane,
+    had_resident: bool,
     one: bool,
     retry: worker::RetryState,
     preloaded: Option<(WireMessagePage, Instant, Instant)>,
@@ -378,18 +375,7 @@ impl Pages {
             return;
         }
         q.active_session = id.map(str::to_owned);
-        q.jobs.retain_mut(|j| {
-            if j.lane == Lane::Foreground && j.cursor.is_none() && id != Some(j.key.id.as_str()) {
-                if j.preloaded.is_some() {
-                    j.lane = Lane::Resident;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            }
-        });
+        worker::cancel_inactive_fg(q, id);
         drop(guard);
         self.pool.notify();
     }
@@ -455,18 +441,18 @@ impl Pages {
 
     pub fn request(&self, key: Key, foreground: bool) {
         let lane = if foreground { Lane::Foreground } else { Lane::Speculative };
-        self.enqueue(Job { epoch: 0, key, lane, cursor: None, limit: LATEST, one: false, retry: worker::RetryState::Ready, preloaded: None });
+        self.enqueue(Job { epoch: 0, key, lane, had_resident: false, cursor: None, limit: LATEST, one: false, retry: worker::RetryState::Ready, preloaded: None });
     }
 
     /// Background refresh of a resident inactive transcript (`P2`): keeps `explicit_open` without
     /// starving `P0`/`P1` foreground opens.
     pub fn request_resident(&self, key: Key) {
-        self.enqueue(Job { epoch: 0, key, lane: Lane::Resident, cursor: None, limit: LATEST, one: false, retry: worker::RetryState::Ready, preloaded: None });
+        self.enqueue(Job { epoch: 0, key, lane: Lane::Resident, had_resident: true, cursor: None, limit: LATEST, one: false, retry: worker::RetryState::Ready, preloaded: None });
     }
 
     /// The `limit` messages before `cursor`.
     pub fn history(&self, key: Key, cursor: String, limit: usize) {
-        self.enqueue(Job { epoch: 0, key, lane: Lane::Speculative, cursor: Some(cursor), limit, one: false, retry: worker::RetryState::Ready, preloaded: None });
+        self.enqueue(Job { epoch: 0, key, lane: Lane::Speculative, had_resident: false, cursor: Some(cursor), limit, one: false, retry: worker::RetryState::Ready, preloaded: None });
     }
 
     fn enqueue(&self, mut job: Job) {
@@ -515,6 +501,7 @@ impl Pages {
             if let Some(mut old) = q.jobs.remove(i) {
                 let promote = job.lane == Lane::Foreground;
                 if (promote && old.lane != Lane::Foreground) || job.preloaded.is_some() { old.retry = worker::RetryState::Ready; }
+                old.had_resident |= old.lane == Lane::Resident || job.lane == Lane::Resident || job.had_resident;
                 old.lane = old.lane.max(job.lane);
                 old.limit = old.limit.max(job.limit);
                 if job.key.updated > old.key.updated { old.key = job.key; }

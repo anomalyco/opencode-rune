@@ -608,6 +608,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
                                 if job.cursor.is_none()
                                     && inner.active_session.as_deref() != Some(job.key.id.as_str())
                                 {
+                                    forgive_if_no_fg(inner);
                                     Requeue::Dropped
                                 } else {
                                     inner.health.step(LaneHealthEvent::TransientFailure(at));
@@ -640,10 +641,38 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    q.lock().unwrap_or_else(PoisonError::into_inner).step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
+                    let dropped = {
+                        let mut state = q.lock().unwrap_or_else(PoisonError::into_inner);
+                        match &mut *state {
+                            QueueState::Running(inner)
+                                if inner.epoch == job.epoch
+                                    && job.cursor.is_none()
+                                    && inner.active_session.as_deref() != Some(job.key.id.as_str()) =>
+                            {
+                                inner.active.remove(&(job.epoch, job.key.clone(), job.cursor.clone(), explicit_open));
+                                forgive_if_no_fg(inner);
+                                true
+                            }
+                            _ => {
+                                state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
+                                false
+                            }
+                        }
+                    };
+                    if dropped {
+                        return true;
+                    }
                     wake();
-                    match pause(q, backoff(attempt), job.epoch) {
+                    match pause(q, backoff(attempt), job.epoch, job.cursor.is_none().then_some(job.key.id.as_str())) {
                         Pause::Waited => {}
+                        Pause::Abandoned => {
+                            let mut state = q.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let QueueState::Running(inner) = &mut *state {
+                                inner.active.remove(&(job.epoch, job.key.clone(), job.cursor.clone(), explicit_open));
+                                forgive_if_no_fg(inner);
+                            }
+                            return true;
+                        }
                         Pause::Obsolete => break Err(error),
                         Pause::Stopped => return false,
                     }
@@ -708,17 +737,44 @@ fn epoch_changed(q: &Shared, epoch: u64) -> bool {
     !matches!(&*q.lock().unwrap_or_else(PoisonError::into_inner), QueueState::Running(inner) if inner.epoch == epoch)
 }
 
-#[cfg(target_arch = "wasm32")]
-enum Pause { Waited, Obsolete, Stopped }
+/// Cancels unstarted foreground newest-page jobs for left tabs, keeping preloaded boot pages and
+/// promoted resident refreshes as `Lane::Resident`, and clears stale stall health when idle.
+pub(super) fn cancel_inactive_fg(q: &mut super::Queue, active: Option<&str>) {
+    let mut dropped = false;
+    q.jobs.retain_mut(|j| {
+        if j.lane != Lane::Foreground || j.cursor.is_some() || active == Some(j.key.id.as_str()) {
+            return true;
+        }
+        if j.preloaded.is_some() || j.had_resident { j.lane = Lane::Resident; return true; }
+        dropped = true;
+        false
+    });
+    if dropped { forgive_if_no_fg(q); }
+}
 
-/// Sleeps `total`, returning early if the pool stopped or `epoch` was superseded.
+/// Clears `LaneHealth::Stalled` once cancelling or dropping an abandoned foreground retry leaves
+/// zero foreground jobs queued or in flight.
+fn forgive_if_no_fg(q: &mut super::Queue) {
+    let queued = q.jobs.iter().any(|j| j.lane == Lane::Foreground);
+    let active = q.active.iter().any(|(_, _, cursor, explicit)| cursor.is_none() && *explicit);
+    if !queued && !active { q.health.step(LaneHealthEvent::Forgiven); }
+}
+
 #[cfg(target_arch = "wasm32")]
-fn pause(q: &Shared, total: Duration, epoch: u64) -> Pause {
+enum Pause { Waited, Abandoned, Obsolete, Stopped }
+
+/// Sleeps `total`, returning early if the pool stopped, `epoch` was superseded, or `active_id`
+/// ceased to be the active routed session.
+#[cfg(target_arch = "wasm32")]
+fn pause(q: &Shared, total: Duration, epoch: u64, active_id: Option<&str>) -> Pause {
     let until = Instant::now() + total;
     while Instant::now() < until {
         match &*q.lock().unwrap_or_else(PoisonError::into_inner) {
             QueueState::Stopped => return Pause::Stopped,
             QueueState::Running(inner) if inner.epoch != epoch => return Pause::Obsolete,
+            QueueState::Running(inner) if active_id.is_some_and(|id| inner.active_session.as_deref() != Some(id)) => {
+                return Pause::Abandoned;
+            }
             QueueState::Running(_) => {}
         }
         rune::task::sleep(Duration::from_millis(10).min(until - Instant::now()));
@@ -726,6 +782,9 @@ fn pause(q: &Shared, total: Duration, epoch: u64) -> Pause {
     match &*q.lock().unwrap_or_else(PoisonError::into_inner) {
         QueueState::Stopped => Pause::Stopped,
         QueueState::Running(inner) if inner.epoch != epoch => Pause::Obsolete,
+        QueueState::Running(inner) if active_id.is_some_and(|id| inner.active_session.as_deref() != Some(id)) => {
+            Pause::Abandoned
+        }
         QueueState::Running(_) => Pause::Waited,
     }
 }

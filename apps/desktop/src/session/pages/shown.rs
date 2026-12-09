@@ -176,6 +176,7 @@ impl crate::App {
             if let Some(pool) = &self.pages.pool {
                 pool.set_active(active);
             }
+            crate::session::meta::open::on_cancel_open(self, tx);
             let _ = self.show_draft();
             session_view::jump::settle(self, tx);
         }
