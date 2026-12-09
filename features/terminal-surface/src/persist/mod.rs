@@ -17,7 +17,8 @@ use terminal::{SessionPersistHandle, TerminalConfig, TerminalSession};
 pub use self::codec::{StoredPty, StoredWorkspace, number_from_title};
 use self::codec::{row_dir, row_key};
 use crate::{
-    HoverLink, TabBackend, TerminalSurfaceHost, TerminalTab, TerminalWorkspace, calls, mount, ops, workspace_key,
+    HoverLink, TabBackend, TabSession, TerminalSurfaceHost, TerminalTab, TerminalWorkspace, calls, mount, ops,
+    workspace_key,
 };
 
 /// The storage namespace the workspaces live in (Desktop's terminal plugin's), one row each.
@@ -48,7 +49,8 @@ struct PendingTabCapture {
     title: String,
     title_number: usize,
     custom_title: bool,
-    handle: SessionPersistHandle,
+    detached_size: Option<(u16, u16)>,
+    handle: Option<SessionPersistHandle>,
 }
 
 #[derive(Clone)]
@@ -217,20 +219,28 @@ fn materialize_workspace(
             if patch_only && let Some(p) = prev.as_mut().and_then(|m| m.remove(&t.id)) {
                 return patch_tab(p, t);
             }
-            let snap = t.handle.capture(timeout);
-            if snap.is_none() {
-                had_timeout |= cfg!(not(target_arch = "wasm32"));
-                if let Some(p) = prev.get_or_insert_with(|| read_prev_tabs(reader, key)).remove(&t.id) {
-                    return patch_tab(p, t);
+            let snap = match &t.handle {
+                Some(handle) => {
+                    let snap = handle.capture(timeout);
+                    if snap.is_none() {
+                        had_timeout |= cfg!(not(target_arch = "wasm32"));
+                    }
+                    snap
                 }
+                None => None,
+            };
+            if snap.is_none()
+                && let Some(p) = prev.get_or_insert_with(|| read_prev_tabs(reader, key)).remove(&t.id)
+            {
+                return patch_tab(p, t);
             }
             StoredPty {
                 id: t.id.clone(),
                 title: t.title.clone(),
                 title_number: t.title_number,
                 custom_title: t.custom_title,
-                cols: snap.as_ref().map(|p| p.cols),
-                rows: snap.as_ref().map(|p| p.rows),
+                cols: snap.as_ref().map(|p| p.cols).or_else(|| t.detached_size.map(|s| s.0)),
+                rows: snap.as_ref().map(|p| p.rows).or_else(|| t.detached_size.map(|s| s.1)),
                 scroll_y: snap.as_ref().map(|p| p.scroll_y as usize),
                 cursor: snap.as_ref().map(|p| p.cursor),
                 buffer: snap
@@ -308,17 +318,24 @@ impl Snapshot {
                 let key = row_key(&self.server, &pending.directory);
                 if deleted.contains(&key) { continue; }
                 let meta = WorkspaceMeta::from_pending(pending);
-                if !full_capture && let Some(c) = prev.and_then(|s| s.rows.get(&key)) {
-                    if c.meta == meta && (!c.incomplete || self.urgency == SaveUrgency::Title) {
+                let all_detached = pending.tabs.iter().all(|t| t.handle.is_none());
+                if let Some(c) = prev.and_then(|s| s.rows.get(&key)) {
+                    if c.meta == meta
+                        && (all_detached || (!full_capture && (!c.incomplete || self.urgency == SaveUrgency::Title)))
+                    {
                         reused.push(key);
                         continue;
                     }
-                    if self.urgency == SaveUrgency::Title || (!c.incomplete && c.meta.is_title_only_diff(&meta)) {
+                    if all_detached
+                        || (!full_capture
+                            && (self.urgency == SaveUrgency::Title
+                                || (!c.incomplete && c.meta.is_title_only_diff(&meta))))
+                    {
                         plan.push((key, true, c.incomplete, pending));
                         continue;
                     }
                 }
-                plan.push((key, false, false, pending));
+                plan.push((key, all_detached, false, pending));
             }
         });
 
@@ -576,6 +593,30 @@ fn take_stored_terminals(host: &mut dyn TerminalSurfaceHost) {
     });
 }
 
+/// Returns `true` when `ws_key` has unsaved metadata relative to `CACHE` on a persisting host.
+pub(crate) fn workspace_needs_save(host: &dyn TerminalSurfaceHost, ws_key: &str) -> bool {
+    if !host.persists() || host.terminal_storage_writer().is_none() {
+        return false;
+    }
+    let Some(server) = host.live_server() else { return false };
+    let Some((srv, dir)) = ws_key.split_once(' ') else { return false };
+    if srv != server.base {
+        return false;
+    }
+    let Some(ws) = host.terminal().workspaces.get(ws_key) else { return false };
+    if ws.tabs.is_empty() {
+        return false;
+    }
+    let key = row_key(srv, dir);
+    let meta = WorkspaceMeta::from_iter(
+        ws.active.as_deref(),
+        ws.tabs.iter().map(|t| (t.id.as_str(), t.title.as_str(), t.title_number, t.custom_title)),
+    );
+    let Ok(guard) = CACHE.try_lock() else { return true };
+    let cached = guard.as_ref().and_then(|m| m.get(srv)).and_then(|sc| sc.rows.get(&key));
+    !cached.is_some_and(|row| row.meta == meta && !row.incomplete)
+}
+
 /// Hands what the window's terminals hold for its server to the saver thread, which captures
 /// the open ones (their 2,000-row buffers) and writes their rows a second later.
 pub fn queue_terminal_save(host: &mut dyn TerminalSurfaceHost) {
@@ -629,6 +670,7 @@ fn queue_terminal_save_with(host: &mut dyn TerminalSurfaceHost, urgency: SaveUrg
                     title: t.title.clone(),
                     title_number: t.title_number,
                     custom_title: t.custom_title,
+                    detached_size: t.session.detached_grid_size(),
                     handle: t.session.persist_handle(),
                 })
                 .collect(),
@@ -695,7 +737,7 @@ pub fn ensure_terminal_workspace_hydrated(host: &mut dyn TerminalSurfaceHost, ws
                 title: item.title,
                 title_number: item.title_number,
                 custom_title: item.custom_title,
-                session,
+                session: TabSession::attached(session),
                 backend: TabBackend::Stream(handle),
                 scroll_px_accum: 0.0,
                 drag: mount::TextDrag::Idle,
