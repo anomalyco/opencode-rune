@@ -163,10 +163,9 @@ fn build_pill(
     } else {
         Color::TRANSPARENT
     };
-    let style = super::look::section_style(s);
-    let (pad_l, pad_r) = super::look::row_pad_x(style, place.in_section);
-    let radius = super::look::row_radius(style, place.in_section);
-    let base_fill = if !lifted && !place.over && super::look::row_transparent_base(style, place.in_section) {
+    let (pad_l, pad_r) = super::look::row_pad_x(place.style, place.in_section);
+    let radius = super::look::row_radius(place.style, place.in_section);
+    let base_fill = if !lifted && !place.over && super::look::row_transparent_base(place.style, place.in_section) {
         Color::TRANSPARENT
     } else {
         p.bg_deep

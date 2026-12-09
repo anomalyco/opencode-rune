@@ -68,7 +68,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
             let Some(lead_pos) = before.tab(lead) else { return Vec::new() };
             let lead_y = origin_y + lead_pos.pill[0] + *dy;
             let count = (uids.len() > 1).then_some(uids.len());
-            let plain = super::look::Place::default();
+            let plain = super::look::Place { style: *end, ..Default::default() };
             for u in uids.iter().filter(|u| *u != lead) {
                 if let Some(tab) = s.tab(u) {
                     let card = super::row::preview_tab(s, p, tab, &nav_order, show_hints, false, None, plain);
@@ -137,6 +137,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                         let in_tray = in_section && style.has_tray();
                         let inset = if in_tray { model::TRAY_PAD_X } else { 0.0 };
                         let place = super::look::Place {
+                            style,
                             in_section,
                             joins: joins.get(&tab_idx).copied().unwrap_or_default(),
                             ..Default::default()
@@ -169,8 +170,10 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                     }
                 }
                 Settling::Section { id } => {
-                    let Some(span) = current.block_span(id) else { return Vec::new() };
-                    if !in_viewport([span[0] - style.top_overhang(), span[1]], viewport) {
+                    let (Some(span), Some(visual)) = (current.block_span(id), current.visual_block_span(id, style)) else {
+                        return Vec::new();
+                    };
+                    if !in_viewport(visual, viewport) {
                         return Vec::new();
                     }
                     if let Some(card) = section_card(s, p, id, &nav_order, show_hints, style, false, Some(&joins)) {
@@ -221,20 +224,16 @@ fn section_card(
         .iter()
         .filter_map(|m| shown.iter().find(|(_, u)| u == m).map(|(i, _)| *i))
         .collect();
-    let mut block = col().fill(p.bg_deep).motion(super::GLIDE);
-    if style.has_tray() {
-        let (pt, pb) = style.pad_y(section.collapsed);
-        block = block
-            .px(model::TRAY_PAD_X)
-            .pt(pt)
-            .pb(pb)
-            .radius(model::TRAY_RADIUS)
-            .child(super::look::tray_bg(p, 0.0, 0.0, false));
-    } else {
-        block = block.radius(6.0);
-    }
+    let mut block = super::look::style_block(
+        col().fill(p.bg_deep).motion(super::GLIDE),
+        p,
+        style,
+        section.collapsed,
+        (0.0, 0.0),
+        false,
+    );
     block = if style.pill_header() {
-        block.child(super::header::preview_pill_header(s, p, section, &tab_indices, lifted))
+        block.child(super::header::preview_pill_header(p, section, &tab_indices, lifted))
     } else {
         block.child(super::header::preview_header(s, p, section, &tab_indices, style, lifted))
     };
@@ -242,6 +241,7 @@ fn section_card(
         let rows = tab_indices.iter().filter_map(|&i| {
             let tab = s.tabs.get(i)?;
             let place = super::look::Place {
+                style,
                 in_section: true,
                 joins: joins.and_then(|j| j.get(&i).copied()).unwrap_or_default(),
                 ..Default::default()

@@ -5,7 +5,7 @@
 use rune_knobs::Knob;
 
 use super::*;
-use crate::tabs::sections::model::{SectionStyle, TRAY_INNER_RADIUS, TRAY_RADIUS};
+use crate::tabs::sections::model::{SectionStyle, TRAY_INNER_RADIUS, TRAY_PAD_X, TRAY_RADIUS};
 
 /// Key stays `"Section end"` so existing `rune.dev` (`knobs`) overrides persist; panel label is
 /// `"Section style"` and CLI `--knob` accepts either name.
@@ -59,7 +59,7 @@ pub(super) fn tray_fill(p: &Pal) -> Color {
 
 /// Borderless recessed tray background pinned inside a section block; stretches and glides with
 /// `top_shift` / `bot_shift` while tabs drag in, out, or past the section.
-pub(super) fn tray_bg(p: &Pal, top_shift: f32, bot_shift: f32, dissolving: bool) -> El {
+fn tray_bg(p: &Pal, top_shift: f32, bot_shift: f32, dissolving: bool) -> El {
     el().key("tray-bg")
         .pin(Some(0.0), Some(top_shift), Some(0.0), Some(-bot_shift))
         .radius(TRAY_RADIUS)
@@ -67,6 +67,29 @@ pub(super) fn tray_bg(p: &Pal, top_shift: f32, bot_shift: f32, dissolving: bool)
         .motion(super::GLIDE)
         .opacity(if dissolving { 0.0 } else { 1.0 })
         .a11y_hidden()
+}
+
+/// Applies outer tray padding, radius, and recessed background to a section `block` when `style`
+/// draws a tray (`SoftTray` / `TrayPill`), or the plain `6.0 pt` radius otherwise.
+pub(super) fn style_block(
+    block: El,
+    p: &Pal,
+    style: SectionStyle,
+    collapsed: bool,
+    shifts: (f32, f32),
+    dissolving: bool,
+) -> El {
+    if style.has_tray() {
+        let (pt, pb) = style.pad_y(collapsed);
+        block
+            .px(TRAY_PAD_X)
+            .pt(pt)
+            .pb(pb)
+            .radius(TRAY_RADIUS)
+            .child(tray_bg(p, shifts.0, shifts.1, dissolving))
+    } else {
+        block.radius(6.0)
+    }
 }
 
 /// Horizontal padding `(left, right)` inside a tab pill so avatars stay on the exact 8 pt spine.
@@ -177,6 +200,7 @@ pub(super) fn bar(s: &App) -> Bar {
 /// `joins` says whether the tabs right above and below it, in the same run, are picked too.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Place {
+    pub style: SectionStyle,
     pub over: bool,
     pub hidden: bool,
     pub in_section: bool,
@@ -247,7 +271,7 @@ pub(super) fn wash(s: &App, p: &Pal, color: Color, picked: bool, place: Place) -
     let shape = shape(s);
     let (above, below) = if picked && shape != Shape::Pills { place.joins } else { (false, false) };
     let reach = |j: bool| Some(if j { -super::REACH } else { 0.0 });
-    let r = if picked && shape == Shape::Flush { 0.0 } else { row_radius(section_style(s), place.in_section) };
+    let r = if picked && shape == Shape::Flush { 0.0 } else { row_radius(place.style, place.in_section) };
     let (top, bottom) = (if above { 0.0 } else { r }, if below { 0.0 } else { r });
     let mut w = el().key("wash").pin(Some(0.0), reach(above), Some(0.0), reach(below)).corners([top, top, bottom, bottom]).fill(color).motion(Spring::NONE).a11y_hidden();
     let ring = match fill(s) {

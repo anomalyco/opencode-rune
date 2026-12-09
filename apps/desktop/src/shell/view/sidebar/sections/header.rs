@@ -94,22 +94,62 @@ pub(super) fn preview_header(s: &App, p: &Pal, section: &Section, tabs: &[usize]
         .child(row().key("tail").gap(3.0).center_y().children(beside).child(slot))
 }
 
-/// Visual-only mono legend pill for floating `TrayPill` section drag previews in `preview.rs`.
-pub(super) fn preview_pill_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], lifted: bool) -> El {
-    let title = pill_title(section, tabs.len());
-    let edge = if p.forced { p.text } else { p.text.alpha(if p.dark { 0.11 } else { 0.115 }) };
+/// Accent `(wash, ring_alpha)` when a dragged tab targets a section directly or via a member row.
+fn target_tint(p: &Pal, direct: bool, member: bool) -> Option<(Color, f32)> {
+    if direct {
+        Some((p.accent.alpha(if p.dark { 0.16 } else { 0.12 }), 0.32))
+    } else if member {
+        Some((p.accent.alpha(if p.dark { 0.08 } else { 0.06 }), 0.18))
+    } else {
+        None
+    }
+}
+
+fn pill_edge(p: &Pal) -> Color {
+    if p.forced { p.text } else { p.text.alpha(if p.dark { 0.11 } else { 0.115 }) }
+}
+
+/// Layout-only pinned wrapper so Taffy clamps the shrink-wrapped pill directly to its section
+/// block without reading `*s.sidebar_w` inside `"sidebar-list"`, and passes pointer hits through
+/// outside the pill.
+fn pill_wrap(key: impl Into<String>, pill: El) -> El {
     row()
-        .key("head-pill")
-        .pin(Some(8.0), Some(-PILL_HEAD_RISE), None, None)
+        .key(key.into())
+        .pin(Some(8.0), Some(-PILL_HEAD_RISE), Some(8.0), None)
         .h(PILL_HEAD_H)
-        .max_w(pill_max_w(s))
+        .paint_order(1)
+        .child(pill)
+}
+
+fn pill_shell(p: &Pal, edge: Color) -> El {
+    row()
+        .h(PILL_HEAD_H)
+        .shrink()
+        .min_w(0.0)
         .px(5.5)
         .center_y()
         .radius(4.5)
         .fill(p.bg_deep)
         .box_shadow(Pal::ring_in(edge))
-        .child(text(title).key("name").font(PILL_LABEL).color(if lifted { p.text } else { p.muted }).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto))
-        .raise()
+}
+
+fn pill_label(title: String, color: Color) -> El {
+    text(title)
+        .key("name")
+        .font(PILL_LABEL)
+        .color(color)
+        .shrink()
+        .min_w(0.0)
+        .truncate()
+        .dir(rune::Direction::Auto)
+}
+
+/// Visual-only mono legend pill for floating `TrayPill` section drag previews in `preview.rs`.
+pub(super) fn preview_pill_header(p: &Pal, section: &Section, tabs: &[usize], lifted: bool) -> El {
+    let pill = pill_shell(p, pill_edge(p))
+        .key("head-pill")
+        .child(pill_label(pill_title(section, tabs.len()), if lifted { p.text } else { p.muted }));
+    pill_wrap("head-pill-wrap", pill)
 }
 
 /// Crisp uppercase mono legend pill straddling the top edge of a borderless `TrayPill` section.
@@ -128,45 +168,24 @@ pub(super) fn pill_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], h
         section.id.clone(),
         format!("head:{}", section.id),
     );
-    let edge = if direct_target {
-        p.accent.alpha(0.32)
-    } else if member_target {
-        p.accent.alpha(0.18)
-    } else if p.forced {
-        p.text
-    } else {
-        p.text.alpha(if p.dark { 0.11 } else { 0.115 })
-    };
-    let wash = if direct_target {
-        Some(p.accent.alpha(if p.dark { 0.16 } else { 0.12 }))
-    } else if member_target {
-        Some(p.accent.alpha(if p.dark { 0.08 } else { 0.06 }))
-    } else {
-        None
-    };
+    let tint = target_tint(p, direct_target, member_target);
+    let edge = tint.map_or_else(|| pill_edge(p), |(_, a)| p.accent.alpha(a));
+    let wash = tint.map(|(w, _)| w);
     let title = pill_title(section, tabs.len());
-    row()
+    let pill = pill_shell(p, edge)
         .key(format!("sec-head-{}", section.id))
         .role("button")
         .label(if collapsed { format!("{} ({})", section.name, tabs.len()) } else { section.name.clone() })
         .expanded(!collapsed)
-        .pin(Some(8.0), Some(-PILL_HEAD_RISE), None, None)
-        .h(PILL_HEAD_H)
-        .max_w(pill_max_w(s))
-        .px(5.5)
-        .center_y()
-        .radius(4.5)
-        .fill(p.bg_deep)
-        .box_shadow(Pal::ring_in(edge))
         .hover(if target || hidden_sec { Color::TRANSPARENT } else { p.hover })
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
         .focus_inset(p)
         .motion(super::GLIDE)
         .offset(0.0, head_shift)
-        .opacity(if hidden_sec { 0.0 } else if dissolving { 0.28 } else { 1.0 })
+        .opacity(if dissolving { 0.28 } else { 1.0 })
         .children(wash.map(|c| el().key("wash").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(4.5).fill(c).a11y_hidden()))
-        .child(text(title).key("name").font(PILL_LABEL).color(if target { p.text } else { p.muted }).group_color(p.text).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto))
+        .child(pill_label(title, if target { p.text } else { p.muted }).group_color(p.text))
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
             tx.live_only();
             s.kernel.slots.untracked(&LIVE).rects.borrow_mut().insert(layout_key.clone(), r);
@@ -174,8 +193,8 @@ pub(super) fn pill_header(s: &App, p: &Pal, section: &Section, tabs: &[usize], h
         .on_press_tx(move |s: &mut App, tx: &mut Tx| sec::header_press(s, &toggle_id, tx))
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| sec::header_drag(s, &drag_id, d, tx))
         .on_double_press(move |s: &mut App, tx: &mut Tx| sec::start_rename(s, &rename_id, tx))
-        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| super::menu::header(s, &menu_id, press.into(), tx))
-        .raise()
+        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| super::menu::header(s, &menu_id, press.into(), tx));
+    pill_wrap(format!("sec-head-wrap-{}", section.id), pill)
 }
 
 fn pill_title(section: &Section, count: usize) -> String {
@@ -184,10 +203,6 @@ fn pill_title(section: &Section, count: usize) -> String {
     } else {
         section.name.to_uppercase()
     }
-}
-
-fn pill_max_w(s: &App) -> f32 {
-    (*s.sidebar_w - INSET_START - INSET_END - 16.0).max(48.0)
 }
 
 pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], style: SectionStyle, hidden_sec: bool) -> El {
@@ -287,20 +302,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], style:
         .on_press_tx(move |s: &mut App, tx: &mut Tx| sec::remove_section(s, &id, tx))
         .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
     let end = row().key("tail").gap(3.0).center_y().children(beside).child(slot.child(session_view::style::hover_reveal(remove)));
-    let wash = if direct_target {
-        p.accent.alpha(if p.dark { 0.16 } else { 0.12 })
-    } else if member_target {
-        p.accent.alpha(if p.dark { 0.08 } else { 0.06 })
-    } else {
-        Color::TRANSPARENT
-    };
-    let ring = if direct_target {
-        0.32
-    } else if member_target {
-        0.18
-    } else {
-        0.0
-    };
+    let (wash, ring) = target_tint(p, direct_target, member_target).unwrap_or((Color::TRANSPARENT, 0.0));
     head = head
         .pl(pad_l)
         .pr(4.0)

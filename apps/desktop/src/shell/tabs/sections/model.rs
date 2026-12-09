@@ -415,6 +415,17 @@ impl BlockPos {
             }
         }
     }
+
+    /// Style-aware visual bounds `[top, bottom]`, including any straddling top pill overhang and
+    /// recessed tray bottom padding (excluding non-tray row trailing `REACH`).
+    pub fn visual_span(&self, style: SectionStyle) -> [f32; 2] {
+        match self {
+            BlockPos::Tab(r) => r.pill,
+            BlockPos::Section { block, collapsed, .. } => {
+                [block[0] - style.top_overhang(), block[1] - style.trail(*collapsed)]
+            }
+        }
+    }
 }
 
 /// Exact laid-out positions of every block, header and visible row in `items`.
@@ -443,6 +454,13 @@ impl Layout {
     pub fn block_span(&self, id: &str) -> Option<[f32; 2]> {
         self.blocks.iter().find_map(|b| match b {
             BlockPos::Section { id: s, .. } if s == id => Some(b.span()),
+            _ => None,
+        })
+    }
+
+    pub fn visual_block_span(&self, id: &str, style: SectionStyle) -> Option<[f32; 2]> {
+        self.blocks.iter().find_map(|b| match b {
+            BlockPos::Section { id: s, .. } if s == id => Some(b.visual_span(style)),
             _ => None,
         })
     }

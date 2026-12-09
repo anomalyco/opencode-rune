@@ -49,7 +49,6 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
     let nav_order = s.nav_order();
     let show_hints = crate::tab_hints::shown(s);
     let style = look::section_style(s);
-    let overhang = style.top_overhang();
     let joins = look::joins(s, &laid.entries);
     let preview_on = st.drag.shows_preview() && preview::surface_open(s);
     let settling = st.drag.settling().is_some();
@@ -71,11 +70,12 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
     let sec_hidden = |id: &str| match &settle_view {
         Some((current, viewport)) => {
             st.drag.hides_section(id)
-                && current.block_span(id).is_some_and(|span| preview::in_viewport([span[0] - overhang, span[1]], *viewport))
+                && current.visual_block_span(id, style).is_some_and(|span| preview::in_viewport(span, *viewport))
         }
         None => preview_frame.is_some() && st.drag.hides_section(id),
     };
     let place = |i: usize, uid: &str, over: bool, in_section: bool| look::Place {
+        style,
         over,
         hidden: tab_hidden(uid),
         in_section,
@@ -101,33 +101,21 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
                 prev_is_section = false;
             }
             Entry::Section(section, tabs) => {
-                use crate::tabs::sections::model::{SectionStyle, TRAY_PAD_X, TRAY_RADIUS};
+                use crate::tabs::sections::model::SectionStyle;
                 let above = style.above(prev_is_section, below);
                 let hidden_sec = sec_hidden(&section.id);
                 let created = st.naming.is_created(&section.id);
                 let editing_this = st.naming.editing().is_some_and(|(id, _)| *id == section.id);
                 let use_pill_head = style.pill_header() && !editing_this;
-                let mut block = col().key(format!("sec-block-{}", section.id)).w_full().mt(above).motion(GLIDE);
-                if style.has_tray() {
-                    let (pt, pb) = if use_pill_head {
-                        style.pad_y(section.collapsed)
-                    } else {
-                        SectionStyle::SoftTray.pad_y(section.collapsed)
-                    };
-                    block = block
-                        .px(TRAY_PAD_X)
-                        .pt(pt)
-                        .pb(pb)
-                        .radius(TRAY_RADIUS)
-                        .child(look::tray_bg(
-                            p,
-                            st.drag.head_shift(&section.id),
-                            st.drag.end_shift(&section.id),
-                            st.drag.head_dissolving(&section.id),
-                        ));
-                } else {
-                    block = block.radius(6.0);
-                }
+                let frame_style = if style.pill_header() && !use_pill_head { SectionStyle::SoftTray } else { style };
+                let mut block = look::style_block(
+                    col().key(format!("sec-block-{}", section.id)).w_full().mt(above).motion(GLIDE),
+                    p,
+                    frame_style,
+                    section.collapsed,
+                    (st.drag.head_shift(&section.id), st.drag.end_shift(&section.id)),
+                    st.drag.head_dissolving(&section.id),
+                );
                 block = if use_pill_head {
                     block.child(header::pill_header(s, p, section, tabs, hidden_sec))
                 } else {
