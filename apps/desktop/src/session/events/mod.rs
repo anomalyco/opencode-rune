@@ -506,14 +506,9 @@ impl App {
         changed
     }
 
-    /// Drops an empty inbox map entry once drained so `self.inboxes` does not grow monotonically.
+    /// Drops an empty, unsynced inbox map entry once drained so `self.inboxes` does not grow monotonically.
     fn prune_empty_inbox(&mut self, sid: &str) {
-        if self.inboxes.get(sid).is_some_and(|i| {
-            i.items.is_empty()
-                && i.compaction.is_none()
-                && i.waiting_notices().next().is_none()
-                && (!i.synced || !self.unsent.has_unresolved_for_session(sid))
-        }) {
+        if self.inboxes.get(sid).is_some_and(opencode_kit::model::Inbox::is_prunable) {
             self.inboxes.remove(sid);
         }
     }

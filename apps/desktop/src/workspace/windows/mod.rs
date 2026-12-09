@@ -55,6 +55,14 @@ enum PlacementPoll {
     Stationary { read_at: f64, focused: bool },
 }
 
+#[derive(Clone, Copy)]
+enum PlacementEvent {
+    /// Tab strip rect changed on layout; keeps `read_at` so polling stays capped at `<= 2 Hz`.
+    StripChanged,
+    Polled { clock: f64, focused: bool, moved: bool },
+    Unavailable { clock: f64, focused: bool },
+}
+
 impl PlacementPoll {
     fn due(self, clock: f64, focused: bool) -> bool {
         match self {
@@ -64,16 +72,26 @@ impl PlacementPoll {
         }
     }
 
-    fn step(self, clock: f64, focused: bool, moved: bool) -> Self {
-        let focus_changed = match self {
+    fn focus_changed(self, focused: bool) -> bool {
+        match self {
             Self::Initial => true,
             Self::Settling { focused: prev, .. } | Self::Stationary { focused: prev, .. } => focused != prev,
-        };
-        if moved || focus_changed {
-            Self::Settling { read_at: clock, focused }
-        } else {
-            Self::Stationary { read_at: clock, focused }
         }
+    }
+
+    fn step(&mut self, event: PlacementEvent) {
+        *self = match (*self, event) {
+            (Self::Stationary { read_at, focused }, PlacementEvent::StripChanged) => Self::Settling { read_at, focused },
+            (cur, PlacementEvent::StripChanged) => cur,
+            (cur, PlacementEvent::Polled { clock, focused, moved }) => {
+                if moved || cur.focus_changed(focused) { Self::Settling { read_at: clock, focused } }
+                else { Self::Stationary { read_at: clock, focused } }
+            }
+            (cur, PlacementEvent::Unavailable { clock, focused }) => {
+                if cur.focus_changed(focused) { Self::Settling { read_at: clock, focused } }
+                else { Self::Stationary { read_at: clock, focused } }
+            }
+        };
     }
 }
 
@@ -563,10 +581,16 @@ pub fn connect(server: &opencode_kit::client::Server, wake: rune::Waker) -> (Sen
 impl App {
     /// Notes the strip's rect for drops from other windows: laid out in the view's points, kept
     /// in the window's (times the zoom), as other windows find it.
+    fn step_placement_poll(&self, event: PlacementEvent) {
+        let mut poll = self.window.placement_poll.get();
+        poll.step(event);
+        self.window.placement_poll.set(poll);
+    }
+
     pub(crate) fn strip_laid_out(&mut self, rect: [f32; 4]) {
         let rect = rect.map(|v| v * *self.zoom);
         if self.window.strip != Some(rect) {
-            self.window.placement_poll.set(PlacementPoll::Initial);
+            self.step_placement_poll(PlacementEvent::StripChanged);
         }
         self.window.strip = Some(rect);
         let id = self.window.id.clone();
@@ -588,12 +612,11 @@ impl App {
             return;
         }
         let (clock, focused) = (*self.clock, self.window.focused);
-        let prev = self.window.placement_poll.get();
-        if !prev.due(clock, focused) {
+        if !self.window.placement_poll.get().due(clock, focused) {
             return;
         }
         let Some(frame) = self.window_frame() else {
-            self.window.placement_poll.set(PlacementPoll::Stationary { read_at: clock, focused });
+            self.step_placement_poll(PlacementEvent::Unavailable { clock, focused });
             return;
         };
         let moved = self.window.saved != Some(frame);
@@ -601,7 +624,7 @@ impl App {
             self.window.saved = Some(frame);
             store::save_frame(&self.window.id, frame);
         }
-        self.window.placement_poll.set(prev.step(clock, focused, moved));
+        self.step_placement_poll(PlacementEvent::Polled { clock, focused, moved });
     }
 
     /// Reads where the window is (`placement`); the frame to save, unless it's minimized.
