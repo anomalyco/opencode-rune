@@ -80,9 +80,11 @@ const fn edges(who: Who, item: Item, inset: f32) -> Edges {
     Edges { who, item, top: inset, bottom: inset, reports: false, assistant_part: false, execute_id: 0, changes_script_id: 0, tile: false }
 }
 
-const fn tile_edges(reports: bool) -> Edges {
-    Edges { reports, assistant_part: true, tile: true, ..edges(Who::Agent, Item::Line, crate::activity::tiles::TILE_INSET) }
-}
+const TILE_EDGES: Edges = Edges {
+    assistant_part: true,
+    tile: true,
+    ..edges(Who::Agent, Item::Line, crate::activity::tiles::TILE_INSET)
+};
 
 /// Edge-to-edge gap between two stacked `22 pt` icon tiles (`20 pt` text-to-text, `36 pt` pitch).
 const TILE_STACK: f32 = 14.0;
@@ -184,7 +186,7 @@ pub fn block_edges(b: &Block, tiles: bool) -> Edges {
         // Timeline icon tiles enabled, tiled shell reports stay on the unified tile pitch.
         Block::Events { steps, .. } => {
             if tiles {
-                tile_edges(false)
+                TILE_EDGES
             } else {
                 Edges {
                     reports: steps.iter().all(|s| matches!(s, turns::Step::Notice(_))),
@@ -195,7 +197,7 @@ pub fn block_edges(b: &Block, tiles: bool) -> Edges {
         }
         // A subagent's rows, its reports too, continue the reply (`spacing.ts`'s `reportsBack`
         // counts only events rows).
-        Block::Subagent { .. } if tiles => tile_edges(false),
+        Block::Subagent { .. } if tiles => TILE_EDGES,
         Block::Subagent { .. } | Block::Group { .. } | Block::Thought { .. } => Edges { assistant_part: true, ..edges(Who::Agent, Item::Line, LINE_INSET) },
         Block::Calls { kind, steps, .. } => {
             let top = if *kind == turns::Calls::Files && turns::file_run_head_is_card(steps) { 0.0 } else { LINE_INSET };
@@ -239,7 +241,7 @@ fn edges_of(t: &Transcript, tiles: bool, row: &RowContent) -> Option<Edges> {
     Some(match row {
         RowContent::User { .. } | RowContent::Pending { .. } | RowContent::UserImages { .. } => edges(Who::User, Item::Line, 0.0),
         RowContent::Notice { message, .. } => match &t.messages[*message] {
-            Message::Notice(n) if tiles && !crate::turn_errors::is_divider(n) => tile_edges(false),
+            Message::Notice(n) if tiles && !crate::turn_errors::is_divider(n) => TILE_EDGES,
             Message::Notice(n) if matches!(n.kind, opencode_kit::model::NoticeKind::Finished(ref f) if f.subagent) => Edges { assistant_part: true, ..edges(Who::Agent, Item::Line, LINE_INSET) },
             Message::Notice(n) if matches!(n.kind, opencode_kit::model::NoticeKind::Finished(_)) => Edges { reports: true, assistant_part: true, ..edges(Who::Agent, Item::Line, LINE_INSET) },
             _ => edges(Who::Event, Item::Line, 0.0),
@@ -254,7 +256,7 @@ fn edges_of(t: &Transcript, tiles: bool, row: &RowContent) -> Option<Edges> {
         RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => edges(Who::Event, Item::Line, 0.0),
         RowContent::PendingNotice(_, subagent, _) => {
             if tiles {
-                tile_edges(false)
+                TILE_EDGES
             } else if *subagent {
                 Edges { assistant_part: true, ..edges(Who::Agent, Item::Line, LINE_INSET) }
             } else {

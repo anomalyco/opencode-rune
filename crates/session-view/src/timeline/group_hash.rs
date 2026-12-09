@@ -754,7 +754,9 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
         return (resolved, can_open, None);
     }
-    let resolved = crate::activity::label::step_event(step)
+    let event = crate::activity::label::step_event(step);
+    let resolved = event
+        .as_ref()
         .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
     if let Some(t) = step.tool_ref() {
         let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
@@ -765,7 +767,10 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             crate::subagent_card::State::Failed => 3,
             crate::subagent_card::State::Steered => 4,
         } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
-        let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, run.state == crate::subagent_card::State::Running);
+        let live = event
+            .as_ref()
+            .is_some_and(|e| crate::activity::event_row::subagent_timer_live(e, run.state, waiting));
+        let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, live);
         (resolved, can_open, Some((tag, ms, waiting)))
     } else {
         let ms = resolved

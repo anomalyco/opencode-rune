@@ -9,7 +9,7 @@ use opencode_ui::roll::SLIDE;
 use rune::{Color, El, Icon, Spring, Transition, Tx, col, el, icon, row, text};
 
 use super::events::{self, Event, Verb};
-use super::tiles::{self, RightWord, SubagentStage, TileKind, TileOpts, TileState, TimeSpec};
+use super::tiles::{self, RightWord, SubagentStage, SubagentTimer, TileKind, TileOpts, TileState, TimeSpec};
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -570,6 +570,31 @@ pub fn subagent_with<S: TimelineHost>(
     subagent_classic(s, p, session, e)
 }
 
+fn subagent_call_flags(
+    e: &Event,
+    state: crate::subagent_card::State,
+    child_waiting: bool,
+) -> (bool, bool, bool) {
+    let waiting = child_waiting
+        && state != crate::subagent_card::State::Steered
+        && !e.failed
+        && !matches!(e.verb, Verb::Stopped | Verb::Finished);
+    let failed = e.verb != Verb::Stopped && (e.failed || state == crate::subagent_card::State::Failed);
+    let running = !waiting && !failed && e.verb != Verb::Stopped && state == crate::subagent_card::State::Running;
+    (waiting, failed, running)
+}
+
+/// True when a subagent tool-call tile renders its elapsed time as live (`running || waiting`),
+/// shared with `timeline::group_hash::subagent_row_stamp` so `Coarse` bucketing matches the view.
+pub(crate) fn subagent_timer_live(
+    e: &Event,
+    state: crate::subagent_card::State,
+    child_waiting: bool,
+) -> bool {
+    let (waiting, _, running) = subagent_call_flags(e, state, child_waiting);
+    running || waiting
+}
+
 fn subagent_tile<S: TimelineHost>(
     s: &S,
     p: &Pal,
@@ -583,12 +608,8 @@ fn subagent_tile<S: TimelineHost>(
     let resolved = s.resolve_subagent(session, e.session.as_deref(), &title).map(str::to_owned);
     let (stage, raw_time) = if let Some((call_id, tool_status)) = call {
         let run = s.subagent_run(session, call_id, resolved.as_deref(), tool_status);
-        let waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c))
-            && run.state != crate::subagent_card::State::Steered
-            && !e.failed
-            && !matches!(e.verb, Verb::Stopped | Verb::Finished);
-        let failed = e.verb != Verb::Stopped && (e.failed || run.state == crate::subagent_card::State::Failed);
-        let running = !waiting && !failed && e.verb != Verb::Stopped && run.state == crate::subagent_card::State::Running;
+        let child_waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
+        let (waiting, failed, running) = subagent_call_flags(e, run.state, child_waiting);
         let settled = matches!(e.verb, Verb::Ran | Verb::Finished)
             || run.state == crate::subagent_card::State::Steered
             || run.ms.is_some()
@@ -650,9 +671,12 @@ fn subagent_tile<S: TimelineHost>(
         .children(pres.inline_verb.map(|v| text(v).key("verb").font(UI).color(p.muted)))
         .child(title_el)
         .children(crate::tools::codemode::repeat_badge(p, e.count));
-    let odo_key = call
-        .map(|(id, _)| format!("tile-time-{session}-{id}"))
-        .or_else(|| resolved.as_deref().map(|c| format!("tile-time-{session}-{c}")));
+    let odo_key = match (call, raw_time) {
+        (Some((id, _)), Some((_, true))) if opts.timer == SubagentTimer::Rolling && !opts.reduced_motion => {
+            Some(format!("tile-time-{session}-{id}"))
+        }
+        _ => None,
+    };
     let time = raw_time.map(|(ms, running)| TimeSpec {
         key: odo_key.as_deref(),
         ms,
