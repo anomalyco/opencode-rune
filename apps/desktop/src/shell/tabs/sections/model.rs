@@ -16,8 +16,7 @@ pub const HEAD_H: f32 = 26.0;
 pub const SECTION_GAP: f32 = 12.0;
 
 /// What ends a section (`⌘⇧K › Side tabs › Section end`): the space, and whether a hairline,
-/// between its last tab and whatever follows. The view syncs it each frame (`set_section_end`),
-/// so drag hit-testing (`measure`) lays the list out exactly as it draws.
+/// between its last tab and whatever follows, shared by the view and drag hit-testing (`measure`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SectionEnd {
     /// 12 pt clear on every side, nothing drawn (#2707).
@@ -48,19 +47,6 @@ impl SectionEnd {
     pub fn line(self) -> bool {
         matches!(self, Self::Divider | Self::EvenDivider)
     }
-}
-
-thread_local! {
-    static SECTION_END: std::cell::Cell<SectionEnd> = const { std::cell::Cell::new(SectionEnd::Spacing) };
-}
-
-/// This frame's section end, from the view.
-pub fn set_section_end(end: SectionEnd) {
-    SECTION_END.set(end);
-}
-
-pub fn section_end() -> SectionEnd {
-    SECTION_END.get()
 }
 
 /// A section: its name, whether it's folded, and its tabs (`Tab::uid`) in the order it shows them.
@@ -398,7 +384,7 @@ impl Layout {
 }
 
 /// Exact positions of `items` inside `sidebar-sections-items`, matching `view/sidebar/sections`.
-pub fn measure(items: &[Item]) -> Layout {
+pub fn measure(items: &[Item], end: SectionEnd) -> Layout {
     let mut blocks = Vec::with_capacity(items.len());
     let mut y = 0.0;
     let mut below: Option<f32> = None;
@@ -432,7 +418,7 @@ pub fn measure(items: &[Item]) -> Layout {
                 };
                 let block_bottom = y;
                 if let Some(next) = items.get(n + 1) {
-                    y += section_end().after(matches!(next, Item::Tab(_)), trail);
+                    y += end.after(matches!(next, Item::Tab(_)), trail);
                 }
                 below = Some(trail);
                 blocks.push(BlockPos::Section {

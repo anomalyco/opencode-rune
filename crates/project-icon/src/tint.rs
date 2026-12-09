@@ -1,11 +1,7 @@
 //! A project tile's hue, for UI that echoes the icon (the side tabs' `Icon tint` group labels):
 //! the colourful pixels of its image, else its chosen avatar colour. A neutral tile has none.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
-
-use super::{Icons, Project, Shown, chosen_color};
+use super::{AdaptedKey, Icons, Project, Shown, chosen_color, insert_capped};
 
 /// The OKLCH hue each of Desktop's avatar colours sits at, in `Palette::avatars` order: orange,
 /// yellow, cyan, green, red, pink, blue, purple, and gray, which has none.
@@ -17,40 +13,29 @@ const COLOURFUL_SHARE: f32 = 0.04;
 const GRAY_CHROMA: f32 = 0.04;
 const MAX_HUES: usize = 256;
 
-thread_local! {
-    /// Each decoded image's hue, by its address, kept while the image lives.
-    static HUES: RefCell<HashMap<usize, (Weak<image::RgbaImage>, Option<f32>)>> = RefCell::default();
-}
-
 impl Icons {
     /// The OKLCH hue (degrees) of `project`'s tile: the chroma-weighted mean of its image's
     /// colourful pixels, else its chosen avatar colour. None for a gray or letter tile.
     pub fn hue<'a>(&self, project: impl Into<Project<'a>>) -> Option<f32> {
         let project = project.into();
-        let src = match self.found(&project) {
-            Some(Shown::Tile(_, src) | Shown::Mark(_, src) | Shown::Vector(_, _, src)) => Some(src),
+        let found = match self.found(&project) {
+            Some(Shown::Tile(img, src) | Shown::Mark(img, src)) => Some((AdaptedKey::Raster(img.id()), src)),
+            Some(Shown::Vector(_, hash, src)) => Some((AdaptedKey::Vector(hash), src)),
             None => None,
         };
-        src.and_then(|src| cached_hue(&src)).or_else(|| chosen_color(project.color).and_then(|v| AVATAR_HUES[v]))
+        found
+            .and_then(|(key, src)| self.cached_hue(key, &src))
+            .or_else(|| chosen_color(project.color).and_then(|v| AVATAR_HUES[v]))
     }
-}
 
-fn cached_hue(src: &Arc<image::RgbaImage>) -> Option<f32> {
-    let key = Arc::as_ptr(src) as usize;
-    let hit = HUES.with_borrow(|m| m.get(&key).filter(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, src))).map(|e| e.1));
-    if let Some(hue) = hit {
-        return hue;
+    fn cached_hue(&self, key: AdaptedKey, src: &image::RgbaImage) -> Option<f32> {
+        if let Some(&hue) = self.hues.borrow().get(&key) {
+            return hue;
+        }
+        let hue = image_hue(src);
+        insert_capped(&mut self.hues.borrow_mut(), MAX_HUES, key, hue);
+        hue
     }
-    let hue = image_hue(src);
-    HUES.with_borrow_mut(|m| {
-        if m.len() >= MAX_HUES {
-            m.retain(|_, (weak, _)| weak.strong_count() > 0);
-        }
-        if m.len() < MAX_HUES {
-            m.insert(key, (Arc::downgrade(src), hue));
-        }
-    });
-    hue
 }
 
 fn image_hue(img: &image::RgbaImage) -> Option<f32> {

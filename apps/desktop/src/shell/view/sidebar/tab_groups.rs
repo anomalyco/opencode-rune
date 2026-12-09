@@ -110,45 +110,45 @@ fn pick_grouping(s: &mut App, picked: Option<&str>, tx: &mut Tx) {
 /// Grouped side tabs list; falls back to the plain `tab_strip` when ungrouped and unfiltered.
 pub(super) fn list(s: &App, p: &Pal) -> El {
     let items = tg::metas(s);
-    let Some(groups) = tg::groups(s, &items) else {
-        return crate::view::tab_strip::tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None);
+    let list = match tg::groups(s, &items) {
+        None => crate::view::tab_strip::tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None),
+        Some(groups) => {
+            // Share the exact visible-order helper with `App::nav_order()` without recomputing `metas`
+            // and `groups` a second time.
+            let shortcuts = tg::visible_uids_from(s, &groups);
+            let show_hints = crate::tab_hints::shown(s);
+            let st = tg::state(s);
+            let mut sections = col()
+                .key("tab-groups")
+                .w_full()
+                .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+                    tx.live_only();
+                    s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert("list".into(), r);
+                    s.strip_laid_out(r);
+                });
+            for (n, g) in groups.iter().enumerate() {
+                sections = sections.child(section(s, p, g, n == 0, &shortcuts, show_hints));
+            }
+            if let Some(drag::Indicator::Line { visual_y, indented, color, .. }) = st.drag.indicator() {
+                let line_color = color.map_or(p.interactive, |c| tint(c, p.dark).rail);
+                let inset = if *indented { 16.0 } else { 0.0 };
+                sections = sections.child(
+                    el().key("tab-groups-drop")
+                        .pin(Some(inset), Some(*visual_y - 1.0), Some(0.0), None)
+                        .h(2.0)
+                        .radius(1.0)
+                        .fill(line_color)
+                        .raise()
+                        .a11y_hidden(),
+                );
+            }
+            // `titlebar.css`'s vertical tabs: a linear mask feathers each edge by what's hidden under it,
+            // up to 16px, so an edge with nothing past it stays hard; keyboard reveals stop clear of it.
+            let viewport = col().grow(1.0).shrink().min_h(0.0).focus_inset(p).scroll_fade(rune::ScrollFade::feather(FADE)).scroll_margin(FADE);
+            session_view::scroller::scroller("tab-groups-scroll").build::<App>(p, viewport, sections)
+        }
     };
-    // Share the exact visible-order helper with `App::nav_order()` without recomputing `metas`
-    // and `groups` a second time.
-    let shortcuts = tg::visible_uids_from(s, &groups);
-    let show_hints = crate::tab_hints::shown(s);
-    let st = tg::state(s);
-    let mut sections = col()
-        .key("tab-groups")
-        .w_full()
-        .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert("list".into(), r);
-            s.strip_laid_out(r);
-        });
-    if look::field(s) == look::Field::OnDemand {
-        sections = sections.on_key(look::type_to_filter);
-    }
-    for (n, g) in groups.iter().enumerate() {
-        sections = sections.child(section(s, p, g, n == 0, &shortcuts, show_hints));
-    }
-    if let Some(drag::Indicator::Line { visual_y, indented, color, .. }) = st.drag.indicator() {
-        let line_color = color.map_or(p.interactive, |c| tint(c, p.dark).rail);
-        let inset = if *indented { 16.0 } else { 0.0 };
-        sections = sections.child(
-            el().key("tab-groups-drop")
-                .pin(Some(inset), Some(*visual_y - 1.0), Some(0.0), None)
-                .h(2.0)
-                .radius(1.0)
-                .fill(line_color)
-                .raise()
-                .a11y_hidden(),
-        );
-    }
-    // `titlebar.css`'s vertical tabs: a linear mask feathers each edge by what's hidden under it,
-    // up to 16px, so an edge with nothing past it stays hard; keyboard reveals stop clear of it.
-    let viewport = col().grow(1.0).shrink().min_h(0.0).focus_inset(p).scroll_fade(rune::ScrollFade::feather(FADE)).scroll_margin(FADE);
-    session_view::scroller::scroller("tab-groups-scroll").build::<App>(p, viewport, sections)
+    if look::field(s) == look::Field::OnDemand { list.on_key(look::type_to_filter) } else { list }
 }
 
 fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_hints: bool) -> El {

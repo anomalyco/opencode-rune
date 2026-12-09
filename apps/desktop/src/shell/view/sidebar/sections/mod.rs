@@ -6,7 +6,7 @@
 
 mod bar;
 mod header;
-pub(super) mod look;
+pub(crate) mod look;
 mod menu;
 mod row;
 mod story;
@@ -103,7 +103,12 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
                     }
                     if end.line() && carried_sec.is_none() {
                         let gap = if next_tab { trail + after + REACH } else { after + SECTION_GAP };
-                        block = block.child(look::end_line(p, gap / 2.0 - trail));
+                        block = block.child(look::end_line(
+                            p,
+                            gap / 2.0 - trail,
+                            st.drag.end_shift(&section.id),
+                            st.drag.head_dissolving(&section.id),
+                        ));
                     }
                 }
                 below = Some(trail);
@@ -134,10 +139,26 @@ pub(super) fn list(s: &App, p: &Pal, lead: Option<El>) -> El {
     let picked = !st.selection.is_empty();
     let bar_look = look::bar(s);
     if picked && bar_look == look::Bar::Inline {
-        let layout = crate::tabs::sections::model::measure(&sec::shown_items(s));
-        let first = st.selection.uids().iter().filter_map(|u| layout.tab(u)).map(|r| r.pill[0]).reduce(f32::min);
-        if let Some(top) = first {
-            items = items.child(bar::chip(s, p).pin(None, Some((top - bar::CHIP_H - 2.0).max(0.0)), Some(0.0), None).raise());
+        let layout = crate::tabs::sections::model::measure(&sec::shown_items(s), end);
+        let mut rows = layout.blocks.iter().flat_map(|b| match b {
+            crate::tabs::sections::model::BlockPos::Tab(r) => std::slice::from_ref(r),
+            crate::tabs::sections::model::BlockPos::Section { rows, .. } => rows.as_slice(),
+        });
+        if let Some(first) = rows.find(|r| st.selection.contains(&r.uid)) {
+            let y = if first.pill[0] >= bar::CHIP_H + 2.0 {
+                first.pill[0] - bar::CHIP_H - 2.0
+            } else {
+                let mut bot = first.pill[1];
+                for r in rows {
+                    if st.selection.contains(&r.uid) && r.pill[0] - bot < bar::CHIP_H + 4.0 {
+                        bot = r.pill[1];
+                    } else {
+                        break;
+                    }
+                }
+                bot + 2.0
+            };
+            items = items.child(bar::chip(s, p).pin(None, Some(y), Some(0.0), None).raise());
         }
     }
     let foot_bar = picked && bar_look != look::Bar::Inline;

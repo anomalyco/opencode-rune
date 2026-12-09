@@ -100,13 +100,15 @@ pub(super) fn filter(s: &App, p: &Pal, input: El, tail: Vec<El>) -> El {
     };
     let mut field = field.child(input).children(tail);
     if !menu_in_field(s) {
-        field = field.on_secondary_press(|s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-            tx.instant();
-            let (menu, at): (Menu, rune::PopupAnchor) = (super::grouping_menu(s), press.into());
-            popup::open(s, menu, at, tx, super::pick_grouping);
-        });
+        field = field.on_secondary_press(open_menu_at);
     }
     row().key("tab-groups-controls").w_full().mt(top).mb(bottom).child(field)
+}
+
+fn open_menu_at(s: &mut App, press: rune::PointerPress, tx: &mut Tx) {
+    tx.instant();
+    let (menu, at): (Menu, rune::PopupAnchor) = (super::grouping_menu(s), press.into());
+    popup::open(s, menu, at, tx, super::pick_grouping);
 }
 
 /// On demand, closed: the 16 pt gap plain side tabs leave, a magnifier showing on hover.
@@ -127,7 +129,12 @@ fn collapsed(p: &Pal) -> El {
             open_filter(s, None);
         })
         .child(icon(&ic::MAGNIFYING_GLASS, 12.0).color(p.icon_muted));
-    el().key("tab-groups-controls").w_full().h(16.0).hover_group().child(session_view::style::hover_reveal(open))
+    el().key("tab-groups-controls")
+        .w_full()
+        .h(16.0)
+        .hover_group()
+        .on_secondary_press(open_menu_at)
+        .child(session_view::style::hover_reveal(open))
 }
 
 /// Opens the field (focusing it through its model), starting it with `typed` when given.
@@ -141,10 +148,13 @@ fn open_filter(s: &mut App, typed: Option<&str>) {
 
 /// On demand: ⌘F, or a typed character, while the tab list has focus opens the field.
 pub(super) fn type_to_filter(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() {
+        return false;
+    }
     let m = ev.mods;
     let typed = match &ev.key {
         Key::Text(t) if !m.cmd && !m.ctrl && !m.alt && !t.trim().is_empty() && !t.chars().any(char::is_control) => Some(t.clone()),
-        _ if ev.is_command('f') && !m.shift => None,
+        _ if ev.is_command('f') && !m.shift && !m.alt => None,
         _ => return false,
     };
     tx.instant();

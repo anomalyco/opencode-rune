@@ -5,7 +5,7 @@
 use rune_knobs::Knob;
 
 use super::*;
-use crate::tabs::sections::model::{self, SectionEnd};
+use crate::tabs::sections::model::SectionEnd;
 
 pub const SECTION_END: Knob = Knob::choice("Section end", &["Spacing only", "Divider", "Divider + even spacing", "Label only"], 0)
     .about("What separates a section from what follows")
@@ -31,21 +31,26 @@ pub const GROUP_BAR: Knob = Knob::choice("Group bar", &["Today", "Compact chip",
     .about("Where the Group selection bar sits")
     .hints(&["Full-width bar at the sidebar's foot", "A small chip at the foot's end", "A chip just above the first pick"]);
 
-/// This frame's section end, synced to the layout model so drag hit-testing matches it.
-pub(super) fn section_end(s: &App) -> SectionEnd {
-    let end = match s.diag.knobs.get(&SECTION_END).round() as i32 {
+/// This frame's section end (`⌘⇧K › Side tabs › Section end`).
+pub(crate) fn section_end(s: &App) -> SectionEnd {
+    match s.diag.knobs.get(&SECTION_END).round() as i32 {
         1 => SectionEnd::Divider,
         2 => SectionEnd::EvenDivider,
         3 => SectionEnd::LabelOnly,
         _ => SectionEnd::Spacing,
-    };
-    model::set_section_end(end);
-    end
+    }
 }
 
 /// The hairline ending a section, `below` points under the block's bottom (its centre).
-pub(super) fn end_line(p: &Pal, below: f32) -> El {
-    el().key("end-line").pin(Some(8.0), None, Some(8.0), Some(-below - 0.5)).h(1.0).fill(p.border_muted).a11y_hidden()
+pub(super) fn end_line(p: &Pal, below: f32, shift: f32, dissolving: bool) -> El {
+    el().key("end-line")
+        .pin(Some(8.0), None, Some(8.0), Some(-below - 0.5))
+        .h(1.0)
+        .fill(p.border_muted)
+        .motion(super::GLIDE)
+        .offset(0.0, shift)
+        .opacity(if dissolving { 0.0 } else { 1.0 })
+        .a11y_hidden()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,24 +114,34 @@ pub(super) struct Place {
 pub(super) fn joins(s: &App, entries: &[sec::Entry]) -> std::collections::HashMap<usize, (bool, bool)> {
     let st = sec::state(s);
     let mut out = std::collections::HashMap::new();
-    if st.selection.len() < 2 {
+    if shape(s) == Shape::Pills || st.drag.is_active() || st.selection.len() < 2 {
         return out;
     }
-    let picked = |i: usize| s.tabs.get(i).is_some_and(|t| st.selection.contains(&t.uid()));
-    let mut runs: Vec<Vec<usize>> = vec![vec![]];
+    let mut step = |prev: &mut Option<usize>, i: usize| {
+        if s.tabs.get(i).is_some_and(|t| st.selection.contains(&t.uid())) {
+            if let Some(p) = *prev
+                && let Some(above) = out.get_mut(&p)
+            {
+                above.1 = true;
+            }
+            out.insert(i, (prev.is_some(), false));
+            *prev = Some(i);
+        } else {
+            *prev = None;
+        }
+    };
+    let mut loose = None;
     for e in entries {
         match e {
-            Entry::Tab(i) => runs.last_mut().into_iter().for_each(|r| r.push(*i)),
+            Entry::Tab(i) => step(&mut loose, *i),
             Entry::Section(section, tabs) => {
-                runs.push(if section.collapsed { vec![] } else { tabs.clone() });
-                runs.push(vec![]);
-            }
-        }
-    }
-    for run in &runs {
-        for (k, &i) in run.iter().enumerate() {
-            if picked(i) {
-                out.insert(i, (k > 0 && picked(run[k - 1]), run.get(k + 1).is_some_and(|&j| picked(j))));
+                loose = None;
+                if !section.collapsed {
+                    let mut inner = None;
+                    for &i in tabs {
+                        step(&mut inner, i);
+                    }
+                }
             }
         }
     }

@@ -164,7 +164,7 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
             tx.live_only();
             s.kernel.slots.untracked(&LIVE).rects.borrow_mut().insert(layout_key.clone(), r);
         })
-        .child(super::look::wash(s, p, fill, picked && !(active || lifted || marked), place))
+        .child(super::look::wash(s, p, fill, picked && !lifted, place))
         .children(super::look::tick(s, p, picked && !active))
         .child(el().size(16.0, 16.0).center().a11y_hidden().child(avatar))
         .child(title)
