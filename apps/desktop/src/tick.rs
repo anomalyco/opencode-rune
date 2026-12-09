@@ -316,6 +316,26 @@ fn take_span_plan(s: &mut App, scheduler: &LifecycleScheduler<App>) -> SpanPlan 
     SpanPlan { schedule_id, entries: entries.into_boxed_slice() }
 }
 
+/// Freshness of the open host span's chained timestamp cursor.
+#[derive(Clone, Copy)]
+enum SpanCursor {
+    /// Recorded immediately after the preceding runnable system or span open.
+    Fresh(Instant),
+    /// One or more deferred systems were skipped since the inner instant; refresh via
+    /// `rune::time::now()` before starting the next runnable system so skip preemption is not
+    /// billed to `topSystem`.
+    Stale(Instant),
+}
+
+impl SpanCursor {
+    #[inline]
+    fn last_active(self) -> Instant {
+        match self {
+            Self::Fresh(at) | Self::Stale(at) => at,
+        }
+    }
+}
+
 /// Explicit per-poll state machine for coalescing consecutive same-bucket host sub-spans.
 enum SpanPhase {
     /// No span entered yet in this poll pass; probed lazily on the first runnable system.
@@ -323,7 +343,7 @@ enum SpanPhase {
     /// Actively collecting, between an umbrella system and the next regular span bucket.
     BetweenSpans,
     /// One host sub-span bucket currently open across consecutive systems sharing `id`.
-    Open { id: HostSpanId, token: HostSpanToken, cursor: Instant },
+    Open { id: HostSpanId, token: HostSpanToken, cursor: SpanCursor },
     /// Probe saw `enter_span_at == None` (outside a redraw attempt, detached, or gate disabled).
     Inactive,
 }
@@ -340,7 +360,7 @@ enum TopSystem {
 impl TopSystem {
     #[inline]
     fn record(&mut self, name: &'static str, dur: Duration) {
-        if dur.is_zero() {
+        if name.is_empty() || dur.is_zero() {
             return;
         }
         let beats = match *self {
@@ -369,6 +389,17 @@ impl<'a> SpanBatch<'a> {
         Self { spans, phase: SpanPhase::Unprobed, top: TopSystem::Empty }
     }
 
+    /// Marks the open span cursor stale when a system is skipped (`SameFrame` / `Drag`) so the
+    /// next runnable system samples a fresh `rune::time::now()` before executing.
+    #[inline]
+    fn note_skipped(&mut self) {
+        if let SpanPhase::Open { cursor, .. } = &mut self.phase
+            && let SpanCursor::Fresh(at) = *cursor
+        {
+            *cursor = SpanCursor::Stale(at);
+        }
+    }
+
     #[inline]
     fn flush_top(&mut self) {
         if let TopSystem::Pending { name, dur } = self.top {
@@ -389,10 +420,17 @@ impl<'a> SpanBatch<'a> {
     /// `None` if the monitor is inactive / not collecting (entering `SpanPhase::Inactive`).
     #[inline]
     fn ensure_open(&mut self, span_id: HostSpanId) -> Option<Instant> {
-        if let SpanPhase::Open { id, cursor, .. } = &self.phase
+        if let SpanPhase::Open { id, cursor, .. } = &mut self.phase
             && *id == span_id
         {
-            return Some(*cursor);
+            return Some(match *cursor {
+                SpanCursor::Fresh(at) => at,
+                SpanCursor::Stale(_) => {
+                    let fresh = rune::time::now();
+                    *cursor = SpanCursor::Fresh(fresh);
+                    fresh
+                }
+            });
         }
         match std::mem::replace(&mut self.phase, SpanPhase::Inactive) {
             SpanPhase::Inactive => None,
@@ -406,14 +444,19 @@ impl<'a> SpanBatch<'a> {
                 if was_unprobed {
                     self.spans.note_poll_pass();
                 }
-                self.phase = SpanPhase::Open { id: span_id, token, cursor: start };
+                self.phase = SpanPhase::Open { id: span_id, token, cursor: SpanCursor::Fresh(start) };
                 Some(start)
             }
             SpanPhase::Open { token, cursor, .. } => {
-                self.spans.exit_span_at(token, cursor);
-                let next_token = self.spans.enter_span_at(span_id, cursor)?;
-                self.phase = SpanPhase::Open { id: span_id, token: next_token, cursor };
-                Some(cursor)
+                let exit_at = cursor.last_active();
+                self.spans.exit_span_at(token, exit_at);
+                let enter_at = match cursor {
+                    SpanCursor::Fresh(at) => at,
+                    SpanCursor::Stale(_) => rune::time::now(),
+                };
+                let next_token = self.spans.enter_span_at(span_id, enter_at)?;
+                self.phase = SpanPhase::Open { id: span_id, token: next_token, cursor: SpanCursor::Fresh(enter_at) };
+                Some(enter_at)
             }
         }
     }
@@ -426,7 +469,7 @@ impl<'a> SpanBatch<'a> {
         let out = run();
         let end = rune::time::now();
         if let SpanPhase::Open { cursor, .. } = &mut self.phase {
-            *cursor = end;
+            *cursor = SpanCursor::Fresh(end);
         }
         self.top.record(name, end.saturating_duration_since(start));
         out
@@ -439,7 +482,7 @@ impl<'a> SpanBatch<'a> {
             SpanPhase::Unprobed => self.spans.note_poll_pass(),
             SpanPhase::BetweenSpans => self.flush_top(),
             SpanPhase::Open { token, cursor, .. } => {
-                self.spans.exit_span_at(token, cursor);
+                self.spans.exit_span_at(token, cursor.last_active());
                 self.flush_top();
             }
         }
@@ -603,6 +646,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             if let Some(ref sp) = skip_plan
                 && sp.flags.get(idx).is_some_and(|&f| (f & skip_mask) != 0)
             {
+                batch.note_skipped();
                 return false;
             }
             match span_plan.entries.get(idx).copied() {
@@ -610,14 +654,15 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 None => run(s, now, tx),
             }
         });
-        let tf = ensure_tick_frame(s);
-        tf.span_plan.set(Some(span_plan));
         if let Some(sp) = skip_plan {
-            tf.skip_plan.set(Some(sp));
+            ensure_tick_frame(s).skip_plan.set(Some(sp));
         }
         let perf_changed = batch.run_tail(crate::shell::perf::spans::POLL_PERSIST_TAIL, || {
             run_poll_tail(s, tx, app_changed)
         });
+        if spans.is_enabled() {
+            ensure_tick_frame(s).span_plan.set(Some(span_plan));
+        }
         (app_changed, perf_changed)
     } else {
         // Release cached span metadata immediately when no perf monitor is active.

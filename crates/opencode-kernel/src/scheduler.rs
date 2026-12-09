@@ -422,6 +422,7 @@ impl<S> LifecycleScheduler<S> {
         }
         sched.runs.clear();
         sched.meta.clear();
+        sched.phase_ranges = [0..0, 0..0, 0..0, 0..0];
         sched.runs.reserve(n);
         sched.meta.reserve(n);
         sched.per_server_runs.clear();
