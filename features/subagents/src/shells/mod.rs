@@ -259,31 +259,6 @@ pub fn work(host: &dyn SubagentsHost) -> Work {
     }
 }
 
-/// Whether the capsule counts the shown shell as well: one that ended while its panel is open.
-pub fn held(host: &dyn SubagentsHost) -> bool {
-    activity::held(&host.shells().activity, &work(host))
-}
-
-pub(crate) fn held_counts(host: &dyn SubagentsHost) -> (usize, usize) {
-    let (a, w) = (&host.shells().activity, work(host));
-    (usize::from(activity::held_script(a, &w)), usize::from(activity::held(a, &w)))
-}
-
-/// Reuses already-computed capsule slices for the active session without building `Work` twice.
-pub(crate) fn held_for(host: &dyn SubagentsHost, subagents: &[crate::Running], scripts: &[jobs::Script], shells: &[&Shell]) -> (usize, usize) {
-    if !host.shells().activity.is_detail() {
-        return (0, 0);
-    }
-    let w = Work {
-        enabled: host.background_activity_enabled(),
-        subagents: subagents.iter().map(|r| r.session.clone()).collect(),
-        scripts: scripts.iter().map(|s| s.id.clone()).collect(),
-        shells: shells.iter().map(|sh| sh.id.clone()).collect(),
-    };
-    let a = &host.shells().activity;
-    (usize::from(activity::held_script(a, &w)), usize::from(activity::held(a, &w)))
-}
-
 /// Tells the list's machine `event` and runs what it asks for.
 pub fn dispatch(host: &mut dyn SubagentsHost, event: Event) {
     let work = work(host);

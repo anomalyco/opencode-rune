@@ -299,10 +299,10 @@ pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
     let subs = running_subagents(host, id);
     let scr = jobs::scripts(host, id);
     let sh = shells::running_for(host, id);
-    let (extra_scr, extra_sh) = if host.active_session_id() == Some(id) {
-        shells::held_for(host, &subs, &scr, &sh)
-    } else {
-        shells::held_counts(host)
+    let (extra_scr, extra_sh) = match &host.shells().activity.panel {
+        activity::Panel::Script { script, .. } if script.session == id && !scr.iter().any(|s| s.id == script.id) => (1, 0),
+        activity::Panel::Shell { shell, .. } if shell.session == id && !sh.iter().any(|r| r.id == shell.id) => (0, 1),
+        _ => (0, 0),
     };
     (subs.len(), scr.len() + extra_scr, sh.len() + extra_sh)
 }

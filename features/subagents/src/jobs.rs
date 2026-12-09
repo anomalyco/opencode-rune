@@ -259,7 +259,10 @@ pub fn script_code(host: &dyn SubagentsHost, session: &str, job_id: &str) -> Opt
 }
 
 fn format_script_preview(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
+    let trimmed = raw.trim_end();
+    let prefix = &trimmed[..trimmed.floor_char_boundary(MAX_SCRIPT_PREVIEW_BYTES.saturating_mul(2))];
+    let mut was_truncated = trimmed.len() > prefix.len();
+    let normalized = prefix.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
     let lines: Vec<&str> = normalized.trim_end().lines().skip_while(|l| l.trim().is_empty()).collect();
     let indent = lines
         .iter()
@@ -272,17 +275,23 @@ fn format_script_preview(raw: &str) -> String {
         if i > 0 {
             out.push('\n');
         }
-        let stripped = if line.len() >= indent { &line[indent..] } else { line.trim_start() };
-        out.push_str(stripped.trim_end());
+        let stripped = if line.trim().is_empty() {
+            ""
+        } else {
+            line.get(indent..).unwrap_or(line).trim_end()
+        };
+        out.push_str(stripped);
         if out.len() > MAX_SCRIPT_PREVIEW_BYTES {
-            let mut cut = MAX_SCRIPT_PREVIEW_BYTES;
-            while cut > 0 && !out.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.truncate(cut);
-            out.push_str("\n…");
+            out.truncate(out.floor_char_boundary(MAX_SCRIPT_PREVIEW_BYTES));
+            was_truncated = true;
             break;
         }
+    }
+    if was_truncated {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('…');
     }
     out
 }

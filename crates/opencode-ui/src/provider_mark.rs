@@ -18,40 +18,47 @@ pub static GOOGLE_AI_PLAN: Icon = Icon {
 /// family token match, left-to-right so distilled names like `deepseek-r1-distill-llama-70b` keep
 /// their primary maker). Every returned id is a verified key in `provider_icons::named`.
 pub fn downstream_maker(model_id: &str) -> Option<&'static str> {
-    let lower = model_id.to_ascii_lowercase();
-    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()) {
-        if tok.starts_with("gemini") {
-            return Some("google");
-        }
-        if tok.starts_with("claude") || matches!(tok, "opus" | "sonnet" | "haiku" | "fable") {
-            return Some("anthropic");
-        }
-        if tok.starts_with("gpt") || matches!(tok, "chatgpt" | "o1" | "o3" | "o4" | "codex") {
-            return Some("openai");
-        }
-        if tok.starts_with("deepseek") {
-            return Some("deepseek");
-        }
-        if tok.starts_with("kimi") || matches!(tok, "moonshot" | "moonshotai") {
-            return Some("moonshotai");
-        }
-        if tok == "glm" || tok.strip_prefix("glm").is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit())) {
-            return Some("zhipuai");
-        }
-        if tok.starts_with("minimax") {
-            return Some("minimax");
-        }
-        if tok.starts_with("grok") {
-            return Some("xai");
-        }
-        if matches!(tok, "mistral" | "devstral" | "codestral" | "ministral" | "pixtral" | "magistral") {
-            return Some("mistral");
-        }
-        if tok.starts_with("qwen") || tok == "qwq" {
-            return Some("alibaba");
-        }
-        if tok.starts_with("llama") {
-            return Some("meta");
+    let lower = model_id.trim_end_matches('/').to_ascii_lowercase();
+    let last_seg = lower.bytes().filter(|&b| b == b'/').count();
+    let mut prev = "";
+    for (seg_idx, seg) in lower.split('/').enumerate() {
+        for (tok_idx, tok) in seg.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).enumerate() {
+            let is_o_series =
+                matches!(tok, "o1" | "o3" | "o4") && ((seg_idx == last_seg && tok_idx == 0) || prev == "openai");
+            if tok.starts_with("gemini") || tok.starts_with("gemma") {
+                return Some("google");
+            }
+            if tok.starts_with("claude") || matches!(tok, "opus" | "sonnet" | "haiku" | "fable" | "mythos") {
+                return Some("anthropic");
+            }
+            if tok.starts_with("gpt") || matches!(tok, "chatgpt" | "codex") || is_o_series {
+                return Some("openai");
+            }
+            if tok.starts_with("deepseek") {
+                return Some("deepseek");
+            }
+            if tok.starts_with("kimi") || matches!(tok, "moonshot" | "moonshotai") {
+                return Some("moonshotai");
+            }
+            if tok == "glm" || tok.strip_prefix("glm").is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit())) {
+                return Some("zhipuai");
+            }
+            if tok.starts_with("minimax") {
+                return Some("minimax");
+            }
+            if tok.starts_with("grok") {
+                return Some("xai");
+            }
+            if matches!(tok, "mistral" | "devstral" | "codestral" | "ministral" | "pixtral" | "magistral") {
+                return Some("mistral");
+            }
+            if tok.starts_with("qwen") || tok == "qwq" {
+                return Some("alibaba");
+            }
+            if tok.starts_with("llama") {
+                return Some("meta");
+            }
+            prev = tok;
         }
     }
     None
@@ -99,9 +106,10 @@ fn is_gateway(id: &str) -> bool {
 /// Resolves the provider logo to show for `provider_id`, or `None` when it has none of its own
 /// (`packages/app/src/providers/provider-icon.ts` `providerIconID`, `opencode#68460`).
 /// Tries an explicit `vendor/` prefix in `model_id` first (`anthropic/claude-opus-4` on a gateway
-/// shows Anthropic's), then the downstream model maker inferred from `model_id` (`gemini-*` on
-/// `opencode` shows Google's, `deepseek-*` on `console-*` shows DeepSeek's), then `canonical`,
-/// `canonical` without `-token-plan`, and `provider_id` without `console-`.
+/// shows Anthropic's), then on gateways the downstream model maker inferred from `model_id`
+/// (`gemini-*` on `opencode` shows Google's, `deepseek-*` on `console-*` shows DeepSeek's), then
+/// `canonical`, `canonical` without `-token-plan`, `provider_id` without `console-`, and `maker`
+/// as a fallback for custom or unbranded providers.
 pub fn icon_for(provider_id: &str, canonical: Option<&str>, model_id: Option<&str>) -> Option<&'static Icon> {
     let vendor_lower = model_id
         .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()))
@@ -109,7 +117,12 @@ pub fn icon_for(provider_id: &str, canonical: Option<&str>, model_id: Option<&st
     let maker = model_id.and_then(downstream_maker);
     let canonical_base = canonical.and_then(|c| c.strip_suffix("-token-plan"));
     let bare = provider_id.strip_prefix("console-").unwrap_or(provider_id);
-    [vendor_lower.as_deref(), maker, canonical, canonical_base, Some(bare)]
+    let candidates = if is_gateway(provider_id) {
+        [vendor_lower.as_deref(), maker, canonical, canonical_base, Some(bare)]
+    } else {
+        [vendor_lower.as_deref(), canonical, canonical_base, Some(bare), maker]
+    };
+    candidates
         .into_iter()
         .flatten()
         // Desktop never draws its `synthetic` mark for a provider (`provider-icon.ts:15`).

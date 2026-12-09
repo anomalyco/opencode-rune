@@ -186,8 +186,9 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
             body: (!body.trim().is_empty()).then_some(body),
             empty_label: opencode_i18n::t!("ui.tool.execute.running"),
         };
+        let scroller_key = format!("script-output-{id}-{}", sc.id);
         let (header, output_box, output_inner) = build_detail_sections(host, p, content, back, status);
-        let output = session_view::scroller::scroller(format!("script-output-{id}")).build::<H>(p, output_box, output_inner);
+        let output = session_view::scroller::scroller(scroller_key).build::<H>(p, output_box, output_inner);
         let label = opencode_i18n::t!("ui.timeline.script.title");
         return Some(build_panel_frame(host.knobs(), p, id, label, header, output).on_press(|_: &mut H| {}));
     }
@@ -261,7 +262,7 @@ fn build_row_shell(p: &Pal, key: &str, mark: El, command: &str, end_el: El) -> E
         .hover_motion(INSTANT, INSTANT)
         .hover_group_focus()
         .child(mark)
-        .child(text(one_line(command)).key("command").font(COMMAND).color(p.text).truncate_fade_width(TITLE_FADE_EM).grow(1.0).shrink().min_w(0.0))
+        .child(text(one_line(command)).key("command").dir(rune::Direction::Ltr).font(COMMAND).color(p.text).truncate_fade_width(TITLE_FADE_EM).grow(1.0).shrink().min_w(0.0))
         .child(end_el)
 }
 
@@ -431,7 +432,7 @@ fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailConte
         .pr(2.0)
         .center_y()
         .child(back)
-        .child(text(one_line(content.title)).key("command").font(COMMAND).color(p.text).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        .child(text(one_line(content.title)).key("command").dir(rune::Direction::Ltr).font(COMMAND).color(p.text).truncate_fade().grow(1.0).shrink().min_w(0.0))
         .children(time)
         .child(status);
     let inner = WIDE - 2.0 * PANEL_PAD - 20.0;
@@ -439,7 +440,7 @@ fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailConte
         None => (text(content.empty_label).key("empty").font(UI).color(p.muted), 16.0),
         Some(code) => {
             let h = rune::text::measure(&code, &[], COMMAND, Some(inner)).1;
-            (text(code).key("tail").font(COMMAND).color(p.text).wrap_anywhere().w_full(), h)
+            (text(code).key("tail").dir(rune::Direction::Ltr).font(COMMAND).color(p.text).wrap_anywhere().w_full(), h)
         }
     };
     let room = (MAX_H - 2.0 * PANEL_PAD - 28.0 - 4.0).max(0.0);
