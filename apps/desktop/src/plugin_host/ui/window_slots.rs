@@ -33,7 +33,7 @@ enum EdgeState {
     /// No live plugin contributes to this edge, or the edge has not been evaluated yet.
     #[default]
     Unresolved,
-    /// Last render returned no visible elements for this viewport-independent `inputs` key.
+    /// Last render returned no visible elements for this full `inputs` hash (including `dims`).
     Empty { inputs: u64 },
     /// Last render returned at least one visible element (`perf`: bundled `perf` rendered).
     Shown { perf: bool },
@@ -51,15 +51,15 @@ impl EdgeState {
     }
 
     #[inline]
-    fn stays_empty(self, empty_key: u64) -> bool {
-        matches!(self, Self::Empty { inputs } if inputs == empty_key)
+    fn stays_empty(self, inputs_hash: u64) -> bool {
+        matches!(self, Self::Empty { inputs } if inputs == inputs_hash)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EdgeEvent {
     NoLive,
-    Resolved { visible: bool, perf: bool, empty_key: u64 },
+    Resolved { visible: bool, perf: bool, inputs: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,9 +72,7 @@ fn step_edge(state: &mut EdgeState, event: EdgeEvent) -> EdgeEffect {
     let next = match event {
         EdgeEvent::NoLive => EdgeState::Unresolved,
         EdgeEvent::Resolved { visible: true, perf, .. } => EdgeState::Shown { perf },
-        EdgeEvent::Resolved { visible: false, empty_key, .. } => {
-            EdgeState::Empty { inputs: empty_key }
-        }
+        EdgeEvent::Resolved { visible: false, inputs, .. } => EdgeState::Empty { inputs },
     };
     if *state == next {
         return EdgeEffect::Unchanged;
@@ -297,18 +295,19 @@ fn norm_dims(dims: Option<[f32; 2]>) -> Option<(Option<u64>, Option<u64>)> {
     dims.map(|[w, h]| (norm(w), norm(h)))
 }
 
-/// Viewport-independent key used to skip speculative mounts for null-returning hidden plugins
-/// across window resizes and mobile orientation changes. Includes readability stamps to match
-/// `shell/view/session.rs`.
-fn empty_inputs_key(
+/// Full slot input hash including readability stamps (matching `shell/view/session.rs`) and
+/// normalized viewport dimensions (`props.width` / `props.height`).
+fn slot_inputs_hash(
     p: &Pal,
     ctx_refs: Option<(Option<&str>, Option<&str>, Option<&str>)>,
+    dims_key: Option<(Option<u64>, Option<u64>)>,
     vh: u64,
 ) -> u64 {
     hash_of(&(
         (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),
         ctx_refs,
+        dims_key,
         vh,
     ))
 }
@@ -327,8 +326,7 @@ fn render_window_slot_inner(
     let dims_key = norm_dims(dims);
     let ctx = scan.needs_context.then(|| window_slot_context(app, session_id));
     let ctx_refs = ctx.as_ref().map(|(s, d, id)| (*s, d.as_deref(), *id));
-    let empty_key = empty_inputs_key(p, ctx_refs, scan.vh);
-    let inputs_hash = hash_of(&(empty_key, dims_key));
+    let inputs_hash = slot_inputs_hash(p, ctx_refs, dims_key, scan.vh);
     let (mut any_visible, mut perf_visible) = (scan.any_visible, scan.perf_visible);
     let built = rune::region_with(region_key, inputs_hash, || {
         let found = find_slots(app, name);
@@ -406,7 +404,7 @@ fn render_window_slot_inner(
         let box_el = if is_bottom { col().w_full() } else { row().h_full() };
         box_el.key(region_key).children(all.into_iter().map(|(_, el)| el))
     });
-    (built, empty_key, any_visible, perf_visible)
+    (built, inputs_hash, any_visible, perf_visible)
 }
 
 fn sync_perf_slot_display(app: &App) {
@@ -494,10 +492,11 @@ pub fn window_slot(
             visible: any_visible,
         };
     };
+    let dims_key = norm_dims(dims);
     let ctx = scan.needs_context.then(|| window_slot_context(app, session_id));
     let ctx_refs = ctx.as_ref().map(|(s, d, id)| (*s, d.as_deref(), *id));
-    let empty_key = empty_inputs_key(p, ctx_refs, scan.vh);
-    if !scan.any_visible && state.get().stays_empty(empty_key) {
+    let inputs_hash = slot_inputs_hash(p, ctx_refs, dims_key, scan.vh);
+    if !scan.any_visible && state.get().stays_empty(inputs_hash) {
         return WindowSlotRender { elements: Vec::new(), visible: false };
     }
     let visible = state.get().is_shown();
@@ -516,12 +515,12 @@ pub fn window_slot(
             let box_el = if at == SlotName::WindowBottom { col().w_full() } else { row().h_full() };
             return box_el.key(region_key);
         }
-        let (built, empty_key, any_visible, perf_visible) =
+        let (built, inputs, any_visible, perf_visible) =
             render_window_slot_inner(s, p, at, sid, dims, &scan);
         if let Some((_, state)) =
             s.kernel.slots.try_untracked(&WINDOW_SLOT_REGIONS).and_then(|r| r.edge(at))
         {
-            apply_edge(state, EdgeEvent::Resolved { visible: any_visible, perf: perf_visible, empty_key });
+            apply_edge(state, EdgeEvent::Resolved { visible: any_visible, perf: perf_visible, inputs });
         }
         note_edge_expanded(s, at);
         built
