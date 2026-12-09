@@ -104,6 +104,23 @@ pub struct Finished {
 
 /// Hard ceiling on retained background Code Mode script notice output bytes in memory.
 const MAX_JOB_BODY_BYTES: usize = 256 * 1024;
+const JOB_BODY_ELLIPSIS: &str = "\n\u{2026}";
+
+pub(super) fn cap_job_body(raw: &str) -> Option<Box<str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "undefined" {
+        return None;
+    }
+    if trimmed.len() <= MAX_JOB_BODY_BYTES {
+        return Some(trimmed.into());
+    }
+    let end = trimmed.floor_char_boundary(MAX_JOB_BODY_BYTES - JOB_BODY_ELLIPSIS.len());
+    let prefix = trimmed[..end].trim_end();
+    let mut capped = String::with_capacity(prefix.len() + JOB_BODY_ELLIPSIS.len());
+    capped.push_str(prefix);
+    capped.push_str(JOB_BODY_ELLIPSIS);
+    Some(capped.into_boxed_str())
+}
 
 fn script_notice_body(bg: Option<&super::BackgroundResult>, raw_text: Option<&str>) -> Option<Box<str>> {
     let raw = match bg {
@@ -116,18 +133,7 @@ fn script_notice_body(bg: Option<&super::BackgroundResult>, raw_text: Option<&st
             t
         }
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "undefined" {
-        return None;
-    }
-    if trimmed.len() <= MAX_JOB_BODY_BYTES {
-        return Some(trimmed.into());
-    }
-    let end = trimmed.floor_char_boundary(MAX_JOB_BODY_BYTES);
-    let mut capped = String::with_capacity(end + 4);
-    capped.push_str(trimmed[..end].trim_end());
-    capped.push_str("\n\u{2026}");
-    Some(capped.into_boxed_str())
+    cap_job_body(raw)
 }
 
 /// How a background shell or subagent ended (`metadata.state`).

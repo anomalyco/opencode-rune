@@ -299,7 +299,7 @@ fn mark_with(p: &Pal, m: Mark, word: &str, animate: bool) -> El {
 
 /// An interactive event row's hover: a quiet fill that comes and goes at once, 6 past its words
 /// each side with a 4 radius, and the shared ring 2 outside it while the keyboard has it. No underline.
-fn hoverable(p: &Pal, row: El) -> El {
+pub(super) fn hoverable(p: &Pal, row: El) -> El {
     row.ml(-6.0).px(6.0).radius(4.0).hover(p.hover).hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
         .focus_default(p)
@@ -474,8 +474,7 @@ fn view_tiles<S: TimelineHost>(
     let trigger = if items.is_empty() {
         tiles::row_line("trigger", slot_el, left, None).role("group").label(label.join(" · "))
     } else {
-        let a = el().key("arrow").w(16.0).h(24.0).center().transition(rune::Transition::none()).child(arrow(p, open));
-        let left = left.child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
+        let left = left.child(super::script_notice::disclosure_arrow(p, open, 24.0));
         tiles::hoverable_row_line(p, "trigger", slot_el, left, None)
             .role("button")
             .label(label.join(" · "))

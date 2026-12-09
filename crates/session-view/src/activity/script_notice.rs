@@ -15,9 +15,8 @@ use rune::{El, Transition, col, el, row, text};
 use super::event_row::{self, Mark};
 use super::tiles::{self, TileKind, TileOpts};
 use crate::TimelineHost;
-use crate::focus::FocusExt;
 use crate::palette::Pal;
-use crate::style::{INSTANT, NESTED_GAP, UI, UI_MED, align_baseline, arrow, hover_none, nested_collapsible, readable};
+use crate::style::{NESTED_GAP, UI, UI_MED, align_baseline, arrow, hover_none, nested_collapsible, readable};
 
 struct ScriptSummary {
     first_line: Option<String>,
@@ -42,28 +41,37 @@ fn is_backgrounded_placeholder(job_id: &str, trimmed: &str) -> bool {
             .is_some_and(|r| r.starts_with(" is still running;"))
 }
 
-fn clean_text(raw: &str, job_id: &str) -> Option<String> {
-    let cleaned = crate::tools::plain::clean(raw);
-    let norm = if cleaned.contains('\r') {
-        Cow::Owned(cleaned.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        cleaned
-    };
-    let trimmed = norm.trim_matches('\n').trim_end();
-    let check = trimmed.trim();
-    if check.is_empty() || check == "undefined" || is_backgrounded_placeholder(job_id, check) {
-        return None;
+fn is_ignorable_result(job_id: &str, check: &str) -> bool {
+    check.is_empty() || check == "undefined" || is_backgrounded_placeholder(job_id, check)
+}
+
+fn clean_text<'a>(raw: &'a str, job_id: &str) -> Option<Cow<'a, str>> {
+    match crate::tools::plain::clean(raw) {
+        Cow::Borrowed(s) => {
+            let trimmed = s.trim_matches('\n').trim_end();
+            (!is_ignorable_result(job_id, trimmed.trim())).then_some(Cow::Borrowed(trimmed))
+        }
+        Cow::Owned(mut s) => {
+            let trimmed = s.trim_matches('\n').trim_end();
+            if is_ignorable_result(job_id, trimmed.trim()) {
+                return None;
+            }
+            if s.starts_with('\n') {
+                return Some(Cow::Owned(trimmed.to_owned()));
+            }
+            s.truncate(trimmed.len());
+            Some(Cow::Owned(s))
+        }
     }
-    Some(trimmed.to_owned())
 }
 
 fn has_clean_text(raw: Option<&str>, job_id: &str) -> bool {
     let Some(raw) = raw else { return false };
     let check = raw.trim();
-    if check.is_empty() || check == "undefined" || is_backgrounded_placeholder(job_id, check) {
+    if is_ignorable_result(job_id, check) {
         return false;
     }
-    clean_text(raw, job_id).is_some()
+    !raw.contains(['\u{1b}', '\u{9b}']) || clean_text(raw, job_id).is_some()
 }
 
 fn with_script_call<R>(
@@ -101,28 +109,51 @@ fn script_summary<S: TimelineHost>(s: &S, session: &str, id: &str) -> ScriptSumm
         with_script_call(t, id, |cid, status, payload| {
             let sum = payload.summary();
             let first_line = sum.input.code_first_line().map(crate::tools::plain::one_line);
-            let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
-            let has_err = call.summary().error().is_some_and(|e| !e.is_empty()) && *status == ToolStatus::Error;
-            let has_call_result = has_err || has_clean_text(Some(crate::tools::output(&call)), id);
-            ScriptSummary { first_line, has_code: sum.input.has_code, has_call_result }
+            let has_code = sum.input.has_code;
+            let has_call_result = !has_code && {
+                let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
+                let has_err = call.summary().error().is_some_and(|e| !e.is_empty()) && *status == ToolStatus::Error;
+                has_err || has_clean_text(Some(crate::tools::output(&call)), id)
+            };
+            ScriptSummary { first_line, has_code, has_call_result }
         })
     })
     .flatten()
     .unwrap_or(ScriptSummary { first_line: None, has_code: false, has_call_result: false })
 }
 
+fn extract_code(payload: &ToolPayload) -> Option<String> {
+    let inp = payload.input();
+    let raw = inp["code"].as_str()?;
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = norm.trim_matches('\n').trim_end();
+    (!trimmed.trim().is_empty()).then(|| trimmed.to_owned())
+}
+
+fn extract_call_result(
+    cid: &str,
+    status: &ToolStatus,
+    payload: &ToolPayload,
+    job_id: &str,
+    is_err: bool,
+) -> Option<(String, bool)> {
+    let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
+    if *status == ToolStatus::Error
+        && let Some(err) = call.summary().error().and_then(|e| clean_text(e, job_id))
+    {
+        return Some((err.into_owned(), true));
+    }
+    let out = crate::tools::script_output_text(&call);
+    let text = match clean_text(&out, job_id)? {
+        Cow::Borrowed(b) if b.len() == out.len() => out,
+        cow => cow.into_owned(),
+    };
+    Some((text, is_err))
+}
+
 fn script_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> Option<String> {
-    s.with_transcript(session, |t| {
-        with_script_call(t, id, |_, _, payload| {
-            let inp = payload.input();
-            let raw = inp["code"].as_str()?;
-            let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
-            let trimmed = norm.trim_matches('\n').trim_end();
-            (!trimmed.trim().is_empty()).then(|| trimmed.to_owned())
-        })
+    s.with_transcript(session, |t| with_script_call(t, id, |_, _, payload| extract_code(payload)).flatten())
         .flatten()
-    })
-    .flatten()
 }
 
 fn script_result<S: TimelineHost>(
@@ -134,18 +165,11 @@ fn script_result<S: TimelineHost>(
 ) -> Option<(String, bool)> {
     let is_err = outcome == Outcome::Error;
     if let Some(body) = notice_body.and_then(|b| clean_text(b, job_id)) {
-        return Some((body, is_err));
+        return Some((body.into_owned(), is_err));
     }
     s.with_transcript(session, |t| {
         with_script_call(t, job_id, |cid, status, payload| {
-            let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
-            if *status == ToolStatus::Error
-                && let Some(err) = call.summary().error().and_then(|e| clean_text(e, job_id))
-            {
-                return Some((err, true));
-            }
-            let out = crate::tools::script_output_text(&call);
-            clean_text(&out, job_id).map(|t| (t, is_err))
+            extract_call_result(cid, status, payload, job_id, is_err)
         })
         .flatten()
     })
@@ -176,7 +200,7 @@ fn notice_body_lookup<S: TimelineHost>(s: &S, session: &str, notice_id: &str) ->
     })
 }
 
-fn disclosure_arrow(p: &Pal, open: bool, h: f32) -> El {
+pub(super) fn disclosure_arrow(p: &Pal, open: bool, h: f32) -> El {
     let a = el()
         .key("arrow")
         .w(16.0)
@@ -197,11 +221,24 @@ fn disclosure_body<S: TimelineHost>(
     outcome: Outcome,
     notice_body: Option<&str>,
     key: String,
+    fold_row: String,
     hold: String,
     shutting: bool,
 ) -> El {
-    let code = script_code(s, session, job_id);
-    let result = script_result(s, session, job_id, outcome, notice_body);
+    let is_err = outcome == Outcome::Error;
+    let from_notice = notice_body.and_then(|b| clean_text(b, job_id)).map(|t| (t.into_owned(), is_err));
+    let need_result = from_notice.is_none();
+    let (call_id, code, call_result) = s
+        .with_transcript(session, |t| {
+            with_script_call(t, job_id, |cid, status, payload| {
+                let code = extract_code(payload);
+                let res = need_result.then(|| extract_call_result(cid, status, payload, job_id, is_err)).flatten();
+                (need_result.then(|| cid.to_owned()), code, res)
+            })
+        })
+        .flatten()
+        .unwrap_or((None, None, None));
+    let result = from_notice.or(call_result);
     let (sess_c, job_c) = (session.to_owned(), job_id.to_owned());
     let copy_code = move |s: &mut S| script_code(s, &sess_c, &job_c);
     let (sess_r, nid_r, job_r) = (session.to_owned(), notice_id.to_owned(), job_id.to_owned());
@@ -214,12 +251,13 @@ fn disclosure_body<S: TimelineHost>(
         p,
         session,
         notice_id,
+        call_id.as_deref(),
         code.as_deref(),
         result.as_ref().map(|(t, err)| (t.as_str(), *err)),
         copy_code,
         copy_result,
     );
-    let collapse = crate::disclosure::collapse::<S>(key, false, hold);
+    let collapse = crate::disclosure::collapse_in_row::<S>(key, false, fold_row, hold, 0.0);
     let body = crate::disclosure::reveal(s.knobs(), nested_collapsible(p, NESTED_GAP, card, collapse));
     crate::disclosure::body_slot(body, shutting)
 }
@@ -231,6 +269,7 @@ pub(crate) fn tile<S: TimelineHost>(
     p: &Pal,
     opts: TileOpts,
     session: &str,
+    row_key: &str,
     n: &Notice,
     id: &str,
     outcome: Outcome,
@@ -273,17 +312,18 @@ pub(crate) fn tile<S: TimelineHost>(
     if !expandable {
         return tiles::row_line("notice-tile", slot_el, left, right).role("status").label(words);
     }
-    let hold = format!("n-{}/trigger", n.id);
+    let fold_row = row_key.to_owned();
+    let hold = format!("{row_key}/trigger");
     let trigger = tiles::hoverable_row_line(p, "trigger", slot_el, left, right)
         .role("button")
         .label(words)
         .expanded(open)
-        .on_press_tx(crate::disclosure::set::<S>(key.clone(), false, hold.clone()));
+        .on_press(crate::disclosure::set_in_row::<S>(key.clone(), false, fold_row.clone(), hold.clone(), 0.0));
     let c = col().w_full().child(trigger);
     if !open && !shutting {
         return c;
     }
-    c.child(disclosure_body(s, p, session, &n.id, id, outcome, notice_body, key, hold, shutting))
+    c.child(disclosure_body(s, p, session, &n.id, id, outcome, notice_body, key, fold_row, hold, shutting))
 }
 
 /// Classic bare-mark finished background Code Mode script notice (`Timeline icon tiles` OFF, or
@@ -293,11 +333,11 @@ pub(crate) fn classic<S: TimelineHost>(
     s: &S,
     p: &Pal,
     session: &str,
+    row_key: &str,
     n: &Notice,
     id: &str,
     outcome: Outcome,
     notice_body: Option<&str>,
-    grouped: bool,
 ) -> El {
     let (label, m, ink) = match outcome {
         Outcome::Error => (outcome_label(outcome), Mark::Failed, p.danger),
@@ -332,40 +372,33 @@ pub(crate) fn classic<S: TimelineHost>(
             .children(kids);
     }
     kids.push(disclosure_arrow(p, open, 16.0));
-    let hold = if grouped {
-        format!("notice-{}/trigger", n.id)
-    } else {
-        format!("n-{}/trigger", n.id)
-    };
+    let fold_row = row_key.to_owned();
+    let hold = format!("{row_key}/trigger");
     // Symmetric `-4 pt` vertical overhang gives a `24 pt` hover pill while preserving the `16 pt`
     // classic notice layout height measured by `rhythm.rs`.
-    let trigger = row()
-        .key("trigger")
-        .gap(8.0)
-        .center_y()
-        .min_h(16.0)
-        .self_start()
-        .shrink()
-        .min_w(0.0)
-        .ml(-6.0)
-        .px(6.0)
-        .my(-4.0)
-        .py(4.0)
-        .radius(4.0)
-        .hover(p.hover)
-        .hover_group_focus()
-        .hover_motion(INSTANT, INSTANT)
-        .focus_default(p)
-        .transition(Transition::none())
-        .role("button")
-        .label(words.clone())
-        .expanded(open)
-        .on_press_tx(crate::disclosure::set::<S>(key.clone(), false, hold.clone()))
-        .child(event_row::mark(p, m, &words))
-        .children(kids);
+    let trigger = event_row::hoverable(
+        p,
+        row()
+            .key("trigger")
+            .gap(8.0)
+            .center_y()
+            .min_h(16.0)
+            .self_start()
+            .shrink()
+            .min_w(0.0)
+            .my(-4.0)
+            .py(4.0)
+            .transition(Transition::none()),
+    )
+    .role("button")
+    .label(words.clone())
+    .expanded(open)
+    .on_press(crate::disclosure::set_in_row::<S>(key.clone(), false, fold_row.clone(), hold.clone(), 0.0))
+    .child(event_row::mark(p, m, &words))
+    .children(kids);
     let c = col().w_full().child(trigger);
     if !open && !shutting {
         return c;
     }
-    c.child(disclosure_body(s, p, session, &n.id, id, outcome, notice_body, key, hold, shutting))
+    c.child(disclosure_body(s, p, session, &n.id, id, outcome, notice_body, key, fold_row, hold, shutting))
 }

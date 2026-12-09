@@ -674,7 +674,9 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
                 0 => None, 1 => Some(Outcome::Completed), 2 => Some(Outcome::Error), 3 => Some(Outcome::Cancelled),
                 _ => return None,
             };
-            NoticeKind::Job { id, description, script, required: r.b()?, body: r.os()?.map(String::into_boxed_str) }
+            let required = r.b()?;
+            let body = if r.b()? { super::notice::cap_job_body(r.str_slice()?) } else { None };
+            NoticeKind::Job { id, description, script, required, body }
         }
         _ => return None,
     };

@@ -289,7 +289,7 @@ pub fn notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, run: crate::compactio
 
 /// Compact bare-mark notice row rendered inside an expanded `ContextGroup`'s `14 pt` nested rail.
 pub fn grouped_notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
-    notice_classic(s, p, n, true)
+    notice_classic(s, p, n, &format!("notice-{}", n.id))
 }
 
 /// Like [`notice`], supporting paired agent+model switch dividers (`alongside`) and multi-switch
@@ -298,6 +298,18 @@ pub fn grouped_notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
 pub fn notice_with<S: TimelineHost>(
     s: &S,
     p: &Pal,
+    n: &Notice,
+    alongside: Option<&Notice>,
+    from: Option<&Notice>,
+    run: crate::compaction::Run,
+) -> El {
+    notice_in_row(s, p, &format!("n-{}", n.id), n, alongside, from, run)
+}
+
+pub(crate) fn notice_in_row<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    row_key: &str,
     n: &Notice,
     alongside: Option<&Notice>,
     from: Option<&Notice>,
@@ -326,8 +338,8 @@ pub fn notice_with<S: TimelineHost>(
             let key = format!("ev-{}", n.id);
             let open = s.expanded().contains(&key);
             let events: Vec<_> = crate::activity::events::notice_event(n).into_iter().collect();
-            // The row its trigger draws in (`n-{id}`): a press holds that while the list folds.
-            let hold = format!("n-{}/trigger", n.id);
+            // The row its trigger draws in (`n-{id}` or pending `c-ev-{id}`): a press holds that while the list folds.
+            let hold = format!("{row_key}/trigger");
             crate::activity::event_row::view(
                 s,
                 p,
@@ -335,22 +347,22 @@ pub fn notice_with<S: TimelineHost>(
                 &key,
                 &events,
                 open,
-                crate::disclosure::set::<S>(key.clone(), false, hold.clone()),
-                crate::disclosure::collapse::<S>(key.clone(), false, hold),
+                crate::disclosure::set_in_row::<S>(key.clone(), false, row_key.to_owned(), hold.clone(), 0.0),
+                crate::disclosure::collapse_in_row::<S>(key.clone(), false, row_key.to_owned(), hold, 0.0),
             )
         }
         NoticeKind::Idle => col(),
         NoticeKind::Instructions { .. } | NoticeKind::Restart | NoticeKind::Job { .. } | NoticeKind::Text(_) => {
             if s.timeline_tiles() {
-                notice_tile(s, p, n)
+                notice_tile(s, p, n, row_key)
             } else {
-                notice_classic(s, p, n, false)
+                notice_classic(s, p, n, row_key)
             }
         }
     }
 }
 
-fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
+fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, row_key: &str) -> El {
     use crate::activity::tiles::{self, RightWord, TileKind, TileOpts, TileState};
     let opts = TileOpts::from_knobs(s.knobs(), 0, s.reduced_motion());
     let rule_row = |st: TileState, left: El, right: Option<El>, said: String| {
@@ -378,7 +390,7 @@ fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
             rule_row(TileState::Done, left, None, label.to_owned())
         }
         NoticeKind::Job { id, script: Some(outcome), body, .. } => {
-            crate::activity::script_notice::tile(s, p, opts, session_of(s), n, id, *outcome, body.as_deref())
+            crate::activity::script_notice::tile(s, p, opts, session_of(s), row_key, n, id, *outcome, body.as_deref())
         }
         NoticeKind::Job { description: t, script: None, required, .. } => {
             let (st, word, ink) = if *required {
@@ -397,7 +409,7 @@ fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
     }
 }
 
-fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, grouped: bool) -> El {
+fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, row_key: &str) -> El {
     let faint_med = |key: &'static str, words: String| text(words).key(key).font(UI_MED).color(p.faint).truncate_fade().shrink().min_w(0.0);
     let faint = |key: &'static str, words: String| text(words).key(key).font(UI).color(p.faint).truncate_fade().shrink().min_w(0.0);
     // A notice that only tells leads with a faint bare mark, as the timeline's events do (t1582);
@@ -427,7 +439,7 @@ fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, grouped: bool) ->
         // then the script's first line as the activity list names it. Official shows the job's
         // `cm_…` id there, which tells a reader nothing; the id stays out of the row.
         NoticeKind::Job { id, script: Some(outcome), body, .. } => {
-            crate::activity::script_notice::classic(s, p, session_of(s), n, id, *outcome, body.as_deref(), grouped)
+            crate::activity::script_notice::classic(s, p, session_of(s), row_key, n, id, *outcome, body.as_deref())
         }
         NoticeKind::Text(t) | NoticeKind::Job { description: t, .. } => line(Mark::Info, t, vec![faint_med("label", t.clone())]),
         _ => col(),
