@@ -7068,6 +7068,11 @@ interface UpdaterState {
      * @since 1.19
      */
     totalBytes?: number;
+    /**
+     * The release staging now: `version` while downloading, or a newer one behind a `ready` update.
+     * @since 1.19
+     */
+    stagingVersion?: string;
 }
 
 /** Keeps the display awake while held. */

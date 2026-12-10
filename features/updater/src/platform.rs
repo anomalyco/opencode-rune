@@ -36,28 +36,6 @@ impl StagePhase {
     pub fn downloads(self) -> bool {
         matches!(self, StagePhase::Downloading { .. })
     }
-
-    /// Packs the step into the worker's progress atomic (`0` is none yet).
-    pub(crate) fn code(self) -> u64 {
-        match self {
-            StagePhase::Downloading { delta: false } => 1,
-            StagePhase::Downloading { delta: true } => 2,
-            StagePhase::Patching => 3,
-            StagePhase::Unpacking => 4,
-            StagePhase::Verifying => 5,
-        }
-    }
-
-    pub(crate) fn from_code(code: u64) -> Option<StagePhase> {
-        Some(match code {
-            1 => StagePhase::Downloading { delta: false },
-            2 => StagePhase::Downloading { delta: true },
-            3 => StagePhase::Patching,
-            4 => StagePhase::Unpacking,
-            5 => StagePhase::Verifying,
-            _ => return None,
-        })
-    }
 }
 
 /// Hears staging's step and that step's bytes so far and total.

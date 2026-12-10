@@ -80,7 +80,7 @@ pub(crate) fn notify_updater_state_changed(app: &mut App, tx: &mut Tx) {
     runtime::boot::doze_owed(app);
     runtime::boot::adopt_later_signal(app, SIGNAL);
     dormant::wake_signal(app, SIGNAL);
-    let rev = crate::updater::signal_revision_untracked(app);
+    let rev = crate::updater::revision_untracked(app);
     let payload = crate::updater::state_data(app);
     let mut fired = false;
     for i in 0..app.plugins.list.len() {

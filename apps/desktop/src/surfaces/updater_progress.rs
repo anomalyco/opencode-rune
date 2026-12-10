@@ -21,76 +21,80 @@ use super::{MenuItem, UPDATER, UpdateButton, msg};
 use crate::App;
 use crate::status_toast::{self, DesktopToastAction, Entry, ToastButton};
 
-/// What this window shows of a check someone asked for.
+/// What this window shows of a check someone asked for; `ticket` is the check's, which the
+/// window lets go of when it closes.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(crate) enum Watch {
     #[default]
     Idle,
-    /// The check is asked for; its toast shows next ([`Event::Shown`]).
-    Opening,
     /// Toast `toast` shows how far the check is.
-    Showing { toast: u64 },
+    Showing { ticket: u64, toast: u64 },
     /// The person closed the toast: the check runs on behind the titlebar pill.
-    Background,
+    Background { ticket: u64 },
 }
 
 #[derive(Debug)]
 enum Event {
     /// Check for Updates…, from wherever it was asked.
     Requested,
-    /// The progress toast is up as `id`.
+    /// The check started as `ticket` with its toast up as `toast`.
+    Started { ticket: Option<u64>, toast: u64 },
+    /// The check's toast is up again as `toast`.
     Shown(u64),
     /// The updater moved on (a step, its bytes, its view).
     Changed,
-    /// Toast `id` left the stack.
+    /// Toast `id` left the stack: its ×, Escape, or its time.
     Closed(u64),
     /// The titlebar pill was pressed.
     PillPressed,
     /// The check answered (`None` when its waiter was dropped).
     Settled(Option<StateView>),
+    /// The window closes.
+    Closing,
 }
 
 #[derive(Debug)]
 enum Effect {
     None,
-    /// Start the check, then show its toast.
+    /// Start the check and show its toast.
     Check,
-    /// Show the toast of the check under way.
+    /// Show the toast of the check under way again.
     Show,
     Update(u64),
     /// Bring the toast to the front with a pulse.
     Raise(u64),
     /// Say what the check found, in toast `toast` when it still shows.
     Report { toast: Option<u64>, view: Option<StateView> },
+    /// Let go of check `ticket`: it runs on for whoever else waits, waking no one here.
+    Forget(u64),
 }
 
 fn step(state: &mut Watch, event: Event) -> Effect {
     match (*state, event) {
-        (Watch::Idle, Event::Requested) => {
-            *state = Watch::Opening;
-            Effect::Check
-        }
-        (Watch::Opening, Event::Shown(toast)) => {
-            *state = Watch::Showing { toast };
+        (Watch::Idle, Event::Requested) => Effect::Check,
+        (Watch::Idle, Event::Started { ticket: Some(ticket), toast }) | (Watch::Background { ticket }, Event::Shown(toast)) => {
+            *state = Watch::Showing { ticket, toast };
             Effect::None
         }
-        (Watch::Showing { toast }, Event::Requested) => Effect::Raise(toast),
-        (Watch::Showing { toast }, Event::Changed) => Effect::Update(toast),
-        (Watch::Showing { toast }, Event::Closed(id)) if id == toast => {
-            *state = Watch::Background;
+        (Watch::Showing { toast, .. }, Event::Requested) => Effect::Raise(toast),
+        (Watch::Showing { toast, .. }, Event::Changed) => Effect::Update(toast),
+        (Watch::Showing { ticket, toast }, Event::Closed(id)) if id == toast => {
+            *state = Watch::Background { ticket };
             Effect::None
         }
-        (Watch::Background, Event::Requested | Event::PillPressed) => {
-            *state = Watch::Opening;
-            Effect::Show
-        }
-        (Watch::Showing { toast }, Event::Settled(view)) => {
+        (Watch::Background { .. }, Event::Requested | Event::PillPressed) => Effect::Show,
+        (Watch::Showing { toast, .. }, Event::Settled(view)) => {
             *state = Watch::Idle;
             Effect::Report { toast: Some(toast), view }
         }
-        (Watch::Opening | Watch::Background, Event::Settled(view)) => {
+        // Answered at once (no updater here), or after the toast closed.
+        (Watch::Idle | Watch::Background { .. }, Event::Settled(view)) => {
             *state = Watch::Idle;
             Effect::Report { toast: None, view }
+        }
+        (Watch::Showing { ticket, .. } | Watch::Background { ticket }, Event::Closing) => {
+            *state = Watch::Idle;
+            Effect::Forget(ticket)
         }
         _ => Effect::None,
     }
@@ -108,12 +112,19 @@ fn dispatch(s: &mut App, event: Event, tx: Option<&mut Tx>) {
         Effect::None => {}
         Effect::Check => {
             let deliver = s.deliverer();
-            opencode_feature_updater::check_with(s, move |view| {
+            let ticket = opencode_feature_updater::check_with(s, move |view| {
                 deliver(Box::new(move |app: &mut App, tx: &mut Tx| dispatch(app, Event::Settled(view), Some(tx))));
             });
-            show(s);
+            // A check answered at once shows only its answer.
+            if ticket.is_some() {
+                let toast = status_toast::show(s, progress_entry(s), None);
+                dispatch(s, Event::Started { ticket, toast }, tx);
+            }
         }
-        Effect::Show => show(s),
+        Effect::Show => {
+            let toast = status_toast::show(s, progress_entry(s), None);
+            dispatch(s, Event::Shown(toast), tx);
+        }
         Effect::Update(toast) => {
             let entry = progress_entry(s);
             if !status_toast::update_id(s, toast, entry, None) {
@@ -133,13 +144,17 @@ fn dispatch(s: &mut App, event: Event, tx: Option<&mut Tx>) {
                 tx.animated();
             }
         }
+        Effect::Forget(ticket) => opencode_feature_updater::forget_check(s, ticket),
     }
 }
 
-fn show(s: &mut App) {
-    let entry = progress_entry(s);
-    let id = status_toast::show(s, entry, None);
-    dispatch(s, Event::Shown(id), None);
+/// Whether the service still works on a check or a staging release: once it has settled, its
+/// answer (on its way through `Settled`) says what happened, not `Checking…`.
+fn busy(app: &App) -> bool {
+    app.kernel.slots.untracked(&UPDATER).service().is_some_and(|service| {
+        let service = service.borrow();
+        service.staging_version_now().is_some() || matches!(service.snapshot().state, View::Checking | View::Starting)
+    })
 }
 
 /// Check for Updates… in a window that shows: starts the check with its toast, or brings the
@@ -150,7 +165,7 @@ pub(crate) fn request(s: &mut App) {
 
 /// The updater moved on: the progress toast says where it is now.
 pub(crate) fn changed(s: &mut App, tx: &mut Tx) {
-    if matches!(s.kernel.slots.untracked(&WATCH), Watch::Showing { .. }) {
+    if matches!(s.kernel.slots.untracked(&WATCH), Watch::Showing { .. }) && busy(s) {
         dispatch(s, Event::Changed, Some(tx));
     }
 }
@@ -158,6 +173,11 @@ pub(crate) fn changed(s: &mut App, tx: &mut Tx) {
 /// Toast `id` left the stack (its ×, Escape, its time).
 pub(crate) fn toast_closed(s: &mut App, id: u64) {
     dispatch(s, Event::Closed(id), None);
+}
+
+/// The window closes: a check it waits on carries on without it.
+pub(crate) fn closing(s: &mut App) {
+    dispatch(s, Event::Closing, None);
 }
 
 pub(crate) fn pill_pressed(s: &mut App, tx: &mut Tx) {
@@ -191,7 +211,7 @@ pub(crate) fn install(s: &mut App) {
 /// The pill's words while the check runs on behind it: `Updating 67%`, `Preparing…` or
 /// `Checking…`. Read untracked: the titlebar's surface stamp hashes these words.
 pub(crate) fn pill_label(app: &App) -> Option<String> {
-    if *app.kernel.slots.untracked(&WATCH) != Watch::Background {
+    if !matches!(app.kernel.slots.untracked(&WATCH), Watch::Background { .. }) || !busy(app) {
         return None;
     }
     let service = app.kernel.slots.untracked(&UPDATER).service()?;

@@ -79,6 +79,7 @@ fn state_from_view(view: StateView) -> UpdaterState {
         stage: view.stage.and_then(|stage| UpdaterStage::parse(stage.as_str())),
         bytes_downloaded: view.bytes_downloaded.and_then(|b| i64::try_from(b).ok()),
         total_bytes: view.total_bytes.and_then(|b| i64::try_from(b).ok()),
+        staging_version: view.staging_version,
     }
 }
 
@@ -120,6 +121,7 @@ pub fn check_async(s: &App, done: TypedCompleter<UpdaterState>) {
             stage: None,
             bytes_downloaded: None,
             total_bytes: None,
+            staging_version: None,
         });
     }
 }
@@ -332,45 +334,10 @@ pub fn start_if_packaged(s: &mut App) {
     let _ = s;
 }
 
-/// What UI draws of the updater, as one stamp: its view and answers, the progress of a check
-/// someone waits on, and this window's progress toast or pill.
-#[cfg(not(target_arch = "wasm32"))]
-fn ui_stamp(updater: &Updater, watch: progress::Watch) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::hash::DefaultHasher::new();
-    (updater.revision(), updater.progress_revision(), watch).hash(&mut h);
-    h.finish()
-}
-
-/// Reactive stamp of what UI draws of the updater (`0` on `wasm32`, where no updater runs).
+/// Reactive revision of the updater's view and answers (`0` on `wasm32`, where no updater
+/// runs): what plugin signals (`Updater.StateChanged`), polls and surface stamps follow. A
+/// download's bytes never move it ([`progress_revision_untracked`]).
 pub(crate) fn revision(s: &App) -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        ui_stamp(s.kernel.slots.get(&UPDATER), *s.kernel.slots.get(&progress::WATCH))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        0
-    }
-}
-
-/// Untracked stamp of what UI draws of the updater, for stamp hashing (`0` on `wasm32`).
-pub(crate) fn revision_untracked(s: &App) -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        ui_stamp(s.kernel.slots.untracked(&UPDATER), *s.kernel.slots.untracked(&progress::WATCH))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        0
-    }
-}
-
-/// Revision of the updater's view and answers alone, which `Updater.StateChanged` fires on: a
-/// download's progress never wakes a plugin's VM (`0` on `wasm32`).
-pub(crate) fn signal_revision(s: &App) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.kernel.slots.get(&UPDATER).revision()
@@ -382,11 +349,25 @@ pub(crate) fn signal_revision(s: &App) -> u64 {
     }
 }
 
-/// [`signal_revision`], untracked.
-pub(crate) fn signal_revision_untracked(s: &App) -> u64 {
+/// Untracked revision of the updater service for stamp hashing (`0` on `wasm32`).
+pub(crate) fn revision_untracked(s: &App) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.kernel.slots.untracked(&UPDATER).revision()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        0
+    }
+}
+
+/// Moves as a check someone waits on stages its release (`0` on `wasm32`): only Settings ›
+/// Updates redraws on it; the progress toast and pill follow the updater's poll themselves.
+pub(crate) fn progress_revision_untracked(s: &App) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.untracked(&UPDATER).progress_revision()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -719,6 +700,7 @@ impl Feature<App> for UpdaterFeature {
             false
         });
         builder.add_close("updater.closing", |s| {
+            progress::closing(s);
             sync_install_on_quit_pref();
             s.kernel.slots.get_mut(&UPDATER).closing();
         });

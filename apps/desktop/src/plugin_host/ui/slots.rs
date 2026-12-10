@@ -428,6 +428,11 @@ fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
         drop(c);
         for idx in 0..count {
             let Some(key) = pl.half.contribs.borrow().titlebar_items.get(idx).map(|t| t.key) else { continue };
+            // One updater pill at a time: the progress pill stands in for Update while a ready
+            // update's refresh stages a newer one.
+            if key == "updater.update" && !out.is_empty() && crate::updater::progress_pill(app).is_some() {
+                continue;
+            }
             let hit = plugins
                 .titlebar_answers
                 .borrow()

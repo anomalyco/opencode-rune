@@ -3767,6 +3767,7 @@ Where the app updater stands.
 | `stage` | `UpdaterStage \| undefined` | The step a release staging now is at: while `downloading`, or behind a `ready` update a newer one replaces. Since 1.19. |
 | `bytesDownloaded` | `number \| undefined` | While `stage` is `downloading`: the bytes so far. Since 1.19. |
 | `totalBytes` | `number \| undefined` | While `stage` is `downloading`: the download's size in bytes. Since 1.19. |
+| `stagingVersion` | `string \| undefined` | The release staging now: `version` while downloading, or a newer one behind a `ready` update. Since 1.19. |
 
 ### PowerLock
 

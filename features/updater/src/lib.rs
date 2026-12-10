@@ -152,11 +152,13 @@ pub struct StateView {
     /// A download's bytes so far and total.
     pub bytes_downloaded: Option<u64>,
     pub total_bytes: Option<u64>,
+    /// The release staging now: `version`'s while downloading, a newer one behind a ready update.
+    pub staging_version: Option<String>,
 }
 
 impl StateView {
     fn plain(phase: &'static str, error: Option<String>) -> Self {
-        StateView { phase, version: None, progress: None, error, stage: None, bytes_downloaded: None, total_bytes: None }
+        StateView { phase, version: None, progress: None, error, stage: None, bytes_downloaded: None, total_bytes: None, staging_version: None }
     }
 }
 
@@ -592,6 +594,7 @@ fn view_state(view: &View, snapshot: &Snapshot) -> StateView {
         stage: staging.map(|p| p.phase),
         bytes_downloaded: downloads.map(|p| p.downloaded),
         total_bytes: downloads.map(|p| p.total),
+        staging_version: snapshot.staging.clone(),
     }
 }
 
@@ -601,8 +604,9 @@ pub fn with_shared_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
     SHARED.with(|shared| shared.borrow().as_ref().map(|svc| f(svc.borrow().snapshot())))
 }
 
-/// Checks for updates now and passes the resulting [`StateView`] to `done`.
-pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 'static) {
+/// Checks for updates now and passes the resulting [`StateView`] to `done`; the check's ticket,
+/// for [`forget_check`], while one waits.
+pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 'static) -> Option<Ticket> {
     let Some(service) = s.updater().service_ref() else {
         let view = if is_suppressed() {
             disabled_view()
@@ -610,11 +614,25 @@ pub fn check_with(s: &dyn UpdaterHost, done: impl FnOnce(Option<StateView>) + 's
             StateView::plain("error", Some(NO_UPDATER.into()))
         };
         done(Some(view));
-        return;
+        return None;
     };
     let ticket = service.borrow_mut().check();
     WAITING.with_borrow_mut(|w| w.push(Waiting::Check(ticket, Box::new(done))));
     answer_waiting(service);
+    Some(ticket)
+}
+
+/// Stops waiting on check `ticket` (its window closes): `done` is dropped unanswered, and the
+/// check, shared with everyone else, carries on without waking anyone for its progress.
+pub fn forget_check(s: &dyn UpdaterHost, ticket: Ticket) {
+    let waiting = WAITING.with_borrow_mut(|w| {
+        let at = w.iter().position(|x| matches!(x, Waiting::Check(t, _) if *t == ticket))?;
+        Some(w.remove(at))
+    });
+    drop(waiting);
+    if let Some(service) = s.updater().service_ref() {
+        service.borrow_mut().forget(ticket);
+    }
 }
 
 /// Restarts into the ready version, or opens a required download; passes `None` on hand-off or an

@@ -472,7 +472,12 @@ pub fn key<S: ToastHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     });
     if plain_esc && dismissible {
         tx.instant();
+        let id = s.toast().current().map(|e| e.id);
         dismiss(s);
+        // Escape is the person closing it, as its × is (`ToastOptions.onDismiss`).
+        if let Some(id) = id {
+            s.on_dismissed(id, tx);
+        }
         return true;
     }
     false

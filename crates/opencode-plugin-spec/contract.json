@@ -1718,7 +1718,8 @@
       { "name": "error", "type": "string?", "doc": "Why it failed." },
       { "name": "stage", "type": "UpdaterStage?", "since": "1.19", "doc": "The step a release staging now is at: while `downloading`, or behind a `ready` update a newer one replaces." },
       { "name": "bytesDownloaded", "type": "integer?", "since": "1.19", "doc": "While `stage` is `downloading`: the bytes so far." },
-      { "name": "totalBytes", "type": "integer?", "since": "1.19", "doc": "While `stage` is `downloading`: the download's size in bytes." }
+      { "name": "totalBytes", "type": "integer?", "since": "1.19", "doc": "While `stage` is `downloading`: the download's size in bytes." },
+      { "name": "stagingVersion", "type": "string?", "since": "1.19", "doc": "The release staging now: `version` while downloading, or a newer one behind a `ready` update." }
     ] },
     { "name": "PowerLock", "kind": "object", "rust": true, "doc": "Keeps the display awake while held.", "members": [
       { "name": "Release", "kind": "method", "sig": "() -> ()", "doc": "Lets the display sleep again." }

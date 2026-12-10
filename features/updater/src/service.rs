@@ -27,7 +27,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,6 +68,8 @@ pub struct Snapshot {
     /// While a release stages: downloading, a silent refresh's download behind a ready update,
     /// or an installation's last download.
     pub progress: Option<Progress>,
+    /// The release staging now, which a ready update's silent refresh stages behind `state`'s.
+    pub staging: Option<String>,
     /// The running build's version, as the feed names releases.
     pub version: String,
     /// The feed channel (`dev`, the only one).
@@ -156,8 +158,8 @@ pub struct UpdaterService {
     platform: OnceCell<Arc<dyn Platform>>,
     jobs: rune::task::Queue<Job>,
     messages: Receiver<Message>,
-    /// Staging's bytes so far, total and step (`StagePhase::code`), written by the worker.
-    progress: Arc<[AtomicU64; 3]>,
+    /// Staging's progress as the worker last published it.
+    progress: Arc<Mutex<Published>>,
     /// Whether a caller waits on a check, so the worker wakes the app for each step of progress;
     /// otherwise only for a new step.
     observed: Arc<AtomicBool>,
@@ -172,6 +174,14 @@ pub struct UpdaterService {
     quit: bool,
 }
 
+/// Staging's progress as the worker last published it, read whole so a new step is never paired
+/// with the last one's bytes, and when (the worker publishes at most ten times a second).
+#[derive(Default)]
+struct Published {
+    progress: Option<Progress>,
+    at: Option<Instant>,
+}
+
 impl Drop for UpdaterService {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
@@ -184,7 +194,7 @@ impl UpdaterService {
     pub fn start(make: MakePlatform, version: &str, channel: String, waker: Option<Waker>) -> Self {
         let state = machine::init();
         let (msg_tx, messages) = std::sync::mpsc::channel();
-        let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+        let progress = Arc::new(Mutex::new(Published::default()));
         let observed = Arc::new(AtomicBool::new(false));
         let wakers = Arc::new(Mutex::new(waker.into_iter().collect()));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -193,7 +203,6 @@ impl UpdaterService {
             wakers: wakers.clone(),
             progress: progress.clone(),
             observed: observed.clone(),
-            last_wake: Mutex::new(Instant::now()),
             stopped: stopped.clone(),
         };
         let mut platform: Option<Arc<dyn Platform>> = None;
@@ -201,7 +210,7 @@ impl UpdaterService {
             worker.handle(job, &mut platform)
         });
         let init_ok = jobs.send(Job::Init(make)).is_ok();
-        let snapshot = Snapshot { state: machine::view(&state), progress: None, version: version.to_owned(), channel };
+        let snapshot = Snapshot { state: machine::view(&state), progress: None, staging: None, version: version.to_owned(), channel };
         let mut service = UpdaterService { state, snapshot, revision: 0, progress_revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, observed, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), stage_backoff: StageBackoff::Ready, quit: false };
         if !init_ok {
             eprintln!("updater: failed to enqueue initialization on task queue");
@@ -319,10 +328,10 @@ impl UpdaterService {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        let progress = self.staging_version_now().and_then(|_| {
-            let phase = StagePhase::from_code(self.progress[2].load(Ordering::Relaxed))?;
-            Some(Progress { phase, downloaded: self.progress[0].load(Ordering::Relaxed), total: self.progress[1].load(Ordering::Relaxed) })
-        });
+        let progress = match self.staging_version_now() {
+            Some(_) => self.progress.lock().ok().and_then(|published| published.progress),
+            None => None,
+        };
         if progress != self.snapshot.progress {
             self.snapshot.progress = progress;
             // A silent download keeps its progress current for whoever draws next, unannounced.
@@ -408,6 +417,11 @@ impl UpdaterService {
             self.snapshot.state = view;
             self.revision += 1;
         }
+        let staging = self.staging_version_now();
+        if staging != self.snapshot.staging.as_deref() {
+            self.snapshot.staging = staging.map(str::to_owned);
+            self.revision += 1;
+        }
         for effect in effects {
             self.run(effect);
         }
@@ -419,8 +433,8 @@ impl UpdaterService {
             Effect::Check(a) => self.send(Job::Check(a)),
             Effect::Stage(a) => {
                 // A new staging starts from nothing: no step, no bytes.
-                for slot in self.progress.iter() {
-                    slot.store(0, Ordering::Relaxed);
+                if let Ok(mut published) = self.progress.lock() {
+                    *published = Published::default();
                 }
                 self.send(Job::Stage(a));
             }
@@ -513,9 +527,8 @@ fn schedule_tick(target: TickTarget, delay: Duration) {
 struct Worker {
     messages: Sender<Message>,
     wakers: Arc<Mutex<Vec<Waker>>>,
-    progress: Arc<[AtomicU64; 3]>,
+    progress: Arc<Mutex<Published>>,
     observed: Arc<AtomicBool>,
-    last_wake: Mutex<Instant>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -606,25 +619,26 @@ impl Worker {
         }
     }
 
-    /// Records staging's step and progress. A new step wakes the app at once; its bytes wake it at
-    /// most ten times a second, and only while someone waits on the check (`observed`).
+    /// Publishes staging's step and progress: a new step and a step's end at once (its end once,
+    /// however often a reader reports it), anything else at most ten times a second. Only while
+    /// someone waits on the check (`observed`) does it wake the app: a scheduled check's staging
+    /// wakes nothing until the machine says it is ready.
     fn staged(&self, phase: StagePhase, done: u64, total: u64) {
-        self.progress[0].store(done, Ordering::Relaxed);
-        self.progress[1].store(total, Ordering::Relaxed);
-        let stepped = self.progress[2].swap(phase.code(), Ordering::Relaxed) != phase.code();
-        if !stepped && !self.observed.load(Ordering::Relaxed) {
-            return;
-        }
-        let should_wake = {
-            let Ok(mut last) = self.last_wake.lock() else { return };
-            if stepped || last.elapsed() >= Duration::from_millis(100) || done == total {
-                *last = Instant::now();
+        let published = {
+            let Ok(mut slot) = self.progress.lock() else { return };
+            let prev = slot.progress.filter(|p| p.phase == phase);
+            let stepped = prev.is_none();
+            let finished = total > 0 && done >= total && prev.is_none_or(|p| p.downloaded < p.total || p.total == 0);
+            let due = slot.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
+            if stepped || finished || due {
+                slot.progress = Some(Progress { phase, downloaded: done, total });
+                slot.at = Some(Instant::now());
                 true
             } else {
                 false
             }
         };
-        if should_wake {
+        if published && self.observed.load(Ordering::Relaxed) {
             self.wake();
         }
     }

@@ -379,8 +379,10 @@ pub(crate) fn run(s: &mut App, act: Act, tx: &mut Tx) {
         Act::Minimize => tx.minimize(),
         Act::Maximize => tx.toggle_maximized(),
         Act::ExportLogs => s.export_logs(),
+        // Its words never change, so it only ever checks: a ready update answers with Update
+        // Ready (Restart Now / Later), never a restart the label didn't promise.
         Act::CheckForUpdates => {
-            crate::updater::run_menu(s);
+            crate::updater::check_with_dialog(s);
             tx.animated();
         }
         Act::Open(url) => {

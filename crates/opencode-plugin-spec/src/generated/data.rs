@@ -1052,8 +1052,10 @@ pub struct UpdaterState {
     pub bytes_downloaded: Option<i64>,
     /// While `stage` is `downloading`: the download's size in bytes.
     pub total_bytes: Option<i64>,
+    /// The release staging now: `version` while downloading, or a newer one behind a `ready` update.
+    pub staging_version: Option<String>,
 }
-impl_record!(UpdaterState, ["phase", "version", "progress", "notes", "error", "stage", "bytesDownloaded", "totalBytes"], [], []);
+impl_record!(UpdaterState, ["phase", "version", "progress", "notes", "error", "stage", "bytesDownloaded", "totalBytes", "stagingVersion"], [], []);
 
 /// A QR code's module matrix.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

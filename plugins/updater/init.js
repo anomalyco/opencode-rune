@@ -215,10 +215,12 @@ module.exports = plugin.defineWindow((ctx) => {
         if (state.phase === "checking") {
             return I18n.T("toast.checking");
         }
+        // Behind a ready update, a newer release stages: name that one.
+        const staging = state.stagingVersion || state.version || "";
         const stage = state.stage;
         if (!stage) {
             return state.phase === "downloading"
-                ? I18n.T("toast.downloading.title", { version: state.version || "" })
+                ? I18n.T("toast.downloading.title", { version: staging })
                 : null;
         }
         const percent = state.progress != null ? Math.floor(state.progress * 100) : null;
@@ -229,7 +231,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 total: mb(state.totalBytes),
                 percent: percent || 0,
             });
-            return `${I18n.T("toast.downloading.title", { version: state.version || "" })} ${line}`;
+            return `${I18n.T("toast.downloading.title", { version: staging })} ${line}`;
         }
         if (stage === "patching" || stage === "unpacking") {
             return percent != null
