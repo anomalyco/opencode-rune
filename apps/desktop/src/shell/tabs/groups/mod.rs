@@ -478,7 +478,7 @@ fn expand_current(s: &mut App, current: Option<&str>) {
     let items = metas(s);
     let owner = groups(s, &items).into_iter().flatten().find(|g| g.collapsed && g.all.contains(&at)).map(|g| g.key);
     if let Some(key) = owner {
-        update(s, |d| _ = d.collapsed.insert(key, false));
+        update(s, |d| { d.collapsed.insert(key, false); history::prune_manual_meta(d); });
     }
 }
 
@@ -487,6 +487,7 @@ pub fn toggle_collapsed(s: &mut App, key: &str) {
     update(s, |d| {
         let next = !d.collapsed.get(key).copied().unwrap_or(false);
         d.collapsed.insert(key.to_owned(), next);
+        history::prune_manual_meta(d);
     });
 }
 

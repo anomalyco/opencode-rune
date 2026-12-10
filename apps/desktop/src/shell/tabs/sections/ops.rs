@@ -371,7 +371,7 @@ fn resolve_undo_target(s: &App, snap: &UndoSnapshot<Doc>) -> Option<(Doc, Vec<St
     full.extend(unpinned_order);
     let order_same =
         s.tabs.len() == full.len() && s.tabs.iter().zip(&full).all(|(t, u)| t.uid_eq(u));
-    if canonical_doc == state(s).doc && order_same {
+    if canonical_doc == model::split(canonical_items(s)).0 && order_same {
         None
     } else {
         Some((canonical_doc, full))
@@ -435,7 +435,7 @@ pub fn run_undo(s: &mut App, redo: bool, tx: &mut Tx) -> bool {
 
 /// Captures tab `uid`'s section membership immediately before closing it while sections are active.
 pub fn closed_membership(s: &App, uid: &str) -> Option<ClosedGroup> {
-    if !super::active_surface(s) {
+    if !super::active_surface(s) || s.tab(uid).is_some_and(|t| crate::tabs::pins::holds(s, t)) {
         return None;
     }
     let sec = state(s).doc.section_of(uid)?;

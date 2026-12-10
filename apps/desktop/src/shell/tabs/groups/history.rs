@@ -8,7 +8,7 @@ use rune::Tx;
 
 use super::{
     Color, Doc, LAYOUT, ManualGroup, Mode, Rename, TAB_GROUPS, canonicalize_now, effective_mode,
-    model, reorder, servers, state, state_mut, tab_key, update,
+    model, reorder, state, state_mut, tab_key, update,
 };
 use crate::App;
 use crate::tabs::undo_history::{UndoHistory, UndoSnapshot};
@@ -23,12 +23,14 @@ pub(super) fn active_manual_surface(s: &App) -> bool {
 
 pub(super) fn prune_manual_meta(d: &mut Doc) {
     d.manual_groups = model::prune_empty(&d.manual_groups, &d.manual_assignments);
-    let keep = |k: &str| match k.strip_prefix("manual:") {
+    d.collapsed.retain(|k, &mut v| match k.strip_prefix("manual:") {
+        Some(id) => v && d.manual_groups.iter().any(|g| g.id == id),
+        None => true,
+    });
+    d.group_order.retain(|k| match k.strip_prefix("manual:") {
         Some(id) => d.manual_groups.iter().any(|g| g.id == id),
         None => true,
-    };
-    d.collapsed.retain(|k, _| keep(k));
-    d.group_order.retain(|k| keep(k));
+    });
 }
 
 fn capture_snap(s: &App, created: bool) -> UndoSnapshot<Doc> {
@@ -106,34 +108,22 @@ pub(super) fn note_promotions(s: &mut App, previous: &[String], next: &[String])
 
 fn resolve_target(s: &App, snap: &UndoSnapshot<Doc>) -> Option<(Doc, Vec<String>)> {
     let open: Vec<String> = s.tabs.iter().map(tab_key).collect();
-    let mut doc = snap.doc.clone();
+    let mut snap_doc = snap.doc.clone();
     let mut snap_order = snap.order.clone();
     let seen_pairs = promotion_pairs(&state(s).seen_tabs, &open);
     if !seen_pairs.is_empty() {
-        apply_pairs(&mut doc, &mut snap_order, &seen_pairs);
+        apply_pairs(&mut snap_doc, &mut snap_order, &seen_pairs);
     }
     let snap_pairs = promotion_pairs(&snap_order, &open);
     if !snap_pairs.is_empty() {
-        apply_pairs(&mut doc, &mut snap_order, &snap_pairs);
+        apply_pairs(&mut snap_doc, &mut snap_order, &snap_pairs);
     }
-    if let Some(reconciled) = model::reconcile(&snap_order, &open, &doc.manual_assignments) {
-        doc.manual_assignments = reconciled;
+    if let Some(reconciled) = model::reconcile(&snap_order, &open, &snap_doc.manual_assignments) {
+        snap_doc.manual_assignments = reconciled;
     } else {
-        doc.manual_assignments.retain(|k, _| open.contains(k));
+        snap_doc.manual_assignments.retain(|k, _| open.contains(k));
     }
-    prune_manual_meta(&mut doc);
-
-    let rank: HashMap<&str, usize> =
-        snap_order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    let mut sorted = open.clone();
-    sorted.sort_by_key(|k| rank.get(k.as_str()).copied().unwrap_or(usize::MAX));
-    let target_order = if !doc.manual_groups.is_empty()
-        && model::effective_mode(doc.mode, servers(s)) == Mode::None
-    {
-        model::canonical_order(&sorted, &doc.manual_assignments)
-    } else {
-        sorted
-    };
+    prune_manual_meta(&mut snap_doc);
 
     let mut cur_doc = state(s).doc.clone();
     if !seen_pairs.is_empty() {
@@ -142,8 +132,39 @@ fn resolve_target(s: &App, snap: &UndoSnapshot<Doc>) -> Option<(Doc, Vec<String>
     }
     cur_doc.manual_assignments.retain(|k, _| open.contains(k));
     prune_manual_meta(&mut cur_doc);
+    let cur_manual_order: Vec<String> =
+        cur_doc.group_order.iter().filter(|k| k.starts_with("manual:")).cloned().collect();
+    cur_doc.group_order.retain(|k| !k.starts_with("manual:"));
+    cur_doc.group_order.extend(cur_manual_order);
 
-    if doc == cur_doc && target_order == open {
+    let mut doc = cur_doc.clone();
+    doc.mode = Mode::None;
+    doc.manual_groups = snap_doc.manual_groups;
+    doc.manual_assignments = snap_doc.manual_assignments;
+    doc.collapsed.retain(|k, _| !k.starts_with("manual:"));
+    for (k, v) in snap_doc.collapsed {
+        if k.starts_with("manual:") {
+            doc.collapsed.insert(k, v);
+        }
+    }
+    doc.group_order.retain(|k| !k.starts_with("manual:"));
+    doc.group_order.extend(snap_doc.group_order.into_iter().filter(|k| k.starts_with("manual:")));
+    prune_manual_meta(&mut doc);
+
+    let rank: HashMap<&str, usize> =
+        snap_order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+    let mut sorted = open.clone();
+    sorted.sort_by_key(|k| rank.get(k.as_str()).copied().unwrap_or(usize::MAX));
+    let target_order = if !doc.manual_groups.is_empty() {
+        model::canonical_order(&sorted, &doc.manual_assignments)
+    } else {
+        sorted
+    };
+
+    if (&doc.manual_groups, &doc.manual_assignments, &doc.collapsed, &doc.group_order)
+        == (&cur_doc.manual_groups, &cur_doc.manual_assignments, &cur_doc.collapsed, &cur_doc.group_order)
+        && target_order == open
+    {
         None
     } else {
         Some((doc, target_order))
@@ -304,6 +325,7 @@ pub fn restore_closed(
         if activate {
             d.collapsed.insert(format!("manual:{id}"), false);
         }
+        prune_manual_meta(d);
     });
     let peer_indices: Vec<usize> = s
         .tabs
