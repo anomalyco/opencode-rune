@@ -366,7 +366,7 @@ impl ExecuteSummaryBuilder {
             .then_some(raw_metadata_json)
             .flatten()
             .map(str::trim)
-            .filter(|s| s.starts_with('{') && s != "{}")
+            .filter(|s| s.starts_with('{') && *s != "{}")
             .map(|s| {
                 let cold = if compress {
                     ColdStr::compress_raw_json(s)
