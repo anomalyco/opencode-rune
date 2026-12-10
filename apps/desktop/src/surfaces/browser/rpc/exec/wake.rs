@@ -426,24 +426,17 @@ pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
 }
 
 /// Clears renderer-scoped RPC state (`frames`, `refs`, `cdp_bootstrapped`, `bootstrap_frame_reqs`),
-/// releases `diagnostics` buffers (preserving monotonic IDs and `dropped` counts), drops tab
-/// captures to `0 B` (offloading dropped `Vec<u8>` buffers via `opencode_ui::drop_off_ui`), and
-/// bumps `generation` ON HIBERNATE so pre-hibernation authorizations are invalidated immediately
-/// and stale console/network logs or captures do not pin heap memory while the CEF renderer is
-/// torn down; wire tab IDs and downloads stay intact. Subsequent `inspect: true` calls wake the
-/// tab before computing `target`/`generation`, and direct authorized commands against a
-/// hibernated/waking tab fail `DOCUMENT_CHANGED` for re-inspection.
+/// releases `diagnostics` buffers (preserving monotonic IDs and `dropped` counts), and bumps
+/// `generation` ON HIBERNATE so pre-hibernation authorizations are invalidated immediately and
+/// stale console/network logs do not pin heap memory while the CEF renderer is torn down; wire tab
+/// IDs, captures, and downloads stay intact. Subsequent `inspect: true` calls wake the tab before
+/// computing `target`/`generation`, and direct authorized commands against a hibernated/waking tab
+/// fail `DOCUMENT_CHANGED` for re-inspection.
 pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
-    let has_work = {
-        let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
-        !st.router.owners_of(host_id).is_empty()
-            || st.preserved_captures.values().any(|e| e.captures.contains_key(&host_id))
-    };
-    if !has_work {
+    if app.kernel.slots.untracked(&super::super::BROWSER_RPC).router.owners_of(host_id).is_empty() {
         return;
     }
     let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
-    let _ = super::super::session::drop_tab_from_preserved(&mut st.preserved_captures, host_id);
     let owners: Vec<_> = st.router.owners_of(host_id).to_vec();
     for owner in owners {
         if let Some(att) = st.sessions.get_mut(&owner.key)
@@ -454,14 +447,6 @@ pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
             att.refs.remove(&host_id);
             att.cdp_bootstrapped.remove(&host_id);
             att.bootstrap_frame_reqs.retain(|(h, _, _)| *h != host_id);
-            if let Some(dropped) = att.captures.remove(&host_id) {
-                super::super::session::offload_files(dropped);
-                att.capture_lru.retain(|(h, _)| *h != host_id);
-                if att.captures.is_empty() {
-                    att.captures.shrink_to_fit();
-                    att.capture_lru.shrink_to_fit();
-                }
-            }
             if let Some(d) = att.diagnostics.get_mut(&host_id) {
                 d.release();
             }
@@ -472,28 +457,22 @@ pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
 }
 
 /// Immediately drops any live or stashed desktop captures owned by closed tab `host_id` to
-/// `0 B` and offloads their `Vec<u8>` buffers via `opencode_ui::drop_off_ui`.
+/// `0 B` and offloads their `Vec<u8>` buffers via `opencode_ui::drop_off_ui`. Scans
+/// `st.sessions` directly in addition to `preserved_captures` so captures restored before
+/// `sync_tabs` registers `host_to_wire` / `router` are never stranded.
 pub fn on_tab_closed(app: &mut App, host_id: u64) {
     let has_work = {
         let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
         st.preserved_captures.values().any(|e| e.captures.contains_key(&host_id))
-            || st.router.owners_of(host_id).iter().any(|o| {
-                st.sessions
-                    .get(&o.key)
-                    .is_some_and(|a| a.generation == o.generation && a.captures.contains_key(&host_id))
-            })
+            || st.sessions.values().any(|a| a.captures.contains_key(&host_id))
     };
     if !has_work {
         return;
     }
     let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
     let _ = super::super::session::drop_tab_from_preserved(&mut st.preserved_captures, host_id);
-    let owners: Vec<_> = st.router.owners_of(host_id).to_vec();
-    for owner in owners {
-        if let Some(att) = st.sessions.get_mut(&owner.key)
-            && att.generation == owner.generation
-            && let Some(dropped) = att.captures.remove(&host_id)
-        {
+    for att in st.sessions.values_mut() {
+        if let Some(dropped) = att.captures.remove(&host_id) {
             super::super::session::offload_files(dropped);
             att.capture_lru.retain(|(h, _)| *h != host_id);
             if att.captures.is_empty() {

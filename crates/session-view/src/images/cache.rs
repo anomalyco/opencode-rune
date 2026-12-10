@@ -550,7 +550,11 @@ fn spawn_fetcher(
 }
 
 fn fetch_into_state(fetch: &Fetch, hash: String, state: &Mutex<FxHashMap<String, Fetched>>, landed: &AtomicBool, wake: &Waker) {
-    let result = match fetch(&hash) { Ok(bytes) => Fetched::Ready(bytes.into()), Err(e) => Fetched::Failed(e) };
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch(&hash))) {
+        Ok(Ok(bytes)) => Fetched::Ready(bytes.into()),
+        Ok(Err(e)) => Fetched::Failed(e),
+        Err(_) => Fetched::Failed("image fetch panicked".into()),
+    };
     state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
     landed.store(true, Ordering::Release);
     wake();

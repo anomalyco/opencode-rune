@@ -180,6 +180,7 @@ mod pool {
     }
 
     fn launch_workers(spawns: Vec<(u64, bool)>) {
+        let mut schedule_retry = false;
         for (id, foreground) in spawns {
             let name = if foreground { format!("session-open-{id}") } else { format!("session-prefetch-{id}") };
             if let Err(e) = std::thread::Builder::new()
@@ -192,8 +193,21 @@ mod pool {
                 let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let (lane, max_workers) = state.lane_mut(foreground);
                 let _ = step_lane_pool(lane, max_workers, WorkerPoolEvent::SpawnFailed);
+                let dormant = *lane == WorkerPoolState::Dormant;
+                if dormant && lane_demand(&state.entries, foreground, 1) > 0 {
+                    schedule_retry = true;
+                }
                 pool.cv.notify_all();
             }
+        }
+        if schedule_retry
+            && let Err(err) = rune::task::spawn_after(
+                "session-pages-retry",
+                Duration::from_millis(250),
+                notify,
+            )
+        {
+            eprintln!("opencode-rune: couldn't schedule session-pages worker retry: {err}");
         }
     }
 

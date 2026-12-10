@@ -580,6 +580,7 @@ pub(super) fn is_dormant_poll(app: &mut App) -> bool {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
         if !st.sessions.is_empty()
             || !st.holds.is_empty()
+            || !st.start_waiters.is_empty()
             || !st.router.dirty_sync_sessions.is_empty()
             || st.held_worker_msg.is_some()
             || st.wake.get() != super::hold::RpcWake::Idle
@@ -604,7 +605,7 @@ pub(super) fn is_dormant_poll(app: &mut App) -> bool {
         return false;
     };
     let cur = reconcile_stamp(app, st);
-    if prev != cur || prev.probe_inputs_changed(&cur) {
+    if prev != cur {
         return false;
     }
     st.preserved_captures.is_empty() || !session_summary(st, cur.rpc_ver).captures_over_cap

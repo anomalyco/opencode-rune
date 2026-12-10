@@ -17,7 +17,7 @@ use std::io::Write as _;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use browser_pane::PageDiagnostic;
@@ -82,11 +82,10 @@ fn sender() -> Option<&'static rune::task::Queue<LogItem>> {
 }
 
 fn spawn_writer(logs_dir: PathBuf) -> rune::task::Queue<LogItem> {
-    let dedupe = Mutex::new(DedupeState::default());
+    let mut dedupe = DedupeState::default();
     rune::task::queue("browser-diag-log", move |item: LogItem| {
         let now = Instant::now();
-        let mut dedupe_guard = dedupe.lock().unwrap_or_else(PoisonError::into_inner);
-        flush_expired(&logs_dir, &mut dedupe_guard.entries, now);
+        flush_expired(&logs_dir, &mut dedupe.entries, now);
         let dropped = DROPPED.swap(0, Ordering::AcqRel);
         if dropped > 0 {
             let drop_line = json!({
@@ -100,7 +99,7 @@ fn spawn_writer(logs_dir: PathBuf) -> rune::task::Queue<LogItem> {
         }
         if let Some(key) = item.dedupe_key {
             let map_key = (item.file, key);
-            if let Some((first_at, count)) = dedupe_guard.entries.get_mut(&map_key) {
+            if let Some((first_at, count)) = dedupe.entries.get_mut(&map_key) {
                 if now.saturating_duration_since(*first_at) < DEDUPE_WINDOW {
                     *count = count.saturating_add(1);
                     return ControlFlow::Continue(());
@@ -112,20 +111,19 @@ fn spawn_writer(logs_dir: PathBuf) -> rune::task::Queue<LogItem> {
                     emit_repeated(&logs_dir, item.file, &map_key.1, repeated);
                 }
             } else {
-                if dedupe_guard.entries.len() >= MAX_DEDUPE_KEYS {
-                    for (k, (_, c)) in dedupe_guard.entries.drain() {
+                if dedupe.entries.len() >= MAX_DEDUPE_KEYS {
+                    for (k, (_, c)) in dedupe.entries.drain() {
                         if c > 0 {
                             emit_repeated(&logs_dir, k.0, &k.1, c);
                         }
                     }
                 }
-                dedupe_guard.entries.insert(map_key, (now, 0));
+                dedupe.entries.insert(map_key, (now, 0));
             }
         }
-        if dedupe_guard.entries.is_empty() && dedupe_guard.entries.capacity() > 32 {
-            dedupe_guard.entries.shrink_to_fit();
+        if dedupe.entries.is_empty() && dedupe.entries.capacity() > 32 {
+            dedupe.entries.shrink_to_fit();
         }
-        drop(dedupe_guard);
         append_line(&logs_dir, item.file, &item.line);
         ControlFlow::Continue(())
     })

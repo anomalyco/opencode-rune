@@ -15,7 +15,7 @@ use super::queue::{
 #[cfg(target_arch = "wasm32")]
 use super::queue::finish_wasm_slice;
 #[cfg(not(target_arch = "wasm32"))]
-use super::queue::mark_worker_unavailable;
+use super::queue::{mark_worker_unavailable, reset_worker_idle};
 use super::{HighlightChunk, SessionKey, SessionLease, diff_byte_range, sanitize_bare_cr};
 use crate::CHUNK_LINES;
 
@@ -66,27 +66,37 @@ fn step_request(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn kick_worker() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static KICKED: AtomicBool = AtomicBool::new(false);
     static WORKER_QUEUE: OnceLock<rune::task::Queue<()>> = OnceLock::new();
+    struct DrainGuard {
+        completed: bool,
+    }
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                reset_worker_idle();
+            }
+        }
+    }
 
     let queue = WORKER_QUEUE.get_or_init(|| {
         rune::task::queue("syntax-step", |()| {
-            // Clear before draining: `pop_next_job` releases `QUEUE` with `WorkerPhase::Idle`
-            // only after seeing the job list empty, so any producer transitioning `Idle -> Running`
-            // afterwards is synchronized-after this store and always observes `KICKED == false`.
-            KICKED.store(false, Ordering::Release);
-            while let Some((job, guard)) = pop_next_job() {
-                if step_one_job(job, guard, WORKER_STEP_BUDGET) {
+            let mut guard = DrainGuard { completed: false };
+            while let Some((job, active)) = pop_next_job() {
+                let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    step_one_job(job, active, WORKER_STEP_BUDGET)
+                }))
+                .unwrap_or(false);
+                if settled {
                     bump_settled_epoch();
                     wake_all();
                 }
             }
+            guard.completed = true;
             std::ops::ControlFlow::Continue(())
         })
     });
-    if !KICKED.swap(true, Ordering::AcqRel) && queue.send(()).is_err() {
-        KICKED.store(false, Ordering::Release);
+    if queue.send(()).is_err() {
+        reset_worker_idle();
         mark_worker_unavailable();
     }
 }

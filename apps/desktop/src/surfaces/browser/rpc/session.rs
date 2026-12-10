@@ -35,9 +35,9 @@ mod refs;
 pub(crate) use captures::trim_cold_captures;
 pub(super) use captures::{
     MAX_GLOBAL_IDLE_CAPTURE_BYTES, PreservedSessionCaptures, captures_estimated_bytes,
-    drop_tab_from_preserved, has_stale_preserved, is_idle_evictable, offload_all_preserved,
-    offload_files, offload_preserved, payload_bytes, prune_idle_captures, prune_preserved,
-    stash_preserved,
+    drop_server_from_preserved, drop_tab_from_preserved, has_stale_preserved, is_idle_evictable,
+    offload_all_preserved, offload_files, offload_preserved, payload_bytes, prune_idle_captures,
+    prune_preserved, stash_preserved,
 };
 pub(super) use outbound::outbound_results_version;
 use outbound::{OutboundMsg, OutboundWorker};
@@ -511,6 +511,30 @@ impl SessionAttachment {
             }
             super::exec::files::cleanup_tab_uploads(app, host_id);
             self.download_origins.retain(|(hid, _), _| *hid != host_id);
+        }
+        // Also prune any captures (for example restored from `preserved_captures`) whose tab
+        // closed or turned private before `host_to_wire` registered it.
+        if !self.captures.is_empty() {
+            let stale_cap_tabs: Vec<u64> = self
+                .captures
+                .keys()
+                .copied()
+                .filter(|id| !host_ids.contains(id))
+                .collect();
+            if !stale_cap_tabs.is_empty() {
+                let mut dropped = Vec::new();
+                for hid in stale_cap_tabs {
+                    if let Some(files) = self.captures.remove(&hid) {
+                        dropped.extend(files);
+                    }
+                    self.capture_lru.retain(|(h, _)| *h != hid);
+                }
+                captures::offload_files(dropped);
+                if self.captures.is_empty() {
+                    self.captures.shrink_to_fit();
+                    self.capture_lru.shrink_to_fit();
+                }
+            }
         }
 
         let mut added_ids: Vec<u64> = Vec::new();

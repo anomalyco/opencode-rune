@@ -1,5 +1,5 @@
 //! Desktop capture stash, global active/rest byte caps, and off-UI disposal across
-//! `experimental.browser` v4 sessions (Phase 3b + W27-7).
+//! `experimental.browser` v4 sessions (Phase 3b).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -26,6 +26,9 @@ const MAX_PRESERVED_CAPTURE_SESSIONS: usize = 64;
 /// restored into [`SessionAttachment`] on lazy re-attach so `files.list` / `files.get` /
 /// `heap.*` / `trace.analyze` keep working without pinning a `browser-rpc-attach` OS thread.
 pub(in super::super) struct PreservedSessionCaptures {
+    /// `Server::endpoint_key()` `(base, auth_hash)` that owned these captures, preventing
+    /// restore across changed server URLs or credentials on the same `ServerKey`.
+    pub endpoint_key: (String, u64),
     pub captures: FxHashMap<u64, Vec<CapturedFile>>,
     pub capture_lru: VecDeque<(u64, String)>,
     pub last_activity: Instant,
@@ -87,7 +90,9 @@ pub(in super::super) fn captures_estimated_bytes(
     total
 }
 
-/// Whether `host_id` is still an open, non-private, non-hibernated tab owned by `sid`.
+/// Whether `host_id` is still an open, non-private tab owned by `sid` (hibernated tabs keep
+/// their desktop captures intact so `files.get` / `trace.analyze` still work until tab close or
+/// budget eviction).
 #[inline]
 fn tab_retains_preserved_capture(
     browser: &crate::surfaces::browser::BrowserPane,
@@ -95,14 +100,15 @@ fn tab_retains_preserved_capture(
     host_id: u64,
 ) -> bool {
     sids.contains(&host_id)
-        && browser.host.tab(host_id).is_some_and(|t| {
-            !matches!(t.context, browser_pane::ContextKind::Private)
-                && !t.residency().is_hibernated()
-        })
+        && browser
+            .host
+            .tab(host_id)
+            .is_some_and(|t| !matches!(t.context, browser_pane::ContextKind::Private))
 }
 
-/// Stashes open, non-private, non-hibernated tab captures from `att` into `preserved` when `att`
-/// is pruned, offloading any stale/closed/hibernated captures via `opencode_ui::drop_off_ui`.
+/// Stashes open, non-private tab captures from `att` into `preserved` when `att` is pruned
+/// without a server-handle replacement, offloading any stale/closed captures via
+/// `opencode_ui::drop_off_ui`.
 pub(in super::super) fn stash_preserved(
     preserved: &mut BTreeMap<(ServerKey, String), PreservedSessionCaptures>,
     browser: &crate::surfaces::browser::BrowserPane,
@@ -149,7 +155,12 @@ pub(in super::super) fn stash_preserved(
     }
     if let Some(prev) = preserved.insert(
         key,
-        PreservedSessionCaptures { captures: kept, capture_lru: lru, last_activity: att.last_activity },
+        PreservedSessionCaptures {
+            endpoint_key: att.server.endpoint_key(),
+            captures: kept,
+            capture_lru: lru,
+            last_activity: att.last_activity,
+        },
     ) {
         offload_preserved(prev);
     }
@@ -190,7 +201,7 @@ pub(in super::super) fn stash_preserved(
     offload_files(dropped);
 }
 
-/// True if any stashed capture entry references a closed, private, or hibernated browser tab.
+/// True if any stashed capture entry references a closed or now-private browser tab.
 pub(in super::super) fn has_stale_preserved(
     preserved: &BTreeMap<(ServerKey, String), PreservedSessionCaptures>,
     browser: &crate::surfaces::browser::BrowserPane,
@@ -205,7 +216,7 @@ pub(in super::super) fn has_stale_preserved(
     })
 }
 
-/// Drops stashed captures whose owning browser tabs closed, turned private, or hibernated,
+/// Drops stashed captures whose owning browser tabs closed or turned private,
 /// offloading their `Vec<u8>` buffers via `opencode_ui::drop_off_ui`.
 pub(in super::super) fn prune_preserved(
     preserved: &mut BTreeMap<(ServerKey, String), PreservedSessionCaptures>,
@@ -233,8 +244,30 @@ pub(in super::super) fn prune_preserved(
     offload_files(dropped);
 }
 
-/// Drops every stashed capture belonging to `host_id` (used on `on_tab_hibernated` and tab close)
-/// and offloads its `Vec<u8>` buffers via `opencode_ui::drop_off_ui`.
+/// Drops and offloads every stashed capture entry belonging to `server_key` (used when a server
+/// handle's URL or credentials change or the server is removed/signed out).
+pub(in super::super) fn drop_server_from_preserved(
+    preserved: &mut BTreeMap<(ServerKey, String), PreservedSessionCaptures>,
+    server_key: &ServerKey,
+) {
+    let keys: Vec<(ServerKey, String)> = preserved
+        .keys()
+        .filter(|(k, _)| k == server_key)
+        .cloned()
+        .collect();
+    let mut dropped: Vec<CapturedFile> = Vec::new();
+    for key in keys {
+        if let Some(entry) = preserved.remove(&key) {
+            for (_, list) in entry.captures {
+                dropped.extend(list);
+            }
+        }
+    }
+    offload_files(dropped);
+}
+
+/// Drops every stashed capture belonging to closed tab `host_id` and offloads its `Vec<u8>`
+/// buffers via `opencode_ui::drop_off_ui`.
 pub(in super::super) fn drop_tab_from_preserved(
     preserved: &mut BTreeMap<(ServerKey, String), PreservedSessionCaptures>,
     host_id: u64,

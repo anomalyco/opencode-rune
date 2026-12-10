@@ -180,9 +180,14 @@ impl UpdaterService {
         let jobs = rune::task::queue("opencode-updater", move |job: Job| {
             worker.handle(job, &mut platform)
         });
-        jobs.send(Job::Init(make)).ok();
+        let init_ok = jobs.send(Job::Init(make)).is_ok();
         let snapshot = Snapshot { state: machine::view(&state), progress: None, version: version.to_owned(), channel };
-        UpdaterService { state, snapshot, revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), stage_backoff: StageBackoff::Ready, quit: false }
+        let mut service = UpdaterService { state, snapshot, revision: 0, apply_error: None, platform: OnceCell::new(), jobs, messages, progress, wakers, stopped, next: 0, own: HashSet::new(), answers: HashMap::new(), stage_backoff: StageBackoff::Ready, quit: false };
+        if !init_ok {
+            eprintln!("updater: failed to enqueue initialization on task queue");
+            service.dispatch(Event::Unavailable);
+        }
+        service
     }
 
     /// Wakes waker's event loop whenever the worker has news (each window's).
@@ -391,8 +396,19 @@ impl UpdaterService {
         }
     }
 
-    fn send(&self, job: Job) {
-        self.jobs.send(job).ok();
+    fn send(&mut self, job: Job) {
+        if let Err(err) = self.jobs.send(job) {
+            let reason = "Updater background queue is unavailable".to_owned();
+            eprintln!("updater: failed to enqueue background job: {reason}");
+            let event = match err.0 {
+                Job::Init(_) => Event::Unavailable,
+                Job::Check(a) => Event::CheckFailed(a, reason),
+                Job::Stage(a) => Event::StageFailed(a, reason),
+                Job::Install(a) => Event::RestartFailed(a, reason),
+                Job::External(a, _) => Event::ExternalFailed(a, reason),
+            };
+            self.dispatch(event);
+        }
     }
 }
 
@@ -424,12 +440,14 @@ fn schedule_tick(target: TickTarget, delay: Duration) {
     if target.is_stopped() {
         return;
     }
-    let _ = rune::task::spawn_after("opencode-updater-tick", delay, move || {
+    if let Err(err) = rune::task::spawn_after("opencode-updater-tick", delay, move || {
         if target.is_stopped() || !target.send_tick() {
             return;
         }
         schedule_tick(target, feed::INTERVAL);
-    });
+    }) {
+        eprintln!("updater: failed to schedule periodic check: {err}");
+    }
 }
 
 /// Serial queue handler: makes the platform updater on [`Job::Init`], schedules periodic ticks
