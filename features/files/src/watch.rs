@@ -179,16 +179,19 @@ pub fn prune(host: &mut dyn FilesHost, mut keep: impl FnMut(&str) -> bool) {
     }
 }
 
-/// `sid`'s open files were dropped (its session closed): their watches stop.
+/// `sid`'s open files were dropped (its session closed): its own watches stop, while a shared
+/// panel's still-open tab (`panel_root` of a child session) keeps its watches.
 pub fn forget_session(host: &mut dyn FilesHost, sid: &str) {
     host.forget_pdf_session(sid);
-    let root = host.panel_root(sid).to_owned();
     {
         let pane = host.files_mut();
         pane.forget_video_auth_session(sid);
         pane.prune_dead_shared_dirs();
+        if pane.shown_watched.as_ref().is_some_and(|(shown, _)| shown == sid) {
+            pane.shown_watched = None;
+        }
     }
-    prune(host, |holder| holder != sid && holder != root);
+    prune(host, |holder| holder != sid);
 }
 
 /// The stream connected or came back: clear and re-arm watches on the reconnecting server only
