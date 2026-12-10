@@ -288,9 +288,10 @@ pub struct SidebarInboxState {
     /// its last checkout (`snap`).
     pub(super) servers: Vec<(ServerKey, Vec<Row>)>,
     /// Version stamp of each server's last `snap`, skipping unchanged rebuilds during `runtime::poll`.
-    pub(super) snap_stamps: HashMap<ServerKey, super::snap::SnapStamp>,
-    /// `runtime::version()` at the last `servers` retain/sort pass.
-    pub(super) servers_order_ver: Option<u64>,
+    /// Stored behind `RefCell` so no-op snapshots record their stamp without bumping `Tracked`.
+    pub(super) snap_stamps: std::cell::RefCell<HashMap<ServerKey, super::snap::SnapStamp>>,
+    /// `runtime::version()` at the last `servers` retain/sort pass, updated untracked when order holds.
+    pub(super) servers_order_ver: std::cell::Cell<Option<u64>>,
     /// Another server's rows changed since the inbox last drew.
     pub(crate) redraw: bool,
     /// The first load, which shows Desktop's loader in the inbox's place.
@@ -298,7 +299,7 @@ pub struct SidebarInboxState {
     /// The rows in order, as last read (`inbox_order`), and the reading whose folders went
     /// to the branch reads.
     pub(crate) order: crate::inbox_order::Kept,
-    enqueued: u64,
+    enqueued: std::cell::Cell<u64>,
     /// A row scrolled to, focused once the scroll has built it (`view::inbox`).
     pub(crate) focus_next: Option<(String, bool)>,
     /// Last visible inbox order for the open non-archived session (`inbox.tsx:214`, `opencode#66558`).
@@ -423,8 +424,8 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let order = s.inbox_order();
     let working = order.rows.iter().any(|r| r.working);
     // The rows' folders go to the branch reads once per reading of the rows, not every poll.
-    let dirs: Vec<String> = if s.sidebar_inbox.enqueued != order.generation {
-        s.sidebar_inbox.enqueued = order.generation;
+    let dirs: Vec<String> = if s.sidebar_inbox.state_untracked().enqueued.get() != order.generation {
+        s.sidebar_inbox.state_untracked().enqueued.set(order.generation);
         order.rows.iter().map(|r| r.directory.clone()).collect()
     } else {
         Vec::new()
@@ -455,7 +456,7 @@ fn sync_branches(
     tx: &mut Tx,
 ) -> bool {
     let (needs_draft, to_observe, needs_poll) = {
-        let (server, branches) = (crate::servers::runtime::active(s), &s.sidebar_inbox.branches);
+        let (server, branches) = (crate::servers::runtime::active(s), rune::Tracked::untracked(&s.sidebar_inbox.branches));
         let needs_draft = branches.needs_draft(server, draft_dir.as_deref());
         let to_observe: Vec<_> = observe_dirs.into_iter().filter(|dir| branches.needs_observe(server, dir)).collect();
         let needs_poll = needs_draft || !to_observe.is_empty() || !branches.is_quiet(server, &s.source, now);
@@ -476,7 +477,7 @@ pub use super::snap::snap;
 pub fn poll_branches(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let archived = needs_archived(s) && load_archived(s, now, tx);
     if archived { snap(s); }
-    if s.tab_layout() != TabLayout::Inbox || s.sidebar_inbox.branches.is_quiet(crate::servers::runtime::active(s), &s.source, now) {
+    if s.tab_layout() != TabLayout::Inbox || rune::Tracked::untracked(&s.sidebar_inbox.branches).is_quiet(crate::servers::runtime::active(s), &s.source, now) {
         return archived;
     }
     let (server, waker) = (crate::servers::runtime::active(s).clone(), (*s.waker).clone());
