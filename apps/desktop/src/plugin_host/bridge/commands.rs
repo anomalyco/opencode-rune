@@ -252,9 +252,10 @@ pub fn current_tool_caller(ctx: &HostCtx<'_>) -> (Option<Option<String>>, Vec<St
     read_tool_scope(ctx, true)
 }
 
-fn pin_wrapper(ctx: &mut HostCtx<'_>, name: &str, src: &str, args: &[Val]) -> JsResult<JsFn> {
-    let f_val = opencode_plugin_runtime::chunk::eval_call(ctx, &format!("={name}"), src, args)?;
-    JsFn::pin(ctx, f_val).ok_or_else(|| JsError::runtime(format!("{name}: wrapper not callable")))
+fn pin_wrapper(ctx: &mut HostCtx<'_>, chunk: &'static str, src: &'static str, args: &[Val]) -> JsResult<JsFn> {
+    let f_val = opencode_plugin_runtime::chunk::eval_call(ctx, chunk, src, args)?;
+    JsFn::pin(ctx, f_val)
+        .ok_or_else(|| JsError::runtime(format!("{}: wrapper not callable", chunk.trim_start_matches('='))))
 }
 
 fn pop_active(active: &mut Vec<u64>, id: u64) {
@@ -271,7 +272,7 @@ fn command_wrapper(ctx: &mut HostCtx<'_>) -> JsResult<JsFn> {
         DECLINED.set(true);
         Ok(Val::UNDEFINED)
     });
-    let f = pin_wrapper(ctx, "opencode.command", COMMAND_JS, &[declined])?;
+    let f = pin_wrapper(ctx, "=opencode.command", COMMAND_JS, &[declined])?;
     ctx.set_user_data(CommandWrapper(f.clone()));
     Ok(f)
 }
@@ -311,7 +312,7 @@ fn tool_wrapper(ctx: &mut HostCtx<'_>) -> JsResult<JsFn> {
         }
         Ok(Val::UNDEFINED)
     });
-    let f = pin_wrapper(ctx, "opencode.tool", TOOL_JS, &[enter, leave_sync, finish])?;
+    let f = pin_wrapper(ctx, "=opencode.tool", TOOL_JS, &[enter, leave_sync, finish])?;
     ctx.set_user_data(ToolWrapper(f.clone()));
     Ok(f)
 }
