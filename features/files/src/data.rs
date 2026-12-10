@@ -93,10 +93,19 @@ pub fn is_virtual(path: &str) -> bool {
 }
 
 /// Whether `path` is no file of the session's folder: one outside it by its absolute path, a
-/// skill's virtual file or a machine's. Such a file is in no tree, is not watched and opens in
-/// no app.
+/// skill's virtual file or a machine's. Such a file is in no tree and opens in no external app.
 pub fn is_outside(path: &str) -> bool {
     is_virtual(path) || opencode_kit::path::is_absolute(path)
+}
+
+/// The `directory` argument for reading `path` in `sid`: an outside absolute file carries its own
+/// parent folder (`""` suffices when `sid`'s folder isn't loaded yet), whereas workspace-relative
+/// and virtual skill reads require `sid`'s non-empty session folder.
+pub fn read_directory(host: &dyn crate::FilesHost, sid: &str, path: &str) -> Option<String> {
+    if let Some(dir) = host.session_directory(sid).filter(|d| !d.is_empty()) {
+        return Some(dir.to_owned());
+    }
+    (!is_virtual(path) && opencode_kit::path::is_absolute(path)).then(String::new)
 }
 
 /// A skill's virtual file (`readBuiltin`, `model.tsx:257-269`, anomalyco/opencode#66201):

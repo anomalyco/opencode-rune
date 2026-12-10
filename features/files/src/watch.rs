@@ -6,7 +6,10 @@
 //! server then publishes `filesystem.changed` for it. A server keeps at most 256 watches a
 //! folder and drops the one that would expire first for a new one: that file hears nothing
 //! more until its tab shows again. Errors are ignored, as Desktop's are (an older server has no
-//! such route). Live servers only; a path outside the session's folder isn't watched.
+//! such route). Live servers only. Outside-of-workspace absolute files watch via their own
+//! `(parent_dir, basename)` (`packages/server/src/handlers/fs.ts:68-108`), unlike official's
+//! `model.tsx:436-447` which skips `path.absolute`; virtual (`skill://`) and machine paths are not
+//! watched.
 
 use std::collections::BTreeSet;
 
@@ -19,22 +22,22 @@ use crate::{FilesHost, TreeLoadEvent, TreeRefresh, TreeRefreshEvent};
 pub type Watches = std::collections::HashMap<(String, String), BTreeSet<String>>;
 
 /// `sid`'s tab for `path` opened or showed: (re)arm its watch. False when it can't be asked yet
-/// (its session's folder isn't known) or at all (a fixture, a path outside the folder).
+/// (its session's folder isn't known for a relative path) or at all (a fixture or virtual path).
 pub fn watch(host: &mut dyn FilesHost, sid: &str, path: &str) -> bool {
-    let Some(dir) = directory(host, sid, path) else { return false };
+    let Some((dir, rel)) = target(host, sid, path) else { return false };
     host.files_mut()
         .watches
-        .entry((dir.clone(), path.to_owned()))
+        .entry((dir.clone(), rel.clone()))
         .or_default()
         .insert(sid.to_owned());
-    send(host, "POST", &dir, path);
+    send(host, "POST", &dir, &rel);
     true
 }
 
 /// `sid`'s tab for `path` closed: the watch stops once no session's tab holds it.
 pub fn unwatch(host: &mut dyn FilesHost, sid: &str, path: &str) {
-    let Some(dir) = directory(host, sid, path) else { return };
-    let key = (dir.clone(), path.to_owned());
+    let Some((dir, rel)) = target(host, sid, path) else { return };
+    let key = (dir.clone(), rel.clone());
     let empty = {
         let Some(holders) = host.files_mut().watches.get_mut(&key) else { return };
         holders.remove(sid);
@@ -42,7 +45,7 @@ pub fn unwatch(host: &mut dyn FilesHost, sid: &str, path: &str) {
     };
     if empty {
         host.files_mut().watches.remove(&key);
-        send(host, "DELETE", &dir, path);
+        send(host, "DELETE", &dir, &rel);
     }
 }
 
@@ -201,13 +204,44 @@ fn notify_workspace_tree(host: &mut dyn FilesHost, event_sid: &str, event_dir: O
     }
 }
 
+fn push_read(reads: &mut Vec<(String, String)>, sid: &str, path: &str) {
+    if !reads.iter().any(|(s, p)| s == sid && p == path) {
+        reads.push((sid.to_owned(), path.to_owned()));
+    }
+}
+
+fn session_tracks_file(
+    files: &crate::FilesPane,
+    sid: &str,
+    ws: &crate::SessionFiles,
+    path: &str,
+) -> bool {
+    ws.docs.contains_key(path)
+        || ws.images.contains_key(path)
+        || ws.evicted_images.contains_key(path)
+        || ws.videos.contains_key(path)
+        || ws.pdfs.contains_key(path)
+        || files.reads.running(sid, path)
+}
+
+fn same_outside_path(event_doc: &str, tab_path: &str) -> bool {
+    if crate::data::is_virtual(tab_path) || !opencode_kit::path::is_absolute(tab_path) {
+        return false;
+    }
+    if tab_path == event_doc {
+        return true;
+    }
+    let norm = crate::data::document_path(tab_path);
+    opencode_kit::path::same(event_doc, &norm)
+}
+
 /// `filesystem.changed`: an open file changed on disk (Desktop's `invalidateFromWatcher`,
 /// `packages/app/src/workspaces/files/watcher.ts`), read again at once, keeping the view, for
 /// each session holding it: in the session on screen whether its tab shows or not, in one off
-/// screen when that session shows (`reload`). Matched by its absolute path inside each session's
-/// folder, whatever the separators (Desktop compares them as they come, so on Windows a file in
-/// a folder never matches). `.git` isn't a file anyone opens. Structural changes (adds, unlinks,
-/// renames, or paths not yet in the tree) refresh the workspace tree when shown or mark it stale.
+/// screen when that session shows (`reload`). Matched both inside each session's folder and
+/// against open outside absolute tabs, whatever the separators (Desktop compares them as they
+/// come, so on Windows a file in a folder never matches). `.git` isn't a file anyone opens.
+/// Structural workspace changes (never outside files) refresh the workspace tree or mark it stale.
 pub fn changed(host: &mut dyn FilesHost, data: &serde_json::Value) {
     let Some(file) = data["file"].as_str() else {
         notify_workspace_tree(host, "", data["eventLocation"]["directory"].as_str());
@@ -216,24 +250,67 @@ pub fn changed(host: &mut dyn FilesHost, data: &serde_json::Value) {
     let mut reads = Vec::new();
     let mut refresh_sessions = Vec::new();
     let event = data["event"].as_str().unwrap_or("");
+    let file_drive = file.as_bytes().get(1) == Some(&b':');
+    let file_doc = if browser_policy::is_unc_or_device_path_for(file, file_drive)
+        || super::data::is_virtual(file)
+    {
+        String::new()
+    } else {
+        super::data::document_path(file)
+    };
+    let match_outside = opencode_kit::path::is_absolute(&file_doc)
+        && (file_doc.starts_with('/') || file_doc.as_bytes().get(2) == Some(&b'/'))
+        && !file_doc.ends_with("/.git")
+        && !file_doc.contains("/.git/");
     let files = host.files();
     for (sid, ws) in files.sessions.iter() {
-        let Some(path) = host
+        if let Some(path) = host
             .session_directory(sid)
+            .filter(|d| !d.is_empty())
             .and_then(|dir| super::data::relative_path(file, dir))
-        else {
-            continue;
-        };
-        if path == ".git" || path.starts_with(".git/") {
+            && path != ".git"
+            && !path.starts_with(".git/")
+        {
+            if session_tracks_file(files, sid, ws, &path) {
+                push_read(&mut reads, sid, &path);
+            }
+            let structural = event != "change"
+                || (!ws.known_files.contains(&path) && !ws.known_dirs.contains(&path));
+            if structural && ws.tree_load.is_ready() {
+                refresh_sessions.push(sid.clone());
+            }
+        }
+        if match_outside {
+            let candidates = ws
+                .docs
+                .keys()
+                .chain(ws.images.keys())
+                .chain(ws.evicted_images.keys())
+                .chain(ws.videos.keys())
+                .chain(ws.pdfs.keys())
+                .map(String::as_str)
+                .chain(files.reads.running_in(sid));
+            for key in candidates {
+                if same_outside_path(&file_doc, key) {
+                    push_read(&mut reads, sid, key);
+                }
+            }
+        }
+    }
+    for (sid, key) in files.reads.running_entries() {
+        if files.sessions.contains_key(sid) {
             continue;
         }
-        if ws.docs.contains_key(&path) || files.reads.running(sid, &path) {
-            reads.push((sid.clone(), path.clone()));
-        }
-        let structural = event != "change"
-            || (!ws.known_files.contains(&path) && !ws.known_dirs.contains(&path));
-        if structural && ws.tree_load.is_ready() {
-            refresh_sessions.push(sid.clone());
+        if let Some(rel) = host
+            .session_directory(sid)
+            .filter(|d| !d.is_empty())
+            .and_then(|dir| super::data::relative_path(file, dir))
+            .filter(|p| p != ".git" && !p.starts_with(".git/"))
+            && key == rel
+        {
+            push_read(&mut reads, sid, key);
+        } else if match_outside && same_outside_path(&file_doc, key) {
+            push_read(&mut reads, sid, key);
         }
     }
     for (sid, path) in reads {
@@ -329,11 +406,11 @@ pub fn shown(host: &mut dyn FilesHost, sid: &str) {
         .into_iter()
         .filter(|(s, path)| {
             s == sid
-                && directory(host, sid, path).is_some_and(|dir| {
+                && target(host, sid, path).is_some_and(|key| {
                     !host
                         .files()
                         .watches
-                        .get(&(dir, path.clone()))
+                        .get(&key)
                         .is_some_and(|holders| holders.contains(sid))
                 })
         })
@@ -368,7 +445,9 @@ pub fn reread(host: &mut dyn FilesHost) {
     let visible = host.visible_file_tabs();
     for (sid, path) in open_tabs(host) {
         let (has_doc, evicted_vis) = host.files().sessions.get(&sid).map_or((false, false), |w| {
-            let has_doc = w.docs.contains_key(&path);
+            let has_doc = w.docs.contains_key(&path)
+                || w.images.contains_key(&path)
+                || w.videos.contains_key(&path);
             let evicted_vis = !has_doc
                 && w.doc_evicted(&path)
                 && visible.iter().any(|(s, p)| s == &sid && p == &path);
@@ -394,14 +473,60 @@ pub fn open_tabs(host: &dyn FilesHost) -> Vec<(String, String)> {
     tabs
 }
 
-/// The folder `sid`'s file `path` is in, when the server can watch it.
-fn directory(host: &dyn FilesHost, sid: &str, path: &str) -> Option<String> {
-    if !host.is_live() || path.is_empty() || crate::data::is_outside(path) {
+enum WatchPath {
+    Workspace(String),
+    Outside { dir: String, name: String },
+}
+
+fn parse_watch_path(path: &str) -> Option<WatchPath> {
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    if path.is_empty()
+        || crate::data::is_virtual(path)
+        || browser_policy::is_unc_or_device_path_for(path, drive)
+    {
         return None;
     }
-    host.session_directory(sid)
-        .filter(|d| !d.is_empty())
-        .map(str::to_owned)
+    let norm = crate::data::document_path(path);
+    if norm.is_empty() {
+        return None;
+    }
+    if opencode_kit::path::is_absolute(&norm) {
+        let rooted = norm.starts_with('/') || norm.as_bytes().get(2) == Some(&b'/');
+        if !rooted {
+            return None;
+        }
+        let folder = opencode_kit::path::parent(&norm);
+        let name = opencode_kit::path::basename(&norm);
+        if folder.is_empty() || name.is_empty() || name == folder {
+            return None;
+        }
+        return Some(WatchPath::Outside {
+            dir: folder.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    Some(WatchPath::Workspace(norm))
+}
+
+/// Whether `path` names a file that a live server can watch once the session's folder (if needed)
+/// is known: workspace-relative and rooted outside paths are watchable; virtual (`skill://`,
+/// `/builtin/`), paired-machine, UNC/device, and root-only paths are not.
+pub fn watchable_path(path: &str) -> bool {
+    parse_watch_path(path).is_some()
+}
+
+/// The `(folder, relative_path)` the server watches for `sid`'s file `path`, when watchable now.
+fn target(host: &dyn FilesHost, sid: &str, path: &str) -> Option<(String, String)> {
+    if !host.is_live() {
+        return None;
+    }
+    match parse_watch_path(path)? {
+        WatchPath::Outside { dir, name } => Some((dir, name)),
+        WatchPath::Workspace(rel) => {
+            let dir = host.session_directory(sid).filter(|d| !d.is_empty())?;
+            Some((dir.to_owned(), rel))
+        }
+    }
 }
 
 fn send(host: &dyn FilesHost, method: &'static str, directory: &str, path: &str) {

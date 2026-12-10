@@ -239,6 +239,20 @@ impl Reads {
         self.states.values().any(|r| matches!(r, Read::Reading { .. }))
     }
 
+    pub(crate) fn running_in<'a>(&'a self, sid: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.states
+            .iter()
+            .filter(move |((s, _), r)| s == sid && matches!(r, Read::Reading { .. }))
+            .map(|((_, p), _)| p.as_str())
+    }
+
+    pub(crate) fn running_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.states
+            .iter()
+            .filter(|(_, r)| matches!(r, Read::Reading { .. }))
+            .map(|((s, p), _)| (s.as_str(), p.as_str()))
+    }
+
     pub fn stale(&self, sid: &str, path: &str) -> bool {
         self.states.get(&(sid.to_owned(), path.to_owned())) == Some(&Read::Stale)
     }
