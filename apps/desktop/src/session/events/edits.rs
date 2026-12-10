@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use opencode_kit::model::Transcript;
 use serde_json::Value;
 
+mod pack_policy;
+
+use self::pack_policy::{PackPolicy, is_pack_trigger_event};
 use super::child_summary::{ChildStampCache, EventPreCheck, SummaryImpact};
 use crate::App;
 
@@ -170,6 +173,7 @@ pub(crate) struct TranscriptEdits {
     sessions: HashMap<String, SessionEditLog>,
     map_ring: VecDeque<MapEditSpan>,
     pub(super) stamp_cache: RefCell<ChildStampCache>,
+    pack_policy: RefCell<PackPolicy>,
 }
 
 impl TranscriptEdits {
@@ -187,6 +191,11 @@ impl TranscriptEdits {
                 if let Ok(mut cache) = self.stamp_cache.try_borrow_mut() {
                     cache.clear_children();
                 }
+            }
+            if self.cell != cell
+                && let Ok(mut policy) = self.pack_policy.try_borrow_mut()
+            {
+                policy.reset_for_cell(cell);
             }
             self.cell = cell;
             self.map_covered_from = before;
@@ -228,7 +237,14 @@ impl TranscriptEdits {
         let rows = &mut **map;
         self.sync_before_write(cell, before);
         let t = rows.get_mut(id)?;
+        let cold_before = t.cold_chunks().len();
         let (dirty, out) = f(t);
+        let cold_after = t.cold_chunks().len();
+        if cold_after < cold_before {
+            self.note_unpacked(id);
+        } else if cold_after > cold_before {
+            self.note_packed();
+        }
         if let Some(at) = dirty {
             self.touched_with(id, at, SummaryImpact::From(at));
         }
@@ -255,7 +271,16 @@ impl TranscriptEdits {
         self.sync_before_write(cell, before);
         let t = rows.get_mut(id)?;
         let pre = EventPreCheck::before(ty, data, t);
-        let (dirty, out) = f(t);
+        let cold_before = t.cold_chunks().len();
+        let (mut dirty, out) = f(t);
+        let cold_after = t.cold_chunks().len();
+        let mut active_packed = false;
+        if cold_after < cold_before {
+            self.note_unpacked(id);
+        } else if is_pack_trigger_event(ty) && self.try_pack_active(cell, id, t) {
+            dirty = Some(0);
+            active_packed = true;
+        }
         let summary_changed = if let Some(at) = dirty {
             let impact = pre.after(ty, data, dirty, t);
             self.touched_with(id, at, impact);
@@ -267,6 +292,12 @@ impl TranscriptEdits {
         } else {
             false
         };
+        if !active_packed
+            && is_pack_trigger_event(ty)
+            && let Some(bg_id) = self.try_pack_one_inactive(cell, id, rows)
+        {
+            self.touched_with(&bg_id, 0, SummaryImpact::From(0));
+        }
         Some((out, summary_changed))
     }
 
@@ -291,11 +322,18 @@ impl TranscriptEdits {
         let t = rows
             .entry(id.to_owned())
             .or_insert_with(|| Transcript::new(id.to_owned(), Vec::new()));
+        let cold_before = t.cold_chunks().len();
         let (dirty, out) = f(t, first);
+        if t.cold_chunks().len() < cold_before {
+            self.note_unpacked(id);
+        }
         if first {
             self.touched_with(id, 0, SummaryImpact::From(0));
         } else if let Some(at) = dirty {
             self.touched_with(id, at, SummaryImpact::From(at));
+        }
+        if let Some(bg_id) = self.try_pack_one_inactive(cell, id, rows) {
+            self.touched_with(&bg_id, 0, SummaryImpact::From(0));
         }
         out
     }
@@ -312,6 +350,9 @@ impl TranscriptEdits {
         self.sessions.remove(id);
         if let Ok(mut cache) = self.stamp_cache.try_borrow_mut() {
             cache.forget_child(id);
+        }
+        if let Ok(mut policy) = self.pack_policy.try_borrow_mut() {
+            policy.forget(id);
         }
         if removed.is_some() {
             // Keep `base_epoch` untouched so every other open/loaded session retains warm caches;
@@ -530,7 +571,41 @@ impl TranscriptEdits {
             .saturating_mul(size_of::<MapEditSpan>())
             .saturating_add(self.map_ring.iter().fold(0usize, |a, s| a.saturating_add(s.session.capacity())));
         let cache_bytes = self.stamp_cache.try_borrow().map_or(0, |c| c.estimated_bytes());
-        sessions_bytes.saturating_add(ring_bytes).saturating_add(cache_bytes)
+        let policy_bytes = self.pack_policy.try_borrow().map_or(0, |p| p.estimated_bytes());
+        sessions_bytes
+            .saturating_add(ring_bytes)
+            .saturating_add(cache_bytes)
+            .saturating_add(policy_bytes)
+    }
+
+    fn note_unpacked(&self, id: &str) {
+        if let Ok(mut policy) = self.pack_policy.try_borrow_mut() {
+            policy.note_unpacked(id);
+        }
+    }
+
+    fn note_packed(&self) {
+        if let Ok(mut policy) = self.pack_policy.try_borrow_mut() {
+            policy.note_packed();
+        }
+    }
+
+    fn try_pack_active(&self, cell: u64, id: &str, t: &mut Transcript) -> bool {
+        self.pack_policy
+            .try_borrow_mut()
+            .is_ok_and(|mut p| p.try_pack_active(cell, id, t))
+    }
+
+    fn try_pack_one_inactive(
+        &self,
+        cell: u64,
+        skip_id: &str,
+        rows: &mut HashMap<String, Transcript>,
+    ) -> Option<String> {
+        self.pack_policy
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut p| p.try_pack_one_inactive(cell, skip_id, rows))
     }
 }
 
@@ -538,6 +613,9 @@ impl App {
     /// Monotonic version of `session`'s own transcript: unaffected by sibling subagent, tab close,
     /// or unrelated root session stream deltas, and globally unique across servers and tab reopens.
     pub(crate) fn own_transcript_version(&self, session: &str) -> u64 {
+        if let Ok(mut policy) = self.transcript_edits.pack_policy.try_borrow_mut() {
+            policy.observe(self);
+        }
         let (cell, now) = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
         let present = rune::Tracked::untracked(&self.transcripts).contains_key(session);
         self.transcript_edits.own_version(cell, now, session, present)
