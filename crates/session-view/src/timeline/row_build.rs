@@ -258,8 +258,9 @@ impl RowSpec {
                         );
                         let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_TEXT, ver);
                         if let Some(w) = cache && !streaming && !body_scan.has(FLAG_UI) && !body_scan.has(FLAG_MERMAID) && !body_scan.has(FLAG_SES) {
-                            let dep_end = if s.transcript_media() && body_scan.has(FLAG_TICK) {
-                                stamp_cache::turn_dep_end(t, *message)
+                            let turn_end = stamp_cache::turn_dep_end(t, *message);
+                            let dep_end = if turn_end != usize::MAX || (s.transcript_media() && body_scan.has(FLAG_TICK)) {
+                                turn_end
                             } else {
                                 *message + 1
                             };
@@ -278,7 +279,8 @@ impl RowSpec {
                 }
                 RowContent::Turn { start, end, pt, detail: row } => {
                     let block = row.block as usize;
-                    let (end, live) = proj.turn_bounds(*start, *end, row.live);
+                    let (end, turn_live) = proj.turn_bounds(*start, *end, row.live);
+                    let live = turn_live && row.live;
                     let (detail, script_diffs, flatten_cm) = (ctx.detail, ctx.script_diffs, ctx.flatten_cm);
                     let flat_exec = script_diffs && !flatten_cm;
                     let turn_cx = ctx.turn(cx.base);
@@ -352,7 +354,6 @@ impl RowSpec {
                                         let extra_after = extra_after_for(&steps, after);
                                         return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, group, *start..range.end, live, fade, &extra_after).pt(*pt));
                                     }
-                                    let turn_live = proj.turn_bounds(*start, end, true).1;
                                     let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
                                     let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), turn_live, &detail, script_diffs, flatten_cm);
                                     self.wrap_block(s, &t.session, &blocks, block, turn_live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, turn_live, fade, *pt, flat_exec))
@@ -676,7 +677,8 @@ impl RowSpec {
             },
             RowContent::Turn { start, end, pt, detail: row } => {
                 let block = row.block as usize;
-                let (end, live) = proj.turn_bounds(*start, *end, row.live);
+                let (end, turn_live) = proj.turn_bounds(*start, *end, row.live);
+                let live = turn_live && row.live;
                 let detail = s.timeline_detail();
                 let script_diffs = s.full_codemode(&t.session);
                 let flatten_cm = s.flatten_code_mode();
@@ -757,7 +759,6 @@ impl RowSpec {
                     }
                     TurnRowKind::Fallback { .. } => {}
                 }
-                let turn_live = proj.turn_bounds(*start, end, true).1;
                 let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
                 let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), turn_live, &detail, script_diffs, flatten_cm);
                 return match blocks.get(block) {

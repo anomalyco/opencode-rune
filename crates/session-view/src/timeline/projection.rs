@@ -73,16 +73,14 @@ impl Projection {
         self.seams.binary_search_by_key(&i, |(at, _)| *at).ok().map(|k| &*self.seams[k].1).or_else(|| self.base(i))
     }
 
-    /// Current `(end, live)` for a row in the turn starting at message `start`, preserving
-    /// `row_live == false` on completed prefix blocks while clearing `live` once the turn ends.
+    /// Current `(end, live)` for the turn starting at message `start`, falling back to
+    /// `(default_end, default_live)` when absent.
     #[inline]
-    pub fn turn_bounds(&self, start: usize, default_end: usize, row_live: bool) -> (usize, bool) {
-        if let Some(last) = self.turns.last() && last.start == start {
-            return (last.end, last.live && row_live);
-        }
+    pub fn turn_bounds(&self, start: usize, default_end: usize, default_live: bool) -> (usize, bool) {
+        if let Some(last) = self.turns.last() && last.start == start { return (last.end, last.live); }
         match self.turns.binary_search_by_key(&start, |m| m.start) {
-            Ok(i) => (self.turns[i].end, self.turns[i].live && row_live),
-            Err(_) => (default_end, row_live),
+            Ok(i) => (self.turns[i].end, self.turns[i].live),
+            Err(_) => (default_end, default_live),
         }
     }
 

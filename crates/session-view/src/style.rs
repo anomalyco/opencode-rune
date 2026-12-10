@@ -383,7 +383,13 @@ fn code_links_key(links: Option<&HashMap<String, Option<String>>>) -> Option<u64
     for (k, v) in links {
         let mut one = rustc_hash::FxHasher::default();
         (k.as_str(), v.as_deref()).hash(&mut one);
-        sum = sum.wrapping_add(one.finish());
+        let mut m = one.finish();
+        m ^= m >> 30;
+        m = m.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        m ^= m >> 27;
+        m = m.wrapping_mul(0x94d0_49bb_1331_11eb);
+        m ^= m >> 31;
+        sum = sum.wrapping_add(m);
     }
     let mut h = rustc_hash::FxHasher::default();
     (links.len(), sum).hash(&mut h);

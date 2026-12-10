@@ -10,8 +10,8 @@ const STALL_SNAP_SECS: f64 = 0.25;
 const TABLE_HOLD_MAX_SECS: f64 = 0.18;
 /// Upper bound on boundary-aligned streaming wakes (strictly below the 100 ms `dt` clamp and `STALL_SNAP_SECS`).
 const MAX_BOUNDARY_WAIT: f64 = 0.08;
-/// Upper bound on a legitimately armed wake horizon (guards against backward clock jumps).
-pub(super) const MAX_ARMED_SPAN: f64 = 0.5;
+/// Upper bound on a legitimately armed wake horizon (matches `STALL_SNAP_SECS`, guards against backward clock jumps).
+pub(super) const MAX_ARMED_SPAN: f64 = STALL_SNAP_SECS;
 
 /// Target drip cadence: 120 Hz on ProMotion displays, 60 Hz otherwise.
 pub(super) fn drip_step(hz: Option<f64>) -> f64 {

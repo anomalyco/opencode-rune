@@ -423,7 +423,8 @@ pub(super) fn spec_sig<S: TimelineHost>(
             (TAG_USER, *message, *above, *below, top.to_bits(), s.user_status_version(id)).hash(&mut h);
         }
         RowContent::Turn { start, end, pt, detail: row } => {
-            if proj.turn_bounds(*start, *end, row.live).1 || (row.shimmers && proj.turn_bounds(*start, *end, true).1) {
+            let turn_live = proj.turn_bounds(*start, *end, row.live).1;
+            if turn_live && (row.live || row.shimmers) {
                 return None;
             }
             match &row.kind {

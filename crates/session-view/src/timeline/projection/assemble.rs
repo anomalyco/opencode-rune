@@ -222,9 +222,12 @@ fn is_active_tail_row(r: &RowSpec, t: &Transcript) -> bool {
             match &detail.kind {
                 TurnRowKind::Group { group, .. }
                 | TurnRowKind::Events { group }
-                | TurnRowKind::Thought { group, .. }
-                | TurnRowKind::Calls { group, .. } => {
-                    group.last().is_some_and(|loc| is_open_assistant(t, *start + loc.entry as usize))
+                | TurnRowKind::Thought { group, .. } => {
+                    group.iter().any(|loc| is_open_assistant(t, *start + loc.entry as usize))
+                }
+                TurnRowKind::Calls { script_loc, group, .. } => {
+                    script_loc.is_some_and(|loc| is_open_assistant(t, *start + loc.entry as usize))
+                        || group.iter().any(|loc| is_open_assistant(t, *start + loc.entry as usize))
                 }
                 TurnRowKind::Subagent { loc }
                 | TurnRowKind::Question { loc }

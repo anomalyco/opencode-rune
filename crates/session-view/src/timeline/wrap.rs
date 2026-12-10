@@ -35,8 +35,8 @@ impl RowSpec {
     pub(super) fn is_live_turn_row(&self, proj: &super::Projection) -> bool {
         match &self.content {
             RowContent::Turn { start, end, detail, .. } => {
-                let live = proj.turn_bounds(*start, *end, detail.live).1;
-                live || (detail.shimmers && proj.turn_bounds(*start, *end, true).1)
+                let turn_live = proj.turn_bounds(*start, *end, detail.live).1;
+                turn_live && (detail.live || detail.shimmers)
             }
             RowContent::TurnText { live, .. } => *live,
             RowContent::TurnTail { .. }

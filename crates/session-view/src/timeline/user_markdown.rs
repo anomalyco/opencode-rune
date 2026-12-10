@@ -676,7 +676,8 @@ pub fn view<S: TimelineHost>(
     }
 
     let style = user_markdown_style(p, ink, width.max(1.0));
-    let has_code = has_code_block(md_src);
+    let has_fence = md_src.contains("```") || md_src.contains("~~~");
+    let has_code = has_fence || has_indented_code_line(md_src);
     let code_wrap = if has_code { CodeWrap::of(s, &row_key) } else { CodeWrap::default() };
     let copied = if has_code { crate::copied::current(s) } else { Vec::new() };
     let code_links = md_src.contains('`').then(|| s.code_links(session, md_src, false)).flatten();
@@ -687,7 +688,6 @@ pub fn view<S: TimelineHost>(
         session: (!session.is_empty()).then(|| session.to_owned()),
         message: Some(Rc::from(id)),
     };
-    let has_fence = md_src.contains("```") || md_src.contains("~~~");
     let tips = if tips.is_empty() { crate::style::empty_tips() } else { Rc::from(tips) };
     let md = configure_markdown::<S, _>(
         p,

@@ -27,7 +27,8 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
             let crate::timeline::RowContent::Turn { start, end, detail: turn_row, .. } = &row.content else {
                 return None;
             };
-            let (end, live) = proj.turn_bounds(*start, *end, turn_row.live);
+            let (end, turn_live) = proj.turn_bounds(*start, *end, turn_row.live);
+            let live = turn_live && turn_row.live;
             let visible = &t.messages[..t.visible_len(s.session_revert(session))];
             if let crate::timeline::TurnRowKind::Group { after_changes, group, .. } = &turn_row.kind
                 && let Some(last) = group.last()
@@ -37,7 +38,6 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
                 let extra_after = crate::timeline::group_hash::extra_after_for(&steps, flat && *after_changes);
                 return tail_skip_for_steps(s, session, group_key, &steps, live, &extra_after, vh);
             }
-            let turn_live = proj.turn_bounds(*start, end, true).1;
             let slice = visible.get(*start..end.min(visible.len()))?;
             let entries = crate::timeline::entries_in(visible, slice, &detail);
             let blocks = super::fold_with_flags((session, *start), &entries, turn_live, &detail, script_diffs, flatten_cm);

@@ -321,7 +321,7 @@ fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut Tx) -> Pol
                         }
                     }
                 });
-                set_watching(&mut *hold.poll.borrow_mut(), sid, version, live, instant, len);
+                set_watching(&mut hold.poll.borrow_mut(), sid, version, live, instant, len);
                 hold.pending.borrow_mut().clear();
             }
         } else {
