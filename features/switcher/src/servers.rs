@@ -69,10 +69,37 @@ impl Remote {
         self.known.iter().find(|s| s.id == id)
     }
 
+    pub(crate) fn estimated_bytes(
+        &self,
+        seen_bytes: &mut std::collections::HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut std::collections::HashSet<usize>) -> usize,
+    ) -> usize {
+        let mut total = self.tag.as_ref().map_or(0, String::capacity);
+        total = total.saturating_add(self.known.capacity().saturating_mul(size_of::<SessionInfo>()));
+        for s in &self.known {
+            total = total.saturating_add(session_bytes(s, seen_bytes));
+        }
+        total = total.saturating_add(
+            self.indexed
+                .capacity()
+                .saturating_mul(size_of::<Arc<str>>() + size_of::<(i64, i64)>() + 1),
+        );
+        for id in self.indexed.keys() {
+            if !id.is_empty() && seen_bytes.insert(Arc::as_ptr(id).cast::<()>().addr()) {
+                total = total.saturating_add(id.len());
+            }
+        }
+        total
+            .saturating_add(crate::bytes::projects_vec_bytes(&self.projects))
+            .saturating_add(crate::bytes::projects_vec_bytes(&self.used))
+            .saturating_add(crate::bytes::projects_vec_bytes(&self.other))
+            .saturating_add(self.source.estimated_bytes(|_| 0))
+    }
+
     /// Its copy of session `id` says `archived` now.
     pub(crate) fn set_archived(&mut self, id: &str, archived: Option<i64>) {
         for s in self.known.iter_mut().filter(|s| s.id == id) {
-            s.archived = OptTimestamp::from_option(archived);
+            s.set_archived(OptTimestamp::from_option(archived));
         }
     }
 
@@ -155,7 +182,7 @@ pub(crate) fn remote_matches(host: &dyn SwitcherHost, q: &str, group: &'static s
             .iter()
             .filter(|i| {
                 let exact = exact_id == Some(i.id.as_str());
-                (listed.has(i.archived.is_some()) || exact) && !(needle.is_empty() && is_automation(&i.title))
+                (listed.has(i.is_archived()) || exact) && !(needle.is_empty() && is_automation(&i.title))
             })
             .collect();
         rows.sort_unstable_by_key(|&a| (Reverse(r.active_ms(a)), a.id.as_str()));
@@ -182,7 +209,7 @@ pub(crate) fn remote_matches(host: &dyn SwitcherHost, q: &str, group: &'static s
                 group,
                 updated: Some(r.active_ms(ses)),
                 open: host.is_tab_open(Some(&r.server), &ses.id),
-                archived: ses.archived.is_some(),
+                archived: ses.is_archived(),
             });
             if out.len() >= if needle.is_empty() { RECENT_SESSIONS } else { MATCHES } * remotes.len() {
                 break;

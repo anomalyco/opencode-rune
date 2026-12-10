@@ -25,6 +25,7 @@ use opencode_ui::style::SESSION as SPEECH_BUBBLE;
 
 pub mod attachment;
 pub mod badge;
+mod bytes;
 pub mod directory;
 pub mod fuzzysort;
 pub mod index;
@@ -576,7 +577,7 @@ fn run_search(host: &mut dyn MentionsHost, effects: impl IntoIterator<Item = sea
                         .as_deref()
                         .and_then(|id| server.get(&format!("/api/session/{}", percent_encode(id))).ok())
                         .map(|v| model::parse_session(v.get("data").unwrap_or(&v)))
-                        .filter(|s| !s.id.is_empty() && s.archived.is_none());
+                        .filter(|s| !s.id.is_empty() && !s.is_archived());
                     if let Some(session) = exact {
                         listed.get_or_insert_with(Vec::new).push(session);
                     }
