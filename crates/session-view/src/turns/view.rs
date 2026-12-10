@@ -112,8 +112,8 @@ pub fn group<S: TimelineHost>(
         // The arrow fades in under the pointer (`collapsible.css:26-29`).
         .hover_motion(HOVER_FADE, HOVER_FADE)
         .on_press({
-            let (hint, rows) = group_size_hint(steps);
-            crate::disclosure::toggle_group_rows::<S>(key.to_owned(), hint, rows)
+            let (hint, tail) = group_size_hint(s, session, steps, live, !open);
+            crate::disclosure::toggle_group_rows::<S>(key.to_owned(), hint, tail)
         });
     if live && s.smooth_timeline() {
         trigger = trigger.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
@@ -318,24 +318,131 @@ fn next_run(steps: &[Step], i: usize) -> usize {
     }
 }
 
-/// Conservative lower bound on an open group's body height and planned row count, computed
-/// without allocating by walking the same runs as [`plan`].
-fn group_size_hint(steps: &[Step]) -> (f32, usize) {
-    let mut h = 0.0;
-    let mut rows = 0;
+/// Conservative lower bound on an open group's body height and its planned rows, walked the
+/// same runs as [`plan`]. `heights` asks for each row's own estimate (the closed group's press
+/// needs them to stage its open at the pinned end); without it every row counts at [`ROW_MIN_H`],
+/// which is all a hint for the collapse sweep cap needs.
+fn group_size_hint<S: TimelineHost>(s: &S, session: &str, steps: &[Step], live: bool, heights: bool) -> (f32, crate::disclosure::TailRows) {
+    let (mut h, mut rows) = (0.0, 0usize);
     let mut i = 0;
     while i < steps.len() {
         let n = next_run(steps, i);
         rows += 1;
-        if file_like(&steps[i]) {
+        h += if file_like(&steps[i]) {
             let changes = steps[i..i + n].iter().filter(|st| script_change(st)).count();
-            h += (changes + usize::from(changes < n)) as f32 * ROW_MIN_H;
+            (changes + usize::from(changes < n)) as f32 * ROW_MIN_H
         } else {
-            h += ROW_MIN_H;
-        }
+            ROW_MIN_H
+        };
         i += n;
     }
-    (h, rows)
+    // A group whose rows fit a viewport even at the 32 pt floor never stages its open, so its
+    // closed trigger pays for no per-row estimate: only a tall group walks its rows again.
+    let vh = s.ends().recall.marks(session).viewport_height().unwrap_or(0.0);
+    if !heights || h <= vh + NO_STAGE_FLOOR {
+        return (h, crate::disclosure::TailRows::from(rows));
+    }
+    let mut plan = Vec::with_capacity(rows);
+    h = 0.0;
+    i = 0;
+    while i < steps.len() {
+        let n = next_run(steps, i);
+        let row = row_height(s, session, &steps[i..i + n], live);
+        plan.push(row);
+        h += row;
+        i += n;
+    }
+    (h, crate::disclosure::TailRows::measured(plan))
+}
+
+/// Matching the disclosure's own `NO_STAGE_BUFFER`: a group this short at the 32 pt floor can
+/// never be staged open, so its rows need no individual estimate.
+const NO_STAGE_FLOOR: f32 = 96.0;
+
+/// Conservative lower bound on what one planned row of an open group draws, from what holds it:
+/// a compact 28 pt trigger for a read, a skill or a shut tool; a file card's 32 pt headers for
+/// edits; the calls and output a Code Mode block or shell console shows; the wrapped lines of
+/// prose or a thought. Only ever under the real height: the pinned-end staged open keeps trailing
+/// rows until their heights cover the viewport, and a kept tail shorter than the viewport would
+/// land with the header short of the top and then jump the rest of the way when the earlier rows
+/// prepend. Rows estimated low only make the rise travel a little further than a viewport.
+fn row_height<S: TimelineHost>(s: &S, session: &str, steps: &[Step], live: bool) -> f32 {
+    let Some(first) = steps.first() else { return ROW_MIN_H };
+    match first {
+        st if is_work(st) => {
+            let events = run_events(steps).iter().filter(|e| e.title.is_some()).count().max(1);
+            events as f32 * ROW_MIN_H
+        }
+        Step::Thought { msg, index, body, .. } => {
+            // A shut thought row is its 28 pt trigger alone.
+            let key = format!("r-{msg}-{index}");
+            let default = s.timeline_detail().expanded(crate::detail::Category::Thinking);
+            if crate::disclosure::is_open(s, &key, default) {
+                ROW_MIN_H + prose_height(body, 88.0, 16.0)
+            } else {
+                ROW_MIN_H
+            }
+        }
+        Step::Notice(_) => 40.0,
+        Step::Text { body } => prose_height(body, 100.0, 16.0),
+        st if grouped_read(st) || named_skill(st) => ROW_MIN_H,
+        _ if file_like(first) => {
+            let changes = steps.iter().filter(|st| script_change(st)).count();
+            let files = (changes + usize::from(changes < steps.len())).max(1) as f32;
+            // An open edit shows its diff under the 32 pt file header.
+            let body = if s.timeline_detail().expanded(crate::detail::Category::Edit) { 160.0 } else { 0.0 };
+            files * (32.0 + body)
+        }
+        st if st.tool_ref().is_some() => {
+            let Some(t) = st.tool_ref() else { return ROW_MIN_H };
+            let c = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
+            let cx = crate::tools::Ctx { session, live, sticky: 0.0 };
+            if crate::tools::shows_body_with(s, cx, &c, false) {
+                ROW_MIN_H + tool_body_height(&c)
+            } else {
+                ROW_MIN_H
+            }
+        }
+        _ => ROW_MIN_H,
+    }
+}
+
+/// Conservative lower bound on what a tool row draws under its trigger when its body shows:
+/// Code Mode's visible calls and output, a shell console's lines, a file card's headers. Under
+/// the real card (`console::MAX_H` caps a console at 240 pt): few points short only lengthens a
+/// staged rise, while too many would let the header land short of the top and jump at settle.
+fn tool_body_height(c: &crate::tools::Call) -> f32 {
+    const LINE_H: f32 = 16.0;
+    const CALL_H: f32 = 20.0;
+    let lines = crate::tools::output(c).lines().count();
+    match c.name {
+        "edit" | "multiedit" | "write" | "patch" | "apply_patch" => {
+            c.summary().files().len().clamp(1, 4) as f32 * 32.0
+        }
+        "execute" => {
+            let calls = c.summary().execute().map_or(0, |e| e.script.total.min(8));
+            calls as f32 * CALL_H + lines.min(12) as f32 * LINE_H
+        }
+        _ => lines.min(10) as f32 * LINE_H,
+    }
+}
+
+/// Conservative lower bound on the height a run of prose wraps to in the timeline column, about
+/// `chars_per_line` characters a line at `line_h`, with a little for the gap between paragraphs.
+fn prose_height(body: &str, chars_per_line: f32, line_h: f32) -> f32 {
+    let mut h = 0.0;
+    for para in body.trim().split("\n\n") {
+        let para = para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        for line in para.lines() {
+            let chars = line.trim().chars().count().max(1) as f32;
+            h += (chars / chars_per_line).ceil() * line_h;
+        }
+        h += 8.0;
+    }
+    h
 }
 
 /// An open group's rows: each the step at its first index and how many steps it draws (plain

@@ -443,18 +443,82 @@ pub fn sweeps_end<S: TimelineHost>(s: &S, row: &str, hint: f32) -> bool {
     sweep > cap
 }
 
+/// A tall group's planned rows, for the pinned-end staged open (`toggle_group_rows`): how many
+/// rows it draws, and each row's estimated drawn height (points) in row order, last row last.
+/// Heights come from what each row holds (a compact trigger, a Code Mode block's calls and
+/// output, a shell's console, a file card); a caller that knows only a count leaves them out and
+/// every row is taken at [`TAIL_ROW_H`].
+#[derive(Clone, Debug)]
+pub struct TailRows {
+    rows: usize,
+    heights: Option<std::rc::Rc<[f32]>>,
+}
+
+impl TailRows {
+    /// Planned rows with their estimated drawn heights, last row last.
+    pub fn measured(heights: impl Into<std::rc::Rc<[f32]>>) -> Self {
+        let heights = heights.into();
+        Self { rows: heights.len(), heights: Some(heights) }
+    }
+}
+
+impl From<usize> for TailRows {
+    fn from(rows: usize) -> Self {
+        Self { rows, heights: None }
+    }
+}
+
+/// The height a planned row is taken at when a caller knows only the row count: a 28 pt trigger
+/// plus its 4 pt gap (`turns::ROW_MIN_H`), the old flat assumption and now the floor.
+const TAIL_ROW_H: f32 = 32.0;
+
 /// Leading planned-row count to withhold while a tall group rises open at the timeline's pinned
 /// end (`anchorTo: "end"`, `packages/app/src/session/timeline/virtualizer.tsx:401-403`). Keeping
-/// only roughly one viewport of trailing rows mounted lets the group rise smoothly up from the
+/// only about one viewport of trailing rows mounted lets the group rise smoothly up from the
 /// pinned bottom without sweeping thousands of points through the viewport; once the rise lands
-/// with the header stuck at the top, the withheld rows prepend offscreen above it.
-fn pinned_tail_skip<S: TimelineHost>(s: &S, rows: usize) -> Option<usize> {
-    const ROW_MIN_H: f32 = 32.0;
+/// with the frame stuck at the top, the withheld rows prepend offscreen above it.
+///
+/// Rows are estimated one at a time backwards from the last, because a group's rows are not
+/// uniform: a compact read is 32 pt, but a Code Mode `execute`, a shell console or an open diff
+/// draws 120-360 pt. Counting rows at 32 pt (this function's old shape) kept ~45 rows of tall
+/// blocks, eight thousand points of them, so the 0.20 s rise covered that whole span in a couple
+/// of frames. The trailing rows kept cover `viewport + STICK_BUFFER`, and the estimates lean low:
+/// a kept tail shorter than the viewport would land with the header short of the top and then
+/// jump the rest of the way when the earlier rows prepend, so extra rows only lengthen the rise.
+/// A row can't be split, so the last row always stays whatever it draws; one very tall trailing
+/// row bounds the rise at that row, never at a screenful of rows assumed to be 32 pt.
+fn pinned_tail_skip<S: TimelineHost>(s: &S, tail: &TailRows) -> Option<usize> {
+    /// Room kept below the viewport so the last row lands with its header pinned at the top.
     const STICK_BUFFER: f32 = 64.0;
+    /// A group whose every row fits within the viewport plus this rises whole, unstaged.
+    const NO_STAGE_BUFFER: f32 = 96.0;
     let id = s.active_session_id().filter(|id| s.ends().at_end(id))?;
     let vh = s.ends().recall.marks(id).viewport_height()?;
-    let keep = ((vh + STICK_BUFFER) / ROW_MIN_H).ceil().max(1.0) as usize;
-    rows.checked_sub(keep).filter(|&skip| skip > 0)
+    if tail.rows == 0 {
+        return None;
+    }
+    let heights = tail.heights.as_deref();
+    let mut kept_h = 0.0;
+    let mut kept = 0usize;
+    for i in (0..tail.rows).rev() {
+        let h = heights
+            .and_then(|hs| hs.get(i))
+            .copied()
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(TAIL_ROW_H);
+        kept_h += h;
+        kept += 1;
+        if kept_h >= vh + STICK_BUFFER {
+            break;
+        }
+    }
+    // Everything fits about one screen: nothing to stage, and the fold grows whole.
+    if kept == tail.rows && kept_h <= vh + NO_STAGE_BUFFER {
+        return None;
+    }
+    // Always keep the last row mounted, however tall it draws.
+    let skip = tail.rows.saturating_sub(kept.max(1));
+    (skip > 0).then_some(skip)
 }
 
 /// A press handler that opens or shuts `key` on the fold's spring (`Timeline disclosures`),
@@ -665,13 +729,16 @@ pub fn toggle_group_with<S: TimelineHost>(key: String, hint: f32) -> impl Fn(&mu
     }
 }
 
-/// [`toggle_group_with`] for a virtualized tool group of `rows` planned items: opening at the
-/// pinned end rises only the last viewportful of items smoothly from the pinned bottom, then
-/// settles the earlier items offscreen above the sticky header with zero movement on screen.
-pub fn toggle_group_rows<S: TimelineHost>(key: String, hint: f32, rows: usize) -> impl Fn(&mut S, &mut Tx) + 'static {
+/// [`toggle_group_with`] for a virtualized tool group whose planned rows and their estimated
+/// heights are `tail` ([crate::turns::group] passes them; a caller that knows only a count
+/// passes it): opening at the pinned end rises only the last viewportful of items smoothly from
+/// the pinned bottom, then settles the earlier items offscreen above the sticky header with zero
+/// movement on screen.
+pub fn toggle_group_rows<S: TimelineHost>(key: String, hint: f32, tail: impl Into<TailRows>) -> impl Fn(&mut S, &mut Tx) + 'static {
+    let tail = tail.into();
     move |s: &mut S, tx: &mut Tx| {
         let open = s.expanded().contains(&key);
-        let tail_skip = if is_shutting(s, &key) { s.expanded().opening_tail_skip(&key) } else { pinned_tail_skip(s, rows) };
+        let tail_skip = if is_shutting(s, &key) { s.expanded().opening_tail_skip(&key) } else { pinned_tail_skip(s, &tail) };
         if springing(s) && !open && let Some(skip) = tail_skip {
             let until = s.clock() + open_tail_secs(s.knobs());
             let _ = s.expanded_mut().step(&key, Event::OpenTail { until, skip });
