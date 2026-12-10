@@ -689,8 +689,8 @@ fn terminate(file: &Path, info: &Info, timing: EnsureTiming) -> Result<(), Strin
     if !same_info(&current, info) {
         return Ok(());
     }
-    process::terminate_graceful(info.pid);
-    if !wait_until_stopped(info.pid, timing) {
+    let signaled = process::terminate_graceful(info.pid);
+    if !(signaled && wait_until_stopped(info.pid, timing)) && process::is_alive(info.pid) {
         process::terminate_force(info.pid);
         if !wait_until_stopped(info.pid, timing) {
             return Err(format!("Server process {} is still running", info.pid));
