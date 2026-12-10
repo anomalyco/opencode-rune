@@ -12,7 +12,7 @@ use opencode_i18n::t;
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::model::{
     GoAction, GoActionKind, GoFundingSource, GoReason, GoWindow, decode_go_limit_legacy,
-    decode_go_refusal, legacy_go_link,
+    decode_go_refusal, has_raw_go_action, legacy_go_link,
 };
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
@@ -33,12 +33,19 @@ const WRAP_MIN_W: f32 = 288.0;
 
 pub(crate) static GO_LIMIT: Slot<GoLimitTray> = Slot::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LapsedBody {
+    Pay,
+    UpdatePayment,
+    None,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoNextKind {
     EmptyBalance { go_balance: bool, admin_only: bool },
     Limit { window: Option<GoWindow>, admin_only: bool },
     AccessEnded,
-    AccessLapsed { pay: bool },
+    AccessLapsed { body_kind: LapsedBody },
     AccessPaused { resumes_at: Option<i64> },
 }
 
@@ -129,8 +136,16 @@ pub fn step(state: &mut State, event: Event) -> bool {
 }
 
 fn dispatch(s: &mut App, event: Event) -> bool {
-    let slot = s.kernel.slots.untracked(&GO_LIMIT);
-    let mut probe = slot.state.clone();
+    let dominated_noop = match (&s.kernel.slots.untracked(&GO_LIMIT).state, &event) {
+        (State::Hidden, Event::StepStarted { .. } | Event::ModelChanged { .. } | Event::SessionDeleted { .. } | Event::Dismiss) => true,
+        (State::Shown(shown), Event::StepStarted { session_id } | Event::SessionDeleted { session_id }) if shown.session_id != *session_id => true,
+        (State::Shown(shown), Event::ModelChanged { session_id, model_key }) if shown.session_id != *session_id || shown.model_key == *model_key => true,
+        _ => false,
+    };
+    if dominated_noop {
+        return false;
+    }
+    let mut probe = s.kernel.slots.untracked(&GO_LIMIT).state.clone();
     if !step(&mut probe, event) {
         return false;
     }
@@ -143,17 +158,31 @@ fn current_model_key(s: &App) -> String {
     format!("{}:{}", m.provider, m.id)
 }
 
+/// Resolves `session_id`'s own model key without reading another routed tab's selection.
+fn model_key_for(s: &App, session_id: &str) -> Option<String> {
+    if matches!(&*s.route, Route::Session { id, .. } if id == session_id) {
+        return Some(current_model_key(s));
+    }
+    s.composer_ext
+        .pickers
+        .selections
+        .get(session_id)
+        .map(|sel| &sel.model)
+        .or_else(|| s.session(session_id).and_then(|info| info.model.as_deref()))
+        .map(|m| format!("{}:{}", m.provider, m.id))
+}
+
 /// Decodes the structured `go_notices` notice from a `session.step.failed` error
 /// (`next()` in `packages/app/src/session/composer/go-limit-tray.tsx:83-163`).
 fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNext> {
     let refusal = decode_go_refusal(body)?;
     let product_teams = refusal.product.as_deref() == Some("go-teams");
-    let primary_is_pay = refusal.action.as_ref().is_some_and(|a| a.kind == GoActionKind::Pay);
+    let raw_action = has_raw_go_action(body);
     let actions: Vec<GoAction> = [refusal.action, refusal.secondary].into_iter().flatten().collect();
 
     if status == Some(402) {
         let source = refusal.source?;
-        if actions.is_empty() && refusal.workspace.is_none() {
+        if actions.is_empty() && (refusal.workspace.is_none() || raw_action) {
             return None;
         }
         return Some(GoNext {
@@ -175,7 +204,7 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
                 actions,
             });
         }
-        if refusal.workspace.is_some() {
+        if refusal.workspace.is_some() && !raw_action {
             return Some(GoNext {
                 kind: GoNextKind::Limit { window, admin_only: true },
                 product_teams,
@@ -191,11 +220,14 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
 
     match refusal.reason? {
         GoReason::Ended => Some(GoNext { kind: GoNextKind::AccessEnded, product_teams, actions }),
-        GoReason::Lapsed => Some(GoNext {
-            kind: GoNextKind::AccessLapsed { pay: primary_is_pay },
-            product_teams,
-            actions,
-        }),
+        GoReason::Lapsed => {
+            let body_kind = match actions.first().map(|a| a.kind) {
+                Some(GoActionKind::Pay) => LapsedBody::Pay,
+                Some(GoActionKind::UpdatePayment) => LapsedBody::UpdatePayment,
+                _ => LapsedBody::None,
+            };
+            Some(GoNext { kind: GoNextKind::AccessLapsed { body_kind }, product_teams, actions })
+        }
         GoReason::Paused => Some(GoNext {
             kind: GoNextKind::AccessPaused { resumes_at: refusal.resumes_at },
             product_teams,
@@ -205,9 +237,29 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
     }
 }
 
+/// Handles live session events for the Go limit tray (`go-limit-tray.tsx:171-192`).
+pub(crate) fn on_event(s: &mut App, ty: &str, session_id: &str, data: &Value, deleted: &[String], selected: bool) -> bool {
+    let mut changed = false;
+    if selected && !session_id.is_empty() {
+        changed |= on_model_changed(s, session_id);
+    }
+    for del in deleted {
+        changed |= dispatch(s, Event::SessionDeleted { session_id: del.clone() });
+    }
+    if ty == "session.step.failed" && matches!(&*s.route, Route::Session { id, .. } if id == session_id) {
+        changed |= on_step_failed(s, session_id, data);
+    } else if ty == "session.step.started" && !session_id.is_empty() {
+        changed |= dispatch(s, Event::StepStarted { session_id: session_id.to_owned() });
+    }
+    changed
+}
+
 /// Handles a live `session.step.failed` event on the active session
 /// (`go-limit-tray.tsx:174-184`).
 pub(crate) fn on_step_failed(s: &mut App, session_id: &str, data: &Value) -> bool {
+    if s.session(session_id).is_some_and(|i| i.parent.is_some()) {
+        return false;
+    }
     let err = &data["error"];
     let ty = err["type"].as_str().unwrap_or("");
     let status = err["status"].as_u64().filter(|n| (100..=599).contains(n)).map(|n| n as u16);
@@ -220,11 +272,15 @@ pub(crate) fn on_step_failed(s: &mut App, session_id: &str, data: &Value) -> boo
     if ty != "provider.go-limit" && next.is_none() {
         return false;
     }
-    let created_ms = data["eventCreated"].as_i64().unwrap_or(*s.now_ms);
-    let retry_after_ms = err["retryAfterMs"]
-        .as_i64()
-        .or_else(|| err["retryAfterMs"].as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x as i64));
-    let reset_at = crate::free_limit::limit_reset_at(created_ms, retry_after_ms);
+    let reset_at = if ty == "provider.go-limit" {
+        let created_ms = data["eventCreated"].as_i64().unwrap_or(*s.now_ms);
+        let retry_after_ms = err["retryAfterMs"]
+            .as_i64()
+            .or_else(|| err["retryAfterMs"].as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x as i64));
+        crate::free_limit::limit_reset_at(created_ms, retry_after_ms)
+    } else {
+        None
+    };
     let legacy = decode_go_limit_legacy(body);
     let name = legacy.as_ref().and_then(|(_, limit_name)| limit_name.clone());
     let link = legacy_go_link(legacy.as_ref().and_then(|(ws, _)| ws.as_deref()));
@@ -239,12 +295,7 @@ pub(crate) fn on_step_failed(s: &mut App, session_id: &str, data: &Value) -> boo
     )
 }
 
-/// Clears the tray once a new step begins on the same session (`go-limit-tray.tsx:188-192`).
-pub(crate) fn on_step_started(s: &mut App, session_id: &str) -> bool {
-    dispatch(s, Event::StepStarted { session_id: session_id.to_owned() })
-}
-
-/// Clears the tray when the active session's model selection changes (`go-limit-tray.tsx:171`).
+/// Clears the tray when `session_id`'s model selection changes (`go-limit-tray.tsx:171`).
 pub(crate) fn on_model_changed(s: &mut App, session_id: &str) -> bool {
     let matches_shown = matches!(
         &s.kernel.slots.untracked(&GO_LIMIT).state,
@@ -253,13 +304,10 @@ pub(crate) fn on_model_changed(s: &mut App, session_id: &str) -> bool {
     if !matches_shown {
         return false;
     }
-    let model_key = current_model_key(s);
+    let Some(model_key) = model_key_for(s, session_id) else {
+        return false;
+    };
     dispatch(s, Event::ModelChanged { session_id: session_id.to_owned(), model_key })
-}
-
-/// Clears the tray if its session is deleted.
-pub(crate) fn on_session_deleted(s: &mut App, session_id: &str) -> bool {
-    dispatch(s, Event::SessionDeleted { session_id: session_id.to_owned() })
 }
 
 /// Whether the Go limit tray is currently shown for `session_id`.
@@ -277,15 +325,28 @@ pub(crate) fn dock_stamp(s: &App) -> Option<(u64, i64, bool)> {
     if !shown_for(s, id) {
         return None;
     }
-    Some((s.kernel.slots.version(&GO_LIMIT), s.now_minute_ms(), free_model_key(s).is_some()))
+    Some((s.kernel.slots.version(&GO_LIMIT), s.now_minute_ms(), has_free_model(s)))
+}
+
+fn is_listed_free_model(s: &App, m: &opencode_kit::model::Model) -> bool {
+    let pk = &s.composer_ext.pickers;
+    let cat = &*pk.catalog;
+    let connected = cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == &m.provider);
+    m.free && !m.is_speed && pk.visible(m) && connected
+}
+
+fn has_free_model(s: &App) -> bool {
+    s.composer_ext.pickers.catalog.models.iter().any(|m| is_listed_free_model(s, m))
 }
 
 fn free_model_key(s: &App) -> Option<String> {
-    let cat = &*s.composer_ext.pickers.catalog;
-    let connected = |provider: &str| {
-        cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == provider)
-    };
-    cat.models.iter().find(|m| m.free && connected(&m.provider)).map(|m| m.key.clone())
+    s.composer_ext
+        .pickers
+        .catalog
+        .models
+        .iter()
+        .find(|m| is_listed_free_model(s, m))
+        .map(|m| m.key.to_string())
 }
 
 fn switch_to_free(s: &mut App, tx: &mut Tx) {
@@ -357,28 +418,21 @@ fn next_title_and_body(next: &GoNext) -> (String, Option<String>) {
             t!("session.goAccess.ended", product = product),
             Some(t!("session.goAccess.unchanged").to_owned()),
         ),
-        GoNextKind::AccessLapsed { pay } => (
-            t!("session.goAccess.lapsed", product = product),
-            Some(
-                if pay {
-                    t!("session.goAccess.lapsedPay")
-                } else {
-                    t!("session.goAccess.lapsedUpdatePayment")
-                }
-                .to_owned(),
-            ),
-        ),
-        GoNextKind::AccessPaused { resumes_at } => {
-            let title = match resumes_at {
-                Some(at) => t!(
-                    "session.goAccess.paused",
-                    product = product,
-                    date = month_day(LocalTime::at(at))
-                ),
-                None => t!("session.goAccess.pausedUndated", product = product),
+        GoNextKind::AccessLapsed { body_kind } => {
+            let body = match body_kind {
+                LapsedBody::Pay => Some(t!("session.goAccess.lapsedPay").to_owned()),
+                LapsedBody::UpdatePayment => Some(t!("session.goAccess.lapsedUpdatePayment").to_owned()),
+                LapsedBody::None => None,
             };
-            (title, Some(t!("session.goAccess.pausedBody").to_owned()))
+            (t!("session.goAccess.lapsed", product = product), body)
         }
+        GoNextKind::AccessPaused { resumes_at } => match resumes_at {
+            Some(at) => (
+                t!("session.goAccess.paused", product = product, date = month_day(LocalTime::at(at))),
+                Some(t!("session.goAccess.pausedBody").to_owned()),
+            ),
+            None => (t!("session.goAccess.pausedUndated", product = product), None),
+        },
     }
 }
 
@@ -410,7 +464,7 @@ pub(crate) fn tray(s: &App, p: &Pal, session_id: &str) -> Option<El> {
         return None;
     }
     let current = &shown.limit;
-    let has_free = free_model_key(s).is_some();
+    let has_free = has_free_model(s);
     let reset = format_reset(current.reset_at, s.now_minute_ms());
 
     let mut action_els: Vec<El> = Vec::new();
@@ -459,7 +513,10 @@ pub(crate) fn tray(s: &App, p: &Pal, session_id: &str) -> Option<El> {
         .child(icon(&ic::CLOSE, 14.0).color(p.icon_muted));
     action_els.push(dismiss);
 
-    let actions = row().key("session-go-limit-actions").center_y().gap(4.0).children(action_els);
+    let mut actions = row().key("session-go-limit-actions").center_y().gap(4.0).children(action_els);
+    if current.next.is_some() {
+        actions = actions.flex_wrap().justify_end();
+    }
 
     let frame = row()
         .key("session-go-limit-tray")
@@ -491,7 +548,7 @@ pub(crate) fn tray(s: &App, p: &Pal, session_id: &str) -> Option<El> {
                 .key("session-go-limit-message")
                 .grow(1.0)
                 .shrink()
-                .min_w(if s.narrow() { 0.0 } else { WRAP_MIN_W.min((dock_w() - 18.0).max(0.0)) })
+                .min_w(WRAP_MIN_W.min((opencode_ui::style::content_w() - 18.0).max(0.0)))
                 .child(text(title.clone()).key("title").font(UI_MED.features("\"tnum\"")).color(p.text).wrap().w_full())
                 .children(detail.as_ref().map(|d| {
                     text(d.clone()).key("body").font(UI.features("\"tnum\"")).color(p.muted).wrap().w_full()
@@ -551,13 +608,24 @@ fn seed_scene(s: &mut App, go_notices: bool, error: Value) {
     let Route::Session { id, .. } = (*s.route).clone() else { return };
     let dir = s.session(&id).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "go_notices", go_notices);
-    let data = json!({
-        "sessionID": id,
-        "assistantMessageID": "msg_go_scene",
-        "eventCreated": *s.now_ms,
-        "error": error,
-    });
-    on_step_failed(s, &id, &data);
+    let now = *s.now_ms;
+    s.apply_event(
+        "session.prompted",
+        &json!({ "sessionID": id, "messageID": "msg_go_scene_user", "text": "Refactor the parser", "eventCreated": now }),
+    );
+    s.apply_event(
+        "session.step.started",
+        &json!({ "sessionID": id, "assistantMessageID": "msg_go_scene", "eventCreated": now + 1 }),
+    );
+    s.apply_event(
+        "session.step.failed",
+        &json!({
+            "sessionID": id,
+            "assistantMessageID": "msg_go_scene",
+            "eventCreated": now + 2,
+            "error": error,
+        }),
+    );
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [

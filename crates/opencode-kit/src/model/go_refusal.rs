@@ -131,6 +131,23 @@ pub fn decode_go_refusal(body: Option<&str>) -> Option<GoRefusal> {
     Some(GoRefusal { workspace, reason, resumes_at, limit_name, product, source, action, secondary })
 }
 
+/// Returns whether raw refusal `metadata` carried an `action` or `secondary` field (even one
+/// whose kind is unknown to this client), so owners are not shown an "owner or admin" notice when
+/// Console actually offered a step.
+pub fn has_raw_go_action(body: Option<&str>) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(match body {
+        Some(b) => b,
+        None => return false,
+    }) else {
+        return false;
+    };
+    let Some(meta) = parsed.get("metadata").and_then(Value::as_object) else {
+        return false;
+    };
+    meta.get("action").is_some_and(|v| !v.is_null())
+        || meta.get("secondary").is_some_and(|v| !v.is_null())
+}
+
 /// Legacy Go usage-limit metadata (`decodeGoLimitBody` in
 /// `packages/app/src/session/composer/go-limit-tray.tsx:16-23`), used when `go_notices` is off.
 pub fn decode_go_limit_legacy(body: Option<&str>) -> Option<(Option<String>, Option<String>)> {
@@ -183,6 +200,9 @@ fn console_action(v: &Value) -> Option<GoAction> {
     Some(GoAction { kind, url })
 }
 
+/// Intentionally stricter than WHATWG `URL.parse` (rejects schemeless `https:host`, `_` in
+/// host labels, interior spaces, and port `0`): all differences err on the safe side while
+/// matching Console's `https://opencode.ai/...` and `https://*.opencode.ai/...` links.
 fn sanitize_console_https_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
@@ -264,16 +284,33 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM|±HHMM)`) into epoch ms.
+/// Parses an ISO-8601 date (`YYYY-MM-DD`) or timestamp
+/// (`YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM|±HHMM)`) into epoch ms.
 pub fn parse_iso_ms(t: &str) -> Option<i64> {
-    if t.len() < 19 || !t.is_ascii() {
+    if !t.is_ascii() {
         return None;
     }
+    let n = |r: std::ops::Range<usize>| {
+        let s = t.get(r)?;
+        s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse::<i64>().ok()).flatten()
+    };
     let b = t.as_bytes();
+    if t.len() == 10 {
+        if b[4] != b'-' || b[7] != b'-' {
+            return None;
+        }
+        let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+        if !(1..=12).contains(&mo) || !(1..=days_in_month(y, mo)).contains(&d) {
+            return None;
+        }
+        return days_from_civil(y, mo, d).checked_mul(86_400_000);
+    }
+    if t.len() < 19 {
+        return None;
+    }
     if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let n = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
     let (y, mo, d, h, mi, sec) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
     if !(1..=12).contains(&mo) || !(1..=days_in_month(y, mo)).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=59).contains(&sec) {
         return None;

@@ -17,8 +17,8 @@ use crate::TimelineHost;
 use crate::palette::Pal;
 use crate::style::{UI, UI_MED, readable};
 
-/// Desktop drops a provider's wait past a week as bogus.
-const MAX_RETRY_AFTER_MS: i64 = 7 * 86_400_000;
+/// Desktop drops a provider's wait past 45 days as bogus (`packages/session-ui/src/timeline-next/errors.ts:34`).
+const MAX_RETRY_AFTER_MS: i64 = 45 * 86_400_000;
 
 /// A spent allowance or budget, which reads as a notice rather than an error.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -242,25 +242,27 @@ fn go_access_meta(a: &Assistant) -> Option<GoAccessMeta> {
         return None;
     }
     let refusal = decode_go_refusal(e.body.as_deref())?;
-    let action = refusal.action?;
+    let action = [refusal.action, refusal.secondary].into_iter().flatten().find_map(|a| {
+        let step_kind = match a.kind {
+            GoActionKind::Renew => GoStepKind::Renew,
+            GoActionKind::Pay => GoStepKind::Pay,
+            GoActionKind::UpdatePayment => GoStepKind::UpdatePayment,
+            GoActionKind::Resume => GoStepKind::Resume,
+            GoActionKind::ExtraUsage | GoActionKind::Upgrade | GoActionKind::AddBalance => return None,
+        };
+        Some((step_kind, a.url))
+    })?;
     let kind = match refusal.reason? {
         GoReason::Ended => GoAccessKind::Ended,
         GoReason::Lapsed => GoAccessKind::Lapsed,
         GoReason::Paused => GoAccessKind::Paused,
         GoReason::None | GoReason::Upcoming => return None,
     };
-    let step_kind = match action.kind {
-        GoActionKind::Renew => Some(GoStepKind::Renew),
-        GoActionKind::Pay => Some(GoStepKind::Pay),
-        GoActionKind::UpdatePayment => Some(GoStepKind::UpdatePayment),
-        GoActionKind::Resume => Some(GoStepKind::Resume),
-        GoActionKind::ExtraUsage | GoActionKind::Upgrade | GoActionKind::AddBalance => None,
-    };
     Some(GoAccessMeta {
         kind,
         reset_at: (kind == GoAccessKind::Paused).then_some(refusal.resumes_at).flatten(),
         go_teams: refusal.product.as_deref() == Some("go-teams"),
-        action: step_kind.map(|k| (k, action.url)),
+        action: Some(action),
     })
 }
 
@@ -349,9 +351,8 @@ fn status_line<S: TimelineHost>(p: &Pal, words: String, action: Option<InlineAct
 
 /// The turn's error row: a limit or Go access notice, or the warning mark and the error.
 pub fn error<S: TimelineHost>(s: &S, p: &Pal, session: &str, a: &Assistant) -> El {
-    let go_notices = s.go_notices(session);
     if let Some((kind, at)) = limit(a) {
-        if kind == Limit::Go && go_notices {
+        if kind == Limit::Go && s.go_notices(session) {
             let meta = go_limit_meta(a.failure().and_then(|f| f.body.as_deref()));
             let words = match meta.window {
                 Some(window) => {
@@ -392,7 +393,8 @@ pub fn error<S: TimelineHost>(s: &S, p: &Pal, session: &str, a: &Assistant) -> E
             .map(|label| InlineAction::SwitchModel(label.to_owned()));
         return status_line::<S>(p, words, action);
     }
-    if go_notices
+    if a.failure().is_some_and(|f| f.kind == "provider.go-access")
+        && s.go_notices(session)
         && let Some(meta) = go_access_meta(a)
     {
         let words = go_access_line(&meta);
