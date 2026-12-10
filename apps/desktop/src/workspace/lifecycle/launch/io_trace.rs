@@ -93,7 +93,7 @@ impl BusyGuard {
 
     #[inline]
     fn try_enter() -> Option<Self> {
-        BUSY.with(|b| (!b.replace(true)).then_some(Self { prev: false }))
+        BUSY.with(|b| (!b.replace(true)).then(|| Self { prev: false }))
     }
 }
 
