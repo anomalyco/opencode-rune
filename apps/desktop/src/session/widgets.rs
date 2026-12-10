@@ -167,7 +167,7 @@ impl WidgetsHost for App {
             let e = self.widgets().entry(id)?;
             let template = e.widget_template.split_once('@').map_or(e.widget_template.as_str(), |(name, _)| name);
             let own = (e.label != template).then(|| e.label.clone());
-            own.or_else(|| self.session(session).map(|i| i.title.clone()).filter(|t| !t.is_empty()))
+            own.or_else(|| self.session(session).map(|i| i.title.to_string()).filter(|t| !t.is_empty()))
         });
         crate::session::standalone::bundle::drag_item(&w.url(self.server_base()), &title.unwrap_or_else(|| "Widget".to_owned()))
     }
