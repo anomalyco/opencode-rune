@@ -21,6 +21,8 @@ use crate::passkeys::{
     CdpIdAlloc, ExecutionContextMap, is_context_event, js_quote, parse_binding_call, random_token,
 };
 
+/// Internal CDP message IDs for event answers (`1_600_000_000..1_625_000_000`, swallowed by
+/// `cdp_ledger`'s internal reply check).
 const NOTIFICATION_GATE_ID_BASE: i32 = 1_600_000_000;
 const MAX_TRACKED: usize = 64;
 const MAX_TITLE: usize = 256;
@@ -141,6 +143,7 @@ impl TabNotificationGate {
         self.cdp.attach_pair(&self.binding, notification_gate_script(&self.binding, &self.answer), session_id)
     }
 
+    /// `Runtime.addBinding` re-sent after any `Runtime.disable` (V8 drops `globalBindings`).
     pub fn binding_msg(&self, session_id: Option<&str>) -> String {
         self.cdp.add_binding(&self.binding, session_id)
     }

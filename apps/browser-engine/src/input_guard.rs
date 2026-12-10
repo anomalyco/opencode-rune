@@ -441,9 +441,12 @@ fn advance_probe(
                 let parsed = ok.then(|| Some((val.get("backendNodeId")?.as_i64()?, val.get("frameId")?.as_str()?.to_owned()))).flatten();
                 hit2 = Some(parsed.ok_or(()));
             }
-            let (Some(m2), Some(h2)) = (metrics2, hit2) else {
-                msg_ids.retain(|&id| id != msg_id);
-                return Ok(Err(ProbeStep::Verify2 { vp1, frame, metrics2_id, hit2_id, metrics2, hit2 }));
+            let (m2, h2) = match (metrics2, hit2) {
+                (Some(m2), Some(h2)) => (m2, h2),
+                (metrics2, hit2) => {
+                    msg_ids.retain(|&id| id != msg_id);
+                    return Ok(Err(ProbeStep::Verify2 { vp1, frame, metrics2_id, hit2_id, metrics2, hit2 }));
+                }
             };
             if env.prompts.is_covered() {
                 return Err(COVERED);

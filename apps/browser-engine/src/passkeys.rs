@@ -26,8 +26,9 @@ use sha2::{Digest, Sha256};
 use crate::output::Output;
 use crate::wire::{EngineMsg, TabSnapshot};
 
-/// Internal CDP message ID range owned by `TabPasskeyGate` (above app IDs, below
-/// `frame_authority::INTERNAL_ID_BASE = 1_600_000_000`).
+/// Internal CDP message ID range owned by `TabPasskeyGate` (`1_500_000_000..1_550_000_000`,
+/// disjoint below `TabMediaGate` `1_550M..1_575M`, `TabClipboardGate` `1_575M..1_590M`,
+/// `SW_WAKE_ID_BASE = 1_590M`, and `frame_authority::INTERNAL_ID_BASE = 1_600M`).
 pub const PASSKEY_ID_BASE: i32 = 1_500_000_000;
 
 /// Exact user- and agent-facing refusal message (`webauthn-gate.ts:17-18`).
@@ -120,6 +121,8 @@ impl CdpIdAlloc {
         self.send_id(method, params, sid).1
     }
 
+    /// `Runtime.addBinding` — also re-sent after any `Runtime.disable`, because V8's
+    /// `V8RuntimeAgentImpl::disable` clears `globalBindings` on that session (#438).
     pub(crate) fn add_binding(&self, name: &str, sid: Option<&str>) -> String {
         self.send("Runtime.addBinding", json!({ "name": name }), sid)
     }

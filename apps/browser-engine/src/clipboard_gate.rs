@@ -36,7 +36,9 @@ use crate::passkeys::{
     CdpIdAlloc, ContextDelta, ExecutionContextMap, is_context_event, js_quote, parse_binding_call, random_token,
 };
 
-/// Internal CDP message ID range owned by `TabClipboardGate` (`1_575_000_000..1_590_000_000`).
+/// Internal CDP message ID range owned by `TabClipboardGate` (`1_575_000_000..1_590_000_000`,
+/// strictly disjoint from `TabPasskeyGate` `1_500M..1_550M`, `TabMediaGate` `1_550M..1_575M`,
+/// and `SW_WAKE_ID_BASE = 1_590M` so reply routing in `cdp_ledger` never collides).
 pub const CLIPBOARD_GATE_ID_BASE: i32 = 1_575_000_000;
 
 const MAX_WRITE_TEXT_JSON_UNITS: usize = crate::menu_extras::MAX_COPIED_TEXT_BYTES + 65_536;
@@ -494,6 +496,7 @@ impl TabClipboardGate {
         ]
     }
 
+    /// `Runtime.addBinding` re-sent after any `Runtime.disable` (V8 drops `globalBindings`).
     pub fn binding_msg(&self, session_id: Option<&str>) -> Option<String> {
         (!self.pass_through_popup).then(|| self.cdp.add_binding(&self.binding, session_id))
     }

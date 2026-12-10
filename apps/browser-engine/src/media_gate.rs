@@ -23,6 +23,8 @@ use crate::passkeys::{
 };
 use crate::wire::PermissionKind;
 
+/// Internal CDP message IDs (`1_550_000_000..1_575_000_000`, disjoint between `TabPasskeyGate`
+/// and `TabClipboardGate`, swallowed by the passkey-range reply check in `cdp_ledger`).
 const MEDIA_GATE_ID_BASE: i32 = 1_550_000_000;
 
 pub fn media_gate_script(binding: &str, answer: &str) -> String {
@@ -320,6 +322,7 @@ impl TabMediaGate {
         self.cdp.attach_pair(&self.binding, media_gate_script(&self.binding, &self.answer), session_id)
     }
 
+    /// `Runtime.addBinding` re-sent after any `Runtime.disable` (V8 drops `globalBindings`, #438).
     pub fn binding_msg(&self, session_id: Option<&str>) -> String {
         self.cdp.add_binding(&self.binding, session_id)
     }
@@ -335,7 +338,7 @@ impl TabMediaGate {
             return st.track_audible(false, |st| match st.contexts.on_event(method, params, sid) {
                 Some(ContextDelta::Detached(d)) => st.playback_contexts.retain(|(s, _)| s != d),
                 Some(ContextDelta::Destroyed(id)) => { st.playback_contexts.remove(&(sid.to_owned(), id)); }
-                Some(ContextDelta::Cleared) => st.playback_contexts.retain(|(s, _), _| s != sid),
+                Some(ContextDelta::Cleared) => st.playback_contexts.retain(|(s, _)| s != sid),
                 _ => {}
             });
         }
