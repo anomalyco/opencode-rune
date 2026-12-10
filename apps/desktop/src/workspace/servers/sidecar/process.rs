@@ -149,17 +149,16 @@ mod win {
     /// Serializes Win32 console attach/detach so concurrent stop/evict threads cannot race on
     /// process-wide console ownership or `IGNORING_CTRL_BREAK`.
     static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
-    static GUARD_REGISTERED: AtomicBool = AtomicBool::new(false);
     static IGNORING_CTRL_BREAK: AtomicBool = AtomicBool::new(false);
 
     /// Upper bound on process count for a private hidden sidecar console (e.g., `opencode-cli.exe`
     /// or `cmd.exe /c opencode.cmd` plus our attached process) before falling back to group `0`.
     const MAX_PRIVATE_CONSOLE_PROCS: usize = 4;
     /// Short drain after the rare hidden-console group-0 fallback so any asynchronously queued
-    /// `CtrlRoutine` thread in our own process runs while `IGNORING_CTRL_BREAK` is still armed.
+    /// `CtrlRoutine` thread in our own process runs while `ctrl_break_ignore` is still registered.
     const GROUP_ZERO_GUARD_DRAIN: Duration = Duration::from_millis(50);
 
-    unsafe extern "system" fn ctrl_break_guard(ctrl_type: u32) -> BOOL {
+    unsafe extern "system" fn ctrl_break_ignore(ctrl_type: u32) -> BOOL {
         if ctrl_type == CTRL_BREAK_EVENT && IGNORING_CTRL_BREAK.load(Ordering::Acquire) {
             1
         } else {
@@ -167,21 +166,23 @@ mod win {
         }
     }
 
+    /// Scoped Win32 console control handler guard installed after attaching to a console (under
+    /// `CONSOLE_LOCK`) and removed before `FreeConsole`.
+    ///
+    /// Win32 `FreeConsole()`/`AttachConsole()` resets the process's console control handler table,
+    /// so `ctrl_break_ignore` must be installed fresh on every call and removed cleanly on drop.
     struct CtrlBreakGuard {
+        registered: bool,
         drain_on_drop: bool,
     }
 
     impl CtrlBreakGuard {
         fn arm() -> Self {
-            if !GUARD_REGISTERED.load(Ordering::Acquire) {
-                // SAFETY: `ctrl_break_guard` has static lifetime and matches `PHANDLER_ROUTINE`.
-                let ok = unsafe { SetConsoleCtrlHandler(Some(ctrl_break_guard), 1) };
-                if ok != 0 {
-                    GUARD_REGISTERED.store(true, Ordering::Release);
-                }
-            }
             IGNORING_CTRL_BREAK.store(true, Ordering::Release);
-            Self { drain_on_drop: false }
+            // SAFETY: `ctrl_break_ignore` has static lifetime and matches `PHANDLER_ROUTINE`;
+            // installed under `CONSOLE_LOCK` after the target console is attached.
+            let registered = unsafe { SetConsoleCtrlHandler(Some(ctrl_break_ignore), 1) } != 0;
+            Self { registered, drain_on_drop: false }
         }
     }
 
@@ -189,6 +190,10 @@ mod win {
         fn drop(&mut self) {
             if self.drain_on_drop {
                 std::thread::sleep(GROUP_ZERO_GUARD_DRAIN);
+            }
+            if self.registered {
+                // SAFETY: removes the handler installed by `arm` before `FreeConsole` detaches.
+                let _ = unsafe { SetConsoleCtrlHandler(Some(ctrl_break_ignore), 0) };
             }
             IGNORING_CTRL_BREAK.store(false, Ordering::Release);
         }
@@ -233,10 +238,11 @@ mod win {
         if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) } != 0 {
             return true;
         }
-        if allow_group_zero && GUARD_REGISTERED.load(Ordering::Acquire) && attached_console_is_private_hidden() {
+        if allow_group_zero && guard.registered && attached_console_is_private_hidden() {
             guard.drain_on_drop = true;
-            // SAFETY: attached exclusively to a small hidden console; `CtrlBreakGuard` stays armed
-            // across `FreeConsole` + `GROUP_ZERO_GUARD_DRAIN` so our own process ignores the event.
+            // SAFETY: attached exclusively to a small hidden console with `ctrl_break_ignore`
+            // registered for this attachment; `CtrlBreakGuard` drains `GROUP_ZERO_GUARD_DRAIN`
+            // before removing the handler and calling `FreeConsole`.
             return unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) } != 0;
         }
         false
@@ -270,10 +276,12 @@ mod win {
         // SAFETY: attaches to the sidecar's private `CREATE_NO_WINDOW` console.
         let attached = unsafe { AttachConsole(pid) } != 0;
         let signaled = if attached {
-            let mut guard = CtrlBreakGuard::arm();
-            let sent = send_ctrl_break_in_current_console(pid, true, &mut guard);
-            // Detach before `guard` drops (and drains if group 0 was used).
-            // SAFETY: detaches only from the sidecar console we just attached to.
+            let sent = {
+                let mut guard = CtrlBreakGuard::arm();
+                send_ctrl_break_in_current_console(pid, true, &mut guard)
+            };
+            // SAFETY: detaches only from the sidecar console we just attached to, after
+            // `CtrlBreakGuard` drained (if group 0 was used) and removed its control handler.
             let _ = unsafe { FreeConsole() };
             sent
         } else {
