@@ -33,7 +33,7 @@ fn stray_icon(repo: &Path) {
 fn project(id: &str, dir: &str, icon: Option<&str>) -> Value {
     let mut p = json!({ "id": id, "canonical": dir, "vcs": "git", "time": { "created": 1, "updated": 1 }, "sandboxes": [] });
     if let Some(svg) = icon {
-        p["icon"] = json!({ "url": ["data:image/svg+xml;base64,", svg].concat() });
+        p["icon"] = json!({ "url": (["data:image/svg+xml;base64,", svg].concat()) });
     }
     p
 }
