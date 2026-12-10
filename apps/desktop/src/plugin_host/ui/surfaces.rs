@@ -481,14 +481,53 @@ pub fn has_live_settings_section(app: &App, plugin_id: &str, page: &str) -> bool
 
 /// The settings pages plugins add on host page `page` (`general`, `servers`), as sections of
 /// that page (`PluginSettingsSections`). A section draws its own title and list
-/// (`ui.settingsList`), as Desktop's do.
+/// (`ui.settingsList`), as Desktop's do. Each contributed section sits in its own `region_with`
+/// keyed strictly on that plugin's surface version and recorded deps so one plugin's update
+/// rebuilds only its own card.
 pub fn settings_pages(app: &App, p: &Pal, page: &str) -> Vec<El> {
     let found = page_specs(app, Some(page));
     let indices: Vec<(usize, ())> = found.iter().map(|(i, ..)| (*i, ())).collect();
     want_asleep(app, &indices, true);
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let reduced_motion = *app.appearance_state.reduced_motion;
+    let layout = (crate::settings::rows_wrap(), crate::settings::compact());
+    let pal_key = (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp());
+    let locale = opencode_i18n::locale().id();
+    let target = crate::settings::search::revealed_target(app);
     found
         .into_iter()
-        .filter_map(|(i, key, spec, f)| Some(col().key(concat2("plugin-page-", key)).w_full().child(page_body(app, p, i, &spec, f.as_ref()?))))
+        .filter_map(|(i, key, spec, f)| {
+            let f = f?;
+            let plugin = &plugins.list[i];
+            let half = &plugin.half;
+            let (dep_stamp, failed, tooltip_ver) = with_join2("page:", &spec.id, |surf| {
+                let reads = half.reads.borrow();
+                let dep = reads.get(surf).map_or_else(
+                    || stamp_surface_deps(app, plugins, &[]),
+                    |deps| stamp_surface_deps(app, plugins, deps),
+                );
+                let failed = half.failed.borrow().contains(surf);
+                let tip = super::tooltip::slot_version_any(app, &[surf]);
+                (dep, failed, tip)
+            });
+            let region_key = concat2("plugin-page-", key);
+            let inputs = (
+                half.surface_version(plugin.adopted_script()),
+                f.vm_id(),
+                epoch(),
+                failed,
+                dep_stamp,
+                tooltip_ver,
+                pal_key,
+                reduced_motion,
+                locale,
+                layout,
+                target,
+            );
+            Some(rune::region_with(region_key.clone(), inputs, || {
+                col().key(region_key).w_full().child(page_body(app, p, i, &spec, &f))
+            }))
+        })
         .collect()
 }
 
