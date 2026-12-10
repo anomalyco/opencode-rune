@@ -201,22 +201,42 @@ fn start_later(app: &mut App) {
             dormant::wake_settings(app);
         }
         if let Some(sid) = app.active_session_id().map(str::to_owned) {
-            let root = app.panel_root(&sid).to_owned();
-            let tab_plugins: Vec<String> = app
-                .kernel
-                .slots
-                .get(&crate::panels::SIDE)
-                .sessions
-                .get(&root)
-                .map(|st| {
-                    st.tab_state
-                        .tabs
-                        .all
-                        .iter()
-                        .filter_map(|k| crate::panels::tabs::split_panel_key(k).map(|(p, _)| p.to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            // Wake only plugins owning tabs in currently visible side/split or bottom panes (plus
+            // matching file viewers for visible `file://` tabs); closed panes stay dormant until
+            // opened (`wake_for_pane` / `wake_shown_pane_plugins`).
+            let mut tab_plugins: Vec<String> = Vec::new();
+            let mut file_instances: Vec<String> = Vec::new();
+            for (owner, inst) in first_screen::shown_panel_tabs(app, &sid) {
+                if !tab_plugins.iter().any(|p| p == owner) {
+                    tab_plugins.push(owner.to_owned());
+                }
+                if owner == "file" {
+                    file_instances.push(inst.to_owned());
+                }
+            }
+            if !file_instances.is_empty() {
+                let refs: Vec<&str> = file_instances.iter().map(String::as_str).collect();
+                let host = rune::Tracked::untracked(&app.plugins);
+                for (id, a) in &host.dormant.asleep {
+                    if first_screen::needs_file_viewer(&a.record, &refs) && !tab_plugins.contains(id) {
+                        tab_plugins.push(id.clone());
+                    }
+                }
+                if refs.iter().any(|inst| inst.starts_with("//") && inst.len() > 2) {
+                    for f in host.boot.later() {
+                        let id = &f.manifest.id;
+                        if !sources::contributions(id).contains(&"FileViewer") || tab_plugins.contains(id) {
+                            continue;
+                        }
+                        let matches = sources::files_hash(id, &f.origin, f.tier)
+                            .and_then(|h| host.dormant.kept(id, &h))
+                            .is_none_or(|rec| first_screen::needs_file_viewer(rec, &refs));
+                        if matches {
+                            tab_plugins.push(id.clone());
+                        }
+                    }
+                }
+            }
             for id in tab_plugins {
                 adopt_later_id(app, &id);
                 dormant::wake(app, &id, dormant::Why::Use);
