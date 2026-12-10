@@ -102,6 +102,8 @@ module.exports = plugin.defineWindow((ctx) => {
                     attachTimer = null;
                     dispatch({ type: "attach.due", token });
                 });
+            } else if (effect.type === "cancel-attach") {
+                cancelAttachTimer();
             } else if (effect.type === "schedule-retry") {
                 const attempt = effect.attempt;
                 task.delay(effect.delay, () => {
@@ -172,6 +174,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 return;
             }
             dispatch({ type: "attach", key: session.id, directory: session.directory });
+        } else if (state.target != null || state.pace.kind !== "idle") {
+            dispatch({ type: "detach" });
         }
     }
     Sessions.RoutedChanged.Connect(attach);

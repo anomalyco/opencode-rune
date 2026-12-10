@@ -163,13 +163,17 @@ impl GoalDormancy {
 }
 
 /// Monotonic invalidation epoch for `GoalDormancy`, bumped on SSE `rpc.opencode.goal.changed`,
-/// reconnect invalidations, non-null goal responses, and plugin resets so stale in-flight
-/// `opencode.goal/get` RPC replies cannot record a stale `NoteEmpty`.
+/// reconnect invalidations, server switches, non-null goal responses, and plugin resets so stale
+/// in-flight `opencode.goal/get` RPC replies cannot overwrite newer state.
 pub(crate) fn goal_epoch(app: &App) -> u64 {
     rune::Tracked::untracked(&app.plugins).dormant.active.goal_epoch.get()
 }
 
-fn bump_goal_epoch(plugins: &crate::plugin_host::PluginHost) {
+pub(crate) fn bump_goal_epoch(app: &App) {
+    bump_goal_epoch_host(rune::Tracked::untracked(&app.plugins));
+}
+
+fn bump_goal_epoch_host(plugins: &crate::plugin_host::PluginHost) {
     let cell = &plugins.dormant.active.goal_epoch;
     cell.set(cell.get().wrapping_add(1));
 }
@@ -208,8 +212,11 @@ pub(crate) fn note_goal_settled(
     is_empty: bool,
 ) {
     let plugins = rune::Tracked::untracked(&app.plugins);
+    if plugins.dormant.active.goal_epoch.get() != epoch {
+        return;
+    }
     if !is_empty {
-        bump_goal_epoch(plugins);
+        bump_goal_epoch_host(plugins);
         let _ = plugins
             .dormant
             .active
@@ -222,7 +229,7 @@ pub(crate) fn note_goal_settled(
         return;
     }
     let active_srv = services::session::server_id(crate::servers::runtime::active(app));
-    if active_srv != server_id || plugins.dormant.active.goal_epoch.get() != epoch {
+    if active_srv != server_id {
         return;
     }
     let _ = plugins
@@ -233,8 +240,39 @@ pub(crate) fn note_goal_settled(
         .step(GoalEvent::NoteEmpty { server_id, session_id, now: *app.clock });
 }
 
-/// Wakes dormant or deferred plugins owning stored tabs (and matching file viewers) in
-/// `session`'s side/split (`bottom == false`) or bottom (`bottom == true`) pane before it opens.
+fn collect_file_viewers(app: &App, file_instances: &[&str], plugins: &mut Vec<String>) {
+    if file_instances.is_empty() {
+        return;
+    }
+    if !plugins.iter().any(|p| p == "review") {
+        plugins.push("review".to_owned());
+    }
+    let host = rune::Tracked::untracked(&app.plugins);
+    for (id, a) in &host.dormant.asleep {
+        if super::first_screen::needs_file_viewer(&a.record, file_instances) && !plugins.contains(id) {
+            plugins.push(id.clone());
+        }
+    }
+    let has_file_path = file_instances.iter().any(|inst| inst.starts_with("//") && inst.len() > 2);
+    if has_file_path {
+        for f in host.boot.later() {
+            let id = &f.manifest.id;
+            if !super::sources::contributions(id).contains(&"FileViewer") || plugins.contains(id) {
+                continue;
+            }
+            let matches = super::sources::files_hash(id, &f.origin, f.tier)
+                .and_then(|h| host.dormant.kept(id, &h))
+                .is_none_or(|rec| super::first_screen::needs_file_viewer(rec, file_instances));
+            if matches {
+                plugins.push(id.clone());
+            }
+        }
+    }
+}
+
+/// Wakes dormant or deferred plugins owning stored tabs (plus `review` and matching file viewers
+/// when a `file` tab is present) in `session`'s side/split (`bottom == false`) or bottom
+/// (`bottom == true`) pane before it opens.
 pub(crate) fn wake_for_pane(app: &mut App, session: &str, bottom: bool) {
     let side_state = app.kernel.slots.untracked(&crate::panels::SIDE);
     let Some(side) = side_state.sessions.get(app.panel_root(session)) else {
@@ -260,22 +298,119 @@ pub(crate) fn wake_for_pane(app: &mut App, session: &str, bottom: bool) {
     }
     if !file_instances.is_empty() {
         let refs: Vec<&str> = file_instances.iter().map(String::as_str).collect();
-        let viewers: Vec<String> = rune::Tracked::untracked(&app.plugins)
-            .dormant
-            .asleep
-            .iter()
-            .filter(|(_, a)| super::first_screen::needs_file_viewer(&a.record, &refs))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for v in viewers {
-            if !plugins.contains(&v) {
-                plugins.push(v);
-            }
-        }
+        collect_file_viewers(app, &refs, &mut plugins);
     }
     for id in plugins {
         let _ = super::boot::ensure_plugin_running(app, &id);
     }
+}
+
+/// Fast untracked check for whether any dormant plugin owns a currently visible side/split/bottom
+/// pane tab on the active session (catch-all safety net for pane opens outside `features/panels`,
+/// such as `shared_side_panel` toggles, `restore_rest`, or browser openers).
+pub(super) fn has_shown_dormant_pane(app: &App) -> bool {
+    let asleep = &rune::Tracked::untracked(&app.plugins).dormant.asleep;
+    if asleep.is_empty() || app.narrow() {
+        return false;
+    }
+    let crate::Route::Session { id: session, .. } = rune::Tracked::untracked(&app.route) else {
+        return false;
+    };
+    let side_state = app.kernel.slots.untracked(&crate::panels::SIDE);
+    let Some(side) = side_state.sessions.get(app.panel_root(session)) else {
+        return false;
+    };
+    let side_open = if rune::Tracked::untracked(&app.settings).shared_side_panel {
+        side_state.shared_open.unwrap_or(false)
+    } else {
+        side.visibility.open()
+    };
+    if !side_open && !side.bottom_open {
+        return false;
+    }
+    let tabs = &side.tab_state.tabs;
+    let mut file_instances: Vec<&str> = Vec::new();
+    for k in &tabs.all {
+        let visible = match tabs.panes.get(k).copied().unwrap_or(crate::panels::SessionPane::Side) {
+            crate::panels::SessionPane::Bottom => side.bottom_open,
+            _ => side_open,
+        };
+        if !visible {
+            continue;
+        }
+        if let Some((owner, inst)) = crate::panels::tabs::split_panel_key(k) {
+            if asleep.contains_key(owner) {
+                return true;
+            }
+            if owner == "file" {
+                if asleep.contains_key("review") {
+                    return true;
+                }
+                file_instances.push(inst);
+            }
+        }
+    }
+    !file_instances.is_empty()
+        && asleep.values().any(|a| super::first_screen::needs_file_viewer(&a.record, &file_instances))
+}
+
+/// Wakes any dormant plugin owning a currently visible side/split/bottom pane tab on the active
+/// session (including `review` and matching `file_viewers` when a `file` tab is visible).
+pub(super) fn wake_shown_pane_plugins(app: &mut App) -> bool {
+    if !has_shown_dormant_pane(app) {
+        return false;
+    }
+    let crate::Route::Session { id: session, .. } = rune::Tracked::untracked(&app.route) else {
+        return false;
+    };
+    let session = session.clone();
+    let shown = super::first_screen::shown_panel_tabs(app, &session);
+    let asleep = &rune::Tracked::untracked(&app.plugins).dormant.asleep;
+    let mut ids: Vec<String> = Vec::new();
+    let mut file_instances: Vec<&str> = Vec::new();
+    for (owner, inst) in shown {
+        if asleep.contains_key(owner) && !ids.iter().any(|p| p == owner) {
+            ids.push(owner.to_owned());
+        }
+        if owner == "file" {
+            if asleep.contains_key("review") && !ids.iter().any(|p| p == "review") {
+                ids.push("review".to_owned());
+            }
+            file_instances.push(inst);
+        }
+    }
+    if !file_instances.is_empty() {
+        for (id, a) in asleep {
+            if super::first_screen::needs_file_viewer(&a.record, &file_instances) && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    let mut woke = false;
+    for id in ids {
+        woke |= super::dormant::wake(app, &id, super::dormant::Why::Use);
+    }
+    woke
+}
+
+/// Whether a panel launcher surface (`+` menu, empty side pane, or an open New tab view) is
+/// currently visible for `session`. Prevents `panels::asleep_launchers` from waking dormant
+/// plugins when `resolve_side_region` runs while side/bottom panes are closed.
+pub(crate) fn launchers_visible(app: &App, session: &str) -> bool {
+    if app.narrow() {
+        return false;
+    }
+    let side_state = app.kernel.slots.untracked(&crate::panels::SIDE);
+    if matches!(side_state.menu, crate::panels::SideMenu::Add { .. }) {
+        return true;
+    }
+    let root = app.panel_root(session);
+    let bottom_adding = side_state.sessions.get(root).is_some_and(|st| st.bottom_open)
+        && side_state
+            .adding
+            .iter()
+            .any(|n| n.session_id == root && n.pane == crate::panels::SessionPane::Bottom);
+    bottom_adding || super::dormant::shows_launchers(app, session)
 }
 
 /// Records the active session as confirmed no-goal when `goal` sleeps after sitting idle on a
@@ -302,7 +437,7 @@ pub(super) fn note_goal_slept(app: &App) {
 pub(crate) fn invalidate_goal_server(app: &App, server: &opencode_kit::servers::ServerKey) {
     let srv = services::session::server_id(server);
     let plugins = rune::Tracked::untracked(&app.plugins);
-    bump_goal_epoch(plugins);
+    bump_goal_epoch_host(plugins);
     if let Some(asleep) = plugins.dormant.asleep.get("goal") {
         asleep
             .events
@@ -452,7 +587,7 @@ pub(crate) fn on_server_event(app: &App, srv: &str, ty: &str, data: &serde_json:
             let is_null_goal = matches!(payload.get("goal"), Some(serde_json::Value::Null));
             let plugins = rune::Tracked::untracked(&app.plugins);
             let goal_asleep = plugins.dormant.asleep.contains_key("goal");
-            bump_goal_epoch(plugins);
+            bump_goal_epoch_host(plugins);
             let mut empty = plugins.dormant.active.goal_empty.borrow_mut();
             match (sid, is_null_goal) {
                 (Some(s), true) if app.live() && !crate::reconnect::down(app) => {

@@ -271,7 +271,7 @@ fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
     drop(system);
     store.roots.shrink_to_fit();
     eprintln!(
-        "net-trust: read {count} roots from the system store in {} us ({} unique roots)",
+        "net-trust: read {count} roots from the system store in {} us ({} total unique roots)",
         started.elapsed().as_micros(),
         store.roots.len(),
     );

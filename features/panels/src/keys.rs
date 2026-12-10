@@ -246,7 +246,8 @@ pub fn panels_key(host: &mut dyn PanelsHost, ev: &KeyEvent, tx: &mut Tx) -> bool
 
     // 3. ⌘J toggles `SessionPane::Bottom` when bottom tabs exist.
     if Bind::BottomToggle.matches_tx(ev, tx) {
-        if !bottom_open(host)
+        if !host.narrow()
+            && !bottom_open(host)
             && crate::dock::bottom_has_candidate(host)
             && let Some(sid) = host.panel_session_id().map(str::to_owned)
         {

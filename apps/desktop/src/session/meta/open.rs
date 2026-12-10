@@ -320,12 +320,10 @@ impl App {
     }
 
     fn open_with_mode(&mut self, id: &str, commit: OpenCommit, mode: OpenMode, tx: &mut Tx) {
-        // What the session's screen draws from plugins is there in its first frame.
-        let defer_goal = mode == OpenMode::RapidRepeat
-            && matches!(*self.source, Source::Live { requests: Some(_), .. })
-            && !self.queue.starts.has(id);
+        // What the session's screen draws from plugins is there in its first frame
+        // (dormant `goal` wakes after `*self.route` commits `id`, or on `RapidRepeat` settle).
         if *self.route != Route::here(id.to_owned()) {
-            crate::plugin_host::dormant::wake_for_route(self, id, defer_goal);
+            crate::plugin_host::dormant::wake_for_route(self, id);
         }
         crate::telemetry::committed(id, false);
         self.close_picker(false);
@@ -425,6 +423,9 @@ impl App {
             }
             (Source::Live { .. }, _) => {
                 cancel_pending_side_effects(self, tx);
+                if mode == OpenMode::Immediate && crate::plugin_host::dormant::goal_needs_wake(self, id) {
+                    crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
+                }
             }
             (Source::Fixture, _) => {
                 cancel_pending_side_effects(self, tx);
@@ -441,10 +442,10 @@ impl App {
             // A session still starting has nothing to read yet (`new_session.rs`).
             Source::Live { .. } if self.queue.starts.has(id) => {}
             Source::Live { requests: Some(r), .. } => {
+                r.send(Request::Inbox(id.to_owned())).ok();
                 if crate::plugin_host::dormant::goal_needs_wake(self, id) {
                     crate::plugin_host::dormant::wake(self, "goal", crate::plugin_host::dormant::Why::Use);
                 }
-                r.send(Request::Inbox(id.to_owned())).ok();
                 self.list_children(id);
                 self.read_open_requests(id);
                 if let Some(dir) = self.session(id).map(|i| i.directory.clone()) {

@@ -134,6 +134,13 @@ machine.step = function (state, event) {
             ];
         }
         return [];
+    } else if (event.type === "detach") {
+        detach(state);
+        if (state.pace.kind !== "idle") {
+            state.pace = { kind: "idle" };
+            return [{ type: "cancel-attach" }];
+        }
+        return [];
     } else if (event.type === "changed") {
         // A change is newer than any snapshot in flight. Another session's change updates only a
         // goal this window showed.

@@ -541,7 +541,7 @@ pub fn submit_surface(base: El, p: &Pal, live: bool) -> El {
     let b = elevation
         .into_iter()
         .fold(base.fill(dim(p.q.submit)), El::box_shadow)
-        .gradient(white.alpha(if p.dark { 0.6 * a * a } else { 0.2 * a }), white.alpha(0.0))
+        .gradient(white.alpha((if p.dark { 0.6 } else { 0.2 }) * a), white.alpha(0.0))
         .motion(Spring::NONE)
         .motion_intent(MotionIntent::CUT);
     if !live {
@@ -663,6 +663,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
         Some(h) => box_el.h(h),
         None => box_el,
     };
+    let fade = !s.composer_edit().text.is_empty() || s.composer_edit().is_composing() || held.is_some();
     match face {
         Some(face) => box_el.children(face),
         None => box_el
@@ -698,7 +699,6 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                         {
                             // Skip idle GPU clip-fade layers on an empty single-line prompt where
                             // no text sits inside the top 16 pt or bottom 8 pt padding.
-                            let fade = !s.composer_edit().text.is_empty() || s.composer_edit().is_composing() || held.is_some();
                             let vp = col().w_full().shrink().scroll_fade(rune::ScrollFade::feather(16.0).end_only()).scroll_margin(16.0);
                             let vp = if fade { vp.clip_fade_linear(0.0, 16.0, 0.0, 0.0) } else { vp };
                             if held.is_some() { vp.grow(1.0) } else { vp.max_h(COMPOSER_MAX_H) }
@@ -726,7 +726,6 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                     });
                                     // Feathers the bottom 8 pt padding while the prompt holds text
                                     // or springs open to new lines (skipped when idle and empty).
-                                    let fade = !s.composer_edit().text.is_empty() || s.composer_edit().is_composing() || held.is_some();
                                     let clip = col().key("prompt-clip").w_full();
                                     let clip = if fade { clip.clip_fade_linear(0.0, 0.0, 0.0, 8.0) } else { clip };
                                     col().key("editor-pad").w_full().pr(SCROLLBAR).child(clip.child(

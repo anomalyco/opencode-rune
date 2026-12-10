@@ -297,9 +297,12 @@ pub fn toggle_bottom_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
     let opened = {
         let side = host.side_mut();
         side.menu = SideMenu::Closed;
-        let st = side.sessions.entry(sid.clone()).or_default();
-        st.bottom_open = !st.bottom_open;
-        if st.bottom_open {
+        let opened = {
+            let st = side.sessions.entry(sid.clone()).or_default();
+            st.bottom_open = !st.bottom_open;
+            st.bottom_open
+        };
+        if opened {
             side.focus.focus();
             side.active_pane_focus = SessionPane::Bottom;
             side.close_guard.step(CloseTabGuardEvent::RegionOpened);
@@ -310,7 +313,7 @@ pub fn toggle_bottom_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
             host.blur_panel_fields();
             tx.return_focus("prompt", tx.focus_visible());
         }
-        st.bottom_open
+        opened
     };
     if opened {
         host.wake_pane_plugins(&sid, true);
@@ -341,6 +344,31 @@ pub fn open_side_tab_for_session(
         .sessions
         .get(session_id)
         .map_or((Visibility::Unseen, false), |st| (st.visibility, st.bottom_open));
+    let was_shared = host.side().shared_open;
+    let shared = host.shared_side_panel();
+    let is_active = host.panel_session_id() == Some(session_id);
+    let default_pane = split_panel_key(key)
+        .and_then(|(pl, _)| all_panels(host).into_iter().find(|p| p.plugin == pl))
+        .map(|p| p.default_pane);
+    let pane_choice = target_pane.or(default_pane);
+    let pre_woken = if is_active && !host.narrow() {
+        let target_is_bottom = pane_choice == Some(SessionPane::Bottom);
+        let was_open = if target_is_bottom {
+            was.1
+        } else if shared {
+            was_shared.unwrap_or(false)
+        } else {
+            was.0.open()
+        };
+        if !was_open {
+            host.wake_pane_plugins(session_id, target_is_bottom);
+            Some(target_is_bottom)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let transient_launchers: HashSet<String> = resolve_side_region(host)
         .map(|r| {
             r.entries
@@ -351,14 +379,6 @@ pub fn open_side_tab_for_session(
         })
         .unwrap_or_default();
 
-    let default_pane = split_panel_key(key)
-        .and_then(|(pl, _)| all_panels(host).into_iter().find(|p| p.plugin == pl))
-        .map(|p| p.default_pane);
-    let pane_choice = target_pane.or(default_pane);
-
-    let was_shared = host.side().shared_open;
-    let shared = host.shared_side_panel();
-    let is_active = host.panel_session_id() == Some(session_id);
     let opened_pane = {
         let side = host.side_mut();
         let actual_pane = {
@@ -391,7 +411,7 @@ pub fn open_side_tab_for_session(
         }
         revealed
     };
-    if let Some(is_bottom) = opened_pane {
+    if is_active && !host.narrow() && let Some(is_bottom) = opened_pane && pre_woken != Some(is_bottom) {
         host.wake_pane_plugins(session_id, is_bottom);
     }
 
@@ -490,7 +510,7 @@ pub fn show_side_tab(host: &mut dyn PanelsHost, session_id: &str, key: &str, tar
         }
         revealed
     };
-    if let Some(is_bottom) = opened_pane {
+    if is_active && !host.narrow() && let Some(is_bottom) = opened_pane {
         host.wake_pane_plugins(session_id, is_bottom);
     }
 

@@ -623,7 +623,9 @@ fn asleep_launchers(app: &App, ctx: &PanelSessionCtx) -> Vec<PanelLauncherDesc> 
     let id = p.manifest.id.as_str();
     let fns = |key: &str, name: &str| dormant::recorded_fn(app, id, "panels", key, name);
     let c = p.half.contribs.borrow();
-    if c.panels.iter().any(|q| fns(q.key, "enabled")) || c.menu_items.iter().any(|m| dormant::recorded_fn(app, id, "menu_items", m.key, "when")) {
+    if dormant::launchers_visible(app, ctx.session_id)
+        && (c.panels.iter().any(|q| fns(q.key, "enabled")) || c.menu_items.iter().any(|m| dormant::recorded_fn(app, id, "menu_items", m.key, "when")))
+    {
         dormant::want_now(app, id);
     }
     let mut out: Vec<PanelLauncherDesc> = c

@@ -96,8 +96,9 @@ pub(super) fn attach_server_asyncs(
     obj: Val,
 ) -> JsResult<()> {
     let app_half = vmx.half.kind == Kind::App;
+    let is_builtin_goal = !app_half && vmx.half.is_builtin("goal");
     async_method(ctx, obj, server_binding::KEY_REQUEST_ASYNC.as_str(), move |ctx, args, done| {
-        request(ctx, args, done, app_half)
+        request(ctx, args, done, app_half, is_builtin_goal)
     })
 }
 
@@ -189,7 +190,13 @@ fn dispatch_server(
 }
 
 /// `Server.RequestAsync(method, path, body?, options?)`.
-fn request(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer, app_half: bool) -> JsResult<()> {
+fn request(
+    ctx: &mut HostCtx<'_>,
+    args: DirectArgs<'_>,
+    done: Completer,
+    app_half: bool,
+    is_builtin_goal: bool,
+) -> JsResult<()> {
     let method = arg_str(ctx, args, 0)?;
     let path = arg_str(ctx, args, 1)?;
     let body_val = arg_val(args, 2);
@@ -200,11 +207,13 @@ fn request(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer, app_hal
     } else {
         Some(Data::from_val(ctx, body_val).to_json())
     };
-    dispatch_server_response(app_half, explicit_server, method, path, body, params, done)
+    dispatch_server_response(app_half, is_builtin_goal, explicit_server, method, path, body, params, done)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_server_response(
     app_half: bool,
+    is_builtin_goal: bool,
     explicit_server: Option<String>,
     method: String,
     path: String,
@@ -248,8 +257,10 @@ fn dispatch_server_response(
             }
             (local, _) => {
                 let path = local.map_or(path.clone(), str::to_owned);
-                let goal_probe = (normalize_method(&method) == "POST"
-                    && path.starts_with("/api/rpc/opencode.goal/get"))
+                let goal_probe = (is_builtin_goal
+                    && normalize_method(&method) == "POST"
+                    && (path == "/api/rpc/opencode.goal/get"
+                        || path.starts_with("/api/rpc/opencode.goal/get?")))
                 .then(|| {
                     let sid = body
                         .as_ref()?
@@ -305,15 +316,18 @@ fn normalize_method(method: &str) -> &'static str {
 fn goal_response_is_empty(json: Option<&serde_json::Value>) -> Option<bool> {
     let obj = json?.as_object()?;
     let output = match obj.get("output") {
-        Some(v) => Some(v),
-        None => obj.get("data").and_then(serde_json::Value::as_object).and_then(|d| d.get("output")),
+        Some(v) => v,
+        None => obj.get("data")?.as_object()?.get("output")?,
     };
+    if output.is_null() {
+        return Some(true);
+    }
     let has_goal = output
-        .and_then(serde_json::Value::as_object)
+        .as_object()
         .and_then(|g| g.get("status"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|s| matches!(s, "active" | "paused" | "complete"));
-    Some(!has_goal)
+    has_goal.then_some(false)
 }
 
 fn finish_server_request(
