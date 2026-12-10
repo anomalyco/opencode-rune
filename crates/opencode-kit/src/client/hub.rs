@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rune_core::Waker;
+use rune_core::task::Queue;
 use rune_core::time::Instant;
 
 use super::worker::{read_events, spawn_workers};
@@ -404,9 +405,10 @@ fn fan_one(mut m: Incoming, fan: &Mutex<Fan>) -> std::ops::ControlFlow<()> {
     std::ops::ControlFlow::Continue(())
 }
 
-/// [`super::connect_with_idle`] for one window of several: its own fetch and write threads,
-/// answering into the receiver; the event stream comes from its server's [`EventHub`].
-pub fn connect_workers(server: Server, wake: Waker) -> (Sender<Request>, Sender<Write>, Receiver<Incoming>) {
+/// [`super::connect_with_idle`] for one window of several: its own serial fetch and write queues
+/// (zero dedicated idle threads), answering into the receiver; the event stream comes from its
+/// server's [`EventHub`].
+pub fn connect_workers(server: Server, wake: Waker) -> (Queue<Request>, Queue<Write>, Receiver<Incoming>) {
     let (inbox_tx, inbox) = channel();
     let (req_tx, write_tx) = spawn_workers(&server, &inbox_tx, &wake);
     (req_tx, write_tx, inbox)
