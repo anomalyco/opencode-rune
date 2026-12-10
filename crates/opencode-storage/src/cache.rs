@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use crate::model::{OutboxRow, WindowFrame};
 
-/// Whether `(name, key)` is a large boot-only row evictable to [`StateVal::Stored`] during
-/// `trim_cold` once clean (keeping `opencode.window.*.dat` resident so window-close snapshots
-/// never block the UI thread).
+/// Whether `(name, key)` is a large boot/background-only row evictable to [`StateVal::Stored`]
+/// during `trim_cold` once clean (keeping `opencode.window.*.dat` and `opencode.global.dat`
+/// synchronous UI-read rows resident so window-close snapshots and UI reads never block).
 pub(crate) fn is_cold_boot_row(name: &str, key: &str) -> bool {
-    name == "rune.dev" && key == "plugins.contributions"
+    matches!((name, key), ("rune.dev", "plugins.contributions") | ("rune.copies", "index"))
+}
+
+fn has_cold_boot_rows(name: &str) -> bool {
+    matches!(name, "rune.dev" | "rune.copies")
 }
 
 /// A `state` row's value in memory.
@@ -314,6 +318,11 @@ impl Cache {
         self.write_gen = self.write_gen.wrapping_add(1).max(1);
         let seq = self.write_gen;
         self.dirty_state.entry(name.to_owned()).or_default().insert(key.to_owned(), seq);
+        if !crate::is_lazy_plugin_namespace(name)
+            && matches!(self.state_guards.get(name), Some(StateGuard::JustLoaded))
+        {
+            self.state_guards.remove(name);
+        }
         seq
     }
 
@@ -360,8 +369,9 @@ impl Cache {
     }
 
     /// Evicts clean, delivered `Doc::Present` entries to `Doc::Stored` (when `evict_docs`), clean
-    /// lazy plugin `StateVal::Present` entries (e.g. `plugin.terminal`), and clean boot-only
-    /// `rune.dev`/`plugins.contributions` rows to `StateVal::Stored` (when `evict_state`), keeping
+    /// lazy plugin `StateVal::Present` entries (e.g. `plugin.terminal`), and clean cold rows
+    /// (`rune.dev`/`plugins.contributions`, `rune.copies`/`index`) to `StateVal::Stored` (when
+    /// `evict_state`), keeping
     /// keys resident and preserving uncommitted dirty pins, active load pins, `AwaitingItems` until
     /// first `items()` read, and one `JustLoaded` grace pass. Caps `preview_sums` and `cache_sums`
     /// to `256` entries when `evict_docs` is true, prunes empty forgotten `opencode.window.*`
@@ -386,14 +396,13 @@ impl Cache {
             for (name, ns) in &mut self.state {
                 let Namespace::Loaded { rows, .. } = ns else { continue };
                 let lazy = crate::is_lazy_plugin_namespace(name);
-                if lazy {
-                    match self.state_guards.get(name).copied() {
-                        Some(StateGuard::Pinned { .. } | StateGuard::AwaitingItems) => continue,
-                        Some(StateGuard::JustLoaded) => { self.state_guards.remove(name); continue; }
-                        None => {}
-                    }
-                } else if name != "rune.dev" {
+                if !lazy && !has_cold_boot_rows(name) {
                     continue;
+                }
+                match self.state_guards.get(name).copied() {
+                    Some(StateGuard::Pinned { .. } | StateGuard::AwaitingItems) => continue,
+                    Some(StateGuard::JustLoaded) => { self.state_guards.remove(name); continue; }
+                    None => {}
                 }
                 let dirty = self.dirty_state.get(name);
                 for (key, val) in rows {
@@ -522,6 +531,9 @@ impl Cache {
                     },
                 });
                 self.state.insert(name.to_owned(), Namespace::Loaded { rows: current, revision });
+                if has_cold_boot_rows(name) {
+                    self.state_guards.insert(name.to_owned(), StateGuard::JustLoaded);
+                }
                 return false;
             }
             Some(Namespace::Unloaded { written, revision }) => {
@@ -542,6 +554,9 @@ impl Cache {
             }
         };
         self.state.insert(name.to_owned(), Namespace::Loaded { rows, revision });
+        if has_cold_boot_rows(name) {
+            self.state_guards.insert(name.to_owned(), StateGuard::JustLoaded);
+        }
         true
     }
 

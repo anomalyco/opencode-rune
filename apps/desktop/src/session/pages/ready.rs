@@ -13,7 +13,7 @@ use rune::time::Instant;
 use super::{Key, Page};
 
 /// Maximum metadata stubs (including `Loaded` + `Adopted`) retained on active servers so warm tab
-/// switches preserve `(epoch, key, explicit_open, cursor, stubs)` freshness without duplicating data.
+/// switches preserve `(epoch, key, explicit_open, cursor)` freshness without duplicating data.
 pub(super) const META_ENTRIES: usize = 32;
 /// Tighter metadata-stub cap enforced on parked servers during memory reclamation sweeps.
 const PARKED_META_ENTRIES: usize = 4;
@@ -55,8 +55,13 @@ pub(super) enum OpenCache {
     Miss,
 }
 
-/// Lightweight metadata-only copy of `page` with empty `messages`, empty `images`, cleared
-/// `read.prepared` image handles, and `bytes = 0`.
+/// Lightweight metadata-only copy of `page` with empty `messages`, empty `images`, empty `stubs`,
+/// cleared `read.prepared` image handles and `read.thread`, and `bytes = 0`.
+///
+/// `Adopted` entries are never passed to `show_page_with` / `telemetry::page` or `window_read`
+/// (both run on the original `Loaded` `Page` before adoption drops it). `schedule_history` only
+/// needs `key`, `history`, and `cursor`, and `History::step` handles `oldest: None` when seeded
+/// from an adopted stub.
 pub(super) fn meta_stub(page: &Page) -> Arc<Page> {
     let r = &page.read;
     let read = crate::telemetry::Read {
@@ -71,7 +76,7 @@ pub(super) fn meta_stub(page: &Page) -> Arc<Page> {
         inline_images: r.inline_images,
         inline_image_bytes: r.inline_image_bytes,
         prepared: Vec::new(),
-        thread: r.thread.clone(),
+        thread: String::new(),
     };
     Arc::new(Page {
         epoch: page.epoch,
@@ -79,7 +84,7 @@ pub(super) fn meta_stub(page: &Page) -> Arc<Page> {
         key: page.key.clone(),
         messages: Vec::new(),
         cursor: page.cursor.clone(),
-        stubs: page.stubs.clone(),
+        stubs: Vec::new(),
         asked: page.asked,
         history: page.history,
         read_of: page.read_of.clone(),
