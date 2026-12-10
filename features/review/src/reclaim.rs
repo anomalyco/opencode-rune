@@ -90,14 +90,14 @@ impl<T> SharedSlice<T> {
 }
 
 /// Maximum resident heavy `SessionReview` diff trees kept across quiet maintenance when Review is
-/// visible (active session + 1 most recently used inactive session).
-const MAINTENANCE_SESSIONS_SHOWN_CAP: usize = 2;
+/// visible (active session only, keeping its diff hot without pinning a second inactive session).
+const MAINTENANCE_SESSIONS_SHOWN_CAP: usize = 1;
 /// Maximum resident heavy `SessionReview` diff trees kept across quiet maintenance when Review is
 /// closed (0 heavy sessions once cooled; `CachedReview` keeps at most 1 compact snapshot warm for
 /// instant reopen).
 const MAINTENANCE_SESSIONS_CLOSED_CAP: usize = 0;
 /// Maximum `CachedReview` snapshots kept across quiet maintenance when Review is visible.
-const MAINTENANCE_CACHE_SHOWN_CAP: usize = 2;
+const MAINTENANCE_CACHE_SHOWN_CAP: usize = 1;
 /// Maximum `CachedReview` snapshots kept across quiet maintenance when Review is closed.
 const MAINTENANCE_CACHE_CLOSED_CAP: usize = 1;
 /// Maximum total entry size (`512 KiB`, including `files`, `meta`, `listed`, and `folders`) of the
@@ -223,19 +223,37 @@ impl ReviewPane {
             .map(|sr| sr.diffs.files_ptr())
     }
 
+    fn active_mode(&self, active_session: Option<&str>) -> Option<ChangeMode> {
+        active_session
+            .and_then(|sid| self.sessions.get(sid))
+            .map(|sr| sr.mode)
+    }
+
     fn is_active_cache_entry(
         key: &ReviewCacheKey,
         entry: &CachedReview,
         active_session: Option<&str>,
         active_dir_key: Option<&str>,
+        active_mode: Option<ChangeMode>,
         active_files_ptr: Option<usize>,
     ) -> bool {
         let shared_with_active = !entry.files.is_empty()
             && active_files_ptr == Some(Rc::as_ptr(&entry.files).addr());
         shared_with_active
-            || match key {
-                ReviewCacheKey::Turn { session_id, .. } => active_session == Some(session_id.as_str()),
-                ReviewCacheKey::Vcs { directory, .. } => active_dir_key == Some(directory.as_str()),
+            || match (active_mode, key) {
+                (Some(ChangeMode::Turn), ReviewCacheKey::Turn { session_id, .. }) => {
+                    active_session == Some(session_id.as_str())
+                }
+                (Some(mode), ReviewCacheKey::Vcs { directory, mode: cm, .. }) => {
+                    mode == *cm && active_dir_key == Some(directory.as_str())
+                }
+                (None, ReviewCacheKey::Turn { session_id, .. }) => {
+                    active_session == Some(session_id.as_str())
+                }
+                (None, ReviewCacheKey::Vcs { directory, .. }) => {
+                    active_dir_key == Some(directory.as_str())
+                }
+                _ => false,
             }
     }
 
@@ -252,9 +270,10 @@ impl ReviewPane {
         let (_, cache_cap) = Self::maintenance_caps(mode);
         self.cache.len() > cache_cap && {
             let active_dir_key = active_dir.filter(|d| !d.is_empty()).map(dir_key);
+            let active_mode = self.active_mode(active_session);
             let active_ptr = self.active_files_ptr(active_session);
             self.cache.iter().any(|(k, v)| {
-                !Self::is_active_cache_entry(k, v, active_session, active_dir_key.as_deref(), active_ptr)
+                !Self::is_active_cache_entry(k, v, active_session, active_dir_key.as_deref(), active_mode, active_ptr)
             })
         }
     }
@@ -266,9 +285,7 @@ impl ReviewPane {
         active_session: Option<&str>,
         active_dir_key: Option<&str>,
     ) -> Option<ReviewCacheKey> {
-        let active_mode = active_session
-            .and_then(|sid| self.sessions.get(sid))
-            .map(|sr| sr.mode);
+        let active_mode = self.active_mode(active_session);
         let tier = |k: &ReviewCacheKey| -> u8 {
             match (active_mode, k) {
                 (Some(ChangeMode::Turn), ReviewCacheKey::Turn { session_id, .. })
@@ -408,12 +425,13 @@ impl ReviewPane {
             }
         } else {
             let active_ptr = self.active_files_ptr(active_session);
+            let active_mode = self.active_mode(active_session);
             while self.cache.len() > cache_cap {
                 let oldest = self
                     .cache
                     .iter()
                     .filter(|(k, v)| {
-                        !Self::is_active_cache_entry(k, v, active_session, active_dir_key.as_deref(), active_ptr)
+                        !Self::is_active_cache_entry(k, v, active_session, active_dir_key.as_deref(), active_mode, active_ptr)
                     })
                     .min_by_key(|(_, v)| v.seq)
                     .map(|(k, _)| k.clone());
@@ -432,10 +450,24 @@ impl ReviewPane {
     }
 }
 
+fn arc_meta_bytes(m: &Arc<ReviewFileMeta>, seen: &mut HashSet<usize>) -> usize {
+    if seen.insert(Arc::as_ptr(m).addr()) {
+        std::mem::size_of::<[usize; 2]>()
+            .saturating_add(std::mem::size_of::<ReviewFileMeta>())
+            .saturating_add(m.path.capacity())
+    } else {
+        0
+    }
+}
+
 fn cache_entry_total_bytes(entry: &CachedReview) -> usize {
     let meta = entry.meta.iter().fold(
-        entry.meta.len().saturating_mul(std::mem::size_of::<ReviewFileMeta>()),
-        |b, m| b.saturating_add(m.path.capacity()),
+        entry.meta.len().saturating_mul(std::mem::size_of::<Arc<ReviewFileMeta>>()),
+        |b, m| {
+            b.saturating_add(std::mem::size_of::<[usize; 2]>())
+                .saturating_add(std::mem::size_of::<ReviewFileMeta>())
+                .saturating_add(m.path.capacity())
+        },
     );
     let listed = entry.listed.iter().fold(
         entry.listed.len().saturating_mul(std::mem::size_of::<String>()),
@@ -454,11 +486,11 @@ fn cache_entry_total_bytes(entry: &CachedReview) -> usize {
         .saturating_add(entry.branch_default.as_ref().map_or(0, String::capacity))
 }
 
-pub(crate) fn meta_slice_bytes(meta: &SharedSlice<ReviewFileMeta>, seen: &mut HashSet<usize>) -> usize {
+pub(crate) fn meta_slice_bytes(meta: &SharedSlice<Arc<ReviewFileMeta>>, seen: &mut HashSet<usize>) -> usize {
     if !meta.is_empty() && seen.insert(meta.as_ptr().addr()) {
         meta.iter().fold(
-            meta.len().saturating_mul(std::mem::size_of::<ReviewFileMeta>()),
-            |b, m| b.saturating_add(m.path.capacity()),
+            meta.len().saturating_mul(std::mem::size_of::<Arc<ReviewFileMeta>>()),
+            |b, m| b.saturating_add(arc_meta_bytes(m, seen)),
         )
     } else {
         0
@@ -476,21 +508,24 @@ pub(crate) fn string_slice_bytes(list: &SharedSlice<String>, seen: &mut HashSet<
     }
 }
 
-pub(crate) fn tree_bytes(tree: &TreeModel<FileNode<ReviewFileMeta>>) -> usize {
+pub(crate) fn tree_bytes(
+    tree: &TreeModel<FileNode<Arc<ReviewFileMeta>>>,
+    seen: &mut HashSet<usize>,
+) -> usize {
     if tree.is_empty() {
         return 0;
     }
-    // Per-node `FileNode<ReviewFileMeta>` + `TreeState` internal node/id/index overhead.
+    // Per-node `FileNode<Arc<ReviewFileMeta>>` + `TreeState` internal node/id/index overhead.
     let mut total = tree
         .len()
-        .saturating_mul(std::mem::size_of::<FileNode<ReviewFileMeta>>() + 64);
+        .saturating_mul(std::mem::size_of::<FileNode<Arc<ReviewFileMeta>>>() + 64);
     for root in tree.children(None) {
         for node in tree.subtree(root) {
             total = total
                 .saturating_add(node.name.capacity())
                 .saturating_add(node.path.capacity())
                 .saturating_add(node.path.len())
-                .saturating_add(node.data.as_ref().map_or(0, |m| m.path.capacity()));
+                .saturating_add(node.data.as_ref().map_or(0, |m| arc_meta_bytes(m, seen)));
         }
     }
     total
@@ -507,7 +542,7 @@ pub(crate) fn session_extra_bytes(sid_cap: usize, sr: &SessionReview, seen: &mut
         .saturating_add(sr.narrow.estimated_bytes_dedup(seen))
         .saturating_add(meta_slice_bytes(&sr.meta, seen))
         .saturating_add(string_slice_bytes(&sr.listed, seen))
-        .saturating_add(tree_bytes(&sr.tree))
+        .saturating_add(tree_bytes(&sr.tree, seen))
         .saturating_add(folders)
         .saturating_add(sr.active_path.as_ref().map_or(0, String::capacity))
         .saturating_add(sr.highlighted_filter_path.as_ref().map_or(0, String::capacity))

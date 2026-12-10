@@ -18,6 +18,9 @@ use crate::highlight::{
 use crate::{CHUNK_LINES, ChunkMap, HighlightChunk, lang_for_path};
 
 pub const MAX_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Cap on unindexed non-active `Side::New` texts kept in `deferred` for single-file (`only.is_some()`)
+/// diffs; switching to an uncached file falls back to `fd.text(Side::New)` / `request_missing_file_texts`.
+const MAX_DEFERRED_FULL_TEXT_BYTES: usize = 256 * 1024;
 const MAX_SPARSE_DIFF_LINES: u32 = 16_384;
 
 pub(crate) fn empty_shared_files() -> SharedFileDiffs {
@@ -73,31 +76,40 @@ impl DiffSyntaxData {
             .map(|s| &s.text)
             .or_else(|| self.deferred.iter().find(|(i, _)| *i == f).map(|(_, t)| t))
     }
+    pub(crate) fn deferred_bytes(&self) -> usize {
+        self.deferred.iter().fold(0usize, |a, (_, t)| a.saturating_add(t.len()))
+    }
+
     pub(crate) fn attached_bytes(&self) -> usize {
         let attached = self.attached.iter().fold(0usize, |a, (_, s)| a.saturating_add(s.bytes()));
-        let deferred = self.deferred.iter().fold(0usize, |a, (_, t)| a.saturating_add(t.len()));
-        attached.saturating_add(deferred)
+        attached.saturating_add(self.deferred_bytes())
     }
 
     /// Extracts shared `Side::New` texts: when `only == Some(idx)` (single-file Review preview),
     /// builds `SharedLines` (and dual `u32` line-start tables) only for `idx` and retains remaining
-    /// files as unindexed raw `Arc<str>`s in `deferred` within `MAX_FULL_TEXT_BYTES`.
+    /// files as unindexed raw `Arc<str>`s in `deferred` within `MAX_DEFERRED_FULL_TEXT_BYTES`
+    /// (keeping `MAX_FULL_TEXT_BYTES` intact when `only.is_none()`).
     pub(crate) fn extract_sources(&mut self, files: &[FileDiff], only: Option<usize>) {
         let mut total = self.attached_bytes();
+        let mut deferred_total = self.deferred_bytes();
         for f in only.into_iter().chain((0..files.len()).filter(|&f| Some(f) != only)) {
             let Some(text) = files[f].text(Side::New) else { continue };
-            let shared: Arc<str> = Arc::from(text);
             if only.is_none() || only == Some(f) {
-                let src = SharedLines::new(shared);
+                let src = SharedLines::new(Arc::from(text));
                 let bytes = src.bytes();
                 if !self.attached.is_empty() && total.saturating_add(bytes) > MAX_FULL_TEXT_BYTES { continue; }
                 total = total.saturating_add(bytes);
                 self.attached.push((f, src));
             } else {
-                let bytes = shared.len();
-                if total.saturating_add(bytes) > MAX_FULL_TEXT_BYTES { continue; }
+                let bytes = text.len();
+                if deferred_total.saturating_add(bytes) > MAX_DEFERRED_FULL_TEXT_BYTES
+                    || total.saturating_add(bytes) > MAX_FULL_TEXT_BYTES
+                {
+                    continue;
+                }
+                deferred_total = deferred_total.saturating_add(bytes);
                 total = total.saturating_add(bytes);
-                self.deferred.push((f, shared));
+                self.deferred.push((f, Arc::from(text)));
             }
         }
     }
@@ -241,17 +253,21 @@ impl DiffSyntax {
             return false;
         }
         let cur_bytes = d.attached_bytes();
-        let check = |f: usize, want: &Arc<str>, want_bytes: usize| -> bool {
+        let cur_deferred = d.deferred_bytes();
+        let check = |f: usize, want: &Arc<str>, want_bytes: usize, deferred: bool| -> bool {
             if only == Some(f) {
                 return d.attached_src(f).is_some_and(|c| c.text == *want);
             }
             match d.source_text(f) {
                 Some(cur) => *cur == *want,
-                None => cur_bytes.saturating_add(want_bytes) > MAX_FULL_TEXT_BYTES,
+                None => {
+                    cur_bytes.saturating_add(want_bytes) > MAX_FULL_TEXT_BYTES
+                        || (deferred && cur_deferred.saturating_add(want_bytes) > MAX_DEFERRED_FULL_TEXT_BYTES)
+                }
             }
         };
-        other.attached.iter().all(|(f, s)| check(*f, &s.text, s.bytes()))
-            && other.deferred.iter().all(|(f, t)| check(*f, t, t.len()))
+        other.attached.iter().all(|(f, s)| check(*f, &s.text, s.bytes(), false))
+            && other.deferred.iter().all(|(f, t)| check(*f, t, t.len(), true))
     }
 
     pub(crate) fn chunk_of(&self, f: usize, side: Side, n: u32) -> Option<Arc<HighlightChunk>> {

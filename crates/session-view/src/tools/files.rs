@@ -137,7 +137,7 @@ fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
     })
 }
 
-const OPEN_DIFFS_CAP: usize = 4;
+const OPEN_DIFFS_CAP: usize = 2;
 const OPEN_DIFFS_MAX_BYTES: usize = 4 << 20;
 type OpenDiffKey = (Box<str>, u64, Box<str>);
 
