@@ -1,7 +1,6 @@
 //! The storybook's Composer › Location unavailable story: a fixture session whose worktree was
 //! removed, its card in the composer's place. The variants show it at rest, moving back to the
-//! project's checkout, and after a move that got no reply; ⌘⇧K › Location dock picks the face.
-//! R replays.
+//! project's checkout, and after a move that got no reply. R replays.
 
 use crate::location_missing::{Shown, scene};
 use crate::stories::{Story, Trigger, replay};

@@ -29,10 +29,6 @@ const TUCK: f32 = 9.0;
 pub(crate) fn panel(s: &App, p: &Pal) -> El {
     // A frame before the poll that mounts its steps still draws what is running or at rest.
     let Some((subject, card)) = super::current(s) else { return el() };
-    let style = super::faces::style(s);
-    if style != super::faces::Style::Today {
-        return super::faces::panel(s, p, &subject, &card, style);
-    }
     // `light-dark(yellow-800, yellow-700)`.
     let yellow = opencode_ui::palette::token(p.dark, if p.dark { "yellow-700" } else { "yellow-800" }).unwrap_or(p.warning);
     let description = t!("session.location.description");

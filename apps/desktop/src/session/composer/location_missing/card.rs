@@ -6,11 +6,8 @@
 //!
 //! Beyond Desktop, whose move can spin with nothing to say for as long as its requests take:
 //! - `Creating` is its own step (a new worktree, before the move), so the card says what runs.
-//! - `Moving` names the folder it opens (`target`): the server answers a move only once the
-//!   destination has started (its providers and MCP servers), which can take a minute.
 //! - Each running step has a deadline a little past its request's own limit, so a reply that
 //!   never lands (a worker that died, a channel dropped with its server) can't leave it spinning.
-//! - `Cancel` stops waiting. The server may still finish the move; the card then goes as usual.
 //! - `Failed` keeps the failure on the card until the next try (Desktop only toasts).
 
 use rune::machine::{Attempt, Effects, Seq};
@@ -49,8 +46,8 @@ pub enum State {
     Picking { attempt: Attempt },
     /// A new worktree is being made from the project's checkout; the move follows.
     Creating { attempt: Attempt, due: f64 },
-    Moving { attempt: Attempt, source: Source, target: String, due: f64 },
-    Moved { attempt: Attempt, source: Source, target: String, due: f64 },
+    Moving { attempt: Attempt, source: Source, due: f64 },
+    Moved { attempt: Attempt, source: Source, due: f64 },
     Failed { failure: Failure, restore_focus: bool },
 }
 
@@ -70,8 +67,6 @@ pub enum Event {
     WorktreeMade { attempt: Attempt, directory: String, now: f64 },
     MoveSucceeded { attempt: Attempt, now: f64 },
     MoveFailed { attempt: Attempt, failure: Failure, dialog_open: bool },
-    /// Stop waiting on the running step.
-    Cancel,
     /// `dialog.changed`: whether a dialog is open over the card.
     DialogChanged { open: bool },
     /// The clock: a step's deadline, or the moved session's folder not arriving
@@ -111,7 +106,7 @@ impl Card {
         }
     }
 
-    /// Whether a step runs that Cancel can stop waiting on.
+    /// Whether a move step is in flight.
     pub fn running(&self) -> bool {
         matches!(self.state, State::Creating { .. } | State::Moving { .. } | State::Moved { .. })
     }
@@ -148,12 +143,12 @@ pub fn step(card: &mut Card, issued: &mut Seq, event: Event) -> Effects<Effect> 
         }
         (State::Creating { attempt, .. }, Event::WorktreeMade { attempt: of, directory, now }) if *attempt == of => {
             let (attempt, due) = (*attempt, now + MOVE_TIMEOUT + GRACE);
-            card.state = State::Moving { attempt, source: Source::Worktree, target: directory.clone(), due };
+            card.state = State::Moving { attempt, source: Source::Worktree, due };
             Effects::two(Effect::MoveRun { attempt, directory }, Effect::WakeAt(due))
         }
-        (State::Moving { attempt, source, target, .. }, Event::MoveSucceeded { attempt: of, now }) if *attempt == of => {
+        (State::Moving { attempt, source, .. }, Event::MoveSucceeded { attempt: of, now }) if *attempt == of => {
             let due = now + MOVE_SETTLE_TIMEOUT;
-            card.state = State::Moved { attempt: *attempt, source: *source, target: target.clone(), due };
+            card.state = State::Moved { attempt: *attempt, source: *source, due };
             Effects::one(Effect::WakeAt(due))
         }
         (State::Creating { attempt, .. } | State::Moving { attempt, .. }, Event::MoveFailed { attempt: of, failure, dialog_open }) if *attempt == of => {
@@ -166,8 +161,6 @@ pub fn step(card: &mut Card, issued: &mut Seq, event: Event) -> Effects<Effect> 
             card.state = State::Idle { restore_focus: false };
             Effects::none()
         }
-        // A late reply carries the abandoned attempt, which nothing matches.
-        (State::Creating { .. } | State::Moving { .. } | State::Moved { .. }, Event::Cancel) => cancelled(card, false),
         (State::Idle { restore_focus: true }, Event::DialogChanged { open: false }) => {
             card.state = State::Idle { restore_focus: false };
             Effects::one(Effect::FocusChoose)
@@ -183,7 +176,7 @@ pub fn step(card: &mut Card, issued: &mut Seq, event: Event) -> Effects<Effect> 
 fn run(card: &mut Card, issued: &mut Seq, source: Source, directory: String, now: f64) -> Effects<Effect> {
     let attempt = issued.next();
     let due = now + MOVE_TIMEOUT + GRACE;
-    card.state = State::Moving { attempt, source, target: directory.clone(), due };
+    card.state = State::Moving { attempt, source, due };
     Effects::two(Effect::MoveRun { attempt, directory }, Effect::WakeAt(due))
 }
 

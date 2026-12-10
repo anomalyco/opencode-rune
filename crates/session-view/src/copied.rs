@@ -14,7 +14,6 @@ use std::rc::Rc;
 
 use rune::machine::Effects;
 use rune::{El, Spring, SpringPair, Transition, Tx, icon, row};
-use rune_knobs::Group;
 use rune_theme_opencode::icons as ic;
 
 use crate::TimelineHost;
@@ -27,9 +26,6 @@ pub const SHOW: f64 = 2.0;
 pub const GROW: f32 = 0.15;
 /// The tick's starting scale.
 pub const FROM: f32 = 0.7;
-
-#[doc(hidden)]
-pub const GROUP: Group = Group::new("Copy", "copy", &[]);
 
 /// One button's feedback; a button not listed is `idle`.
 #[derive(Clone, Copy, Debug, PartialEq)]

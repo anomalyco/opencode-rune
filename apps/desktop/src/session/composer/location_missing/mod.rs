@@ -12,7 +12,6 @@
 //! app's subagent pages take replies, so theirs gives way to the card too.
 
 mod card;
-pub(crate) mod faces;
 mod sync;
 mod view;
 
@@ -41,12 +40,9 @@ const KEY: &str = "rune.location.missing";
 /// The folders (and background moves) kept; the oldest goes first.
 const KNOWN_MAX: usize = 32;
 
-/// The buttons' keys: Choose worktree, and Choose directory, which takes focus back; the compact
-/// faces' Move to (the project's checkout) and Cancel.
+/// The buttons' keys: Choose worktree, and Choose directory, which takes focus back.
 const WORKTREE: &str = "session-location-worktree";
 const CHOOSE: &str = "session-location-choose";
-const ROOT: &str = "session-location-root";
-const CANCEL: &str = "session-location-cancel";
 
 /// What the card is for (`region.tsx`'s `missing`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,16 +473,13 @@ fn dispatch(s: &mut App, session: &str, event: card::Event, tx: &mut Tx) -> bool
                     tx.focus(CHOOSE, tx.focus_visible());
                 }
             }
-            // Today's card toasts a failure as Desktop does; the compact faces say it on the card
-            // while shown, and toast when the card left the screen before failing.
-            card::Effect::ToastMoveFailed { failure } if !mounted || faces::style(s) == faces::Style::Today => {
+            card::Effect::ToastMoveFailed { failure } => {
                 let error = match failure {
                     card::Failure::Said(m) => m,
                     card::Failure::NoReply => t!("rune.location.noReply").to_owned(),
                 };
                 crate::status_toast::fail(s, t!("session.location.moveFailed"), error);
             }
-            card::Effect::ToastMoveFailed { .. } => {}
             card::Effect::CreateWorktree { attempt } => run_create(s, &subject, attempt),
             card::Effect::PickerOpen { attempt } => {
                 let server = crate::servers::runtime::active(s).clone();
@@ -586,22 +579,6 @@ pub(crate) fn picker_settled(s: &mut App, attempt: Attempt, directory: Option<St
     }
 }
 
-/// The compact faces' Cancel: stop waiting on the running step.
-pub(super) fn cancel(s: &mut App, tx: &mut Tx) {
-    if let Some(session) = active_session(s) {
-        dispatch(s, &session, card::Event::Cancel, tx);
-    }
-}
-
-/// The compact faces' Move to: back to the project's own checkout, as the worktree dialog's row
-/// for it does.
-pub(super) fn move_to(s: &mut App, directory: String, tx: &mut Tx) {
-    if let Some(session) = active_session(s) {
-        let now = *s.clock;
-        dispatch(s, &session, card::Event::MoveWorktree { directory: Some(directory), now }, tx);
-    }
-}
-
 /// Choose worktree: the new-session location dialog's worktree step on its own, the session's
 /// missing folder left out (`useWorktreeDialog`). Nothing while the project hasn't loaded.
 pub(super) fn choose_worktree(s: &mut App, tx: &mut Tx) {
@@ -673,7 +650,7 @@ pub(crate) fn scene(s: &mut App, shown: Shown) {
     let st = s.kernel.slots.get_mut(&LOCATION_MISSING);
     let state = match shown {
         Shown::Idle => card::State::Idle { restore_focus: false },
-        Shown::Moving => card::State::Moving { attempt: st.issued.next(), source: card::Source::Worktree, target: root, due: f64::MAX },
+        Shown::Moving => card::State::Moving { attempt: st.issued.next(), source: card::Source::Worktree, due: f64::MAX },
         Shown::Failed => card::State::Failed { failure: card::Failure::NoReply, restore_focus: false },
     };
     if let Some((_, card)) = st.card.as_mut() {

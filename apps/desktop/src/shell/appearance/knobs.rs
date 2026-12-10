@@ -594,7 +594,9 @@ pub fn apply_table_look(s: &mut App, name: &str) {
 /// Applies a preset by name (`--preset` on the command line) when an active group declares one.
 pub fn apply_preset(s: &mut App, name: &str) {
     let name = if name.eq_ignore_ascii_case("desktop") { "Default" } else { name };
-    let Some(g) = groups().iter().find(|g| s.diag.knobs.preset(g, name).is_some()) else { return };
+    let Some(g) = groups().iter().find(|g| !g.presets.is_empty() && s.diag.knobs.preset(g, name).is_some()) else {
+        return;
+    };
     s.diag.knobs.apply(g, name);
     for knob in g.knobs {
         note_cli_override(s, g, knob);
@@ -605,10 +607,20 @@ pub fn apply_preset(s: &mut App, name: &str) {
 /// `value` a choice's label (`On`) or a number. An unknown knob or value changes nothing.
 pub fn apply_arg(s: &mut App, pair: &str) {
     let Some((name, value)) = pair.split_once('=') else { return };
+    let matches_name = |k: &Knob| k.name.eq_ignore_ascii_case(name) || k.label.eq_ignore_ascii_case(name);
     let found = groups()
         .iter()
         .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
-        .find(|(_, k)| k.name.eq_ignore_ascii_case(name) || k.label.eq_ignore_ascii_case(name));
+        .find(|(_, k)| matches_name(k))
+        .or_else(|| {
+            crate::stories::scenes_needed().then(|| {
+                crate::stories::stories()
+                    .iter()
+                    .flat_map(|st| st.knobs)
+                    .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
+                    .find(|(_, k)| matches_name(k))
+            })?
+        });
     let Some((group, knob)) = found else { return };
     let v = knob
         .labels
