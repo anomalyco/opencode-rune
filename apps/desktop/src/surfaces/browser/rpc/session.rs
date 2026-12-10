@@ -32,7 +32,12 @@ static NEXT_ATTACHMENT_GEN: AtomicU64 = AtomicU64::new(1);
 mod captures;
 mod outbound;
 mod refs;
-pub(super) use captures::{MAX_GLOBAL_IDLE_CAPTURE_BYTES, is_idle_evictable, prune_idle_captures};
+pub(super) use captures::{
+    MAX_GLOBAL_IDLE_CAPTURE_BYTES, PreservedSessionCaptures, captures_estimated_bytes,
+    drop_tab_from_preserved, has_stale_preserved, is_idle_evictable, offload_all_preserved,
+    offload_files, offload_preserved, payload_bytes, prune_idle_captures, prune_preserved,
+    stash_preserved, trim_cold_captures,
+};
 pub(super) use outbound::outbound_results_version;
 use outbound::{OutboundMsg, OutboundWorker};
 pub(super) use refs::TabRefs;
@@ -187,6 +192,11 @@ impl SessionAttachment {
         self.restored_wire_tabs = preserved;
     }
 
+    pub(super) fn seed_preserved_captures(&mut self, preserved: PreservedSessionCaptures) {
+        self.captures = preserved.captures;
+        self.capture_lru = preserved.capture_lru;
+    }
+
     #[inline]
     pub(super) fn owner_token(&self) -> super::router::TabOwner {
         super::router::TabOwner {
@@ -228,6 +238,8 @@ impl SessionAttachment {
                 let _ = app.workspace_panes.browser.host.send_typed_cdp(hid, "HeapProfiler.disable", serde_json::json!({}), None);
             }
         }
+        captures::offload_map(std::mem::take(&mut self.captures));
+        self.capture_lru.clear();
         self.stop_outbound();
         if let Some((_, abort)) = self.attach_abort.take() {
             abort.abort();
@@ -477,7 +489,9 @@ impl SessionAttachment {
             self.cdp_bootstrapped.remove(&host_id);
             self.bootstrap_frame_reqs.retain(|(h, _, _)| *h != host_id);
             self.diagnostics.remove(&host_id);
-            self.captures.remove(&host_id);
+            if let Some(dropped) = self.captures.remove(&host_id) {
+                captures::offload_files(dropped);
+            }
             self.capture_lru.retain(|(h, _)| *h != host_id);
             self.download_wire_ids.retain(|(hid, _), _| *hid != host_id);
             if let Some(rec) = self.cpu_started.remove(&host_id)
@@ -627,22 +641,21 @@ impl SessionAttachment {
         self.capture_lru.push_back((host_id, keep_id.clone()));
         let list = self.captures.entry(host_id).or_default();
         list.push(file);
+        let mut evicted_files = Vec::new();
         while list.len() > 16 {
             let evicted = list.remove(0);
             self.capture_lru.retain(|(h, id)| !(*h == host_id && id == &evicted.id));
+            evicted_files.push(evicted);
         }
-        let mut total: usize = self
-            .captures
-            .values()
-            .flat_map(|v| v.iter())
-            .map(|c| c.bytes.len())
-            .sum();
+        let mut total = captures::payload_bytes(&self.captures);
         while total > MAX_SESSION_CAPTURE_BYTES {
             let Some(evicted) = captures::evict_oldest_capture_except(self, Some((host_id, &keep_id))) else {
                 break;
             };
-            total = total.saturating_sub(evicted);
+            total = total.saturating_sub(evicted.bytes.len());
+            evicted_files.push(evicted);
         }
+        captures::offload_files(evicted_files);
     }
 }
 

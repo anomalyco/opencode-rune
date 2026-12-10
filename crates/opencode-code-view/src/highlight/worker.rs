@@ -66,10 +66,16 @@ fn step_request(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn kick_worker() {
-    static WORKER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
-    let tx = WORKER_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let Ok(()) = rune::task::serve("syntax-step", rx, |()| {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static KICKED: AtomicBool = AtomicBool::new(false);
+    static WORKER_QUEUE: OnceLock<rune::task::Queue<()>> = OnceLock::new();
+
+    let queue = WORKER_QUEUE.get_or_init(|| {
+        rune::task::queue("syntax-step", |()| {
+            // Clear before draining: `pop_next_job` releases `QUEUE` with `WorkerPhase::Idle`
+            // only after seeing the job list empty, so any producer transitioning `Idle -> Running`
+            // afterwards is synchronized-after this store and always observes `KICKED == false`.
+            KICKED.store(false, Ordering::Release);
             while let Some((job, guard)) = pop_next_job() {
                 if step_one_job(job, guard, WORKER_STEP_BUDGET) {
                     bump_settled_epoch();
@@ -77,14 +83,11 @@ fn kick_worker() {
                 }
             }
             std::ops::ControlFlow::Continue(())
-        }) else {
-            mark_worker_unavailable();
-            return None;
-        };
-        Some(tx)
+        })
     });
-    if let Some(tx) = tx {
-        tx.try_send(()).ok();
+    if !KICKED.swap(true, Ordering::AcqRel) && queue.send(()).is_err() {
+        KICKED.store(false, Ordering::Release);
+        mark_worker_unavailable();
     }
 }
 
