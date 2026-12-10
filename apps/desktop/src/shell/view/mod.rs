@@ -661,7 +661,7 @@ fn draft_region(s: &App, p: &Pal, panel_w: f32) -> El {
             crate::plugin_host::services::composer_state::ghost_version(s),
         ),
         (s.kernel.slots.version(&crate::egg::EGG), s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE), draft_location::used_state()),
-        rune::Tracked::untracked(&s.composer),
+        (rune::Tracked::untracked(&s.composer), composer::composer_launch_token(s)),
     );
     let page = rune::region_with("draft", inputs, || draft_page(s, p, panel_w));
     if *s.diag.debug {

@@ -239,7 +239,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
 }
 
 /// The stream's own news: it came back, or a line about it.
-fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
+pub(crate) fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
             tx.animated();
@@ -675,26 +675,23 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             crate::surfaces::browser::rpc::hold_start_gate(s, &session, &directory, release);
             return false;
         }
-        Incoming::Created(info) if s.queue.starts.has(&info.id) => {
-            s.started(info, tx);
-        }
-        Incoming::Created(info) => {
-            if s.handle_cancelled_created(info.clone()) {
-                return true;
+        Incoming::Created(info) => match s.created_ack(info, tx) {
+            Ok(changed) => return changed,
+            Err(info) => {
+                let id = info.id.clone();
+                // A command sent from a draft started it: the draft's tab becomes its tab.
+                if let Some(draft) = s.promote_draft(&id, &info.directory) {
+                    s.composer_ext.pickers.promote_draft(&draft, &id);
+                    crate::pickers::saved::save(s, &draft);
+                    crate::pickers::saved::save(s, &id);
+                }
+                if s.session(&id).is_none() {
+                    s.sessions.insert(0, info);
+                }
+                *s.diag.status = s.live_status();
+                s.open(&id, tx);
             }
-            let id = info.id.clone();
-            // A command sent from a draft started it: the draft's tab becomes its tab.
-            if let Some(draft) = s.promote_draft(&id, &info.directory) {
-                s.composer_ext.pickers.promote_draft(&draft, &id);
-                crate::pickers::saved::save(s, &draft);
-                crate::pickers::saved::save(s, &id);
-            }
-            if s.session(&id).is_none() {
-                s.sessions.insert(0, info);
-            }
-            *s.diag.status = s.live_status();
-            s.open(&id, tx);
-        }
+        },
     }
     true
 }

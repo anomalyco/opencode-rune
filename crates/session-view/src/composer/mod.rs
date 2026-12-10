@@ -312,6 +312,11 @@ pub trait ComposerHost: TimelineHost {
     fn composer_editing(&self) -> bool { false }
     fn composer_face(&self, _p: &Pal) -> Option<Vec<El>> { None }
     fn composer_face_transition(&self) -> Transition { Transition::none() }
+    /// Optional shared-element flight key when the composer transitions between a centered draft
+    /// page and its docked session position on the same window.
+    fn composer_flight_key(&self) -> Option<String> {
+        None
+    }
     /// Whether the face draws its own surfaces (the Classic question's raised body over its
     /// footer tray), so the composer's card steps back while it shows.
     fn composer_face_bare(&self) -> bool { false }
@@ -564,6 +569,11 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     // Otherwise `--v2-elevation-raised` (`editor.tsx:248-251`): two drops, a 0.5 pt ring and
     // dark's lit top edge.
     let box_el = apply_card_surface(s, p, box_el, face.is_some());
+    let flight = scope.is_empty().then(|| s.composer_flight_key()).flatten();
+    let box_el = match &flight {
+        Some(f) => box_el.matched(f.clone()).matched_crop().matched_in_place().matched_motion(opencode_ui::roll::SLIDE),
+        None => box_el,
+    };
     let held = s.composer_held_height();
     let box_el = match held {
         Some(h) => box_el.h(h),
@@ -683,8 +693,15 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                 },
                     )),
             )
-            .children((!docked || !s.composer_shell_mode()).then(||
-                row()
+            .children((!docked || !s.composer_shell_mode()).then(|| {
+                let slot = submit.map(|b| {
+                    let s = el().key("submit-slot").size(28.0, 28.0).child(b);
+                    match &flight {
+                        Some(f) => s.matched(format!("{f}/submit")).matched_in_place().matched_motion(opencode_ui::roll::SLIDE),
+                        None => s,
+                    }
+                });
+                let bar = row()
                     .key("toolbar")
                     .transition(s.composer_face_transition())
                     // `editor.tsx:424-462`: 44 tall, 8 in, the pickers 2 apart.
@@ -695,8 +712,12 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                     .children(s.composer_toolbar_items(p, scope, busy && ready))
                     // The slot rides the composer's edge as a panel's spring moves it, as
                     // Desktop's follows the chat's width; the button's own swaps land at once.
-                    .children(submit.map(|b| el().key("submit-slot").size(28.0, 28.0).child(b)))
-            ))
+                    .children(slot);
+                match &flight {
+                    Some(f) => bar.matched(format!("{f}/toolbar")).matched_crop().matched_in_place().matched_motion(opencode_ui::roll::SLIDE),
+                    None => bar,
+                }
+            }))
             .children(s.composer_below_toolbar(p)),
     }
 }

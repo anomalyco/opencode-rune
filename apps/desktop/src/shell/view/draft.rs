@@ -33,8 +33,16 @@ pub(crate) fn draft_page(s: &App, p: &Pal, width: f32) -> El {
         Some(h) => el().key("above").h(h).shrink(),
         None => el().key("above").grow(0.3),
     };
-    col()
-        .key("draft")
+    let root = col().key("draft").paint_order(-1);
+    let root = if session_view::TimelineHost::smooth_timeline(s) {
+        root.transition_opacity_motion(
+            rune::Curve::tween(0.16, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.16, rune::Easing::EXIT),
+        )
+    } else {
+        root.transition(rune::Transition::none())
+    };
+    root
         .grow(1.0)
         .w_full()
         .children(crate::egg::view::under(s).into_iter().flatten())
