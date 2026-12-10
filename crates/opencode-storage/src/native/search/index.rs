@@ -36,9 +36,9 @@ pub(crate) struct IndexCache {
 }
 
 impl IndexCache {
-    /// Releases in-memory body hashes once dirty search work drains (`Work::Drained`), keeping
-    /// `tuned` intact so subsequent batches do not re-check FTS5 config pragmas.
-    fn clear_entries(&mut self) {
+    /// Releases in-memory body hashes when the writer enters idle collection or receives
+    /// `Cmd::ShrinkMemory`, keeping `tuned` intact so subsequent batches skip pragma checks.
+    pub(crate) fn clear_entries(&mut self) {
         if self.singles.capacity() > 0 {
             self.singles = HashMap::new();
         }
@@ -285,7 +285,6 @@ pub(crate) fn step(c: &mut Connection, urgent: &Arc<AtomicU64>, cache: &mut Inde
         }
         Ok(Outcome::Empty) => {
             cache.yielded_last = false;
-            cache.clear_entries();
             Ok(Step::Empty)
         }
         Ok(Outcome::Yielded) => {

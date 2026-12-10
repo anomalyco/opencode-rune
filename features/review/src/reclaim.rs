@@ -104,9 +104,34 @@ impl SessionReview {
 }
 
 impl ReviewPane {
-    /// Fast O(1) check whether any sessions, diff snapshots, or VCS cache entries are retained.
+    /// Fast O(1) check whether any sessions, diff snapshots, VCS cache, or `waiting` entries exist.
     pub fn has_retained_state(&self) -> bool {
-        !self.sessions.is_empty() || !self.cache.is_empty() || !self.vcs_cache.is_empty()
+        !self.sessions.is_empty()
+            || !self.cache.is_empty()
+            || !self.vcs_cache.is_empty()
+            || !self.waiting.is_empty()
+    }
+
+    /// Cheap single-window pre-check for closed-panel 30 s `SweepMode::Active` sweeps so clean
+    /// windows (e.g. 1 pinned active session + 1 active snapshot) skip cross-server `collect_all_kept`.
+    pub fn has_active_closed_prunable(
+        &self,
+        active_session: Option<&str>,
+        active_dir: Option<&str>,
+    ) -> bool {
+        let inactive_heavy_or_full = self.sessions.iter().any(|(id, sr)| {
+            !self.is_session_pinned(id, active_session)
+                && (sr.has_heavy_diffs() || sr.has_full_texts())
+        });
+        let orphaned_waiting = self.waiting.iter().any(|sid| !self.sessions.contains_key(sid));
+        let extra_cache = self.cache.len() > MAINTENANCE_CACHE_CLOSED_CAP && {
+            let active_dir_key = active_dir.filter(|d| !d.is_empty()).map(dir_key);
+            let active_ptr = self.active_files_ptr(active_session);
+            self.cache.iter().any(|(k, v)| {
+                !Self::is_active_cache_entry(k, v, active_session, active_dir_key.as_deref(), active_ptr)
+            })
+        };
+        inactive_heavy_or_full || orphaned_waiting || extra_cache
     }
 
     fn maintenance_caps(review_shown: bool) -> (usize, usize) {

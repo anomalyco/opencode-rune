@@ -619,6 +619,7 @@ impl ReviewPane {
 
     /// Removes session `id` and drops its heavy diff buffers off the UI thread.
     pub fn remove_session(&mut self, id: &str) {
+        self.waiting.remove(id);
         if let Some(evicted) = self.sessions.remove(id) { evicted.drop_heavy_off_ui(); }
     }
 

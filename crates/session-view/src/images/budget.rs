@@ -14,7 +14,7 @@
 //! Eviction priority rules:
 //! - **Encoded bytes (`ref_bytes`, markdown `bytes`)** are NEVER evicted from `Active` peers
 //!   (memoized `TurnText` rows in another active window skip `get()` on static frames, so
-//!   `is_recent_frame` alone would drop visible Copy/Save/drag/lightbox bytes). The `12 MiB`
+//!   `is_recent_frame` alone would drop visible Copy/Save/drag/lightbox bytes). The `24 MiB`
 //!   encoded-byte cap across simultaneously `Active` windows is therefore a soft target when both
 //!   windows hold live bytes.
 //! - **Rest ceilings** (`GLOBAL_REST_PIXEL_BUDGET`, `GLOBAL_REST_REF_BYTES_BUDGET`,
@@ -48,7 +48,7 @@ pub(super) const GLOBAL_TAB_SWITCH_PIXEL_BUDGET: usize = 8 << 20;
 pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Global encoded `media:` ref byte ceiling while active (hard across `Parked` peers; soft
 /// across simultaneously `Active` windows so another window's live bytes are never dropped).
-pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 12 << 20;
+pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
 /// Global encoded `media:` ref byte ceiling enforced against the caller and `Parked` peers on rest.
 pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 4 << 20;
 /// Global decoded markdown CPU pixel ceiling across all live `MdStore`s while active.
@@ -524,20 +524,7 @@ impl StoreSlot {
     pub(super) fn shrink_tables(&self, floor: usize) {
         shrink_store_tables(&mut self.images.borrow_mut(), &mut self.refs.borrow_mut(), &mut self.ref_sizes.borrow_mut(), &mut self.shas.borrow_mut(), floor);
     }
-}
-
-impl super::MediaStore {
-    /// Total retained encoded `media:` ref bytes currently held in this store (`0` if contended).
-    pub fn ref_bytes(&self) -> usize { self.slot.ref_bytes() }
-
-    /// Whether refetchable `ref_bytes` exceed the 30 s active-sweep ceiling (`4 MiB` active / `1 MiB` parked).
-    pub fn exceeds_active_ref_ceiling(&self) -> bool {
-        self.slot.can_refetch.get()
-            && self.slot.ref_bytes() > if self.slot.is_parked() { PARKED_REF_BYTES_BUDGET } else { cache::REST_REF_BYTES_BUDGET }
-    }
-}
-
-impl StoreSlot {
+    fn active_ref_ceiling(&self) -> usize { if self.is_parked() { PARKED_REF_BYTES_BUDGET } else { cache::REST_REF_BYTES_BUDGET } }
 
     fn evict_peer_pixels(&self, target: usize, garbage: &mut MediaGarbage) -> usize {
         let (Ok(mut images), Ok(mut refs)) = (self.images.try_borrow_mut(), self.refs.try_borrow_mut()) else { return 0 };
@@ -568,28 +555,33 @@ impl StoreSlot {
     }
 }
 
+impl super::MediaStore {
+    /// Total retained encoded `media:` ref bytes currently held in this store (`0` if contended).
+    pub fn ref_bytes(&self) -> usize { self.slot.ref_bytes() }
+    /// Whether refetchable `ref_bytes` exceed the 30 s active-sweep ceiling (`4 MiB` active / `1 MiB` parked).
+    pub fn exceeds_active_ref_ceiling(&self) -> bool { self.slot.can_refetch.get() && self.slot.ref_bytes() > self.slot.active_ref_ceiling() }
+    /// Refs-only active-sweep trim: evicts unpinned refetchable off-tab `ref_bytes` down to
+    /// `4 MiB` (active) / `1 MiB` (parked) with `protect_frame = true`, preserving active decoded pixels & markdown.
+    pub fn trim_active_ref_bytes(&self, pinned: &[Attachment], active_ref_hashes: &HashSet<String>) {
+        if !self.slot.can_refetch.get() { return; }
+        let ref_pin = self.viewing_pin().with_attachments_and_refs(pinned, active_ref_hashes);
+        let mut garbage = MediaGarbage::default();
+        self.slot.evict_local_and_global_ref_bytes(self.slot.active_ref_ceiling(), GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, true, &mut garbage);
+        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), ref_pin, &mut garbage);
+        cache::shrink_map(&mut self.slot.refs.borrow_mut(), 16);
+        drop_media_garbage(garbage);
+    }
+}
+
 thread_local! {
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
     static GLOBAL_TICK: Cell<u64> = const { Cell::new(0) };
     static REGISTRY: RefCell<Vec<Weak<StoreSlot>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(super) fn next_store_id() -> u64 {
-    NEXT_ID.with(|cell| {
-        let id = cell.get();
-        cell.set(id.wrapping_add(1).max(1));
-        id
-    })
-}
-
+pub(super) fn next_store_id() -> u64 { NEXT_ID.with(|c| { let id = c.get(); c.set(id.wrapping_add(1).max(1)); id }) }
 /// Shared UI-thread monotonic LRU clock so cross-server comparisons use one timeline.
-pub(super) fn next_tick() -> u64 {
-    GLOBAL_TICK.with(|cell| {
-        let t = cell.get().wrapping_add(1).max(1);
-        cell.set(t);
-        t
-    })
-}
+pub(super) fn next_tick() -> u64 { GLOBAL_TICK.with(|c| { let t = c.get().wrapping_add(1).max(1); c.set(t); t }) }
 
 fn register(slot: &Rc<StoreSlot>) {
     REGISTRY.with(|reg| {

@@ -182,42 +182,14 @@ pub(super) fn step_maintenance(
     }
 }
 
-/// Fast untracked gate for `collect_all_kept` before `prune_review`: true on `Maintenance` or
-/// closed-panel 30 s `Active` sweeps when `REVIEW` holds retained sessions/snapshots.
-pub(super) fn should_check_review(s: &App, mode: SweepMode) -> bool {
-    s.kernel
-        .slots
-        .try_untracked(&crate::review::REVIEW)
-        .is_some_and(crate::review::ReviewPane::has_retained_state)
-        && (mode == SweepMode::Maintenance || (mode == SweepMode::Active && !s.review_shown()))
+/// Review-specific visibility (false when only Files or another side tab is open).
+fn review_visible(s: &App) -> bool {
+    s.side_tab_visible(crate::review::REVIEW_KEY)
+        || (s.side_open() && s.is_review_active())
+        || (s.narrow() && s.narrow_view().starts_with("review"))
 }
 
-/// Removes evicted review sessions and runs `review.prune_cache` + `review.trim_maintenance` on
-/// `FullRest`, stale sessions (`!review_gone.is_empty()`), `Maintenance`, or closed-panel 30 s
-/// `Active` sweeps when prunable state exists (checked untracked first so clean windows skip
-/// bumping `REVIEW`).
-pub(super) fn prune_review(
-    s: &mut App,
-    review_gone: &[String],
-    kept_ids: &HashSet<String>,
-    keep_dirs: &HashSet<String>,
-    mode: SweepMode,
-) {
-    let force = mode == SweepMode::FullRest || !review_gone.is_empty();
-    if !force
-        && !s
-            .kernel
-            .slots
-            .try_untracked(&crate::review::REVIEW)
-            .is_some_and(crate::review::ReviewPane::has_retained_state)
-    {
-        return;
-    }
-    let review_shown = s.review_shown();
-    let active_closed = mode == SweepMode::Active && !review_shown;
-    if !force && mode != SweepMode::Maintenance && !active_closed {
-        return;
-    }
+fn active_session_and_dir(s: &App) -> (Option<String>, Option<String>) {
     let active_session = match Tracked::untracked(&s.route) {
         Route::Session { id, .. } => Some(id.clone()),
         _ => None,
@@ -234,6 +206,45 @@ pub(super) fn prune_review(
                     .map(|t| t.directory.clone())
             })
     });
+    (active_session, active_dir)
+}
+
+/// Fast untracked gate for `collect_all_kept` before `prune_review`: runs on `Maintenance` when
+/// `REVIEW` holds any state, or on closed-panel 30 s `Active` sweeps only when prunable inactive
+/// diffs, orphaned `waiting` keys, or excess cached snapshots exist.
+pub(super) fn should_check_review(s: &App, mode: SweepMode) -> bool {
+    let Some(r) = s.kernel.slots.try_untracked(&crate::review::REVIEW) else { return false };
+    match mode {
+        SweepMode::Maintenance => r.has_retained_state(),
+        SweepMode::Active if r.has_retained_state() && !review_visible(s) => {
+            let (sid, dir) = active_session_and_dir(s);
+            r.has_active_closed_prunable(sid.as_deref(), dir.as_deref())
+        }
+        _ => false,
+    }
+}
+
+/// Removes evicted review sessions and runs `review.prune_cache` + `review.trim_maintenance` on
+/// `FullRest`, stale sessions (`!review_gone.is_empty()`), `Maintenance`, or closed-panel 30 s
+/// `Active` sweeps when prunable state exists (checked untracked first so clean windows skip
+/// bumping `REVIEW`).
+pub(super) fn prune_review(
+    s: &mut App,
+    review_gone: &[String],
+    kept_ids: &HashSet<String>,
+    keep_dirs: &HashSet<String>,
+    mode: SweepMode,
+) {
+    let force = mode == SweepMode::FullRest || !review_gone.is_empty();
+    if !force && !s.kernel.slots.try_untracked(&crate::review::REVIEW).is_some_and(crate::review::ReviewPane::has_retained_state) {
+        return;
+    }
+    let review_shown = review_visible(s);
+    let active_closed = mode == SweepMode::Active && !review_shown;
+    if !force && mode != SweepMode::Maintenance && !active_closed {
+        return;
+    }
+    let (active_session, active_dir) = active_session_and_dir(s);
     let trim_inactive = matches!(mode, SweepMode::Maintenance | SweepMode::FullRest) || active_closed;
     let shown_refs: HashSet<&str> = kept_ids.iter().map(String::as_str).collect();
     if !force
@@ -415,9 +426,9 @@ fn run_quiet_cleanups(s: &mut App) {
     let _ = crate::plugin_host::PluginHostFeature::trim_images_maintenance(s);
 }
 
-/// Process-wide one-shot state machine triggering `opencode_storage::trim_cold()` once on
-/// `SweepMode::Active` after 60 s uptime so boot-hydrated clean documents reclaim without waiting
-/// for `App::on_rest`.
+/// UI-thread (`thread_local`) one-shot state machine triggering `opencode_storage::trim_cold()`
+/// once on `SweepMode::Active` after 60 s uptime so boot-hydrated clean documents reclaim without
+/// waiting for `App::on_rest`.
 mod storage_cold_trim {
     use std::cell::Cell;
 
@@ -426,20 +437,22 @@ mod storage_cold_trim {
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     enum State { #[default] Pending, Done }
     enum Event { ActiveSweep { uptime: f64 }, Trimmed }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Effect { None, Trim }
 
-    fn step(state: &mut State, event: Event) -> bool {
+    fn step(state: &mut State, event: Event) -> Effect {
         match (*state, event) {
-            (State::Pending, Event::ActiveSweep { uptime }) if uptime >= ACTIVE_TRIM_AFTER_SECS => { *state = State::Done; true }
-            (_, Event::Trimmed) => { *state = State::Done; false }
-            _ => false,
+            (State::Pending, Event::ActiveSweep { uptime }) if uptime >= ACTIVE_TRIM_AFTER_SECS => { *state = State::Done; Effect::Trim }
+            (_, Event::Trimmed) => { *state = State::Done; Effect::None }
+            _ => Effect::None,
         }
     }
 
     thread_local! { static GATE: Cell<State> = const { Cell::new(State::Pending) }; }
 
     pub(super) fn on_active_sweep(uptime: f64) {
-        let run = GATE.with(|c| { let mut s = c.get(); let r = step(&mut s, Event::ActiveSweep { uptime }); c.set(s); r });
-        if run { opencode_storage::trim_cold(); }
+        let eff = GATE.with(|c| { let mut s = c.get(); let e = step(&mut s, Event::ActiveSweep { uptime }); c.set(s); e });
+        if eff == Effect::Trim { opencode_storage::trim_cold(); }
     }
 
     pub(super) fn mark_trimmed() {
@@ -770,13 +783,16 @@ pub(super) fn sweep_media_store(
         s.composer_ext.attach.store.rest_pixels();
     } else if mode == SweepMode::FullRest || (mode == SweepMode::Maintenance && !is_initial) {
         s.composer_ext.attach.store.rest();
-    } else if mode == SweepMode::Maintenance
-        || Tracked::untracked(&s.composer_ext.attach.store).exceeds_active_ref_ceiling()
-    {
+    } else if mode == SweepMode::Maintenance {
         let active_refs = collect_visible_ref_hashes(s, other_shown);
         let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
         s.composer_ext.attach.store.trim_maintenance(pinned, &active_refs);
     } else {
         s.composer_ext.attach.store.trim_active();
+        if Tracked::untracked(&s.composer_ext.attach.store).exceeds_active_ref_ceiling() {
+            let active_refs = collect_visible_ref_hashes(s, other_shown);
+            let pinned = &Tracked::untracked(s.composer_ext.attach.queue_tracked()).files;
+            Tracked::untracked(&s.composer_ext.attach.store).trim_active_ref_bytes(pinned, &active_refs);
+        }
     }
 }

@@ -112,21 +112,16 @@ pub(super) fn insert_loaded(
         let Some(pos) = ready.iter().position(ReadyEntry::is_loaded) else { break };
         ready.remove(pos);
     }
-    trim_meta(ready, META_ENTRIES, None);
+    trim_meta(ready, META_ENTRIES);
 }
 
-fn trim_meta(ready: &mut VecDeque<ReadyEntry>, cap: usize, mut dropped: Option<&mut Vec<ReadyEntry>>) {
-    while ready.len() > cap {
-        let removed = if let Some(pos) = ready.iter().position(|e| !e.is_loaded()) {
-            ready.remove(pos)
-        } else {
-            ready.pop_front()
-        };
-        if let (Some(e), Some(out)) = (removed, dropped.as_deref_mut())
-            && e.is_loaded()
-        {
-            out.push(e);
-        }
+/// Caps metadata-only `ReadyEntry::Adopted` stubs at `cap`, never evicting `ReadyEntry::Loaded` bodies.
+fn trim_meta(ready: &mut VecDeque<ReadyEntry>, cap: usize) {
+    let mut adopted = ready.iter().filter(|e| !e.is_loaded()).count();
+    while adopted > cap {
+        let Some(pos) = ready.iter().position(|e| !e.is_loaded()) else { break };
+        ready.remove(pos);
+        adopted -= 1;
     }
 }
 
@@ -152,7 +147,7 @@ pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
         return;
     }
     ready.push_back(ReadyEntry::Adopted(meta_stub(page)));
-    trim_meta(ready, META_ENTRIES, None);
+    trim_meta(ready, META_ENTRIES);
 }
 
 /// Takes a `Loaded` page out for `open_page`, demoting its cache slot to `Adopted` in place.
@@ -236,26 +231,24 @@ pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {
 }
 
 impl super::State {
-    /// Rests pages to `keep`, additionally capping parked servers' metadata stubs to `PARKED_META_ENTRIES`.
+    /// Rests pages to `keep`, additionally capping parked servers' `Adopted` stubs to `PARKED_META_ENTRIES`.
     pub fn rest_with(&mut self, keep: &dyn Fn(&str) -> bool, parked: bool) {
         self.rest(keep);
         if !parked {
             return;
         }
-        let Some(pool) = &self.pool else { return };
-        let mut dropped = Vec::new();
-        if let super::QueueState::Running(q) = &mut *pool.shared.lock().unwrap_or_else(PoisonError::into_inner) {
-            trim_meta(&mut q.ready, PARKED_META_ENTRIES, Some(&mut dropped));
-        }
-        if !dropped.is_empty() {
-            opencode_ui::drop_off_ui(dropped);
+        if let Some(pool) = &self.pool
+            && let super::QueueState::Running(q) = &mut *pool.shared.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            trim_meta(&mut q.ready, PARKED_META_ENTRIES);
         }
     }
 
-    /// Active-sweep reclamation: evicts unopened speculative `ReadyEntry::Loaded` entries older
-    /// than `SPECULATIVE_TTL` (60 s) outside `keep`, trims parked servers' metadata stubs to
+    /// Active-sweep reclamation (immutable `&self` so callers read `Tracked::untracked(&s.pages)`
+    /// without bumping reactive versions): evicts unopened speculative `ReadyEntry::Loaded` entries
+    /// older than `SPECULATIVE_TTL` (60 s) outside `keep`, trims parked servers' `Adopted` stubs to
     /// `PARKED_META_ENTRIES` (`4`), and offloads dropped loaded pages via `drop_off_ui`.
-    pub fn trim_active(&mut self, keep: &dyn Fn(&str) -> bool, parked: bool) {
+    pub fn trim_active(&self, keep: &dyn Fn(&str) -> bool, parked: bool) {
         let Some(pool) = &self.pool else { return };
         let mut dropped = Vec::new();
         if let super::QueueState::Running(q) = &mut *pool.shared.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -278,7 +271,7 @@ impl super::State {
                 }
             }
             if parked {
-                trim_meta(&mut q.ready, PARKED_META_ENTRIES, Some(&mut dropped));
+                trim_meta(&mut q.ready, PARKED_META_ENTRIES);
             }
         }
         if !dropped.is_empty() {

@@ -47,7 +47,7 @@ pub const REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Maximum encoded `media:` ref bytes kept in `MediaStore` while active.
 /// `refs` holds only server-backed `media:<hash>` blobs (inline/`data:` attachments live in
 /// `Attachment.bytes` and are never evicted here).
-pub const REF_BYTES_BUDGET: usize = 12 << 20;
+pub const REF_BYTES_BUDGET: usize = 24 << 20;
 /// Tighter encoded `media:` ref bytes kept at idle rest (`rest`, with current-frame and open
 /// lightbox entries pinned) and on 0-tab/parked servers (`rest_pixels`). Offscreen entries
 /// refetch on demand via `Media::get` / `full_load` when scrolled back or opened in lightbox.

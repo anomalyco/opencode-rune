@@ -694,7 +694,7 @@ fn sweep_all(s: &mut App, mode: SweepMode, input_waiting: bool) {
     if !full_rest && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || check_review) {
         (acc.kept_ids, acc.keep_dirs) = collect_all_kept(s, &keys, !review_gone.is_empty() || check_review);
     }
-    prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode);
+    if full_rest || !review_gone.is_empty() || check_review { prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode); }
     if full_rest || !files_gone.is_empty() {
         s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
         for id in &files_gone {
@@ -763,7 +763,7 @@ fn sweep_current_server(
         if full_rest || mode == SweepMode::Maintenance || !gone.is_empty() {
             s.pages.rest_with(&keep_id, !is_initial);
             s.context_windows.retain(active_server.as_str(), &keep_id);
-        } else { s.pages.trim_active(&keep_id, !is_initial); }
+        } else { Tracked::untracked(&s.pages).trim_active(&keep_id, !is_initial); }
         (any_tab_here, route_here, draft_route_here, gone)
     };
     acc.removed_any |= !gone.is_empty();
