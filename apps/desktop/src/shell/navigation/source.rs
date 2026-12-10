@@ -442,7 +442,14 @@ pub fn collect_input(s: &App) -> ViewInput {
 /// Directories of rendered New navigation session rows that need git branches loaded when the
 /// active row layout displays `RowItem::Branch` (`packages/app/src/shell/navigation/sidebar.tsx`,
 /// `opencode#69105`).
-pub fn branch_dirs(s: &App) -> Vec<String> {
+///
+/// Stateful per-window memoization for `inbox_model::poll`: remembers the last synced
+/// `Weak<ListView>` + server/branches identity in `SessionCache`. On repeated polls of the same
+/// snapshot, returns `Vec::new()` when `branches` is quiet, or a single empty-string sentinel
+/// (`vec![String::new()]`, skipped by `Branches::needs_observe`) when `!branches.is_quiet(...)`
+/// so `inbox_model::poll` still calls `sync_branches` to drain landed results and retries without
+/// re-cloning every row directory.
+pub(crate) fn branch_dirs(s: &App) -> Vec<String> {
     use opencode_feature_settings::new_navigation::NavMode;
     use opencode_feature_settings::row_layout::RowItem;
     if !s.settings.new_navigation_enabled()
