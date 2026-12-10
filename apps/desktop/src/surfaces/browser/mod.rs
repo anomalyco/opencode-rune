@@ -366,7 +366,7 @@ mod native {
             }
         }
 
-        /// Whether `Settings > Browser` (`Open links in`) is set to OpenCode (defaults to `true`).
+        /// Whether `Settings > Browser` (`Open links in`) picks OpenCode over the default browser (defaults to `true`).
         pub fn browser_links_enabled(&self) -> bool {
             browser_pref_bool("links")
         }

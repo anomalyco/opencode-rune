@@ -129,7 +129,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn is_window_blurred(&self) -> bool {
-        self.plugins.window_blurred.get()
+        rune::Tracked::untracked(&self.plugins).window_blurred.get()
     }
 
     fn terminal_font(&self) -> (usize, &str) {
@@ -194,16 +194,11 @@ impl TerminalSurfaceHost for App {
     }
 
     fn open_web_link(&mut self, sid: &str, href: &str, shift: bool, tx: &mut Tx) {
-        let mode = if shift {
-            crate::surfaces::browser::links::LinkClickMode::External
-        } else {
-            crate::surfaces::browser::links::LinkClickMode::Setting
-        };
         self.route_web_or_app_link(
             Some(sid),
             href,
             crate::surfaces::browser::links::LinkSource::Terminal,
-            mode,
+            crate::surfaces::browser::links::LinkOpen::Shift(shift),
             tx,
         );
     }

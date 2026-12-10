@@ -20,23 +20,15 @@ pub enum LinkSource {
     Terminal,
 }
 
-/// How pointer modifiers on a web-link click override `Settings > Browser` (`Open links in`).
+/// How a web link was opened, which decides between the browser pane and the OS default browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkClickMode {
-    /// Inspect live `tx.mods()` and `tx.button()`: plain click follows the setting, Shift-only
-    /// click opens in the other place, and Ctrl/Cmd/Alt or middle-click always uses the default
-    /// browser.
-    FromEvent,
-    /// Follow the setting as a plain click (ignores live modifiers, e.g. terminal Ctrl/Cmd-click).
-    Setting,
-    /// Always open in the OS default browser (e.g. "Open link in default browser" or terminal Shift-click).
+pub enum LinkOpen {
+    /// A click: the pointer's modifiers and button decide.
+    Click,
+    /// A click whose Shift state the caller read itself, as the terminal does.
+    Shift(bool),
+    /// Always the OS default browser, as a menu's "Open in default browser".
     External,
-}
-
-/// Whether a clicked web link opens in the app's browser: where `Settings > Browser` says, or the
-/// other place with Shift (`packages/gui-plugins/src/browser/link.ts`).
-fn click_opens_in_app(links_in_app: bool, alternate: bool) -> bool {
-    links_in_app != alternate
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,16 +42,15 @@ fn copy_link_with_toast(app: &mut App, tx: &mut Tx, text: String) {
 impl App {
     /// Routes a web or app-scheme URL clicked in a session through `browser_policy` and
     /// `Settings > Browser` (`Open links in`), matching official `app-links.ts:22-29`,
-    /// `web-href.ts:16-26`, `browser/link.ts:21-24`, `browser/renderer.tsx:69-75,471-477`,
-    /// and `refusal-bar.tsx:18-63`.
-    pub fn route_web_or_app_link(&mut self, sid: Option<&str>, href: &str, source: LinkSource, mode: LinkClickMode, tx: &mut Tx) {
-        self.route_web_or_app_link_inner(sid, href, source, mode, true, false, tx);
+    /// `render.tsx:212,229`, and `refusal-bar.tsx:18-63`.
+    pub fn route_web_or_app_link(&mut self, sid: Option<&str>, href: &str, source: LinkSource, open: LinkOpen, tx: &mut Tx) {
+        self.route_web_or_app_link_inner(sid, href, source, open, true, false, tx);
     }
 
     /// Routes a web/app link initiated by a third-party plugin or tool call (`Links:Open`),
     /// refusing `artifact://` and same-server `/api/experimental/artifacts/...` preview grants.
     pub fn route_plugin_web_or_app_link(&mut self, sid: Option<&str>, href: &str, source: LinkSource, agent: bool, tx: &mut Tx) {
-        self.route_web_or_app_link_inner(sid, href, source, LinkClickMode::Setting, false, agent, tx);
+        self.route_web_or_app_link_inner(sid, href, source, LinkOpen::Click, false, agent, tx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -68,7 +59,7 @@ impl App {
         sid: Option<&str>,
         href: &str,
         _source: LinkSource,
-        mode: LinkClickMode,
+        open: LinkOpen,
         allow_artifacts: bool,
         agent: bool,
         tx: &mut Tx,
@@ -81,18 +72,6 @@ impl App {
         {
             return;
         }
-        // Match official (`web-href.ts:16-26`, `browser/link.ts:21-24`, `browser/renderer.tsx:69-75`):
-        // Ctrl, Cmd, Alt, or middle-click always opens in the OS default browser; Shift alone sets
-        // `alternate` to open in the other place than `Settings > Browser` (`Open links in`).
-        let (force_external, alternate) = match mode {
-            LinkClickMode::External => (true, false),
-            LinkClickMode::Setting => (false, false),
-            LinkClickMode::FromEvent => {
-                let m = tx.mods();
-                let external = m.ctrl || m.cmd || m.alt || m.logo || tx.button() == PointerButton::Middle;
-                (external, !external && m.shift)
-            }
-        };
         if !allow_artifacts {
             if browser_policy::preview::is_artifact_scheme(trimmed) {
                 return;
@@ -104,7 +83,21 @@ impl App {
                 return;
             }
         }
-        if allow_artifacts && !force_external && !alternate && let Some(sid) = sid {
+        // Match official (`packages/app/src/runtime/plugin/{render.tsx,web-href.ts}`,
+        // `packages/gui-plugins/src/browser/{link.ts,renderer.tsx}`): Shift opens a web link in the
+        // other place than `Settings > Browser` (`Open links in`) picks, and skips the artifact
+        // handler so Shift-click falls through; Ctrl, Cmd, Alt or a middle-click always opens in
+        // the OS default browser.
+        let (alternate, external) = match open {
+            LinkOpen::Click => {
+                let m = tx.mods();
+                (m.shift, m.ctrl || m.cmd || m.alt || m.logo)
+            }
+            LinkOpen::Shift(shift) => (shift, false),
+            LinkOpen::External => (false, true),
+        };
+        let middle = tx.button() == PointerButton::Middle;
+        if allow_artifacts && !external && !alternate && !middle && let Some(sid) = sid {
             let was = crate::panels::panes_shown(self);
             if self.try_open_artifact_link(sid, trimmed) {
                 crate::panels::state::finish_show_pane_tab(self, was, tx);
@@ -121,10 +114,11 @@ impl App {
             if destination_origin(trimmed).is_none() {
                 return;
             }
-            let open_in_pane = !force_external
-                && click_opens_in_app(self.browser_links_enabled(), alternate)
+            let open_in_pane = !external
+                && !middle
                 && sid.is_some()
                 && !self.narrow()
+                && self.browser_links_enabled() != alternate
                 && !self.browser_unsupported_for_links();
             if open_in_pane {
                 self.show_pane_tab(tx, |s| {

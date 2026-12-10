@@ -186,31 +186,65 @@ settings.create = function (env, refresh) {
             }
         }
 
-        // 3. Open links in (`settings-browser-links`)
+        // 3. Open links in (`settings-browser-links`): where a clicked link opens, kept as the `links` boolean.
+        // `settings.tsx` `settings-browser-links`: a `Select` (`SETTING_COLUMN`, 112 wide) of OpenCode and
+        // Default browser, drawn like the site permission's inline trigger.
+        const linksOpenCode = i18n.T("settings.links.opencode");
+        const linksSystem = i18n.T("settings.links.system");
+        const linksLabel = i18n.T("settings.links.title");
         sections.push(ui.settingsList({ key: "settings-browser-links-section" }, [
             ui.settingsRow(
                 {
                     id: "settings-browser-links",
-                    title: i18n.T("settings.links.title"),
+                    title: linksLabel,
                     description: i18n.T("settings.links.description"),
                 },
-                ui.select({
-                    key: "settings-browser-links-select",
-                    label: i18n.T("settings.links.title"),
-                    value: prefs.links ? "opencode" : "system",
-                    options: [
-                        { value: "opencode", label: i18n.T("settings.links.opencode") },
-                        { value: "system", label: i18n.T("settings.links.system") },
-                    ],
-                    onChange: (event) => {
-                        if (event != null && typeof event === "object" && (event.value === "opencode" || event.value === "system")) {
-                            const links = event.value === "opencode";
-                            if (links !== prefs.links) {
-                                env.updatePreferences({ links });
+                ui.row({ w: 112, justify: "end" }, [
+                    ui.row({
+                        key: "settings-browser-links-select",
+                        role: "button",
+                        label: linksLabel,
+                        h: 24,
+                        py: 4,
+                        pl: 8,
+                        pr: 4,
+                        gap: 4,
+                        radius: 4,
+                        align: "center",
+                        hover: "surface-hover",
+                        press: "surface-press",
+                        hoverTransition: "instant",
+                        shrink: true,
+                        minW: 0,
+                        menuTrigger: true,
+                        onPress: async () => {
+                            const picked = await env.Menu.OpenAsync({
+                                anchorKey: "settings-browser-links-select",
+                                label: linksLabel,
+                                align: "end",
+                                minWidth: 160,
+                                items: [
+                                    { id: "opencode", title: linksOpenCode, checked: prefs.links },
+                                    { id: "system", title: linksSystem, checked: !prefs.links },
+                                ],
+                            });
+                            if ((picked === "opencode" || picked === "system") && (picked === "opencode") !== prefs.links) {
+                                env.updatePreferences({ links: picked === "opencode" });
                             }
-                        }
-                    },
-                })
+                        },
+                    }, [
+                        ui.text(prefs.links ? linksOpenCode : linksSystem, {
+                            size: 13,
+                            weight: "medium",
+                            lineHeight: 16,
+                            color: "text-chrome",
+                            truncate: true,
+                            shrink: true,
+                            minW: 0,
+                        }),
+                        ui.icon("select-chevron", { size: 16, color: "icon-weak" }),
+                    ]),
+                ])
             ),
         ]));
 
