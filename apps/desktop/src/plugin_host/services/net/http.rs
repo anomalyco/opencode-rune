@@ -7,7 +7,7 @@ use opencode_plugin_runtime::bindings::{
 };
 use opencode_plugin_spec as spec;
 
-use super::super::{Completer, Data, HostCtx, JsError, JsResult, bytes_of, map};
+use super::super::{Completer, Data, HostCtx, JsError, JsResult, bytes_of, map, json_to_data};
 
 const MAX_HTTP_TEXT_BYTES: u64 = 16 << 20;
 const MAX_HTTP_BINARY_BYTES: u64 = 64 << 20;

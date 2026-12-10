@@ -1,10 +1,11 @@
 //! Schedule finalization: validates stages, system names, and `after` edges, then resolves every
 //! phase into a deterministic execution list.
 
+use std::sync::Arc;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{LifecycleScheduler, Phase, Schedule, SystemMeta};
+use super::{LifecycleScheduler, Phase, SystemMeta};
 
 static NEXT_SCHEDULE_ID: AtomicU64 = AtomicU64::new(1);
 
