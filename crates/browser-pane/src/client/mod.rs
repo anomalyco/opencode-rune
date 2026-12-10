@@ -265,7 +265,7 @@ pub struct BrowserHost {
     /// The scheme pages draw in: 0 not given yet, 1 light, 2 dark.
     color_scheme: std::sync::atomic::AtomicU8,
     /// Target OSR frame rate matching the window's display refresh rate in Hz (0 = not given yet).
-    display_fps: std::sync::atomic::AtomicU32,
+    pub(crate) display_fps: std::sync::atomic::AtomicU32,
     /// The last laid-out page size, so a new tab opens at it instead of 800 × 600 and a resize.
     pub(crate) last_viewport: ((f32, f32), f32),
     #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -391,7 +391,18 @@ impl BrowserHost {
         }
         let fps = (hz.round() as u32).clamp(60, 240);
         if self.display_fps.swap(fps, std::sync::atomic::Ordering::Relaxed) != fps {
-            self.send(HostMsg::SetFrameRate { fps });
+            self.send_display_fps(fps);
+        }
+    }
+
+    pub(crate) fn send_display_fps(&self, fps: u32) {
+        for tab in &self.tabs {
+            if tab.has_engine_tab {
+                self.send(HostMsg::SetFrameRate { tab_id: Some(tab.id), fps });
+            }
+        }
+        if let crate::extensions::PopupState::Open { tab_id, .. } = &self.extensions.popup {
+            self.send(HostMsg::SetFrameRate { tab_id: Some(*tab_id), fps });
         }
     }
 
@@ -527,14 +538,23 @@ impl BrowserHost {
         let effect = self.lock_shared().step(EngineEvent::Shutdown);
         #[cfg(feature = "engine")]
         {
-            let active_sock = match &effect {
-                EngineEffect::Shutdown { sock, .. } => sock.clone(),
-                _ => None,
-            };
-            if let Some(sock) = active_sock.or_else(|| self.engine_socket().ok()) {
-                std::fs::remove_file(sock).ok();
+            if let EngineEffect::Shutdown { sock, unlink_default, .. } = &effect {
+                let target = sock.clone().or_else(|| unlink_default.then(|| self.engine_socket().ok()).flatten());
+                if let Some(sock) = target {
+                    std::fs::remove_file(sock).ok();
+                }
+            }
+            if let EngineEffect::Shutdown { outbox: Some(tx), tx_done, .. } = effect {
+                tx.send(HostMsg::Shutdown).ok();
+                drop(tx);
+                if let Some(done) = tx_done {
+                    let (lock, cvar) = &*done;
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = cvar.wait_timeout_while(guard, std::time::Duration::from_millis(150), |flushed| !*flushed);
+                }
             }
         }
+        #[cfg(not(feature = "engine"))]
         if let EngineEffect::Shutdown { outbox: Some(tx), .. } = effect {
             tx.send(HostMsg::Shutdown).ok();
         }

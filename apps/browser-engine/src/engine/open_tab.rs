@@ -24,6 +24,7 @@ impl EngineManager {
     }
 
     fn abort_open_tab(&mut self, tab_id: u64, preview_grant: Option<&Arc<PreviewGrant>>, cancel_ext_target: bool) {
+        crate::input_fps::remove_pane(tab_id);
         self.release_preview(tab_id, preview_grant);
         self.release_tab_context(tab_id);
         if cancel_ext_target && let Some(ext) = &mut self.extensions {
@@ -296,7 +297,7 @@ impl EngineManager {
         win_info.shared_texture_enabled = i32::from(shared_texture);
         win_info.external_begin_frame_enabled = 0;
 
-        let browser_settings = crate::clipboard_gate::browser_settings(BASE_COLOR, is_preview || agent_driven);
+        let browser_settings = crate::clipboard_gate::browser_settings(tab_id, BASE_COLOR, is_preview || agent_driven);
 
         // Hard fail-closed invariant: an isolated or preview tab must NEVER open without a
         // dedicated `CefRequestContext` (falling back to `None` would open it inside `Default`).

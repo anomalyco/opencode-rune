@@ -40,6 +40,13 @@ fn engine_command(bin: &Path, sock: &Path, profile: &Path, extension_args: &[Str
     // Pipe stderr to a bounded host drain thread (or inherit when tracing) so panics, bind errors,
     // and Chromium fatal messages are preserved without leaking a writable file handle to children.
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(engine_log::stderr_stdio());
+    // Put the engine in its own process group (`pgid == pid`) so hung-engine teardown can kill
+    // the entire CEF process tree (browser + renderer + GPU + utility subprocesses) with `-pgid`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     if let Some((high, low)) = rune::native_surface::windows::adapter_luid() {
         cmd.arg("--adapter-luid").arg(format!("{high},{low}"));
@@ -167,10 +174,12 @@ pub(crate) fn spawn_and_attach(
             return fail_spawn(&link, engine, fault);
         }
     };
+    let mut group = os_proc::ChildGroup::attach(&child);
     if let Some(stderr) = child.stderr.take() {
         link.stderr = Some(engine_log::capture_stderr(stderr, profile.to_path_buf()));
     }
     let Some(stdout) = child.stdout.take() else {
+        group.terminate(&mut child);
         engine_log::log(Some(profile), &format!("gen={} missing stdout pipe", link.generation));
         return link.set(EngineStatus::Failed(Fault::Exited(None).into()));
     };
@@ -183,7 +192,7 @@ pub(crate) fn spawn_and_attach(
         })
         .is_err()
     {
-        child.kill().ok();
+        group.terminate(&mut child);
         engine_log::log(Some(profile), &format!("gen={} listen-thread-spawn-failed", link.generation));
         return link.set(EngineStatus::Failed(Fault::Launch("no thread to start it on".to_owned()).into()));
     }
@@ -195,7 +204,7 @@ pub(crate) fn spawn_and_attach(
             );
         }
         Ok(false) => {
-            let fault = exit_fault(&mut child, engine);
+            let fault = exit_fault(&mut child, &mut group, engine);
             engine_log::log(
                 Some(profile),
                 &format!(
@@ -220,13 +229,14 @@ pub(crate) fn spawn_and_attach(
                     link.stderr_suffix(),
                 ),
             );
-            child.kill().ok();
+            group.terminate(&mut child);
             std::fs::remove_file(&spawn_sock).ok();
             return link.set(EngineStatus::Failed(Fault::Hung.into()));
         }
     }
     rune::marks::mark("browser.engine.listening");
     if !link.current() {
+        reap_detached(child, group);
         return;
     }
     match UnixStream::connect(&spawn_sock) {
@@ -235,7 +245,10 @@ pub(crate) fn spawn_and_attach(
             // Do not kill `child`: on `Stale` a newer generation may already be using it on the
             // same socket, and on `Failed` a newer generation may attach once `lost` released
             // `shared`. An unused engine exits on its own after `RECONNECT_GRACE`.
-            WireResult::Stale | WireResult::Failed => return,
+            WireResult::Stale | WireResult::Failed => {
+                reap_detached(child, group);
+                return;
+            }
         },
         Err(e) => {
             engine_log::log(
@@ -243,8 +256,10 @@ pub(crate) fn spawn_and_attach(
                 &format!("gen={} pid={} connect-failed sock={} err={e}", link.generation, child.id(), spawn_sock.display()),
             );
             if link.current() {
-                child.kill().ok();
+                group.terminate(&mut child);
                 std::fs::remove_file(&spawn_sock).ok();
+            } else {
+                reap_detached(child, group);
             }
             let stderr = link.stderr.as_ref().and_then(engine_log::StderrTail::brief);
             return link.set(EngineStatus::Failed(Fault::Stopped { ended: None, stderr }.into()));
@@ -259,6 +274,7 @@ pub(crate) fn spawn_and_attach(
         .name("opencode-browser-watch".into())
         .spawn(move || {
             let ended = wait_for_end(&mut child);
+            group.release();
             link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::ProcessExited {
                 generation: link.generation,
                 pid,
@@ -285,7 +301,18 @@ fn spawn_fault(err: &std::io::Error) -> Fault {
     Fault::Launch(err.to_string())
 }
 
-fn exit_fault(child: &mut Child, engine: &Installed) -> Fault {
+/// Waits for a superseded child to exit on its own so its Windows Job Object handle stays open
+/// while a newer generation may still use it, and reaps the child once it ends.
+fn reap_detached(mut child: Child, group: os_proc::ChildGroup) {
+    let _ = std::thread::Builder::new()
+        .name("opencode-browser-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+            group.release();
+        });
+}
+
+fn exit_fault(child: &mut Child, group: &mut os_proc::ChildGroup, engine: &Installed) -> Fault {
     #[cfg(not(target_os = "macos"))]
     let _ = engine;
     let status = (0..40)
@@ -299,7 +326,7 @@ fn exit_fault(child: &mut Child, engine: &Installed) -> Fault {
         })
         .flatten();
     if status.is_none() {
-        child.kill().ok();
+        group.terminate(child);
     }
     let code = status.and_then(|s| s.code()).map(|c| c as u32);
     if let Some(code) = code {
@@ -462,8 +489,143 @@ mod os_proc {
     }
 
     #[cfg(windows)]
+    struct WinJob(HANDLE);
+
+    // SAFETY: A Windows Job Object handle is process-wide and safe to terminate or close from any thread.
+    #[cfg(windows)]
+    unsafe impl Send for WinJob {}
+    // SAFETY: The raw kernel handle inside `WinJob` is never mutated after creation.
+    #[cfg(windows)]
+    unsafe impl Sync for WinJob {}
+
+    #[cfg(windows)]
+    impl WinJob {
+        fn attach(child: &std::process::Child) -> Option<Self> {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            };
+            // SAFETY: null security attributes and null name create a new anonymous job object;
+            // wrapping immediately in `Self` ensures `CloseHandle` runs on any early return.
+            let raw = unsafe { CreateJobObjectW(None, None) }.ok()?;
+            if raw.is_invalid() || raw.0.is_null() {
+                return None;
+            }
+            let job = Self(raw);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `job.0` is a live Job Object handle and `info` is valid for its byte size.
+            unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            }
+            .ok()?;
+            let proc_handle = HANDLE(child.as_raw_handle());
+            // SAFETY: `job.0` and `proc_handle` are both live OS handles.
+            unsafe { AssignProcessToJobObject(job.0, proc_handle) }.ok()?;
+            Some(job)
+        }
+
+        fn terminate(&self) -> bool {
+            use windows::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: `self.0` is a live Job Object handle owned by `self`.
+            unsafe { TerminateJobObject(self.0, 1) }.is_ok()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WinJob {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was created by `CreateJobObjectW` and owned exclusively by `self`.
+            unsafe {
+                CloseHandle(self.0).ok();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<WinJob>>> {
+        static JOBS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<WinJob>>>> =
+            std::sync::OnceLock::new();
+        JOBS.get_or_init(Default::default)
+    }
+
+    #[cfg(windows)]
+    fn unregister_job(pid: u32) -> Option<std::sync::Arc<WinJob>> {
+        jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&pid)
+    }
+
+    /// Owns the spawned engine's Windows Job Object (with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+    /// so its entire process tree is terminated on hung-engine kill, host crash, or clean teardown.
+    #[cfg(windows)]
+    pub(super) struct ChildGroup {
+        pid: u32,
+        job: Option<std::sync::Arc<WinJob>>,
+    }
+
+    #[cfg(windows)]
+    impl ChildGroup {
+        pub(super) fn attach(child: &std::process::Child) -> Self {
+            let pid = child.id();
+            let job = WinJob::attach(child).map(std::sync::Arc::new);
+            if let Some(ref j) = job {
+                jobs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(pid, j.clone());
+            }
+            Self { pid, job }
+        }
+
+        pub(super) fn terminate(&mut self, child: &mut std::process::Child) {
+            let _ = unregister_job(self.pid);
+            let terminated = self.job.take().is_some_and(|j| j.terminate());
+            if !terminated {
+                child.kill().ok();
+            }
+        }
+
+        pub(super) fn release(mut self) {
+            let _ = unregister_job(self.pid);
+            drop(self.job.take());
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ChildGroup {
+        fn drop(&mut self) {
+            if self.job.is_some() {
+                let _ = unregister_job(self.pid);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) struct ChildGroup;
+
+    #[cfg(not(windows))]
+    impl ChildGroup {
+        pub(super) fn attach(_child: &std::process::Child) -> Self { Self }
+
+        pub(super) fn terminate(&mut self, child: &mut std::process::Child) {
+            #[cfg(unix)]
+            kill(child.id());
+            child.kill().ok();
+        }
+
+        pub(super) fn release(self) {}
+    }
+
+    #[cfg(windows)]
     pub(super) fn kill(pid: u32) {
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        if let Some(job) = unregister_job(pid) && job.terminate() {
+            return;
+        }
+        // Fallback when no job object was tracked for `pid`.
         // SAFETY: the handle is closed before returning.
         unsafe {
             if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
@@ -476,9 +638,14 @@ mod os_proc {
     #[cfg(unix)]
     pub(super) fn kill(pid: u32) {
         if let Ok(pid) = libc::pid_t::try_from(pid) && pid > 0 {
-            // SAFETY: `pid > 0` targets a single process (never 0 or a negative process group) and
-            // `libc::kill` has no memory preconditions.
+            // SAFETY: `engine_command` spawns every sidecar in its own process group (`pgid == pid`)
+            // via `CommandExt::process_group(0)`. When `pid > 1`, `-pid <= -2` (never `0` or `-1`),
+            // targeting only that process group; `libc::kill` has no memory preconditions. Signal
+            // `pid` directly as well in case the child changed groups.
             unsafe {
+                if pid > 1 {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
                 libc::kill(pid, libc::SIGKILL);
             }
         }

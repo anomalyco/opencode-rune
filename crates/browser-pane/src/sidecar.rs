@@ -104,7 +104,7 @@ impl BrowserHost {
                     // Hold `shared` across `remove_file` so a concurrent `open_tab` cannot observe
                     // the disconnected state and connect to the shutting-down engine's socket.
                     let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let EngineEffect::Shutdown { outbox: Some(tx), sock: active_sock } = shared.step(EngineEvent::Unprepare) {
+                    if let EngineEffect::Shutdown { outbox: Some(tx), sock: active_sock, .. } = shared.step(EngineEvent::Unprepare) {
                         if let Some(sock) = active_sock.or(sock) {
                             std::fs::remove_file(sock).ok();
                         }

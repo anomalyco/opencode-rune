@@ -15,7 +15,7 @@ use std::io::BufReader;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 #[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
@@ -195,11 +195,13 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
     }
     #[cfg(target_os = "linux")]
     let frames_tx = tx.clone();
+    let tx_done = Arc::new((Mutex::new(false), Condvar::new()));
     let attached = link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Attach {
         generation: link.generation,
         origin,
         sock: link.sock.clone(),
         outbox: tx,
+        tx_done: tx_done.clone(),
         early,
     });
     if matches!(attached, EngineEffect::Rejected) {
@@ -213,9 +215,19 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
 
     let asked = answers.clone();
     let chunk_budget = link.preview_chunk_budget.clone();
-    std::thread::Builder::new()
+    struct TxDoneGuard(crate::machine::TxDone);
+    impl Drop for TxDoneGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+    }
+    let tx_done_err = tx_done.clone();
+    let tx_spawn = std::thread::Builder::new()
         .name("rune-browser-tx".into())
         .spawn(move || {
+            let _tx_done = TxDoneGuard(tx_done);
             const MAX_TX_BATCH: usize = 64;
             const TX_BATCH_INIT_CAP: usize = 16;
             const TX_BUF_CAP: usize = 8 * 1024;
@@ -275,8 +287,12 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
             }
             chunk_budget.reset();
             asked.end();
-        })
-        .ok();
+        });
+    if tx_spawn.is_err() {
+        let (lock, cvar) = &*tx_done_err;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
 
     let link = link.clone();
     std::thread::Builder::new()
