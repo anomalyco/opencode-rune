@@ -248,12 +248,31 @@ fn shared_rustls_config() -> Arc<rustls::ClientConfig> {
 #[cfg(not(target_arch = "wasm32"))]
 fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
     let mut store = rustls::RootCertStore::empty();
-    store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
     let started = std::time::Instant::now();
     let system = rustls_native_certs::load_native_certs().certs;
     let count = system.len();
-    store.add_parsable_certificates(system);
-    eprintln!("net-trust: read {count} roots from the system store in {} us", started.elapsed().as_micros());
+    let mut seen: std::collections::HashSet<&[u8]> =
+        std::collections::HashSet::with_capacity(webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + count);
+    store.add_parsable_certificates(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter(|c| seen.insert(c.as_ref()))
+            .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref())),
+    );
+    store.add_parsable_certificates(
+        system
+            .iter()
+            .filter(|c| seen.insert(c.as_ref()))
+            .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref())),
+    );
+    drop(seen);
+    drop(system);
+    store.roots.shrink_to_fit();
+    eprintln!(
+        "net-trust: read {count} roots from the system store in {} us ({} unique roots)",
+        started.elapsed().as_micros(),
+        store.roots.len(),
+    );
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));

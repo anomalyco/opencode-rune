@@ -226,7 +226,7 @@ fn dispatch_server_response(
             match super::session::live_server(app, &key) {
                 Some(srv) => {
                     crate::plugin_host::tasks::run(move || {
-                        finish_server_request(&srv, &method, &clean, body, &params, done);
+                        let _ = finish_server_request(&srv, &method, &clean, body, &params, done, false);
                     });
                 }
                 None => done.complete(server_err(format!("Server {target:?} is not connected"))),
@@ -243,14 +243,35 @@ fn dispatch_server_response(
             (Some(local), Some(own)) => {
                 let local = local.to_owned();
                 crate::plugin_host::tasks::run(move || {
-                    finish_server_request(&own, &method, &local, body, &params, done);
+                    let _ = finish_server_request(&own, &method, &local, body, &params, done, false);
                 });
             }
             (local, _) => {
                 let path = local.map_or(path.clone(), str::to_owned);
+                let goal_probe = (normalize_method(&method) == "POST"
+                    && path.starts_with("/api/rpc/opencode.goal/get"))
+                .then(|| {
+                    let sid = body
+                        .as_ref()?
+                        .get("input")?
+                        .get("sessionID")?
+                        .as_str()
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let srv_id = super::session::server_id(crate::servers::runtime::active(app));
+                    let epoch = crate::plugin_host::dormant::goal_epoch(app);
+                    Some((srv_id, sid, epoch))
+                })
+                .flatten();
                 app.job(move |srv| {
-                    finish_server_request(srv, &method, &path, body, &params, done);
-                    Box::new(|_: &mut App, _: &mut rune::Tx| {}) as crate::jobs::Apply
+                    let settled = finish_server_request(srv, &method, &path, body, &params, done, goal_probe.is_some());
+                    if let (Some((srv_id, sid, epoch)), Some(is_empty)) = (goal_probe, settled) {
+                        Box::new(move |app: &mut App, _: &mut rune::Tx| {
+                            crate::plugin_host::dormant::note_goal_settled(app, &srv_id, &sid, epoch, is_empty);
+                        }) as crate::jobs::Apply
+                    } else {
+                        Box::new(|_: &mut App, _: &mut rune::Tx| {}) as crate::jobs::Apply
+                    }
                 });
             }
         }
@@ -281,6 +302,20 @@ fn normalize_method(method: &str) -> &'static str {
     }
 }
 
+fn goal_response_is_empty(json: Option<&serde_json::Value>) -> Option<bool> {
+    let obj = json?.as_object()?;
+    let output = match obj.get("output") {
+        Some(v) => Some(v),
+        None => obj.get("data").and_then(serde_json::Value::as_object).and_then(|d| d.get("output")),
+    };
+    let has_goal = output
+        .and_then(serde_json::Value::as_object)
+        .and_then(|g| g.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| matches!(s, "active" | "paused" | "complete"));
+    Some(!has_goal)
+}
+
 fn finish_server_request(
     srv: &opencode_kit::client::Server,
     method: &str,
@@ -288,7 +323,8 @@ fn finish_server_request(
     body: Option<serde_json::Value>,
     params: &ServerReqParams,
     done: Completer,
-) {
+    check_goal: bool,
+) -> Option<bool> {
     let m = normalize_method(method);
     let custom =
         params.directory.is_some() || !params.headers.is_empty() || params.timeout.is_some();
@@ -306,7 +342,7 @@ fn finish_server_request(
             ]),
             Err(e) => server_err(e),
         });
-        return;
+        return None;
     }
     match srv.plugin_request(
         m,
@@ -318,6 +354,7 @@ fn finish_server_request(
     ) {
         Ok((status, json, text)) => {
             let ok = (200..300).contains(&status);
+            let goal_empty = (check_goal && ok).then(|| goal_response_is_empty(json.as_ref())).flatten();
             let err = (!ok).then(|| {
                 json.as_ref()
                     .and_then(|v| v["message"].as_str().or_else(|| v["error"].as_str()))
@@ -330,8 +367,12 @@ fn finish_server_request(
                 ("text", Data::String(text)),
                 ("error", err.map_or(Data::Nil, Data::String)),
             ]));
+            goal_empty
         }
-        Err(e) => done.complete(server_err(e)),
+        Err(e) => {
+            done.complete(server_err(e));
+            None
+        }
     }
 }
 
