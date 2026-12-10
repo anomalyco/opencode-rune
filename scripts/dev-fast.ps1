@@ -3,9 +3,9 @@
   Fast edit-compile-run loop for OpenCode (Rune) on Windows.
 
 .DESCRIPTION
-  Runs `opencode-desktop` with the `dev-fast` profile (no PDB, 64 codegen units, `rune` at -O2),
-  skips optional stories and the office feature crate via `--no-default-features --features knobs`,
-  and enables plugin hot reload (`--plugin-hot`).
+  Runs `opencode-desktop` with the `dev-fast` profile (debug = 0 on workspace crates, 64 codegen
+  units, `rune` at -O2), skips optional stories and the office feature crate via
+  `--no-default-features --features knobs`, and enables plugin hot reload (`--plugin-hot`).
 
   Pass `-Sccache` (or `OPENCODE_DEV_SCCACHE=1`) when using `sccache >= 0.21` across multiple
   git worktrees: remaps the worktree root to `/w` via a Cargo `--config` TOML array (preserving
@@ -29,50 +29,82 @@ $useSccache = $Sccache -or $env:OPENCODE_DEV_SCCACHE -eq '1'
 
 $cargoArgs = @('run', '--profile', 'dev-fast', '-p', 'opencode-desktop', '--no-default-features', '--features', $features)
 
-$prevBasedirs = [Environment]::GetEnvironmentVariable('SCCACHE_BASEDIRS', 'Process')
-$prevVerbatim = [Environment]::GetEnvironmentVariable('SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS', 'Process')
+$hadBasedirs = Test-Path Env:SCCACHE_BASEDIRS
+$prevBasedirs = if ($hadBasedirs) { $env:SCCACHE_BASEDIRS } else { $null }
+$hadVerbatim = Test-Path Env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS
+$prevVerbatim = if ($hadVerbatim) { $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS } else { $null }
 $touchedEnv = $false
+
+# Read an optional simple string value from user ~/.cargo/config.toml so launcher exports never
+# clobber Cargo [env] cache protections or mask [build].rustflags.
+function Get-CargoUserConfigText {
+  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+  $cfgPath = Join-Path $cargoHome 'config.toml'
+  if (Test-Path -LiteralPath $cfgPath) { return Get-Content -LiteralPath $cfgPath -Raw }
+  return ''
+}
 
 Push-Location $root
 try {
   if ($useSccache) {
     $touchedEnv = $true
-    # Honor explicit empty SCCACHE_BASEDIRS opt-out; otherwise include the canonical checkout root.
-    if ($null -eq $prevBasedirs) {
-      $env:SCCACHE_BASEDIRS = $root
-    } elseif ($prevBasedirs.Length -gt 0) {
-      $parts = $prevBasedirs -split ';'
-      if ($parts -notcontains $root) {
-        $env:SCCACHE_BASEDIRS = "$root;$prevBasedirs"
-      }
-    }
+    $userCfgText = Get-CargoUserConfigText
 
-    # Always keep CARGO_MANIFEST_DIR & CARGO_MANIFEST_PATH verbatim so apps/desktop loads this worktree's plugins.
-    $verbatimList = [System.Collections.Generic.List[string]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($prevVerbatim)) {
-      foreach ($item in ($prevVerbatim -split ',')) {
-        $t = $item.Trim()
-        if ($t) { $verbatimList.Add($t) }
-      }
-    }
-    foreach ($req in @('CARGO_MANIFEST_DIR', 'CARGO_MANIFEST_PATH')) {
-      if ($verbatimList -notcontains $req) { $verbatimList.Add($req) }
-    }
-    $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = ($verbatimList -join ',')
-
-    $hasRustflags = ($null -ne [Environment]::GetEnvironmentVariable('RUSTFLAGS', 'Process')) -or
-                    ($null -ne [Environment]::GetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', 'Process'))
-    if ($hasRustflags) {
-      Write-Warning 'dev-fast: RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS is set; skipping --remap-path-prefix injection.'
+    # Honor explicit empty SCCACHE_BASEDIRS opt-out (skip both basedir and /w remap).
+    $explicitEmptyBasedirs = $hadBasedirs -and ($prevBasedirs.Length -eq 0)
+    if ($explicitEmptyBasedirs) {
+      Write-Warning 'dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection.'
     } else {
-      $hostTriple = ((rustc -vV | Select-String '^host: ').Line -replace '^host: ', '').Trim()
-      $rfVar = 'CARGO_TARGET_' + ($hostTriple.ToUpperInvariant() -replace '[-.]', '_') + '_RUSTFLAGS'
-      if ($null -ne [Environment]::GetEnvironmentVariable($rfVar, 'Process')) {
-        Write-Warning "dev-fast: $rfVar is set; skipping --remap-path-prefix injection."
+      # Merge shell SCCACHE_BASEDIRS with any Cargo [env] SCCACHE_BASEDIRS so configured roots survive.
+      $basedirsList = [System.Collections.Generic.List[string]]::new()
+      $basedirsList.Add($root)
+      $sources = @()
+      if ($hadBasedirs) { $sources += $prevBasedirs }
+      if ($userCfgText -match '(?m)^s*SCCACHE_BASEDIRSs*=s*["'']([^"'']*)["'']') {
+        $sources += $Matches[1]
+      }
+      foreach ($src in $sources) {
+        foreach ($part in ($src -split ';')) {
+          $p = $part.Trim()
+          if ($p -and ($basedirsList -notcontains $p)) { $basedirsList.Add($p) }
+        }
+      }
+      $env:SCCACHE_BASEDIRS = ($basedirsList -join ';')
+
+      # Merge shell + Cargo [env] verbatim env-deps and ensure CARGO_MANIFEST_DIR/PATH stay verbatim.
+      $verbatimList = [System.Collections.Generic.List[string]]::new()
+      $vSources = @()
+      if ($hadVerbatim) { $vSources += $prevVerbatim }
+      if ($userCfgText -match '(?m)^s*SCCACHE_BASEDIRS_VERBATIM_ENV_DEPSs*=s*["'']([^"'']*)["'']') {
+        $vSources += $Matches[1]
+      }
+      foreach ($src in $vSources) {
+        foreach ($item in ($src -split ',')) {
+          $t = $item.Trim()
+          if ($t -and ($verbatimList -notcontains $t)) { $verbatimList.Add($t) }
+        }
+      }
+      foreach ($req in @('CARGO_MANIFEST_DIR', 'CARGO_MANIFEST_PATH')) {
+        if ($verbatimList -notcontains $req) { $verbatimList.Add($req) }
+      }
+      $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = ($verbatimList -join ',')
+
+      $hasGlobalFlags = (Test-Path Env:RUSTFLAGS) -or
+                        (Test-Path Env:CARGO_ENCODED_RUSTFLAGS) -or
+                        (Test-Path Env:CARGO_BUILD_RUSTFLAGS) -or
+                        ($userCfgText -match '(?ms)^s*[build][^[]*^s*rustflagss*=')
+      if ($hasGlobalFlags) {
+        Write-Warning 'dev-fast: RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS / build.rustflags is set; skipping --remap-path-prefix injection.'
       } else {
-        # Serialize as a TOML basic string inside a 1-element array so spaces and backslashes never split.
-        $escapedFlag = "--remap-path-prefix=$root=/w" | ConvertTo-Json -Compress
-        $cargoArgs += @('--config', "target.$hostTriple.rustflags=[$escapedFlag]")
+        $hostTriple = ((rustc -vV | Select-String '^host: ').Line -replace '^host: ', '').Trim()
+        $rfVar = 'CARGO_TARGET_' + ($hostTriple.ToUpperInvariant() -replace '[-.]', '_') + '_RUSTFLAGS'
+        if (Test-Path "Env:$rfVar") {
+          Write-Warning "dev-fast: $rfVar is set; skipping --remap-path-prefix injection."
+        } else {
+          # Serialize as a TOML basic string inside a 1-element array so spaces and backslashes never split.
+          $escapedFlag = "--remap-path-prefix=$root=/w" | ConvertTo-Json -Compress
+          $cargoArgs += @('--config', "target.$hostTriple.rustflags=[$escapedFlag]")
+        }
       }
     }
   }
@@ -83,7 +115,15 @@ try {
 } finally {
   Pop-Location
   if ($touchedEnv) {
-    [Environment]::SetEnvironmentVariable('SCCACHE_BASEDIRS', $prevBasedirs, 'Process')
-    [Environment]::SetEnvironmentVariable('SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS', $prevVerbatim, 'Process')
+    if ($hadBasedirs) {
+      $env:SCCACHE_BASEDIRS = $prevBasedirs
+    } else {
+      Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue
+    }
+    if ($hadVerbatim) {
+      $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = $prevVerbatim
+    } else {
+      Remove-Item Env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS -ErrorAction SilentlyContinue
+    }
   }
 }
