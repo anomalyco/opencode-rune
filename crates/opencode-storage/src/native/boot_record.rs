@@ -334,7 +334,7 @@ fn leaf_blob(file: &std::fs::File, first: &[u8], page_size: usize, usable: usize
     }
     let at = usize::from(u16::from_be_bytes([phdr[8], phdr[9]]));
     let (payload, n) = varint(page.get(at..)?)?;
-    let (rowid, m) = varint(page.get(at.checked_add(n)?)?)?;
+    let (rowid, m) = varint(page.get(at.checked_add(n)?..)?)?;
     if rowid != 1 {
         return None;
     }
@@ -383,7 +383,7 @@ fn data_column(record: &[u8]) -> Option<(usize, usize)> {
     let (header, h) = varint(record)?;
     let header = usize::try_from(header).ok()?;
     let (t0, k0) = varint(record.get(h..)?)?;
-    let (t1, _) = varint(record.get(h.checked_add(k0)?)?)?;
+    let (t1, _) = varint(record.get(h.checked_add(k0)?..)?)?;
     if t1 < 12 || t1 % 2 != 0 {
         return None;
     }
