@@ -22,6 +22,8 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+mod unix_mounts;
+#[cfg(unix)]
 pub use unix::{final_path_of, fstat_of};
 #[cfg(windows)]
 mod windows;
