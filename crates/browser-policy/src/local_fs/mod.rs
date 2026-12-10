@@ -182,11 +182,11 @@ pub fn verify_within_root(target_lex: &str, root: &str, require_existing_leaf: b
 }
 
 /// Verifies on explicit user click (for example local media playback) that `raw` resolves to an
-/// existing **local regular file**, permitting local symlinks and junctions (including macOS
-/// `/tmp -> /private/tmp`, `/var -> /private/var`, symlinked ancestors, and symlinks directly to
-/// a local regular file, bounded to 40 hops) while strictly blocking UNC, mapped/`subst`-to-UNC
-/// drives, SMB/NFS/network mounts, autofs triggers, directories, devices, FIFOs, and sockets
-/// BEFORE any non-local path is traversed.
+/// existing **local regular file**, permitting local fixed/removable drives and local symlinks or
+/// junctions (including macOS `/tmp -> /private/tmp`, `/var -> /private/var`, symlinked ancestors,
+/// and symlinks directly to a local regular file, up to 40 hops) while strictly blocking UNC,
+/// remote/mapped/`subst`-to-UNC drives, SMB/NFS/network/non-local-FUSE mounts, autofs triggers,
+/// directories, devices, FIFOs, and sockets BEFORE any non-local path is traversed.
 pub fn verify_local_regular_file(raw: &str) -> Result<VerifiedLocalPath, LocalPathError> {
     let Some(clean) = safe_local_reveal_path(raw) else {
         return Err(LocalPathError::UnsafePath);

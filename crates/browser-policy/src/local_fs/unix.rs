@@ -6,25 +6,12 @@ use super::{LocalPathError, VerifiedLocalPath};
 use crate::local_path::{is_unix_autofs_path, safe_local_reveal_path};
 
 const MAX_ROOT_ALIAS_HOPS: u8 = 8;
-const MAX_MEDIA_SYMLINK_HOPS: u8 = 40;
+const MAX_SYMLINK_HOPS: u8 = 40;
 
 #[cfg(target_os = "linux")]
-const STAT_AT_FLAGS: libc::c_int = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+const MEDIA_STAT_AT_FLAGS: libc::c_int = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
 #[cfg(not(target_os = "linux"))]
-const STAT_AT_FLAGS: libc::c_int = libc::AT_SYMLINK_NOFOLLOW;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WalkTarget {
-    Any,
-    Dir,
-    RegularFile,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SymlinkPolicy {
-    Forbid,
-    Follow { hops: u8, max_hops: u8 },
-}
+const MEDIA_STAT_AT_FLAGS: libc::c_int = libc::AT_SYMLINK_NOFOLLOW;
 
 pub(super) struct OwnedFd(i32);
 impl Drop for OwnedFd {
@@ -75,23 +62,6 @@ pub fn final_path_of(_fd: i32) -> Option<String> {
     None
 }
 
-#[cfg(target_os = "macos")]
-fn fstype_is(raw: &[libc::c_char], name: &[u8]) -> bool {
-    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-    end == name.len() && raw[..end].iter().zip(name).all(|(&c, &b)| (c as u8).eq_ignore_ascii_case(&b))
-}
-
-fn fstatat_nofollow(dir_fd: i32, c_seg: &CString) -> Result<libc::stat, i32> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `dir_fd` is an open directory fd, `c_seg` is NUL-terminated, and `st` is writable.
-    let rc = unsafe { libc::fstatat(dir_fd, c_seg.as_ptr(), st.as_mut_ptr(), STAT_AT_FLAGS) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-    }
-    // SAFETY: `fstatat` succeeded and initialized `st`.
-    Ok(unsafe { st.assume_init() })
-}
-
 fn is_local_mount(fd: i32) -> bool {
     let mut stfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: `stfs` is valid writable memory for `fstatfs`.
@@ -103,13 +73,6 @@ fn is_local_mount(fd: i32) -> bool {
     #[cfg(target_os = "macos")]
     {
         (stfs.f_flags & libc::MNT_LOCAL as u32) != 0
-            && !fstype_is(&stfs.f_fstypename, b"autofs")
-            && !fstype_is(&stfs.f_fstypename, b"smbfs")
-            && !fstype_is(&stfs.f_fstypename, b"nfs")
-            && !fstype_is(&stfs.f_fstypename, b"webdav")
-            && !fstype_is(&stfs.f_fstypename, b"afpfs")
-            && !fstype_is(&stfs.f_fstypename, b"ftp")
-            && !fstype_is(&stfs.f_fstypename, b"cifs")
     }
     #[cfg(target_os = "linux")]
     {
@@ -124,7 +87,6 @@ fn is_local_mount(fd: i32) -> bool {
                 | 0x564C // NCP_SUPER_MAGIC
                 | 0x7375_7245 // CODA_SUPER_MAGIC
                 | 0x5346_414F // AFS_SUPER_MAGIC
-                | 0x6B41_4653 // AFS_FS_MAGIC
                 | 0x0102_1997 // V9FS_MAGIC
                 | 0x00C3_6400 // CEPH_SUPER_MAGIC
         )
@@ -166,17 +128,7 @@ fn readlink_at(dir_fd: i32, c_seg: &CString) -> Option<String> {
     String::from_utf8(buf[..len as usize].to_vec()).ok()
 }
 
-fn join_unix_symlink(
-    prefix_segs: &[&str],
-    link_target: &str,
-    rest: &[&str],
-) -> Result<String, LocalPathError> {
-    if link_target.is_empty() {
-        return Err(LocalPathError::UnsafePath);
-    }
-    if link_target.starts_with("//") || link_target.starts_with(r"\\") {
-        return Err(LocalPathError::NonLocalDrive);
-    }
+fn join_unix_symlink(prefix_segs: &[&str], link_target: &str, rest: &[&str]) -> Option<String> {
     let mut stack: Vec<String> = if link_target.starts_with('/') {
         Vec::new()
     } else {
@@ -193,30 +145,23 @@ fn join_unix_symlink(
     }
     let resolved = if stack.is_empty() { "/".to_owned() } else { format!("/{}", stack.join("/")) };
     if is_unix_autofs_path(&resolved) {
-        return Err(LocalPathError::NonLocalDrive);
+        return None;
     }
-    safe_local_reveal_path(&resolved).ok_or(LocalPathError::UnsafePath)
+    safe_local_reveal_path(&resolved)
 }
 
-/// Component-wise local walk from `/`: checks `is_local_mount` at every directory, inspects each
-/// entry with `fstatat(..., AT_SYMLINK_NOFOLLOW [| AT_NO_AUTOMOUNT])` BEFORE `openat` so special
-/// files (devices/FIFOs/sockets) are never opened, and follows symlinks only when `symlinks` is
-/// `SymlinkPolicy::Follow` (validating every resolved target off autofs/network mounts before
-/// traversing it). Uses kernel `F_GETPATH` (macOS) / `/proc/self/fd` (Linux) on the verified open
-/// descriptor so canonical APFS casing is always returned.
+/// Resolves a local workspace root directory once up front: allows symlink aliases whose target
+/// resolves to another verified `MNT_LOCAL` / non-network directory (such as macOS workspace
+/// links or Fedora Silverblue `/home -> /var/home`), refusing autofs and network mounts BEFORE
+/// traversing them. Uses kernel `F_GETPATH` (macOS) / `/proc/self/fd` (Linux) on the verified
+/// open directory descriptor so canonical APFS casing is always returned.
 fn walk_open(
     clean: &str,
-    target: WalkTarget,
-    symlinks: SymlinkPolicy,
+    require_dir: bool,
+    alias_hops: Option<u8>,
 ) -> Result<(VerifiedLocalPath, OwnedFd), LocalPathError> {
-    if let SymlinkPolicy::Follow { hops, max_hops } = symlinks
-        && hops >= max_hops
-    {
-        return Err(if target == WalkTarget::RegularFile {
-            LocalPathError::TooManySymlinks
-        } else {
-            LocalPathError::SymlinkOrReparse
-        });
+    if alias_hops.is_some_and(|h| h >= MAX_ROOT_ALIAS_HOPS) {
+        return Err(LocalPathError::SymlinkOrReparse);
     }
     if is_unix_autofs_path(clean) {
         return Err(LocalPathError::NonLocalDrive);
@@ -234,9 +179,6 @@ fn walk_open(
     }
     let segs: Vec<&str> = walked.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     if segs.is_empty() {
-        if target == WalkTarget::RegularFile {
-            return Err(LocalPathError::NotRegularFile);
-        }
         return Ok((VerifiedLocalPath { path: "/".into(), is_dir: true, is_file: false }, held));
     }
     for (idx, seg) in segs.iter().enumerate() {
@@ -245,58 +187,21 @@ fn walk_open(
         }
         let c_seg = CString::new(*seg).map_err(|_| LocalPathError::UnsafePath)?;
         let is_last = idx + 1 == segs.len();
-        let pre = match fstatat_nofollow(held.0, &c_seg) {
-            Ok(st) => st,
-            Err(libc::ENOENT) => return Err(LocalPathError::NotFound),
-            Err(_) => return Err(LocalPathError::UnsafePath),
-        };
-        let pre_kind = pre.st_mode & libc::S_IFMT;
-        if pre_kind == libc::S_IFLNK {
-            let SymlinkPolicy::Follow { hops, max_hops } = symlinks else {
-                return Err(LocalPathError::SymlinkOrReparse);
-            };
-            let link_target = readlink_at(held.0, &c_seg).ok_or(LocalPathError::UnsafePath)?;
-            let next_clean = join_unix_symlink(&segs[..idx], &link_target, &segs[idx + 1..])?;
-            return walk_open(&next_clean, target, SymlinkPolicy::Follow { hops: hops + 1, max_hops });
-        }
-        if !is_last {
-            if pre_kind != libc::S_IFDIR {
-                return Err(if target == WalkTarget::Dir {
-                    LocalPathError::UnsafePath
-                } else {
-                    LocalPathError::NotFound
-                });
-            }
-        } else {
-            match target {
-                WalkTarget::Dir if pre_kind != libc::S_IFDIR => return Err(LocalPathError::UnsafePath),
-                WalkTarget::RegularFile if pre_kind != libc::S_IFREG => {
-                    return Err(LocalPathError::NotRegularFile);
-                }
-                WalkTarget::Any if pre_kind != libc::S_IFDIR && pre_kind != libc::S_IFREG => {
-                    return Err(LocalPathError::UnsafePath);
-                }
-                _ => {}
-            }
-        }
         let flags = libc::O_RDONLY
             | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
-            | if !is_last || target == WalkTarget::Dir {
-                libc::O_DIRECTORY
-            } else {
-                libc::O_NONBLOCK
-            };
+            | if !is_last || require_dir { libc::O_DIRECTORY } else { libc::O_NONBLOCK };
         // SAFETY: `held.0` is an open directory fd and `c_seg` is a NUL-terminated component.
         let next = unsafe { libc::openat(held.0, c_seg.as_ptr(), flags) };
         if next < 0 {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if let SymlinkPolicy::Follow { hops, max_hops } = symlinks
+            if let Some(hops) = alias_hops
                 && (err == libc::ELOOP || err == libc::ENOTDIR)
-                && let Some(link_target) = readlink_at(held.0, &c_seg)
+                && let Some(target) = readlink_at(held.0, &c_seg)
             {
-                let next_clean = join_unix_symlink(&segs[..idx], &link_target, &segs[idx + 1..])?;
-                return walk_open(&next_clean, target, SymlinkPolicy::Follow { hops: hops + 1, max_hops });
+                let next_clean = join_unix_symlink(&segs[..idx], &target, &segs[idx + 1..])
+                    .ok_or(LocalPathError::NonLocalDrive)?;
+                return walk_open(&next_clean, true, Some(hops + 1));
             }
             return Err(match err {
                 libc::ENOENT => LocalPathError::NotFound,
@@ -313,23 +218,20 @@ fn walk_open(
         if is_last {
             let is_dir = kind == libc::S_IFDIR;
             let is_file = kind == libc::S_IFREG;
-            match target {
-                WalkTarget::Dir if !is_dir => return Err(LocalPathError::UnsafePath),
-                WalkTarget::RegularFile if !is_file => return Err(LocalPathError::NotRegularFile),
-                WalkTarget::Any if !is_dir && !is_file => return Err(LocalPathError::UnsafePath),
-                _ => {}
+            if (require_dir && !is_dir) || (!is_dir && !is_file) {
+                return Err(LocalPathError::UnsafePath);
             }
             #[cfg(target_os = "macos")]
             let canonical = final_path_of(held.0).ok_or(LocalPathError::UnsafePath)?;
             #[cfg(not(target_os = "macos"))]
             let canonical = final_path_of(held.0).unwrap_or(walked);
-            if matches!(symlinks, SymlinkPolicy::Follow { .. }) && is_unix_autofs_path(&canonical) {
+            if alias_hops.is_some() && is_unix_autofs_path(&canonical) {
                 return Err(LocalPathError::NonLocalDrive);
             }
             return Ok((VerifiedLocalPath { path: canonical, is_dir, is_file }, held));
         }
         if kind != libc::S_IFDIR {
-            return Err(if target == WalkTarget::Dir {
+            return Err(if alias_hops.is_some() {
                 LocalPathError::UnsafePath
             } else {
                 LocalPathError::NotFound
@@ -340,24 +242,392 @@ fn walk_open(
 }
 
 pub(super) fn resolve_root_open(clean: &str, hops: u8) -> Result<(VerifiedLocalPath, OwnedFd), LocalPathError> {
-    walk_open(clean, WalkTarget::Dir, SymlinkPolicy::Follow { hops, max_hops: MAX_ROOT_ALIAS_HOPS })
+    walk_open(clean, true, Some(hops))
 }
 
 fn verify_path_open(clean: &str, require_dir: bool) -> Result<(VerifiedLocalPath, OwnedFd), LocalPathError> {
-    walk_open(clean, if require_dir { WalkTarget::Dir } else { WalkTarget::Any }, SymlinkPolicy::Forbid)
+    walk_open(clean, require_dir, None)
 }
 
 pub(super) fn verify_path(clean: &str) -> Result<VerifiedLocalPath, LocalPathError> {
     verify_path_open(clean, false).map(|(verified, _)| verified)
 }
 
+fn fstatat_nofollow(dir_fd: i32, c_seg: &CString) -> Result<libc::stat, i32> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is an open directory fd, `c_seg` is NUL-terminated, and `st` is writable.
+    let rc = unsafe { libc::fstatat(dir_fd, c_seg.as_ptr(), st.as_mut_ptr(), MEDIA_STAT_AT_FLAGS) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn fstype_is(raw: &[libc::c_char], name: &[u8]) -> bool {
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    end == name.len() && raw[..end].iter().zip(name).all(|(&c, &b)| (c as u8).eq_ignore_ascii_case(&b))
+}
+
+#[cfg(target_os = "macos")]
+fn is_local_macos_statfs(stfs: &libc::statfs) -> bool {
+    const BLOCKED: &[&[u8]] = &[b"autofs", b"smbfs", b"nfs", b"webdav", b"afpfs", b"ftp", b"cifs"];
+    (stfs.f_flags & libc::MNT_LOCAL as u32) != 0
+        && !BLOCKED.iter().any(|name| fstype_is(&stfs.f_fstypename, name))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cstr(raw: &[libc::c_char]) -> Option<String> {
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let bytes: Vec<u8> = raw[..end].iter().map(|&c| c as u8).collect();
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mount_path_matches(mnt_on: &str, child_path: &str) -> bool {
+    const DATA_PREFIX: &str = "/System/Volumes/Data";
+    let strip = |p: &str| {
+        let trimmed = p.trim_end_matches('/');
+        let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+        trimmed
+            .strip_prefix(DATA_PREFIX)
+            .filter(|rest| rest.starts_with('/'))
+            .unwrap_or(trimmed)
+    };
+    strip(mnt_on).eq_ignore_ascii_case(strip(child_path))
+}
+
+/// Checks the macOS kernel's cached mount table via `getfsstat(..., MNT_NOWAIT)` (never contacts
+/// remote servers or triggers autofs) so a non-local or `autofs` mountpoint at `child_path` is
+/// rejected BEFORE `fstatat` / `openat` descends into it.
+#[cfg(target_os = "macos")]
+fn macos_child_mount_is_local(child_path: &str) -> bool {
+    // SAFETY: Passing NULL with size 0 queries the active mount count without blocking (`MNT_NOWAIT`).
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return false;
+    }
+    let cap = (count as usize).saturating_add(8);
+    let Some(byte_len) = cap.checked_mul(std::mem::size_of::<libc::statfs>()) else {
+        return false;
+    };
+    let Ok(bufsize) = libc::c_int::try_from(byte_len) else {
+        return false;
+    };
+    let mut entries: Vec<std::mem::MaybeUninit<libc::statfs>> = Vec::with_capacity(cap);
+    entries.resize_with(cap, std::mem::MaybeUninit::uninit);
+    // SAFETY: `entries` has writable space for `bufsize` bytes of `libc::statfs`.
+    let n = unsafe { libc::getfsstat(entries.as_mut_ptr().cast(), bufsize, libc::MNT_NOWAIT) };
+    if n <= 0 {
+        return false;
+    }
+    let filled = (n as usize).min(cap);
+    for slot in &entries[..filled] {
+        // SAFETY: `getfsstat` initialized the first `filled` `libc::statfs` entries.
+        let stfs = unsafe { slot.assume_init_ref() };
+        if let Some(mnt_on) = macos_cstr(&stfs.f_mntonname)
+            && macos_mount_path_matches(&mnt_on, child_path)
+            && !is_local_macos_statfs(stfs)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn parse_mountinfo_line(line: &str) -> Option<(&str, &str, &str, &str)> {
+    let (left, right) = line.split_once(" - ")?;
+    let mut left_it = left.split(' ');
+    let _mnt_id = left_it.next()?;
+    let _parent_id = left_it.next()?;
+    let dev = left_it.next()?;
+    let _root = left_it.next()?;
+    let mountpoint = left_it.next()?;
+    let mut right_it = right.split(' ');
+    let fstype = right_it.next()?;
+    let source = right_it.next()?;
+    Some((dev, mountpoint, fstype, source))
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let v = ((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn is_local_linux_mountinfo(fstype: &str, source: &str) -> bool {
+    const BLOCKED: &[&str] = &[
+        "autofs", "nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "9p", "ceph", "lustre",
+        "glusterfs", "afs", "coda", "ncpfs", "davfs", "davfs2", "sshfs", "ftpfs", "webdav",
+        "fusectl",
+    ];
+    const LOCAL_FUSE: &[&str] = &[
+        "fuse.ntfs", "fuse.ntfs-3g", "fuse.exfat", "fuse.fuse-overlayfs", "fuse.overlayfs",
+        "fuse.bindfs", "fuse.mergerfs", "fuse.gocryptfs", "fuse.encfs", "fuse.cryfs",
+        "fuse.squashfuse",
+    ];
+    let ft = fstype.to_ascii_lowercase();
+    if BLOCKED.contains(&ft.as_str()) {
+        return false;
+    }
+    if ft == "fuse" || ft.starts_with("fuse.") || ft == "fuseblk" {
+        let src = source.to_ascii_lowercase();
+        let remote = src.starts_with("//")
+            || src.starts_with("\\\\")
+            || src.contains("://")
+            || (src.contains(':') && !src.starts_with('/'));
+        if remote {
+            return false;
+        }
+        if ft == "fuseblk" {
+            return source.starts_with("/dev/");
+        }
+        // Fail closed on network/arbitrary FUSE (sshfs, glusterfs, gvfsd-fuse, rclone, s3fs, etc.).
+        return LOCAL_FUSE.contains(&ft.as_str());
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mountinfo_allows_dev(dev: libc::dev_t, child_path: Option<&str>, require_found: bool) -> bool {
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return !require_found;
+    };
+    let dev_key = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let mut matched = false;
+    for line in text.lines() {
+        let Some((m_dev, m_point, fstype, source)) = parse_mountinfo_line(line) else {
+            continue;
+        };
+        let dev_hit = m_dev == dev_key;
+        let path_hit = child_path.is_some_and(|p| unescape_mountinfo_path(m_point) == p);
+        if dev_hit || path_hit {
+            matched = true;
+            if !is_local_linux_mountinfo(fstype, source) {
+                return false;
+            }
+        }
+    }
+    !require_found || matched
+}
+
+fn is_local_media_mount(fd: i32, dev: Option<libc::dev_t>) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    let _ = dev;
+    let mut stfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `stfs` is valid writable memory for `fstatfs`.
+    if unsafe { libc::fstatfs(fd, stfs.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatfs` succeeded and initialized `stfs`.
+    let stfs = unsafe { stfs.assume_init() };
+    #[cfg(target_os = "macos")]
+    {
+        is_local_macos_statfs(&stfs)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+        let magic = stfs.f_type as u64;
+        if magic == FUSE_SUPER_MAGIC {
+            let Some(d) = dev.or_else(|| fstat_of(fd).map(|s| s.st_dev)) else {
+                return false;
+            };
+            return linux_mountinfo_allows_dev(d, None, true);
+        }
+        !matches!(
+            magic,
+            0x6969 // NFS_SUPER_MAGIC
+                | 0x517B // SMB_SUPER_MAGIC
+                | 0xFE53_4D42 // SMB2_MAGIC_NUMBER
+                | 0xFF53_4D42 // CIFS_MAGIC_NUMBER
+                | 0x0187 // AUTOFS_SUPER_MAGIC
+                | 0x564C // NCP_SUPER_MAGIC
+                | 0x7375_7245 // CODA_SUPER_MAGIC
+                | 0x5346_414F // AFS_SUPER_MAGIC
+                | 0x6B41_4653 // AFS_FS_MAGIC
+                | 0x0102_1997 // V9FS_MAGIC (9p)
+                | 0x00C3_6400 // CEPH_SUPER_MAGIC
+                | 0x0BD0_0BD0 // LL_SUPER_MAGIC (Lustre)
+                | 0x6573_5543 // FUSE_CTL_SUPER_MAGIC
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stfs;
+        true
+    }
+}
+
+fn join_unix_media_symlink(
+    prefix_segs: &[&str],
+    link_target: &str,
+    rest: &[&str],
+) -> Result<String, LocalPathError> {
+    if link_target.is_empty() {
+        return Err(LocalPathError::UnsafePath);
+    }
+    if link_target.starts_with("//") || link_target.starts_with(r"\\") {
+        return Err(LocalPathError::NonLocalDrive);
+    }
+    join_unix_symlink(prefix_segs, link_target, rest).ok_or(LocalPathError::NonLocalDrive)
+}
+
+/// Media-only component-wise local regular-file walk from `/`: verifies `fstatfs` on `dirfd` and
+/// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW [| AT_NO_AUTOMOUNT])` BEFORE calling `openat`,
+/// rejects mount crossings onto autofs / network / non-local FUSE mounts BEFORE descending,
+/// refuses special files (devices/FIFOs/sockets) and directories BEFORE `openat`, and follows
+/// local symlinks up to [`MAX_SYMLINK_HOPS`] (40) hops cleanly.
+fn walk_regular_file(clean: &str, hops: u8) -> Result<VerifiedLocalPath, LocalPathError> {
+    if hops > MAX_SYMLINK_HOPS {
+        return Err(LocalPathError::TooManySymlinks);
+    }
+    if is_unix_autofs_path(clean) {
+        return Err(LocalPathError::NonLocalDrive);
+    }
+    let walked = normalize_unix_root(clean);
+    let root_c = CString::new("/").map_err(|_| LocalPathError::UnsafePath)?;
+    // SAFETY: constant NUL-terminated path "/".
+    let root_fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if root_fd < 0 {
+        return Err(LocalPathError::UnsafePath);
+    }
+    let mut held = OwnedFd(root_fd);
+    let mut dir_dev = fstat_of(held.0).ok_or(LocalPathError::UnsafePath)?.st_dev;
+    if !is_local_media_mount(held.0, Some(dir_dev)) {
+        return Err(LocalPathError::NonLocalDrive);
+    }
+    let segs: Vec<&str> = walked.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if segs.is_empty() {
+        return Err(LocalPathError::NotRegularFile);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut cur_path = String::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        if *seg == ".." {
+            return Err(LocalPathError::UnsafePath);
+        }
+        if !is_local_media_mount(held.0, Some(dir_dev)) {
+            return Err(LocalPathError::NonLocalDrive);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let child_path = {
+            let base = final_path_of(held.0).unwrap_or_else(|| {
+                if cur_path.is_empty() { "/".to_owned() } else { cur_path.clone() }
+            });
+            if base == "/" { format!("/{seg}") } else { format!("{base}/{seg}") }
+        };
+        #[cfg(target_os = "macos")]
+        if !macos_child_mount_is_local(&child_path) {
+            return Err(LocalPathError::NonLocalDrive);
+        }
+        let c_seg = CString::new(*seg).map_err(|_| LocalPathError::UnsafePath)?;
+        let is_last = idx + 1 == segs.len();
+        let pre = match fstatat_nofollow(held.0, &c_seg) {
+            Ok(st) => st,
+            Err(libc::ENOENT) => return Err(LocalPathError::NotFound),
+            Err(_) => return Err(LocalPathError::UnsafePath),
+        };
+        if pre.st_dev != dir_dev {
+            #[cfg(target_os = "macos")]
+            if !macos_child_mount_is_local(&child_path) {
+                return Err(LocalPathError::NonLocalDrive);
+            }
+            #[cfg(target_os = "linux")]
+            if !linux_mountinfo_allows_dev(pre.st_dev, Some(&child_path), false) {
+                return Err(LocalPathError::NonLocalDrive);
+            }
+        }
+        let pre_kind = pre.st_mode & libc::S_IFMT;
+        if pre_kind == libc::S_IFLNK {
+            let link_target = readlink_at(held.0, &c_seg).ok_or(LocalPathError::UnsafePath)?;
+            let next_clean = join_unix_media_symlink(&segs[..idx], &link_target, &segs[idx + 1..])?;
+            drop(held);
+            return walk_regular_file(&next_clean, hops + 1);
+        }
+        if !is_last {
+            if pre_kind != libc::S_IFDIR {
+                return Err(LocalPathError::NotFound);
+            }
+        } else if pre_kind != libc::S_IFREG {
+            return Err(LocalPathError::NotRegularFile);
+        }
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if !is_last { libc::O_DIRECTORY } else { libc::O_NONBLOCK };
+        // SAFETY: `held.0` is an open directory fd and `c_seg` is a NUL-terminated component.
+        let next = unsafe { libc::openat(held.0, c_seg.as_ptr(), flags) };
+        if next < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if (err == libc::ELOOP || err == libc::ENOTDIR)
+                && let Some(link_target) = readlink_at(held.0, &c_seg)
+            {
+                let next_clean = join_unix_media_symlink(&segs[..idx], &link_target, &segs[idx + 1..])?;
+                drop(held);
+                return walk_regular_file(&next_clean, hops + 1);
+            }
+            return Err(match err {
+                libc::ENOENT => LocalPathError::NotFound,
+                libc::ELOOP => LocalPathError::SymlinkOrReparse,
+                _ => LocalPathError::UnsafePath,
+            });
+        }
+        held = OwnedFd(next);
+        let st = fstat_of(held.0).ok_or(LocalPathError::UnsafePath)?;
+        dir_dev = st.st_dev;
+        if !is_local_media_mount(held.0, Some(dir_dev)) {
+            return Err(LocalPathError::NonLocalDrive);
+        }
+        let kind = st.st_mode & libc::S_IFMT;
+        if is_last {
+            if kind != libc::S_IFREG {
+                return Err(LocalPathError::NotRegularFile);
+            }
+            #[cfg(target_os = "macos")]
+            let canonical = final_path_of(held.0).ok_or(LocalPathError::UnsafePath)?;
+            #[cfg(not(target_os = "macos"))]
+            let canonical = final_path_of(held.0).unwrap_or(walked);
+            if is_unix_autofs_path(&canonical) {
+                return Err(LocalPathError::NonLocalDrive);
+            }
+            return Ok(VerifiedLocalPath { path: canonical, is_dir: false, is_file: true });
+        }
+        if kind != libc::S_IFDIR {
+            return Err(LocalPathError::NotFound);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            cur_path.push('/');
+            cur_path.push_str(seg);
+        }
+    }
+    Err(LocalPathError::UnsafePath)
+}
+
 pub(super) fn verify_regular_file(clean: &str) -> Result<VerifiedLocalPath, LocalPathError> {
-    walk_open(
-        clean,
-        WalkTarget::RegularFile,
-        SymlinkPolicy::Follow { hops: 0, max_hops: MAX_MEDIA_SYMLINK_HOPS },
-    )
-    .map(|(verified, _)| verified)
+    walk_regular_file(clean, 0)
 }
 
 fn path_is_inside_unix_root(candidate: &str, root_trim: &str, ci: bool) -> bool {
@@ -484,6 +754,7 @@ pub(super) fn has_macos_bundle_marker(verified_path: &str) -> bool {
         length: u32,
         finder_info: [u8; 32],
     }
+    // SAFETY: `libc::attrlist` is a plain C struct where all-zero bits are valid.
     let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
     attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     attrs.commonattr = libc::ATTR_CMN_FNDRINFO;
