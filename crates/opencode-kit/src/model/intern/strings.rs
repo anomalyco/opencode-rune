@@ -1,11 +1,16 @@
-//! Compact string wrappers for hot model structs (`SessionInfo`):
+//! Compact string wrappers for hot model structs (`SessionInfo`, `ProjectIcon`, `ToolPart`):
 //! - [`SharedStr`] (`16 B`): `Arc<str>` with ergonomic `&str`/`String` equality so session IDs are
 //!   shared zero-copy across `SessionInfo`, `Catalog`, `recent_page::Page`, and `CachedSessionSweep`.
+//! - [`OptSharedStr`] (`16 B`): `Option<Arc<str>>` storing `""` as `None` (zero heap) so
+//!   `ProjectIcon` data URLs share in O(1) on clone and compare via `Arc::ptr_eq`.
 //! - [`OptInternedStr`] (`8 B`): `Option<InternedStr>` storing `""` as `None` (zero heap).
+//! - [`OptParentId`] (`8 B`): `Option<InternedStr>` backed by `PARENT_INTERNER`, deduplicating
+//!   parent session IDs across subagent children with O(1) clones and `Arc::ptr_eq` equality.
 //! - [`InternedDir`] (`8 B`): `Option<Arc<String>>` storing `""` as `None` (zero heap) and
 //!   dereferencing to `&String` so read-only callers can use `.as_str()`, `.is_empty()`, and
 //!   `.clone() -> String`, while [`InternedDir::share`] (used by `SessionInfo::clone`) shares the
 //!   underlying `Arc` in O(1).
+//! - [`InternedToolName`] (`8 B`): `OptInternedStr` backed by `TOOL_NAME_INTERNER`.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -100,7 +105,7 @@ impl SharedStr {
 
     /// Heap bytes owned by this shared string, counted once per unique `Arc` address in `seen`.
     pub fn heap_bytes(&self, seen: &mut HashSet<usize>) -> usize {
-        if !self.0.is_empty() && seen.insert(Arc::as_ptr(&self.0).cast::<()>() as usize) {
+        if !self.0.is_empty() && seen.insert(Arc::as_ptr(&self.0).cast::<()>().addr()) {
             self.0.len()
         } else {
             0
@@ -145,7 +150,6 @@ impl OptSharedStr {
 
     #[inline] pub fn as_str(&self) -> &str { self.0.as_deref().unwrap_or("") }
     #[inline] pub const fn is_empty(&self) -> bool { self.0.is_none() }
-    #[inline] pub fn as_arc(&self) -> Option<&Arc<str>> { self.0.as_ref() }
 
     /// Heap bytes owned by this shared string, counted once per unique `Arc` address in `seen`.
     pub fn heap_bytes(&self, seen: &mut HashSet<usize>) -> usize {
@@ -173,29 +177,11 @@ impl PartialEq for OptSharedStr {
     }
 }
 
-impl PartialEq<Arc<str>> for OptSharedStr {
-    #[inline]
-    fn eq(&self, other: &Arc<str>) -> bool {
-        match &self.0 {
-            Some(a) => Arc::ptr_eq(a, other) || *a == *other,
-            None => other.is_empty(),
-        }
-    }
-}
-
-impl PartialEq<OptSharedStr> for Arc<str> {
-    #[inline]
-    fn eq(&self, other: &OptSharedStr) -> bool {
-        other == self
-    }
-}
-
 impl From<&str> for OptSharedStr { #[inline] fn from(s: &str) -> Self { Self::new(s) } }
 impl From<String> for OptSharedStr { #[inline] fn from(s: String) -> Self { if s.is_empty() { Self::EMPTY } else { Self(Some(Arc::from(s))) } } }
 impl From<&String> for OptSharedStr { #[inline] fn from(s: &String) -> Self { Self::new(s.as_str()) } }
 impl From<Box<str>> for OptSharedStr { #[inline] fn from(s: Box<str>) -> Self { if s.is_empty() { Self::EMPTY } else { Self(Some(Arc::from(s))) } } }
 impl From<Arc<str>> for OptSharedStr { #[inline] fn from(s: Arc<str>) -> Self { if s.is_empty() { Self::EMPTY } else { Self(Some(s)) } } }
-impl From<Option<Arc<str>>> for OptSharedStr { #[inline] fn from(s: Option<Arc<str>>) -> Self { match s { Some(v) if !v.is_empty() => Self(Some(v)), _ => Self::EMPTY } } }
 impl From<OptSharedStr> for String { #[inline] fn from(s: OptSharedStr) -> Self { s.as_str().to_owned() } }
 
 /// Thin (`8 B`) optional interned UTF-8 string backed by `Option<InternedStr>`.
@@ -328,17 +314,11 @@ impl OptParentId {
     #[inline] pub const fn is_some(&self) -> bool { self.0.is_some() }
     #[inline] pub const fn is_none(&self) -> bool { self.0.is_none() }
     #[inline] pub fn as_deref(&self) -> Option<&str> { self.0.as_deref() }
-    #[inline] pub fn as_option(&self) -> Option<&InternedStr> { self.0.as_ref() }
     #[inline] pub fn into_option(self) -> Option<InternedStr> { self.0 }
 
     #[inline]
     pub fn and_then<U>(self, f: impl FnOnce(InternedStr) -> Option<U>) -> Option<U> {
         self.0.and_then(f)
-    }
-
-    #[inline]
-    pub fn map<U>(self, f: impl FnOnce(InternedStr) -> U) -> Option<U> {
-        self.0.map(f)
     }
 
     /// Heap bytes owned by this interned parent ID, counted once per unique `Arc` address in `seen`.
@@ -386,16 +366,6 @@ impl Hash for OptParentId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_deref().hash(state);
     }
-}
-
-impl PartialEq<Option<&str>> for OptParentId {
-    #[inline] fn eq(&self, other: &Option<&str>) -> bool { self.as_deref() == *other }
-}
-impl PartialEq<Option<Box<str>>> for OptParentId {
-    #[inline] fn eq(&self, other: &Option<Box<str>>) -> bool { self.as_deref() == other.as_deref() }
-}
-impl PartialEq<Option<String>> for OptParentId {
-    #[inline] fn eq(&self, other: &Option<String>) -> bool { self.as_deref() == other.as_deref() }
 }
 
 impl From<&str> for OptParentId { #[inline] fn from(s: &str) -> Self { intern_parent(s) } }

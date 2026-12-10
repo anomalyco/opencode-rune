@@ -264,7 +264,7 @@ pub fn collect_input(s: &App) -> ViewInput {
                 continue;
             }
             if c.nav.title == info.title
-                && c.nav.parent_id.as_deref() == info.parent.as_deref()
+                && c.nav.parent_id == info.parent
                 && c.nav.branch == branch
                 && c.nav.detached == detached
                 && c.nav.running_children == running_children
