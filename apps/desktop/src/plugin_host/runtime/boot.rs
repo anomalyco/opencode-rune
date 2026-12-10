@@ -356,8 +356,6 @@ pub(super) fn background(id: &str) -> bool {
     id == "updater" && crate::updater::needs_whats_new()
 }
 
-
-
 /// In a page, how long after the first frame its other built-ins start: a key typed in that time
 /// isn't held behind their JS start-up on the page's one thread (about 200 ms in all).
 #[cfg(target_arch = "wasm32")]
@@ -448,6 +446,7 @@ fn start_one_later(app: &mut App, tx: &mut Tx) {
         && stores::answers_for(&first.manifest.id)
     {
         let (manifest, catalogs) = (first.manifest.clone(), first.origin.own_catalogs());
+        first_screen::migrate_pairing_keep_screen_active(app, &manifest.id);
         let folder = super::lifecycle::plugin_folder(&first.origin, &manifest.id);
         let sources = first.origin.own_scripts(&folder, &entry);
         app_half::ensure(app, first.tier, &manifest, catalogs, &first.origin, sources, None);

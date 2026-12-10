@@ -387,6 +387,21 @@ fn view_stamp(app: &App, half: &Half, script: &Script, extra: u64, deps: &[cx::D
     hash_of(&(half.surface_version(Some(script)), epoch(), extra, stamp_surface_deps(app, plugins, deps)))
 }
 
+/// Whether `entry` in `pill_answers` is still fresh for `pl`'s adopted VM on `directory`,
+/// matching [`cached_composer_pill`]'s exact cache key.
+pub(crate) fn composer_pill_fresh(
+    app: &App,
+    pl: &Plugin,
+    directory: &str,
+    entry: &CachedView<opencode_plugin_spec::ComposerPillView>,
+) -> bool {
+    let Some(script) = pl.adopted_script() else {
+        return false;
+    };
+    entry.vm == script.vm_id()
+        && entry.version == view_stamp(app, &pl.half, script, hash_of(&directory), &entry.deps)
+}
+
 /// Titlebar items: each plugin's dependency-memoized `show()` answer as a
 /// [`titlebar_pill`](super::titlebar_pill), in the titlebar or, `vertical`, the sidebar's footer.
 fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {

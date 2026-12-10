@@ -15,9 +15,14 @@ use crate::plugin_host::{
 /// Steps plugin `i`'s life with `event` and carries out what the step asks for.
 pub fn drive(app: &mut App, i: usize, event: LifeEvent) {
     let sleeping = matches!(event, LifeEvent::Sleep);
+    let start_failed = matches!(event, LifeEvent::StartFailed(_, _));
     let life = std::mem::replace(&mut app.plugins.list[i].life, Life::Discovered);
     let (life, effects) = life.step(event);
     app.plugins.list[i].life = life;
+    if start_failed {
+        let id = app.plugins.list[i].manifest.id.clone();
+        app.plugins.clear_model_badges(&id, None);
+    }
     for effect in effects {
         match effect {
             LifeEffect::Start => start(app, i),
@@ -129,18 +134,8 @@ fn start_loaded(app: &mut App, i: usize) {
     let half = app.plugins.list[i].half.clone();
     let vm = script.vm_id();
     let adopted = half.adopt(vm);
-    services::reap(&half, vm);
-    app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
-    app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
-    app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
-    services::notifications::reap_window(app, &id, vm);
-    services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
-    services::browser_contract::revoke_half(&half.token, vm);
-    crate::plugin_host::native::embeds::reap_plugin(app, &id, vm);
-    crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
-    crate::plugin_host::services::composer_state::reap_plugin(app, &id, vm);
-    crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
-    // Preserve `model_badges` / `go_usage` across `LifeEvent::Sleep` wakes (cleared on disable in `stop` and reload in `finish_adopted`).
+    reap_vm_resources(app, &id, &half, vm);
+    // Preserve `model_badges` / `go_usage` across `LifeEvent::Sleep` wakes (cleared on disable/error/forget and reload).
     let timed_out = script.error().is_some_and(|e| e.kind == ErrorKind::Timeout);
     let event = match (script.error(), adopted) {
         (None, true) => LifeEvent::Started(script),
@@ -293,7 +288,9 @@ fn stop(app: &mut App, i: usize, script: Script, sleeping: bool) {
     crate::plugin_host::aux_windows::reap_plugin(app, &half.id, None);
     crate::plugin_host::services::composer_state::reap_plugin(app, &half.id, None);
     crate::plugin_host::native::custom_diff::reap_plugin(app, &half.id, None);
-    if !sleeping { app.plugins.clear_model_badges(&half.id, None); }
+    if !sleeping {
+        app.plugins.clear_model_badges(&half.id, None);
+    }
     app.plugins.shared.images.borrow_mut().forget(&half.id);
     app.plugins.shared.videos.borrow_mut().forget(&half.id);
     app.plugins.shared.audio.borrow_mut().forget(&half.id);
@@ -389,21 +386,25 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     drive(app, i, LifeEvent::Reloaded(outcome));
 }
 
+fn reap_vm_resources(app: &mut App, id: &str, half: &plugin::Half, vm: Option<u64>) {
+    services::reap(half, vm);
+    app.plugins.shared.images.borrow_mut().reap_vm(id, vm);
+    app.plugins.shared.videos.borrow_mut().reap_vm(id, vm);
+    app.plugins.shared.audio.borrow_mut().reap_vm(id, vm);
+    services::notifications::reap_window(app, id, vm);
+    services::store::withdraw_owner(id, plugin::Kind::Window, vm);
+    services::browser_contract::revoke_half(&half.token, vm);
+    crate::plugin_host::native::embeds::reap_plugin(app, id, vm);
+    crate::plugin_host::aux_windows::reap_plugin(app, id, vm);
+    crate::plugin_host::services::composer_state::reap_plugin(app, id, vm);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, id, vm);
+}
+
 /// Completes host-side cleanup after `half.adopt(vm)` installed a new VM's contributions.
 fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>, tx: Option<&mut Tx>) {
     let id = app.plugins.list[i].manifest.id.clone();
     let half = app.plugins.list[i].half.clone();
-    services::reap(&half, vm);
-    app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
-    app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
-    app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
-    services::notifications::reap_window(app, &id, vm);
-    services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
-    services::browser_contract::revoke_half(&half.token, vm);
-    crate::plugin_host::native::embeds::reap_plugin(app, &id, vm);
-    crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
-    crate::plugin_host::services::composer_state::reap_plugin(app, &id, vm);
-    crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
+    reap_vm_resources(app, &id, &half, vm);
     app.plugins.clear_model_badges(&id, vm);
     crate::plugin_host::ui::tooltip::clear_plugin(app, &id);
     crate::plugin_host::ui::dnd::clear_plugin(app, &id);
@@ -447,6 +448,9 @@ pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>,
 pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> bool {
     let entry_epoch = epoch();
     let entry_store_gen = services::store::generation();
+    if fresh {
+        dormant::prune_mismatched_badges(app);
+    }
     servers::poll_actions(app, tx);
     let now = *app.clock;
     mark(&app.plugins, now);

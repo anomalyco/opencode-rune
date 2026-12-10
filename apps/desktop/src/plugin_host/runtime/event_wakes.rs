@@ -1,94 +1,186 @@
-//! Bounded server-event wake routing and empty-goal session cache for dormant bundled plugins
-//! (`goal` and `usage`). Keeps `goal` asleep on sessions confirmed to have no `/goal` and keeps
-//! `usage` asleep while the Model Picker is closed, waking either immediately on matching SSE
-//! events so live `/goal` pills and `opencode#66845` low-credit warnings stay 100% current.
+//! Explicit dormancy state machine, workspace-scoped retained badge tracking, and server-event
+//! wake routing for dormant bundled plugins (`goal` and `usage`).
+//!
+//! Keeps `goal` asleep on sessions confirmed to have no `/goal` (bounded by entry count, byte
+//! ceiling, and TTL) and keeps `usage` asleep while the Model Picker is closed, waking either on
+//! matching SSE events so live `/goal` pills and `opencode#66845` low-credit / Go usage indicators
+//! stay current.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::App;
 use crate::plugin_host::services;
 
 /// Maximum `(server_id, session_id)` pairs remembered as confirmed no-goal sessions.
 const MAX_GOAL_EMPTY_ENTRIES: usize = 64;
+/// Maximum heap bytes retained by confirmed no-goal entries.
+const MAX_GOAL_EMPTY_BYTES: usize = 16 * 1024;
 /// Minimum capacity retained after shrink hysteresis.
 const GOAL_EMPTY_MIN_CAP: usize = 16;
+/// Bounded TTL (seconds) for confirmed no-goal entries so a transient failed RPC while SSE stays
+/// up cannot hide a goal indefinitely.
+const GOAL_EMPTY_TTL_SECS: f64 = 600.0;
 
-/// Bounded FIFO cache of `(server_id, session_id)` pairs where `goal` ran on a connected live
-/// server, settled with no visible composer pill, and slept cleanly.
-#[derive(Default)]
-pub(super) struct GoalEmptyCache {
-    entries: VecDeque<(String, String)>,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct EmptyGoalEntry {
+    server_id: String,
+    session_id: String,
+    confirmed_at: f64,
 }
 
-impl GoalEmptyCache {
-    pub(super) fn contains(&self, server_id: &str, session_id: &str) -> bool {
-        self.entries.iter().any(|(srv, sid)| srv == server_id && sid == session_id)
+impl EmptyGoalEntry {
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.server_id.capacity())
+            .saturating_add(self.session_id.capacity())
     }
 
-    pub(super) fn note_empty(&mut self, server_id: &str, session_id: &str) {
-        if let Some(pos) = self.entries.iter().position(|(srv, sid)| srv == server_id && sid == session_id) {
-            if pos + 1 == self.entries.len() {
-                return;
+    fn fresh_at(&self, now: f64) -> bool {
+        now >= self.confirmed_at && now - self.confirmed_at < GOAL_EMPTY_TTL_SECS
+    }
+}
+
+/// Explicit state machine tracking confirmed no-goal `(server_id, session_id)` entries for
+/// dormant `goal` window-VM suppression.
+#[derive(Default)]
+pub(super) enum GoalDormancy {
+    #[default]
+    Empty,
+    Tracking {
+        entries: VecDeque<EmptyGoalEntry>,
+        bytes: usize,
+    },
+}
+
+pub(super) enum GoalEvent<'a> {
+    NoteEmpty { server_id: &'a str, session_id: &'a str, now: f64 },
+    InvalidateSession { server_id: &'a str, session_id: &'a str },
+    InvalidateServer { server_id: &'a str },
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GoalEffect {
+    None,
+    Changed,
+}
+
+impl GoalDormancy {
+    pub(super) fn is_confirmed_empty(&self, server_id: &str, session_id: &str, now: f64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Tracking { entries, .. } => entries
+                .iter()
+                .any(|e| e.server_id == server_id && e.session_id == session_id && e.fresh_at(now)),
+        }
+    }
+
+    pub(super) fn step(&mut self, event: GoalEvent<'_>) -> GoalEffect {
+        match event {
+            GoalEvent::Clear => match self {
+                Self::Empty => GoalEffect::None,
+                Self::Tracking { .. } => {
+                    *self = Self::Empty;
+                    GoalEffect::Changed
+                }
+            },
+            GoalEvent::InvalidateSession { server_id, session_id } => {
+                self.retain_entries(|e| !(e.server_id == server_id && e.session_id == session_id))
             }
-            if let Some(pair) = self.entries.remove(pos) {
-                self.entries.push_back(pair);
-                return;
+            GoalEvent::InvalidateServer { server_id } => {
+                self.retain_entries(|e| e.server_id != server_id)
+            }
+            GoalEvent::NoteEmpty { server_id, session_id, now } => {
+                let mut entries = match std::mem::replace(self, Self::Empty) {
+                    Self::Empty => VecDeque::new(),
+                    Self::Tracking { entries, .. } => entries,
+                };
+                entries.retain(|e| {
+                    e.fresh_at(now) && !(e.server_id == server_id && e.session_id == session_id)
+                });
+                let mut bytes: usize = entries.iter().map(EmptyGoalEntry::heap_bytes).sum();
+                let entry = EmptyGoalEntry {
+                    server_id: server_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    confirmed_at: now,
+                };
+                let entry_bytes = entry.heap_bytes();
+                while entries.len() >= MAX_GOAL_EMPTY_ENTRIES
+                    || (!entries.is_empty() && bytes.saturating_add(entry_bytes) > MAX_GOAL_EMPTY_BYTES)
+                {
+                    if let Some(evicted) = entries.pop_front() {
+                        bytes = bytes.saturating_sub(evicted.heap_bytes());
+                    }
+                }
+                if entry_bytes <= MAX_GOAL_EMPTY_BYTES {
+                    bytes = bytes.saturating_add(entry_bytes);
+                    entries.push_back(entry);
+                }
+                *self = if entries.is_empty() {
+                    Self::Empty
+                } else {
+                    Self::Tracking { entries, bytes }
+                };
+                GoalEffect::Changed
             }
         }
-        if self.entries.len() >= MAX_GOAL_EMPTY_ENTRIES {
-            self.entries.pop_front();
+    }
+
+    fn retain_entries(&mut self, keep: impl Fn(&EmptyGoalEntry) -> bool) -> GoalEffect {
+        let Self::Tracking { entries, bytes } = self else {
+            return GoalEffect::None;
+        };
+        let before = entries.len();
+        entries.retain(keep);
+        if entries.len() == before {
+            return GoalEffect::None;
         }
-        self.entries.push_back((server_id.to_owned(), session_id.to_owned()));
-    }
-
-    pub(super) fn invalidate_session(&mut self, server_id: &str, session_id: &str) {
-        self.entries.retain(|(srv, sid)| !(srv == server_id && sid == session_id));
-        self.shrink_if_sparse();
-    }
-
-    pub(super) fn invalidate_server(&mut self, server_id: &str) {
-        self.entries.retain(|(srv, _)| srv != server_id);
-        self.shrink_if_sparse();
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.entries.shrink_to(0);
-    }
-
-    fn shrink_if_sparse(&mut self) {
-        if self.entries.capacity() > MAX_GOAL_EMPTY_ENTRIES && self.entries.len().saturating_mul(4) <= self.entries.capacity() {
-            self.entries.shrink_to(self.entries.len().max(GOAL_EMPTY_MIN_CAP));
+        if entries.is_empty() {
+            *self = Self::Empty;
+            return GoalEffect::Changed;
         }
+        *bytes = entries.iter().map(EmptyGoalEntry::heap_bytes).sum();
+        if entries.capacity() > MAX_GOAL_EMPTY_ENTRIES
+            && entries.len().saturating_mul(4) <= entries.capacity()
+        {
+            entries.shrink_to(entries.len().max(GOAL_EMPTY_MIN_CAP));
+        }
+        GoalEffect::Changed
     }
 
     pub(super) fn estimated_bytes(&self) -> usize {
-        let mut total = self.entries.capacity().saturating_mul(std::mem::size_of::<(String, String)>());
-        for (srv, sid) in &self.entries {
-            total = total.saturating_add(srv.capacity()).saturating_add(sid.capacity());
+        match self {
+            Self::Empty => 0,
+            Self::Tracking { entries, bytes } => {
+                let extra_slots = entries
+                    .capacity()
+                    .saturating_sub(entries.len())
+                    .saturating_mul(std::mem::size_of::<EmptyGoalEntry>());
+                bytes.saturating_add(extra_slots)
+            }
         }
-        total
     }
 }
 
 /// Whether dormant bundled `goal` needs to wake to probe `session` on the active server.
-/// Offline/fixture windows (`!app.live()`) and sessions already confirmed to have no goal stay
-/// asleep until an SSE `rpc.opencode.goal.changed` event or reconnect invalidates them.
+/// Offline/fixture windows, disconnected links (`reconnect::down`), and sessions with a fresh
+/// confirmed no-goal entry stay asleep until an SSE event, reconnect, or TTL expiry invalidates them.
 pub(crate) fn goal_needs_wake(app: &App, session: &str) -> bool {
-    if !app.live() {
+    if !app.live() || crate::reconnect::down(app) {
         return false;
     }
     let srv = services::session::server_id(crate::servers::runtime::active(app));
+    let now = *app.clock;
     !rune::Tracked::untracked(&app.plugins)
         .dormant
         .active
         .goal_empty
         .borrow()
-        .contains(&srv, session)
+        .is_confirmed_empty(&srv, session, now)
 }
 
 /// Records the active session as confirmed no-goal when `goal` sleeps after sitting idle on a
-/// live, connected session with an evaluated `None` pill answer.
+/// live, connected session with a fresh evaluated `None` pill answer.
 pub(super) fn note_goal_slept(app: &App) {
     if !app.live() || crate::reconnect::down(app) {
         return;
@@ -97,37 +189,35 @@ pub(super) fn note_goal_slept(app: &App) {
         return;
     };
     let srv = services::session::server_id(crate::servers::runtime::active(app));
-    rune::Tracked::untracked(&app.plugins)
+    let now = *app.clock;
+    let _ = rune::Tracked::untracked(&app.plugins)
         .dormant
         .active
         .goal_empty
         .borrow_mut()
-        .note_empty(&srv, session);
+        .step(GoalEvent::NoteEmpty { server_id: &srv, session_id: session, now });
 }
 
-/// Drops any cached empty-goal entry for the routed session when `goal` starts so it must confirm
-/// an empty answer fresh before sleeping again.
-pub(super) fn note_goal_woke(app: &App) {
-    let Some(session) = app.active_session_id() else {
-        return;
-    };
-    let srv = services::session::server_id(crate::servers::runtime::active(app));
-    rune::Tracked::untracked(&app.plugins)
-        .dormant
-        .active
-        .goal_empty
-        .borrow_mut()
-        .invalidate_session(&srv, session);
-}
-
-/// Clears cached no-goal entries for `server` after an SSE open/reconnect so any goal created
-/// while disconnected is discovered immediately if a session on `server` is active.
+/// Discards pre-reconnect buffered `rpc.opencode.goal.changed` events for `server`, clears cached
+/// no-goal entries for `server`, and wakes dormant `goal` when a session on `server` is active.
 pub(crate) fn invalidate_goal_server(app: &App, server: &opencode_kit::servers::ServerKey) {
     let srv = services::session::server_id(server);
     let plugins = rune::Tracked::untracked(&app.plugins);
-    plugins.dormant.active.goal_empty.borrow_mut().invalidate_server(&srv);
+    if let Some(asleep) = plugins.dormant.asleep.get("goal") {
+        asleep
+            .events
+            .borrow_mut()
+            .retain(|(s, ty, _)| !(s == &srv && ty == "rpc.opencode.goal.changed"));
+    }
+    let _ = plugins
+        .dormant
+        .active
+        .goal_empty
+        .borrow_mut()
+        .step(GoalEvent::InvalidateServer { server_id: &srv });
     if plugins.dormant.asleep.contains_key("goal")
         && app.live()
+        && !crate::reconnect::down(app)
         && app.active_session_id().is_some()
         && server == crate::servers::runtime::active(app)
     {
@@ -135,19 +225,63 @@ pub(crate) fn invalidate_goal_server(app: &App, server: &opencode_kit::servers::
     }
 }
 
-fn event_payload(data: &serde_json::Value) -> &serde_json::Value {
-    if data.is_object()
-        && data.get("sessionID").is_none()
-        && let Some(inner) = data.get("data").filter(|v| v.is_object())
-    {
-        return inner;
+/// Approximate heap bytes retained by `badge_scopes`.
+pub(super) fn badge_scopes_bytes(scopes: &BTreeMap<String, (String, String)>) -> usize {
+    let mut total = scopes.len().saturating_mul(std::mem::size_of::<(String, (String, String))>());
+    for (id, (srv, dir)) in scopes {
+        total = total
+            .saturating_add(id.capacity())
+            .saturating_add(srv.capacity())
+            .saturating_add(dir.capacity());
     }
-    data
+    total
+}
+
+/// Records or clears the `(server_id, composer_directory)` scope for `plugin`'s published model
+/// badges / Go usage so retained entries are never shown in a different workspace while dormant.
+pub(crate) fn note_badge_scope(app: &App, plugin: &str) {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let has_any = plugins.model_badges.contains_key(plugin) || plugins.go_usage.contains_key(plugin);
+    let mut scopes = plugins.dormant.active.badge_scopes.borrow_mut();
+    if has_any {
+        let srv = services::session::server_id(crate::servers::runtime::active(app));
+        let dir = app.composer_directory().to_owned();
+        scopes.insert(plugin.to_owned(), (srv, dir));
+    } else {
+        scopes.remove(plugin);
+    }
+}
+
+/// Clears retained `model_badges` / `go_usage` for any dormant plugin whose recorded
+/// `(server_id, directory)` scope no longer matches the active composer workspace.
+pub(crate) fn prune_mismatched_badges(app: &mut App) {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if plugins.dormant.active.badge_scopes.borrow().is_empty() {
+        return;
+    }
+    let cur_srv = services::session::server_id(crate::servers::runtime::active(app));
+    let cur_dir = app.composer_directory();
+    let stale: Vec<String> = plugins
+        .dormant
+        .active
+        .badge_scopes
+        .borrow()
+        .iter()
+        .filter(|(id, (srv, dir))| {
+            plugins.dormant.asleep.contains_key(id.as_str())
+                && (srv.as_str() != cur_srv.as_str() || dir.as_str() != cur_dir)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in stale {
+        app.plugins.clear_model_badges(&id, None);
+    }
 }
 
 /// Whether plugin `i`'s composer pills keep it awake on `session`. Bundled `goal` stays pinned
-/// until `pill_views` evaluates `session` under the live VM and while any pill is visible, then
-/// sleeps once evaluated `None` (re-waking on `rpc.opencode.goal.changed` or an unchecked session).
+/// while disconnected (`reconnect::down`, preventing unrecorded sleep/wake churn), whenever
+/// `pill_answers` has a missing or stale version (`composer_pill_fresh`), or while any pill is
+/// visible; it sleeps only once evaluated fresh as `None`.
 pub(super) fn has_visible_composer_pill(
     app: &App,
     i: usize,
@@ -161,20 +295,49 @@ pub(super) fn has_visible_composer_pill(
     if id != "goal" {
         return true;
     }
+    if app.live() && crate::reconnect::down(app) {
+        return true;
+    }
     let plugins = rune::Tracked::untracked(&app.plugins);
     let p = &plugins.list[i];
     let c = p.half.contribs.borrow();
     if c.composer_pills.is_empty() {
         return false;
     }
-    let vm = p.half.adopted_vm.get();
+    let directory = app.session(session).map_or("", |s| s.directory.as_str());
     let answers = plugins.pill_answers.borrow();
     c.composer_pills.iter().any(|pill| {
         answers
             .iter()
-            .find(|((k, sid), e)| *k == pill.key && sid == session && e.vm == vm)
+            .find(|((k, sid), e)| {
+                *k == pill.key
+                    && sid == session
+                    && crate::plugin_host::ui::slots::composer_pill_fresh(app, p, directory, e)
+            })
             .is_none_or(|(_, e)| e.value.is_some())
     })
+}
+
+fn event_payload(data: &serde_json::Value) -> &serde_json::Value {
+    if data.is_object()
+        && data.get("sessionID").is_none()
+        && let Some(inner) = data.get("data").filter(|v| v.is_object())
+    {
+        return inner;
+    }
+    data
+}
+
+/// Whether dormant `usage` has retained Console model budgets or OpenCode Go usage that should
+/// refresh on `session.execution.succeeded` (startup `ensureLimitsForActiveModel()` handles
+/// Console-served models, and catch-up `session.execution.succeeded` handles Go-only models).
+fn usage_should_wake_on_execution(app: &App) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    plugins
+        .model_badges
+        .get("usage")
+        .is_some_and(|(_, m)| m.values().any(|(_, _, left)| left.is_some()))
+        || plugins.go_usage.contains_key("usage")
 }
 
 /// Handles dormant wake triggers for `rpc.opencode.goal.changed` and `session.execution.succeeded`.
@@ -183,33 +346,34 @@ pub(crate) fn on_server_event(app: &App, srv: &str, ty: &str, data: &serde_json:
         "rpc.opencode.goal.changed" => {
             let payload = event_payload(data);
             let sid = payload.get("sessionID").and_then(serde_json::Value::as_str);
+            let is_null_goal = matches!(payload.get("goal"), Some(serde_json::Value::Null));
             let plugins = rune::Tracked::untracked(&app.plugins);
+            let goal_asleep = plugins.dormant.asleep.contains_key("goal");
             let mut empty = plugins.dormant.active.goal_empty.borrow_mut();
-            match sid {
-                Some(s) => empty.invalidate_session(srv, s),
-                None => empty.invalidate_server(srv),
+            match (sid, is_null_goal && goal_asleep) {
+                (Some(s), true) if app.live() && !crate::reconnect::down(app) => {
+                    let _ = empty.step(GoalEvent::NoteEmpty { server_id: srv, session_id: s, now: *app.clock });
+                }
+                (Some(s), _) => {
+                    let _ = empty.step(GoalEvent::InvalidateSession { server_id: srv, session_id: s });
+                }
+                (None, _) => {
+                    let _ = empty.step(GoalEvent::InvalidateServer { server_id: srv });
+                }
             }
             drop(empty);
-            if !plugins.dormant.asleep.contains_key("goal") {
+            if !goal_asleep || is_null_goal {
                 return;
             }
             let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));
             let on_routed = srv == window_srv && sid.is_none_or(|s| app.active_session_id() == Some(s));
-            let has_goal = !matches!(payload.get("goal"), Some(serde_json::Value::Null));
-            if on_routed && has_goal {
+            if on_routed {
                 super::dormant::want_now(app, "goal");
             }
         }
         "session.execution.succeeded" => {
             let plugins = rune::Tracked::untracked(&app.plugins);
-            if !plugins.dormant.asleep.contains_key("usage") {
-                return;
-            }
-            let has_console_budget = plugins
-                .model_badges
-                .get("usage")
-                .is_some_and(|(_, m)| m.values().any(|(_, _, left)| left.is_some()));
-            if !has_console_budget {
+            if !plugins.dormant.asleep.contains_key("usage") || !usage_should_wake_on_execution(app) {
                 return;
             }
             let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));

@@ -34,6 +34,49 @@ use crate::route::Route;
 
 use super::sources;
 
+/// Whether `record`'s recorded `file_viewers` match any open `file://<path>` tab instance.
+/// Returns `true` conservatively when a viewer entry lacks a plain non-empty `extensions` list
+/// and at least one file path tab is open.
+pub(super) fn needs_file_viewer(
+    record: &opencode_plugin_runtime::dormant::Record,
+    file_instances: &[&str],
+) -> bool {
+    let Some(viewers) = record.window.get("file_viewers").filter(|es| !es.is_empty()) else {
+        return false;
+    };
+    let paths: Vec<&str> = file_instances
+        .iter()
+        .filter_map(|inst| inst.strip_prefix("//").filter(|p| !p.is_empty()))
+        .collect();
+    if paths.is_empty() {
+        return false;
+    }
+    for entry in viewers {
+        let Some(exts) = entry
+            .spec
+            .get("extensions")
+            .and_then(serde_json::Value::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            return true;
+        };
+        for ext_val in exts {
+            let Some(wanted) = ext_val.as_str().map(|s| s.trim_start_matches('.')).filter(|s| !s.is_empty()) else {
+                return true;
+            };
+            if paths.iter().any(|path| {
+                std::path::Path::new(path)
+                    .extension()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Maximum decoded transcript bytes scanned when checking for fenced plugin code blocks;
 /// exceeding this budget returns conservative `true` so huge transcripts never stall the UI thread.
 pub(super) const CODE_BLOCK_SCAN_BUDGET_BYTES: usize = 2 * 1024 * 1024;
@@ -60,7 +103,8 @@ fn pairing_keep_screen_active(app: &App) -> bool {
 }
 
 /// First-screen boot split for bundled plugins: full window-half boots plus remembered
-/// `ServerSource` plugins that boot `app_half`-only with their already-resolved dormant records.
+/// `ServerSource` plugins and keep-awake `pairing` that boot `app_half`-only with their
+/// already-resolved dormant records.
 pub(super) struct Plan {
     pub full: Vec<&'static str>,
     pub app_only: Vec<(&'static str, opencode_plugin_runtime::dormant::Record)>,
@@ -239,7 +283,7 @@ pub(super) fn plan(app: &App, builtins: &[sources::Found]) -> Plan {
         let needs_viewer = |id: &str| {
             has_file_path
                 && has(id, &["FileViewer"])
-                && record(id).is_none_or(|rec| super::dormant::needs_file_viewer(rec, &file_instances))
+                && record(id).is_none_or(|rec| needs_file_viewer(rec, &file_instances))
         };
         out.extend(sources::builtin_ids().filter(|id| with_tabs.contains(id) || needs_viewer(id) || (empty_side && launcher(id))));
     }

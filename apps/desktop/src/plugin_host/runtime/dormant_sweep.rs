@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use opencode_plugin_runtime::dormant::{Entry, Record};
 use rune::Tx;
 
-use super::dormant::{code_block_languages, doze, is_new_tab_slot, launcher_needs, needs_file_viewer, shows_launchers};
-use super::first_screen::{CODE_BLOCK_SCAN_BUDGET_BYTES, messages_have_code_block};
+use super::dormant::{code_block_languages, doze, is_new_tab_slot, launcher_needs, shows_launchers};
+use super::first_screen::{CODE_BLOCK_SCAN_BUDGET_BYTES, messages_have_code_block, needs_file_viewer};
 use crate::App;
 use crate::plugin_host::{Life, LifeEvent, Overlay, Tier, drive};
 
@@ -132,8 +132,10 @@ pub(super) struct ActiveSleep {
     warmth: RefCell<BTreeMap<String, Warmth>>,
     /// Per-plugin cached `(session_id, own_transcript_version, has_matching_code_block)`.
     code_block_cache: RefCell<BTreeMap<String, (String, u64, bool)>>,
-    /// Confirmed no-goal `(server_id, session_id)` pairs so dormant `goal` stays asleep until invalidated.
-    pub(super) goal_empty: RefCell<super::event_wakes::GoalEmptyCache>,
+    /// Confirmed no-goal `(server_id, session_id)` state machine for dormant `goal`.
+    pub(super) goal_empty: RefCell<super::event_wakes::GoalDormancy>,
+    /// `(server_id, composer_directory)` scope for each plugin's retained model badges / Go usage.
+    pub(super) badge_scopes: RefCell<BTreeMap<String, (String, String)>>,
 }
 
 impl ActiveSleep {
@@ -158,9 +160,14 @@ impl ActiveSleep {
     pub(super) fn forget(&self, id: &str) {
         self.warmth.borrow_mut().remove(id);
         self.code_block_cache.borrow_mut().remove(id);
+        self.badge_scopes.borrow_mut().remove(id);
         if id == "goal" {
-            self.goal_empty.borrow_mut().clear();
+            let _ = self.goal_empty.borrow_mut().step(super::event_wakes::GoalEvent::Clear);
         }
+    }
+
+    pub(crate) fn clear_badge_scope(&self, id: &str) {
+        self.badge_scopes.borrow_mut().remove(id);
     }
 
     fn reset_sweep(&self) {
@@ -187,6 +194,9 @@ impl ActiveSleep {
         }
         if let Ok(ge) = self.goal_empty.try_borrow() {
             total = total.saturating_add(ge.estimated_bytes());
+        }
+        if let Ok(bs) = self.badge_scopes.try_borrow() {
+            total = total.saturating_add(super::event_wakes::badge_scopes_bytes(&bs));
         }
         total
     }
@@ -426,9 +436,10 @@ fn session_has_code_block(app: &App, id: &str, session: &str, record: &Record) -
 }
 
 /// Whether plugin `id` must stay awake for model-picker badges or OpenCode Go usage.
-/// Cached `model_badges` and `go_usage` survive `LifeEvent::Sleep`, so `usage` sleeps once the
-/// Model Picker closes and wakes on `Composer.PickerChanged` or `session.execution.succeeded`
-/// (`event_wakes::on_server_event`) to keep `opencode#66845` low-credit warnings fresh.
+/// Workspace-scoped `model_badges` and `go_usage` survive `LifeEvent::Sleep`, so `usage` sleeps
+/// once the Model Picker closes and wakes on `Composer.PickerChanged` or
+/// `session.execution.succeeded` (where startup `ensureLimitsForActiveModel()` refreshes Console
+/// models and catch-up `session.execution.succeeded` refreshes Go-only models).
 fn usage_badge_visible(app: &App, id: &str) -> bool {
     let plugins = rune::Tracked::untracked(&app.plugins);
     let has_any = plugins.model_badges.get(id).is_some_and(|(_, m)| !m.is_empty())

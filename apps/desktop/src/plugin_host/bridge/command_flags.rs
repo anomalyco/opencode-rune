@@ -4,6 +4,55 @@
 
 use crate::App;
 
+/// Single source of truth for dormant bundled command predicates evaluated natively in Rust so
+/// `handles_flag` and `evaluate` can never drift.
+#[derive(Clone, Copy)]
+enum NativeFlag {
+    AlwaysFalse,
+    AlwaysTrue,
+    NotNarrow,
+    NotMemoryLogActive,
+    RoutedSessionInProject,
+    ComposerOrLive,
+}
+
+fn lookup(plugin_id: &str, key: &str, flag: &str) -> Option<NativeFlag> {
+    match (plugin_id, key, flag) {
+        // `plugins/browser/init.js` `scoped(...)`: `enabled: () => Browser.Focused() != null`.
+        // While `browser` is dormant, `has_native_browser_tabs` guarantees no browser tab exists.
+        (
+            "browser",
+            "browser.reloadPage"
+                | "browser.hardReload"
+                | "browser.find"
+                | "browser.find.next"
+                | "browser.find.previous"
+                | "browser.toggleToolbar"
+                | "browser.address"
+                | "browser.close"
+                | "browser.newTab"
+                | "browser.inspect",
+            "enabled",
+        ) => Some(NativeFlag::AlwaysFalse),
+        // `plugins/btw/init.js`: `enabled: () => !Layout.Narrow()`.
+        ("btw", "btw.ask", "enabled") => Some(NativeFlag::NotNarrow),
+        // `plugins/debug/init.js`: `const [visible, closable] = barView(); return closable || !visible;`
+        // simplifies to `!pinned` (`!memory_log_active()`).
+        ("debug", "debug.toggle", "enabled") => Some(NativeFlag::NotMemoryLogActive),
+        // `plugins/debug/init.js`: `enabled: () => heap.status === "idle"`. No capture runs while dormant.
+        ("debug", "debug.heap", "enabled") => Some(NativeFlag::AlwaysTrue),
+        // `plugins/details/init.js`: `enabled: () => ofProject(Sessions.Routed())`.
+        ("details", "details.toggle", "enabled") => Some(NativeFlag::RoutedSessionInProject),
+        // `plugins/usage/init.js`: `enabled: () => Composer.Active() || Server.IsLive()`.
+        ("usage", "usage.view", "enabled") => Some(NativeFlag::ComposerOrLive),
+        // `plugins/goal/init.js`: `goal` stays awake whenever the routed session has a goal;
+        // while dormant, the routed session has no goal so `goal.clear` is hidden and disabled.
+        ("goal", "goal.clear", "hidden") => Some(NativeFlag::AlwaysTrue),
+        ("goal", "goal.clear", "enabled") => Some(NativeFlag::AlwaysFalse),
+        _ => None,
+    }
+}
+
 /// Whether dormant plugin `id`'s recorded `kind` entries still need a live VM to evaluate `fns`.
 pub(crate) fn record_needs_wake(
     id: &str,
@@ -24,69 +73,22 @@ pub(crate) fn record_needs_wake(
 /// Whether bundled dormant plugin `plugin_id`'s recorded command `key` has flag `flag`
 /// (`"enabled"` or `"hidden"`) evaluated natively in Rust.
 pub(crate) fn handles_flag(plugin_id: &str, key: &str, flag: &str) -> bool {
-    matches!(
-        (plugin_id, key, flag),
-        (
-            "browser",
-            "browser.reloadPage"
-                | "browser.hardReload"
-                | "browser.find"
-                | "browser.find.next"
-                | "browser.find.previous"
-                | "browser.toggleToolbar"
-                | "browser.address"
-                | "browser.close"
-                | "browser.newTab"
-                | "browser.inspect",
-            "enabled",
-        ) | ("btw", "btw.ask", "enabled")
-            | ("debug", "debug.toggle" | "debug.heap", "enabled")
-            | ("details", "details.toggle", "enabled")
-            | ("usage", "usage.view", "enabled")
-            | ("goal", "goal.clear", "hidden" | "enabled")
-    )
+    lookup(plugin_id, key, flag).is_some()
 }
 
 /// Evaluates a recorded `enabled` or `hidden` callback for dormant bundled plugin `plugin_id`'s
 /// command `key`, matching its JS predicate 1:1. Returns `None` for any unhandled command/flag.
 pub(crate) fn evaluate(app: &App, plugin_id: &str, key: &str, flag: &str) -> Option<bool> {
-    match (plugin_id, key, flag) {
-        // `plugins/browser/init.js` `scoped(...)`: `enabled: () => Browser.Focused() != null`.
-        // While `browser` is dormant, `has_native_browser_tabs` guarantees no browser tab exists.
-        (
-            "browser",
-            "browser.reloadPage"
-                | "browser.hardReload"
-                | "browser.find"
-                | "browser.find.next"
-                | "browser.find.previous"
-                | "browser.toggleToolbar"
-                | "browser.address"
-                | "browser.close"
-                | "browser.newTab"
-                | "browser.inspect",
-            "enabled",
-        ) => Some(false),
-        // `plugins/btw/init.js`: `enabled: () => !Layout.Narrow()`.
-        ("btw", "btw.ask", "enabled") => Some(!app.narrow()),
-        // `plugins/debug/init.js`: `const [visible, closable] = barView(); return closable || !visible;`
-        // simplifies to `!pinned` (`!memory_log_active()`).
-        ("debug", "debug.toggle", "enabled") => Some(!crate::plugin_host::services::diag::memory_log_active()),
-        // `plugins/debug/init.js`: `enabled: () => heap.status === "idle"`. No capture runs while dormant.
-        ("debug", "debug.heap", "enabled") => Some(true),
-        // `plugins/details/init.js`: `enabled: () => ofProject(Sessions.Routed())`.
-        ("details", "details.toggle", "enabled") => Some(
-            app.active_session_id()
-                .and_then(|sid| app.session(sid))
-                .and_then(|info| crate::plugin_host::services::session::session_project_id(app, info))
-                .is_some(),
-        ),
-        // `plugins/usage/init.js`: `enabled: () => Composer.Active() || Server.IsLive()`.
-        ("usage", "usage.view", "enabled") => Some(app.has_composer() || app.live()),
-        // `plugins/goal/init.js`: `goal` stays awake whenever the routed session has a goal;
-        // while dormant, the routed session has no goal so `goal.clear` is hidden and disabled.
-        ("goal", "goal.clear", "hidden") => Some(true),
-        ("goal", "goal.clear", "enabled") => Some(false),
-        _ => None,
-    }
+    Some(match lookup(plugin_id, key, flag)? {
+        NativeFlag::AlwaysFalse => false,
+        NativeFlag::AlwaysTrue => true,
+        NativeFlag::NotNarrow => !app.narrow(),
+        NativeFlag::NotMemoryLogActive => !crate::plugin_host::services::diag::memory_log_active(),
+        NativeFlag::RoutedSessionInProject => app
+            .active_session_id()
+            .and_then(|sid| app.session(sid))
+            .and_then(|info| crate::plugin_host::services::session::session_project_id(app, info))
+            .is_some(),
+        NativeFlag::ComposerOrLive => app.has_composer() || app.live(),
+    })
 }
