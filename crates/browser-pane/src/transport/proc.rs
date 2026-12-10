@@ -234,6 +234,9 @@ pub(crate) fn spawn_and_attach(
     match UnixStream::connect(&spawn_sock) {
         Ok(stream) => match wire_stream(stream, mach_service, &link, ConnectOrigin::Spawned) {
             WireResult::Attached => {}
+            // Do not kill `child`: on `Stale` a newer generation may already be using it on the
+            // same socket, and on `Failed` a newer generation may attach once `lost` released
+            // `shared`. An unused engine exits on its own after `RECONNECT_GRACE`.
             WireResult::Stale | WireResult::Failed => return,
         },
         Err(e) => {
@@ -340,7 +343,9 @@ fn discard(engine: &Installed) {
     }
 }
 
-/// Blocks until the engine has stopped running. On Windows that's its main thread's end (~20 ms).
+/// Blocks until the engine has stopped running. On Windows that's its main thread's end (~20 ms
+/// on crash/kill, whereas process/socket teardown can hold in the kernel for 12-60 s, and all
+/// engine work runs on its main thread).
 fn wait_for_end(child: &mut Child) -> Option<Ended> {
     #[cfg(windows)]
     if let Some(thread) = os_proc::main_thread(child.id()) {

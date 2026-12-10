@@ -574,16 +574,16 @@ pub enum InstallEffect {
     RejectApproval(InstallFailure),
 }
 
-/// Pure state transition function for the extension install/review flow.
-/// Guarantees illegal states (double-approval, expired/clock-rolled-back/stale-token swap,
-/// non-monotonic generation reuse, preempting an in-flight swap, stale staging hijack, leaked
-/// staging dir) are impossible.
 fn discard_reviewing(state: &mut InstallState, effects: &mut Vec<InstallEffect>) {
     if let InstallState::Reviewing { staged_dir, .. } = std::mem::take(state) {
         effects.push(InstallEffect::RemoveStagingDir(staged_dir));
     }
 }
 
+/// Pure state transition function for the extension install/review flow.
+/// Guarantees illegal states (double-approval, expired/clock-rolled-back/stale-token swap,
+/// non-monotonic generation reuse, preempting an in-flight swap, stale staging hijack, leaked
+/// staging dir) are impossible.
 pub fn step(machine: &mut InstallMachine, event: InstallEvent, now_ms: u64) -> Vec<InstallEffect> {
     let mut effects = Vec::new();
     let is_current_stage = |st: &InstallState, g: u64| {

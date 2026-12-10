@@ -317,7 +317,8 @@ impl Answers {
     }
 }
 
-/// Outcome of attaching a connected `UnixStream` to [`SharedEngine`].
+/// Outcome of attaching a connected `UnixStream` to [`SharedEngine`] (`Attached`, `Stale` when
+/// `link.generation` was superseded, or `Failed` when `try_clone` failed and reported via `lost`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireResult { Attached, Stale, Failed }
 
@@ -576,10 +577,13 @@ fn take_ascii_u64(input: &[u8]) -> Option<(u64, &[u8])> {
     Some((std::str::from_utf8(&input[..digits]).ok()?.parse::<u64>().ok()?, &input[digits..]))
 }
 
+fn take_field<'a>(s: &'a [u8], key: &[u8]) -> Option<(u64, &'a [u8])> {
+    take_ascii_u64(s.strip_prefix(key)?)
+}
+
 /// Parses the canonical `serde_json` layout emitted by `opencode-browser-engine` for `CpuFrame`
 /// without scanning the multi-megabyte base64 payload for escapes (`base64::decode` validates it).
 fn parse_cpu_frame_bytes(line: &[u8]) -> Option<WirePaintBytes<'_>> {
-    let take_field = |s: &[u8], key: &[u8]| take_ascii_u64(s.strip_prefix(key)?);
     let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
     let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
     let (tab_id, rest) = take_field(trimmed, b"{\"type\":\"cpu_frame\",\"tab_id\":")?;

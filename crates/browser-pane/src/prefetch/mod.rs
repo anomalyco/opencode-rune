@@ -124,7 +124,10 @@ impl Ctl {
         self.hosts.retain(|(host, _)| host.strong_count() > 0);
         self.hosts
             .iter()
-            .filter_map(|(host, waker)| tell(&host.upgrade()?, waker.as_ref(), event()))
+            .filter_map(|(host, waker)| {
+                let host = host.upgrade()?;
+                tell(&host, waker.as_ref(), event())
+            })
             .collect()
     }
 

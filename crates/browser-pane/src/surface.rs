@@ -321,16 +321,16 @@ impl BrowserHost {
         }
     }
 
-    fn send_mouse_move(&self, tab_id: u64, x: f32, y: f32, mods: u32, leave: bool) {
+    fn send_mouse_move(&self, tab_id: u64, x: f32, y: f32, mods: u8, leave: bool) {
         self.send(HostMsg::MouseMove { tab_id, x, y, mods, leave });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_mouse_button(&self, tab_id: u64, x: f32, y: f32, button: PointerBtn, up: bool, clicks: u32, mods: u32) {
+    fn send_mouse_button(&self, tab_id: u64, x: f32, y: f32, button: PointerBtn, up: bool, clicks: u32, mods: u8) {
         self.send(HostMsg::MouseButton { tab_id, x, y, button, up, clicks: clicks.clamp(1, 3), mods });
     }
 
-    fn send_wheel(&self, tab_id: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u32) {
+    fn send_wheel(&self, tab_id: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u8) {
         self.send(HostMsg::Wheel { tab_id, x, y, dx, dy, mods });
     }
 
