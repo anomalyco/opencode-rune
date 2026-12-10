@@ -40,7 +40,8 @@ pub struct VerifiedLocalPath {
     pub is_file: bool,
 }
 
-/// Why [`verify_local_path`] or [`reveal_in_file_manager`] refused a path.
+/// Why [`verify_local_path`], [`verify_local_regular_file`], or [`reveal_in_file_manager`]
+/// refused a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalPathError {
     /// Failed pure string checks (UNC, device path, `..`, controls/bidi, autofs prefix).
@@ -50,8 +51,14 @@ pub enum LocalPathError {
     NonLocalDrive,
     /// An intermediate directory or the leaf itself is a symlink, junction, or reparse point.
     SymlinkOrReparse,
+    /// Symlink or junction resolution exceeded the maximum hop limit (possible symlink loop).
+    TooManySymlinks,
     /// Verified local drive/ancestors, but the target path does not exist on disk.
     NotFound,
+    /// Verified local path exists, but is not a regular file (directory, device, FIFO, or socket).
+    NotRegularFile,
+    /// Resolved canonical target escapes the confined workspace root directory.
+    OutsideRoot,
     /// The OS file manager refused or failed to reveal the verified path.
     RevealFailed(String),
 }
@@ -62,7 +69,10 @@ impl fmt::Display for LocalPathError {
             Self::UnsafePath => f.write_str("Refusing non-local or unsafe path"),
             Self::NonLocalDrive => f.write_str("Only local fixed drives can be accessed"),
             Self::SymlinkOrReparse => f.write_str("Refusing symlink or reparse point"),
+            Self::TooManySymlinks => f.write_str("Too many levels of symbolic links"),
             Self::NotFound => f.write_str("Path doesn't exist"),
+            Self::NotRegularFile => f.write_str("Path is not a regular local file"),
+            Self::OutsideRoot => f.write_str("Resolved path is outside this session's folder"),
             Self::RevealFailed(why) => f.write_str(why),
         }
     }
@@ -168,6 +178,60 @@ pub fn verify_within_root(target_lex: &str, root: &str, require_existing_leaf: b
     {
         let _ = (target_lex, require_existing_leaf);
         None
+    }
+}
+
+/// Verifies on explicit user click (for example local media playback) that `raw` resolves to an
+/// existing **local regular file**, permitting local symlinks and junctions (including macOS
+/// `/tmp -> /private/tmp`, `/var -> /private/var`, symlinked ancestors, and symlinks directly to
+/// a local regular file, bounded to 40 hops) while strictly blocking UNC, mapped/`subst`-to-UNC
+/// drives, SMB/NFS/network mounts, autofs triggers, directories, devices, FIFOs, and sockets
+/// BEFORE any non-local path is traversed.
+pub fn verify_local_regular_file(raw: &str) -> Result<VerifiedLocalPath, LocalPathError> {
+    let Some(clean) = safe_local_reveal_path(raw) else {
+        return Err(LocalPathError::UnsafePath);
+    };
+    #[cfg(windows)]
+    {
+        windows::verify_regular_file(&clean)
+    }
+    #[cfg(unix)]
+    {
+        unix::verify_regular_file(&clean)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = clean;
+        Err(LocalPathError::UnsafePath)
+    }
+}
+
+/// Verifies on explicit user click that `target_lex` resolves to an existing **local regular
+/// file** whose canonical target stays strictly inside already-pinned physical local directory
+/// `root`, permitting local symlinks/junctions inside `root` (and macOS `/tmp`/`/var` aliases)
+/// while blocking escapes outside `root`, UNC, network mounts, autofs, and non-regular files.
+pub fn verify_local_regular_file_within_root(
+    target_lex: &str,
+    root: &str,
+) -> Result<VerifiedLocalPath, LocalPathError> {
+    let Some(clean_root) = safe_local_reveal_path(root) else {
+        return Err(LocalPathError::UnsafePath);
+    };
+    let Some(clean_target) = safe_local_reveal_path(target_lex) else {
+        return Err(LocalPathError::UnsafePath);
+    };
+    #[cfg(windows)]
+    {
+        windows::verify_regular_file_within_root(&clean_target, &clean_root)
+    }
+    #[cfg(unix)]
+    {
+        unix::verify_regular_file_within_root(&clean_target, &clean_root)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (clean_target, clean_root);
+        Err(LocalPathError::UnsafePath)
     }
 }
 

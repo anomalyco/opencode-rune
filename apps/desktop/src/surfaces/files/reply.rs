@@ -111,7 +111,8 @@ fn media_preview(app: &App, session: Option<&str>, href: &str, allow_audio: bool
             } else {
                 // A workspace whose aliased root was refused at start-up (`pinned_local_root`)
                 // shows no Play control. Pure lexical pre-check on display; full
-                // `verify_within_root` runs in `load_video` / `load_media` only when clicked.
+                // `verify_local_regular_file_within_root` runs in `load_video` / `load_media` only
+                // when clicked.
                 let root = app.pinned_local_root(&dir)?;
                 let abs = opencode_kit::path::absolute(&root, &path);
                 browser_policy::safe_local_reveal_path(&abs).map(display_local_path)
@@ -119,7 +120,7 @@ fn media_preview(app: &App, session: Option<&str>, href: &str, allow_audio: bool
         }
         Link::Outside { path } if app.can_open_in() && !remote && is_playable_media(&path, allow_audio) => {
             // Pure lexical pre-check on display (zero disk/SMB/autofs I/O); full
-            // `verify_local_path` runs in `load_video` / `load_media` only when clicked.
+            // `verify_local_regular_file` runs in `load_video` / `load_media` only when clicked.
             browser_policy::safe_local_reveal_path(&path).map(display_local_path)
         }
         _ => None,
@@ -162,33 +163,63 @@ fn keep_reply_temp_media(temp: opencode_kit::client::TempMediaFile) -> Option<St
     Some(path)
 }
 
-/// Verifies and resolves a standalone reply video target strictly on an explicit user click on
-/// the Play control:
-/// - `Link::Inside`: verifies inside workspace via `video::source` (`verify_within_root` on local
-///   sessions; ranged URL for unauthenticated remote servers or `Authorization`-header temp download
-///   for password-protected remote servers — never `auth_token` in a URL).
+enum LoadMediaError {
+    NotFound(String),
+    Other(String),
+}
+
+impl LoadMediaError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn from_local_path_error(err: browser_policy::LocalPathError) -> LoadMediaError {
+    match err {
+        browser_policy::LocalPathError::NotFound => LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned()),
+        browser_policy::LocalPathError::OutsideRoot => LoadMediaError::Other(t!("rune.files.link.outside").to_owned()),
+        other => LoadMediaError::Other(other.to_string()),
+    }
+}
+
+/// Verifies and resolves a reply media target strictly on an explicit user click on the Play
+/// control:
+/// - `Link::Inside`: on local sessions, verifies via
+///   `browser_policy::verify_local_regular_file_within_root` against the pinned physical workspace
+///   root (allowing local symlinks/junctions whose canonical regular-file target stays inside the
+///   workspace, including `/tmp`/`/var` workspaces, while blocking escapes, UNC, network mounts,
+///   autofs, and non-regular files); on remote servers, streams via `video::source` or downloads
+///   via `Authorization` headers (never `auth_token` in a URL).
 /// - `Link::Machine`: a machine's file, streamed or downloaded through the server's machine route
 ///   as a remote session's file is.
-/// - `Link::Outside` (local sessions only): verifies via `browser_policy::verify_local_path`
-///   (fixed drive / `MNT_LOCAL`, no UNC, mapped/`subst`-to-UNC, symlinks/junctions, or autofs;
-///   regular file only).
-fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Result<String, String> {
+/// - `Link::Outside` (local sessions only): verifies via
+///   `browser_policy::verify_local_regular_file` (fixed drive / `MNT_LOCAL`, allowing local
+///   symlinks/junctions to a local regular file while blocking UNC, mapped/`subst`-to-UNC,
+///   network mounts, autofs, and device/FIFO/special files).
+fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Result<String, LoadMediaError> {
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
-        return Err(t!("rune.files.link.outside").to_owned());
+        return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
     }
     let Some((dir, link)) = target(app, session, href) else {
-        return Err(t!("rune.files.link.outside").to_owned());
+        return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
     };
     let remote = is_remote_session(app, session);
     match link {
         Link::Inside { path, .. } | Link::Machine { path, .. } if is_playable_media(&path, allow_audio) => {
-            let src = if remote || crate::files::data::is_machine_file(&path) {
-                match app.live_server() {
+            if remote || crate::files::data::is_machine_file(&path) {
+                let src = match app.live_server() {
                     Some(srv) if srv.has_auth() => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             let (req, ext) = video::remote_read_request(&dir, &path);
-                            srv.download_media_temp(&req, &ext).ok().and_then(keep_reply_temp_media)
+                            let download = if is_audio_file(&path) {
+                                srv.download_audio_temp(&req, &ext)
+                            } else {
+                                srv.download_media_temp(&req, &ext)
+                            };
+                            download.ok().and_then(keep_reply_temp_media)
                         }
                         #[cfg(target_arch = "wasm32")]
                         {
@@ -196,20 +227,23 @@ fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: boo
                         }
                     }
                     srv => video::source(srv, &dir, &path),
-                }
-            } else {
-                app.pinned_local_root(&dir).and_then(|root| video::source(app.live_server(), &root, &path))
+                };
+                return src.ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned()));
+            }
+            let Some(root) = app.pinned_local_root(&dir) else {
+                return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
             };
-            src.ok_or_else(|| t!("rune.files.link.outside").to_owned())
+            let abs = opencode_kit::path::absolute(&root, &path);
+            browser_policy::verify_local_regular_file_within_root(&abs, &root)
+                .map(|verified| verified.path)
+                .map_err(from_local_path_error)
         }
         Link::Outside { path } if app.can_open_in() && !remote && is_playable_media(&path, allow_audio) => {
-            match browser_policy::verify_local_path(&path) {
-                Ok(verified) if verified.is_file => Ok(verified.path),
-                Ok(_) => Err(t!("rune.files.link.outside").to_owned()),
-                Err(e) => Err(e.to_string()),
-            }
+            browser_policy::verify_local_regular_file(&path)
+                .map(|verified| verified.path)
+                .map_err(from_local_path_error)
         }
-        _ => Err(t!("rune.files.link.outside").to_owned()),
+        _ => Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned())),
     }
 }
 
@@ -217,8 +251,8 @@ pub(crate) fn load_video(app: &mut App, session: &str, href: &str) -> Option<Str
     if !cfg!(any(target_os = "macos", target_os = "windows")) { return None; }
     match try_load_media(app, Some(session), href, false) {
         Ok(src) => Some(src),
-        Err(reason) => {
-            crate::status_toast::fail(app, t!("rune.openIn.failed"), reason);
+        Err(err) => {
+            crate::status_toast::fail(app, t!("rune.openIn.failed"), err.into_message());
             None
         }
     }
@@ -230,15 +264,21 @@ pub(crate) fn load_media(app: &mut App, session: &str, path: &str, folder: Optio
     if !cfg!(any(target_os = "macos", target_os = "windows")) { return None; }
     let sid = resolve_session(app, Some(session)).map(str::to_owned);
     let dir = sid.as_deref().map(|id| links::link_directory(app, id));
-    let mut last_err: Option<String> = None;
+    let mut best_err: Option<LoadMediaError> = None;
     for cand in session_view::media::parse::candidate_paths(dir.as_deref(), path, folder, lookup) {
         match try_load_media(app, sid.as_deref(), &cand, true) {
             Ok(src) => return Some(src),
-            Err(reason) => last_err = Some(reason),
+            Err(err) => {
+                // Keep the first specific policy/path refusal instead of letting later fallback
+                // candidates overwrite it with a generic "not found" error.
+                if best_err.is_none() || matches!((&best_err, &err), (Some(LoadMediaError::NotFound(_)), LoadMediaError::Other(_))) {
+                    best_err = Some(err);
+                }
+            }
         }
     }
-    if let Some(reason) = last_err {
-        crate::status_toast::fail(app, t!("rune.openIn.failed"), reason);
+    if let Some(err) = best_err {
+        crate::status_toast::fail(app, t!("rune.openIn.failed"), err.into_message());
     }
     None
 }
