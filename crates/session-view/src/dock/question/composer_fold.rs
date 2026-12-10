@@ -278,7 +278,7 @@ fn open_fold_button<S: DockHost>(p: &Pal, live: bool, shown: bool) -> El {
         .center()
         .opacity(if shown { 1.0 } else { 0.0 })
         .opacity_motion(tint_ease())
-        .child(icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted));
+        .child(icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted).rotate(0.0).rotate_motion(FOLD));
     if !live {
         return btn.disabled(true).focusable(false);
     }
@@ -300,7 +300,7 @@ fn open_fold_button<S: DockHost>(p: &Pal, live: bool, shown: bool) -> El {
 
 /// Folded restore button beside Dismiss (`session-question-dock-classic.tsx:1019-1035`).
 fn restore_button<S: DockHost>(p: &Pal, live: bool) -> El {
-    let b = header_icon_btn(p, "q-minimize", opencode_i18n::t!("session.question.restore"), icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted).rotate(PI), live).expanded(false);
+    let b = header_icon_btn(p, "q-minimize", opencode_i18n::t!("session.question.restore"), icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted).rotate(PI).rotate_motion(FOLD), live).expanded(false);
     if !live {
         return b;
     }
@@ -325,7 +325,11 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, details:
         if fold_focused {
             fold_overlay = fold_overlay.raise();
         }
-        let swap = el().key("q-fold-swap").min_h(24.0).child(fold_overlay).child(progress(s, p, f, tab, live).opacity(if fold_focused { 0.0 } else { 1.0 }));
+        let swap = el().key("q-fold-swap").min_h(24.0).child(fold_overlay).child(
+                progress(s, p, f, tab, live)
+                    .opacity(if fold_focused { 0.0 } else { 1.0 })
+                    .opacity_motion(tint_ease()),
+            );
         actions = actions.child(swap).child(dismiss_button::<S>(p, live, false));
     } else {
         actions = actions.child(open_fold_button::<S>(p, live, tint || fold_focused)).child(dismiss_button::<S>(p, live, true));

@@ -90,6 +90,10 @@ impl Feature<App> for TabGroupsFeature {
         builder.register_slot(&LAYOUT);
         builder.register_slot(&HISTORY);
         builder.schedule(crate::tick::stage::REACT_SHELL, "tab-groups.poll", |s, now, tx| poll(s, now, tx));
+        builder.register_overlay(opencode_kernel::OverlayRegistration::<App>::new("sidebar.tab_groups").with_render(
+            crate::overlays::layer::SURFACE_POPOVER,
+            crate::view::sidebar::tab_groups::preview::overlay,
+        ));
     }
 }
 
@@ -396,9 +400,27 @@ fn canonicalize_now(s: &mut App) {
     }
 }
 
+fn prune_rects(s: &App, keys: &[String]) {
+    let mut rects = s.kernel.slots.untracked(&LAYOUT).rects.borrow_mut();
+    if !on(s) {
+        if !rects.is_empty() { rects.clear(); rects.shrink_to_fit(); }
+        return;
+    }
+    let gs = groups(s, &metas(s));
+    rects.retain(|k, _| {
+        k == "list"
+            || k.strip_prefix("tab:").is_some_and(|tk| keys.iter().any(|x| x == tk))
+            || k.strip_prefix("section:").or_else(|| k.strip_prefix("header:"))
+                .is_some_and(|gk| gs.as_ref().is_some_and(|list| list.iter().any(|g| g.key == gk)))
+    });
+    let len = rects.len();
+    if rects.capacity() > (len * 4).max(32) { rects.shrink_to((len * 2).max(16)); }
+}
+
 fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // When experimental tab groups is disabled, never reorder tabs, prune saved state, or dirty frames.
     if !s.settings.tab_groups() {
+        prune_rects(s, &[]);
         return false;
     }
     let mut changed = false;
@@ -436,6 +458,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 canonicalize_now(s);
             }
         }
+        prune_rects(s, &keys);
         let after_tabs_ver = rune::Tracked::version(&s.tabs);
         s.kernel.slots.untracked(&LAYOUT).seen_tabs_ver.set(Some(after_tabs_ver));
     }
@@ -666,17 +689,8 @@ pub fn handle_tab_tear(s: &mut App, uid: &str, tab_index: usize, d: &rune::Drag,
             if !now_tearing && was_tearing {
                 s.kernel.slots.untracked(&LAYOUT).tearing.set(false);
             }
-            s.tear_move(
-                TabTearMove {
-                    id: uid.to_owned(),
-                    index: tab_index,
-                    torn: now_tearing,
-                    grab: [16.0, 14.0],
-                    window_point: d.window_point(),
-                    screen_point: d.screen_point(),
-                },
-                tx,
-            );
+            let mv = TabTearMove { id: uid.to_owned(), index: tab_index, torn: now_tearing, grab: [16.0, 14.0], window_point: d.window_point(), screen_point: d.screen_point() };
+            s.tear_move(mv, tx);
             true
         }
         rune::Phase::Up if was_tearing => {
@@ -684,16 +698,8 @@ pub fn handle_tab_tear(s: &mut App, uid: &str, tab_index: usize, d: &rune::Drag,
             if d.cancelled() {
                 s.tear_back();
             } else {
-                s.tear_release(
-                    TabTearOut {
-                        id: uid.to_owned(),
-                        index: tab_index,
-                        offset: [d.dx, d.dy],
-                        window_point: Some(d.window_point()),
-                        screen_point: d.screen_point(),
-                    },
-                    tx,
-                );
+                let out = TabTearOut { id: uid.to_owned(), index: tab_index, offset: [d.dx, d.dy], window_point: Some(d.window_point()), screen_point: d.screen_point() };
+                s.tear_release(out, tx);
             }
             true
         }

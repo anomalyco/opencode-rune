@@ -10,7 +10,7 @@ use opencode_kit::model::{self, Message};
 use rune::{El, Play, TextStyle, col, row, text};
 
 use crate::{App, Route};
-use crate::odometer::{odometer, odometer_end};
+use crate::odometer::{odometer_end_reduced, odometer_reduced};
 use crate::palette::Pal;
 use crate::stories::{Trigger, replay};
 use crate::view::{UI, UI_SMALL};
@@ -56,7 +56,7 @@ fn switch(_: &mut App, _: &mut Play<App>) {
     TICK.set(TICK.get() + 37);
 }
 
-pub fn view(_: &App, p: &Pal) -> El {
+pub fn view(s: &App, p: &Pal) -> El {
     let n = TICK.get();
     let sid = SESSION.get();
     let tokens = (54_400 + n * 1_730) as u64;
@@ -78,12 +78,12 @@ pub fn view(_: &App, p: &Pal) -> El {
         .radius(10.0)
         .fill(p.bg_base)
         .box_shadow(Pal::ring_out(p.ring))
-        .child(place("Header context", odometer_end(format!("story-ctx-{sid}"), model::tokens_short(tokens), tokens as f64, UI_SMALL, p.muted)))
-        .child(place("Header cost", odometer_end(format!("story-cost-{sid}"), format!("${}.{:02}", cents / 100, cents % 100), cents as f64, UI_SMALL, if p.dark { p.faint } else { p.muted })))
-        .child(place("Subagents capsule", odometer(format!("story-chip-{sid}"), format!("{agents} subagent{}", if agents == 1 { "" } else { "s" }), agents as f64, UI, p.text)))
-        .child(place("Queue", odometer(format!("story-queue-{sid}"), format!("{queued} QUEUED"), queued as f64, TextStyle::new(11.0, 530.0).lh(14.0).tracking(0.05), p.muted)))
-        .child(place("Question dock", odometer(format!("story-q-{sid}"), format!("{question} of 4 questions"), question as f64, TextStyle::new(13.0, 440.0).lh(20.0), p.muted)))
-        .child(place("Tool group", row().gap(4.0).child(text("Used").font(UI).color(p.muted)).child(odometer(format!("story-tools-{sid}"), tools.to_string(), tools as f64, UI, p.text))))
+        .child(place("Header context", odometer_end_reduced(format!("story-ctx-{sid}"), model::tokens_short(tokens), tokens as f64, UI_SMALL, p.muted, *s.appearance_state.reduced_motion)))
+        .child(place("Header cost", odometer_end_reduced(format!("story-cost-{sid}"), format!("${}.{:02}", cents / 100, cents % 100), cents as f64, UI_SMALL, if p.dark { p.faint } else { p.muted }, *s.appearance_state.reduced_motion)))
+        .child(place("Subagents capsule", odometer_reduced(format!("story-chip-{sid}"), format!("{agents} subagent{}", if agents == 1 { "" } else { "s" }), agents as f64, UI, p.text, *s.appearance_state.reduced_motion)))
+        .child(place("Queue", odometer_reduced(format!("story-queue-{sid}"), format!("{queued} QUEUED"), queued as f64, TextStyle::new(11.0, 530.0).lh(14.0).tracking(0.05), p.muted, *s.appearance_state.reduced_motion)))
+        .child(place("Question dock", odometer_reduced(format!("story-q-{sid}"), format!("{question} of 4 questions"), question as f64, TextStyle::new(13.0, 440.0).lh(20.0), p.muted, *s.appearance_state.reduced_motion)))
+        .child(place("Tool group", row().gap(4.0).child(text("Used").font(UI).color(p.muted)).child(odometer_reduced(format!("story-tools-{sid}"), tools.to_string(), tools as f64, UI, p.text, *s.appearance_state.reduced_motion))))
 }
 
 /// A subagent 7.5 s into its run, so its card's time turns 9s → 10s, and the header's context and
