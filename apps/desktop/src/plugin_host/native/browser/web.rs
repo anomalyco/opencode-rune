@@ -32,7 +32,7 @@ impl binding::Service for WebBrowserHost {
         _session_id: Option<String>,
     ) -> JsResult<Encoded<Vec<HostHandle<spec::BrowserTab>>>> {
         cx::read(Dep::Browser);
-        Ok(Vec::new().into())
+        Ok(Encoded::Value(Vec::new()))
     }
 
     fn get(
@@ -51,7 +51,7 @@ impl binding::Service for WebBrowserHost {
         open: Option<Vec<String>>,
     ) -> JsResult<Encoded<Vec<spec::BrowserTabInfo>>> {
         cx::read(Dep::Browser);
-        let rows = open
+        let rows: Vec<spec::BrowserTabInfo> = open
             .unwrap_or_default()
             .into_iter()
             .map(|raw| spec::BrowserTabInfo {
@@ -61,7 +61,7 @@ impl binding::Service for WebBrowserHost {
                 open: false,
             })
             .collect();
-        Ok(rows.into())
+        Ok(Encoded::Value(rows))
     }
 
     fn active(

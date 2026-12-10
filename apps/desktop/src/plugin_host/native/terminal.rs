@@ -74,7 +74,7 @@ impl binding::Service for TerminalServiceHost {
     ) -> JsResult<Encoded<Vec<spec::TerminalInfo>>> {
         let open = open.unwrap_or_default();
         cx::read(Dep::Terminals(session_id.clone()));
-        let rows = with_app("Terminal.List", |app| {
+        let rows: Vec<spec::TerminalInfo> = with_app("Terminal.List", |app| {
             let row = |id: &str, title: String, number: usize, hidden: bool| spec::TerminalInfo {
                 id: id.to_owned(),
                 title,
@@ -101,7 +101,7 @@ impl binding::Service for TerminalServiceHost {
                 None => open.iter().map(|id| row(id, String::new(), 0, true)).collect(),
             })
         })?;
-        Ok(rows.into())
+        Ok(Encoded::Value(rows))
     }
 
     fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {

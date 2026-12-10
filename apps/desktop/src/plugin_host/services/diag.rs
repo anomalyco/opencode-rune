@@ -52,11 +52,11 @@ impl binding::Service for DiagnosticsHost {
             return Ok(Encoded::Value(None));
         }
         let val = serde_json::from_str::<Json>(&crate::plugin_host::memory::report()).unwrap_or(Json::Null);
-        let map = match val {
+        let map: Option<BTreeMap<String, serde_json::Value>> = match val {
             Json::Object(m) => Some(m.into_iter().collect()),
             _ => None,
         };
-        Ok(map.into())
+        Ok(Encoded::Value(map))
     }
 
     fn metrics(

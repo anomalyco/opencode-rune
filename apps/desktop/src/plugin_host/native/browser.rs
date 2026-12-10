@@ -163,7 +163,7 @@ impl binding::Service for BrowserServiceHost {
         let open = open.unwrap_or_default();
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
-        let rows = with_app("Browser.List", |app| {
+        let rows: Vec<spec::BrowserTabInfo> = with_app("Browser.List", |app| {
             Ok(open
                 .into_iter()
                 .map(|raw| {
@@ -184,7 +184,7 @@ impl binding::Service for BrowserServiceHost {
                 })
                 .collect())
         })?;
-        Ok(rows.into())
+        Ok(Encoded::Value(rows))
     }
     fn active(&self, ctx: &mut HostCtx<'_>, sid: String) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);

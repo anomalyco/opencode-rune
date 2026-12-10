@@ -143,11 +143,11 @@ impl app_binding::Service for AppHost {
         &self,
         _ctx: &mut HostCtx<'_>,
     ) -> JsResult<Encoded<BTreeMap<String, serde_json::Value>>> {
-        let map = match app_meta::plugin_options(&self.vmx.half.id) {
+        let map: BTreeMap<String, serde_json::Value> = match app_meta::plugin_options(&self.vmx.half.id) {
             serde_json::Value::Object(m) => m.into_iter().collect(),
             _ => BTreeMap::new(),
         };
-        Ok(map.into())
+        Ok(Encoded::Value(map))
     }
 
     fn plugin_data_dir(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
