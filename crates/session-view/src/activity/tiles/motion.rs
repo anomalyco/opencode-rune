@@ -18,12 +18,6 @@ const GRID_STEP: f32 = GRID_DOT + GRID_GAP;
 const GRID_BOX: f32 = GRID_DOT * 2.0 + GRID_GAP;
 const GRID_CENTER: f32 = 19.75;
 
-const GRID3_DOT: f32 = 1.6;
-const GRID3_GAP: f32 = 0.9;
-const GRID3_STEP: f32 = GRID3_DOT + GRID3_GAP;
-const GRID3_BOX: f32 = GRID3_DOT * 3.0 + GRID3_GAP * 2.0;
-const GRID3_CENTER: f32 = 19.7;
-
 const SHEEN_PERIOD: f64 = 2.4;
 const SHEEN_BAND: f32 = 14.0;
 const SHEEN_SOFT: f32 = 7.0;
@@ -48,6 +42,7 @@ const BREATH_PERIOD: f32 = 2.6;
 const BREATH_STILL: f32 = 0.62;
 const DOT_PERIOD: f32 = 2.2;
 const DOT_STILL: f32 = 0.72;
+const GRID_PERIOD: f64 = 1.15;
 
 const TICK: f32 = 5.0;
 const TICK_INSET: f32 = 2.0;
@@ -101,29 +96,15 @@ const TICK_BREATH: &[Beat] = &[
 
 const fn grid2_ring() -> [[Beat; 5]; 4] {
     const PROFILE: [f32; 4] = [0.96, 0.20, 0.20, 0.20];
+    const STEP: f64 = GRID_PERIOD / 4.0;
     let mut out = [[Beat::new(0.0); 5]; 4];
     let mut k = 0;
     while k < 4 {
         let mut j = 0;
         while j < 5 {
             let lag = (j + 4 - k) % 4;
-            out[k][j] = Beat::new(j as f64 * 0.4).opacity(PROFILE[lag]);
-            j += 1;
-        }
-        k += 1;
-    }
-    out
-}
-
-const fn grid3_ring() -> [[Beat; 9]; 8] {
-    const PROFILE: [f32; 8] = [0.96, 0.62, 0.34, 0.18, 0.18, 0.18, 0.18, 0.18];
-    let mut out = [[Beat::new(0.0); 9]; 8];
-    let mut k = 0;
-    while k < 8 {
-        let mut j = 0;
-        while j < 9 {
-            let lag = (j + 8 - k) % 8;
-            out[k][j] = Beat::new(j as f64 * 0.2).opacity(PROFILE[lag]);
+            let t = if j == 4 { GRID_PERIOD } else { j as f64 * STEP };
+            out[k][j] = Beat::new(t).opacity(PROFILE[lag]);
             j += 1;
         }
         k += 1;
@@ -132,7 +113,6 @@ const fn grid3_ring() -> [[Beat; 9]; 8] {
 }
 
 const GRID2_RING: [[Beat; 5]; 4] = grid2_ring();
-const GRID3_RING: [[Beat; 9]; 8] = grid3_ring();
 
 /// Raised-cosine pulse over `[0, width)` resting at `low` for `[width, 1]`; `width = 1.0` is a full cosine.
 fn hump_stops(n: usize, width: f32, low: f32, high: f32) -> &'static [(f32, f32)] {
@@ -188,23 +168,15 @@ fn dot_cycle(stagger: usize) -> Cycle {
     }
 }
 
-/// A physical micro-grid dot at `(x, y)` inside an LTR corner box, in the tile's own icon ink.
-fn pip_dot(p: &Pal, key: String, x: f32, y: f32, size: f32, radius: f32) -> El {
+/// A physical `2.5 pt` micro-grid dot at `(x, y)` inside an LTR corner box, in the tile's own icon ink.
+fn grid_pip(p: &Pal, key: String, x: f32, y: f32) -> El {
     el().key(key)
         .absolute(x, y)
         .unmirrored()
-        .size(size, size)
-        .radius(radius)
+        .size(GRID_DOT, GRID_DOT)
+        .radius(0.6)
         .fill(p.icon)
         .a11y_hidden()
-}
-
-fn grid_pip(p: &Pal, key: String, x: f32, y: f32) -> El {
-    pip_dot(p, key, x, y, GRID_DOT, 0.6)
-}
-
-fn grid3_pip(p: &Pal, key: String, x: f32, y: f32) -> El {
-    pip_dot(p, key, x, y, GRID3_DOT, 0.45)
 }
 
 /// `Micro grid` (2×2): 4 stationary corner dots pulse clockwise in a circle (`TL -> TR -> BR -> BL`).
@@ -220,35 +192,6 @@ fn micro_grid(p: &Pal, stagger: usize, reduced_motion: bool) -> El {
     for (k, (x, y, still)) in CLOCKWISE.into_iter().enumerate() {
         let dot = grid_pip(p, format!("g{k}"), x, y);
         g = g.child(with_sequence(dot, &GRID2_RING[k], delay, still, reduced_motion));
-    }
-    g
-}
-
-/// `Micro grid 3×3`: 8 perimeter dots pulse clockwise in a smooth circle around a calm center dot.
-fn micro_grid_3x3(p: &Pal, stagger: usize, reduced_motion: bool) -> El {
-    const S: f32 = GRID3_STEP;
-    const F: f32 = GRID3_STEP * 2.0;
-    const PERIMETER: [(f32, f32, f32); 8] = [
-        (0.0, 0.0, 0.84),
-        (S, 0.0, 0.68),
-        (F, 0.0, 0.54),
-        (F, S, 0.42),
-        (F, F, 0.32),
-        (S, F, 0.24),
-        (0.0, F, 0.20),
-        (0.0, S, 0.20),
-    ];
-    let delay = (stagger % 4) as f64 * 0.22;
-    let center_alpha = if reduced_motion { 0.20 } else { 0.16 };
-    let mut g = el()
-        .key("micro-grid-3x3")
-        .dir(Direction::Ltr)
-        .size(GRID3_BOX, GRID3_BOX)
-        .pixel_snap(false)
-        .child(grid3_pip(p, "g3c".to_owned(), S, S).opacity(center_alpha));
-    for (k, (x, y, still)) in PERIMETER.into_iter().enumerate() {
-        let dot = grid3_pip(p, format!("g3_{k}"), x, y);
-        g = g.child(with_sequence(dot, &GRID3_RING[k], delay, still, reduced_motion));
     }
     g
 }
@@ -395,10 +338,6 @@ pub(super) fn corner_badge(
                 Some((Cutout::Dot, badge_wrap(top, PIP_CENTER, SOFT_DOT, wrap)))
             }
             TileRunning::MicroGrid => Some(grid_wrap(micro_grid(p, opts.stagger, opts.reduced_motion))),
-            TileRunning::MicroGrid3x3 => Some((
-                Cutout::Grid3,
-                badge_wrap(top, GRID3_CENTER, GRID3_BOX, micro_grid_3x3(p, opts.stagger, opts.reduced_motion)),
-            )),
             TileRunning::CornerPing => Some(grid_wrap(corner_ping(p, opts.stagger, opts.reduced_motion))),
             TileRunning::CornerOrbit => Some(grid_wrap(corner_orbit(p, opts.stagger, opts.reduced_motion))),
             TileRunning::CornerCross => Some(grid_wrap(corner_cross(p, opts.stagger, opts.reduced_motion))),

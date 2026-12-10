@@ -67,8 +67,6 @@ pub(super) enum Cutout {
     Stop,
     /// `6.25 x 6.25` 2x2 micro-grid at `(19.75, 19.75)` (`[15.125, 24.375]^2`, `r = 2.6` notch).
     Grid2,
-    /// `6.6 x 6.6` 3x3 micro-grid at `(19.7, 19.7)` (`[14.9, 24.5]^2`, `r = 2.6` notch).
-    Grid3,
 }
 
 static TILE_FILL_PIP: Icon = Icon {
@@ -115,17 +113,6 @@ static TILE_BORDER_GRID2: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" d="M21.5 14.625V6.5A6 6 0 0 0 15.5 0.5H6.5A6 6 0 0 0 0.5 6.5V15.5A6 6 0 0 0 6.5 21.5H14.625"/>"#,
 };
 
-static TILE_FILL_GRID3: Icon = Icon {
-    name: "tiles-fill-cut-grid3",
-    view: 22.0,
-    body: r#"<path fill="currentColor" d="M6.5 0H15.5A6.5 6.5 0 0 1 22 6.5V14.9H17.5A2.6 2.6 0 0 0 14.9 17.5V22H6.5A6.5 6.5 0 0 1 0 15.5V6.5A6.5 6.5 0 0 1 6.5 0Z"/>"#,
-};
-static TILE_BORDER_GRID3: Icon = Icon {
-    name: "tiles-border-cut-grid3",
-    view: 22.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" d="M21.5 14.4V6.5A6 6 0 0 0 15.5 0.5H6.5A6 6 0 0 0 0.5 6.5V15.5A6 6 0 0 0 6.5 21.5H14.4"/>"#,
-};
-
 impl Cutout {
     pub(super) const fn fill_icon(self) -> &'static Icon {
         match self {
@@ -133,7 +120,6 @@ impl Cutout {
             Self::Dot => &TILE_FILL_DOT,
             Self::Stop => &TILE_FILL_STOP,
             Self::Grid2 => &TILE_FILL_GRID2,
-            Self::Grid3 => &TILE_FILL_GRID3,
         }
     }
 
@@ -143,7 +129,6 @@ impl Cutout {
             Self::Dot => &TILE_BORDER_DOT,
             Self::Stop => &TILE_BORDER_STOP,
             Self::Grid2 => &TILE_BORDER_GRID2,
-            Self::Grid3 => &TILE_BORDER_GRID3,
         }
     }
 }

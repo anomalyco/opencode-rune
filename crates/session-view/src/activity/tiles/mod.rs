@@ -92,7 +92,6 @@ pub enum TileRunning {
     CornerOrbit,
     CornerCross,
     FourCorners,
-    MicroGrid3x3,
 }
 
 /// How running subagent elapsed durations update in the right column.
@@ -161,7 +160,6 @@ pub fn running_of(knobs: &Knobs) -> TileRunning {
             TileRunning::CornerOrbit,
             TileRunning::CornerCross,
             TileRunning::FourCorners,
-            TileRunning::MicroGrid3x3,
         ],
     )
 }

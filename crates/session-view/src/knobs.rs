@@ -89,7 +89,6 @@ pub const TILE_RUNNING: Knob = Knob::choice(
         "Corner orbit",
         "Corner cross",
         "Four corners",
-        "Micro grid 3×3",
     ],
     0,
 )
@@ -105,7 +104,6 @@ pub const TILE_RUNNING: Knob = Knob::choice(
     "Four grid corners traced with a faint afterglow",
     "Grid diagonals trade brightness against each other",
     "Hairline ticks on the tile corners breathe inward",
-    "Tiny 3×3 perimeter ring pulses clockwise",
 ]);
 
 /// How running subagent elapsed times update in the trailing metadata column.

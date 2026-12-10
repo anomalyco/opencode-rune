@@ -40,7 +40,6 @@ const RUNNERS: &[(&str, TileRunning)] = &[
     ("Border breath", TileRunning::BorderBreath),
     ("Soft dot", TileRunning::SoftDot),
     ("Micro grid", TileRunning::MicroGrid),
-    ("Micro grid 3×3", TileRunning::MicroGrid3x3),
     ("Corner ping", TileRunning::CornerPing),
     ("Corner orbit", TileRunning::CornerOrbit),
     ("Corner cross", TileRunning::CornerCross),
@@ -56,7 +55,7 @@ fn runners_view(s: &App, p: &Pal) -> El {
     let mut list = col().key("runners").gap(13.0);
     for (name, running) in RUNNERS {
         let opts = TileOpts { running: *running, ..base };
-        let slug = name.to_lowercase().replace(' ', "-").replace('×', "x");
+        let slug = name.to_lowercase().replace(' ', "-");
         list = list.child(
             row()
                 .key(format!("runner-{slug}"))
@@ -73,7 +72,6 @@ fn runners_view(s: &App, p: &Pal) -> El {
             .gap(10.0)
             .center_y()
             .child(mk(TileRunning::MicroGrid, TileState::Running))
-            .child(mk(TileRunning::MicroGrid3x3, TileState::Running))
             .child(mk(TileRunning::CornerSpinner, TileState::Running))
             .child(mk(TileRunning::Calm, TileState::Waiting))
             .child(label(tag).font(crate::view::UI).color(p.muted))
