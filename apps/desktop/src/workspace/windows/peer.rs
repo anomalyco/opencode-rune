@@ -318,7 +318,7 @@ impl Link {
         let read = |d: &ServerData| f(Tracked::untracked(&d.sessions), Tracked::untracked(&d.transcripts), Tracked::untracked(&d.inboxes), &d.session_search);
         match &self.peer {
             Some(peer) => { let vault = peer.vault.try_borrow().ok()?; (vault.at == At::Home).then(|| read(&vault.data)) }
-            None => Some(read(&self.local.try_borrow().ok()?)),
+            None => { let local = self.local.try_borrow().ok()?; Some(read(&local)) }
         }
     }
 
