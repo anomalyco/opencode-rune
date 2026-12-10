@@ -436,7 +436,8 @@ impl RowSpec {
                                         for (st, loc) in steps.iter().zip(group.iter()) {
                                             if let Step::Thought { msg, index, body, took_ms, started } = st {
                                                 let part_streaming = live && took_ms.is_none();
-                                                let (scan, meta) = stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, body, part_streaming);
+                                                let cow = body.as_cow();
+                                                let (scan, meta) = stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming);
                                                 has_math |= scan.has(FLAG_MATH);
                                                 has_mermaid |= scan.has(FLAG_MERMAID);
                                                 (msg, index, scan.hash, body.len(), took_ms, started).hash(&mut h);
@@ -449,8 +450,8 @@ impl RowSpec {
                                         let eff_thinking = live && (*thinking || steps.iter().any(|st| matches!(st, Step::Thought { took_ms: None, .. })));
                                         let took: Option<i64> = steps.iter().map(|st| match st { Step::Thought { took_ms, .. } => *took_ms, _ => None }).sum();
                                         let secs = took.filter(|&ms| !eff_thinking && ms >= 1000).map(|ms| (ms as f64 / 1000.0).round() as i64);
-                                        let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.trim().is_empty()));
-                                        let raw_heading = steps.iter().rev().find_map(|st| match st { Step::Thought { body, .. } => crate::working::reasoning_heading(body), _ => None });
+                                        let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.is_blank()));
+                                        let raw_heading = steps.iter().rev().find_map(|st| match st { Step::Thought { body, .. } => body.heading(), _ => None });
                                         let mut h = DefaultHasher::new();
                                         (0u8, msg, index, eff_thinking, secs, has_details, raw_heading).hash(&mut h);
                                         h.finish()
@@ -697,16 +698,29 @@ impl RowSpec {
                     }
                     TurnRowKind::Thought { thinking, group } => {
                         if let Some((_, steps)) = steps_through_last(t, *start, group, script_diffs) {
-                            let stream_meta: Vec<_> = steps
-                                .iter()
-                                .zip(group.iter())
-                                .filter_map(|(st, loc)| match st {
-                                    Step::Thought { msg, body, took_ms, .. } => Some(
-                                        stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, body, live && took_ms.is_none()).1,
-                                    ),
-                                    _ => None,
-                                })
-                                .collect();
+                            let default_open = detail.expanded(Category::Thinking);
+                            let needs_body = match steps.first() {
+                                Some(Step::Thought { msg, index, .. }) => {
+                                    let rkey = format!("r-{msg}-{index}");
+                                    crate::disclosure::is_open(s, &rkey, default_open) || crate::disclosure::is_shutting(s, &rkey)
+                                }
+                                _ => false,
+                            };
+                            let stream_meta: Vec<_> = if needs_body {
+                                steps
+                                    .iter()
+                                    .zip(group.iter())
+                                    .filter_map(|(st, loc)| match st {
+                                        Step::Thought { msg, body, took_ms, .. } => {
+                                            let cow = body.as_cow();
+                                            Some(stream_key::reasoning_scan_and_meta(s, t, *start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), live && took_ms.is_none()).1)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             return self.wrap(s, turns::thought_row_with_stream(s, p, &steps, &stream_meta, live, *thinking, fade, *pt));
                         }
                     }

@@ -206,7 +206,7 @@ impl Transcript {
                             Part::Reasoning { text: f, completed: f_done, .. } => {
                                 let ord = reasoning_ord;
                                 reasoning_ord += 1;
-                                if let Some(Part::Reasoning { text: o, completed: o_done, .. }) = shown && o.starts_with(f.as_str()) {
+                                if let Some(Part::Reasoning { text: o, completed: o_done, .. }) = shown && o.starts_with_reasoning(f) {
                                     if both_open && f_done.is_none() && o_done.is_none() { keep_streaming.push((false, ord)); }
                                     if o.len() > f.len() { *f = o.clone(); return true; }
                                 }
@@ -489,9 +489,15 @@ impl Transcript {
                 let at = slot(&a.parts, want_text, ordinal).or_else(|| slot(&a.parts, want_text, None));
                 if let Some(k) = at {
                     let (before_gen, before_len) = match a.parts.get(k) {
-                        Some(Part::Text { text } | Part::Reasoning { text, .. }) => {
+                        Some(Part::Text { text }) => {
                             // A part read mid-stream came back empty and missed earlier deltas; wait
                             // for `session.text.ended`'s full text (`data.ts:1239`, `opencode#68097`).
+                            if !is_streaming(&mid, want_text, ord) && text.is_empty() {
+                                return None;
+                            }
+                            (a.part_gen(k), text.len())
+                        }
+                        Some(Part::Reasoning { text, .. }) => {
                             if !is_streaming(&mid, want_text, ord) && text.is_empty() {
                                 return None;
                             }
@@ -500,7 +506,8 @@ impl Transcript {
                         _ => unreachable!(),
                     };
                     a.parts.update(k, |part| match part {
-                        Part::Text { text } | Part::Reasoning { text, .. } => text.push_str(delta),
+                        Part::Text { text } => text.push_str(delta),
+                        Part::Reasoning { text, .. } => text.push_str(delta),
                         Part::Tool(_) => {}
                     });
                     if let Some(after_gen) = a.part_gen(k) {
@@ -531,11 +538,16 @@ impl Transcript {
                     let mut final_len = 0usize;
                     a.parts.update(k, |part| match part {
                         Part::Text { text } => {
-                            if let Some(f) = full { *text = f; } else { super::shrink_string_slack(text); }
+                            if let Some(f) = full { *text = f; }
+                            super::shrink_string_slack(text);
                             final_len = text.len();
                         }
                         Part::Reasoning { text, completed, .. } => {
-                            if let Some(f) = full { *text = f; } else { super::shrink_string_slack(text); }
+                            if let Some(f) = full {
+                                text.set_settled(&f);
+                            } else {
+                                text.settle();
+                            }
                             *completed = OptTimestamp::some(now);
                             final_len = text.len();
                         }
@@ -658,8 +670,18 @@ impl Transcript {
     }
 }
 
-fn new_stream_part(is_text: bool, text: String, started: i64, completed: OptTimestamp) -> Part {
-    if is_text { Part::Text { text } } else { Part::Reasoning { text, started, completed } }
+fn new_stream_part(is_text: bool, mut text: String, started: i64, completed: OptTimestamp) -> Part {
+    if is_text {
+        if completed.is_some() { super::shrink_string_slack(&mut text); }
+        Part::Text { text }
+    } else {
+        let text = if completed.is_some() {
+            super::ReasoningText::settled(&text)
+        } else {
+            super::ReasoningText::live(text)
+        };
+        Part::Reasoning { text, started, completed }
+    }
 }
 
 /// Where a step's text or reasoning part with `ordinal` sits in its mixed `parts`. The server

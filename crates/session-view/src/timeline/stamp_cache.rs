@@ -600,7 +600,8 @@ pub(super) fn turn_tail_ver_hash<S: TimelineHost>(
                         _ => None,
                     };
                     let proof = t.reasoning_append_proof(mi, pi);
-                    let scan = super::row_height::text_scan(part_gen, proof, part.body, part.streaming);
+                    let cow = part.body.as_cow();
+                    let scan = super::row_height::text_scan(part_gen, proof, cow.as_ref(), part.streaming);
                     has_math |= scan.has(super::row_height::FLAG_MATH);
                     has_mermaid |= scan.has(super::row_height::FLAG_MERMAID);
                     (scan.hash, part.body.len(), part.streaming).hash(&mut h);

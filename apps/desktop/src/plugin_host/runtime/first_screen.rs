@@ -325,12 +325,14 @@ pub(super) fn messages_have_code_block(messages: &[Message], languages: &[&str],
     messages.iter().rev().any(|msg| match msg {
         Message::User { text, .. } => check(text),
         Message::Assistant(a) => a.parts.iter().rev().any(|part| match part {
-            Part::Text { text } | Part::Reasoning { text, .. } => check(text),
+            Part::Text { text } => check(text),
+            Part::Reasoning { text, .. } => text.may_have_fence() && check(&text.as_cow()),
             Part::Tool(_) => false,
         }),
         Message::Note { text, step, .. } => {
             step.parts.iter().rev().any(|part| match part {
-                Part::Text { text } | Part::Reasoning { text, .. } => check(text),
+                Part::Text { text } => check(text),
+                Part::Reasoning { text, .. } => text.may_have_fence() && check(&text.as_cow()),
                 Part::Tool(_) => false,
             }) || check(text)
         }
