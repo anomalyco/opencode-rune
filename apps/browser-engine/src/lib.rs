@@ -23,6 +23,8 @@ mod ime_bounds;
 mod keys;
 #[cfg(target_os = "linux")]
 mod linux_gpu;
+#[cfg(target_os = "linux")]
+mod linux_sandbox;
 #[cfg(target_os = "macos")]
 mod mac_app;
 #[cfg(target_os = "macos")]
@@ -303,11 +305,12 @@ pub fn run_browser(
         .as_ref()
         .and_then(|(p, _, _)| p.io_pipes_switch().map(str::to_owned));
 
-    // Linux: plan Ozone + dmabuf render node and pin Chromium's Vulkan device selection BEFORE
-    // spawning any worker or CEF threads (so `std::env::set_var` is single-threaded and after
-    // `CdpPipe::create` has already claimed FDs 3 and 4).
+    // Linux: verify OS sandbox availability (single-threaded `fork()` + `unshare()` BEFORE any
+    // thread spawn or `dlopen`), then plan Ozone + dmabuf render node and pin Chromium's Vulkan
+    // device selection (single-threaded `std::env::set_var`, after `CdpPipe::create` claimed FDs 3/4).
     #[cfg(target_os = "linux")]
     let linux_node = {
+        let _ = linux_sandbox::probe();
         let node = linux_gpu::plan(arg("--dmabuf-device").cloned());
         if let Some(ref render_node) = node {
             linux_gpu::pin_vulkan_device(render_node);
