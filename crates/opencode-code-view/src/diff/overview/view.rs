@@ -229,7 +229,7 @@ fn build_markers(p: &Pal, idx: &OverviewIndex, rail_h: f32, active: bool) -> El 
     }
 
     let t_scale = (rail_h - 2.0).max(0.0) / (MAX_TICKS.saturating_sub(1).max(1)) as f32;
-    let tick_y = |bucket: u16, h: f32| (f32::from(bucket) * t_scale).round().clamp(0.0, (rail_h - h).max(0.0));
+    let tick_y = |bucket: u8, h: f32| (f32::from(bucket) * t_scale).round().clamp(0.0, (rail_h - h).max(0.0));
     for (i, tick) in idx.comments.iter().enumerate() {
         layer = layer.child(rect(format!("c{i}"), 2.0, tick_y(tick.bucket, 2.0), 10.0, 2.0, 1.0, p.interactive));
     }
