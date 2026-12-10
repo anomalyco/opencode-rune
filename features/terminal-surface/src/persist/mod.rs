@@ -282,7 +282,10 @@ impl Snapshot {
         };
         let mut updated: BTreeMap<String, Option<(CachedRow, String)>> = stale
             .into_iter()
-            .map(|(k, meta, sw)| (k, Some(encode_row(meta, &hydrate_unhydrated_buffers(self.reader, &k, sw), false))))
+            .map(|(k, meta, sw)| {
+                let row = encode_row(meta, &hydrate_unhydrated_buffers(self.reader, &k, sw), false);
+                (k, Some(row))
+            })
             .collect();
         let mut preserved = Vec::new();
         for (key, patch_only, was_incomplete, pending) in plan {
@@ -439,7 +442,10 @@ impl PendingSaves {
                 SaveEffect::Write(full)
             }
             SaveEvent::CheckUpgrade => match &mut self.phase {
-                SavePhase::Writing { full: false, upgrade, .. } if std::mem::replace(upgrade, false) => SaveEffect::Upgrade,
+                SavePhase::Writing { full: false, upgrade, .. } if *upgrade => {
+                    *upgrade = false;
+                    SaveEffect::Upgrade
+                }
                 _ => SaveEffect::None,
             },
             SaveEvent::Finish { wrote_any, now } => {
