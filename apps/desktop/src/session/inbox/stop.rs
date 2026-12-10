@@ -164,24 +164,45 @@ impl Stops {
         self.step(sid, Event::Forgotten);
     }
 
-    /// Non-mutating O(1) readiness probe for parked servers (`stop::poll`).
-    pub(crate) fn has_pending_work(
+    /// Non-mutating O(1) tri-state readiness probe for parked servers matching `stop::poll`
+    /// (including `inbox_for`'s exact non-empty/waiting-notice filter and `Stop::Asked` deadlines).
+    pub(crate) fn parked_readiness(
         &self,
         now_ms: i64,
+        now_inst: rune::time::Instant,
         running: &std::collections::HashSet<String>,
         inboxes: &HashMap<String, opencode_kit::model::Inbox>,
         transcripts: &HashMap<String, opencode_kit::model::Transcript>,
-    ) -> bool {
+    ) -> crate::tick::ParkedReadiness {
+        use crate::tick::ParkedReadiness;
         if self.by.is_empty() {
-            return false;
+            return ParkedReadiness::Idle;
         }
-        self.by.iter().any(|(sid, stop)| match *stop {
-            Stop::Asked { at, .. } => is_due(at, now_ms),
-            Stop::Confirmed => {
-                let waiting = inboxes.get(sid).is_some_and(resuming);
-                !waiting && (running.contains(sid) || !transcripts.get(sid).is_some_and(opencode_kit::model::Transcript::busy))
-            }
-        })
+        let mut out = ParkedReadiness::Idle;
+        for (sid, stop) in &self.by {
+            let r = match *stop {
+                Stop::Asked { at, .. } => {
+                    if is_due(at, now_ms) {
+                        return ParkedReadiness::ReadyNow;
+                    }
+                    let left = ((at - now_ms) as f64 / 1000.0 + CONFIRM_SECS).max(0.0);
+                    ParkedReadiness::DueAt(now_inst + std::time::Duration::from_secs_f64(left))
+                }
+                Stop::Confirmed => {
+                    // Exact same predicate as `App::inbox_for(sid).is_some_and(resuming)`.
+                    let waiting = inboxes
+                        .get(sid)
+                        .filter(|i| !i.items.is_empty() || i.waiting_notices().next().is_some())
+                        .is_some_and(resuming);
+                    if !waiting && (running.contains(sid) || !transcripts.get(sid).is_some_and(opencode_kit::model::Transcript::busy)) {
+                        return ParkedReadiness::ReadyNow;
+                    }
+                    ParkedReadiness::Idle
+                }
+            };
+            out = out.merge(r);
+        }
+        out
     }
 
     /// A fresh active list also confirms sessions that ended while the event stream was away.

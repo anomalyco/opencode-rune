@@ -73,6 +73,7 @@ pub(crate) mod stage {
 /// `save_on_close` and `save_on_quit` always save unconditionally.
 const HIDE_SNAPSHOT_COOLDOWN_SECS: f64 = 180.0;
 
+pub(crate) use crate::shell::tick_cadence::ParkedReadiness;
 use crate::shell::tick_cadence::{
     BG_SRV_WAKE_KEY, BgServerCadence, BgServerEvent, CADENCE_WAKE_KEY, PollCadence,
     PollCadenceDecision, PollCadenceEvent, PollCadenceInput, PollMode, QuietStamp,
@@ -174,15 +175,34 @@ fn step_bg_cadence(tf: &TickFrame, event: BgServerEvent, tx: &mut Tx) -> bool {
     should_poll
 }
 
-/// Decides whether parked background server halves (`poll.bg_servers`) should swap in and poll
-/// on this tick via [`BgServerCadence`], enforcing `100 ms` (10 Hz) even during active foreground
-/// streaming/scrolling while flushing immediately on drag release or after an idle gap.
-pub(crate) fn should_poll_bg_servers(s: &mut App, now: f64, has_pending_work: bool, tx: &mut Tx) -> bool {
-    let event = BgServerEvent::Poll {
+/// Cadence-first precheck: returns `true` when [`BgServerCadence`] is already inside an active
+/// `Throttled` (100 ms) or `Dragging` window so `servers::runtime::poll` skips O(n) parked probes.
+pub(crate) fn bg_servers_in_throttle_window(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let event = BgServerEvent::Precheck {
         now,
         throttle: can_throttle(s),
         dragging: is_resize_dragging(s),
-        has_pending_work,
+    };
+    step_bg_cadence(ensure_tick_frame(s), event, tx)
+}
+
+/// Event-driven cadence for parked background server halves (`poll.bg_servers`) via
+/// [`BgServerCadence`]: enters `Quiescent` and cancels `BG_SRV_WAKE_KEY` on `Idle`, arms once at
+/// the earliest `DueAt`, enforces `100 ms` (10 Hz) during active stream bursts, and flushes
+/// immediately on drag release or after an idle gap.
+pub(crate) fn should_poll_bg_servers(
+    s: &mut App,
+    now: f64,
+    now_inst: Instant,
+    readiness: ParkedReadiness,
+    tx: &mut Tx,
+) -> bool {
+    let event = BgServerEvent::Poll {
+        now,
+        now_inst,
+        throttle: can_throttle(s),
+        dragging: is_resize_dragging(s),
+        readiness,
     };
     step_bg_cadence(ensure_tick_frame(s), event, tx)
 }

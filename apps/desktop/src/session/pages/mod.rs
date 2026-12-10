@@ -133,27 +133,33 @@ impl State {
 
     pub fn has_pool(&self) -> bool { self.pool.is_some() }
 
-    /// Non-swapping O(1) readiness probe for parked servers (`poll_pages`).
-    pub(crate) fn has_pending_parked_work(&self, fp: Option<cold_pack::ParkedFingerprint>) -> bool {
-        if self.pool.as_ref().is_some_and(Pages::has_pending_results) {
-            return true;
+    /// Non-swapping O(1) tri-state readiness probe for parked servers (`poll_pages`).
+    pub(crate) fn parked_readiness(
+        &self,
+        fp: Option<cold_pack::ParkedFingerprint>,
+        routed: Option<&str>,
+        stall_suppressed: bool,
+        now_inst: Instant,
+    ) -> crate::tick::ParkedReadiness {
+        use crate::tick::ParkedReadiness;
+        if self.pool.as_ref().is_some_and(Pages::has_pending_results) || routed.is_some_and(|id| *self.near_top.borrow() == id) {
+            return ParkedReadiness::ReadyNow;
         }
-        let stall_due = match self.stall {
-            Stall::Quiet => self
-                .pool
-                .as_ref()
-                .and_then(Pages::stalled_for)
-                .is_some_and(|d| d >= self.stall_after.unwrap_or(STALL_AFTER)),
-            Stall::Told { .. } => self.pool.as_ref().and_then(Pages::stalled_for).is_none(),
+        let silent = (!stall_suppressed).then(|| self.pool.as_ref().and_then(Pages::stalled_for)).flatten();
+        let after = self.stall_after.unwrap_or(STALL_AFTER);
+        let mut out = match (silent, self.stall) {
+            (Some(d), Stall::Quiet) if d >= after => return ParkedReadiness::ReadyNow,
+            (Some(d), Stall::Quiet) => ParkedReadiness::DueAt(now_inst + (after - d)),
+            (None, Stall::Told { .. }) => return ParkedReadiness::ReadyNow,
+            _ => ParkedReadiness::Idle,
         };
-        stall_due
-            || self.histories.has_due_parked(self.server())
-            || self.cold_pack.borrow().has_pending_parked_work(fp)
-    }
-
-    /// O(1) parked-server `cold_pack` fingerprint/timer readiness check without re-peeking `pool`.
-    pub(crate) fn has_pending_cold_pack_fp(&self, fp: cold_pack::ParkedFingerprint) -> bool {
-        self.cold_pack.borrow().has_pending_parked_work(Some(fp))
+        if let Some(due) = self.histories.parked_next_due(self.server(), routed) {
+            out = out.merge(ParkedReadiness::from_instant_due(due, now_inst));
+        }
+        if let Some(pfp) = fp {
+            out = out.merge(self.cold_pack.borrow().parked_readiness(pfp, now_inst));
+        }
+        out
     }
     pub fn has_loaded(&self, id: &str) -> bool { self.pool.as_ref().is_some_and(|p| p.has_loaded(id)) }
     pub(crate) fn has_pending_or_ready(&self, id: &str) -> bool { self.pool.as_ref().is_some_and(|p| p.has_pending_or_ready(id)) }
@@ -343,7 +349,7 @@ pub type PageResult = (u64, PageOutcome);
 pub struct Pages {
     shared: Shared,
     pool: worker::PoolHandle,
-    pub results: Receiver<PageResult>,
+    results: Receiver<PageResult>,
     peeked: std::cell::RefCell<Option<PageResult>>,
     wake: Option<Waker>,
     /// The server it reads (its base URL; empty for a fixture's or a test's).
@@ -437,23 +443,13 @@ impl Pages {
 
     /// Non-destructive O(1) readiness probe on `self.results` (peeks at most 1 result).
     pub(crate) fn has_pending_results(&self) -> bool {
-        if self.peeked.borrow().is_some() {
-            return true;
-        }
-        if let Ok(item) = self.results.try_recv() {
-            *self.peeked.borrow_mut() = Some(item);
-            true
-        } else {
-            false
-        }
+        self.peeked.borrow().is_some()
+            || self.results.try_recv().ok().is_some_and(|item| { *self.peeked.borrow_mut() = Some(item); true })
     }
 
     #[inline]
     pub(crate) fn try_recv_result(&self) -> Option<PageResult> {
-        if let Some(item) = self.peeked.borrow_mut().take() {
-            return Some(item);
-        }
-        self.results.try_recv().ok()
+        self.peeked.borrow_mut().take().or_else(|| self.results.try_recv().ok())
     }
     /// Memory is ready before the worker wakes the app, so a click racing that wake can paint.
     pub fn peek(&self, id: &str) -> Option<Arc<Page>> { self.with_queue_mut(None, |q| ready::peek(&mut q.ready, id)) }

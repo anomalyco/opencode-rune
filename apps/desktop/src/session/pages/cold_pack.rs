@@ -9,13 +9,16 @@
 //! and zero HTTP requests.
 //!
 //! **Off-UI compression & parked-server cooling:**
-//! - Both active-server background tabs and **parked-server** transcripts cool into `~64 KiB`
-//!   `zstd -1` (native) / `flate2` (wasm32) chunks above `BG_KEEP_TAIL = 24` (keeping the 24-message
-//!   hot tail resident on parked servers for `0.00 ms` instant server switching).
+//! - Both active-server background tabs and **parked-server** transcripts follow the same
+//!   background policy (`BG_KEEP_TAIL = 24`, tightening to `BG_HEAVY_KEEP_TAIL = 16` when the
+//!   packable complete-turn prefix retains `>= 64 KiB`, always preserving the full newest turn,
+//!   unfinished todos, and saved scroll anchors) so switching back to a parked server remains
+//!   `0.00 ms`.
 //! - Compression runs off the UI thread via [`PackJobState`]: `prepare_pack_prefix` snapshots one
 //!   complete-turn prefix on the UI thread (`< 25 µs`), a `rune::task::spawn` worker compresses it
-//!   and wakes the window, and `apply_compressed_chunk` validates and commits it in O(1) on the
-//!   next calm tick (discarding stale chunks harmlessly if the transcript mutated in flight).
+//!   and wakes the window, and `finish_cold_pack_job` re-checks full `ColdPackInspector`
+//!   eligibility plus exact encoded-byte hash verification inside `apply_compressed_chunk` before
+//!   draining `..count` (discarding stale chunks harmlessly if anything mutated in flight).
 //! - **The active tab** packs **only when completely idle** (`!tx.input_waiting()`, `!running`, no
 //!   running descendant, `!starts`, `!t.busy()`, `!has_unsettled_work`, `!line_reveal` draining,
 //!   cooled `>= 15 s` and past `UNPACK_GRACE`), bottom-pinned (`ends.at_end && !ends.due`),
@@ -36,14 +39,13 @@ mod inspect;
 pub(crate) use self::driver::ParkedFingerprint;
 pub(super) use self::driver::Driver;
 use self::driver::{
-    CompletedPackJob, Fingerprint, PackJobState, PhaseEffect, PhaseEvent, TabIdle, WakeSlot,
-    step_phase,
+    CompletedPackJob, DriverEffect, DriverEvent, Fingerprint, PackJobEffect, PackJobEvent,
+    PackJobStart, TabIdle, step_driver,
 };
 pub(crate) use self::inspect::{
     ColdPackInspector, ColdPackTiming, IneligibleReason, TranscriptPackClass,
 };
 
-use std::cell::RefCell;
 use std::time::Duration;
 
 use opencode_kit::model::Transcript;
@@ -90,7 +92,7 @@ const UNPACK_GRACE: Duration = Duration::from_secs(30);
 const CHUNK_PACE: Duration = Duration::from_millis(250);
 
 /// Domain-separation salt mixed with `ServerKey` so active and parked servers keep independent
-/// cold-pack wake timers (one server entering `Idle` / `Rest` never cancels another's cooldown).
+/// cold-pack wake timers (one server entering `Settled` / `Rest` never cancels another's cooldown).
 const COLD_PACK_WAKE_SALT: u64 = 0x636f_6c64_7061_636b;
 
 fn cold_pack_wake_key(server: &ServerKey) -> WakeKey {
@@ -212,11 +214,17 @@ impl App {
             || Tracked::untracked(&self.opening).is_some()
             || crate::launch::trace::held().is_some()
         {
+            // Never strand a finished compression job or pending wake cancel when the worker's
+            // wakeup lands on an input/opening frame: schedule a calm retry via `cold_pack_wake_key`.
+            if Tracked::untracked(&self.pages).cold_pack.borrow().needs_deferred_retry() {
+                let wake_key = cold_pack_wake_key(crate::servers::runtime::active(self));
+                tx.wake_after_key(wake_key, CHUNK_PACE);
+            }
             return false;
         }
         let fp = Fingerprint::capture(self);
-        // Read-only fast path: skip `borrow_mut()` and `Instant::now()` when `Idle` and unchanged,
-        // or while an off-UI compression worker is still running.
+        // Read-only fast path: skip `borrow_mut()` and `Instant::now()` when `Settled` and
+        // unchanged, or while an off-UI compression worker is still running.
         let Some(now) = Tracked::untracked(&self.pages).cold_pack.borrow().poll_now(fp) else {
             return false;
         };
@@ -224,47 +232,32 @@ impl App {
         let wake_key = cold_pack_wake_key(&active_server);
         let completed_job = {
             let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
-            if driver.wake_slot == WakeSlot::CancelPending {
-                driver.wake_slot = WakeSlot::Synced;
+            if matches!(step_driver(&mut driver.state, DriverEvent::ClearCancel, now), DriverEffect::CancelWake) {
                 tx.cancel_wake(wake_key);
             }
-            driver.job.take_ready()
+            match driver.job.step(PackJobEvent::TakeReady) {
+                PackJobEffect::Completed(job) => Some(job),
+                PackJobEffect::None => None,
+            }
         };
         if let Some(job) = completed_job {
             return self.finish_cold_pack_job(job, &active_server, wake_key, now, tx);
         }
 
         let pfp = fp.parked();
-        {
-            let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
-            if fp.transcripts_len == 0 {
+        if fp.transcripts_len == 0 {
+            let effect = {
+                let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
                 driver.idle.clear();
-                driver.last_fp = Some(fp);
-                driver.parked_fp = Some(pfp);
-                if matches!(
-                    step_phase(&mut driver.phase, PhaseEvent::Completed { next_due: None }, now),
-                    PhaseEffect::CancelWake
-                ) {
-                    tx.cancel_wake(wake_key);
-                }
-                drop(driver);
-                self.transcript_edits.prune_unpacked(
-                    Tracked::untracked(&self.transcripts),
-                    now,
-                    UNPACK_GRACE,
-                );
-                return false;
-            }
-            let event = if driver.last_fp != Some(fp) || driver.parked_fp != Some(pfp) {
-                PhaseEvent::StateChanged
-            } else {
-                PhaseEvent::Tick
+                step_driver(&mut driver.state, DriverEvent::Completed { next_due: None, fp, parked_fp: pfp }, now)
             };
-            if !matches!(step_phase(&mut driver.phase, event, now), PhaseEffect::Run) {
-                return false;
-            }
-            driver.last_fp = Some(fp);
-            driver.parked_fp = Some(pfp);
+            apply_driver_effect(tx, wake_key, effect);
+            self.transcript_edits.prune_unpacked(
+                Tracked::untracked(&self.transcripts),
+                now,
+                UNPACK_GRACE,
+            );
+            return false;
         }
 
         let active_id: Option<String> = match Tracked::untracked(&self.route) {
@@ -322,7 +315,12 @@ impl App {
                     let count = prepared.count();
                     let first_id = prepared.first_id().to_owned();
                     let last_id = prepared.last_id().to_owned();
-                    let stamp = prepared.stamp();
+                    let own_ver = self.transcript_edits.own_version(
+                        Tracked::id(&self.transcripts),
+                        Tracked::version(&self.transcripts),
+                        &cand.id,
+                        true,
+                    );
                     let (out, rx) = std::sync::mpsc::channel();
                     let spawned = rune::task::spawn("cold-pack", move || {
                         let chunk = prepared.compress();
@@ -333,23 +331,24 @@ impl App {
                     if spawned.is_ok() {
                         let effect = {
                             let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
-                            driver.job = PackJobState::Compressing {
+                            driver.job.step(PackJobEvent::Start(PackJobStart {
                                 server: active_server,
                                 session: cand.id,
                                 count,
                                 first_id,
                                 last_id,
-                                stamp,
+                                own_ver,
                                 cushion,
                                 is_active: cand.is_active,
                                 rx,
-                                peeked: RefCell::new(None),
-                            };
-                            step_phase(&mut driver.phase, PhaseEvent::Completed { next_due: None }, now)
+                            }));
+                            step_driver(
+                                &mut driver.state,
+                                DriverEvent::Completed { next_due: None, fp, parked_fp: pfp },
+                                now,
+                            )
                         };
-                        if matches!(effect, PhaseEffect::CancelWake) {
-                            tx.cancel_wake(wake_key);
-                        }
+                        apply_driver_effect(tx, wake_key, effect);
                         return false;
                     }
                     next_due = min_instant(next_due, Some(now + CHUNK_PACE));
@@ -372,7 +371,8 @@ impl App {
                 }
             }
         }
-        self.finish_cold_pack_phase(wake_key, next_due, now, active_packed, tx)
+        let post_fp = Fingerprint::capture(self);
+        self.finish_cold_pack_phase(wake_key, next_due, post_fp, now, active_packed, tx)
     }
 
     fn finish_cold_pack_job(
@@ -389,14 +389,23 @@ impl App {
                 Route::Session { server, id } if server == active_server => Some(id.clone()),
                 _ => None,
             };
-            let valid = {
+            let prefix_untouched = self
+                .transcript_edits
+                .changed_from(
+                    Tracked::id(&self.transcripts),
+                    Tracked::version(&self.transcripts),
+                    &job.session,
+                    Tracked::untracked(&self.transcripts).contains_key(&job.session),
+                    job.own_ver,
+                )
+                .is_none_or(|low| low >= job.count);
+            let eligible = prefix_untouched && {
                 let inspector = ColdPackInspector::capture_with_active(self, active_id.as_deref());
-                inspector.can_apply_job(&job.session, job.is_active)
-                    && Tracked::untracked(&self.transcripts)
-                        .get(&job.session)
-                        .is_some_and(|t| t.prefix_stamp(job.count) == job.stamp)
+                Tracked::untracked(&self.transcripts)
+                    .get(&job.session)
+                    .is_some_and(|t| inspector.can_apply_job(&job.session, t, job.count, job.is_active, now))
             };
-            if valid {
+            if eligible {
                 let packed = self
                     .transcript_edits
                     .edit(&mut self.transcripts, &job.session, |t| {
@@ -410,32 +419,28 @@ impl App {
             }
         }
         let fp = Fingerprint::capture(self);
-        {
-            let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
-            driver.last_fp = Some(fp);
-            driver.parked_fp = Some(fp.parked());
-        }
-        // Re-evaluate remaining eligible chunks calmly after `CHUNK_PACE` (or settle to `Idle`).
-        self.finish_cold_pack_phase(wake_key, Some(now + CHUNK_PACE), now, active_packed, tx)
+        // Re-evaluate remaining eligible chunks calmly after `CHUNK_PACE` (or settle to `Settled`).
+        self.finish_cold_pack_phase(wake_key, Some(now + CHUNK_PACE), fp, now, active_packed, tx)
     }
 
     fn finish_cold_pack_phase(
         &mut self,
         wake_key: WakeKey,
         next_due: Option<Instant>,
+        fp: Fingerprint,
         now: Instant,
         active_packed: bool,
         tx: &mut rune::Tx,
     ) -> bool {
         let effect = {
             let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
-            step_phase(&mut driver.phase, PhaseEvent::Completed { next_due }, now)
+            step_driver(
+                &mut driver.state,
+                DriverEvent::Completed { next_due, fp, parked_fp: fp.parked() },
+                now,
+            )
         };
-        match effect {
-            PhaseEffect::WakeAfter(wait) => tx.wake_after_key(wake_key, wait),
-            PhaseEffect::CancelWake => tx.cancel_wake(wake_key),
-            PhaseEffect::None | PhaseEffect::Run => {}
-        }
+        apply_driver_effect(tx, wake_key, effect);
         if active_packed {
             Tracked::touch(&self.pages);
         }
@@ -502,6 +507,15 @@ impl App {
             }
         }
         (best_bg.or(active_cand), next_due)
+    }
+}
+
+#[inline]
+fn apply_driver_effect(tx: &mut rune::Tx, wake_key: WakeKey, effect: DriverEffect) {
+    match effect {
+        DriverEffect::WakeAfter(wait) => tx.wake_after_key(wake_key, wait),
+        DriverEffect::CancelWake => tx.cancel_wake(wake_key),
+        DriverEffect::None => {}
     }
 }
 

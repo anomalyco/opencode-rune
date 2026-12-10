@@ -401,29 +401,26 @@ impl Histories {
         }
     }
 
-    /// O(1)-fast zero-alloc check whether any non-routed history on `server` has a due timeout
-    /// (`Filling` or `Loading`); skips `Instant::now()` when no parked history is active.
-    pub fn has_due_parked(&self, server: &str) -> bool {
+    /// Earliest pending history deadline on `server` (including `History::Expanding` when
+    /// `routed_session` matches a session tab whose server is parked behind Settings).
+    pub fn parked_next_due(&self, server: &str, routed_session: Option<&str>) -> Option<Instant> {
         if self.map.is_empty() {
-            return false;
+            return None;
         }
-        let mut now: Option<Instant> = None;
-        self.map.iter().any(|((s, _), h)| {
+        let mut earliest: Option<Instant> = None;
+        for ((s, id), h) in &self.map {
             if s != server {
-                return false;
+                continue;
             }
-            match *h {
-                History::Filling { at, .. } => {
-                    let t = *now.get_or_insert_with(Instant::now);
-                    t.saturating_duration_since(at) >= LOAD_TIMEOUT
-                }
-                History::Loading { at, slow, .. } => {
-                    let t = *now.get_or_insert_with(Instant::now);
-                    t.saturating_duration_since(at) >= if slow { LOAD_TIMEOUT } else { HOLD }
-                }
-                _ => false,
-            }
-        })
+            let due = match *h {
+                History::Expanding { due, .. } if routed_session == Some(id.as_str()) => due,
+                History::Filling { at, .. } => at + LOAD_TIMEOUT,
+                History::Loading { at, slow, .. } => at + if slow { LOAD_TIMEOUT } else { HOLD },
+                _ => continue,
+            };
+            earliest = Some(earliest.map_or(due, |prev| if due < prev { due } else { prev }));
+        }
+        earliest
     }
 
     /// The sessions whose history waits on a timer, on `server`.

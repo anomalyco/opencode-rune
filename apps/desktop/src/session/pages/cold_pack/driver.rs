@@ -1,5 +1,5 @@
-//! Explicit state machines for incremental cold-chunk packing (`TabIdle`, `DriverPhase`,
-//! `WakeSlot`, `PackJobState`, `Driver`) and narrow structural fingerprints.
+//! Explicit state machines for incremental cold-chunk packing (`TabIdle`, `DriverState`,
+//! `PackJobState`, `Driver`) and narrow structural fingerprints.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +17,7 @@ use rustc_hash::FxHashMap;
 
 use super::{BG_IDLE, BG_KEEP_TAIL, BG_MIN_PACK_EXTRA, CHUNK_PACE, ColdPackTiming, UNPACK_GRACE};
 use crate::App;
+use crate::tick::ParkedReadiness;
 
 /// Per-session idle and post-unpack grace state tracked by [`Driver`].
 #[derive(Clone, Copy, Debug)]
@@ -44,131 +45,6 @@ impl TabIdle {
             }
             _ if is_active => Self::Active { idle_since: at, grace_until: Some(merged) },
             _ => Self::Cooling { since: at, grace_until: Some(merged) },
-        }
-    }
-}
-
-/// Explicit timer state machine for the cold-chunk packing driver.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum DriverPhase {
-    #[default]
-    Idle,
-    Armed { due: Instant },
-}
-
-/// Deferred wake-cancel state for transitions outside `poll` (e.g. `pages::State::rest`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum WakeSlot {
-    #[default]
-    Synced,
-    CancelPending,
-}
-
-pub(super) enum PhaseEvent {
-    StateChanged,
-    Tick,
-    Completed { next_due: Option<Instant> },
-}
-
-pub(super) enum PhaseEffect {
-    None,
-    Run,
-    WakeAfter(Duration),
-    CancelWake,
-}
-
-/// Pure transition: never reads a clock internally (`now` is supplied by the caller).
-pub(super) fn step_phase(phase: &mut DriverPhase, event: PhaseEvent, now: Instant) -> PhaseEffect {
-    match (*phase, event) {
-        (DriverPhase::Idle, PhaseEvent::Completed { next_due: None }) => PhaseEffect::None,
-        (DriverPhase::Armed { .. }, PhaseEvent::Completed { next_due: None }) => {
-            *phase = DriverPhase::Idle;
-            PhaseEffect::CancelWake
-        }
-        (_, PhaseEvent::Completed { next_due: Some(due) }) => {
-            *phase = DriverPhase::Armed { due };
-            PhaseEffect::WakeAfter(due.saturating_duration_since(now))
-        }
-        (_, PhaseEvent::StateChanged) => PhaseEffect::Run,
-        (DriverPhase::Armed { due }, PhaseEvent::Tick) if now >= due => PhaseEffect::Run,
-        _ => PhaseEffect::None,
-    }
-}
-
-/// Explicit state machine for the single in-flight off-UI zstd compression job per server.
-#[derive(Default)]
-pub(super) enum PackJobState {
-    #[default]
-    Idle,
-    Compressing {
-        server: ServerKey,
-        session: String,
-        count: usize,
-        first_id: String,
-        last_id: String,
-        stamp: u64,
-        cushion: usize,
-        is_active: bool,
-        rx: Receiver<ColdChunk>,
-        peeked: RefCell<Option<ColdChunk>>,
-    },
-}
-
-pub(super) struct CompletedPackJob {
-    pub(super) server: ServerKey,
-    pub(super) session: String,
-    pub(super) count: usize,
-    pub(super) first_id: String,
-    pub(super) last_id: String,
-    pub(super) stamp: u64,
-    pub(super) cushion: usize,
-    pub(super) is_active: bool,
-    pub(super) chunk: Option<ColdChunk>,
-}
-
-impl PackJobState {
-    #[inline]
-    pub(super) fn is_compressing(&self) -> bool {
-        matches!(self, Self::Compressing { .. })
-    }
-
-    /// O(1) non-destructive readiness check (peeks at most 1 finished chunk into `peeked`; also
-    /// returns `true` if the worker channel disconnected so `poll_cold_pack` resets to `Idle`).
-    pub(super) fn has_ready(&self) -> bool {
-        match self {
-            Self::Idle => false,
-            Self::Compressing { rx, peeked, .. } => {
-                if peeked.borrow().is_some() {
-                    return true;
-                }
-                match rx.try_recv() {
-                    Ok(chunk) => {
-                        *peeked.borrow_mut() = Some(chunk);
-                        true
-                    }
-                    Err(TryRecvError::Empty) => false,
-                    Err(TryRecvError::Disconnected) => true,
-                }
-            }
-        }
-    }
-
-    pub(super) fn take_ready(&mut self) -> Option<CompletedPackJob> {
-        if !self.has_ready() {
-            return None;
-        }
-        match std::mem::take(self) {
-            Self::Idle => None,
-            Self::Compressing { server, session, count, first_id, last_id, stamp, cushion, is_active, rx, peeked } => {
-                let chunk = peeked.into_inner().or_else(|| rx.try_recv().ok());
-                Some(CompletedPackJob { server, session, count, first_id, last_id, stamp, cushion, is_active, chunk })
-            }
-        }
-    }
-
-    pub(super) fn cancel_if(&mut self, should_cancel: impl FnOnce(&str) -> bool) {
-        if let Self::Compressing { session, .. } = self && should_cancel(session) {
-            *self = Self::Idle;
         }
     }
 }
@@ -241,15 +117,194 @@ impl Fingerprint {
     }
 }
 
+/// Explicit state machine uniting cooldown timer, wake cancellation, and verified fingerprints
+/// so illegal combinations (e.g. `Armed` without a fingerprint or `CancelPending` while `Armed`)
+/// cannot be represented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DriverState {
+    #[default]
+    Dirty,
+    /// Reset outside `poll` (`rest`) while a keyed wake was armed; must cancel `wake_key` next poll.
+    CancelPending,
+    Settled { fp: Fingerprint, parked_fp: ParkedFingerprint },
+    Armed { due: Instant, fp: Fingerprint, parked_fp: ParkedFingerprint },
+}
+
+pub(super) enum DriverEvent {
+    ResetAfterRest,
+    ClearCancel,
+    Completed { next_due: Option<Instant>, fp: Fingerprint, parked_fp: ParkedFingerprint },
+}
+
+pub(super) enum DriverEffect {
+    None,
+    WakeAfter(Duration),
+    CancelWake,
+}
+
+/// Pure state transition for [`DriverState`] (never reads a clock internally).
+pub(super) fn step_driver(state: &mut DriverState, event: DriverEvent, now: Instant) -> DriverEffect {
+    match (*state, event) {
+        (DriverState::Armed { .. } | DriverState::CancelPending, DriverEvent::ResetAfterRest) => {
+            *state = DriverState::CancelPending;
+            DriverEffect::None
+        }
+        (DriverState::Dirty | DriverState::Settled { .. }, DriverEvent::ResetAfterRest) => {
+            *state = DriverState::Dirty;
+            DriverEffect::None
+        }
+        (DriverState::CancelPending, DriverEvent::ClearCancel) => {
+            *state = DriverState::Dirty;
+            DriverEffect::CancelWake
+        }
+        (_, DriverEvent::ClearCancel) => DriverEffect::None,
+        (DriverState::Armed { .. } | DriverState::CancelPending, DriverEvent::Completed { next_due: None, fp, parked_fp }) => {
+            *state = DriverState::Settled { fp, parked_fp };
+            DriverEffect::CancelWake
+        }
+        (_, DriverEvent::Completed { next_due: None, fp, parked_fp }) => {
+            *state = DriverState::Settled { fp, parked_fp };
+            DriverEffect::None
+        }
+        (_, DriverEvent::Completed { next_due: Some(due), fp, parked_fp }) => {
+            *state = DriverState::Armed { due, fp, parked_fp };
+            DriverEffect::WakeAfter(due.saturating_duration_since(now))
+        }
+    }
+}
+
+/// Parameters required to start an off-UI compression job.
+pub(super) struct PackJobStart {
+    pub(super) server: ServerKey,
+    pub(super) session: String,
+    pub(super) count: usize,
+    pub(super) first_id: String,
+    pub(super) last_id: String,
+    pub(super) own_ver: u64,
+    pub(super) cushion: usize,
+    pub(super) is_active: bool,
+    pub(super) rx: Receiver<ColdChunk>,
+}
+
+pub(super) struct CompletedPackJob {
+    pub(super) server: ServerKey,
+    pub(super) session: String,
+    pub(super) count: usize,
+    pub(super) first_id: String,
+    pub(super) last_id: String,
+    pub(super) own_ver: u64,
+    pub(super) cushion: usize,
+    pub(super) is_active: bool,
+    pub(super) chunk: Option<ColdChunk>,
+}
+
+/// Explicit state machine for the single in-flight off-UI zstd compression job per server.
+#[derive(Default)]
+pub(super) enum PackJobState {
+    #[default]
+    Idle,
+    Compressing {
+        server: ServerKey,
+        session: String,
+        count: usize,
+        first_id: String,
+        last_id: String,
+        own_ver: u64,
+        cushion: usize,
+        is_active: bool,
+        rx: Receiver<ColdChunk>,
+        peeked: RefCell<Option<ColdChunk>>,
+    },
+}
+
+pub(super) enum PackJobEvent<'a> {
+    Start(PackJobStart),
+    TakeReady,
+    CancelIf(&'a dyn Fn(&str) -> bool),
+}
+
+pub(super) enum PackJobEffect {
+    None,
+    Completed(CompletedPackJob),
+}
+
+impl PackJobState {
+    #[inline]
+    pub(super) fn is_compressing(&self) -> bool {
+        matches!(self, Self::Compressing { .. })
+    }
+
+    /// O(1) non-destructive readiness check (peeks at most 1 finished chunk into `peeked`; also
+    /// returns `true` if the worker channel disconnected so `poll_cold_pack` resets to `Idle`).
+    pub(super) fn has_ready(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Compressing { rx, peeked, .. } => {
+                if peeked.borrow().is_some() {
+                    return true;
+                }
+                match rx.try_recv() {
+                    Ok(chunk) => {
+                        *peeked.borrow_mut() = Some(chunk);
+                        true
+                    }
+                    Err(TryRecvError::Empty) => false,
+                    Err(TryRecvError::Disconnected) => true,
+                }
+            }
+        }
+    }
+
+    /// Pure transition function for [`PackJobState`].
+    pub(super) fn step(&mut self, event: PackJobEvent<'_>) -> PackJobEffect {
+        match event {
+            PackJobEvent::Start(job) => {
+                *self = Self::Compressing {
+                    server: job.server,
+                    session: job.session,
+                    count: job.count,
+                    first_id: job.first_id,
+                    last_id: job.last_id,
+                    own_ver: job.own_ver,
+                    cushion: job.cushion,
+                    is_active: job.is_active,
+                    rx: job.rx,
+                    peeked: RefCell::new(None),
+                };
+                PackJobEffect::None
+            }
+            PackJobEvent::TakeReady => {
+                if !self.has_ready() {
+                    return PackJobEffect::None;
+                }
+                match std::mem::take(self) {
+                    Self::Idle => PackJobEffect::None,
+                    Self::Compressing {
+                        server, session, count, first_id, last_id, own_ver, cushion, is_active, rx, peeked,
+                    } => {
+                        let chunk = peeked.into_inner().or_else(|| rx.try_recv().ok());
+                        PackJobEffect::Completed(CompletedPackJob {
+                            server, session, count, first_id, last_id, own_ver, cushion, is_active, chunk,
+                        })
+                    }
+                }
+            }
+            PackJobEvent::CancelIf(should_cancel) => {
+                if let Self::Compressing { session, .. } = self && should_cancel(session) {
+                    *self = Self::Idle;
+                }
+                PackJobEffect::None
+            }
+        }
+    }
+}
+
 /// State hosted inside `session::pages::State` driving incremental 1-chunk-per-poll packing.
 #[derive(Default)]
 pub(in crate::session::pages) struct Driver {
-    pub(super) phase: DriverPhase,
-    pub(super) wake_slot: WakeSlot,
+    pub(super) state: DriverState,
     pub(super) job: PackJobState,
     pub(super) idle: FxHashMap<String, TabIdle>,
-    pub(super) last_fp: Option<Fingerprint>,
-    pub(super) parked_fp: Option<ParkedFingerprint>,
 }
 
 impl Driver {
@@ -257,40 +312,51 @@ impl Driver {
     /// cancelling this server's `cold_pack_wake_key` to the next poll if currently armed.
     pub(in crate::session::pages) fn retain(&mut self, keep: &dyn Fn(&str) -> bool) {
         self.idle.retain(|id, _| keep(id));
-        self.job.cancel_if(|id| !keep(id));
-        if matches!(self.phase, DriverPhase::Armed { .. }) {
-            self.phase = DriverPhase::Idle;
-            self.wake_slot = WakeSlot::CancelPending;
-        }
-        self.last_fp = None;
-        self.parked_fp = None;
+        self.job.step(PackJobEvent::CancelIf(&|id| !keep(id)));
+        step_driver(&mut self.state, DriverEvent::ResetAfterRest, Instant::now());
     }
 
     pub(in crate::session::pages) fn forget(&mut self, id: &str) {
         self.idle.remove(id);
-        self.job.cancel_if(|s| s == id);
+        self.job.step(PackJobEvent::CancelIf(&|s| s == id));
     }
 
-    /// Non-swapping O(1) readiness probe for a parked server half (zero `Instant::now()` syscall
-    /// when `Idle` and fingerprint matches).
-    pub(in crate::session::pages) fn has_pending_parked_work(&self, fp: Option<ParkedFingerprint>) -> bool {
-        if self.wake_slot == WakeSlot::CancelPending {
-            return true;
-        }
+    /// True when an early-return calm guard (`tx.input_waiting()`, `opening`, `trace::held`)
+    /// deferred a finished compression job or pending wake cancel that must be retried shortly.
+    #[inline]
+    pub(super) fn needs_deferred_retry(&self) -> bool {
+        self.job.has_ready() || matches!(self.state, DriverState::CancelPending)
+    }
+
+    /// Non-swapping tri-state readiness probe for a parked server half (zero `Instant::now()`
+    /// syscall; caller supplies `now_inst` once per poll).
+    pub(in crate::session::pages) fn parked_readiness(
+        &self,
+        pfp: ParkedFingerprint,
+        now_inst: Instant,
+    ) -> ParkedReadiness {
         if self.job.is_compressing() {
-            return self.job.has_ready();
+            return if self.job.has_ready() { ParkedReadiness::ReadyNow } else { ParkedReadiness::Idle };
         }
-        if let Some(fp) = fp {
-            if fp.transcripts_len == 0 {
-                return !self.idle.is_empty() || matches!(self.phase, DriverPhase::Armed { .. });
+        match self.state {
+            DriverState::CancelPending => ParkedReadiness::ReadyNow,
+            DriverState::Dirty => {
+                if pfp.transcripts_len == 0 && self.idle.is_empty() {
+                    ParkedReadiness::Idle
+                } else {
+                    ParkedReadiness::ReadyNow
+                }
             }
-            if self.parked_fp != Some(fp) {
-                return true;
+            DriverState::Settled { parked_fp, .. } => {
+                if parked_fp != pfp { ParkedReadiness::ReadyNow } else { ParkedReadiness::Idle }
             }
-        }
-        match self.phase {
-            DriverPhase::Armed { due } => Instant::now() >= due,
-            DriverPhase::Idle => false,
+            DriverState::Armed { due, parked_fp, .. } => {
+                if parked_fp != pfp {
+                    ParkedReadiness::ReadyNow
+                } else {
+                    ParkedReadiness::from_instant_due(due, now_inst)
+                }
+            }
         }
     }
 
@@ -343,41 +409,36 @@ impl Driver {
     }
 
     /// Read-only check returning `Some(now)` only when the driver needs to run, avoiding both
-    /// `borrow_mut()` and `Instant::now()` on steady-state `Idle` frames.
+    /// `borrow_mut()` and `Instant::now()` on steady-state `Settled` frames.
     pub(super) fn poll_now(&self, fp: Fingerprint) -> Option<Instant> {
-        if self.wake_slot == WakeSlot::CancelPending {
-            return Some(Instant::now());
-        }
         if self.job.is_compressing() {
             return self.job.has_ready().then(Instant::now);
         }
-        if fp.transcripts_len == 0 {
-            return (!self.idle.is_empty() || matches!(self.phase, DriverPhase::Armed { .. }))
-                .then(Instant::now);
-        }
-        if self.last_fp != Some(fp) {
-            return Some(Instant::now());
-        }
-        match self.phase {
-            DriverPhase::Armed { due } => {
-                let now = Instant::now();
-                (now >= due).then_some(now)
+        match self.state {
+            DriverState::CancelPending => Some(Instant::now()),
+            DriverState::Dirty => {
+                (fp.transcripts_len > 0 || !self.idle.is_empty()).then(Instant::now)
             }
-            DriverPhase::Idle => None,
+            DriverState::Settled { fp: last, .. } => (last != fp).then(Instant::now),
+            DriverState::Armed { due, fp: last, .. } => {
+                if last != fp {
+                    Some(Instant::now())
+                } else {
+                    let now = Instant::now();
+                    (now >= due).then_some(now)
+                }
+            }
         }
     }
 
     pub(super) fn timing(&self, now: Instant) -> ColdPackTiming {
-        let (driver_phase, next_due_in_ms) = match self.phase {
-            DriverPhase::Idle => ("idle", None),
-            DriverPhase::Armed { due } => {
+        let (driver_phase, next_due_in_ms, wake_slot) = match self.state {
+            DriverState::Armed { due, .. } => {
                 let rem = u64::try_from(due.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
-                ("armed", Some(rem))
+                ("armed", Some(rem), "synced")
             }
-        };
-        let wake_slot = match self.wake_slot {
-            WakeSlot::Synced => "synced",
-            WakeSlot::CancelPending => "cancelPending",
+            DriverState::CancelPending => ("idle", None, "cancelPending"),
+            DriverState::Dirty | DriverState::Settled { .. } => ("idle", None, "synced"),
         };
         let mut cooling_tracked_count = 0u64;
         let mut cooling_cooled_count = 0u64;

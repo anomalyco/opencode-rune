@@ -618,25 +618,32 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         crate::tick::cancel_bg_servers_wake(s, tx);
     } else {
         let now = *s.clock;
-        let now_ms = *s.now_ms;
         let throttled = crate::tick::can_throttle(s);
+        let any_waiting = s.checkout.state_untracked().boot == Boot::Ready
+            && Tracked::untracked(&s.launch).has_waiting();
+        // Cadence-first skip: inside an active 100 ms Throttled/Dragging window with no newly
+        // waiting server, skip probing parked halves completely (zero per-frame O(n) scans).
+        if !any_waiting && crate::tick::bg_servers_in_throttle_window(s, now, tx) {
+            return changed || s.sidebar_inbox.state_untracked().redraw;
+        }
+        let now_ms = *s.now_ms;
+        let now_inst = rune::time::Instant::now();
         let mut ready_mask = 0u64;
-        let mut any_pending = !throttled;
-        let mut any_waiting = false;
+        let mut merged = if throttled { crate::tick::ParkedReadiness::Idle } else { crate::tick::ParkedReadiness::ReadyNow };
         if throttled {
             for (i, (k, _, half)) in s.checkout.slot.parked.iter().enumerate() {
-                let waiting = is_server_waiting(s, k);
-                any_waiting |= waiting;
-                let ready = waiting || half.has_pending_work_for_app(s, k, now, now_ms);
-                if ready {
-                    any_pending = true;
-                    if i < 64 {
-                        ready_mask |= 1u64 << i;
-                    }
+                let r = if is_server_waiting(s, k) {
+                    crate::tick::ParkedReadiness::ReadyNow
+                } else {
+                    half.parked_readiness(s, k, now, now_ms, now_inst)
+                };
+                if r.is_ready() && i < 64 {
+                    ready_mask |= 1u64 << i;
                 }
+                merged = merged.merge(r);
             }
         }
-        let poll_bg = crate::tick::should_poll_bg_servers(s, now, any_pending, tx);
+        let poll_bg = crate::tick::should_poll_bg_servers(s, now, now_inst, merged, tx);
         if poll_bg || any_waiting {
             for i in 0..parked_len {
                 let (waiting, needs_bg) = {
@@ -644,7 +651,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     let waiting = is_server_waiting(s, k);
                     let ready = !throttled
                         || waiting
-                        || (if i < 64 { (ready_mask & (1u64 << i)) != 0 } else { half.has_pending_work_for_app(s, k, now, now_ms) });
+                        || if i < 64 {
+                            (ready_mask & (1u64 << i)) != 0
+                        } else {
+                            half.parked_readiness(s, k, now, now_ms, now_inst).is_ready()
+                        };
                     (waiting, ((poll_bg && ready) || waiting) && *k != s.checkout.slot.active)
                 };
                 if !waiting && !needs_bg { continue; }

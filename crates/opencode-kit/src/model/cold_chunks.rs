@@ -31,9 +31,9 @@ pub(super) use self::codec::{
     read_assistant_core, read_compaction, read_notice_core, write_assistant_core, write_compaction,
     write_notice_core,
 };
-use self::codec::{decode_messages, encode_turns_prefix};
+use self::codec::{decode_messages, encode_exact_prefix, encode_turns_prefix};
 use super::preview::{R, W, compress_smaller};
-use super::{CompactionStatus, Message, Transcript};
+use super::{Message, Transcript};
 
 /// Uncompressed payload target per cold chunk (`~38–79 µs` p50 `zstd -1` decompress on native).
 pub const COLD_CHUNK_TARGET_BYTES: usize = 64 * 1024;
@@ -112,6 +112,7 @@ struct ColdChunkInner {
     user_ids: Box<[Box<str>]>,
     msg_count: u16,
     raw_len: u32,
+    raw_hash: u64,
     payload: ChunkPayload,
 }
 
@@ -130,6 +131,7 @@ impl ColdChunk {
     #[inline] pub fn max_id(&self) -> &str { &self.0.max_id }
     #[inline] pub fn msg_count(&self) -> usize { usize::from(self.0.msg_count) }
     #[inline] pub fn raw_len(&self) -> usize { self.0.raw_len as usize }
+    #[inline] pub fn raw_hash(&self) -> u64 { self.0.raw_hash }
     #[inline] pub fn stored_bytes(&self) -> usize { self.0.payload.len() }
     #[inline] pub fn user_ids(&self) -> &[Box<str>] { &self.0.user_ids }
     /// Opaque allocation identity (`Arc::as_ptr`) for export-time deduplication of shared chunks.
@@ -168,7 +170,7 @@ pub struct PreparedColdPack {
     user_ids: Box<[Box<str>]>,
     msg_count: u16,
     raw_len: u32,
-    stamp: u64,
+    raw_hash: u64,
     raw: Vec<u8>,
 }
 
@@ -176,84 +178,35 @@ impl PreparedColdPack {
     #[inline] pub fn count(&self) -> usize { usize::from(self.msg_count) }
     #[inline] pub fn first_id(&self) -> &str { &self.first_id }
     #[inline] pub fn last_id(&self) -> &str { &self.last_id }
-    #[inline] pub fn stamp(&self) -> u64 { self.stamp }
+    #[inline] pub fn raw_hash(&self) -> u64 { self.raw_hash }
 
     /// Pure CPU compression (`zstd -1` on native, `flate2` on `wasm32`) producing a live
     /// [`ColdChunk`]. Safe to run on any background worker thread; allocates no persistent TLS
     /// zstd context and registers `user_ids` atomically with `ColdChunkInner` ownership.
     pub fn compress(self) -> ColdChunk {
-        let Self { first_id, last_id, min_id, max_id, ids_packed, user_ids, msg_count, raw_len, stamp: _, raw } = self;
+        let Self { first_id, last_id, min_id, max_id, ids_packed, user_ids, msg_count, raw_len, raw_hash, raw } = self;
         let payload = compress_or_raw(raw);
         register_user_ids(&user_ids);
         ColdChunk(Arc::new(ColdChunkInner {
-            first_id, last_id, min_id, max_id, ids_packed, user_ids, msg_count, raw_len, payload,
+            first_id, last_id, min_id, max_id, ids_packed, user_ids, msg_count, raw_len, raw_hash, payload,
         }))
     }
 }
 
+/// Fast 64-bit word-chunked FNV-1a over the exact lossless binary-encoded chunk bytes.
 #[inline]
-fn fnv_u64(mut h: u64, v: u64) -> u64 {
-    h ^= v;
-    h.wrapping_mul(0x0000_0100_0000_01b3)
-}
-
-#[inline]
-fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
+fn hash_raw_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in rem {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h
-}
-
-fn prefix_stamp_slice(slice: &[Message]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    h = fnv_u64(h, slice.len() as u64);
-    for m in slice {
-        match m {
-            Message::User { id, text } => {
-                h = fnv_u64(h, 0);
-                h = fnv_bytes(h, id.as_bytes());
-                h = fnv_u64(h, text.len() as u64);
-            }
-            Message::Assistant(a) => {
-                h = fnv_u64(h, 1);
-                h = fnv_bytes(h, a.id.as_bytes());
-                h = fnv_u64(h, a.completed.get().map_or(u64::MAX, |v| v as u64));
-                h = fnv_u64(h, a.parts.len() as u64);
-                for &g in a.parts.gens() {
-                    h = fnv_u64(h, g);
-                }
-                h = fnv_u64(h, a.cold.as_deref().map_or(0, |c| c.changed.len() as u64));
-            }
-            Message::Note { id, text, failed, step } => {
-                h = fnv_u64(h, 2);
-                h = fnv_bytes(h, id.as_bytes());
-                h = fnv_u64(h, text.len() as u64);
-                h = fnv_u64(h, u64::from(*failed));
-                h = fnv_u64(h, step.parts.len() as u64);
-                for &g in step.parts.gens() {
-                    h = fnv_u64(h, g);
-                }
-            }
-            Message::Compaction(c) => {
-                h = fnv_u64(h, 3);
-                h = fnv_bytes(h, c.id.as_bytes());
-                let st = match c.status {
-                    CompactionStatus::Running => 0,
-                    CompactionStatus::Completed => 1,
-                    CompactionStatus::Failed => 2,
-                };
-                h = fnv_u64(h, st);
-                h = fnv_u64(h, c.summary.len() as u64);
-                h = fnv_u64(h, u64::from(c.native) | (u64::from(c.error.is_some()) << 1));
-            }
-            Message::Notice(n) => {
-                h = fnv_u64(h, 4);
-                h = fnv_bytes(h, n.id.as_bytes());
-            }
-        }
-    }
-    h
+    h ^ (bytes.len() as u64).rotate_left(17)
 }
 
 /// Explicit packing state machine for older off-viewport messages of a [`Transcript`].
@@ -406,11 +359,14 @@ impl Transcript {
         (1..=raw_avail).rev().find(|&i| matches!(self.messages[i], Message::User { .. }))
     }
 
-    /// Fast non-allocating structural stamp of `self.messages[..count]` used to verify an off-UI
-    /// compressed [`ColdChunk`] before draining the prefix (`0` when `count` is out of range).
-    pub fn prefix_stamp(&self, count: usize) -> u64 {
-        if count == 0 || count > self.messages.len() { return 0; }
-        prefix_stamp_slice(&self.messages[..count])
+    /// Exact encoded-byte `(len, hash)` of `self.messages[..count]` using the lossless cold codec,
+    /// verifying every field of every `Message` variant before committing an off-UI [`ColdChunk`].
+    pub fn prefix_exact_hash(&self, count: usize, cap_hint: usize) -> Option<(usize, u64)> {
+        if count == 0 || count > self.messages.len() || count > usize::from(u16::MAX) {
+            return None;
+        }
+        let encoded = encode_exact_prefix(&self.messages[..count], cap_hint);
+        Some((encoded.len(), hash_raw_bytes(&encoded)))
     }
 
     /// Step 1 of two-phase off-UI cold packing: snapshots and binary-encodes one `~64 KiB`
@@ -420,6 +376,7 @@ impl Transcript {
         let (count, raw) = encode_turns_prefix(&self.messages[..avail]);
         if count == 0 { return None; }
         let raw_len = u32::try_from(raw.len()).ok()?;
+        let raw_hash = hash_raw_bytes(&raw);
         let slice = &self.messages[..count];
         let first_id: Box<str> = slice[0].id().into();
         let last_id: Box<str> = slice[count - 1].id().into();
@@ -442,15 +399,16 @@ impl Transcript {
             user_ids: user_ids.into_boxed_slice(),
             msg_count: count as u16,
             raw_len,
-            stamp: prefix_stamp_slice(slice),
+            raw_hash,
             raw,
         })
     }
 
-    /// Step 3 of two-phase off-UI cold packing: validates in O(1) that `self.messages[..count]`
-    /// still matches `(count, first_id, last_id)`, ends on a `Message::User` turn boundary, and is
-    /// settled, then commits `chunk`, updates `append_proofs`, drains `..count`, and trims excess
-    /// `Vec` capacity down to `cushion`. Discards stale `chunk` harmlessly if mutated in flight.
+    /// Step 3 of two-phase off-UI cold packing: validates `(count, first_id, last_id)`, turn
+    /// boundary, settled status, and exact encoded-byte `(raw_len, raw_hash)` against every field
+    /// of `self.messages[..count]`, then commits `chunk`, updates `append_proofs`, drains
+    /// `..count`, and trims excess `Vec` capacity down to `cushion`. Discards stale `chunk`
+    /// harmlessly if any message in the prefix mutated in flight.
     pub fn apply_compressed_chunk(
         &mut self,
         chunk: ColdChunk,
@@ -468,6 +426,7 @@ impl Transcript {
             || self.messages[count - 1].id() != last_id
             || !matches!(self.messages[count], Message::User { .. })
             || self.has_unsettled_work(0..count)
+            || self.prefix_exact_hash(count, chunk.raw_len()) != Some((chunk.raw_len(), chunk.raw_hash()))
         {
             return false;
         }

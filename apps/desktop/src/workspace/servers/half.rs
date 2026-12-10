@@ -171,67 +171,72 @@ impl Half {
         bump_half_rpc_ver();
     }
 
-    /// Non-swapping O(1) readiness probe over this half's own queues and timers (shared peer SSE
-    /// stream + member `heard` queue, 1-item peeked `inbox`, server `jobs` + catalog debounces,
-    /// `opening`, and `pages` results / stall / history / cold-pack timer).
-    pub(super) fn has_pending_work(&self, key: &ServerKey, peer_token: u64, now: f64) -> bool {
-        peer::has_pending_events(key, peer_token)
-            || Tracked::untracked(&self.inbox).as_ref().is_some_and(InboxRx::has_pending)
-            || self.jobs.has_pending(now)
-            || Tracked::untracked(&self.opening).is_some()
-            || Tracked::untracked(&self.pages).has_pending_parked_work(None)
-    }
-
-    /// Full non-swapping O(1) readiness probe for a parked server half in window `s`, covering
-    /// every `.per_server` system and snapshot staleness check so an idle parked server enters
-    /// `BgServerCadence::Quiescent` without ever stranding a wake source.
-    pub(super) fn has_pending_work_for_app(&self, s: &App, key: &ServerKey, now: f64, now_ms: i64) -> bool {
+    /// Unified non-swapping O(1) tri-state readiness probe for a parked server half in window `s`,
+    /// covering every `.per_server` system, `Link`'s own peer stream, snapshot staleness, and all
+    /// pending deadlines (returning `ReadyNow`, earliest `DueAt`, or `Idle` with zero duplicate checks).
+    pub(super) fn parked_readiness(
+        &self,
+        s: &App,
+        key: &ServerKey,
+        now: f64,
+        now_ms: i64,
+        now_inst: rune::time::Instant,
+    ) -> crate::tick::ParkedReadiness {
+        use crate::tick::ParkedReadiness;
         let store = Tracked::untracked(&self.store);
-        let peer_token = store.peer_token();
-        if self.has_pending_work(key, peer_token, now)
+        if peer::has_pending_events(store)
+            || Tracked::untracked(&self.inbox).as_ref().is_some_and(InboxRx::has_pending)
+            || Tracked::untracked(&self.opening).is_some()
             || crate::incoming::has_backlog(s, key)
-            || crate::launch::has_pending_for(s, key, now)
-            || crate::session_viewed::has_due_retry(key, now_ms)
-            || store.has_pending_server_data(now, now_ms)
         {
-            return true;
+            return ParkedReadiness::ReadyNow;
         }
         let source = Tracked::untracked(&self.source);
-        if crate::inbox_model::has_pending_archived(s, key, source, now)
-            || (s.tab_layout() == crate::layout_state::TabLayout::Inbox
-                && !Tracked::untracked(&self.branches).is_quiet(key, source, now))
-        {
-            return true;
-        }
-        if s.services.session_states.has_pending_for(key.as_str(), now, |sid| store.has_session_untracked(sid)) {
-            return true;
-        }
-        let Some(cells) = store.parked_vault_cells() else {
-            return false;
+        let server_base = match source {
+            Source::Live { server, .. } => Some(server.base.as_str()),
+            _ => None,
         };
-        let parked_fp = crate::session_pages::cold_pack::ParkedFingerprint {
+        let (server_data_r, waiting_for_link) = store.parked_server_data_readiness(server_base, now, now_ms, now_inst);
+        let mut out = self.jobs.parked_readiness(now, now_inst)
+            .merge(crate::launch::parked_readiness(s, key, now, now_inst))
+            .merge(crate::session_viewed::parked_readiness(key, now_ms, now_inst))
+            .merge(server_data_r)
+            .merge(crate::inbox_model::parked_archived_readiness(s, key, source, now, now_inst));
+        if out.is_ready() { return out; }
+        if s.tab_layout() == crate::layout_state::TabLayout::Inbox {
+            out = out.merge(Tracked::untracked(&self.branches).parked_readiness(key, source, now, now_inst));
+            if out.is_ready() { return out; }
+        }
+        out = out.merge(s.services.session_states.parked_readiness(key.as_str(), now, now_inst, |sid| store.has_session_untracked(sid)));
+        if out.is_ready() { return out; }
+        let routed = match Tracked::untracked(&s.route) {
+            crate::Route::Session { server, id } if server == key => Some(id.as_str()),
+            _ => None,
+        };
+        let link_down = crate::reconnect::link_of(s, key.as_str()) != opencode_kit::servers::link::Link::Online;
+        let stall_suppressed = waiting_for_link || link_down;
+        let cells = store.parked_vault_cells();
+        let parked_fp = cells.map(|c| crate::session_pages::cold_pack::ParkedFingerprint {
             active_server_ver: s.checkout.version(),
-            running_ver: cells.running.1,
-            sessions_ver: crate::session_cost::sessions_structural_version_for(s, cells.sessions.0, cells.sessions.1),
-            transcripts_len: cells.transcripts_len,
-            unpack_seq: cells.unpack_seq,
-            turn_or_tool_settled_seq: cells.turn_or_tool_settled_seq,
-        };
-        if Tracked::untracked(&self.pages).has_pending_cold_pack_fp(parked_fp) {
-            return true;
+            running_ver: c.running.1,
+            sessions_ver: crate::session_cost::sessions_structural_version_for(s, c.sessions.0, c.sessions.1),
+            transcripts_len: c.transcripts_len,
+            unpack_seq: c.unpack_seq,
+            turn_or_tool_settled_seq: c.turn_or_tool_settled_seq,
+        });
+        out = out.merge(Tracked::untracked(&self.pages).parked_readiness(parked_fp, routed, stall_suppressed, now_inst));
+        if out.is_ready() { return out; }
+        if let Some(cells) = cells {
+            if snap::is_parked_stale(s, key, self, &cells) {
+                return ParkedReadiness::ReadyNow;
+            }
+            let source_cell = (Tracked::id(&self.source), Tracked::version(&self.source));
+            let rr_cell = (Tracked::id(&self.request_reads), Tracked::version(&self.request_reads));
+            out = out.merge(crate::session_status::parked_readiness(
+                s, key, source, Tracked::untracked(&self.request_reads), &cells, source_cell, rr_cell, now, now_inst,
+            ));
         }
-        let source_cell = (Tracked::id(&self.source), Tracked::version(&self.source));
-        let rr_cell = (Tracked::id(&self.request_reads), Tracked::version(&self.request_reads));
-        crate::session_status::parked_has_pending_work(
-            s,
-            key,
-            source,
-            Tracked::untracked(&self.request_reads),
-            &cells,
-            source_cell,
-            rr_cell,
-            now,
-        ) || snap::is_parked_stale(s, key, self, &cells)
+        out
     }
 }
 

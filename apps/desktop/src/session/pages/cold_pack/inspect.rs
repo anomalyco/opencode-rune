@@ -111,24 +111,36 @@ impl<'a> ColdPackInspector<'a> {
         Tracked::untracked(&self.app.running).contains(sid) || t.busy()
     }
 
-    /// Validates that an off-UI compressed chunk for `sid` is still safe to commit (no revert,
-    /// bridge, history load, rewind/fork, shell/job, or active-tab scroll/modal mutation arrived
-    /// while the worker was compressing).
-    pub(super) fn can_apply_job(&self, sid: &str, is_active: bool) -> bool {
-        if self.blocked_structural(sid) {
+    /// Full commit-time eligibility recheck for an off-UI compressed chunk: re-runs the exact
+    /// foreground or background eligibility rules (viewport margin, line-reveal, running
+    /// descendants, `in_active_family`, `modal_open`, `ends.place` scroll anchor, unfinished
+    /// todos, unsettled work, `count <= avail`, and `messages.len() - count >= keep_tail`).
+    pub(super) fn can_apply_job(
+        &self,
+        sid: &str,
+        t: &Transcript,
+        count: usize,
+        is_active: bool,
+        now: Instant,
+    ) -> bool {
+        if count == 0 || count >= t.messages.len() {
             return false;
         }
         if is_active {
-            if self.active_id != Some(sid)
-                || self.modal_open()
-                || crate::windows::any_other_live_window(&Tracked::untracked(&self.app.window).id)
-            {
+            if self.active_id != Some(sid) {
                 return false;
             }
-            let ends = Tracked::untracked(&self.app.timeline_fx.ends);
-            ends.at_end(sid) && !ends.due(sid)
+            let Some((avail, keep_tail, due)) = self.evaluate_foreground(sid, t, now) else {
+                return false;
+            };
+            due.is_none() && count <= avail && t.messages.len().saturating_sub(count) >= keep_tail
         } else {
-            self.active_id != Some(sid) && !self.other_shown.iter().any(|o| o.as_str() == sid)
+            if self.active_id == Some(sid) {
+                return false;
+            }
+            let (class, keep_tail, _) = self.evaluate(sid, t, now);
+            matches!(class, TranscriptPackClass::BgEligibleReady { avail }
+                if count <= avail && t.messages.len().saturating_sub(count) >= keep_tail)
         }
     }
 

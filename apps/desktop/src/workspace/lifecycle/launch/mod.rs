@@ -245,6 +245,7 @@ impl Launch {
     pub fn phase(&self, server: &str) -> Option<&Phase> { self.phases.get(server) }
     pub fn set_phase(&mut self, server: &str, phase: Phase) { self.phases.insert(server.to_owned(), phase); }
     pub fn forget(&mut self, server: &str) { self.phases.remove(server); }
+    pub(crate) fn has_waiting(&self) -> bool { self.phases.values().any(|p| matches!(p, Phase::Waiting { .. })) }
 
     /// Order-independent hash of which servers are currently in [`Phase::Connected`]
     /// (the only `Launch` predicate read by `projects::home::sync`).
@@ -557,24 +558,31 @@ fn engine_fetch(s: &mut App) {
     }
 }
 
-/// Non-swapping readiness probe for parked servers (`launch::poll`).
-pub(crate) fn has_pending_for(s: &App, key: &opencode_kit::servers::ServerKey, now: f64) -> bool {
+/// Non-swapping tri-state readiness probe for parked servers (`launch::poll`).
+pub(crate) fn parked_readiness(
+    s: &App,
+    key: &opencode_kit::servers::ServerKey,
+    now: f64,
+    now_inst: Instant,
+) -> crate::tick::ParkedReadiness {
+    use crate::tick::ParkedReadiness;
     match rune::Tracked::untracked(&s.launch).phase(key.as_str()) {
-        Some(Phase::Waiting { .. } | Phase::Probing { .. }) => true,
+        Some(Phase::Waiting { .. } | Phase::Probing { .. }) => ParkedReadiness::ReadyNow,
         Some(Phase::Offline { retry_at, health_version, .. }) => {
             if !crate::attended() {
-                return false;
+                return ParkedReadiness::Idle;
             }
-            if now + 1e-3 >= *retry_at {
-                return true;
-            }
-            *health_version != crate::servers::health::version()
+            if *health_version != crate::servers::health::version()
                 && matches!(
                     crate::servers::health::get(key),
                     Some(opencode_servers::health::Health::Probe(opencode_servers::health::ProbeResult::Healthy { .. }))
                 )
+            {
+                return ParkedReadiness::ReadyNow;
+            }
+            ParkedReadiness::from_clock_due(*retry_at, now, now_inst)
         }
-        Some(Phase::Connected | Phase::Unlisted) | None => false,
+        Some(Phase::Connected | Phase::Unlisted) | None => ParkedReadiness::Idle,
     }
 }
 

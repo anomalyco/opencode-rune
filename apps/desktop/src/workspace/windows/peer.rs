@@ -326,22 +326,37 @@ impl Link {
     /// Shared [`ServerPeer`] pointer identity for deduplicating memory accounting across servers.
     pub(crate) fn peer_id(&self) -> Option<usize> { self.peer.as_ref().map(|p| Rc::as_ptr(p) as usize) }
 
-    /// This window's member token in its server's peer (`0` before joining).
+    /// Non-swapping O(1) readiness probe on this half's own `self.peer` (matching `peer::heard`).
     #[inline]
-    pub(crate) fn peer_token(&self) -> u64 { self.token }
+    pub(crate) fn has_pending_events(&self) -> bool {
+        self.peer.as_ref().is_some_and(|p| p.has_pending_events(self.token))
+    }
 
     /// Whether this server's known session list contains `sid` without swapping or subscribing.
     pub(crate) fn has_session_untracked(&self, sid: &str) -> bool {
         self.with_vault_data(|d| Tracked::untracked(&d.sessions).iter().any(|s| s.id == sid)).unwrap_or(false)
     }
 
-    /// Non-swapping O(1) readiness probe over parked `stops`, `unsent`, and `recent_reload`.
-    pub(crate) fn has_pending_server_data(&self, now: f64, now_ms: i64) -> bool {
+    /// Non-swapping O(1) tri-state readiness over parked `stops`, `unsent`, and `recent_reload`,
+    /// plus `unsent.waiting_for_link()` for `tell_stall` parity.
+    pub(crate) fn parked_server_data_readiness(
+        &self, server_base: Option<&str>, now: f64, now_ms: i64, now_inst: rune::time::Instant,
+    ) -> (crate::tick::ParkedReadiness, bool) {
+        use crate::tick::ParkedReadiness as R;
         self.with_vault_data(|d| {
-            Tracked::untracked(&d.stops).has_pending_work(now_ms, Tracked::untracked(&d.running), Tracked::untracked(&d.inboxes), Tracked::untracked(&d.transcripts))
-                || Tracked::untracked(&d.unsent).has_pending_work(now)
-                || matches!(d.recent_reload, crate::recent_page::Reload::Scheduled(at) if rune::time::Instant::now() >= at)
-        }).unwrap_or(false)
+            let unsent = Tracked::untracked(&d.unsent);
+            let stops = Tracked::untracked(&d.stops).parked_readiness(now_ms, now_inst, Tracked::untracked(&d.running), Tracked::untracked(&d.inboxes), Tracked::untracked(&d.transcripts));
+            let outbox = match unsent.parked_readiness(server_base, now) {
+                crate::send_failed::OutboxReadiness::Idle => R::Idle,
+                crate::send_failed::OutboxReadiness::ReadyNow => R::ReadyNow,
+                crate::send_failed::OutboxReadiness::DueClock(due) => R::from_clock_due(due, now, now_inst),
+            };
+            let reload = match d.recent_reload {
+                crate::recent_page::Reload::Scheduled(at) => R::from_instant_due(at, now_inst),
+                _ => R::Idle,
+            };
+            (stops.merge(outbox).merge(reload), unsent.waiting_for_link())
+        }).unwrap_or((R::Idle, false))
     }
 
     /// Reads this parked server's tracked cell versions and cold-pack counters without swapping.
@@ -680,11 +695,9 @@ pub fn waker(s: &App) -> Option<rune::Waker> {
 /// out through (`send_failed::Phase::Sending`).
 pub fn token(s: &App) -> u64 { s.store.token }
 
-/// Non-swapping O(1) readiness probe for parked server `key`'s shared stream and `peer_token`'s
-/// member `heard` queue.
-pub(crate) fn has_pending_events(key: &opencode_kit::servers::ServerKey, peer_token: u64) -> bool {
-    crate::servers::runtime::peer(key).is_some_and(|p| p.has_pending_events(peer_token))
-}
+/// Non-swapping O(1) readiness probe on `link`'s own peer stream and member `heard` queue.
+#[inline]
+pub(crate) fn has_pending_events(link: &Link) -> bool { link.has_pending_events() }
 
 /// The window's server's stream events of type `ty` only, woken by `wake` (`EventHub::subscribe_to`),
 /// with that server's base: None before the window joins one.
