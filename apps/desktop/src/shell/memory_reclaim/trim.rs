@@ -127,7 +127,7 @@ pub(super) fn review_sweep_plan(s: &mut App, mode: SweepMode) -> ReviewSweepPlan
         return ReviewSweepPlan { check: false, review_shown: false, release_active: false };
     };
     let review_shown = review_visible(s);
-    let now = *Tracked::untracked(&s.clock);
+    let now = *s.clock;
     let prev = s
         .kernel
         .slots
