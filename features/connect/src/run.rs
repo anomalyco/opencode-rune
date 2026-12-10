@@ -151,6 +151,8 @@ pub struct AccountOpReply {
 }
 
 /// Result of a [`ConnectRequest`] or timer, applied on the UI thread by [`apply_reply`].
+// `CatalogsSynced` keeps `CatalogRead` inline because external callers construct it directly.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum ConnectReply {
     CatalogsSynced {
