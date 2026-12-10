@@ -430,6 +430,11 @@ impl RowSpec {
                                 return self.wrap(s, crate::tools::secret::view(s, p, &t.session, id, status, payload).pt(*pt));
                             }
                         }
+                        TurnRowKind::Widget { loc: at } => {
+                            if let (mi, Some(step)) = step_at(t, *start, *at, script_diffs) {
+                                return self.wrap(s, turns::widget(s, p, &t.session, t.messages[mi].id(), &step, live).pt(*pt));
+                            }
+                        }
                         TurnRowKind::Thought { thinking, group } => {
                             if let Some((first, last)) = group.first().zip(group.last()) {
                                 let range = *start + first.entry as usize..*start + last.entry as usize + 1;
@@ -652,6 +657,16 @@ impl RowSpec {
             }
             RowContent::Error { message, pt } => match &t.messages[*message] {
                 Message::Assistant(a) => crate::turn_errors::error(s, p, a).pt(*pt),
+                // A run that failed outside its steps (`span::idle_reports`): its error as a step's.
+                Message::Notice(n) if let Some(f) = n.idle_failure() => crate::turn_errors::error(
+                    s,
+                    p,
+                    &model::Assistant {
+                        id: n.id.clone(),
+                        cold: Some(Box::new(model::AssistantCold { error: Some(f.message.clone()), failure: Some(f.clone()), ..Default::default() })),
+                        ..Default::default()
+                    },
+                ).pt(*pt),
                 _ => unreachable!(),
             },
             RowContent::Compaction { message, piece, run } => match &t.messages[*message as usize] {
@@ -723,6 +738,12 @@ impl RowSpec {
                     TurnRowKind::Secret { loc: at } => {
                         if let Some(Step::Tool { id, status, payload, .. }) = at.step(&t.messages[*start..end], script_diffs) {
                             return self.wrap(s, crate::tools::secret::view(s, p, &t.session, id, status, payload).pt(*pt));
+                        }
+                    }
+                    TurnRowKind::Widget { loc: at } => {
+                        if let Some(step) = at.step(&t.messages[*start..end], script_diffs) {
+                            let message = t.messages[*start + at.entry as usize].id();
+                            return self.wrap(s, turns::widget(s, p, &t.session, message, &step, live).pt(*pt));
                         }
                     }
                     TurnRowKind::Thought { thinking, group } => {

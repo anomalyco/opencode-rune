@@ -21,7 +21,7 @@ mod labels;
 pub mod codemode;
 mod view;
 
-pub use blocks::{block_row, calls, calls_row, events as events_row, file_run_head_is_card, subagent as subagent_row, thought_row, thoughts};
+pub use blocks::{block_row, calls, calls_row, events as events_row, file_run_head_is_card, subagent as subagent_row, thought_row, thoughts, widget};
 pub(crate) use blocks::thought_row_with_stream;
 pub use codemode::{output_after_from_script, script_output_for_blocks, script_output_for_steps, script_placement_locs};
 pub use heights::press_group;
@@ -177,6 +177,10 @@ pub enum Block<'a> {
     Thought { key: String, steps: Vec<Step<'a>>, at: Vec<Loc>, live: bool },
     /// Calls on their own row (their kind shows separately).
     Calls { key: String, kind: Calls, steps: Vec<Step<'a>>, at: Vec<Loc> },
+    /// An agent widget (a `widget` call of assistant message `message`), always on its own row
+    /// where the agent posted it, whatever Timeline detail says of tools: the host draws it in
+    /// the call's place ([`crate::tools::widget`]).
+    Widget { key: String, message: &'a str, step: Step<'a>, at: Loc },
 }
 
 /// Whether every step is a thought: a notice never merges into a preceding run of thoughts
@@ -544,9 +548,25 @@ pub fn fold_with_flags<'a>(
                         if script_diffs { acc.place_changes((mi, pi), (&a.id, id, name, status, payload)); }
                         continue;
                     }
+                    let loc = Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Direct };
+                    // A widget shows once the model wrote its call.
+                    if name == "widget" {
+                        ends_on_thought = false;
+                        if !matches!(status, ToolStatus::Pending) {
+                            acc.flush();
+                            acc.out.push(Block::Widget { key: format!("wg-{}-{id}", a.id), message: &a.id, step: Step::Tool { id, name, status, files, payload }, at: loc });
+                        }
+                        continue;
+                    }
+                    // Working on a widget template shows as one quiet line of its own, as the TUI's.
+                    if name == "widget_template" && !rules::failed_summary(name, status, sum) {
+                        ends_on_thought = false;
+                        acc.flush();
+                        acc.out.push(Block::Calls { key: format!("p-{id}"), kind: Calls::One, steps: vec![Step::Tool { id, name, status, files, payload }], at: vec![loc] });
+                        continue;
+                    }
                     ends_on_thought = false;
                     if rule.alone {
-                        let loc = Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Direct };
                         if rule.name == "request_secret" {
                             acc.flush();
                             acc.out.push(Block::Secret { id, status, payload, at: loc });

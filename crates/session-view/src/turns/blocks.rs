@@ -175,6 +175,13 @@ pub fn events<S: TimelineHost>(s: &S, p: &Pal, session: &str, key: &str, steps: 
     )
 }
 
+/// An agent widget's call on its row, drawn in the call's place ([`crate::tools::widget`]).
+pub fn widget<S: TimelineHost>(s: &S, p: &Pal, session: &str, message: &str, step: &Step, live: bool) -> El {
+    let cx = crate::tools::Ctx { session, live, sticky: crate::style::sticky_top() };
+    let Some(c) = call(step) else { return col() };
+    col().key(format!("step-{}", c.id)).w_full().child(crate::tools::widget(s, p, cx, message, &c))
+}
+
 /// Renders a non-text [`super::Block`] at `block` inside `blocks` with cross-block script output
 /// placement (`opencode#66509`).
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +204,7 @@ pub fn block_row<S: TimelineHost>(
         Some(super::Block::Subagent { step, .. }) => subagent(s, p, session, step, block).pt(pt),
         Some(super::Block::Question { id, status, payload, .. }) => crate::question_row::view(s, p, session, id, status, payload).pt(pt),
         Some(super::Block::Secret { id, status, payload, .. }) => crate::tools::secret::view(s, p, session, id, status, payload).pt(pt),
+        Some(super::Block::Widget { message, step, .. }) => widget(s, p, session, message, step, live).pt(pt),
         Some(super::Block::Thought { steps, live: thinking, .. }) => thought_row(s, p, steps, live, *thinking, fade, pt),
         Some(super::Block::Calls { kind, steps, .. }) => {
             let after = *kind == Calls::One

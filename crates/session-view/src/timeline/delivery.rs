@@ -27,7 +27,7 @@ fn turn_owns_job(
             Message::Assistant(a) if step_has_job(a, id) => return true,
             Message::Note { step, .. } if step_has_job(step, id) => return true,
             Message::Assistant(_) | Message::Note { .. } => {}
-            Message::Notice(n) if n.kind == model::NoticeKind::Idle => return false,
+            Message::Notice(n) if n.is_idle() => return false,
             Message::Notice(n) if crate::detail::notice_folds(n, detail) => {}
             _ => return false,
         }

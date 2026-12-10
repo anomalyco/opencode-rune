@@ -653,6 +653,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "calendrical_calculations"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5abbd6eeda6885048d357edc66748eea6e0268e3dd11f326fff5bd248d779c26"
+dependencies = [
+ "core_maths",
+ "displaydoc",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -846,6 +856,15 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "core_maths"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "coreaudio-rs"
@@ -1746,6 +1765,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "icu_calendar"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a68ffb801cc7acb8dcae62da7c692c47934698d2dd4f479ddee1eb442763dea1"
+dependencies = [
+ "calendrical_calculations",
+ "displaydoc",
+ "icu_calendar_data",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_provider",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_calendar_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "514da54e79efa36b5976232d5b3d1d8ee1b47b19ab658f1b1ebe39221696c2d8"
+
+[[package]]
+name = "icu_collator"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb9ddb9150d5c3ea1c74fd405798038b0a1700e1fef8cc75b0cdc37e97805b4b"
+dependencies = [
+ "icu_collator_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_normalizer",
+ "icu_properties",
+ "icu_provider",
+ "smallvec",
+ "utf16_iter",
+ "utf8_iter",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_collator_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "183f47e821a327661c1ebe152f61d5b6c2000010d228cadbbf226e0e2b8c2634"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1758,6 +1824,35 @@ dependencies = [
  "zerofrom",
  "zerovec",
 ]
+
+[[package]]
+name = "icu_datetime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c338aa7ebff734470e216a4196fa84b123a366cc786c445741b6f5647412c3c"
+dependencies = [
+ "displaydoc",
+ "fixed_decimal",
+ "icu_calendar",
+ "icu_datetime_data",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_pattern",
+ "icu_plurals",
+ "icu_provider",
+ "icu_time",
+ "potential_utf",
+ "tinystr",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_datetime_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bddb757c2df1635453c4e8cb2d4ba7ad026e904893f29699315826c0951bbd9"
 
 [[package]]
 name = "icu_decimal"
@@ -1868,6 +1963,9 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
+ "utf16_iter",
+ "utf8_iter",
+ "write16",
  "zerovec",
 ]
 
@@ -1876,6 +1974,19 @@ name = "icu_normalizer_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
+
+[[package]]
+name = "icu_pattern"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc43ce0e76ee8cb0482dc6e2dbb9b76278e8038f45daabf2a2877577e2ceb18f"
+dependencies = [
+ "displaydoc",
+ "either",
+ "serde",
+ "writeable",
+ "zerovec",
+]
 
 [[package]]
 name = "icu_plurals"
@@ -1956,6 +2067,30 @@ name = "icu_segmenter_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
+
+[[package]]
+name = "icu_time"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17d45ee651f21433b1c6352311f2ad9b5253c26be0e25d9a0869cb8247b8cfde"
+dependencies = [
+ "calendrical_calculations",
+ "displaydoc",
+ "icu_calendar",
+ "icu_locale_core",
+ "icu_provider",
+ "icu_time_data",
+ "serde",
+ "writeable",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_time_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6d7d711f44237fa9300406ab6e521148594056862343370b5df265a0d15c088"
 
 [[package]]
 name = "idna"
@@ -3004,6 +3139,7 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "dispatch2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -3133,6 +3269,7 @@ name = "opencode-desktop"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
+ "block2 0.6.2",
  "browser-extensions",
  "browser-pane",
  "browser-policy",
@@ -3146,6 +3283,9 @@ dependencies = [
  "libc",
  "mimalloc",
  "net-trust",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "opencode-code-view",
  "opencode-feature-annotations",
  "opencode-feature-composer-input",
@@ -3175,6 +3315,7 @@ dependencies = [
  "opencode-feature-timeline-extras",
  "opencode-feature-tips",
  "opencode-feature-updater",
+ "opencode-feature-widgets",
  "opencode-feature-workspace-tools",
  "opencode-i18n",
  "opencode-kernel",
@@ -3212,6 +3353,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "wgpu",
  "win-install",
  "windows-sys 0.61.2",
 ]
@@ -3694,6 +3836,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "opencode-feature-widgets"
+version = "0.0.1"
+dependencies = [
+ "net-trust",
+ "opencode-i18n",
+ "opencode-kit",
+ "opencode-widget",
+ "opencode-widget-view",
+ "rune",
+ "serde_json",
+ "session-view",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "opencode-feature-workspace-tools"
 version = "0.0.1"
 dependencies = [
@@ -3904,6 +4062,36 @@ dependencies = [
  "rune",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "opencode-widget"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "psychoscript 0.7.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "psychoscript-gpu",
+ "rune-staging",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "url",
+ "wgpu",
+ "widget-wire",
+]
+
+[[package]]
+name = "opencode-widget-view"
+version = "0.0.1"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
+ "opencode-widget",
+ "rune",
+ "rune-gpu",
+ "rune-kit-core",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -4589,6 +4777,44 @@ dependencies = [
 [[package]]
 name = "psychoscript"
 version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e28b762a4c0640cc41287f95308d63a88709e8e6ba9747331a6213901e06f244"
+dependencies = [
+ "fixed_decimal",
+ "hashbrown 0.17.1",
+ "icu_calendar",
+ "icu_collator",
+ "icu_datetime",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_time",
+ "idna_adapter",
+ "libc",
+ "memchr",
+ "num-bigint",
+ "num-traits",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+ "regress",
+ "rustc-hash 2.1.3",
+ "serde_json",
+ "tz-rs",
+ "unicode-normalization",
+ "url",
+ "web-time",
+ "writeable",
+]
+
+[[package]]
+name = "psychoscript"
+version = "0.7.0"
 source = "git+https://github.com/anomalyco/psychoscript?rev=e0ae0ba525df27bc5315e9e8d8e5b2192be5bbf9#e0ae0ba525df27bc5315e9e8d8e5b2192be5bbf9"
 dependencies = [
  "hashbrown 0.17.1",
@@ -4614,6 +4840,16 @@ dependencies = [
  "unicode-normalization",
  "url",
  "web-time",
+]
+
+[[package]]
+name = "psychoscript-gpu"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccbb9c76acaf586ef3552f88bbf23b3b6bb4426f3c4dd04a59f360048acc2bfa"
+dependencies = [
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -5386,7 +5622,7 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",
- "psychoscript",
+ "psychoscript 0.7.0 (git+https://github.com/anomalyco/psychoscript?rev=e0ae0ba525df27bc5315e9e8d8e5b2192be5bbf9)",
  "rune",
  "rustc-hash 2.1.3",
  "serde",
@@ -5720,6 +5956,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
 name = "sacabase"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5929,6 +6171,8 @@ dependencies = [
  "opencode-runtime",
  "opencode-search",
  "opencode-ui",
+ "opencode-widget",
+ "opencode-widget-view",
  "pulldown-cmark",
  "rune",
  "rune-kit-core",
@@ -5988,7 +6232,7 @@ version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
- "errno 0.2.8",
+ "errno 0.3.14",
  "libc",
 ]
 
@@ -6844,6 +7088,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
+name = "utf16_iter"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c7de35d9d8757dbc1f5125dc8b51438c68b4430546a735c3a9b91aaaaf9a18a"
+dependencies = [
+ "utf_types",
+]
+
+[[package]]
 name = "utf8-zero"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6854,6 +7107,12 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
+
+[[package]]
+name = "utf_types"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
@@ -7362,6 +7621,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-wire"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/opencode?rev=6b55bca8e822a765fc8c0fb63bb5bbc78d73bbd0#6b55bca8e822a765fc8c0fb63bb5bbc78d73bbd0"
+dependencies = [
+ "psychoscript 0.7.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "psychoscript-gpu",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "win-install"
 version = "0.0.1"
 dependencies = [
@@ -7774,10 +8045,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "write16"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1890f4022759daae28ed4fe62859b1236caebfc61ede2f63ed4e695f3f6d936"
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "x11-dl"

@@ -281,14 +281,14 @@ pub fn on_growth_settled<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) {
 
 /// Active turn's `(run_key, reply_id)` for synchronizing `Handoff` in `working::sync`.
 fn active_turn_info<S: TimelineHost>(s: &S, session: &str) -> Option<TurnInfo> {
-    use opencode_kit::model::{Message, NoticeKind, Part};
+    use opencode_kit::model::{Message, Part};
     let revert = s.session_revert(session);
     s.with_transcript(session, |t| {
         let vis = &t.messages[..t.visible_len(revert)];
         let last_user = vis.iter().rposition(|m| matches!(m, Message::User { .. }))?;
         let idle = vis[..last_user]
             .iter()
-            .rposition(|m| matches!(m, Message::Notice(n) if n.kind == NoticeKind::Idle))
+            .rposition(|m| matches!(m, Message::Notice(n) if n.is_idle()))
             .map_or(0, |i| i + 1);
         let run_start = (idle..=last_user).find(|&i| matches!(vis[i], Message::User { .. })).unwrap_or(last_user);
         let reply_id = vis[last_user + 1..].iter().rev().find_map(|m| match m {

@@ -152,6 +152,7 @@ pub enum TurnRowKind {
     Subagent { loc: turns::Loc },
     Question { loc: turns::Loc },
     Secret { loc: turns::Loc },
+    Widget { loc: turns::Loc },
     Thought { thinking: bool, group: std::rc::Rc<[turns::Loc]> },
     Calls { kind: turns::Calls, after_changes: bool, script_loc: Option<turns::Loc>, group: std::rc::Rc<[turns::Loc]> },
     Fallback {
@@ -224,7 +225,7 @@ pub(crate) fn entries_in<'a>(all: &[Message], messages: &'a [Message], detail: &
     messages.iter().map(|m| match m {
         Message::Assistant(a) => Entry::Step(a),
         Message::Note { step, .. } => Entry::Step(step),
-        Message::Notice(n) if n.kind == model::NoticeKind::Idle => Entry::Idle,
+        Message::Notice(n) if n.is_idle() => Entry::Idle,
         Message::Notice(n) if user_shells.echoes(n) => Entry::Skip,
         Message::Notice(n) if crate::detail::notice_folds(n, detail) => Entry::Notice(n),
         _ => Entry::Skip,

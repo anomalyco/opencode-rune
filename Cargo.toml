@@ -34,6 +34,7 @@ members = [
     "features/timeline-extras",
     "features/tips",
     "features/updater",
+    "features/widgets",
     "features/workspace-tools",
     "crates/authenticode",
     "crates/browser-extensions",
@@ -55,6 +56,8 @@ members = [
     "crates/opencode-servers",
     "crates/opencode-storage",
     "crates/opencode-ui",
+    "crates/opencode-widget",
+    "crates/opencode-widget-view",
     "crates/otlp-lite",
     "crates/project-icon",
     "crates/rune-drive",
@@ -82,6 +85,8 @@ rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune
 rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
+rune-staging = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
 rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
 procwatch = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "96c9bf466c64775758744126e4d374c82c01ce1b" }

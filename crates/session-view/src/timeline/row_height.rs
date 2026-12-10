@@ -295,7 +295,7 @@ pub(super) fn settling_from<S: TimelineHost>(s: &S, t: &Transcript) -> Option<us
     let mut saw_body = false;
     for (i, m) in vis.iter().enumerate().rev() {
         match m {
-            Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => if saw_body { break; },
+            Message::Notice(n) if n.is_idle() => if saw_body { break; },
             Message::User { id, .. } => { saw_body = true; if w.is_settling(&t.session, id) { return Some(i); } }
             _ => saw_body = true,
         }

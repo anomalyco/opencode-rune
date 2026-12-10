@@ -39,7 +39,7 @@ pub use preferences::{PreferenceKey, PreferenceRow};
 pub use prefs::{BackgroundActivity, Choice, FileLinks, FollowUp, Navigation, Organize, QuestionSubmitKey, SOUNDS, Sounds, StartIn, TabGrouping, TimelineWidth, TitlebarPosition, Worktree};
 pub use types::{
     CODE_FONTS, DockPlacement, Font, NotifyKind, NotifyKinds, ReduceMotion, Scheme, TERMINAL_FONTS, TabLayout, TerminalMarkShell, TextRenderer, UI_FONTS, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN,
-    css_family, custom_name, font_index, step_zoom,
+    css_family, custom_name, families, font_index, step_zoom,
 };
 
 pub const OVERLAY_ID: &str = "dialog.settings";
@@ -108,6 +108,10 @@ pub struct Settings {
     pub tab_groups: Option<bool>,
     /// Experimental › Sidebar sections (`rune.settings`): opt-in.
     pub sidebar_sections: Option<bool>,
+    /// Experimental › Sync pinned sessions (Rune's own, `rune.settings`): pins follow each server's `pins` space. Off by default.
+    pub pin_sync: Option<bool>,
+    /// Experimental › Mini apps (Rune's own, `rune.settings`): `None` until toggled; off by default.
+    pub mini_apps: Option<bool>,
     /// Appearance › Smooth timeline motion (`smoothTimelineV2`, default true). Read [`Settings::smooth_timeline`].
     pub smooth_timeline: Option<bool>,
     /// High-readability timeline (`readability`, default false): calibrated contrast, prose measure, and tuned typography.
@@ -231,6 +235,8 @@ impl Default for Settings {
             question_composer: None,
             tab_groups: None,
             sidebar_sections: None,
+            pin_sync: None,
+            mini_apps: None,
             smooth_timeline: None,
             readability: None,
             styled_menus: None,
@@ -287,6 +293,8 @@ impl Settings {
             if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
+            if let Some(on) = self.pin_sync { m.insert("pinSync".into(), json!(on)); }
+            if let Some(on) = self.mini_apps { m.insert("miniApps".into(), json!(on)); }
             if let Some(on) = self.readability { m.insert("readability".into(), json!(on)); }
             if let Some(on) = self.styled_menus { m.insert("styledMenus".into(), json!(on)); }
             if let Some(on) = self.snooze_tabs { m.insert("snoozeTabs".into(), json!(on)); }
@@ -302,6 +310,12 @@ impl Settings {
 
     /// Experimental › Sidebar sections: off unless turned on.
     pub fn sidebar_sections(&self) -> bool { self.sidebar_sections.unwrap_or(false) }
+
+    /// Experimental › Sync pinned sessions: off unless turned on.
+    pub fn pin_sync(&self) -> bool { self.pin_sync.unwrap_or(false) }
+
+    /// Experimental › Mini apps: off unless turned on.
+    pub fn mini_apps(&self) -> bool { self.mini_apps.unwrap_or(false) }
 
     /// Experimental › Tab groups (`general.tabGroups`, #64407): opt-in (`false` by default) in
     /// every build while preserving any explicit `Some(true)` / `Some(false)` saved by the user.
@@ -393,6 +407,8 @@ impl Settings {
             question_composer: v["questionComposer"].as_bool(),
             tab_groups: v["tabGroups"].as_bool(),
             sidebar_sections: v["sidebarSections"].as_bool(),
+            pin_sync: v["pinSync"].as_bool(),
+            mini_apps: v["miniApps"].as_bool(),
             smooth_timeline: v["smoothTimelineV2"].as_bool(),
             readability: v["readability"].as_bool(),
             styled_menus: v["styledMenus"].as_bool(),
@@ -567,18 +583,6 @@ impl Settings {
     }
 }
 
-/// The sans and mono font family lists `settings` picks, as `AppSpec::families` and
-/// `Tx::set_font_families` take them: a typed family before the default.
-pub fn families(settings: &Settings) -> (String, String) {
-    let pick = |custom: &str, chosen: &Font, base: &Font| {
-        if custom.is_empty() { chosen.family.to_owned() } else { format!("{}, {}", css_family(custom), base.family) }
-    };
-    (
-        pick(&settings.ui_font_name, &UI_FONTS[settings.ui_font.min(UI_FONTS.len() - 1)], &UI_FONTS[0]),
-        pick(&settings.code_font_name, &CODE_FONTS[settings.code_font.min(CODE_FONTS.len() - 1)], &CODE_FONTS[0]),
-    )
-}
-
 fn parse_leader_key(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("none") {
@@ -586,7 +590,6 @@ fn parse_leader_key(raw: Option<&str>) -> Option<String> {
     }
     s.parse::<rune::Chord>().ok().map(|c| c.to_string())
 }
-
 /// A saved theme id: one of Desktop's, or a plugin's (`<plugin>:<id>`), kept as written since
 /// plugins register their themes after the settings load.
 fn theme_id(id: &str) -> String {

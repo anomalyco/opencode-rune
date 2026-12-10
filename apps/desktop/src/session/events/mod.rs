@@ -613,9 +613,11 @@ impl App {
         }
         if ty == "worktree.updated" && let Some(project) = data["projectID"].as_str() { self.worktree_updated(project); }
         if ty == "plugin.updated" {
+            crate::session::widgets::plugins_changed(self); // The widgets plugin may have just loaded where its states couldn't be read.
             crate::settings::pages::extensions::on_plugin_updated(self);
             crate::settings::pages::project_extensions::on_updated(self, data["eventLocation"]["directory"].as_str());
         }
+        if ty == opencode_kit::model::WIDGET_CHANGED_EVENT { changed |= crate::session::widgets::changed(self, data); }
         #[cfg(not(target_arch = "wasm32"))]
         match ty {
             "plugin.updated" => {

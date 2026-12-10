@@ -608,7 +608,22 @@ pub(crate) fn notice_in_row<S: TimelineHost>(
                 crate::disclosure::collapse_in_row::<S>(key.clone(), false, row_key.to_owned(), hold, 0.0),
             )
         }
-        NoticeKind::Idle => col(),
+        NoticeKind::Idle { .. } => col(),
+        // A widget's answer or message: one quiet line, as the TUI's `◈ Responded to "<title>"`
+        // or `◈ <title>: <short value>`.
+        NoticeKind::Widget { label, .. } => {
+            let label = label.clone();
+            row()
+                .key("notice")
+                .w_full()
+                .gap(8.0)
+                .min_h(20.0)
+                .center_y()
+                .role("status")
+                .label(label.clone())
+                .child(text("◈").key("mark").font(UI).color(p.faint).a11y_hidden())
+                .child(text(label).key("label").font(UI).color(p.faint).truncate_fade().shrink().min_w(0.0))
+        }
         NoticeKind::Instructions { .. } | NoticeKind::Restart | NoticeKind::Job { .. } | NoticeKind::Text(_) => {
             if s.timeline_tiles() {
                 notice_tile(s, p, n, row_key)
@@ -690,6 +705,7 @@ fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, row_key: &str) ->
             let label = opencode_i18n::t!("ui.sessionTimeline.notice.restart");
             line(Mark::Info, label, vec![faint_med("label", label.into())])
         }
+
         // Finished background Code Mode script (`timeline-next/row.tsx`, anomalyco/opencode#64741):
         // "Script finished" (or failed / cancelled) in its outcome's ink (`p.cancelled` maps to
         // `yellow-900` in light and `state-fg-warning` in dark, matching `outcomeNoticeColor`),

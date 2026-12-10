@@ -282,7 +282,30 @@ pub(in crate::model) fn write_notice_core(w: &mut W, Notice { id, kind }: &Notic
             w.os(data.as_deref()); w.b(*required); w.os(shell.as_deref()); w.os(child.as_deref());
         }
         NoticeKind::Text(t) => { w.push(6); w.s(t); }
-        NoticeKind::Idle => w.push(7),
+        NoticeKind::Idle { failure: None } => w.push(7),
+        NoticeKind::Idle { failure: Some(e) } => {
+            w.push(14);
+            w.s(&e.kind);
+            w.s(&e.message);
+            if lossless_cold {
+                w.b(e.status.is_some());
+                if let Some(st) = e.status { w.n(st as usize); }
+                w.b(e.retry_after_ms.is_some());
+                if let Some(ms) = e.retry_after_ms { w.i(ms); }
+                w.os(e.body.as_deref());
+            }
+        }
+        NoticeKind::Widget { message, call, note, label } => {
+            w.push(13);
+            w.s(message);
+            w.s(call);
+            w.push(match note {
+                crate::model::WidgetNote::Response => 0,
+                crate::model::WidgetNote::Message => 1,
+                crate::model::WidgetNote::Error => 2,
+            });
+            w.s(label);
+        }
         NoticeKind::Job { id, description, script, required, body } if lossless_cold => {
             w.push(8); w.s(id); w.s(description);
             w.push(match script {
@@ -320,7 +343,30 @@ pub(in crate::model) fn read_notice_core(r: &mut R<'_>, lossless_cold: bool) -> 
             data: r.os()?, required: r.b()?, shell: r.os()?, child: r.os()?,
         }),
         6 => NoticeKind::Text(r.s()?),
-        7 => NoticeKind::Idle,
+        7 => NoticeKind::Idle { failure: None },
+        14 => {
+            let kind = r.s()?;
+            let message = r.s()?;
+            let (status, retry_after_ms, body) = if lossless_cold {
+                let status = if r.b()? { Some(r.n()? as u16) } else { None };
+                let retry_after_ms = if r.b()? { Some(r.i()?) } else { None };
+                let body = r.os()?;
+                (status, retry_after_ms, body)
+            } else {
+                (None, None, None)
+            };
+            NoticeKind::Idle { failure: Some(crate::model::StepError { kind, message, status, retry_after_ms, body }) }
+        }
+        13 => NoticeKind::Widget {
+            message: r.s()?,
+            call: r.s()?,
+            note: match r.u8()? {
+                1 => crate::model::WidgetNote::Message,
+                2 => crate::model::WidgetNote::Error,
+                _ => crate::model::WidgetNote::Response,
+            },
+            label: r.s()?,
+        },
         8 if lossless_cold => {
             let (id, description) = (r.s()?, r.s()?);
             let script = match r.u8()? {

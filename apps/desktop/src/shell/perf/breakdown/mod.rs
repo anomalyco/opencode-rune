@@ -465,7 +465,16 @@ fn notice_heap_bytes(n: &Notice, seen_bytes: &mut HashSet<usize>) -> usize {
             .saturating_add(description.capacity())
             .saturating_add(body.as_deref().map_or(0, str::len)),
         NoticeKind::Text(s) => s.capacity(),
-        NoticeKind::Restart | NoticeKind::Idle => 0,
+        NoticeKind::Restart => 0,
+        NoticeKind::Idle { failure } => failure.as_ref().map_or(0, |f| {
+            f.kind.capacity()
+                .saturating_add(f.message.capacity())
+                .saturating_add(f.body.as_ref().map_or(0, String::capacity))
+        }),
+        NoticeKind::Widget { message, call, label, .. } => message
+            .capacity()
+            .saturating_add(call.capacity())
+            .saturating_add(label.capacity()),
     };
     n.id.capacity().saturating_add(body)
 }

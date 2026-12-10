@@ -230,7 +230,7 @@ impl<'a> TurnBuild<'a> {
             match m {
                 Message::Assistant(a) => return assistant_step_live(a, executing),
                 Message::Note { failed, step, .. } => return shell_live(*failed, step),
-                Message::Notice(n) if n.kind == model::NoticeKind::Idle => return false,
+                Message::Notice(n) if n.is_idle() => return false,
                 _ => {}
             }
         }
@@ -454,9 +454,31 @@ pub(super) fn run_at(messages: &[Message], c: usize) -> Option<(String, BTreeSet
     Some((id.clone(), files))
 }
 
+/// Whether idle marker `mi` reports its run's failure as the turn's error, as Desktop's
+/// `appendIdle` decides (`packages/session-ui/src/timeline/projection.ts`, `isFailedIdle`): it
+/// failed with an error that isn't an interruption, and neither the turn's last step reported an
+/// error of its own nor a failed compaction just before it did.
+pub(super) fn idle_reports(messages: &[Message], mi: usize) -> bool {
+    let Some(Message::Notice(n)) = messages.get(mi) else { return false };
+    let Some(f) = n.idle_failure() else { return false };
+    if super::interrupted(&f.kind) {
+        return false;
+    }
+    if matches!(mi.checked_sub(1).and_then(|i| messages.get(i)), Some(Message::Compaction(c)) if c.status == model::CompactionStatus::Failed && !c.error.as_ref().is_some_and(|(k, _)| super::interrupted(k))) {
+        return false;
+    }
+    // The turn's last step since the run before it ended: a reply step, or an earlier failed idle.
+    let turn = messages[..mi].iter().rposition(|m| matches!(m, Message::Notice(x) if x.is_idle() && x.idle_failure().is_none())).map_or(0, |i| i + 1);
+    let last = messages[turn..mi].iter().rev().find_map(|m| match m {
+        Message::Assistant(a) => Some(a.has_error() && !a.failure().is_some_and(|f| super::interrupted(&f.kind))),
+        _ => None,
+    });
+    last != Some(true)
+}
+
 /// Where the run under way at message `c` started: its first prompt since the last run ended.
 fn run_start(messages: &[Message], c: usize) -> Option<usize> {
-    let from = messages[..c].iter().rposition(|m| matches!(m, Message::Notice(n) if n.kind == model::NoticeKind::Idle)).map_or(0, |i| i + 1);
+    let from = messages[..c].iter().rposition(|m| matches!(m, Message::Notice(n) if n.is_idle())).map_or(0, |i| i + 1);
     (from..c).find(|&i| matches!(messages[i], Message::User { .. }))
 }
 
@@ -571,20 +593,27 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                 }
             }
             // A run ends: with Changed files on, the files it changed list after its work.
-            Message::Notice(n) if n.kind == model::NoticeKind::Idle => match run.take().filter(|r| turn_diffs && !r.1.is_empty()) {
-                Some((from, files)) => {
+            Message::Notice(n) if n.is_idle() => {
+                // A run that failed outside its steps reports its error where it ended.
+                if idle_reports(messages, mi) {
                     turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
-                    out.push(RowSpec {
-                        key: format!("td-{}", n.id),
-                        content: RowContent::TurnDiff {
-                            from: from.into_boxed_str(),
-                            detail: Box::new(super::TurnDiffDetail { idle: mi as u32, pt: 16.0, files: files.into_iter().collect() }),
-                        },
-                        streaming: false,
-                    });
+                    out.push(RowSpec { key: format!("e-{}", n.id), content: RowContent::Error { message: mi, pt: 24.0 }, streaming: false });
                 }
-                None => turn_build.push_if_open(Entry::Idle),
-            },
+                match run.take().filter(|r| turn_diffs && !r.1.is_empty()) {
+                    Some((from, files)) => {
+                        turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
+                        out.push(RowSpec {
+                            key: format!("td-{}", n.id),
+                            content: RowContent::TurnDiff {
+                                from: from.into_boxed_str(),
+                                detail: Box::new(super::TurnDiffDetail { idle: mi as u32, pt: 16.0, files: files.into_iter().collect() }),
+                            },
+                            streaming: false,
+                        });
+                    }
+                    None => turn_build.push_if_open(Entry::Idle),
+                }
+            }
             Message::Notice(n) if user_shells.echoes(n) => {
                 turn_build.push_if_open(Entry::Skip);
             }
@@ -676,7 +705,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                 || s.subagents_awaited(&t.session) > 0;
             let assistant_settled = !has_pending_work
                 && matches!(&messages[last], Message::Assistant(a) if {
-                    let idle_after = messages[last + 1..].iter().any(|m| matches!(m, Message::Notice(n) if n.kind == model::NoticeKind::Idle));
+                    let idle_after = messages[last + 1..].iter().any(|m| matches!(m, Message::Notice(n) if n.is_idle()));
                     idle_after || !assistant_step_live(a, inp.executing())
                 });
             let tail_busy = inp.busy() && inp.revert.is_none() && !assistant_settled;

@@ -65,12 +65,12 @@ fn walk_trailing_thoughts_indexed<'a>(
     executing: bool,
     mut keep_going: impl FnMut(usize, usize, &'a str, usize, &'a ReasoningText, bool) -> bool,
 ) -> bool {
-    use opencode_kit::model::{Message, NoticeKind, Part};
+    use opencode_kit::model::{Message, Part};
     let mut saw_live = false;
     for (mi, m) in messages.iter().enumerate().rev() {
         let a = match m {
             Message::Assistant(a) => a,
-            Message::Notice(n) if n.kind != NoticeKind::Idle && (crate::detail::notice_placement(n, detail) == crate::detail::Placement::Hidden || crate::timeline::echoes_user_shell(n, messages)) => continue,
+            Message::Notice(n) if !n.is_idle() && (crate::detail::notice_placement(n, detail) == crate::detail::Placement::Hidden || crate::timeline::echoes_user_shell(n, messages)) => continue,
             _ => break,
         };
         if crate::turns::step_halted(a) || (!saw_live && a.completed.is_some() && !executing) {

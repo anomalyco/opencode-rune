@@ -14,6 +14,7 @@ pub mod groups;
 pub mod hints;
 pub(crate) mod navigation;
 pub mod navigation_switch;
+pub mod pin_sync;
 pub mod pins;
 pub mod recently_closed;
 pub mod sections;

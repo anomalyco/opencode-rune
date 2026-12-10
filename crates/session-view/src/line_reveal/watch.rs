@@ -68,7 +68,7 @@ pub(super) fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut
     };
     let turn_boundary = |m: &opencode_kit::model::Message| {
         matches!(m, opencode_kit::model::Message::User { .. })
-            || matches!(m, opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle)
+            || matches!(m, opencode_kit::model::Message::Notice(n) if n.is_idle())
     };
     if !live && hold.is_empty() {
         apply_wake(&hold.wake, WakeEvent::Disarm, tx);
@@ -193,7 +193,7 @@ pub(super) fn poll_watched<S: TimelineHost>(s: &S, sid: &str, now: f64, tx: &mut
         for (mi, m) in t.messages.iter().enumerate().rev() {
             match m {
                 opencode_kit::model::Message::User { .. } => break,
-                opencode_kit::model::Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => {
+                opencode_kit::model::Message::Notice(n) if n.is_idle() => {
                     if last_idle.is_none() {
                         last_idle = Some(mi);
                         if !sess_has_drip {

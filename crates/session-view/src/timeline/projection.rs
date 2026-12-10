@@ -613,10 +613,11 @@ fn shape(m: &Message, detail: &crate::detail::Detail, script_diffs: bool, flatte
             step(&mut h, s);
         }
         Message::Notice(n) => {
-            (3u8, &n.id, std::mem::discriminant(&n.kind), user_shells.echoes(n), crate::detail::notice_placement(n, detail), crate::turn_errors::is_divider(n)).hash(&mut h);
+            (3u8, &n.id, std::mem::discriminant(&n.kind), user_shells.echoes(n), crate::detail::notice_placement(n, detail), crate::turn_errors::is_divider(n), n.idle_failure().is_some()).hash(&mut h);
             match &n.kind {
                 NoticeKind::Finished(f) => (&f.agent, f.subagent, std::mem::discriminant(&f.outcome), &f.shell, &f.child).hash(&mut h),
                 NoticeKind::Job { id, script, required, .. } => (id, script.map(|s| std::mem::discriminant(&s)), required).hash(&mut h),
+                NoticeKind::Widget { message, call, label, .. } => (message, call, label).hash(&mut h),
                 _ => {}
             }
         }

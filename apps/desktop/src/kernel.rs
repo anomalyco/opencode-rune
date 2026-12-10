@@ -274,6 +274,8 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::tabs::snooze::SnoozeFeature);
     b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
     b.with_feature(&crate::shell::navigation::NewNavigationFeature);
+    b.with_feature(&crate::session::widgets::WidgetsFeature);
+    b.with_feature(&crate::surfaces::mini_apps::MiniAppsFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     use crate::overlays::{escape_band, layer};
     macro_rules! pal_overlay {
@@ -582,6 +584,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.schedule(stage::REACT_SHELL, "home_hover.poll", crate::view::home::list::poll_home_hover);
     b.schedule(stage::REACT_SHELL, "tab_hints.poll", |s, now, tx| crate::tab_hints::poll(s, now, tx));
     b.schedule(stage::REACT_SHELL, "auto_tab_groups.poll", |s, _, _| crate::tabs::auto_groups::poll(s));
+    b.schedule(stage::REACT_SHELL, "pin_sync.poll", |s, _, _| crate::tabs::pin_sync::poll(s));
     // Known: reads `tab_layout()` and `settings_open()` settled by `layout_state.poll` -> `narrow.poll`.
     b.schedule(stage::REACT_SHELL, "session_status.poll", |s, now, tx| crate::session_status::poll(s, now, tx))
         .after("narrow.poll")

@@ -43,7 +43,9 @@ mod sse;
 mod sse_reactor;
 #[cfg(not(target_arch = "wasm32"))]
 mod streams;
+pub mod spaces;
 mod upload;
+pub mod widgets;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 mod wire;
@@ -62,6 +64,7 @@ pub use streams::verify as verify_streams;
 /// In a browser the page's own connection is the stream: nothing to verify.
 #[cfg(target_arch = "wasm32")]
 pub fn verify_streams() {}
+pub use spaces::Space;
 pub use upload::UploadError;
 pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
 pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};

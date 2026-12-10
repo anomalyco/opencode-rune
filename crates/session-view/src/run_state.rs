@@ -150,7 +150,6 @@ pub fn derive<S: TimelineHost>(s: &S, session: &str) -> SessionRunState {
 pub(crate) fn thought_folded_in_group<S: TimelineHost>(s: &S, session: &str, detail: &crate::detail::Detail) -> bool {
     use crate::detail::{Category, Placement, notice_placement};
     use crate::turns::{Block, Entry, Step, all_thoughts, fold_with_flags, step_halted};
-    use opencode_kit::model::NoticeKind;
     if detail.placement(Category::Thinking) != Placement::Grouped || s.session_revert(session).is_some() || s.subagents_awaited(session) > 0 {
         return false;
     }
@@ -158,8 +157,8 @@ pub(crate) fn thought_folded_in_group<S: TimelineHost>(s: &S, session: &str, det
     s.with_transcript(session, |t| {
         let start = t.messages.iter().enumerate().rposition(|(i, m)| match m {
             Message::User { .. } | Message::Note { .. } | Message::Compaction(_) => true,
-            Message::Notice(n) if n.kind == NoticeKind::Idle => s.turn_diffs() && t.messages[..i].iter().rev()
-                .take_while(|m| !matches!(m, Message::Notice(n) if n.kind == NoticeKind::Idle))
+            Message::Notice(n) if n.is_idle() => s.turn_diffs() && t.messages[..i].iter().rev()
+                .take_while(|m| !matches!(m, Message::Notice(n) if n.is_idle()))
                 .any(|m| matches!(m, Message::Assistant(a) if !a.changed().is_empty())),
             Message::Notice(n) => !crate::timeline::echoes_user_shell(n, &t.messages) && !crate::detail::notice_folds(n, detail) && notice_placement(n, detail) != Placement::Hidden,
             Message::Assistant(_) => aborted(m) && matches!(t.messages.get(i + 1), Some(Message::Assistant(_))),

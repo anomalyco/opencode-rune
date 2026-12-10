@@ -332,8 +332,10 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
     let show_actions = s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions;
     let actions_el = show_actions.then(|| {
         let settings_open = s.settings_open();
-        let home = s.route == Route::Home && !settings_open;
-        let automations_open = *s.route == Route::Automations && !settings_open;
+        let mini_apps_enabled = crate::surfaces::mini_apps::enabled(s);
+        let mini_apps_open = crate::surfaces::mini_apps::shown(s).is_some();
+        let home = s.route == Route::Home && !settings_open && !mini_apps_open;
+        let automations_open = *s.route == Route::Automations && !settings_open && !mini_apps_open;
         let nav_proto = s.settings.navigation_prototype();
         let proj_nav = s.project_navigation();
         let actions_inputs = (
@@ -341,14 +343,14 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
             opencode_i18n::locale().id(),
             session_view::scroller::device_scale().to_bits(),
             crate::keymap::overrides::version(),
-            (home, automations_open, settings_open, nav_proto, proj_nav),
+            (home, automations_open, settings_open, mini_apps_enabled, mini_apps_open, nav_proto, proj_nav),
         );
         rune::region_with("sidebar-actions", actions_inputs, || {
             col()
                 .key("sidebar-actions")
                 .w_full()
                 .gap(3.0)
-                .children(actions(p, home, automations_open, settings_open, nav_proto, proj_nav))
+                .children(actions(p, home, automations_open, settings_open, mini_apps_enabled, mini_apps_open, nav_proto, proj_nav))
         })
     });
     let header_slots = crate::plugin_host::sidebar_header_slots(s, p);
@@ -425,7 +427,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
 
 /// Home, Search sessions and New session; Customize trades Home for Settings at the end;
 /// Consolidated lists New session, Sessions and Settings (`titlebar.tsx`, #64668).
-fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav_proto: bool, proj_nav: bool) -> Vec<El> {
+fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, mini_apps_enabled: bool, mini_apps_open: bool, nav_proto: bool, proj_nav: bool) -> Vec<El> {
     let new = || action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
         .matched(super::titlebar::NAV_NEW).matched_crop().motion(GLIDE)
         .on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
@@ -446,6 +448,13 @@ fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav
                 s.open_session_search(tx)
             })
     };
+    // Mini apps: the server's widgets outside their sessions, a page of its own as Settings is.
+    let mini_apps = || {
+        mini_apps_enabled.then(|| {
+            action_row(p, "mini-apps", &ic::DOT_GRID, t!("rune.miniApps.title"), Vec::new(), mini_apps_open)
+                .on_press(|s: &mut App, tx: &mut Tx| crate::surfaces::mini_apps::toggle(s, tx))
+        })
+    };
     let settings = || {
         action_row(p, "sidebar-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), settings_open)
             .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx))
@@ -456,21 +465,24 @@ fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav
             .matched(super::titlebar::NAV_AUTOMATIONS).matched_crop().motion(GLIDE)
             .on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx))
     };
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     if nav_proto {
         out.push(new());
         out.push(home_row());
         out.push(automations());
+        out.extend(mini_apps());
         out.push(settings());
     } else if proj_nav {
         out.push(new());
         out.push(search());
         out.push(automations());
+        out.extend(mini_apps());
         out.push(settings());
     } else {
         out.push(home_row());
         out.push(search());
         out.push(automations());
+        out.extend(mini_apps());
         out.push(new());
     }
     out

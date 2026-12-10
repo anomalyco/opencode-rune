@@ -119,7 +119,9 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // The caption buttons line up with the titlebar row at every zoom; on macOS the traffic
     // lights move to the layout's titlebar (or the 42 pt Settings window bar, `opencode#67759`).
     if cfg!(target_os = "macos") {
-        cx.set_titlebar(if s.window.is_settings() {
+        cx.set_titlebar(if s.window.standalone.is_some() {
+            crate::session::standalone::titlebar()
+        } else if s.window.is_settings() {
             settings_mac_titlebar()
         } else {
             mac_titlebar(layout, *s.zoom, chrome().bottom)
@@ -164,6 +166,8 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             cx.reduced_motion(*s.appearance_state.reduced_motion);
             crate::stories::page(s, p, st)
         }
+        // A standalone widget's window shows the widget alone (`session::standalone`).
+        None if s.window.standalone.is_some() => crate::session::standalone::view(s, cx),
         None if s.window.is_settings() => settings_window::shell(s, cx),
         None => shell(s, cx),
     };
@@ -229,6 +233,8 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             }
             // The coordinator's `tip` opens on the window's `focus`.
             crate::tips::on_focus(s, focused);
+            // A widget with the keyboard or the pointer lets go of both.
+            crate::session::widgets::input::window_focus(s, focused);
             crate::plugin_host::ui::titlebar_pill::on_window_focus(s, focused, tx);
         })
         // A resize across the breakpoint reaches the drawers in the frame it lands.
@@ -435,7 +441,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .on_drop_files(crate::dropzone::drop)
         .accepts_files(|path| !session_view::images::drag::is_own(path))
         .on_drop_hover(crate::dropzone::hover)
-        .child(if s.settings_open() { settings_region(s, p, settings_sz) } else { match &*s.route {
+        .child(if s.settings_open() { settings_region(s, p, settings_sz) } else if crate::surfaces::mini_apps::shown(s).is_some() { crate::surfaces::mini_apps::page(s, p) } else { match &*s.route {
             Route::Home => home_region(
                 s,
                 p,

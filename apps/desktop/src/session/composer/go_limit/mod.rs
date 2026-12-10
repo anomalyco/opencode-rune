@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::model::{
     GoAction, GoActionKind, GoFundingSource, GoProduct, GoReason, GoWindow, Message, ModelRef,
-    NoticeKind, decode_go_limit_legacy, decode_go_refusal, has_raw_go_action, legacy_go_link,
+    decode_go_limit_legacy, decode_go_refusal, has_raw_go_action, legacy_go_link,
 };
 use rune::{Tracked, Tx};
 use serde_json::Value;
@@ -380,7 +380,7 @@ fn poll(s: &mut App, _now: f64, _tx: &mut Tx) -> bool {
         let last = t
             .messages
             .iter()
-            .rfind(|m| !matches!(m, Message::Notice(n) if matches!(n.kind, NoticeKind::Idle)))?;
+            .rfind(|m| !matches!(m, Message::Notice(n) if n.is_idle()))?;
         let Message::Assistant(a) = last else { return None };
         let failure = a.failure()?;
         let completed = a.completed.get()?;

@@ -102,6 +102,13 @@ impl ServerPeer {
         if vault.at != At::Home { Vec::new() } else { vault.data.user_message_ids() }
     }
 
+    /// Follows space `name` of `server` over this server's stream, waking all its windows.
+    pub fn space(&self, server: opencode_kit::client::Server, name: &str) -> opencode_kit::client::Space {
+        let all = self.wakers.clone();
+        let wake: rune::Waker = Arc::new(move || all.lock().unwrap_or_else(|e| e.into_inner()).iter().for_each(|(_, w)| w()));
+        opencode_kit::client::Space::open(server, name, &self.stream.hub, wake)
+    }
+
     /// Non-swapping O(1) readiness probe over `token`'s `heard` queue and SSE stream (1-item peek).
     pub(crate) fn has_pending_events(&self, token: u64) -> bool {
         if self.members.borrow().iter().any(|m| m.token == token && !m.heard.is_empty()) || self.stream.peeked.borrow().is_some() {

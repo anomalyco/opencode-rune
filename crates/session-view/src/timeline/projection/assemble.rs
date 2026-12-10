@@ -231,7 +231,8 @@ fn is_active_tail_row(r: &RowSpec, t: &Transcript) -> bool {
                 }
                 TurnRowKind::Subagent { loc }
                 | TurnRowKind::Question { loc }
-                | TurnRowKind::Secret { loc } => is_open_assistant(t, *start + loc.entry as usize),
+                | TurnRowKind::Secret { loc }
+                | TurnRowKind::Widget { loc } => is_open_assistant(t, *start + loc.entry as usize),
                 TurnRowKind::Fallback { .. } => true,
             }
         }

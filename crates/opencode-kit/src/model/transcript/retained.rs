@@ -187,7 +187,16 @@ fn notice_heap_bytes(n: &Notice) -> usize {
         NoticeKind::Agent { agent, previous } => {
             agent.capacity().saturating_add(opt_cap(previous.as_ref()))
         }
-        NoticeKind::Model { .. } | NoticeKind::Restart | NoticeKind::Idle => 0,
+        NoticeKind::Model { .. } | NoticeKind::Restart => 0,
+        NoticeKind::Idle { failure } => failure.as_ref().map_or(0, |f| {
+            f.kind.capacity()
+                .saturating_add(f.message.capacity())
+                .saturating_add(opt_cap(f.body.as_ref()))
+        }),
+        NoticeKind::Widget { message, call, label, .. } => message
+            .capacity()
+            .saturating_add(call.capacity())
+            .saturating_add(label.capacity()),
         NoticeKind::Moved { directory, previous } => {
             directory.capacity().saturating_add(opt_cap(previous.as_ref()))
         }

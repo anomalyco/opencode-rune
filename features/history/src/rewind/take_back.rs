@@ -117,7 +117,7 @@ fn recall_step_failure(host: &mut dyn RewindHost, session: &str, ty: &str, assis
             match item {
                 Message::Note { .. } | Message::Compaction(_) => return None,
                 Message::Notice(n)
-                    if matches!(n.kind, NoticeKind::Idle | NoticeKind::Restart | NoticeKind::Finished(_) | NoticeKind::Job { .. }) =>
+                    if matches!(n.kind, NoticeKind::Idle { .. } | NoticeKind::Restart | NoticeKind::Finished(_) | NoticeKind::Job { .. }) =>
                 {
                     return None;
                 }
@@ -165,7 +165,7 @@ pub fn recall_recent_limit(host: &mut dyn RewindHost, session: &str) -> bool {
         let last = t
             .messages
             .iter()
-            .rfind(|m| !matches!(m, Message::Notice(n) if matches!(n.kind, NoticeKind::Idle)))?;
+            .rfind(|m| !matches!(m, Message::Notice(n) if n.is_idle()))?;
         let Message::Assistant(a) = last else { return None };
         let failure = a.failure()?;
         let completed = a.completed.get()?;

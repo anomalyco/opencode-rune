@@ -64,7 +64,8 @@ pub fn quit_saved(id: &str) {
 
 impl App {
     fn persists_window(&self) -> bool {
-        !rune::Tracked::untracked(&self.window).id.is_empty() && self.persists()
+        let w = rune::Tracked::untracked(&self.window);
+        !w.id.is_empty() && self.persists() && w.standalone.is_none()
     }
 
     fn run_placement_save(&self, event: PlacementSaveEvent, tx: Option<&mut rune::Tx>) {

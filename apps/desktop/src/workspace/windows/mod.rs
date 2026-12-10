@@ -29,7 +29,7 @@ pub mod taskbar;
 pub mod tear;
 pub(crate) mod tear_stories;
 
-pub use open::{new_window, open_settings_window};
+pub use open::{new_window, open_settings_window, open_standalone};
 pub use persistence::quit_saved;
 pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_settings, sync_zoom};
 
@@ -84,6 +84,8 @@ pub struct Window {
     pub scale: f32,
     /// It holds the keyboard (`on_focus`): only then does it report what's seen as viewed.
     pub focused: bool,
+    /// The widget it shows alone, as a standalone widget's window (`session::standalone`).
+    pub standalone: Option<crate::session::standalone::Standalone>,
 }
 
 impl Window {
@@ -335,6 +337,11 @@ pub fn life(id: &str, event: life::LifeEvent) -> life::LifeEffect {
 /// quit follows).
 fn saved_ids() -> Vec<String> {
     OPEN.with(|o| o.borrow().iter().filter(|w| w.life.listed()).map(|w| w.id.clone()).collect())
+}
+
+/// The other open windows' apps, to tell them of something this one changed.
+pub fn others(id: &str) -> Vec<AppHandle<App>> {
+    OPEN.with(|o| o.borrow().iter().filter(|w| w.id != id && w.life != life::Life::Kept).map(|w| w.app.clone()).collect())
 }
 
 /// Number of currently open main host windows (`App:HostWindowCount`).

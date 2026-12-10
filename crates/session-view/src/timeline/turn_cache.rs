@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use opencode_kit::model::{self, Message, NoticeKind, Part, Transcript};
+use opencode_kit::model::{self, Message, Part, Transcript};
 
 use super::lru::SessionLru;
 use super::span::SpanBuilder;
@@ -314,7 +314,7 @@ fn relocate_rows(rows: &mut [RowSpec], start: usize, from: usize, blocks: usize,
                     super::TurnRowKind::Group { group, .. }
                     | super::TurnRowKind::Events { group }
                     | super::TurnRowKind::Thought { group, .. } => shift_group(group),
-                    super::TurnRowKind::Subagent { loc } | super::TurnRowKind::Question { loc } | super::TurnRowKind::Secret { loc } => {
+                    super::TurnRowKind::Subagent { loc } | super::TurnRowKind::Question { loc } | super::TurnRowKind::Secret { loc } | super::TurnRowKind::Widget { loc } => {
                         loc.entry += by;
                     }
                     super::TurnRowKind::Calls { script_loc, group, .. } => {
@@ -378,7 +378,7 @@ fn project_chunk(
                 aborted = a.failure().is_some_and(|f| interrupted(&f.kind));
                 changed_set.extend(a.changed().iter().cloned());
             }
-            Message::Notice(n) if n.kind == NoticeKind::Idle => has_idle = true,
+            Message::Notice(n) if n.is_idle() => has_idle = true,
             _ => {}
         }
     }
@@ -472,7 +472,7 @@ fn block_is_settled_prefix(
             entry_is_completed(steps, at.entry as usize)
                 && !matches!(status, model::ToolStatus::Pending | model::ToolStatus::Running)
         }
-        Block::Text { .. } => false,
+        Block::Widget { .. } | Block::Text { .. } => false,
     }
 }
 
@@ -534,6 +534,7 @@ pub fn turn_rows(
                 Block::Subagent { at, .. } => TurnRowKind::Subagent { loc: *at },
                 Block::Question { at, .. } => TurnRowKind::Question { loc: *at },
                 Block::Secret { at, .. } => TurnRowKind::Secret { loc: *at },
+                Block::Widget { at, .. } => TurnRowKind::Widget { loc: *at },
                 Block::Thought { at, live: thinking, .. } => TurnRowKind::Thought { thinking: *thinking, group: take_locs(at) },
                 Block::Calls { kind: k, at, .. } => TurnRowKind::Calls { kind: *k, after_changes, script_loc, group: take_locs(at) },
                 Block::Text { .. } => TurnRowKind::Fallback { fold: None },
@@ -568,7 +569,7 @@ pub fn turn_rows(
             Block::Text { key, live, .. } => {
                 out.push(RowSpec { content, key, streaming: live });
             }
-            Block::Events { key, .. } | Block::Subagent { key, .. } | Block::Thought { key, .. } | Block::Calls { key, .. } => {
+            Block::Events { key, .. } | Block::Subagent { key, .. } | Block::Thought { key, .. } | Block::Calls { key, .. } | Block::Widget { key, .. } => {
                 out.push(RowSpec { key, content, streaming: false });
             }
             Block::Question { id, .. } => out.push(RowSpec { key: format!("q-{id}"), content, streaming: false }),

@@ -152,6 +152,8 @@ pub struct MdStore {
     fetcher: RefCell<Fetcher>,
     cache: RefCell<Option<Arc<ImageCache>>>,
     slots: RefCell<HashMap<Source, Slot>>,
+    /// Pictures from `data:` URIs (a widget's images), decoded once, by a hash of the URI.
+    inline: RefCell<HashMap<u64, Image>>,
     /// What the readers fetched, already decoding (or a failure), waiting for the view.
     fetched: Arc<Mutex<Vec<FetchedEntry>>>,
     /// A fetch or decode finished since the host last polled: the view must run again.
@@ -168,6 +170,7 @@ impl Default for MdStore {
             fetcher: RefCell::default(),
             cache: RefCell::default(),
             slots: RefCell::default(),
+            inline: RefCell::default(),
             fetched: Arc::default(),
             landed: Arc::default(),
             version: Arc::default(),
@@ -303,6 +306,23 @@ impl MdStore {
         }
     }
 
+    /// The picture a `data:<mime>;base64,<bytes>` URI holds, decoded once and kept; `None` for
+    /// another URI, or until the host gives a waker.
+    pub fn data_image(&self, src: &str) -> Option<Image> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut h);
+        let key = h.finish();
+        if let Some(image) = self.inline.borrow().get(&key) {
+            return Some(image.clone());
+        }
+        let (head, body) = src.strip_prefix("data:")?.split_once(',')?;
+        let bytes = if head.ends_with(";base64") { opencode_kit::model::base64_decode(body.trim())? } else { body.as_bytes().to_vec() };
+        let image = self.cache()?.load(bytes);
+        self.inline.borrow_mut().insert(key, image.clone());
+        Some(image)
+    }
+
     /// Returns a retention token cloned into a rendered/memoized image element so active rest
     /// never drops encoded Copy/Save/Reveal/drag bytes while that row stays mounted.
     pub(crate) fn retain_pin(&self, directory: Option<&str>, src: &str) -> Option<Arc<()>> {
@@ -377,6 +397,8 @@ impl MdStore {
     /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_REST_BYTES_BUDGET`.
     pub fn rest(&self) {
         let _ = self.land_no_trim();
+        // A `data:` picture decodes again from its URI when next shown.
+        self.inline.borrow_mut().clear();
         let mut demoted = false;
         for slot in self.slots.borrow_mut().values_mut() {
             demoted |= slot.demote().is_some();

@@ -161,7 +161,7 @@ fn row_spec_heap_bytes(r: &RowSpec, seen_rc: &mut HashSet<usize>) -> usize {
                 | TurnRowKind::Thought { group, .. }
                 | TurnRowKind::Calls { group, .. } => rc_locs_bytes(group, seen_rc),
                 TurnRowKind::Fallback { fold } => fold.as_deref().map_or(0, str::len),
-                TurnRowKind::Subagent { .. } | TurnRowKind::Question { .. } | TurnRowKind::Secret { .. } => 0,
+                TurnRowKind::Subagent { .. } | TurnRowKind::Question { .. } | TurnRowKind::Secret { .. } | TurnRowKind::Widget { .. } => 0,
             };
             std::mem::size_of::<TurnRow>().saturating_add(kind)
         }

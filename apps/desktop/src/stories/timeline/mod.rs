@@ -20,4 +20,6 @@ pub(crate) mod thinking_toggle;
 pub(crate) mod tool_group;
 pub(crate) mod tool_open;
 pub(crate) mod turn_errors;
+pub(crate) mod widget_diagrams;
+pub(crate) mod widgets;
 pub(crate) mod working_relabel;
