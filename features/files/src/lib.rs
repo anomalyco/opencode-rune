@@ -561,8 +561,11 @@ impl SessionFiles {
     pub fn rebuild_tree(&mut self) {
         let selected: Vec<String> = self.tree.selected().map(str::to_owned).collect();
         self.tree = build_workspace_tree(&self.known_files, &self.known_dirs, &self.expanded_dirs);
-        for (idx, id) in selected.iter().filter(|id| self.tree.contains(id)).enumerate() {
-            if idx == 0 { self.tree.select(id); } else { self.tree.set_selected(id, true); }
+        let mut first = true;
+        for id in selected {
+            if self.tree.contains(&id) {
+                if first { self.tree.select(&id); first = false; } else { self.tree.set_selected(&id, true); }
+            }
         }
         self.tree_rev = self.tree_rev.wrapping_add(1);
     }
