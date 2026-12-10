@@ -16,6 +16,9 @@ use super::picker_trigger;
 pub(super) fn items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
     let editing_ready = s.queue_editing().is_some() && session_view::composer::ready(s);
     let selected = s.selection();
+    let badge = (!s.picker_model_presets())
+        .then(|| session_view::pickers::view::model_trigger_badge(s, &selected.model.key()))
+        .flatten();
     let key = super::super::header::scoped(scope, "composer-toolbar-items");
     let inputs = (
         (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
@@ -27,7 +30,7 @@ pub(super) fn items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
         (queues, editing_ready),
-        (selected.model, selected.agent, s.picker_show_agent()),
+        (selected.model, selected.agent, s.picker_show_agent(), badge),
     );
     vec![rune::region_with(key.clone(), inputs, || {
         row()

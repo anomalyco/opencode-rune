@@ -55,6 +55,15 @@ fn pending_requests_stamp(s: &App) -> u64 {
     h.finish()
 }
 
+/// Narrow untracked trigger badge tuple for the currently selected model so `composer-dock`,
+/// `session`, and `draft` stay live on budget badge changes without subscribing to coarse
+/// `Tracked<PluginHost>`.
+pub(super) fn selected_model_badge(s: &App) -> Option<(String, bool)> {
+    (!s.picker_model_presets())
+        .then(|| session_view::pickers::view::model_trigger_badge(s, &s.selection().model.key()))
+        .flatten()
+}
+
 /// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
 /// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
 /// session subtree without double-hashing `composer_surfaces_version`.
@@ -96,7 +105,7 @@ pub(super) fn composer_dock_hash(
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_chrome, is_child, crate::go_limit::dock_stamp(s), pending_requests_stamp(s)),
+        (session_chrome, is_child, (!is_child).then(|| selected_model_badge(s)), crate::go_limit::dock_stamp(s), pending_requests_stamp(s)),
         (rune::Tracked::id(&s.composer), rune::Tracked::version(&s.composer), composer_launch_token(s)),
     );
     let mut h = std::hash::DefaultHasher::new();
