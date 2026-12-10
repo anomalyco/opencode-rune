@@ -1,5 +1,6 @@
-//! One event stream for several windows of one app: each window has its own fetch and write
-//! threads, answering only it (`connect_workers`), while `/api/event` is read once per server
+//! One event stream for several windows of one app: each window has its own serial fetch and
+//! write queues (borrowing shared task-pool workers only when active, `connect_workers`), while
+//! `/api/event` is read once per server
 //! and every event, reconnect and stream error reaches whoever subscribed to its hub.
 
 use std::sync::mpsc::{Receiver, Sender, channel};

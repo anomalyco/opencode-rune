@@ -1,5 +1,5 @@
-//! The connection's threads: the fetch worker answering `Request`s, the writer running
-//! `Write`s and the event stream, each waking the window when something lands.
+//! The connection's workers: the serial fetch queue answering `Request`s, the serial write queue
+//! running `Write`s, and the event stream thread, each waking the window when something lands.
 
 use std::ops::ControlFlow;
 #[cfg(not(target_arch = "wasm32"))]

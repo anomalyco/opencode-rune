@@ -128,38 +128,31 @@ pub(super) fn stash_preserved_wire_tabs(
     }
 }
 
-/// True if any preserved wire-tab entry belongs to a closed session or closed browser tab.
+/// True if any preserved wire-tab entry references a closed (or now-private) browser tab.
 pub(super) fn has_stale_preserved_wire_tabs(
     st: &BrowserRpcState,
     browser: &crate::surfaces::browser::BrowserPane,
-    open_dirs: &BTreeMap<Key, String>,
-    open_tab_keys: &BTreeMap<Key, ()>,
 ) -> bool {
     st.preserved_wire_tabs.iter().any(|(key, tabs)| {
-        (!open_dirs.contains_key(key) && !open_tab_keys.contains_key(key))
-            || browser.session_tabs.get(&key.1).is_none_or(|sids| {
-                tabs.keys().any(|hid| {
-                    !sids.contains(hid)
-                        || browser
-                            .host
-                            .tab(*hid)
-                            .is_none_or(|t| matches!(t.context, browser_pane::ContextKind::Private))
-                })
+        browser.session_tabs.get(&key.1).is_none_or(|sids| {
+            tabs.keys().any(|hid| {
+                !sids.contains(hid)
+                    || browser
+                        .host
+                        .tab(*hid)
+                        .is_none_or(|t| matches!(t.context, browser_pane::ContextKind::Private))
             })
+        })
     })
 }
 
-/// Drops preserved wire-tab entries whose session tab or individual browser tabs were closed.
+/// Drops preserved wire-tab entries whose individual browser tabs were closed, while retaining
+/// background subagents and transiently unlisted servers whose browser tabs remain open.
 pub(super) fn prune_preserved_wire_tabs(
     st: &mut BrowserRpcState,
     browser: &crate::surfaces::browser::BrowserPane,
-    open_dirs: &BTreeMap<Key, String>,
-    open_tab_keys: &BTreeMap<Key, ()>,
 ) {
     st.preserved_wire_tabs.retain(|key, tabs| {
-        if !open_dirs.contains_key(key) && !open_tab_keys.contains_key(key) {
-            return false;
-        }
         let Some(sids) = browser.session_tabs.get(&key.1) else {
             return false;
         };
@@ -197,11 +190,11 @@ fn is_readonly_subagent(app: &App, server_key: &ServerKey, sid: &str, active_srv
     }
 }
 
+/// Matches `App::inbox_busy` so parked `Delivery::Queue` items and synthetic waiting notices do
+/// not pin idle offscreen `browser-rpc-attach` threads.
 #[inline]
 pub(super) fn inbox_has_work(inbox: &Inbox) -> bool {
-    inbox.steering().next().is_some()
-        || inbox.compaction.is_some()
-        || inbox.waiting_notices().next().is_some()
+    inbox.steering().next().is_some() || inbox.compaction.is_some()
 }
 
 fn session_has_activity(
@@ -245,10 +238,10 @@ fn push_server_busy_seeds(
 
 pub(super) fn subagent_busy_or_unsynced(
     app: &App,
-    st: &BrowserRpcState,
     key: &Key,
     active_srv: &ServerKey,
     active_synced: bool,
+    parked_sse_ready: bool,
 ) -> bool {
     let sid = key.1.as_str();
     let starting = Tracked::untracked(&app.queue.starts).has(sid);
@@ -265,7 +258,7 @@ pub(super) fn subagent_busy_or_unsynced(
             Tracked::untracked(&app.requests),
         );
     }
-    if !is_sse_ready(app, st, &key.0) {
+    if !parked_sse_ready {
         return true;
     }
     // Mirror active server 1:1 on parked servers; keep (`true`) when vault is unavailable or unsynced.
@@ -295,6 +288,7 @@ fn should_keep_subagent(
     key: &Key,
     active_srv: &ServerKey,
     active_synced: bool,
+    parked_sse_ready: bool,
 ) -> bool {
     if matches!(
         Tracked::untracked(&app.route),
@@ -302,7 +296,7 @@ fn should_keep_subagent(
     ) {
         return true;
     }
-    if subagent_busy_or_unsynced(app, st, key, active_srv, active_synced) {
+    if subagent_busy_or_unsynced(app, key, active_srv, active_synced, parked_sse_ready) {
         return true;
     }
     if has_active_engine_browser_tab(app, &key.1) {
@@ -371,10 +365,20 @@ pub(super) fn keep_subagents(app: &App, open_dirs: &mut BTreeMap<Key, String>) {
     let active_synced = Tracked::untracked(&app.stops).active_sync.synced();
     let starts = Tracked::untracked(&app.queue.starts);
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    let mut sse_cache: HashMap<ServerKey, bool> = HashMap::new();
+    let mut parked_sse_ready = |srv: &ServerKey| -> bool {
+        if srv == active_srv {
+            return true;
+        }
+        *sse_cache.entry(srv.clone()).or_insert_with(|| is_sse_ready(app, st, srv))
+    };
     let mut candidates: BTreeSet<Key> = st
         .routed_sessions
         .iter()
-        .filter(|k| !open_dirs.contains_key(*k) && should_keep_subagent(app, st, k, active_srv, active_synced))
+        .filter(|k| {
+            !open_dirs.contains_key(*k)
+                && should_keep_subagent(app, st, k, active_srv, active_synced, parked_sse_ready(&k.0))
+        })
         .cloned()
         .collect();
     // If `app.route` is a pruned subagent whose `SessionInfo.directory` is empty, add it so it
@@ -414,7 +418,7 @@ pub(super) fn keep_subagents(app: &App, open_dirs: &mut BTreeMap<Key, String>) {
     }
     let parked_srvs: BTreeSet<ServerKey> = open_dirs
         .keys()
-        .filter(|(srv, _)| srv != active_srv && is_sse_ready(app, st, srv))
+        .filter(|(srv, _)| srv != active_srv && parked_sse_ready(srv))
         .map(|(srv, _)| srv.clone())
         .collect();
     for srv in &parked_srvs {

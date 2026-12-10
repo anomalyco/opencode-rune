@@ -261,13 +261,12 @@ mod native {
 
     fn spawn_worker(shared: &SharedQueue, id: u64) {
         let worker_shared = Arc::clone(shared);
-        let slot = id % (MAX_WORKERS as u64);
         if let Err(e) = std::thread::Builder::new()
-            .name(format!("plugin-worker-{slot}"))
+            .name(format!("plugin-worker-{id}"))
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || work(&worker_shared))
         {
-            eprintln!("plugin worker {slot} didn't start: {e}");
+            eprintln!("plugin worker {id} didn't start: {e}");
             let (lock, cvar) = &**shared;
             let (notify, stranded) = {
                 let mut inner = lock.lock().unwrap_or_else(PoisonError::into_inner);

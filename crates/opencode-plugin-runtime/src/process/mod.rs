@@ -233,12 +233,30 @@ pub fn launch(spec: Spec, sink: impl Fn(Event) + Send + Sync + 'static) -> Contr
         *n += 1;
     }
     let job = Job { spec, ctl: ctl.clone(), sink: sink.clone(), detached_guard };
-    if !supervisor().lock().ok().is_some_and(|tx| tx.send(job).is_ok()) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let sent = supervisor().send(job).is_ok();
+    #[cfg(target_arch = "wasm32")]
+    let sent = supervisor().lock().ok().is_some_and(|tx| tx.send(job).is_ok());
+    if !sent {
+        ctl.step(LifeEvent::Exited);
         sink(Event::Exit { code: None, error: "the process supervisor isn't running".into() });
     }
     Control(ctl)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn supervisor() -> &'static rune::task::Queue<Job> {
+    static QUEUE: OnceLock<rune::task::Queue<Job>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        rune::task::queue("plugin-processes", |job: Job| {
+            start(job);
+            ControlFlow::Continue(())
+        })
+    })
+}
+
+/// On `wasm32`, `rune::task::Queue` wraps `!Sync` `mpsc::Sender`, so guard the static in a `Mutex`.
+#[cfg(target_arch = "wasm32")]
 fn supervisor() -> &'static Mutex<rune::task::Queue<Job>> {
     static QUEUE: OnceLock<Mutex<rune::task::Queue<Job>>> = OnceLock::new();
     QUEUE.get_or_init(|| {
@@ -275,7 +293,7 @@ pub fn set_resolver(resolver: impl Fn(&str) -> Option<Resolved> + Send + Sync + 
 /// Initializes the lazy process-spawn queue (borrows a shared task-pool worker only while
 /// starting a child process, keeping zero idle supervisor threads at rest).
 pub fn warm() {
-    supervisor();
+    let _ = supervisor();
 }
 
 /// On the supervisor queue: starts `job`'s process and the threads that read and wait for it.

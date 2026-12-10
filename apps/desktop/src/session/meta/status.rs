@@ -328,7 +328,7 @@ impl App {
     /// or holds a live permission request waiting on approval (`sessionBusy`).
     pub fn family_busy(&self, root: &str) -> bool {
         self.has_live_family(root)
-            || self.inboxes.iter().any(|(id, inbox)| (inbox.steering().next().is_some() || inbox.compaction.is_some()) && self.root_of(id) == root)
+            || self.inboxes.iter().any(|(id, inbox)| (!inbox.items.is_empty() || inbox.compaction.is_some()) && self.root_of(id) == root)
             || self.pending.iter().any(|p| matches!(p, Pending::Permission { .. }) && self.root_of(p.session()) == root)
     }
 

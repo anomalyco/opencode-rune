@@ -327,6 +327,17 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
         _ => return,
     };
     let key = (server_key.clone(), session_id.to_owned());
+    if ty == "session.deleted" {
+        let has_cold = {
+            let st = app.kernel.slots.untracked(&BROWSER_RPC);
+            st.preserved_wire_tabs.contains_key(&key) || st.routed_sessions.contains(&key)
+        };
+        if has_cold {
+            let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+            st.routed_sessions.remove(&key);
+            st.preserved_wire_tabs.remove(&key);
+        }
+    }
     if !app.kernel.slots.untracked(&BROWSER_RPC).sessions.contains_key(&key) {
         return;
     }

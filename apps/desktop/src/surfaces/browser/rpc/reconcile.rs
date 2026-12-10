@@ -271,7 +271,7 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
                 .iter()
                 .any(|k| !open_dirs.contains_key(k) && !open_tab_keys.contains_key(k));
         let stale_preserved = !st.preserved_wire_tabs.is_empty()
-            && comes_back::has_stale_preserved_wire_tabs(st, browser, &open_dirs, &open_tab_keys);
+            && comes_back::has_stale_preserved_wire_tabs(st, browser);
         let mut sessions_changed = false;
         if !screen_changed && !routed_changed && !stale_preserved {
             let mut wanted_count = 0usize;
@@ -324,7 +324,7 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
         st.routed_sessions.extend(routed_now.into_iter().chain(unopened));
         st.routed_sessions
             .retain(|k| open_dirs.contains_key(k) || open_tab_keys.contains_key(k));
-        comes_back::prune_preserved_wire_tabs(st, browser, &open_dirs, &open_tab_keys);
+        comes_back::prune_preserved_wire_tabs(st, browser);
         let wanted: BTreeMap<Key, (String, Server)> = open_dirs
             .into_iter()
             .filter(|(k, _)| st.routed_sessions.contains(k))
@@ -341,12 +341,12 @@ pub(super) fn reconcile_sessions(app: &mut App, now: Instant) -> bool {
             if !keep
                 && let Some(mut old) = st.remove_session(&key)
             {
-                if let Some((_, next_srv)) = wanted.get(&key) {
-                    comes_back::stash_preserved_wire_tabs(st, browser, key.clone(), &old);
-                    if !same_handle(&old.server, next_srv) {
-                        st.probe_gen = st.probe_gen.saturating_add(1);
-                        st.server_verdicts.remove(&key.0);
-                    }
+                comes_back::stash_preserved_wire_tabs(st, browser, key.clone(), &old);
+                if let Some((_, next_srv)) = wanted.get(&key)
+                    && !same_handle(&old.server, next_srv)
+                {
+                    st.probe_gen = st.probe_gen.saturating_add(1);
+                    st.server_verdicts.remove(&key.0);
                 }
                 let _ = old.attach.step(AttachEvent::Dispose, now);
                 disposed.push(old);

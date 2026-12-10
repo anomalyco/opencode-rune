@@ -27,13 +27,14 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use opencode_kit::browser_rpc::AttachState;
 use opencode_kit::servers::ServerKey;
 use rune::Tracked;
 use rune::time::Instant;
 
 use super::comes_back::{
     GrantOnDispose, MAX_ANCESTOR_DEPTH, dispose_keys, has_active_engine_browser_tab,
-    has_attachment_pin, inbox_has_work, subagent_busy_or_unsynced,
+    has_attachment_pin, inbox_has_work, is_sse_ready, subagent_busy_or_unsynced,
 };
 use super::reconcile::session_root_on;
 use super::session::SessionAttachment;
@@ -52,6 +53,11 @@ const IDLE_PRUNE_AFTER: Duration = Duration::from_secs(30);
 /// (minus already-attached offscreen busy text-only attachments, evicted oldest-first via
 /// [`GrantOnDispose::PreserveServerHeld`]).
 const MAX_OFFSCREEN_TEXT_ATTACHMENTS: usize = 2;
+
+/// Minimum grace window protecting the single most-recently-left offscreen tab from immediate
+/// cap-0 eviction when 2+ offscreen sessions are busy, preventing socket churn on quick A<->B
+/// tab switches.
+const RECENT_LEAVE_GRACE: Duration = Duration::from_secs(10);
 
 /// Explicit per-attachment idle residency state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,9 +110,9 @@ pub(super) enum IdleSweepState {
     #[default]
     Idle,
     /// Next periodic sweep at `next_at`; `wake_at` is `Some(at)` when at least one offscreen
-    /// text-only attachment is either waiting to cross `IDLE_PRUNE_AFTER` or temporarily blocked
-    /// by a non-local guard (e.g. sibling-window visibility), and `None` when nothing offscreen
-    /// text-only is attached (zero idle wakes).
+    /// text-only attachment is either waiting to cross `IDLE_PRUNE_AFTER` or temporarily held
+    /// active by transient work (e.g. parked/busy session activity), and `None` when nothing
+    /// offscreen text-only is attached (zero idle wakes).
     Armed { next_at: Instant, wake_at: Option<Instant> },
 }
 
@@ -190,6 +196,8 @@ struct SweepContext<'a> {
     active_synced: bool,
     /// Session (and its root) visible in THIS window (`app.route`) only.
     self_visible: HashSet<Key>,
+    /// Per-sweep cached SSE readiness for parked servers represented in `st.sessions`.
+    parked_sse_ready: HashMap<ServerKey, bool>,
     /// Ancestors of running/busy descendants on parked servers (active server uses `subtree_busy`).
     parked_busy_ancestors: HashMap<ServerKey, HashSet<String>>,
     /// Remote `ServerKey` strings that currently own at least one active-engine remote browser tab.
@@ -205,6 +213,15 @@ impl<'a> SweepContext<'a> {
             let root = session_root_on(app, server, id);
             self_visible.insert((server.clone(), id.clone()));
             self_visible.insert((server.clone(), root));
+        }
+
+        let mut parked_sse_ready: HashMap<ServerKey, bool> = HashMap::new();
+        for (srv, _) in st.sessions.keys() {
+            if srv != active_srv {
+                parked_sse_ready
+                    .entry(srv.clone())
+                    .or_insert_with(|| is_sse_ready(app, st, srv));
+            }
         }
 
         let parked_busy_ancestors = collect_parked_busy_ancestors(app, st, active_srv);
@@ -223,6 +240,7 @@ impl<'a> SweepContext<'a> {
             active_srv,
             active_synced,
             self_visible,
+            parked_sse_ready,
             parked_busy_ancestors,
             remote_servers_with_tabs,
         }
@@ -233,7 +251,8 @@ impl<'a> SweepContext<'a> {
         if self.self_visible.contains(key) {
             return false;
         }
-        if subagent_busy_or_unsynced(app, st, key, self.active_srv, self.active_synced) {
+        let sse_ready = srv == self.active_srv || self.parked_sse_ready.get(srv).copied().unwrap_or(false);
+        if subagent_busy_or_unsynced(app, key, self.active_srv, self.active_synced, sse_ready) {
             return false;
         }
         if srv == self.active_srv {
@@ -389,7 +408,12 @@ fn observe_sessions(app: &App, st: &BrowserRpcState, now: Instant, allow_prune: 
                 if let Some(d) = due {
                     push_kept(res, d);
                 } else if !ctx.self_visible.contains(key) && !has_active_engine_browser_tab(app, &key.1) {
-                    if !has_attachment_pin(app, att)
+                    let holds_live_attach = matches!(
+                        att.attach.state,
+                        AttachState::Connecting { .. } | AttachState::Attached { .. }
+                    );
+                    if holds_live_attach
+                        && !has_attachment_pin(app, att)
                         && !(ctx.remote_servers_with_tabs.contains(key.0.as_str())
                             && st.tunnels.owns_session(&key.0, &key.1, att.attach.connection_id()))
                     {
@@ -405,15 +429,24 @@ fn observe_sessions(app: &App, st: &BrowserRpcState, now: Instant, allow_prune: 
         att.idle.set(res);
     }
 
-    let warm_idle_cap = MAX_OFFSCREEN_TEXT_ATTACHMENTS.saturating_sub(offscreen_busy_text);
-    if eligible_kept.len() > warm_idle_cap {
+    let base_cap = MAX_OFFSCREEN_TEXT_ATTACHMENTS.saturating_sub(offscreen_busy_text);
+    if eligible_kept.len() > base_cap {
         eligible_kept.sort_by(|a, b| {
             a.idle_since
                 .cmp(&b.idle_since)
                 .then_with(|| a.last_activity.cmp(&b.last_activity))
                 .then_with(|| a.key.cmp(&b.key))
         });
-        let excess = eligible_kept.len() - warm_idle_cap;
+        let effective_cap = if base_cap == 0
+            && let Some(newest) = eligible_kept.last_mut()
+            && now.saturating_duration_since(newest.idle_since) < RECENT_LEAVE_GRACE
+        {
+            newest.due = newest.due.min(newest.idle_since + RECENT_LEAVE_GRACE);
+            1
+        } else {
+            base_cap
+        };
+        let excess = eligible_kept.len().saturating_sub(effective_cap);
         for entry in eligible_kept.drain(..excess) {
             drop_keys.push(entry.key);
         }

@@ -5,11 +5,11 @@ pub use opencode_feature_inbox::send_failed::*;
 pub(crate) mod stories;
 
 use std::collections::HashMap;
-use rune::task::Queue;
 
 use opencode_kit::client::{PathAttachment, Prompt, Server, Write};
 use opencode_kit::model::{Attachment, Inbox, Message, ModelRef, PromptComment, Transcript};
 use opencode_kit::wire_error::WireError;
+use rune::task::Queue;
 use rune::{TextEdit, Tx};
 use session_view::composer::history::Entry;
 
