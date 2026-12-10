@@ -97,6 +97,10 @@ impl Copies {
         !self.pending.is_empty()
     }
 
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
     pub(crate) fn pending_iter(&self) -> impl Iterator<Item = (&str, &ServerKey)> {
         self.pending.iter().map(|(id, (srv, _))| (id.as_str(), srv))
     }

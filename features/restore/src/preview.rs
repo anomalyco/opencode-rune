@@ -402,7 +402,7 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         PreviewDebounceEffect::Run { flush_departed_live } => (false, flush_departed_live),
         PreviewDebounceEffect::DeferIncoming { flush_departed_live } => (true, flush_departed_live),
     };
-    if (!defer_incoming || flush_departed_live || !host.restore().copies.deferred.is_empty())
+    if (!defer_incoming || flush_departed_live || host.restore().copies.has_deferred())
         && let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref())
     {
         // Flush any pre-encoded `v7` copy directly (survives tab-close eviction & server swap).
