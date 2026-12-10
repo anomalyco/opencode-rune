@@ -147,7 +147,7 @@ impl Feature<App> for DictationFeature {
                 |s| s.kernel.slots.get(&DICTATION).error().is_some(),
                 |s, _, tx| {
                     if dismiss_error(s) {
-                        tx.instant();
+                        tx.follow_edge();
                     }
                 },
             )

@@ -121,7 +121,7 @@ impl FallbackText {
             }
         }
         edit.mark_edited();
-        tx.instant();
+        tx.animated();
         s.composer_on_change(tx);
     }
 }
@@ -205,7 +205,7 @@ pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, tx: &mut Tx
         tx.read_clipboard_format(raw_fmt, move |s: &mut S, data, tx| {
             if let Some(bytes) = data.filter(|b| valid_image_bytes(mime, b)) {
                 if attach_pasted_image(s, mime, ext, bytes) {
-                    tx.instant();
+                    tx.animated();
                     tx.follow_edge();
                 }
             } else if let Some(fb) = fallback {
@@ -485,7 +485,6 @@ pub fn remove_button<S: 'static>(
         .outline(1.0, 0.0, p.icon_contrast)
         .group_opacity(if crate::style::hover_none() { 1.0 } else { 0.0 }, 1.0)
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
             tx.follow_edge();
             on(s);
         })

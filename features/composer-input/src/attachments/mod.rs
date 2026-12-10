@@ -483,6 +483,7 @@ pub fn poll_uploads(host: &mut dyn AttachmentsHost, tx: &mut Tx) -> bool {
         upload_effects(host, effects, None, tx);
     }
     if changed {
+        tx.animated();
         tx.follow_edge();
     }
     changed
@@ -555,7 +556,7 @@ pub fn pick_attachment_options(host: &dyn AttachmentsHost) -> rune::FileDialogOp
 pub fn handle_picked_attachment(host: &mut dyn AttachmentsHost, result: Result<Option<PathBuf>, String>, tx: &mut Tx) {
     match result {
         Ok(Some(path)) => {
-            tx.instant();
+            tx.animated();
             tx.follow_edge();
             attach_path(host, &path);
             if host.auto_focus_composer(tx) {
