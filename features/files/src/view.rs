@@ -171,7 +171,7 @@ pub fn tree_status_view<H: FilesHost + 'static>(p: &Pal, session_id: &str, load:
     if load.is_failed() {
         let sid = session_id.to_owned();
         let retry = opencode_ui::widgets::button(opencode_i18n::t!("common.retry"), rune_kit::ButtonVariant::Neutral)
-            .size(rune_kit::ButtonSize::Small)
+            .control_size(rune_kit::ControlSize::Regular)
             .on_press(move |s: &mut H, tx: &mut Tx| {
                 tx.instant();
                 ops::retry_workspace_files(s, &sid);
