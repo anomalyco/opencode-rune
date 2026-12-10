@@ -1,8 +1,17 @@
 //! Per-row shaped `rune::GridRow` cache and vector-art / span builder for terminal screens.
+//!
+//! Uses a 4-tier O(1) viewport-bounded row cache (`TabGridCache`) per tab:
+//! - Tier 0: identical `(snap_gen, snap_ptr, RowStyleSig, slot_rows)` — zero row hashing or rebuilds
+//!   (hits on cursor blink, hover, bell, and unrelated full-tree commits).
+//! - Tier 1: in-place `slots[idx]` `(row.id, row.content_hash)` match — 2 integer compares.
+//! - Tier 2: scroll-shifted `slots[idx + delta]` match — 2 integer compares on streaming scroll
+//!   (`cargo build`, `cat big.log`), keeping `Rc<GridRow>` pointer identity for Rune `DrawnRow` replay.
+//! - Tier 3: reusable fallback `HashMap` populated lazily only on arbitrary viewport jumps.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_ui::palette::Pal;
@@ -13,10 +22,38 @@ use terminal::{CellFlags, RenderedCell, TerminalRow, TerminalSnapshot, Underline
 use crate::draw::{draw_cell_art, draw_special_underline};
 use crate::{TerminalPane, panel_key};
 
-/// Rows key: the terminal row's id and content hash, the font and cell, and the theme.
-type RowKey = (u128, u64, (u8, u32, u32, u32, u32), bool);
+/// Style and palette signature governing shaped `GridRow` validity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowStyleSig {
+    style_key: (u8, u32, u32, u32, u32),
+    dark: bool,
+    selection_rgba: [u32; 4],
+}
+
+impl RowStyleSig {
+    #[inline]
+    fn new(style_key: (u8, u32, u32, u32, u32), p: &Pal) -> Self {
+        Self {
+            style_key,
+            dark: p.dark,
+            selection_rgba: [
+                p.selection.r.to_bits(),
+                p.selection.g.to_bits(),
+                p.selection.b.to_bits(),
+                p.selection.a.to_bits(),
+            ],
+        }
+    }
+}
 
 struct CachedGridRow {
+    row: Rc<GridRow>,
+    est_bytes: usize,
+}
+
+struct SlotRow {
+    id: u128,
+    hash: u64,
     row: Rc<GridRow>,
     est_bytes: usize,
 }
@@ -33,7 +70,17 @@ struct TabGridCache {
     /// Pre-built `"terminal:{tab_id}"` panel key for zero-allocation visibility checks.
     panel_key: String,
     vis: TabVis,
-    rows: HashMap<RowKey, CachedGridRow>,
+    style_sig: Option<RowStyleSig>,
+    last_gen: u64,
+    last_snap_ptr: usize,
+    /// Viewport-indexed rows from the previous build (`len <= slot_rows`).
+    slots: Vec<SlotRow>,
+    /// Double-buffered next-frame row vec (cleared immediately after swap so evicted `Rc`s drop).
+    scratch: Vec<SlotRow>,
+    /// Lazily populated fallback index when a row misses both in-place and scroll-delta probes.
+    lookup: HashMap<(u128, u64), usize>,
+    /// Shared blank `GridRow` reused across all trailing pad rows (`idx >= screen_rows.len()`).
+    empty_row: Option<CachedGridRow>,
 }
 
 thread_local! {
@@ -47,6 +94,13 @@ fn shrink_outer(cache: &mut HashMap<String, TabGridCache>) {
         cache.shrink_to(0);
     } else if cache.capacity() > cache.len().saturating_mul(2).max(4) {
         cache.shrink_to(cache.len().max(4));
+    }
+}
+
+fn shrink_vec_hysteresis<T>(v: &mut Vec<T>, target: usize) {
+    let cap_floor = target.saturating_mul(2).max(32);
+    if v.capacity() > cap_floor {
+        v.shrink_to(target.max(32));
     }
 }
 
@@ -228,24 +282,40 @@ pub(crate) fn estimated_bytes() -> usize {
             total = total
                 .saturating_add(tab_id.capacity())
                 .saturating_add(entry.panel_key.capacity())
+                .saturating_add(entry.slots.capacity().saturating_mul(std::mem::size_of::<SlotRow>()))
+                .saturating_add(entry.scratch.capacity().saturating_mul(std::mem::size_of::<SlotRow>()))
                 .saturating_add(
                     entry
-                        .rows
+                        .lookup
                         .capacity()
-                        .saturating_mul(std::mem::size_of::<(RowKey, CachedGridRow)>() + 8),
+                        .saturating_mul(std::mem::size_of::<((u128, u64), usize)>() + 8),
                 );
-            for cached in entry.rows.values() {
-                total = total.saturating_add(cached.est_bytes);
+            let empty_ptr = entry.empty_row.as_ref().map(|e| {
+                total = total.saturating_add(e.est_bytes);
+                Rc::as_ptr(&e.row)
+            });
+            for slot in &entry.slots {
+                if empty_ptr.is_some_and(|p| std::ptr::eq(p, Rc::as_ptr(&slot.row))) {
+                    continue;
+                }
+                total = total.saturating_add(slot.est_bytes);
             }
         }
         total
     })
 }
 
+#[inline]
+fn find_scroll_delta(prev: &[SlotRow], idx: usize, id: u128, hash: u64) -> Option<isize> {
+    let found = prev.iter().position(|s| s.id == id && s.hash == hash)?;
+    Some(found as isize - idx as isize)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_rows(
     tab_id: &str,
-    snap: &TerminalSnapshot,
+    snap_gen: u64,
+    snap: &Arc<TerminalSnapshot>,
     p: &Pal,
     style: TextStyle,
     style_key: (u8, u32, u32, u32, u32),
@@ -256,44 +326,123 @@ pub(super) fn build_rows(
     shown: bool,
 ) -> Vec<Rc<GridRow>> {
     let now = Instant::now();
+    let style_sig = RowStyleSig::new(style_key, p);
+    let snap_ptr = Arc::as_ptr(snap) as usize;
     GRID_ROWS.with_borrow_mut(|cache| {
-        let tab_cache = cache.entry(tab_id.to_owned()).or_insert_with(|| TabGridCache {
-            panel_key: panel_key(tab_id),
-            vis: if shown { TabVis::Shown { at: now, narrow: false } } else { TabVis::Hidden { since: now } },
-            rows: HashMap::new(),
-        });
+        let tab_cache = if let Some(existing) = cache.get_mut(tab_id) {
+            existing
+        } else {
+            cache.entry(tab_id.to_owned()).or_insert_with(|| TabGridCache {
+                panel_key: panel_key(tab_id),
+                vis: if shown {
+                    TabVis::Shown { at: now, narrow: false }
+                } else {
+                    TabVis::Hidden { since: now }
+                },
+                style_sig: None,
+                last_gen: u64::MAX,
+                last_snap_ptr: 0,
+                slots: Vec::with_capacity(slot_rows),
+                scratch: Vec::with_capacity(slot_rows),
+                lookup: HashMap::new(),
+                empty_row: None,
+            })
+        };
         if shown {
             tab_cache.vis = TabVis::Shown { at: now, narrow: false };
         } else if matches!(tab_cache.vis, TabVis::Shown { .. }) {
             tab_cache.vis = TabVis::Hidden { since: now };
         }
-        let mut kept: HashMap<RowKey, CachedGridRow> = HashMap::with_capacity(slot_rows);
-        let key_of = |id: u128, hash: u64| (id, hash, style_key, p.dark);
-        let rows: Vec<Rc<GridRow>> = (0..slot_rows)
-            .map(|idx| {
-                let key = snap.screen_rows.get(idx).map_or(key_of(0, 0), |r| key_of(r.id, r.content_hash));
-                let cached = tab_cache
-                    .rows
-                    .remove(&key)
-                    .or_else(|| {
-                        kept.get(&key).map(|c| CachedGridRow {
-                            row: c.row.clone(),
-                            est_bytes: c.est_bytes,
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        let (row, est_bytes) = snap.screen_rows.get(idx).map_or_else(
-                            || (GridRow::new(String::new(), Vec::new(), style), std::mem::size_of::<GridRow>()),
-                            |r| grid_row(r, p, cell_w, cell_h, scale, style),
-                        );
-                        CachedGridRow { row: Rc::new(row), est_bytes }
-                    });
-                let row = cached.row.clone();
-                kept.insert(key, cached);
-                row
-            })
-            .collect();
-        tab_cache.rows = kept;
+
+        // Tier 0: identical snapshot pointer + generation + style + row count (0 hashes, 0 rebuilds).
+        if tab_cache.style_sig == Some(style_sig)
+            && tab_cache.last_gen == snap_gen
+            && tab_cache.last_snap_ptr == snap_ptr
+            && tab_cache.slots.len() == slot_rows
+        {
+            return tab_cache.slots.iter().map(|s| Rc::clone(&s.row)).collect();
+        }
+
+        if tab_cache.style_sig != Some(style_sig) {
+            tab_cache.slots.clear();
+            tab_cache.empty_row = None;
+            tab_cache.lookup.clear();
+            tab_cache.style_sig = Some(style_sig);
+        }
+
+        let TabGridCache { slots, scratch, lookup, empty_row, .. } = tab_cache;
+        scratch.clear();
+        scratch.reserve(slot_rows.saturating_sub(scratch.capacity()));
+        lookup.clear();
+        let mut lookup_built = false;
+        let mut scroll_delta: Option<isize> = None;
+        let mut rows = Vec::with_capacity(slot_rows);
+
+        for idx in 0..slot_rows {
+            let Some(row_data) = snap.screen_rows.get(idx) else {
+                let blank = empty_row.get_or_insert_with(|| CachedGridRow {
+                    row: Rc::new(GridRow::new(String::new(), Vec::new(), style)),
+                    est_bytes: std::mem::size_of::<GridRow>(),
+                });
+                let rc = Rc::clone(&blank.row);
+                scratch.push(SlotRow { id: 0, hash: 0, row: Rc::clone(&rc), est_bytes: blank.est_bytes });
+                rows.push(rc);
+                continue;
+            };
+
+            let (id, hash) = (row_data.id, row_data.content_hash);
+            // Tier 1: O(1) in-place slot hit (typing, spinner, partial TUI updates).
+            let hit_idx = if slots.get(idx).is_some_and(|s| s.id == id && s.hash == hash) {
+                Some(idx)
+            } else {
+                // Tier 2: O(1) scroll-delta hit (`cargo build`, `cat big.log` scrolling).
+                if scroll_delta.is_none() && !slots.is_empty() {
+                    scroll_delta = find_scroll_delta(slots, idx, id, hash);
+                }
+                let shifted = scroll_delta
+                    .and_then(|d| idx.checked_add_signed(d))
+                    .filter(|&j| slots.get(j).is_some_and(|s| s.id == id && s.hash == hash));
+                if shifted.is_some() {
+                    shifted
+                } else if !slots.is_empty() {
+                    // Tier 3: lazy fallback lookup for arbitrary non-uniform reorders.
+                    if !lookup_built {
+                        lookup.reserve(slots.len().saturating_sub(lookup.capacity()));
+                        for (j, s) in slots.iter().enumerate() {
+                            if s.id != 0 {
+                                lookup.entry((s.id, s.hash)).or_insert(j);
+                            }
+                        }
+                        lookup_built = true;
+                    }
+                    lookup.get(&(id, hash)).copied()
+                } else {
+                    None
+                }
+            };
+
+            let (rc, est_bytes) = if let Some(j) = hit_idx {
+                let prev = &slots[j];
+                (Rc::clone(&prev.row), prev.est_bytes)
+            } else {
+                let (built, bytes) = grid_row(row_data, p, cell_w, cell_h, scale, style);
+                (Rc::new(built), bytes)
+            };
+
+            scratch.push(SlotRow { id, hash, row: Rc::clone(&rc), est_bytes });
+            rows.push(rc);
+        }
+
+        std::mem::swap(slots, scratch);
+        scratch.clear();
+        lookup.clear();
+        shrink_vec_hysteresis(slots, slot_rows);
+        shrink_vec_hysteresis(scratch, slot_rows);
+        if lookup.capacity() > slot_rows.saturating_mul(2).max(16) {
+            lookup.shrink_to(0);
+        }
+        tab_cache.last_gen = snap_gen;
+        tab_cache.last_snap_ptr = snap_ptr;
         rows
     })
 }

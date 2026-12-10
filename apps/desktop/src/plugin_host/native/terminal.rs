@@ -282,10 +282,15 @@ pub fn version(app: &App, session: &str) -> u64 {
     h.finish()
 }
 
-/// The version of what `Dep::TerminalScreen(session)` reads, the surfaces and labels: each
-/// screen (a new snapshot each time the shell draws), its status, scroll and selection drag, the
-/// cursor's blink, the bell's flash, the find bar, the link under the pointer, the quote last
-/// taken (its mark), where the keyboard is, and a rename.
+/// Narrow structural version of what `Dep::TerminalScreen(session)` mounts OUTSIDE each tab's
+/// isolated `RetainedRegion` (`screen` + `scrollbar`): workspace/tab metadata, outer structural
+/// state projected via `Selector<OuterShellStamp>` (mount, failure, size, mouse tracking, find bar
+/// counts, password/settled IME cell, OSC 133 marks, settled quote toolbar, link hover, preedit),
+/// bell flash, focus, and inline rename.
+///
+/// Intentionally excludes per-PTY-tick `session.generation()`, `cursor_offset()`, and 2 Hz cursor
+/// blink so live PTY output and cursor blinking never invalidate enclosing `side-body`,
+/// `bottom-body`, `side-tabbar`, or Psychoscript plugin surfaces.
 pub fn screen_version(app: &App, session: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let term = app.kernel.slots.get(&crate::terminal::TERMINAL);
@@ -293,26 +298,16 @@ pub fn screen_version(app: &App, session: &str) -> u64 {
     hash_workspace_meta(ws, &mut h);
     if let Some(ws) = ws {
         ws.tabs.iter().for_each(|t| {
-            (
-                t.session.generation(),
-                t.session.revealed(),
-                t.session.cursor_offset(),
-                t.drag,
-                t.mount,
-                t.scroll_px_accum.to_bits(),
-                &t.preedit,
-            )
-                .hash(&mut h);
-            (t.find.is_some(), t.hover, t.quote_source()).hash(&mut h);
+            crate::terminal::outer_shell_stamp(t).hash(&mut h);
         });
     }
-    // Untracked clock: `terminal_surface::poll` mutates `TERMINAL` on every bell expiry and
-    // 0.5 s cursor blink edge (tracked above), avoiding a 165 Hz `app.clock` subscription.
+    // Untracked clock: `terminal_surface::poll` mutates `TERMINAL` on bell rang/expiry while
+    // 2 Hz cursor blink splices directly inside each tab's `RetainedRegion`.
     let now = *app.clock;
     let side = app.kernel.slots.get(&crate::panels::SIDE);
     (
         term.bell.is_ringing(now),
-        app.plugins.window_blurred.get() || term.cursor_lit(now),
+        app.plugins.window_blurred.get(),
         app.composer.focused,
         side.focus.is_focused(),
         side.active_pane_focus,

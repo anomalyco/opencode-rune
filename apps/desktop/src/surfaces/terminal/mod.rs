@@ -72,8 +72,28 @@ impl TerminalSurfaceHost for App {
         self.kernel.slots.get(&TERMINAL)
     }
 
+    fn terminal_untracked(&self) -> &TerminalPane {
+        self.kernel.slots.untracked(&TERMINAL)
+    }
+
     fn terminal_mut(&mut self) -> &mut TerminalPane {
         self.kernel.slots.get_mut(&TERMINAL)
+    }
+
+    fn terminal_palette(
+        &self,
+        system_dark: bool,
+        system_contrast: Option<rune::SystemContrast>,
+        increased_contrast: bool,
+    ) -> std::sync::Arc<opencode_ui::palette::Pal> {
+        let settings = rune::Tracked::untracked(&self.settings);
+        match system_contrast {
+            Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
+            None => crate::themes::set_active(settings.theme.as_str()),
+        }
+        crate::themes::set_raised_contrast(increased_contrast);
+        let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
+        crate::palette::pal(dark)
     }
 
     fn session_directory(&self, sid: &str) -> Option<&str> {
