@@ -577,6 +577,10 @@ impl App {
         if !sid.is_empty() { self.pages_on_history_event(ty, &sid); }
         if let Some(selected) = &done.selected {
             self.selected_landed(&sid, selected);
+            changed |= crate::go_limit::on_model_changed(self, &sid);
+        }
+        for del in &done.deleted {
+            changed |= crate::go_limit::on_session_deleted(self, del);
         }
         changed |= done.info;
         // What the tab saved of its session (its folder) follows the move.
@@ -595,8 +599,12 @@ impl App {
             changed |= crate::free_limit::on_step_failed(self, data);
             if matches!(&*self.route, Route::Session { id, .. } if id == &sid) {
                 changed |= crate::connect::on_step_failed(self, data);
+                changed |= crate::go_limit::on_step_failed(self, &sid, data);
                 changed |= crate::rewind::take_back::recall_on_limit(self, &sid, data);
             }
+        }
+        if ty == "session.step.started" && !sid.is_empty() {
+            changed |= crate::go_limit::on_step_started(self, &sid);
         }
         if ty.starts_with("session.") && !sid.is_empty() {
             let reloads = &self.kernel.slots.untracked(&STREAM_GAPS).1;

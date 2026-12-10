@@ -112,6 +112,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             crate::plugin_host::services::timeline::highlighted_row(s, shown),
             if shown == id { session_ver_id } else { crate::plugin_host::services::session_version(s, shown) },
             s.session_executing(shown),
+            crate::session::meta::flags::go_notices(s, shown),
         )
     });
     let header_meta = (
