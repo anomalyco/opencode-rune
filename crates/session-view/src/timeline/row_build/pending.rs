@@ -53,8 +53,10 @@ fn memo_prompt_fold<S: TimelineHost>(
     body: &str,
 ) -> (MemoPromptFold, bool) {
     let expanded = s.expanded();
-    let prompt_present = expanded.get_prefixed(crate::fold::KEY_PREFIX, id).is_some();
-    let (open, shutting) = expanded.open_and_shutting_prefixed(crate::fold::KEY_PREFIX, id, false);
+    let prompt_state = expanded.get_prefixed(crate::fold::KEY_PREFIX, id);
+    let prompt_present = prompt_state.is_some();
+    let open = prompt_state == Some(crate::disclosure::Disclosure::Open);
+    let shutting = matches!(prompt_state, Some(crate::disclosure::Disclosure::Shutting { .. }));
     let fold_user = ctx.fold_user;
     let past = fold_user && open && crate::fold::is_past(session, id);
     let needs_vp = fold_user && crate::fold::needs_viewport(body);

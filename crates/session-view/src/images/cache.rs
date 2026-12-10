@@ -726,7 +726,12 @@ pub(crate) fn evict_pixels(
             .min_by_key(|(_, s)| s.last_used())
             .map(|(k, s)| (k.clone(), s.last_used()));
         match (oldest_inline, oldest_ref) {
-            (Some((k, ti)), r) if r.as_ref().is_none_or(|(_, tr)| ti <= *tr) => {
+            (Some((k, _)), None) => {
+                if let Some(removed) = images.remove(&k) {
+                    total = total.saturating_sub(removed.weight());
+                }
+            }
+            (Some((k, ti)), Some((_, tr))) if ti <= tr => {
                 if let Some(removed) = images.remove(&k) {
                     total = total.saturating_sub(removed.weight());
                 }

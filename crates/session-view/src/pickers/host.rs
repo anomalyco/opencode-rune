@@ -621,7 +621,7 @@ fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
     for m in &recent {
         out.push(item(m, RECENT, opencode_i18n::t!("dialog.model.recent"), true));
     }
-    let mut push_group = |g: &opencode_kit::model::ModelCategoryGroup<&Model>| {
+    let mut push_group = |g: &opencode_kit::model::ModelGroup<'_>| {
         out.extend(g.items.iter().map(|m| item(m, &m.provider, &m.group, false)));
     };
     for (idx, group) in split.groups.iter().enumerate() {

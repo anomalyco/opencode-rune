@@ -479,7 +479,7 @@ fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
     let model = (!narrow)
         .then(|| {
             t.messages[..=message].iter().rev().find_map(|m| match m {
-                Message::Assistant(a) => a.model.as_ref(),
+                Message::Assistant(a) => a.model.as_deref(),
                 _ => None,
             })
         })

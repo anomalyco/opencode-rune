@@ -9,7 +9,7 @@ mod pending;
 mod stream_key;
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 
 use opencode_kit::model::{self, Message, Part, Transcript};
 use rune::{El, col, text};
@@ -45,16 +45,19 @@ fn interrupted_divider<S: TimelineHost>(s: &S, p: &Pal, run: crate::compaction::
     crate::compaction::divider_of(s, p, text(opencode_i18n::t!("ui.message.interrupted")).key("label").font(UI).color(p.faint), run)
 }
 
-fn calls_output_after<'a>(
+fn with_calls_output_after<'a, R>(
     script_loc: Option<turns::Loc>,
     slice: &'a [Message],
     script_diffs: bool,
     steps: &[Step<'a>],
-) -> HashMap<String, (&'a str, String)> {
-    match script_loc.and_then(|sl| sl.step(slice, script_diffs)) {
-        Some(st) => turns::output_after_from_script(&st, steps),
+    f: impl FnOnce(&HashMap<String, (&str, String)>) -> R,
+) -> R {
+    let script_step = script_loc.and_then(|sl| sl.step(slice, script_diffs));
+    let out_after = match &script_step {
+        Some(st) => turns::output_after_from_script(st, steps),
         None => HashMap::new(),
-    }
+    };
+    f(&out_after)
 }
 
 pub(super) fn hold_math_if<S: TimelineHost>(s: &S, has_math: bool) {
@@ -471,8 +474,9 @@ impl RowSpec {
                                         stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, range.end, false, false, Some(s.shell_output_version()), stamp_cache::collect_action_ids(&steps));
                                     }
                                     return self.memo_row_hashed(p, shell, ver_hash, || {
-                                        let out_after = calls_output_after(eff_script, slice, script_diffs, &steps);
-                                        self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, &out_after, *pt))
+                                        with_calls_output_after(eff_script, slice, script_diffs, &steps, |out_after| {
+                                            self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, out_after, *pt))
+                                        })
                                     });
                                 }
                             }
@@ -682,8 +686,9 @@ impl RowSpec {
                             let slice = &t.messages[*start..*start + hi_entry as usize + 1];
                             if let Some(steps) = steps_from_locs(group, slice, script_diffs) {
                                 let after = flat_exec && *after_changes;
-                                let out_after = calls_output_after(script_loc.filter(|_| flat_exec), slice, script_diffs, &steps);
-                                return self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, &out_after, *pt));
+                                return with_calls_output_after(script_loc.filter(|_| flat_exec), slice, script_diffs, &steps, |out_after| {
+                                    self.wrap_calls(s, &t.session, *ckind, &steps, live, after, turns::calls_row(s, p, &t.session, *ckind, &steps, live, after, out_after, *pt))
+                                });
                             }
                         }
                     }

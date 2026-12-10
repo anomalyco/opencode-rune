@@ -265,14 +265,12 @@ impl MdStore {
     }
 
     fn load_from_slot(&self, source: &Source) -> Option<FullLoad> {
-        match self.slots.borrow().get(source)? {
-            Slot::Fetching => Some(FullLoad::Fetching),
-            Slot::Failed(_) => Some(FullLoad::Unavailable),
-            Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => {
-                let bytes = bytes.clone();
-                Some(self.cache().map_or(FullLoad::Unavailable, |c| FullLoad::Image(load_full(&c, bytes))))
-            }
-        }
+        let bytes = match self.slots.borrow().get(source)? {
+            Slot::Fetching => return Some(FullLoad::Fetching),
+            Slot::Failed(_) => return Some(FullLoad::Unavailable),
+            Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => bytes.clone(),
+        };
+        Some(self.cache().map_or(FullLoad::Unavailable, |c| FullLoad::Image(load_full(&c, bytes))))
     }
 
     /// Queries or starts a full-resolution lightbox load without inserting into the thumbnail LRU.
@@ -537,11 +535,13 @@ impl MdStore {
                 pool
             }
         };
-        struct ActiveGuard(ReadPool);
+        struct ActiveGuard { pool: ReadPool, armed: bool }
         impl Drop for ActiveGuard {
             fn drop(&mut self) {
-                let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                g.1 = g.1.saturating_sub(1);
+                if self.armed {
+                    let mut g = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    g.1 = g.1.saturating_sub(1);
+                }
             }
         }
         let Some(cache) = self.cache() else { return Enqueue::Unready };
@@ -556,10 +556,18 @@ impl MdStore {
         let (fetched, landed, version) = (self.fetched.clone(), self.landed.clone(), self.version.clone());
         let pool_w = pool.clone();
         if rune::task::spawn("markdown-media-read", move || {
-            let _active = ActiveGuard(pool_w.clone());
+            let mut active = ActiveGuard { pool: pool_w.clone(), armed: true };
             loop {
-                let Some(next) = pool_w.lock().unwrap_or_else(|e| e.into_inner()).0.pop_front() else {
-                    return;
+                let next = {
+                    let mut guard = pool_w.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.0.pop_front() {
+                        Some(item) => item,
+                        None => {
+                            guard.1 = guard.1.saturating_sub(1);
+                            active.armed = false;
+                            return;
+                        }
+                    }
                 };
                 let (source, max_pt, scale) = next;
                 let bytes = match &source {
