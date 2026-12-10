@@ -739,9 +739,9 @@ fn has_open_script_disclosure(app: &App, session: &str, dir: Option<&str>, key: 
     {
         return false;
     }
-    let mut run_disc: Option<(String, bool)> = None;
-    let flush = |run: &mut Option<(String, bool)>| {
-        run.take().is_some_and(|(disc, has_lazy)| {
+    let mut run_discs: Vec<(&str, String, bool)> = Vec::new();
+    let flush = |run: &mut Vec<(&str, String, bool)>| {
+        run.drain(..).any(|(_, disc, has_lazy)| {
             has_lazy && expanded.get(&disc).is_none_or(session_view::disclosure::Disclosure::is_open)
         })
     };
@@ -750,7 +750,7 @@ fn has_open_script_disclosure(app: &App, session: &str, dir: Option<&str>, key: 
             opencode_kit::model::Message::Assistant(a) => a,
             opencode_kit::model::Message::Note { step, .. } => step,
             _ => {
-                if flush(&mut run_disc) {
+                if flush(&mut run_discs) {
                     return true;
                 }
                 continue;
@@ -758,7 +758,7 @@ fn has_open_script_disclosure(app: &App, session: &str, dir: Option<&str>, key: 
         };
         for p in &a.parts {
             let opencode_kit::model::Part::Tool(tp) = p else {
-                if flush(&mut run_disc) {
+                if flush(&mut run_discs) {
                     return true;
                 }
                 continue;
@@ -774,23 +774,23 @@ fn has_open_script_disclosure(app: &App, session: &str, dir: Option<&str>, key: 
                     || file.status != Some(opencode_kit::model::FileChangeStatus::Deleted);
                 if expandable && script_doc_path(&file.file, dir).as_deref() == Some(key) {
                     let is_lazy = !file.is_card();
-                    match &mut run_disc {
-                        Some((_, has_lazy)) => *has_lazy |= is_lazy,
+                    match run_discs.iter_mut().find(|entry| entry.0 == &*file.file) {
+                        Some((_, _, has_lazy)) => *has_lazy |= is_lazy,
                         None => {
                             let shown = session_view::tools::relative(&file.file, dir);
                             let disc = session_view::tools::sub_key(
                                 &session_view::tools::script::change_id(&a.id, &tp.id, raw_index),
                                 format!("file:{shown}"),
                             );
-                            run_disc = Some((disc, is_lazy));
+                            run_discs.push((&file.file, disc, is_lazy));
                         }
                     }
                 }
             }
-            if (!had_change || tp.payload.summary().has_clean_output()) && flush(&mut run_disc) {
+            if (!had_change || tp.payload.summary().has_clean_output()) && flush(&mut run_discs) {
                 return true;
             }
         }
     }
-    flush(&mut run_disc)
+    flush(&mut run_discs)
 }
