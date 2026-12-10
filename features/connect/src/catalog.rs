@@ -484,6 +484,7 @@ pub(crate) fn apply_read(host: &mut dyn ConnectHost, dir: Option<&str>, read: Ca
     let server = host.server_key();
     let mut providers_ok = false;
     let mut models_ok = false;
+    let integrations_ok = read.integrations.is_some();
     if let Some(list) = read.integrations {
         let evicted = host.catalogs_mut().store_integrations(&server, dir, None, list);
         crate::picker_reads::drop_evicted(host, PickerList::Integrations, &evicted);
@@ -534,7 +535,7 @@ pub(crate) fn apply_read(host: &mut dyn ConnectHost, dir: Option<&str>, read: Ca
     tx.instant();
     crate::catalogs_changed(host, tx);
     host.on_models_changed(tx);
-    read.integrations.is_some() && providers_ok && models_ok
+    integrations_ok && providers_ok && models_ok
 }
 
 /// Zero-DOM streaming parser for `/api/provider` arrays (slim JSON + `Vec<ProviderInfo>` in one pass).
