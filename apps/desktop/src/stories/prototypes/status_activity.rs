@@ -36,6 +36,7 @@ enum LabEvent {
     NextHeading,
     ToggleThinking,
     Finish,
+    ScriptedComplete { step_idx: usize, tool_seq: usize },
 }
 
 enum LabEffect {
@@ -92,6 +93,9 @@ fn step_lab(st: &mut LabState, ev: LabEvent) -> Vec<LabEffect> {
             LabPhase::Shell(cid) => fx.push(LabEffect::CloseShell(cid)),
             LabPhase::Working | LabPhase::Ended => {}
         },
+        LabEvent::ScriptedComplete { step_idx, tool_seq } => {
+            (st.step_idx, st.tool_seq, st.phase) = (step_idx, tool_seq, LabPhase::Ended);
+        }
     }
     fx
 }
@@ -176,7 +180,8 @@ fn reset_clean(s: &mut App, _: &mut Play<App>) {
     let id = sid(s);
     let at = *s.clock + 0.02;
     let st = s.kernel.slots.get_mut(&LAB);
-    debug_assert!(step_lab(st, LabEvent::Reset).is_empty());
+    let fx = step_lab(st, LabEvent::Reset);
+    debug_assert!(fx.is_empty());
     let n = st.step_idx;
     let m = msg_id(n);
     let prompt = json!({ "messageID": format!("msg_zzzzsa_u{n}"), "text": "Interactive status & activity sandbox (press 1/2/3/4/W/H/C)" });
@@ -309,7 +314,8 @@ fn open(s: &mut App, _: &mut Play<App>) {
         }
     }
     let st = s.kernel.slots.get_mut(&LAB);
-    (st.step_idx, st.tool_seq, st.phase) = (2, 10, LabPhase::Ended);
+    let fx = step_lab(st, LabEvent::ScriptedComplete { step_idx: 2, tool_seq: 10 });
+    debug_assert!(fx.is_empty());
     play(s, &id, at, evs);
 }
 
