@@ -281,7 +281,8 @@ impl Item<'_> {
 }
 
 fn lazy_patch_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSummary, check_diagnostics: bool) -> Option<Entry<'a>> {
-    if !if check_diagnostics { f.patch_card } else { f.is_card() } { return None; }
+    let ok = if check_diagnostics { f.patch_card } else { f.is_card() };
+    if !ok { return None; }
     Some(Entry {
         call: c, path: &f.file, kind: Kind::from_status(f.status),
         additions: f.additions, deletions: f.deletions,

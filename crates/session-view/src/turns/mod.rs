@@ -299,6 +299,7 @@ impl<'a, 'd> GroupAccum<'a, 'd> {
     /// A script's changes, right after it, placed by the Edits setting even where the script itself
     /// hides (`scriptChangeItems`, `placeScriptChange`): in the group, beside the files edited
     /// around them, or not at all. `(mi, pi)`: the script's entry and part.
+    #[allow(clippy::type_complexity)]
     fn place_changes(&mut self, (mi, pi): (usize, usize), (msg, id, name, status, payload): (&'a str, &'a str, &str, &ToolStatus, &'a ToolPayload)) {
         let placement = self.detail.placement(Category::Edit);
         if placement == Placement::Hidden { return; }
@@ -529,7 +530,7 @@ pub fn fold_with_flags<'a>(
                             let loc_kind = p.id.rsplit(":call:").next().and_then(|s| s.parse::<u32>().ok()).map_or(LocKind::Direct, LocKind::FlattenedCall);
                             acc.place_tool((mi, pi), Step::Synthetic(p), loc_kind);
                         }
-                        if script_diffs { acc.place_changes((mi, pi), &a.id, id, name, status, payload); }
+                        if script_diffs { acc.place_changes((mi, pi), (&a.id, id, name, status, payload)); }
                         for p in errors { acc.place_tool((mi, pi), Step::Synthetic(p), LocKind::FlattenedError); }
                         continue;
                     }
@@ -537,7 +538,7 @@ pub fn fold_with_flags<'a>(
                     let rule = rules::rule_summary(name, sum);
                     if rule.hidden { continue; }
                     if rules::stopped_summary(status, sum) && sum.input.empty_input {
-                        if script_diffs { acc.place_changes((mi, pi), &a.id, id, name, status, payload); }
+                        if script_diffs { acc.place_changes((mi, pi), (&a.id, id, name, status, payload)); }
                         continue;
                     }
                     ends_on_thought = false;
@@ -553,7 +554,7 @@ pub fn fold_with_flags<'a>(
                         continue;
                     }
                     acc.place_tool((mi, pi), Step::Tool { id, name, status, files, payload }, LocKind::Direct);
-                    if script_diffs { acc.place_changes((mi, pi), &a.id, id, name, status, payload); }
+                    if script_diffs { acc.place_changes((mi, pi), (&a.id, id, name, status, payload)); }
                 }
             }
         }
