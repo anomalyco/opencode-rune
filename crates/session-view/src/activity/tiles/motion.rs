@@ -116,7 +116,7 @@ const fn grid2_ring() -> [[Beat; 5]; 4] {
 }
 
 const fn grid3_ring() -> [[Beat; 9]; 8] {
-    const PROFILE: [f32; 8] = [0.96, 0.18, 0.18, 0.18, 0.18, 0.18, 0.34, 0.62];
+    const PROFILE: [f32; 8] = [0.96, 0.62, 0.34, 0.18, 0.18, 0.18, 0.18, 0.18];
     let mut out = [[Beat::new(0.0); 9]; 8];
     let mut k = 0;
     while k < 8 {
