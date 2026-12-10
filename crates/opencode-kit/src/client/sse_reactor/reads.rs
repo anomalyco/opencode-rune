@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 
 use rune_core::time::Instant;
 
-use super::ActiveSse;
+use super::{ActiveSse, MAX_READS_PER_TURN};
 use super::machines::{ReadBudget, SseExit, SseSocketEffect, SseSocketEvent, TlsWriteState};
 use crate::client::sse::{ChunkState, ChunkStep, FrameOutcome, down};
 use crate::client::worker::{FrameDelivery, deliver_frame_effects};
