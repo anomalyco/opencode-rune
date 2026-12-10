@@ -58,9 +58,9 @@ pub(crate) struct SocketWait {
 #[cfg(not(target_arch = "wasm32"))]
 impl SocketWait {
     const KEY: usize = 1;
-    /// One registered socket plus the poller's internal notify event: 4 slots suffice with zero
-    /// steady-state heap allocation on `WatchedSocket::wait`.
-    const WAIT_EVENTS_CAP: NonZeroUsize = NonZeroUsize::new(4).expect("non-zero capacity");
+    /// One registered socket plus the poller's internal notify event: 4 slots suffice and avoid
+    /// allocating a fresh `polling::Events` buffer on every `WatchedSocket::wait` call.
+    const WAIT_EVENTS_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
     pub(crate) fn new() -> std::io::Result<SocketWait> {
         Ok(SocketWait { poller: polling::Poller::new()? })

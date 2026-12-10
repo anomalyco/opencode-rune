@@ -298,8 +298,6 @@ struct HoverKey<'a> {
     row: u16,
 }
 
-/// Bounded 2-slot `(ws_key, tab_id, content_gen, snap, col, row)` cache for pointer-hover link
-/// scans so motion within the same cell or across adjacent cells never re-scans unchanged spans.
 #[derive(Default)]
 struct HoverSpanEntry {
     ws_key: String,
@@ -344,6 +342,8 @@ impl HoverSpanEntry {
     }
 }
 
+/// Bounded 2-slot LRU cache keyed by `(ws_key, tab_id, content_gen, snap, col, row)` so pointer
+/// motion within the same cell or across adjacent cells never re-scans unchanged link spans.
 #[derive(Default)]
 struct HoverSpanCache {
     slots: [HoverSpanEntry; 2],
