@@ -411,8 +411,7 @@ impl Images {
         let id = self.insert(plugin, None, Load::Fetching, ByteEncoding::Encoded { max_size }, Some((key, max_size)));
         self.by_source.insert(full_key, id);
         let err = match source() {
-            Some(source) if self.enqueue(id, source, max_size) => None,
-            Some(_) => Some("this window loads no images"),
+            Some(source) => (!self.enqueue(id, source, max_size)).then_some("this window loads no images"),
             None => Some("no such image source"),
         };
         if let Some(why) = err {
