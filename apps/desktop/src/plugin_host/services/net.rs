@@ -481,6 +481,7 @@ pub(super) fn rpc_spec(
     );
     dispatch_server_response(
         app_half,
+        false,
         explicit_server,
         "POST".to_owned(),
         path,

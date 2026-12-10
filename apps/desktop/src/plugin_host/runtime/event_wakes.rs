@@ -170,7 +170,8 @@ pub(crate) fn goal_epoch(app: &App) -> u64 {
 }
 
 pub(crate) fn bump_goal_epoch(app: &App) {
-    bump_goal_epoch_host(rune::Tracked::untracked(&app.plugins));
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    bump_goal_epoch_host(plugins);
 }
 
 fn bump_goal_epoch_host(plugins: &crate::plugin_host::PluginHost) {
