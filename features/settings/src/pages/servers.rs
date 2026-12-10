@@ -290,7 +290,7 @@ fn build_server_menu(s: &dyn SettingsHost, server_key: &ServerKey, http_url: Opt
         menu = menu.item(Item::new("hide", t!("server.menu.hide")));
     }
     if http_url.is_some() {
-        menu = menu.separator().item(Item::new("remove", t!("dialog.server.menu.remove")));
+        menu = menu.separator().item(Item::new("remove", format!("{}…", t!("dialog.server.menu.remove"))));
     }
     let sign_out = match http_url {
         Some(url) => s.is_page_server(url),
@@ -327,8 +327,7 @@ fn handle_server_menu_pick(
         }
         Some("remove") => {
             if let Some(url) = http_url {
-                tx.instant();
-                s.remove_http_server(url, tx);
+                s.ask_remove_http_server(url, tx);
             }
         }
         _ => {}
