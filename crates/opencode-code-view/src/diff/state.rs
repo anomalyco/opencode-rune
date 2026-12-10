@@ -95,12 +95,33 @@ impl DiffDocState {
         let prev = self.state.only();
         self.state.show_only(file);
         let mut attached = false;
-        if let Some(f) = self.state.only()
-            && !self.syntax.touch_attached(f)
-        {
-            let lazy_text = self.state.files().get(f).and_then(|fd| fd.text(Side::New)).map(Arc::<str>::from);
-            if let Some(shared) = lazy_text {
-                attached = self.attach_shared_text(f, shared, Some(f));
+        match self.state.only() {
+            Some(f) => {
+                if !self.syntax.touch_attached(f) {
+                    let lazy_text = self
+                        .syntax
+                        .take_deferred(f)
+                        .or_else(|| self.state.files().get(f).and_then(|fd| fd.text(Side::New)).map(Arc::<str>::from));
+                    if let Some(shared) = lazy_text {
+                        attached = self.attach_shared_text(f, shared, Some(f));
+                    }
+                }
+            }
+            None => {
+                for (f, shared) in self.syntax.take_all_deferred() {
+                    if !self.syntax.touch_attached(f) {
+                        attached |= self.attach_shared_text(f, shared, None);
+                    }
+                }
+                let file_count = self.state.files().len();
+                for f in 0..file_count {
+                    if !self.syntax.touch_attached(f) {
+                        let lazy_text = self.state.files().get(f).and_then(|fd| fd.text(Side::New)).map(Arc::<str>::from);
+                        if let Some(shared) = lazy_text {
+                            attached |= self.attach_shared_text(f, shared, None);
+                        }
+                    }
+                }
             }
         }
         if (self.state.only() != prev || attached) && self.find_open() { self.refind(); }
@@ -129,8 +150,8 @@ impl DiffDocState {
         self.syntax.clear_files();
         self.heights.clear();
         self.overview.clear();
-        let (s, src) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
-        if !s.is_empty() || !src.is_empty() { drop_off_ui((s, src)); }
+        let (s, (src, def)) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
+        if !s.is_empty() || !src.is_empty() || !def.is_empty() { drop_off_ui((s, src, def)); }
         self.syntax.reset(16);
     }
 
@@ -166,13 +187,15 @@ impl DiffDocState {
     }
 
     fn attach_shared_text(&mut self, f: usize, shared: Arc<str>, active: Option<usize>) -> bool {
-        let Some(evicted) = self.syntax.attach(f, Arc::clone(&shared), active) else {
+        let Some((evicted, evicted_def)) = self.syntax.attach(f, Arc::clone(&shared), active) else {
             return false;
         };
         let evicted_ids: Vec<usize> = evicted.iter().map(|(ev, _)| *ev).collect();
         let dropped_arcs: Vec<_> = evicted_ids.iter().filter(|&&ev| ev != f).filter_map(|&ev| self.state.detach_file_text(ev)).collect();
         self.state.attach_file_text(f, shared);
-        if !evicted.is_empty() || !dropped_arcs.is_empty() { drop_off_ui((evicted, dropped_arcs)); }
+        if !evicted.is_empty() || !evicted_def.is_empty() || !dropped_arcs.is_empty() {
+            drop_off_ui((evicted, evicted_def, dropped_arcs));
+        }
         self.syntax.invalidate_for_files(f, &evicted_ids);
         if self.expand_mode == ExpandMode::Expand { self.state.set_gaps_expanded(true); }
         true
@@ -196,8 +219,8 @@ impl DiffDocState {
 
     pub fn clear_full_texts(&mut self) -> bool {
         if self.syntax.attached_bytes() == 0 { return false; }
-        let (s, src) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
-        if !s.is_empty() || !src.is_empty() { drop_off_ui((s, src)); }
+        let (s, (src, def)) = (self.state.clear_attached_texts(), self.syntax.clear_attached());
+        if !s.is_empty() || !src.is_empty() || !def.is_empty() { drop_off_ui((s, src, def)); }
         self.heights.clear();
         self.syntax.reset(16);
         if self.find_open() { self.refind(); }

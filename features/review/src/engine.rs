@@ -12,7 +12,7 @@ use opencode_kit::client::Server;
 use opencode_kit::wire_error::WireKind;
 use rune::Tx;
 use rune::time::Instant;
-use rune_kit::diff::{DiffMode, Side};
+use rune_kit::diff::{DiffMode, FileStatus, Side};
 use serde_json::Value;
 
 use crate::focus::{Anchor, focus_change};
@@ -567,8 +567,26 @@ fn spawn_file_text_fetch(host: &mut dyn ReviewHost, srv: Server, sid: String, pa
     });
 }
 
+/// Re-hydrates a reclaimed session (`Load::Loading` with no in-flight diff fetch and not waiting
+/// on server listing) when Review, narrow Changes, or a mounted `ui.diffView` is visible for `sid`.
+pub fn rehydrate_if_reclaimed(host: &mut dyn ReviewHost, sid: &str, tx: &mut Tx) -> bool {
+    let needs = {
+        let r = host.review();
+        !r.diff_fetch.is_pending()
+            && !r.waiting.contains(sid)
+            && r.sessions.get(sid).is_some_and(|sr| matches!(sr.load, Load::Loading { .. }))
+    };
+    if !needs || (host.is_live() && host.session_directory(sid).is_none_or(str::is_empty)) {
+        return false;
+    }
+    ensure_session(host, sid);
+    tx.instant();
+    true
+}
+
 /// When `ExpandMode::Expand` is active and the currently shown file lacks whole-file text
-/// (e.g. after switching files with lazy non-active diff attachment), fetches it on demand.
+/// (and has expandable non-deleted, non-binary hunks with hidden/unknown context gaps), fetches it
+/// on demand.
 pub fn request_missing_file_texts(host: &mut dyn ReviewHost, session_id: &str) {
     if host.review().expand_mode != ExpandMode::Expand {
         return;
@@ -579,7 +597,18 @@ pub fn request_missing_file_texts(host: &mut dyn ReviewHost, session_id: &str) {
         sr.diffs
             .only()
             .map_or(0..files.len(), |f| f..f + 1)
-            .find(|&f| !sr.diffs.can_expand(f))
+            .find(|&f| {
+                let fd = &files[f];
+                !sr.diffs.can_expand(f)
+                    && fd.status != FileStatus::Deleted
+                    && !fd.binary
+                    && !fd.hunks.is_empty()
+                    && (0..=fd.hunks.len()).any(|g| {
+                        let hidden = sr.diffs.hidden(f, g);
+                        hidden.is_some_and(|n| n > 0)
+                            || (hidden.is_none() && fd.status != FileStatus::Added)
+                    })
+            })
             .map(|f| files[f].path().to_owned())
     });
     if let Some(path) = missing {
@@ -714,7 +743,7 @@ impl ReviewPane {
             std::mem::size_of::<String>() + std::mem::size_of::<SessionReview>() + 1,
         );
         let sessions = self.sessions.iter().fold(sessions_base, |a, (sid, sr)| {
-            a.saturating_add(crate::reclaim::session_extra_bytes(sid, sr, &mut seen))
+            a.saturating_add(crate::reclaim::session_extra_bytes(sid.capacity(), sr, &mut seen))
         });
         let cache_base = self.cache.capacity().saturating_mul(
             std::mem::size_of::<ReviewCacheKey>() + std::mem::size_of::<CachedReview>() + 1,

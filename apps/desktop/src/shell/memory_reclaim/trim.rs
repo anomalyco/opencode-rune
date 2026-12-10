@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use rune::Tracked;
 
 use super::maintenance::SweepMode;
+use crate::review::ReviewSweepMode;
 use crate::{App, Route, Source};
 
 /// Cooling window (`30 s`, matching one active sweep interval) before `SweepMode::Active` releases
@@ -13,34 +14,39 @@ use crate::{App, Route, Source};
 const CLOSED_REVIEW_COOL_SECS: f64 = 30.0;
 
 /// Explicit state machine gating active-session heavy-diff release on closed-panel `Active` sweeps
-/// (`Maintenance` and `FullRest` release immediately whenever Review is closed).
+/// (`Maintenance` and `FullRest` release immediately whenever Review is closed on a live server).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum ClosedReviewState {
     #[default]
     Open,
-    Cooling { since: f64, seq: u64 },
-    Cooled { seq: u64 },
+    Cooling { since: f64, seq: (u64, u64) },
+    Cooled { seq: (u64, u64) },
 }
 
 #[derive(Clone, Copy, Debug)]
 enum ClosedReviewEvent {
     Visible,
-    Sweep { now: f64, mode: SweepMode, seq: u64 },
+    OfflineClosed,
+    Sweep { now: f64, mode: SweepMode, seq: (u64, u64) },
 }
 
-fn step_closed_review(state: &mut ClosedReviewState, event: ClosedReviewEvent) -> bool {
+fn step_closed_review(state: &mut ClosedReviewState, event: ClosedReviewEvent) -> ReviewSweepMode {
     match (*state, event) {
         (_, ClosedReviewEvent::Visible) => {
             *state = ClosedReviewState::Open;
-            false
+            ReviewSweepMode::Shown
+        }
+        (_, ClosedReviewEvent::OfflineClosed) => {
+            *state = ClosedReviewState::Open;
+            ReviewSweepMode::ClosedPinned
         }
         (_, ClosedReviewEvent::Sweep { mode: SweepMode::Maintenance | SweepMode::FullRest, seq, .. }) => {
             *state = ClosedReviewState::Cooled { seq };
-            true
+            ReviewSweepMode::ClosedRelease
         }
         (ClosedReviewState::Open, ClosedReviewEvent::Sweep { now, mode: SweepMode::Active, seq }) => {
             *state = ClosedReviewState::Cooling { since: now, seq };
-            false
+            ReviewSweepMode::ClosedPinned
         }
         (
             ClosedReviewState::Cooling { since, seq: prev_seq },
@@ -48,12 +54,12 @@ fn step_closed_review(state: &mut ClosedReviewState, event: ClosedReviewEvent) -
         ) => {
             if seq != prev_seq {
                 *state = ClosedReviewState::Cooling { since: now, seq };
-                false
+                ReviewSweepMode::ClosedPinned
             } else if now - since + 1e-6 >= CLOSED_REVIEW_COOL_SECS {
                 *state = ClosedReviewState::Cooled { seq };
-                true
+                ReviewSweepMode::ClosedRelease
             } else {
-                false
+                ReviewSweepMode::ClosedPinned
             }
         }
         (
@@ -62,36 +68,19 @@ fn step_closed_review(state: &mut ClosedReviewState, event: ClosedReviewEvent) -
         ) => {
             if seq != prev_seq {
                 *state = ClosedReviewState::Cooling { since: now, seq };
-                false
+                ReviewSweepMode::ClosedPinned
             } else {
-                true
+                ReviewSweepMode::ClosedRelease
             }
         }
     }
 }
 
 /// Result of the untracked pre-check and cooling step for `prune_review`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReviewSweepPlan {
     pub(super) check: bool,
-    pub(super) review_shown: bool,
-    pub(super) release_active: bool,
-}
-
-/// Review-specific visibility: true when the built-in Review tab is open in any pane, narrow
-/// Changes (or its More drawer view) is shown, or any currently visible plugin surface renders
-/// `ui.diffView` over a session `DiffDocument`.
-fn review_visible(s: &App) -> bool {
-    s.side_tab_visible(crate::review::REVIEW_KEY)
-        || (s.side_open() && s.is_review_active())
-        || (s.narrow()
-            && (s.narrow_view().starts_with("review")
-                || Tracked::untracked(&s.layout)
-                    .narrow
-                    .more
-                    .drawn_view()
-                    .is_some_and(|v| v.starts_with("review"))))
-        || crate::plugin_host::native::diff::has_visible_diff_view(s)
+    pub(super) mode: ReviewSweepMode,
 }
 
 fn active_session_and_dir(s: &App) -> (Option<String>, Option<String>) {
@@ -116,7 +105,7 @@ fn active_session_and_dir(s: &App) -> (Option<String>, Option<String>) {
 
 /// Fast untracked gate and closed-panel cooling step before `collect_all_kept` / `prune_review`:
 /// skips cross-server walks when closed windows are already clean (0 active heavy diffs + at most
-/// 1 compact `<= 512 KiB` snapshot).
+/// 1 compact `<= 512 KiB` snapshot) and never releases active diffs when offline or in fixture mode.
 pub(super) fn review_sweep_plan(s: &mut App, mode: SweepMode) -> ReviewSweepPlan {
     let Some((true, seq)) = s
         .kernel
@@ -124,9 +113,10 @@ pub(super) fn review_sweep_plan(s: &mut App, mode: SweepMode) -> ReviewSweepPlan
         .try_untracked(&crate::review::REVIEW)
         .map(|r| (r.has_retained_state(), r.activity_seq()))
     else {
-        return ReviewSweepPlan { check: false, review_shown: false, release_active: false };
+        return ReviewSweepPlan { check: false, mode: ReviewSweepMode::ClosedPinned };
     };
-    let review_shown = review_visible(s);
+    let review_shown = s.review_surface_visible();
+    let is_live = matches!(*Tracked::untracked(&s.source), Source::Live { .. });
     let now = *s.clock;
     let prev = s
         .kernel
@@ -136,10 +126,12 @@ pub(super) fn review_sweep_plan(s: &mut App, mode: SweepMode) -> ReviewSweepPlan
     let mut next = prev;
     let ev = if review_shown {
         ClosedReviewEvent::Visible
+    } else if !is_live {
+        ClosedReviewEvent::OfflineClosed
     } else {
         ClosedReviewEvent::Sweep { now, mode, seq }
     };
-    let release_active = step_closed_review(&mut next, ev);
+    let review_mode = step_closed_review(&mut next, ev);
     if next != prev {
         if let Some(sl) = s.kernel.slots.try_untracked(&super::SWEEP) {
             sl.closed_review.set(next);
@@ -149,15 +141,15 @@ pub(super) fn review_sweep_plan(s: &mut App, mode: SweepMode) -> ReviewSweepPlan
     }
     let check = match mode {
         SweepMode::Maintenance | SweepMode::FullRest => true,
-        SweepMode::Active if !review_shown => {
+        SweepMode::Active if !review_mode.is_shown() => {
             let (sid, dir) = active_session_and_dir(s);
             s.kernel.slots.try_untracked(&crate::review::REVIEW).is_some_and(|r| {
-                r.has_active_closed_prunable(sid.as_deref(), dir.as_deref(), release_active)
+                r.has_active_closed_prunable(sid.as_deref(), dir.as_deref(), review_mode)
             })
         }
         SweepMode::Active => false,
     };
-    ReviewSweepPlan { check, review_shown, release_active }
+    ReviewSweepPlan { check, mode: review_mode }
 }
 
 /// Removes evicted review sessions and runs `review.prune_cache` + `review.trim_maintenance` on
@@ -181,9 +173,8 @@ pub(super) fn prune_review(
         return;
     }
     let force = mode == SweepMode::FullRest || !review_gone.is_empty();
-    let review_shown = plan.review_shown;
-    let release_active = !review_shown && plan.release_active;
-    let active_closed = mode == SweepMode::Active && !review_shown;
+    let review_mode = plan.mode;
+    let active_closed = mode == SweepMode::Active && !review_mode.is_shown();
     if !force && mode != SweepMode::Maintenance && !active_closed {
         return;
     }
@@ -198,8 +189,7 @@ pub(super) fn prune_review(
                         &shown_refs,
                         active_session.as_deref(),
                         active_dir.as_deref(),
-                        review_shown,
-                        release_active,
+                        review_mode,
                     ))
         })
     {
@@ -215,8 +205,7 @@ pub(super) fn prune_review(
             &shown_refs,
             active_session.as_deref(),
             active_dir.as_deref(),
-            review_shown,
-            release_active,
+            review_mode,
         );
     }
 }

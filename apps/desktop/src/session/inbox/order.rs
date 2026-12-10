@@ -271,9 +271,7 @@ impl Kept {
         if let Ok(order) = self.order.try_borrow()
             && let Some(cached) = order.as_ref()
         {
-            total = total
-                .saturating_add(size_of::<Order>())
-                .saturating_add(shown_slice_bytes(&cached.order.rows));
+            total = total.saturating_add(shown_slice_bytes(&cached.order.rows));
         }
         if let Ok(entries) = self.entries.try_borrow()
             && let Some(cached) = entries.as_ref()

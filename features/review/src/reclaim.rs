@@ -1,8 +1,9 @@
 //! Active maintenance trimming and heap accounting for [`ReviewPane`]: keeps visible sessions hot,
 //! releases heavy diff payloads and `full_texts` on inactive tabs (and on the active session once a
-//! closed Review panel cools or on `Maintenance` / `FullRest`), preserves lightweight navigation
-//! state (`active_path`, `mode`, collapsed `tree` folders, narrow open paths) plus at most one
-//! compact `CachedReview <= 512 KiB` for instant reopen, and offloads heavy drops off the UI thread.
+//! closed live Review panel cools or on `Maintenance` / `FullRest`), preserves lightweight
+//! navigation state (`active_path`, `mode`, collapsed `tree` folders, narrow open paths) plus at
+//! most one compact `CachedReview <= 512 KiB` for instant reopen, and offloads heavy drops off the
+//! UI thread.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
@@ -18,6 +19,30 @@ use crate::{
     CachedReview, CachedVcs, ChangeMode, Load, REVIEW_CACHE_CAP, REVIEW_SESSIONS_CAP,
     ReviewCacheKey, ReviewPane, SessionReview, dir_key, folders::Listing,
 };
+
+/// Explicit trim policy for one [`ReviewPane`] sweep pass, eliminating illegal boolean pairings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewSweepMode {
+    /// Review, narrow Changes, or a mounted `ui.diffView` is visible: keep active diffs hot.
+    Shown,
+    /// Review surfaces are closed, but active diffs stay pinned (cooling window or offline/fixture).
+    ClosedPinned,
+    /// Review surfaces are closed and cooled on a live server: release active heavy diffs too and
+    /// cap `cache` to at most one compact snapshot (`<= 512 KiB`).
+    ClosedRelease,
+}
+
+impl ReviewSweepMode {
+    #[inline]
+    pub fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+
+    #[inline]
+    pub fn releases_active(self) -> bool {
+        matches!(self, Self::ClosedRelease)
+    }
+}
 
 /// Shared immutable `Arc<[T]>` slice shared between `SessionReview` and `CachedReview` without
 /// deep cloning while staying `Send + 'static` for `drop_off_ui`.
@@ -75,8 +100,8 @@ const MAINTENANCE_SESSIONS_CLOSED_CAP: usize = 0;
 const MAINTENANCE_CACHE_SHOWN_CAP: usize = 2;
 /// Maximum `CachedReview` snapshots kept across quiet maintenance when Review is closed.
 const MAINTENANCE_CACHE_CLOSED_CAP: usize = 1;
-/// Maximum size (`512 KiB`) of the single warm `CachedReview` snapshot retained for instant reopen
-/// when Review is closed and cooled (or on `Maintenance` / `FullRest`).
+/// Maximum total entry size (`512 KiB`, including `files`, `meta`, `listed`, and `folders`) of the
+/// single warm `CachedReview` snapshot retained for instant reopen under `ClosedRelease`.
 const CLOSED_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 impl SessionReview {
@@ -118,10 +143,15 @@ impl ReviewPane {
             || !self.waiting.is_empty()
     }
 
-    /// Monotonic activity stamp bumped on diff loads and cache updates, unaffected by reclaim
-    /// trims so closed-panel cooling detects reopen/reload activity between sweeps.
-    pub fn activity_seq(&self) -> u64 {
-        self.session_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.cache_seq
+    /// Monotonic `(session_seq, cache_seq)` stamp bumped on diff loads and cache updates,
+    /// unaffected by reclaim trims so closed-panel cooling detects reopen/reload activity.
+    pub fn activity_seq(&self) -> (u64, u64) {
+        (self.session_seq, self.cache_seq)
+    }
+
+    /// Whether a live diff fetch is currently in flight.
+    pub fn diff_fetch_pending(&self) -> bool {
+        self.diff_fetch.is_pending()
     }
 
     /// Cheap single-window pre-check for closed-panel 30 s `SweepMode::Active` sweeps so clean
@@ -131,19 +161,19 @@ impl ReviewPane {
         &self,
         active_session: Option<&str>,
         active_dir: Option<&str>,
-        release_active: bool,
+        mode: ReviewSweepMode,
     ) -> bool {
         let heavy_or_full = self.sessions.iter().any(|(id, sr)| {
-            !self.is_heavy_pinned(id, active_session, release_active)
+            !self.is_heavy_pinned(id, active_session, mode)
                 && (sr.has_heavy_diffs() || sr.has_full_texts())
         });
         let orphaned_waiting = self.waiting.iter().any(|sid| !self.sessions.contains_key(sid));
-        let extra_cache = self.has_extra_cache(active_session, active_dir, false, release_active);
+        let extra_cache = self.has_extra_cache(active_session, active_dir, mode);
         heavy_or_full || orphaned_waiting || extra_cache
     }
 
-    fn maintenance_caps(review_shown: bool) -> (usize, usize) {
-        if review_shown {
+    fn maintenance_caps(mode: ReviewSweepMode) -> (usize, usize) {
+        if mode.is_shown() {
             (MAINTENANCE_SESSIONS_SHOWN_CAP, MAINTENANCE_CACHE_SHOWN_CAP)
         } else {
             (MAINTENANCE_SESSIONS_CLOSED_CAP, MAINTENANCE_CACHE_CLOSED_CAP)
@@ -152,7 +182,11 @@ impl ReviewPane {
 
     /// Whether session `id` has in-flight diff, file-text, listing, or folder work.
     fn is_session_in_flight(&self, id: &str) -> bool {
-        let asked_id = self.asked.as_ref().map(|(sid, ..)| sid.as_str());
+        let asked_id = self
+            .diff_fetch
+            .is_pending()
+            .then_some(self.asked.as_ref().map(|(sid, ..)| sid.as_str()))
+            .flatten();
         let file_fetch_id = self
             .file_fetch
             .is_pending()
@@ -174,8 +208,8 @@ impl ReviewPane {
     }
 
     /// Whether session `id` is pinned against heavy-diff / `full_texts` release.
-    fn is_heavy_pinned(&self, id: &str, active_session: Option<&str>, release_active: bool) -> bool {
-        if release_active {
+    fn is_heavy_pinned(&self, id: &str, active_session: Option<&str>, mode: ReviewSweepMode) -> bool {
+        if mode.releases_active() {
             self.is_session_in_flight(id)
         } else {
             self.is_session_pinned(id, active_session)
@@ -209,14 +243,13 @@ impl ReviewPane {
         &self,
         active_session: Option<&str>,
         active_dir: Option<&str>,
-        review_shown: bool,
-        release_active: bool,
+        mode: ReviewSweepMode,
     ) -> bool {
-        if !review_shown && release_active {
+        if mode.releases_active() {
             return self.cache.len() > MAINTENANCE_CACHE_CLOSED_CAP
-                || self.cache.values().any(|v| v.bytes > CLOSED_CACHE_MAX_BYTES);
+                || self.cache.values().any(|v| cache_entry_total_bytes(v) > CLOSED_CACHE_MAX_BYTES);
         }
-        let (_, cache_cap) = Self::maintenance_caps(review_shown);
+        let (_, cache_cap) = Self::maintenance_caps(mode);
         self.cache.len() > cache_cap && {
             let active_dir_key = active_dir.filter(|d| !d.is_empty()).map(dir_key);
             let active_ptr = self.active_files_ptr(active_session);
@@ -251,7 +284,7 @@ impl ReviewPane {
         };
         self.cache
             .iter()
-            .filter(|(_, v)| v.bytes <= CLOSED_CACHE_MAX_BYTES)
+            .filter(|(_, v)| cache_entry_total_bytes(v) <= CLOSED_CACHE_MAX_BYTES)
             .max_by_key(|(k, v)| (tier(k), v.seq))
             .map(|(k, _)| k.clone())
     }
@@ -262,11 +295,9 @@ impl ReviewPane {
         kept_ids: &HashSet<&str>,
         active_session: Option<&str>,
         active_dir: Option<&str>,
-        review_shown: bool,
-        release_active: bool,
+        mode: ReviewSweepMode,
     ) -> bool {
-        let release_active = !review_shown && release_active;
-        let (session_cap, _) = Self::maintenance_caps(review_shown);
+        let (session_cap, _) = Self::maintenance_caps(mode);
         let closed_removable = self
             .sessions
             .keys()
@@ -274,33 +305,32 @@ impl ReviewPane {
         let heavy_count = self.sessions.values().filter(|sr| sr.has_heavy_diffs()).count();
         let extra_heavy = heavy_count > session_cap
             && self.sessions.iter().any(|(id, sr)| {
-                sr.has_heavy_diffs() && !self.is_heavy_pinned(id, active_session, release_active)
+                sr.has_heavy_diffs() && !self.is_heavy_pinned(id, active_session, mode)
             });
         let cold_full_texts = self.sessions.iter().any(|(id, sr)| {
-            !self.is_heavy_pinned(id, active_session, release_active) && sr.has_full_texts()
+            !self.is_heavy_pinned(id, active_session, mode) && sr.has_full_texts()
         });
-        let extra_cache = self.has_extra_cache(active_session, active_dir, review_shown, release_active);
+        let extra_cache = self.has_extra_cache(active_session, active_dir, mode);
         closed_removable || extra_heavy || cold_full_texts || extra_cache
     }
 
-    /// Trims Review diff payloads and excess snapshots during quiet maintenance / rest / closed sweeps:
+    /// Trims Review diff payloads and excess snapshots according to `mode`:
     /// - Drops entire `SessionReview` entries only for closed sessions (`!kept_ids.contains(id)`).
-    /// - Releases only heavy diff data / cold `full_texts` on still-open inactive tabs — and on
-    ///   `active_session` too when `!review_shown && release_active` — preserving `active_path`,
-    ///   `mode`, collapsed `tree` folders, narrow open paths, and `find_query`.
-    /// - When `!review_shown && release_active`, caps `cache` to at most `1` compact snapshot
-    ///   (`<= 512 KiB`) for instant reopen; otherwise pins `active_session` and its snapshots.
+    /// - Releases heavy diff data / cold `full_texts` on still-open inactive tabs — and on
+    ///   `active_session` too under [`ReviewSweepMode::ClosedRelease`] — preserving `active_path`,
+    ///   `mode`, collapsed `tree` folders, narrow open paths, and `find_query`, and clearing
+    ///   `self.asked` for released sessions so reopening never skips its refetch.
+    /// - Under [`ReviewSweepMode::ClosedRelease`], caps `cache` to at most `1` compact snapshot
+    ///   (`<= 512 KiB` total) for instant reopen; otherwise pins `active_session` and its snapshots.
     /// - Always pins any session with in-flight diff, file-text, listing, or folder requests.
     pub fn trim_maintenance(
         &mut self,
         kept_ids: &HashSet<&str>,
         active_session: Option<&str>,
         active_dir: Option<&str>,
-        review_shown: bool,
-        release_active: bool,
+        mode: ReviewSweepMode,
     ) {
-        let release_active = !review_shown && release_active;
-        let (session_cap, cache_cap) = Self::maintenance_caps(review_shown);
+        let (session_cap, cache_cap) = Self::maintenance_caps(mode);
         let closed: Vec<String> = self
             .sessions
             .keys()
@@ -308,6 +338,9 @@ impl ReviewPane {
             .cloned()
             .collect();
         for id in closed {
+            if self.asked.as_ref().is_some_and(|(sid, ..)| sid == &id) {
+                self.asked = None;
+            }
             if let Some(evicted) = self.sessions.remove(&id) {
                 evicted.drop_heavy_off_ui();
             }
@@ -320,23 +353,25 @@ impl ReviewPane {
             let oldest = self
                 .sessions
                 .iter()
-                .filter(|(k, sr)| sr.has_heavy_diffs() && !self.is_heavy_pinned(k.as_str(), active_session, release_active))
+                .filter(|(k, sr)| sr.has_heavy_diffs() && !self.is_heavy_pinned(k.as_str(), active_session, mode))
                 .min_by_key(|(_, sr)| sr.last_used)
                 .map(|(k, _)| k.clone());
             let Some(id) = oldest else { break };
+            if self.asked.as_ref().is_some_and(|(sid, ..)| sid == &id) {
+                self.asked = None;
+            }
             if !kept_ids.contains(id.as_str()) && active_session != Some(id.as_str()) {
                 if let Some(evicted) = self.sessions.remove(&id) {
                     evicted.drop_heavy_off_ui();
                 }
             } else if let Some(sr) = self.sessions.get_mut(&id) {
-                sr.clear_full_texts();
                 let _ = sr.release_heavy_diffs();
             }
         }
         let clear_ids: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(id, sr)| !self.is_heavy_pinned(id, active_session, release_active) && sr.has_full_texts())
+            .filter(|(id, sr)| !self.is_heavy_pinned(id, active_session, mode) && sr.has_full_texts())
             .map(|(id, _)| id.clone())
             .collect();
         for id in clear_ids {
@@ -345,11 +380,11 @@ impl ReviewPane {
             }
         }
         let active_dir_key = active_dir.filter(|d| !d.is_empty()).map(dir_key);
-        if release_active {
+        if mode.releases_active() {
             let mut drop_keys: Vec<ReviewCacheKey> = self
                 .cache
                 .iter()
-                .filter(|(_, v)| v.bytes > CLOSED_CACHE_MAX_BYTES)
+                .filter(|(_, v)| cache_entry_total_bytes(v) > CLOSED_CACHE_MAX_BYTES)
                 .map(|(k, _)| k.clone())
                 .collect();
             if self.cache.len().saturating_sub(drop_keys.len()) > cache_cap {
@@ -357,7 +392,10 @@ impl ReviewPane {
                 drop_keys.extend(
                     self.cache
                         .iter()
-                        .filter(|(k, v)| v.bytes <= CLOSED_CACHE_MAX_BYTES && keep_key.as_ref() != Some(*k))
+                        .filter(|(k, v)| {
+                            cache_entry_total_bytes(v) <= CLOSED_CACHE_MAX_BYTES
+                                && keep_key.as_ref() != Some(*k)
+                        })
                         .map(|(k, _)| k.clone()),
                 );
             }
@@ -392,6 +430,28 @@ impl ReviewPane {
             self.sessions.shrink_to(self.sessions.len());
         }
     }
+}
+
+fn cache_entry_total_bytes(entry: &CachedReview) -> usize {
+    let meta = entry.meta.iter().fold(
+        entry.meta.len().saturating_mul(std::mem::size_of::<ReviewFileMeta>()),
+        |b, m| b.saturating_add(m.path.capacity()),
+    );
+    let listed = entry.listed.iter().fold(
+        entry.listed.len().saturating_mul(std::mem::size_of::<String>()),
+        |b, s| b.saturating_add(s.capacity()),
+    );
+    let folders = entry.folders.iter().fold(
+        entry.folders.capacity().saturating_mul(std::mem::size_of::<String>()),
+        |b, s| b.saturating_add(s.capacity()),
+    );
+    entry
+        .bytes
+        .saturating_add(meta)
+        .saturating_add(listed)
+        .saturating_add(folders)
+        .saturating_add(entry.branch_current.as_ref().map_or(0, String::capacity))
+        .saturating_add(entry.branch_default.as_ref().map_or(0, String::capacity))
 }
 
 pub(crate) fn meta_slice_bytes(meta: &SharedSlice<ReviewFileMeta>, seen: &mut HashSet<usize>) -> usize {
@@ -436,13 +496,13 @@ pub(crate) fn tree_bytes(tree: &TreeModel<FileNode<ReviewFileMeta>>) -> usize {
     total
 }
 
-pub(crate) fn session_extra_bytes(sid: &str, sr: &SessionReview, seen: &mut HashSet<usize>) -> usize {
+pub(crate) fn session_extra_bytes(sid_cap: usize, sr: &SessionReview, seen: &mut HashSet<usize>) -> usize {
     let folders = sr
         .folders
         .capacity()
         .saturating_mul(std::mem::size_of::<String>() + std::mem::size_of::<Listing>() + 1)
         .saturating_add(sr.folders.keys().fold(0usize, |b, k| b.saturating_add(k.capacity())));
-    sid.len()
+    sid_cap
         .saturating_add(sr.diffs.estimated_bytes_dedup(seen))
         .saturating_add(sr.narrow.estimated_bytes_dedup(seen))
         .saturating_add(meta_slice_bytes(&sr.meta, seen))
