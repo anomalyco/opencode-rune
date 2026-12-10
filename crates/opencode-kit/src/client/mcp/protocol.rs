@@ -1,14 +1,13 @@
 //! Shared MCP JSON-RPC 2.0 frame dispatch and payload formatting for native and web transports.
 
-use std::sync::mpsc::Sender;
-
 use rune_core::Waker;
 use serde_json::{Value, json};
 
 use super::{
-    ClientMcpOptions, Conn, McpCall, McpTool, Outbound, Outbox, PROTOCOL_VERSION,
+    CallSink, ClientMcpOptions, Conn, McpCall, McpTool, Outbound, Outbox, PROTOCOL_VERSION,
     SESSION_ID_META_KEY, Shared, lock, mark_ready, transition,
 };
+use crate::client::Server;
 
 /// What goes on the socket for an answer or a tool-list change; an answer settles a call.
 pub(super) fn outbound_message(out: Outbound, in_flight: &mut usize) -> Value {
@@ -25,10 +24,11 @@ pub(super) fn outbound_message(out: Outbound, in_flight: &mut usize) -> Value {
 /// gone), a `tools/call` goes to the app. False when the app stopped taking calls.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_frame(
+    server: &Server,
     send: &mut dyn FnMut(&Value) -> bool,
     raw: &str,
     options: &ClientMcpOptions,
-    calls: &Sender<McpCall>,
+    calls: &CallSink,
     waker: &Waker,
     shared: &Shared,
     out: &Outbox,
@@ -104,7 +104,7 @@ pub(super) fn handle_frame(
                 session_id,
                 reply: Some((id, out.clone())),
             };
-            if calls.send(call).is_err() {
+            if !calls.send(server, call) {
                 return false;
             }
             *in_flight += 1;

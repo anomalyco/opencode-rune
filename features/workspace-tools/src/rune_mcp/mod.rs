@@ -67,6 +67,7 @@ static GLOBAL_HUB: OnceLock<Arc<RuneMcpHub>> = OnceLock::new();
 
 type EndpointKey = (String, u64);
 type FolderKey = (EndpointKey, String);
+type ParkedBusy = HashMap<ServerKey, (BTreeMap<String, String>, HashSet<String>)>;
 
 fn global_hub() -> Arc<RuneMcpHub> {
     GLOBAL_HUB.get_or_init(RuneMcpHub::new).clone()
@@ -164,7 +165,10 @@ struct HubInner {
     windows: HashMap<(u64, EndpointKey), WindowEntry>,
     /// Open connections and whether `browser_*` tools were suppressed in the last pushed catalog.
     connections: HashMap<FolderKey, (ClientMcp, bool)>,
-    routers: HashMap<EndpointKey, Sender<McpCall>>,
+    /// Single shared router channel (`desktop-rune-mcp-router`), spawned lazily on first
+    /// connection and dropped when all connections close so idle processes hold zero router
+    /// threads and multi-server windows hold at most one.
+    router: Option<Sender<(Server, McpCall)>>,
     /// Per `(window_id, EndpointKey)` set of session IDs actively suppressing legacy `browser_*`
     /// calls because `experimental.browser` v4 is attached (or in short transient reconnect).
     browser_rpc_attached: HashMap<(u64, EndpointKey), BTreeSet<String>>,
@@ -190,7 +194,7 @@ impl RuneMcpHub {
             inner: Mutex::new(HubInner {
                 windows: HashMap::new(),
                 connections: HashMap::new(),
-                routers: HashMap::new(),
+                router: None,
                 browser_rpc_attached: HashMap::new(),
                 tools_generation: tools::generation(),
                 reconnect_min,
@@ -238,11 +242,18 @@ impl RuneMcpHub {
         attached.then_some(RPC_ATTACHED_BROWSER_MCP_ERROR)
     }
 
-    /// The window shows `entry`'s server now. Its entries for the other servers it still has tabs on
-    /// (`keep`) stay, routing nothing, so a tab switch between servers keeps every server's
-    /// connections open (Desktop's TUI holds its one connection until what it serves changes); an
-    /// entry for a server the window no longer has tabs on goes, and its connections with it.
-    fn update_window(self: &Arc<Self>, window_id: u64, entry: WindowEntry, keep: &HashSet<ServerKey>, retired: Vec<parents::ParentsMap>) {
+    /// The window shows `entry`'s server now. Entries for parked servers still in `keep` drop
+    /// `routed_*` and retain only folders/roots of actively busy tabs (clearing `folders` and
+    /// `open_roots` on idle parked servers so dead `opencode-mcp-rune` connections close); entries
+    /// outside `keep` are removed along with their connections.
+    fn update_window(
+        self: &Arc<Self>,
+        window_id: u64,
+        entry: WindowEntry,
+        keep: &HashSet<ServerKey>,
+        parked_busy: &ParkedBusy,
+        retired: Vec<parents::ParentsMap>,
+    ) {
         let (to_drop, old_entry, dropped) = {
             let mut inner = lock(&self.inner);
             let Some(key) = entry.server.as_ref().map(Server::endpoint_key) else {
@@ -250,12 +261,31 @@ impl RuneMcpHub {
                 return close_later(Vec::new(), [entry], retired);
             };
             let dropped = take_windows(&mut inner.windows, |w, win| w == window_id && !keep.contains(&win.runtime));
+            let mut parked_changed = false;
             for win in inner.windows.iter_mut().filter_map(|((w, k), win)| (*w == window_id && *k != key).then_some(win)) {
                 win.routed_exact = None;
                 win.routed_root = None;
-                win.open_roots.clear();
+                match parked_busy.get(&win.runtime) {
+                    Some((busy_folders, busy_roots)) => {
+                        if win.folders != *busy_folders {
+                            win.folders = busy_folders.clone();
+                            parked_changed = true;
+                        }
+                        if win.open_roots != *busy_roots {
+                            win.open_roots = busy_roots.clone();
+                        }
+                    }
+                    None => {
+                        if !win.folders.is_empty() {
+                            win.folders.clear();
+                            parked_changed = true;
+                        }
+                        win.open_roots.clear();
+                    }
+                }
             }
             let needs_reconcile = !dropped.is_empty()
+                || parked_changed
                 || inner.tools_generation != tools::generation()
                 || inner.windows.get(&(window_id, key.clone())).is_none_or(|prev| {
                     prev.runtime.is_sidecar() != entry.runtime.is_sidecar()
@@ -350,25 +380,25 @@ impl RuneMcpHub {
             }
         }
 
-        inner
-            .routers
-            .retain(|srv_key, _| wanted.keys().any(|(ep, _)| ep == srv_key));
+        if wanted.is_empty() {
+            inner.router = None;
+        }
 
         for (key, (srv, dir)) in wanted {
             if inner.connections.contains_key(&key) {
                 continue;
             }
-            let srv_key = key.0.clone();
-            let call_tx = match inner.routers.get(&srv_key) {
+            let call_tx = match &inner.router {
                 Some(tx) => tx.clone(),
                 None => {
-                    let (tx, rx) = channel();
+                    let (tx, rx) = channel::<(Server, McpCall)>();
                     let weak = Arc::downgrade(hub);
-                    let router_srv = srv.clone();
-                    // A thread natively; drained between a page's events in a browser (`rune::task::serve`).
+                    // One shared thread natively; drained between page events in a browser (`rune::task::serve`).
                     let mut parent_cache = HashMap::new();
-                    drop(rune::task::serve("desktop-rune-mcp-router", rx, move |call| route(&weak, &router_srv, &mut parent_cache, call)));
-                    inner.routers.insert(srv_key, tx.clone());
+                    drop(rune::task::serve("desktop-rune-mcp-router", rx, move |(router_srv, call)| {
+                        route(&weak, &router_srv, &mut parent_cache, call)
+                    }));
+                    inner.router = Some(tx.clone());
                     tx
                 }
             };
@@ -380,23 +410,9 @@ impl RuneMcpHub {
             opts.reconnect_max = if fast_local { Duration::from_secs(2) } else { inner.reconnect_max };
             opts.unsupported_retry = inner.unsupported_retry;
 
-            let weak_for_wake = Arc::downgrade(hub);
-            let wake_srv = srv.clone();
-            let waker: Waker = Arc::new(move || {
-                if let Some(h) = weak_for_wake.upgrade() {
-                    let wakers: Vec<Waker> = lock(&h.inner)
-                        .windows
-                        .values()
-                        .filter(|w| w.server.as_ref().is_some_and(|s| s.same_target(&wake_srv)))
-                        .map(|w| w.waker.clone())
-                        .collect();
-                    for w in wakers {
-                        w();
-                    }
-                }
-            });
-
-            let conn = srv.connect_client_mcp_with(opts, call_tx, waker);
+            // `ClientMcpStatus` transitions are unobserved; incoming `tools/call` requests wake
+            // the target window directly inside `route` via `win.waker`.
+            let conn = srv.connect_client_mcp_routed(opts, call_tx, Arc::new(|| {}));
             inner.connections.insert(key, (conn, suppress));
         }
 
@@ -707,12 +723,21 @@ pub fn sync_window(host: &dyn RuneMcpHost) {
     // above): idle background tabs do not invoke MCP tools, and holding a persistent WebSocket
     // per idle tab boots every restored tab's server location (and its stdio MCP servers) at
     // launch and re-boots evicted locations on reconnect.
+    let mut parked_busy: ParkedBusy = HashMap::new();
     for i in 0..tab_count {
         if let Some(t) = host.tab_at(i)
-            && t.server == &active
             && t.busy
         {
-            add(host.session(t.id).map_or(t.directory, |info| info.directory.as_str()));
+            if t.server == &active {
+                add(host.session(t.id).map_or(t.directory, |info| info.directory.as_str()));
+            } else {
+                let d = clean_dir(t.directory);
+                if !d.is_empty() {
+                    let (p_folders, p_roots) = parked_busy.entry(t.server.clone()).or_default();
+                    p_folders.entry(folder_key(&d)).or_insert(d);
+                    p_roots.insert(t.id.to_owned());
+                }
+            }
         }
     }
 
@@ -745,11 +770,12 @@ pub fn sync_window(host: &dyn RuneMcpHost) {
         tx: mcp.tx.clone(),
         waker: mcp.waker.clone(),
     };
-    mcp.hub.update_window(mcp.window_id, entry, &keep, retired);
+    mcp.hub.update_window(mcp.window_id, entry, &keep, &parked_busy, retired);
 }
 
-/// Closes connections and frees retired large parent maps off the UI thread so WebSocket joins
-/// (330-820 ms on cross-server tab switch) and bulk string frees do not stall interactive frames.
+/// Closes connections and frees retired large parent maps off the UI thread via Rune's shared
+/// task pool so WebSocket joins (330-820 ms on cross-server tab switch) and bulk string frees do
+/// not stall interactive frames or spawn dedicated OS threads on the UI thread.
 fn close_later(conns: Vec<ClientMcp>, entries: impl IntoIterator<Item = WindowEntry>, mut retired: Vec<parents::ParentsMap>) {
     for e in entries {
         parents::collect_retirable(e.known_parents, &mut retired);
@@ -758,7 +784,7 @@ fn close_later(conns: Vec<ClientMcp>, entries: impl IntoIterator<Item = WindowEn
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    drop(std::thread::Builder::new().name("desktop-rune-mcp-close".into()).spawn(move || drop((conns, retired))));
+    drop(rune::task::spawn("desktop-rune-mcp-close", move || drop((conns, retired))));
     #[cfg(target_arch = "wasm32")]
     drop((conns, retired));
 }
