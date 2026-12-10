@@ -26,6 +26,16 @@ const UNASSIGNED: TextStyle = TITLE.features("\"tnum\"");
 /// Reserved capture id for the single-chord terminal leader key (`Settings::terminal_leader_key`).
 pub const LEADER_KEY_ID: &str = "terminal.leaderKey";
 
+/// Whether `chord` carries a shortcut modifier suitable for a terminal leader prefix.
+/// Disallows bare and Shift-only keys so normal terminal typing can never be locked out.
+fn has_leader_modifier(chord: Chord) -> bool {
+    chord.has(ChordMod::Primary)
+        || chord.has(ChordMod::Ctrl)
+        || chord.has(ChordMod::Alt)
+        || chord.has(ChordMod::Super)
+        || chord.has(ChordMod::Hyper)
+}
+
 #[derive(Default)]
 pub struct State {
     pub filter: TextEdit,
@@ -125,6 +135,9 @@ impl Capture {
             }
             (Event::Stroke { chord, taken }, Some(id)) => {
                 if id == LEADER_KEY_ID {
+                    if !has_leader_modifier(chord) {
+                        return Vec::new();
+                    }
                     *self = Self::Idle;
                     return vec![Effect::Bind { id, spec: chord.to_string() }];
                 }
@@ -601,6 +614,9 @@ pub fn key(s: &mut dyn SettingsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // Terminal leader key is a prefix inside the terminal and may intentionally reuse any
             // single chord without conflicting with app shortcuts.
             if id == LEADER_KEY_ID {
+                if !has_leader_modifier(chord) {
+                    return true;
+                }
                 dispatch(s, Event::Stroke { chord, taken: Vec::new() });
                 return true;
             }

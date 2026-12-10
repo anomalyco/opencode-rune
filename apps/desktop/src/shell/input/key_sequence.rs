@@ -223,8 +223,12 @@ pub(crate) fn terminal_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> TerminalK
     }
 
     // Multi-stroke chords bound in Settings › Shortcuts also work inside the terminal without
-    // hijacking unmodified typing.
-    if terminal_chord_key(s, ev, tx) {
+    // hijacking unmodified typing. When a terminal leader key is set, skip starting new chords
+    // here so unarmed Ctrl/Alt shortcuts pass straight to the PTY (while still finishing any
+    // pending chord).
+    if (leader_key.is_none() || s.kernel.slots.untracked(&SEQUENCE).machine.is_pending())
+        && terminal_chord_key(s, ev, tx)
+    {
         return TerminalKeyIntercept::Consumed;
     }
 
@@ -342,11 +346,14 @@ fn synthesize_shorthand(ev: &KeyEvent, tx: &Tx, primary: bool, mac: bool) -> Opt
             if c == ' ' {
                 Key::Text(" ".into())
             } else {
-                let base = tx
-                    .key_base()
-                    .filter(|b| b.is_ascii() && !b.is_whitespace())
-                    .unwrap_or(c)
-                    .to_ascii_lowercase();
+                let base = if ev.mods.shift && c.is_ascii_punctuation() {
+                    c
+                } else {
+                    tx.key_base()
+                        .filter(|b| b.is_ascii() && !b.is_whitespace())
+                        .unwrap_or(c)
+                        .to_ascii_lowercase()
+                };
                 if primary { Key::Command(base) } else { Key::Text(base.to_string()) }
             }
         }

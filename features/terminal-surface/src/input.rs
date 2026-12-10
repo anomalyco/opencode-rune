@@ -387,6 +387,7 @@ fn echo_fixture_key(st: &StreamHandle, ev: &KeyEvent, short_dir: &str) {
 
 fn map_key_event(ev: &KeyEvent) -> Option<KeyInput> {
     let m = ev.mods;
+    let ctrl = m.ctrl || (!cfg!(target_os = "macos") && m.cmd);
     let (key, text, unshifted) = match &ev.key {
         Key::Enter => (GhosttyKey::Enter, None, Some('\r' as u32)),
         Key::Backspace => (GhosttyKey::Backspace, None, Some(0x7f)),
@@ -428,13 +429,17 @@ fn map_key_event(ev: &KeyEvent) -> Option<KeyInput> {
             let mut chars = s.chars();
             let first = chars.next()?;
             if chars.next().is_none() {
-                let folded = if m.ctrl && matches!(first, '\u{01}'..='\u{1a}') {
-                    char::from(first as u8 + 0x60)
+                let folded = if ctrl {
+                    match first {
+                        '\0' => ' ',
+                        '\u{01}'..='\u{1a}' => char::from(first as u8 + 0x60),
+                        _ => first,
+                    }
                 } else {
                     first
                 };
                 let (gk, base_cp) = char_to_ghostty_key(folded);
-                let txt = (!m.ctrl && !m.alt && !logo_held(m)).then(|| s.clone());
+                let txt = (!ctrl && !m.alt && !logo_held(m)).then(|| s.clone());
                 (gk, txt, Some(base_cp))
             } else {
                 (GhosttyKey::Unidentified, Some(s.clone()), Some(first as u32))
@@ -447,7 +452,7 @@ fn map_key_event(ev: &KeyEvent) -> Option<KeyInput> {
         key,
         action: KeyAction::Press,
         shift: m.shift,
-        ctrl: m.ctrl || (!cfg!(target_os = "macos") && m.cmd),
+        ctrl,
         alt: m.alt,
         cmd: logo_held(m),
         text,

@@ -4,7 +4,7 @@
 //! `pty.*` events.
 
 use opencode_kit::persistent_pty::parse_persistent_pty_info;
-use opencode_ui::keymap::{Bind, logo_held};
+use opencode_ui::keymap::{Bind, logo_held, sequence};
 use rune::{Drag, El, Ime, Key, KeyEvent, PointerPress, Tx, icon, row, text};
 use serde_json::Value;
 use opencode_ui::palette::Pal;
@@ -166,7 +166,7 @@ pub fn key_terminal(host: &mut dyn TerminalSurfaceHost, ev: &KeyEvent, tx: &mut 
     } else {
         input::DispatchMode::Standard
     };
-    let is_fired_chord = matches!(ev.key, Key::Modifier { .. });
+    let is_fired_chord = sequence::fired_is("").is_some();
     let mac_legacy_logo = cfg!(target_os = "macos")
         && logo_held(ev.mods)
         && host
