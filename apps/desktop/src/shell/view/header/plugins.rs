@@ -252,7 +252,7 @@ pub(crate) fn context_snapshot(s: &App, sid: &str, t: Option<&Transcript>) -> Co
 }
 
 #[inline]
-fn with_colon_key<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
+pub(crate) fn with_colon_key<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
     let len = a.len().saturating_add(1).saturating_add(b.len());
     if len <= 128 {
         let mut buf = [0u8; 128];
@@ -311,8 +311,10 @@ fn context_usage(s: &App, info: &SessionInfo, t: Option<&Transcript>) -> Context
         false
     } else if let Some(model_id) = model.filter(|m| !m.is_empty()) {
         let prov = provider.unwrap_or("");
-        let listed = catalog.models.iter().any(|m| m.provider == prov && m.id == model_id);
-        !listed || with_colon_key(prov, model_id, |key| catalog.paid.contains(key))
+        with_colon_key(prov, model_id, |key| {
+            let listed = catalog.models.find_key(key).is_some_and(|m| m.provider == prov && m.id == model_id);
+            !listed || catalog.paid.contains(key)
+        })
     } else {
         true
     };

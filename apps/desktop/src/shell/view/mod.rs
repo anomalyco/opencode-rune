@@ -95,7 +95,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     session_view::knobs::sync_tables(&s.diag.knobs);
     s.appearance_state.motion.note_system(cx.system_reduced_motion());
     // Pages draw in the app's scheme, as Desktop's follow its `nativeTheme.themeSource`.
-    s.workspace_panes.browser.host.set_color_scheme(s.dark(cx));
+    rune::Tracked::untracked(&s.workspace_panes.browser).host.set_color_scheme(s.dark(cx));
     // Desktop's `(max-width: 767px)`: the shell's width, read once it crosses or while narrow.
     let width = cx.layout_with("zoom", move |r| r[2].min(crate::narrow::machine::BREAKPOINT));
     let was_narrow = s.layout.narrow.is_narrow();
@@ -137,7 +137,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // in Desktop's DOM.
     cx.web_focus();
     // The debug bar's FOCUS: every control shows its focus ring.
-    if s.plugins.force_focus {
+    if rune::Tracked::untracked(&s.plugins).force_focus {
         cx.force_focus_rings();
     }
     // Tooltips are Desktop's compact `Tooltip` (`tooltip.css`, `opencode#66789`), placed and timed
@@ -422,7 +422,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
             .radius(10.0).fill(p.bg_base).elevate(p.raised).clip_soft(0.0);
         if switching { frame.motion(GLIDE).raise() } else { frame.motion(crate::panels::view::SIDE_SPRING).motion_snaps() }
     };
-    let page = col()
+    let page = scope_draft_exit(s, col()
         .key("panel")
         .role("main")
         .on_background_press(|s: &mut App| {
@@ -446,7 +446,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_region(s, p, panel_sz.0),
         } })
-        .child(crate::dropzone::overlay(s, p, panel_sz));
+        .child(crate::dropzone::overlay(s, p, panel_sz)));
     let panel = if inset_l + inset_r > 0.0 {
         surface(col().key("panel-frame").pl(inset_l).pr(inset_r)).child(page.grow(1.0).w_full().min_h(0.0))
     } else {
@@ -662,11 +662,21 @@ fn draft_region(s: &App, p: &Pal, panel_w: f32) -> El {
             crate::plugin_host::services::composer_state::ghost_version(s),
         ),
         (s.kernel.slots.version(&crate::egg::EGG), s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE), draft_location::used_state()),
-        rune::Tracked::untracked(&s.composer),
+        composer::selected_model_badge(s),
+        (
+            rune::Tracked::untracked(&s.composer),
+            composer::composer_launch_token(s),
+            session_view::TimelineHost::reduced_motion(s),
+        ),
     );
     let page = rune::region_with("draft", inputs, || draft_page(s, p, panel_w));
     if *s.diag.debug {
-        col().key("draft-debug-wrap").grow(1.0).w_full().min_h(0.0).child(page).child(status_bar(s, p, None))
+        draft::apply_draft_root_transition(s, col().key("draft-debug-wrap"))
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .child(page)
+            .child(status_bar(s, p, None))
     } else {
         page
     }

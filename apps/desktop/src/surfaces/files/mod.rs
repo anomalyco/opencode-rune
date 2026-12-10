@@ -116,7 +116,7 @@ impl FilesHost for App {
         } else {
             crate::surfaces::browser::links::LinkSource::Chat
         };
-        self.route_web_or_app_link(sid, url, source, None, tx);
+        self.route_web_or_app_link(sid, url, source, crate::surfaces::browser::links::LinkOpen::Click, tx);
     }
 
     fn open_in_current(&self) -> Option<OpenInCurrent> {
@@ -402,6 +402,14 @@ impl FilesHost for App {
 }
 
 impl App {
+    /// Whether any concrete `file:*` tab or the workspace file tree is currently visible.
+    pub(crate) fn files_visible(&self) -> bool {
+        if self.narrow() {
+            return self.narrow_view().starts_with("file");
+        }
+        !self.visible_file_tabs().is_empty() || self.files_tree_shown_session().is_some()
+    }
+
     /// Returns `(session_id, Some(file_path) | None /* file:open */)` when a `file:*` tab is active & visible:
     /// the routed session, which the tab draws for (a subagent on its root's strip).
     pub fn active_file_tab(&self) -> Option<(String, Option<String>)> {

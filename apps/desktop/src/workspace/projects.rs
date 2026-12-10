@@ -127,6 +127,7 @@ impl ProjectsHost for App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (
             crate::servers::version(),
+            crate::servers::local_server_version(),
             crate::servers::runtime::version(),
             crate::servers::runtime::sidecar_stamp(),
             crate::plugin_host::server_sources::version(),
@@ -149,7 +150,7 @@ impl ProjectsHost for App {
         }
         (
             (Tracked::id(&self.projects), Tracked::version(&self.projects)),
-            (Tracked::id(&self.sessions), Tracked::version(&self.sessions)),
+            crate::session_cost::sessions_structural_version(self),
             (Tracked::id(&self.recent_page), Tracked::version(&self.recent_page)),
             self.project_state.home_sync_stamp(),
             (

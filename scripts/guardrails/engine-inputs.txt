@@ -1,7 +1,7 @@
 # Written by scripts/guardrails/engine-revision.mjs --write: the engine's inputs at this ENGINE_REVISION.
 # Inputs: apps/browser-engine, crates/browser-policy, crates/browser-extensions/src/icon.rs, crates/browser-extensions/src/integrity.rs, crates/browser-extensions/src/manifest.rs, crates/browser-pane/src/device.rs
-# same-revision: perf(browser-policy): bypass core::fmt and intermediate allocations in preview URL helpers with byte-identical output
-revision 44
+# same-revision: perf(browser-engine,browser-extensions): single-syscall filesystem I/O in downloads and extension integrity with identical observable behavior
+revision 45
 0a006ceedcb72b86a2aa4d7497ff9a21fddfd428 apps/browser-engine/Cargo.lock
 931b2a947cc75a343a0577a9e903596a6c147ee0 apps/browser-engine/Cargo.toml
 528bfc2bc7bfcd5183505505f91f9750e57e325b apps/browser-engine/build.rs
@@ -35,7 +35,7 @@ a79fe0c7779af73de8bf82ef2c88f4e99cbc9de7 apps/browser-engine/src/dmabuf_frames/e
 5ad84a47a8773d96b3e528c309fb6abfca98a87c apps/browser-engine/src/dmabuf_frames/trace.rs
 3be8784a966b97a3fdf2fb8bc49c7ab43e033465 apps/browser-engine/src/dmabuf_frames/transport.rs
 9d5977512f2cab620dbefdfb3b79ef86d24368f7 apps/browser-engine/src/dmabuf_frames/watchdog.rs
-7f0007b384bb5b2b616d3210a4359b93579c8cfd apps/browser-engine/src/downloads.rs
+62f55c3a0c8560b1e51f65672147aeb92d47b6dc apps/browser-engine/src/downloads.rs
 90c52ca96ba7d3d0d0dd4e0dd626db5fe963dc22 apps/browser-engine/src/engine.rs
 699dfe7caeefa702459954afa8916e642db091e3 apps/browser-engine/src/engine/dispatch.rs
 48671e17e89e28f8fbc679c6cde73e671482525b apps/browser-engine/src/engine/emulation.rs
@@ -106,14 +106,14 @@ d70dc28e9dda7c5760247976664746bec58ee6e5 apps/browser-engine/src/preview/scheme.
 a06ab7d55e4de31551afec50cd50d0da2aff42fb apps/browser-engine/src/wire.rs
 895c3e81fa9b2bb3d89ec8e0566987aa87883279 apps/browser-engine/win/engine.exe.manifest
 d1ab0cd5dd13349d293cd5277df1d9f2324f8348 crates/browser-extensions/src/icon.rs
-79da357c05fdce19b397999b0f4a7b21a5d70a26 crates/browser-extensions/src/integrity.rs
+28eb751ca98fb0a8e3fcdfd3fd1a14bfeada738d crates/browser-extensions/src/integrity.rs
 3192952d22e6ab18cdac187f314da3ddac1c5636 crates/browser-extensions/src/manifest.rs
 9b0a94467948a9200609963e2e66a80ffba78482 crates/browser-pane/src/device.rs
 1703019419e7c515d72c1c0d40fb524d92e98339 crates/browser-policy/Cargo.toml
 74744afa9faf7203f0b5b94f89b1cbf7c4d9255d crates/browser-policy/src/agent.rs
 4cb4cd306aa43a13e2fcd7b7eaa389b50671fff9 crates/browser-policy/src/app_links.rs
 93dfbd8cd79155a4703c98828f2de470a637f9fa crates/browser-policy/src/cdp.rs
-9bad0b96b79d0c10a9bfeaeaf8a0ad6998d7418b crates/browser-policy/src/download.rs
+ffb5f1a3574f828ba1a74b4131e8b6cd90e95938 crates/browser-policy/src/download.rs
 960ce6cb091936854d41fa8f2720d183f45e457b crates/browser-policy/src/lib.rs
 b05d95e45d789ec48ca3de7c26a4f4374fe418b8 crates/browser-policy/src/local_fs/mod.rs
 491368d19c10ee081188e07c91bd1e53ebb7eb92 crates/browser-policy/src/local_fs/unix.rs

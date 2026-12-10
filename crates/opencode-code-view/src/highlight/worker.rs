@@ -15,7 +15,7 @@ use super::queue::{
 #[cfg(target_arch = "wasm32")]
 use super::queue::finish_wasm_slice;
 #[cfg(not(target_arch = "wasm32"))]
-use super::queue::mark_worker_unavailable;
+use super::queue::{mark_worker_unavailable, reset_worker_idle};
 use super::{HighlightChunk, SessionKey, SessionLease, diff_byte_range, sanitize_bare_cr};
 use crate::CHUNK_LINES;
 
@@ -52,12 +52,41 @@ fn step_viewport(session: &mut SyntaxSession, start: usize, target_end: usize, b
     }
 }
 
+pub(crate) trait SourceText {
+    fn as_str(&self) -> &str;
+    fn into_arc_str(self) -> Arc<str>;
+}
+
+impl SourceText for Arc<str> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        self
+    }
+
+    #[inline]
+    fn into_arc_str(self) -> Arc<str> {
+        self
+    }
+}
+
+impl SourceText for Arc<String> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        String::as_str(self)
+    }
+
+    #[inline]
+    fn into_arc_str(self) -> Arc<str> {
+        Arc::from(self.as_str())
+    }
+}
+
 fn step_request(
     key: SessionKey,
     lang: &'static str,
     content_id: u64,
     base_line: u32,
-    source: Option<Arc<String>>,
+    source: Option<Arc<str>>,
     last_line: u32,
 ) -> StepRequest {
     let target_end = last_line.saturating_sub(base_line).saturating_add(1) as usize;
@@ -66,25 +95,38 @@ fn step_request(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn kick_worker() {
-    static WORKER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
-    let tx = WORKER_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let Ok(()) = rune::task::serve("syntax-step", rx, |()| {
-            while let Some((job, guard)) = pop_next_job() {
-                if step_one_job(job, guard, WORKER_STEP_BUDGET) {
+    static WORKER_QUEUE: OnceLock<rune::task::Queue<()>> = OnceLock::new();
+    struct DrainGuard {
+        completed: bool,
+    }
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                reset_worker_idle();
+            }
+        }
+    }
+
+    let queue = WORKER_QUEUE.get_or_init(|| {
+        rune::task::queue("syntax-step", |()| {
+            let mut guard = DrainGuard { completed: false };
+            while let Some((job, active)) = pop_next_job() {
+                let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    step_one_job(job, active, WORKER_STEP_BUDGET)
+                }))
+                .unwrap_or(false);
+                if settled {
                     bump_settled_epoch();
                     wake_all();
                 }
             }
+            guard.completed = true;
             std::ops::ControlFlow::Continue(())
-        }) else {
-            mark_worker_unavailable();
-            return None;
-        };
-        Some(tx)
+        })
     });
-    if let Some(tx) = tx {
-        tx.try_send(()).ok();
+    if queue.send(()).is_err() {
+        reset_worker_idle();
+        mark_worker_unavailable();
     }
 }
 
@@ -120,7 +162,7 @@ fn step_one_job(mut job: StepRequest, guard: ActiveGuard, budget: StepBudget) ->
         }
         Checkout::Missing => {
             // Session was LRU-evicted after its queued source was released; signal UI so
-            // visible pending chunks can re-supply their `Arc<String>` without stranding.
+            // visible pending chunks can re-supply their `Arc<str>` without stranding.
             let Some(src) = job.source.take() else {
                 return !guard.is_cancelled();
             };
@@ -184,7 +226,7 @@ pub(crate) struct ChunkQuery<'a> {
 }
 
 impl ChunkQuery<'_> {
-    fn step(&self, source: Option<Arc<String>>) -> StepRequest {
+    fn step(&self, source: Option<Arc<str>>) -> StepRequest {
         step_request(self.key, self.lang, self.content_id, self.base_line, source, self.last)
     }
 
@@ -202,7 +244,7 @@ impl ChunkQuery<'_> {
 }
 
 /// Non-blocking UI-thread chunk acquisition backed by the shared `SyntaxSessionPool`.
-pub(crate) fn ui_chunk(query: ChunkQuery<'_>, build_source: impl FnOnce() -> Arc<String>) -> Arc<HighlightChunk> {
+pub(crate) fn ui_chunk<S: SourceText>(query: ChunkQuery<'_>, build_source: impl FnOnce() -> S) -> Arc<HighlightChunk> {
     ensure_thread_rest_hook();
     if query.last < query.first {
         return HighlightChunk::empty(0, false);
@@ -224,7 +266,7 @@ pub(crate) fn ui_chunk(query: ChunkQuery<'_>, build_source: impl FnOnce() -> Arc
                 .unwrap_or_else(|| HighlightChunk::empty(count, false))
         })
     }) else {
-        enqueue_step(query.step(Some(build_source())));
+        enqueue_step(query.step(Some(build_source().into_arc_str())));
         return fallback();
     };
 
@@ -235,7 +277,7 @@ pub(crate) fn ui_chunk(query: ChunkQuery<'_>, build_source: impl FnOnce() -> Arc
         return chunk;
     }
 
-    let src = build_source();
+    let src = build_source().into_arc_str();
     if query.source_bytes_hint > UI_SYNC_OPEN_MAX_BYTES || src.len() > UI_SYNC_OPEN_MAX_BYTES {
         enqueue_step(query.step(Some(src)));
         return fallback();
@@ -288,22 +330,22 @@ pub(crate) fn request_settle(
     lang: &'static str,
     content_id: u64,
     base_line: u32,
-    source: Option<Arc<String>>,
+    source: Option<Arc<str>>,
     last_line: u32,
 ) {
     enqueue_step(step_request(key, lang, content_id, base_line, source, last_line));
 }
 
 /// Non-evicting, lowest-priority (`seq = 0`) recovery enqueue for orphaned `Pending` chunks.
-pub(crate) fn request_recovery(
+pub(crate) fn request_recovery<S: SourceText>(
     key: SessionKey,
     lang: &'static str,
     content_id: u64,
     base_line: u32,
-    source: Option<Arc<String>>,
+    source: Option<S>,
     last_line: u32,
 ) {
-    if enqueue_recovery_raw(step_request(key, lang, content_id, base_line, source, last_line)) {
+    if enqueue_recovery_raw(step_request(key, lang, content_id, base_line, source.map(SourceText::into_arc_str), last_line)) {
         dispatch_kick();
     }
 }
@@ -397,14 +439,14 @@ fn extract_chunks(
 
 /// Prewarms one diff side chunk off the UI thread with session creation and stepping executed
 /// outside the `POOL` lock.
-pub(crate) fn prewarm_diff_chunk(
+pub(crate) fn prewarm_diff_chunk<S: SourceText>(
     key: SessionKey,
     lang: &'static str,
     content_id: u64,
     base_line: u32,
     first: u32,
     last: u32,
-    build_source: impl FnOnce() -> Arc<String>,
+    build_source: impl FnOnce() -> S,
 ) -> Arc<HighlightChunk> {
     if last < first {
         return HighlightChunk::empty(0, false);
@@ -423,7 +465,8 @@ pub(crate) fn prewarm_diff_chunk(
     });
 
     let mut session = taken.unwrap_or_else(|| {
-        SyntaxSession::new(Some(lang), &sanitize_bare_cr(&build_source()))
+        let src = build_source();
+        SyntaxSession::new(Some(lang), &sanitize_bare_cr(src.as_str()))
     });
     step_viewport(&mut session, first.saturating_sub(base_line) as usize, target_end, PREWARM_STEP_BUDGET);
     let chunk = HighlightChunk::from_session_offset(&mut session, base_line, first, last);

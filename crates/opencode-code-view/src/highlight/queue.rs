@@ -72,7 +72,7 @@ pub(super) struct StepRequest {
     pub(super) content_id: u64,
     pub(super) base_line: u32,
     /// Dropped once staged into a `SyntaxSession`'s linear memory.
-    pub(super) source: Option<Arc<String>>,
+    pub(super) source: Option<Arc<str>>,
     /// Exclusive 0-based line index inside the session needed for the requested viewport chunk.
     pub(super) target_end: usize,
     /// Monotonic enqueue sequence: preserved on `Requeue` so one document finishes settling
@@ -133,6 +133,8 @@ pub(super) enum QueueEvent {
     Requeue(StepRequest),
     Cancel { filter: CancelFilter, record_removal: bool },
     PopNext,
+    #[cfg(not(target_arch = "wasm32"))]
+    ResetIdle,
     #[cfg(target_arch = "wasm32")]
     FinishWasmSlice,
 }
@@ -259,6 +261,11 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
                 QueueEffect::Job(None)
             }
         },
+        #[cfg(not(target_arch = "wasm32"))]
+        QueueEvent::ResetIdle => {
+            state.phase = WorkerPhase::Idle;
+            QueueEffect::None
+        }
         #[cfg(target_arch = "wasm32")]
         QueueEvent::FinishWasmSlice => {
             if state.jobs.is_empty() {
@@ -340,6 +347,11 @@ pub(super) fn pop_next_job() -> Option<(StepRequest, ActiveGuard)> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reset_worker_idle() {
+    let _ = step_queue(&mut lock_unpoison(queue()), QueueEvent::ResetIdle);
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(super) fn finish_wasm_slice() -> bool {
     matches!(
@@ -417,7 +429,7 @@ pub(super) fn queue_overhead_bytes() -> usize {
             if matches!(job.key, SessionKey::Diff { .. })
                 && let Some(src) = &job.source
             {
-                acc.saturating_add(src.capacity())
+                acc.saturating_add(src.len())
             } else {
                 acc
             }
