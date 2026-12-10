@@ -135,20 +135,6 @@ impl ColdChunk {
     /// Whether this chunk's payload is stored compressed (vs uncompressed raw fallback).
     #[inline] pub fn is_compressed(&self) -> bool { matches!(self.0.payload, ChunkPayload::Compressed(_)) }
 
-    /// Approximate heap bytes owned by this chunk's `ColdChunkInner` allocation and buffers.
-    pub fn retained_bytes(&self) -> usize {
-        let i = &*self.0;
-        size_of::<ColdChunkInner>()
-            .saturating_add(i.first_id.len())
-            .saturating_add(i.last_id.len())
-            .saturating_add(i.min_id.len())
-            .saturating_add(i.max_id.len())
-            .saturating_add(i.ids_packed.len())
-            .saturating_add(i.user_ids.len().saturating_mul(size_of::<Box<str>>()))
-            .saturating_add(i.user_ids.iter().fold(0usize, |acc, u| acc.saturating_add(u.len())))
-            .saturating_add(i.payload.len())
-    }
-
     /// Exact ID membership check without decompressing the chunk payload.
     pub fn contains_id(&self, id: &str) -> bool {
         if id < &*self.0.min_id || id > &*self.0.max_id { return false; }
@@ -242,17 +228,6 @@ impl Packing {
     #[inline] pub fn is_tiered(&self) -> bool { matches!(self, Self::Tiered { .. }) }
     pub fn chunk_index_of(&self, id: &str) -> Option<usize> { self.chunks().iter().rposition(|c| c.contains_id(id)) }
     pub fn contains_id(&self, id: &str) -> bool { self.chunk_index_of(id).is_some() }
-
-    /// Approximate heap bytes retained by the chunk vector and its cold chunks.
-    pub fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Hot => 0,
-            Self::Tiered { cold } => cold
-                .capacity()
-                .saturating_mul(size_of::<ColdChunk>())
-                .saturating_add(cold.iter().fold(0usize, |acc, c| acc.saturating_add(c.retained_bytes()))),
-        }
-    }
 }
 
 impl Transcript {

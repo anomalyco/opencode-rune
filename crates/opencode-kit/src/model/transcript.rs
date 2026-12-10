@@ -245,7 +245,7 @@ impl Transcript {
                 changed = changed.min(at);
             }
         }
-        shrink_messages(&mut self.messages);
+        shrink_messages_slack(&mut self.messages, 8);
         changed
     }
 
@@ -648,7 +648,7 @@ impl Transcript {
                 clear_streaming_transcript(&self.messages[at..]);
                 self.append_proofs.step(AppendEvent::InvalidateMessages(&self.messages[at..]));
                 self.messages.truncate(at);
-                shrink_messages(&mut self.messages);
+                shrink_messages_slack(&mut self.messages, 8);
                 Some(0)
             }
             _ => None,
@@ -658,10 +658,6 @@ impl Transcript {
 
 fn new_stream_part(is_text: bool, text: String, started: i64, completed: OptTimestamp) -> Part {
     if is_text { Part::Text { text } } else { Part::Reasoning { text, started, completed } }
-}
-
-fn shrink_messages(messages: &mut Vec<Message>) {
-    shrink_messages_slack(messages, 8);
 }
 
 /// Where a step's text or reasoning part with `ordinal` sits in its mixed `parts`. The server

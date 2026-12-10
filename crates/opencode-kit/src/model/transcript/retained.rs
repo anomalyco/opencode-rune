@@ -31,21 +31,6 @@ impl Transcript {
         total
     }
 
-    /// Total approximate heap bytes retained by this transcript across hot `self.messages`,
-    /// compressed `self.cold` chunks, and the streaming append-proof sidecar.
-    pub fn retained_bytes(&self) -> usize {
-        let mut total = self
-            .session
-            .capacity()
-            .saturating_add(self.messages.capacity().saturating_mul(size_of::<Message>()))
-            .saturating_add(self.cold.retained_bytes())
-            .saturating_add(self.append_proofs.heap_bytes());
-        for m in &self.messages {
-            total = total.saturating_add(message_heap_bytes(m));
-        }
-        total
-    }
-
     /// Whether any message in `self.messages[range]` is still open or has pending/running tools
     /// or a running compaction.
     pub fn has_unsettled_work(&self, range: Range<usize>) -> bool {
@@ -143,7 +128,8 @@ fn assistant_heap_bytes(a: &Assistant) -> usize {
     let mut total = a
         .id
         .capacity()
-        .saturating_add(a.parts.len().saturating_mul(size_of::<Part>() + size_of::<u64>()));
+        .saturating_add(a.parts.items.capacity().saturating_mul(size_of::<Part>()))
+        .saturating_add(a.parts.gens.capacity().saturating_mul(size_of::<u64>()));
     if let Some(c) = a.cold.as_deref() {
         total = total
             .saturating_add(size_of::<AssistantCold>())
