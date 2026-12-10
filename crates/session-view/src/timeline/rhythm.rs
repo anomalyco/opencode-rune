@@ -260,7 +260,7 @@ fn prose(body: &str) -> Edges {
 pub fn block_edges(b: &Block, tiles: bool) -> Edges {
     let part = edges(Who::Agent, Item::Line, LINE_INSET).with_flag(FLAG_ASSISTANT_PART);
     match b {
-        Block::Text { body, .. } => prose(body),
+        Block::Text { body, .. } => body.with_str(prose),
         // Work reporting back starts a block of its own, which the reply continues; with
         // Timeline icon tiles enabled, tiled shell reports stay on the unified tile pitch.
         Block::Events { steps, .. } => {
@@ -335,7 +335,7 @@ fn edges_of(t: &Transcript, tiles: bool, row: &RowContent) -> Option<Edges> {
         RowContent::Error { .. } => edges(Who::Agent, Item::Line, 0.0),
         RowContent::TurnText { message, part, .. } => match &t.messages[*message] {
             Message::Assistant(a) => match a.parts.get(*part) {
-                Some(Part::Text { text }) => prose(text),
+                Some(Part::Text { text }) => text.with_str(prose),
                 _ => prose(""),
             },
             _ => prose(""),
