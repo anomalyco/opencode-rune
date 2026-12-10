@@ -304,6 +304,8 @@ fn forced(name: &str, col: rune::Color, bg: rune::Color, fg: rune::Color, c: &ru
     rune::Color { a: if name.starts_with("border") { 1.0 } else { col.a }, ..pick }
 }
 
+// Standalone bounded JSON walker: `opencode-ui` is a bottom-layer crate and cannot depend on
+// `opencode-kit`. Capped at 4,096 nodes per value.
 fn json_value_bytes(root: &Value) -> usize {
     const MAX_NODES: usize = 4096;
     let mut total = 0usize;
@@ -419,6 +421,9 @@ fn palette_cache_bytes() -> usize {
             .saturating_add(m.capacity().saturating_mul(size_of::<KitKey>() + size_of::<Arc<Kit>>() + 1))
             .saturating_add(m.len().saturating_mul(size_of::<Kit>()));
     }
+    // `rune::Theme` keeps its `colors` / `numbers` maps private; ~16 KiB approximates the ~230
+    // parsed tokens in `assets/theme.json` per cached thread-local `Theme`.
+    const THEME_MAPS_ESTIMATE: usize = 16 * 1024;
     THEMES
         .with(|c| {
             c.try_borrow().map_or(0, |g| {
@@ -426,7 +431,7 @@ fn palette_cache_bytes() -> usize {
                     .saturating_mul(size_of::<ThemeKey>() + size_of::<Theme>() + 1)
                     .saturating_add(
                         g.1.values()
-                            .fold(0usize, |a, t| a.saturating_add(t.name.capacity()).saturating_add(16 * 1024)),
+                            .fold(0usize, |a, t| a.saturating_add(t.name.capacity()).saturating_add(THEME_MAPS_ESTIMATE)),
                     )
             })
         })

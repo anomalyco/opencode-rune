@@ -114,7 +114,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
             crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
         ),
     );
-    rune::region_with(header_key("", info), inputs, || header_in_with_toggle(s, p, info, t, "", toggle_in_strip))
+    rune::region_with("session-header", inputs, || header_in_with_toggle(s, p, info, t, "", toggle_in_strip))
 }
 
 /// The session header (`SessionIdentityHeader`, `SessionHeaderLayout`), keyed `{scope}-header`
@@ -224,7 +224,7 @@ fn header_in_with_toggle(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option
     // (`packages/app/src/shell/shell.tsx:217`, `session-identity-header.tsx:57`, `.css:97`).
     let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
     let bar = row()
-        .key(header_key(scope, info))
+        .key(header_key(scope))
         .h(48.0)
         .pl(10.0)
         .pr(inset_end)
@@ -307,7 +307,7 @@ fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, 
     let keep_subagent = || {
         if is_subagent {
             keep_rect(&scoped(scope, "header-location"));
-            keep_rect(&header_key(scope, Some(info)));
+            keep_rect(&header_key(scope));
         }
     };
     let actions = if settling { rune::memo::layout_with("header-actions", |r| r[2]).unwrap_or(0.0) } else { 0.0 };
@@ -337,7 +337,7 @@ fn fit(s: &App, info: Option<&SessionInfo>, proj: &str, worktree: Option<&str>, 
     if is_subagent {
         if next != HeaderFit::Full {
             let loc = rune::memo::layout_with(&scoped(scope, "header-location"), |r| r[2]);
-            let hdr = rune::memo::layout_with(&header_key(scope, Some(info)), |r| r[2]);
+            let hdr = rune::memo::layout_with(&header_key(scope), |r| r[2]);
             let (Some(location), Some(header_w)) = (loc, hdr) else {
                 keep_actions();
                 return HeaderFit::Full;
@@ -384,19 +384,11 @@ pub(super) fn scoped(scope: &str, key: &str) -> String {
     if scope.is_empty() { key.to_owned() } else { format!("{scope}-{key}") }
 }
 
-/// The header root's key: `"session-header-{id}"` (or `"session-header"` when `info` is absent)
-/// for the routed region (matching its `region_with` id so reuse verifies the subtree and keeps
-/// inactive tabs warm in `MemoCache` across `A -> B -> A` switches), or `{scope}-header` for a
-/// copy on a stage.
-fn header_key(scope: &str, info: Option<&SessionInfo>) -> String {
-    if scope.is_empty() {
-        match info {
-            Some(i) => format!("session-header-{}", i.id),
-            None => "session-header".to_owned(),
-        }
-    } else {
-        scoped(scope, "header")
-    }
+/// The header root's key: `"session-header"` for the routed region (matching its `region_with`
+/// id so reuse verifies the subtree rather than failing on the root key), or `{scope}-header`
+/// for a copy on a stage.
+fn header_key(scope: &str) -> String {
+    if scope.is_empty() { "session-header".to_owned() } else { scoped(scope, "header") }
 }
 
 /// The header's session title (`h1`: 13/530, 4 by 6 padding), truncating last. A root

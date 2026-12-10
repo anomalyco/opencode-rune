@@ -16,7 +16,9 @@ static WANTED: AtomicUsize = AtomicUsize::new(0);
 static LOADED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static WAKER: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
-/// Approximate heap bytes retained by dynamically fetched locale message tables on wasm32.
+/// Upper-bound approximate heap bytes retained by dynamically fetched locale message tables on
+/// wasm32 (`json.len()` approximates the retained text buffer since `rune_i18n::Catalog` does
+/// not expose its internal text buffer length, plus the exact `8 * keys` span table bytes).
 pub(crate) fn estimated_bytes() -> usize {
     LOADED_BYTES.load(Ordering::Relaxed)
 }

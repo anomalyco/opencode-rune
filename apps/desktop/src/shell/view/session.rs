@@ -180,7 +180,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                     );
                     let lane = session_view::jump::lane(has_pills);
                     let top = if with_header { session_view::style::HEADER_H } else { 0.0 };
-                    let scroll_fade = rune::region_with(format!("timeline-fade-{shown}"), (shown, fade_inputs), || {
+                    let scroll_fade = rune::region_with("timeline-fade", (shown, fade_inputs), || {
                         let t = rune::Tracked::untracked(&s.transcripts).get(shown).filter(|_| !loading);
                         // The header scrolls with the timeline and sticks over its top (`virtualizer.tsx:1175`).
                         // A session its server hasn't listed yet (a launch offline) is named by what its tab saved.
@@ -193,7 +193,6 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                                 if focused { crate::panels::blur_side_focus(s); }
                             });
                         session_view::jump::timeline_scroll(s, p, shown, scroll, has_pills)
-                            .key(format!("timeline-fade-{shown}"))
                     });
                     // Previous and Next message read the prompt in view from where it lies (`message_nav`).
                     // Scope scrollbar hover to the timeline area above `composer_dock`, matching
@@ -219,7 +218,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                 }
                 None => {
                     let head = with_header.then(|| {
-                        let t = rune::Tracked::untracked(&s.transcripts).get(id).filter(|_| !s.loading_session(id));
+                        let t = rune::Tracked::untracked(&s.transcripts).get(id).filter(|_| !loading);
                         let saved = s.session(id).is_none().then(|| s.tabs.iter().find(|t| t.id == id && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                             opencode_kit::model::SessionInfo { id: opencode_kit::model::SharedStr::from(t.id.as_str()), title: Box::from(t.title.as_str()), directory: opencode_kit::model::intern_directory(&t.directory), ..Default::default() }
                         });

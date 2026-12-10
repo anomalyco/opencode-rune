@@ -178,7 +178,7 @@ fn sanitize_lone_surrogates(bytes: &[u8]) -> Option<Vec<u8>> {
     out
 }
 
-/// Approximate heap bytes owned by a `serde_json::Value` tree (bounded iterative walk).
+/// Approximate heap bytes owned by a `serde_json::Value` tree (iterative walk capped at 4,096 nodes).
 pub(crate) fn value_heap_bytes(root: &serde_json::Value) -> usize {
     use serde_json::Value;
     const MAX_NODES: usize = 4096;
