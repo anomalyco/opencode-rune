@@ -735,6 +735,13 @@ mod native {
             .ok_or_else(|| down(WireKind::NotOpenCode { status: 0, what: "an invalid HTTP status code".into() }))
     }
 
+    fn push_error_body(body: &mut Vec<u8>, slice: &[u8]) -> Result<bool, WireError> {
+        let space = ERROR_BODY_LIMIT.saturating_sub(body.len());
+        let take = slice.len().min(space);
+        body.extend_from_slice(&slice[..take]);
+        Ok(body.len() < ERROR_BODY_LIMIT)
+    }
+
     fn read_error_body(
         transport: &mut SseTransport,
         leftover: &[u8],
@@ -742,14 +749,8 @@ mod native {
         deadline: Instant,
     ) -> Vec<u8> {
         let mut body = Vec::new();
-        let mut push = |slice: &[u8]| -> Result<bool, WireError> {
-            let space = ERROR_BODY_LIMIT.saturating_sub(body.len());
-            let take = slice.len().min(space);
-            body.extend_from_slice(&slice[..take]);
-            Ok(body.len() < ERROR_BODY_LIMIT)
-        };
         if !leftover.is_empty() {
-            match chunk_state.feed(leftover, &mut push) {
+            match chunk_state.feed(leftover, &mut |slice| push_error_body(&mut body, slice)) {
                 Ok(ChunkStep::Continue) => {}
                 Ok(ChunkStep::Stopped | ChunkStep::Eof) | Err(_) => return body,
             }
@@ -764,7 +765,7 @@ mod native {
             transport.tcp().set_read_timeout(Some(rem)).ok();
             match transport.read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => match chunk_state.feed(&tmp[..n], &mut push) {
+                Ok(n) => match chunk_state.feed(&tmp[..n], &mut |slice| push_error_body(&mut body, slice)) {
                     Ok(ChunkStep::Continue) => {}
                     Ok(ChunkStep::Stopped | ChunkStep::Eof) | Err(_) => break,
                 },
