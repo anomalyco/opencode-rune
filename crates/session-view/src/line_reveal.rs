@@ -63,7 +63,7 @@ enum Poll {
 enum DripPhase {
     #[default]
     Streaming,
-    /// Clamped behind a partial Markdown table row until `\n` arrives or `release_at` elapses.
+    /// Caught up to an incomplete trailing Markdown table row until `\n` arrives or `release_at`.
     HoldingTable { release_at: f64 },
     /// Superseded mid-turn by later content: commits full length for one frame with `paced` active
     /// so `.reveal(fade)` fades the flushed tail, then retires to [`Self::Done`] on the next wake.
@@ -219,17 +219,15 @@ impl Drip {
         };
         let dt = if was_behind { (now - self.last_tick).clamp(0.0, 0.1) } else { step_dt };
         self.last_tick = now;
-        let mut hold_lead = 18.0f64;
         let target = match self.phase {
             DripPhase::Streaming | DripPhase::HoldingTable { .. } => {
-                if now - self.last_arrival > self.ema_batch_dt * 1.25 && dt > 0.0 {
-                    self.arr_rate = (self.arr_rate * (-dt / 0.45).exp()).max(24.0);
-                }
-                let c_des = self.arr_rate * (self.ema_batch_dt * 0.65).clamp(0.025, 0.140);
-                hold_lead = c_des.max(18.0);
-                let backlog = (len as f64 - self.cursor).max(0.0);
-                if backlog > 0.0 {
+                if self.cursor < len as f64 {
+                    if now - self.last_arrival > self.ema_batch_dt * 1.25 && dt > 0.0 {
+                        self.arr_rate = (self.arr_rate * (-dt / 0.45).exp()).max(24.0);
+                    }
+                    let backlog = len as f64 - self.cursor;
                     let tau = (self.ema_batch_dt * 1.45).clamp(0.075, 0.260);
+                    let c_des = self.arr_rate * (self.ema_batch_dt * 0.65).clamp(0.025, 0.140);
                     let v_target = if backlog >= c_des {
                         self.arr_rate + (backlog - c_des) / tau
                     } else {
@@ -255,7 +253,7 @@ impl Drip {
                 len
             }
         };
-        let quiet_release = now - self.last_arrival >= TABLE_HOLD_MAX_SECS;
+        let quiet_release = target >= len && now - self.last_arrival >= TABLE_HOLD_MAX_SECS;
         let draining = matches!(self.phase, DripPhase::Draining { .. });
         let snapped = if target >= len && (draining || matches!(self.phase, DripPhase::Done)) {
             self.phase = if live { DripPhase::Streaming } else { DripPhase::Done };
@@ -264,15 +262,11 @@ impl Drip {
             snap_stream_slice_with(text, target, quiet_release || draining).max(self.shown.min(len))
         };
         if matches!(self.phase, DripPhase::Streaming)
+            && target >= len
             && !quiet_release
-            && target > snapped
-            && snapped < snap_stream_slice_with(text, target, true)
+            && snapped < snap_stream_slice_with(text, len, true)
         {
-            let hold_cap = (snapped as f64 + hold_lead).min(len as f64);
-            if self.cursor >= hold_cap {
-                self.cursor = hold_cap;
-                self.phase = DripPhase::HoldingTable { release_at: self.last_arrival + TABLE_HOLD_MAX_SECS };
-            }
+            self.phase = DripPhase::HoldingTable { release_at: self.last_arrival + TABLE_HOLD_MAX_SECS };
         }
         let shown_changed = snapped != self.shown;
         self.shown = snapped;
@@ -281,7 +275,7 @@ impl Drip {
         }
         let next_wake = match self.phase {
             DripPhase::Streaming if self.cursor < len as f64 => Some(step_dt),
-            DripPhase::HoldingTable { release_at } => Some((release_at - now).max(step_dt)),
+            DripPhase::HoldingTable { release_at } => Some((release_at - now).max(0.001)),
             DripPhase::Draining { started_at, .. } if self.shown < len => {
                 Some(step_dt.min((started_at + DRAIN - now).max(0.0)))
             }
@@ -448,8 +442,9 @@ pub fn poll_outcome<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> PollOu
         return PollOutcome { retired, tail_stepped: false };
     };
     let sid = sid_owned.as_str();
-    let live = s.is_session_live(sid);
-    let instant = s.reduced_motion();
+    let stopped = s.is_session_stopped(sid);
+    let live = !stopped && s.is_session_live(sid);
+    let instant = s.reduced_motion() || stopped;
     let version = s.transcript_version(sid);
     let (prior_len, prior, steady_skip) = {
         let hold = s.line_hold();

@@ -344,16 +344,11 @@ pub fn remember_auto(s: &mut App) -> bool {
     }
     let stamp = auto_stamp(s);
     let active = crate::servers::runtime::active(s);
-    if s.kernel
-        .slots
-        .untracked(&LAYOUT)
-        .seen_auto
-        .borrow()
-        .as_ref()
-        .is_some_and(|(seen, seen_active)| *seen == stamp && seen_active == active)
-    {
+    let seen = s.kernel.slots.untracked(&LAYOUT).seen_auto.borrow();
+    if seen.as_ref().is_some_and(|(st, act)| *st == stamp && act == active) {
         return false;
     }
+    drop(seen);
     if !has_unremembered_auto_group(s) {
         store_auto_stamp(s, stamp);
         return false;
@@ -418,12 +413,27 @@ fn prune_rects(s: &App, keys: &[String]) {
 }
 
 fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    // When experimental tab groups is disabled, never reorder tabs, prune saved state, or dirty frames.
-    if !s.settings.tab_groups() {
-        prune_rects(s, &[]);
-        return false;
-    }
     let mut changed = false;
+    if !on(s) {
+        prune_rects(s, &[]);
+        cancel_tab_tear(s);
+        let (has_drag, has_rename) = {
+            let u = s.kernel.slots.untracked(&TAB_GROUPS);
+            (!matches!(u.drag, drag::State::Idle), !matches!(u.rename, Rename::Idle))
+        };
+        if has_drag {
+            state_mut(s).drag = drag::State::Idle;
+            changed = true;
+        }
+        if has_rename {
+            rename_step(s, RenameEvent::Done, tx);
+            changed = true;
+        }
+        // When disabled, never reorder tabs, prune saved state, or dirty steady-state frames.
+        if !s.settings.tab_groups() {
+            return changed;
+        }
+    }
 
     // 220 ms combine-tabs dwell timer.
     if let Some(due) = s.kernel.slots.untracked(&TAB_GROUPS).drag.dwell_due() {
@@ -473,12 +483,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    let cur_ver = (
-        rune::Tracked::version(&s.route),
-        rune::Tracked::version(&s.tabs),
-        rune::Tracked::version(&s.sessions),
-        s.checkout.version(),
-    );
+    let cur_ver = (rune::Tracked::version(&s.route), rune::Tracked::version(&s.tabs), rune::Tracked::version(&s.sessions), s.checkout.version());
     if s.kernel.slots.untracked(&LAYOUT).seen_current_ver.get() != Some(cur_ver) {
         let current = s.current_tab();
         if s.kernel.slots.untracked(&TAB_GROUPS).seen_current != current {
@@ -765,11 +770,7 @@ pub fn tab_menu(s: &App, uid: &str) -> Vec<crate::session_menu::Line> {
     if assigned.is_some() {
         menu = menu.separator().item(Item::new("tab-group:out", opencode_i18n::t!("tabs.groups.removeFromGroup")));
     }
-    vec![Line::Sub {
-        id: "tab-group:add".into(),
-        title: opencode_i18n::t!("tabs.groups.addToGroup").into(),
-        menu,
-    }]
+    vec![Line::Sub { id: "tab-group:add".into(), title: opencode_i18n::t!("tabs.groups.addToGroup").into(), menu }]
 }
 
 pub fn run_tab_menu(s: &mut App, uid: &str, id: &str) -> bool {

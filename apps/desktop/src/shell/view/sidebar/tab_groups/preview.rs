@@ -55,7 +55,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
     let show_hints = crate::tab_hints::shown(s);
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
 
-    match &active.source {
+    let ghost = match &active.source {
         drag::Source::Tab { tab_key, .. } => {
             let Some((group_key, top)) = active.geometry.rows.iter().find_map(|r| match r {
                 drag::StripRow::Tab { tab_key: k, group_key, top, .. } if k == tab_key => {
@@ -77,20 +77,20 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                 None => 0.0,
             };
             let card = preview_tab(s, p, tab, &shortcuts, show_hints, true);
-            vec![
-                el().key(format!("tg-preview-tab-{}", tab.uid()))
-                    .absolute(base_x, 0.0)
-                    .unmirrored()
-                    .w(w)
-                    .h(28.0)
-                    .opacity(0.95)
-                    .opacity_motion(Spring::NONE)
-                    .offset(shift_x, origin_y + top + active.offset_y)
-                    .offset_motion(rune::Anim::INSTANT)
-                    .motion_intent(rune::MotionIntent::CUT)
-                    .a11y_hidden()
-                    .child(card),
-            ]
+            el().key(format!("tg-preview-tab-{}", tab.uid()))
+                .absolute(base_x, 0.0)
+                .unmirrored()
+                .w(w)
+                .h(28.0)
+                .opacity(0.95)
+                .opacity_motion(Spring::NONE)
+                .offset(shift_x, origin_y + top + active.offset_y)
+                .offset_motion(rune::Anim::INSTANT)
+                .motion_intent(rune::MotionIntent::CUT)
+                .inert()
+                .a11y_hidden()
+                .raise()
+                .child(card)
         }
         drag::Source::Group { group_key } => {
             let Some(top) = active.geometry.blocks.iter().find_map(|b| match b {
@@ -103,20 +103,28 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                 return Vec::new();
             };
             let card = preview_group(s, p, g, &shortcuts, show_hints);
-            vec![
-                card.key(format!("tg-preview-sec-{}", g.key))
-                    .absolute(x, 0.0)
-                    .unmirrored()
-                    .w(list_w)
-                    .opacity(0.95)
-                    .opacity_motion(Spring::NONE)
-                    .offset(0.0, origin_y + top + active.offset_y)
-                    .offset_motion(rune::Anim::INSTANT)
-                    .motion_intent(rune::MotionIntent::CUT)
-                    .a11y_hidden(),
-            ]
+            card.key(format!("tg-preview-sec-{}", g.key))
+                .absolute(x, 0.0)
+                .unmirrored()
+                .w(list_w)
+                .opacity(0.95)
+                .opacity_motion(Spring::NONE)
+                .offset(0.0, origin_y + top + active.offset_y)
+                .offset_motion(rune::Anim::INSTANT)
+                .motion_intent(rune::MotionIntent::CUT)
+                .inert()
+                .a11y_hidden()
+                .raise()
         }
-    }
+    };
+    vec![
+        el().key("tg-drag-layer")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .inert()
+            .a11y_hidden()
+            .raise()
+            .child(ghost),
+    ]
 }
 
 fn preview_tab(

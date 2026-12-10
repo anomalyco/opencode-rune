@@ -496,9 +496,10 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
                 .offset_motion(rune::Anim::INSTANT)
                 .motion_intent(rune::MotionIntent::CUT);
         } else {
+            let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
             let dx = match lane {
-                Some(drag::LaneShift::In) => 16.0,
-                Some(drag::LaneShift::Out) => -16.0,
+                Some(drag::LaneShift::In) => if rtl { -16.0 } else { 16.0 },
+                Some(drag::LaneShift::Out) => if rtl { 16.0 } else { -16.0 },
                 None => 0.0,
             };
             slot = slot.raise().opacity(0.92).offset(dx, dy).offset_motion(rune::Anim::INSTANT);
@@ -705,6 +706,8 @@ fn measure_geometry(s: &App) -> Option<drag::Geometry> {
     Some(drag::Geometry {
         list_left: list_rect[0],
         list_top: top,
+        list_width: list_rect[2],
+        rtl: opencode_i18n::direction() == opencode_i18n::Direction::Rtl,
         freeform: tg::effective_mode(s) == Mode::None,
         next_color: Some(next_color),
         blocks,

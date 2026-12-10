@@ -45,19 +45,7 @@ pub fn odometer_reduced(
 /// [`odometer`] for a number set against its right edge, so it widens to the left: new digits
 /// roll in where they rest instead of sliding in with it.
 pub fn odometer_end(key: impl Into<String>, text: impl Into<String>, value: f64, font: TextStyle, color: Color) -> El {
-    odometer_end_reduced(key, text, value, font, color, reduced_motion())
-}
-
-/// [`odometer_end`] with an explicit `reduced` motion flag.
-pub fn odometer_end_reduced(
-    key: impl Into<String>,
-    text: impl Into<String>,
-    value: f64,
-    font: TextStyle,
-    color: Color,
-    reduced: bool,
-) -> El {
-    build(RollingText::new(key, text).trailing(), value, font, color, reduced)
+    build(RollingText::new(key, text).trailing(), value, font, color, reduced_motion())
 }
 
 /// Alias of [`odometer`]: the ported `RollingText` cascades new digits outward automatically

@@ -16,7 +16,7 @@ use opencode_plugin_runtime::i18n::number as format_number;
 use opencode_plugin_runtime::icons as plugin_icons;
 use opencode_plugin_runtime::ui_nodes::ring_icons;
 use opencode_plugin_spec::{NumberFormat, NumberNotation, NumberStyle, SlotName};
-use opencode_ui::odometer::odometer_end_reduced;
+use opencode_ui::odometer::odometer_end;
 use rune::{Align, El, Side, TextStyle, Tx, el, icon, row, text};
 
 use crate::App;
@@ -401,16 +401,14 @@ fn context_button(
             .help(label.as_ref())
             .on_press(toggle_context_panel)
             .child(circle);
-    
-        let reduced = *s.appearance_state.reduced_motion;
+
         // Tuned spacings set the count in `text-muted`, 5 after the ring (6 when wide).
-        let tokens_el = odometer_end_reduced(
+        let tokens_el = odometer_end(
             scoped(scope, &format!("header-ctx-{sid}")),
             tokens_text,
             usage.total as f64,
             metric_font,
             if tuned { p.muted } else { faint_digit },
-            reduced,
         );
         let tokens_el = match spacing {
             UsageSpacing::Dot => tokens_el,
@@ -434,22 +432,22 @@ fn context_button(
                                         .color(p.faint),
                                 ),
                         )
-                        .child(odometer_end_reduced(cost_key, cost_text, cost_val, metric_font, faint_digit, reduced));
+                        .child(odometer_end(cost_key, cost_text, cost_val, metric_font, faint_digit));
                 }
                 UsageSpacing::Airy => {
                     btn = btn.child(
-                        odometer_end_reduced(cost_key, cost_text, cost_val, metric_font, faint_digit, reduced).ml(10.0),
+                        odometer_end(cost_key, cost_text, cost_val, metric_font, faint_digit).ml(10.0),
                     );
                 }
                 UsageSpacing::Wide => {
                     btn = btn.child(
-                        odometer_end_reduced(cost_key, cost_text, cost_val, metric_font, faint_digit, reduced).ml(12.0),
+                        odometer_end(cost_key, cost_text, cost_val, metric_font, faint_digit).ml(12.0),
                     );
                 }
                 UsageSpacing::Hairline => {
                     btn = btn
                         .child(el().w(1.0).h(12.0).mx(8.0).fill(p.border))
-                        .child(odometer_end_reduced(cost_key, cost_text, cost_val, metric_font, faint_digit, reduced));
+                        .child(odometer_end(cost_key, cost_text, cost_val, metric_font, faint_digit));
                 }
                 UsageSpacing::Pill => {
                     btn = btn.child(
@@ -461,7 +459,7 @@ fn context_button(
                             .fill(p.layer2)
                             .border(0.5, p.border_muted)
                             .center_y()
-                            .child(odometer_end_reduced(cost_key, cost_text, cost_val, pill_font, faint_digit, reduced)),
+                            .child(odometer_end(cost_key, cost_text, cost_val, pill_font, faint_digit)),
                     );
                 }
             }
