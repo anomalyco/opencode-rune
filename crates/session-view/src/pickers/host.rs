@@ -309,12 +309,17 @@ pub trait PickerHost: ComposerHost {
         if opening_agent {
             self.picker_agent_opening(tx);
         }
-        let item_keys: Vec<String> = self.picker_items_for(kind).iter().map(|i| i.key.clone()).collect();
+        let item_keys: Vec<String> = if menu::MenuKind::from_kind(kind).is_some() {
+            self.picker_items_for(kind).iter().map(|i| i.key.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let use_presets = self.picker_model_presets();
         let pk = self.pickers_mut();
-        if kind != Kind::Model {
+        let eff = menu::step(&mut pk.menu, menu::Event::Open { kind, gesture, items: &item_keys });
+        if pk.open() != Some(Kind::Model) || use_presets {
             pk.clear_items_cache();
         }
-        let eff = menu::step(&mut pk.menu, menu::Event::Open { kind, gesture, items: &item_keys });
         pk.search = TextEdit::new("");
         pk.search.focused = false;
         pk.staged.clear();

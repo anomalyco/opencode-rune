@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use opencode_ui::model_paint::{Event as PaintEvent, PaintTracker};
 use rune::{Align, Color, Cursor, Drag, El, EscapeBand, Key, KeyEvent, Phase, PointerButton, Side, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashSet, FxHasher};
 
 use super::{Model, ModelAction, PickerHost, host, mark, search};
 use crate::focus::FocusExt;
@@ -344,6 +344,8 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         }
         body = body.child(status);
     }
+    let active_drag_key = m.paint.active_key();
+    let mut mounted_keys: FxHashSet<&str> = FxHashSet::default();
     let mut y = 0.0_f32;
     for (idx, sec) in sections.iter().enumerate() {
         if idx > 0 {
@@ -365,11 +367,21 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         section = section.child(header::<S>(s, p, sec, open, searching, menu));
         if open {
             let rows_top = y + SECTION_HEADER_H + SECTION_MODELS_TOP_H;
-            section = section.child(rows::<S>(s, p, &sec.category, &sec.models, rows_top, window));
+            section = section.child(rows(
+                s,
+                p,
+                &sec.category,
+                &sec.models,
+                rows_top,
+                window,
+                active_drag_key,
+                &mut mounted_keys,
+            ));
         }
         y += SECTION_HEADER_H + if open { SECTION_MODELS_CHROME_H + sec.models.len() as f32 * MANAGE_ROW_H } else { 0.0 };
         body = body.child(section);
     }
+    m.paint.retain_keys(|k| mounted_keys.contains(k));
 
     let dialog = col()
         .elevate(p.overlay)
@@ -405,6 +417,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
                     .children(s.picker_model_actions().contains(&ModelAction::Connect).then(|| connect::<S>(p))))
                 .child(search_row)
                 // `settings-panel`: no bar, as Desktop hides it (`manage.tsx:134-135`, `settings.css:593-607`).
+                // `on_scroll_offset` opts out of GPU pose-only scroll so `window_layout_with` wakes on band crossings.
                 .child(crate::scroller::scroller("manage-models-scroll").hidden(col().w_full().grow(1.0).shrink().min_h(0.0).on_scroll_offset(|_| {}), body)),
         );
     let scrim = el().key("manage-models-scrim").absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(Transition::none());
@@ -522,13 +535,16 @@ fn provider_menu<S: PickerHost>(s: &S, p: &Pal, provider: &str, active: Option<u
 /// A provider's models (`manage.tsx:74-99`, `manage.css:73-91`): 8 pt sides & bottom inset, a
 /// 0.5 pt top rule, 4 pt gap, then 36 pt rows each flipping its switch. Offscreen rows collapse
 /// into exact-height spacers while mounted rows memoize individually and keep `record_rect` live.
-fn rows<S: PickerHost>(
+#[allow(clippy::too_many_arguments)]
+fn rows<'a, S: PickerHost>(
     s: &S,
     p: &Pal,
     category: &str,
-    models: &[&Model],
+    models: &[&'a Model],
     rows_top: f32,
     window: pop::ViewportWindow,
+    active_drag_key: Option<&str>,
+    mounted_keys: &mut FxHashSet<&'a str>,
 ) -> El {
     let pk = s.pickers();
     let mut list = col().key("rows").w_full().pt(4.0);
@@ -547,8 +563,9 @@ fn rows<S: PickerHost>(
     };
     for (idx, m) in models.iter().enumerate() {
         let row_y = rows_top + idx as f32 * MANAGE_ROW_H;
-        if window.contains(row_y, MANAGE_ROW_H) {
+        if window.contains(row_y, MANAGE_ROW_H) || active_drag_key == Some(m.key.as_ref()) {
             list = flush_gap(list, &mut skipped);
+            mounted_keys.insert(m.key.as_ref());
             list = list.child(memo_manage_row::<S>(p, m, pk.visible(m)));
         } else {
             match &mut skipped {
@@ -567,7 +584,8 @@ fn memo_manage_row<S: PickerHost>(p: &Pal, m: &Model, shown: bool) -> El {
     let mut h = FxHasher::default();
     (TypeId::of::<S>(), p.theme, p.generation, p.dark, p.forced, p.readable).hash(&mut h);
     (opencode_i18n::locale().id(), opencode_i18n::direction() as u8, m.key.as_ref(), m.name.as_ref(), shown).hash(&mut h);
-    rune::memo(format!("manage-row-{}", m.key), h.finish(), || build_manage_row::<S>(p, m, shown))
+    // `rune::memo` assigns its ID as the root element's key, preserving `manage-*`.
+    rune::memo(format!("manage-{}", m.key), h.finish(), || build_manage_row::<S>(p, m, shown))
 }
 
 fn build_manage_row<S: PickerHost>(p: &Pal, m: &Model, shown: bool) -> El {
@@ -576,7 +594,6 @@ fn build_manage_row<S: PickerHost>(p: &Pal, m: &Model, shown: bool) -> El {
     let layout_key = key.clone();
     let drag_key = key.clone();
     row()
-        .key(format!("manage-{key}"))
         .role("switch")
         .label(m.name.to_string())
         .w_full()

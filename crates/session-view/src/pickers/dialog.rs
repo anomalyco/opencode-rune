@@ -227,7 +227,8 @@ fn memo_model_row<S: PickerHost>(
     )
         .hash(&mut h);
     let inputs = ModelRowInputs { lit, selected, starred, mark, budget, effort };
-    rune::memo(format!("picker-model-row-{}", item.key), h.finish(), || model_row(s, p, item, inputs))
+    // `rune::memo` assigns its ID as the root element's key, preserving `option-*` lookups.
+    rune::memo(format!("option-{}", item.key), h.finish(), || model_row(s, p, item, inputs))
 }
 
 /// A model's row (`select-dialog.tsx:911-979`, `select-dialog.css:177-218`): its check slot, its
@@ -276,7 +277,6 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs)
         desc_parts.push(label.as_str());
     }
     let mut r = row()
-        .key(format!("option-{key}"))
         .role("option")
         .label(item.label.clone())
         .checked(selected)

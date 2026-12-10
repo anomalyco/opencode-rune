@@ -194,7 +194,7 @@ impl List {
         let top = if self.logical_count == 0 { (self.look.head - self.top).max(0.0) } else { self.look.head };
         let mut h = DefaultHasher::new();
         (p.theme, p.generation, p.dark, p.forced, p.readable).hash(&mut h);
-        (key.as_str(), label, top.to_bits(), self.stuck.is_some()).hash(&mut h);
+        (self.key.as_str(), key.as_str(), label, top.to_bits(), self.stuck.is_some()).hash(&mut h);
         (
             self.look.inset.to_bits(),
             self.look.pad_l.to_bits(),
@@ -203,10 +203,10 @@ impl List {
             self.look.head.to_bits(),
         )
             .hash(&mut h);
-        let memo_key = format!("pop-hdr-{}-{key}", self.key);
-        let e = rune::memo(memo_key, h.finish(), || {
+        // `rune::memo` assigns its ID as the root element's key, preserving `key` verbatim.
+        let e = rune::memo(key, h.finish(), || {
             let content = text(label.to_owned()).font(HEADER).color(p.faint).shrink().truncate();
-            self.build_header_el(key, content, HEADER_H, top)
+            self.build_header_el(None, content, HEADER_H, top)
         });
         self.push(e, top + HEADER_H);
     }
@@ -216,11 +216,15 @@ impl List {
     #[inline]
     pub fn custom_header(&mut self, _p: &Pal, key: impl Into<String>, content: El, content_h: f32) {
         let top = if self.logical_count == 0 { (self.look.head - self.top).max(0.0) } else { self.look.head };
-        let e = self.build_header_el(key.into(), content, content_h, top);
+        let e = self.build_header_el(Some(key.into()), content, content_h, top);
         self.push(e, top + content_h);
     }
 
-    fn build_header_el(&self, key: String, content: El, content_h: f32, top: f32) -> El {
+    fn build_header_el(&self, key: Option<String>, content: El, content_h: f32, top: f32) -> El {
+        let base = match key {
+            Some(k) => row().key(k),
+            None => row(),
+        };
         match &self.stuck {
             // Across the list's inset so rows scroll under an opaque band, its words where the
             // model names start (34 in, 6 from the end); the label fades out as the next one
@@ -231,7 +235,7 @@ impl List {
             Some(stuck) => {
                 let inset = self.look.inset;
                 let band = rune::Shadow { inset: true, spread: 1.0e4, color: stuck.fill, ..Default::default() };
-                row().key(key).transition(Transition::none()).h(top + content_h).mx(-inset).pl(inset + self.look.pad_l + SLOT + self.look.gap).pr(inset).pt(top).pb(2.0)
+                base.transition(Transition::none()).h(top + content_h).mx(-inset).pl(inset + self.look.pad_l + SLOT + self.look.gap).pr(inset).pt(top).pb(2.0)
                     .stuck_shadow(band).sticky_top(0.0).stuck_fade(top + content_h - 2.0 - self.look.head, 16.0)
                     .child(row().key("label").grow(1.0).shrink().min_w(0.0).h_full().center_y().fill(stuck.fill)
                         .child(content))
@@ -240,7 +244,7 @@ impl List {
                     .child(el().key("shade").absolute(0.0, top + content_h).w_full().h(16.0)
                         .linear_gradient(std::f32::consts::PI, crate::style::eased_fade(stuck.fill)).stuck_reveal(16.0))
             }
-            None => row().key(key).transition(Transition::none()).h(top + content_h).w_full().pl(self.look.label_x()).pr(self.look.pad_r).pt(top).pb(2.0).child(content),
+            None => base.transition(Transition::none()).h(top + content_h).w_full().pl(self.look.label_x()).pr(self.look.pad_r).pt(top).pb(2.0).child(content),
         }
     }
 
@@ -322,6 +326,7 @@ impl List {
         if let Some(watch) = self.scroll_watch {
             viewport = viewport.chain_scroll_offset(move |at| watch(at));
         } else if self.window.is_some() {
+            // Opt out of GPU pose-only scroll so `window_layout_with` wakes on band crossings.
             viewport = viewport.chain_scroll_offset(|_| {});
         }
         match self.stuck {

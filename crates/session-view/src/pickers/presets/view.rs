@@ -521,6 +521,7 @@ fn list_section<S: PickerHost>(
         body = flush_gap(body, &mut skipped);
     }
 
+    // Opt out of GPU pose-only scroll so `window_layout_with` wakes on band crossings.
     let viewport = col().w_full().max_h(max_h).shrink().min_h(0.0).on_scroll_offset(|_| {});
     crate::scroller::scroller("model-presets-scroll").hidden(viewport, body)
 }
@@ -579,11 +580,12 @@ fn memo_preset_row<S: PickerHost>(
         offered.len(),
     )
         .hash(&mut h);
+    r.preset.speed.as_deref().map(|sp| bolts_of(sp, offered)).hash(&mut h);
     for sp in offered {
-        sp.id.hash(&mut h);
-        sp.faster.hash(&mut h);
+        (sp.id.as_str(), sp.faster, sp.factor.map(f64::to_bits)).hash(&mut h);
     }
-    rune::memo(format!("preset-row-{}", r.id), h.finish(), || {
+    // `rune::memo` assigns its ID as the root element's key, preserving `model-presets-row-*` lookups.
+    rune::memo(format!("model-presets-row-{}", r.id), h.finish(), || {
         preset_row::<S>(p, pk, r, number, host, view, single, is_active, is_cur, mark, show_effort, offered, offer)
     })
 }
@@ -685,7 +687,6 @@ fn preset_row<S: PickerHost>(
 
     let row_id = r.id.clone();
     let mut line = row()
-        .key(format!("model-presets-row-{}", r.id))
         .role("option")
         .checked(is_cur)
         .w_full()
@@ -730,6 +731,9 @@ fn name_match_range(name: &str, query: &str) -> Option<Range<usize>> {
     }
     let lower_name = name.to_lowercase();
     let lower_q = q.to_lowercase();
+    if lower_name.len() != name.len() {
+        return None;
+    }
     let at = lower_name.find(&lower_q)?;
     let end = at + lower_q.len();
     (end <= name.len() && name.is_char_boundary(at) && name.is_char_boundary(end)).then_some(at..end)
