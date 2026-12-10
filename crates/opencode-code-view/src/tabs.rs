@@ -82,60 +82,54 @@ const INLINE_TAB_STOPS: usize = 16;
 /// tab and every earlier tab on the line. Offsets are strictly increasing.
 type TabStop = (usize, usize);
 
-/// Tab checkpoints of one line: inline for up to [`INLINE_TAB_STOPS`] tabs, then every checkpoint
-/// (the first 16 included) moves to one `Vec`.
-enum TabStops {
-    Inline {
-        buf: [TabStop; INLINE_TAB_STOPS],
-        len: usize,
-    },
-    Spilled(Vec<TabStop>),
+/// Tab checkpoints of one line: `inline[..len]` for up to [`INLINE_TAB_STOPS`] tabs, then every
+/// checkpoint (the first 16 included) moves to `spilled`. A plain struct rather than an enum keeps
+/// the stack buffer out of a large enum variant; `spilled` stays empty and unallocated until the
+/// 17th tab.
+struct TabStops {
+    inline: [TabStop; INLINE_TAB_STOPS],
+    len: usize,
+    spilled: Vec<TabStop>,
 }
 
 impl TabStops {
     #[inline]
     fn new() -> Self {
-        Self::Inline {
-            buf: [(0, 0); INLINE_TAB_STOPS],
+        Self {
+            inline: [(0, 0); INLINE_TAB_STOPS],
             len: 0,
+            spilled: Vec::new(),
         }
     }
 
     #[inline]
     fn push(&mut self, stop: TabStop) {
-        let spilled = match self {
-            Self::Spilled(stops) => {
-                stops.push(stop);
-                return;
-            }
-            Self::Inline { buf, len } => {
-                if let Some(slot) = buf.get_mut(*len) {
-                    *slot = stop;
-                    *len += 1;
-                    return;
-                }
-                spill(buf, stop)
-            }
-        };
-        *self = Self::Spilled(spilled);
+        if !self.spilled.is_empty() {
+            self.spilled.push(stop);
+        } else if let Some(slot) = self.inline.get_mut(self.len) {
+            *slot = stop;
+            self.len += 1;
+        } else {
+            self.spill(stop);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, stop: TabStop) {
+        self.spilled.reserve(INLINE_TAB_STOPS * 2);
+        self.spilled.extend_from_slice(&self.inline[..self.len]);
+        self.spilled.push(stop);
     }
 
     #[inline]
     fn as_slice(&self) -> &[TabStop] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len],
-            Self::Spilled(stops) => stops,
+        if self.spilled.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spilled
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn spill(inline: &[TabStop], stop: TabStop) -> Vec<TabStop> {
-    let mut stops = Vec::with_capacity(inline.len() * 2);
-    stops.extend_from_slice(inline);
-    stops.push(stop);
-    stops
 }
 
 /// Maps a source byte offset in `line` to its offset in the tab-expanded output.
