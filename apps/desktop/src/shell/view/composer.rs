@@ -53,7 +53,7 @@ pub(super) fn composer_dock_hash(
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_chrome, is_child, crate::go_limit::dock_stamp(s)),
+        (session_chrome, is_child, crate::go_limit::dock_stamp(s), crate::session_cost::sessions_structural_version(s)),
         (rune::Tracked::id(&s.composer), rune::Tracked::version(&s.composer)),
     );
     let mut h = std::hash::DefaultHasher::new();

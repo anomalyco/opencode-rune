@@ -60,6 +60,7 @@ impl UsageSpacing {
 }
 
 /// Usage metrics displayed in the header context ring (`indicator.tsx`).
+#[derive(Clone, Copy)]
 struct ContextUsage {
     total: u64,
     percent: Option<u32>,
@@ -116,11 +117,11 @@ fn plugin_message(
 }
 
 /// Zero-allocation, untracked-on-`s.plugins` memo version covering everything the native
-/// `session.header` triggers depend on outside `session_version` / palette / locale. Included in
-/// both `header()` and `session_body()`'s `header_meta` (when `with_header` is true) so popover
-/// close (scrim/Escape), shortcut edits, knob changes, provider catalog updates, and plugin
-/// enable/disable immediately refresh the header without subscribing the timeline to unrelated
-/// `PluginHost` mutations.
+/// `session.header` triggers depend on outside `header_info_hash` / `context_snapshot` / palette /
+/// locale. Included in both `header_with_context()` and `session_body()`'s `header_page_inputs`
+/// (when `with_header` is true) so popover close (scrim/Escape), shortcut edits, knob changes,
+/// provider catalog updates, and plugin enable/disable refresh only `session-header` without
+/// invalidating `timeline-area`, `timeline-fade`, or `composer-dock`.
 pub(crate) fn version(s: &App) -> u64 {
     let plugins = rune::Tracked::untracked(&s.plugins);
     let context_on = native_enabled(s, "context");
@@ -168,9 +169,10 @@ pub(super) fn header_actions(
     t: Option<&Transcript>,
     compact: bool,
     scope: &str,
+    precomputed: Option<ContextSnapshot>,
 ) -> Vec<El> {
     let ctx_el = native_enabled(s, "context")
-        .then(|| context_button(s, p, info, t, compact, scope))
+        .then(|| context_button(s, p, info, t, compact, scope, precomputed))
         .flatten();
     let det_el = native_enabled(s, "details")
         .then(|| details_button(s, p, info, scope))
@@ -205,23 +207,34 @@ pub(super) fn header_actions(
 // ---------------------------------------------------------------------------------------------
 // Native `context` usage ring trigger
 
-/// Narrow, untracked-on-`s.sessions` stamp covering only what the native `context` usage ring
-/// displays for `sid` (`total`, `percent`, `cost`, `show_cost`, `spacing`, popover state, and
-/// session presence). Unrelated background `session.usage.updated` ticks leave this invariant.
-pub(crate) fn context_stamp(s: &App, sid: &str, t: Option<&Transcript>) -> u64 {
+/// Single-pass per-frame snapshot of the native `context` usage ring's stamp and metrics,
+/// shared between `session_body`, `header_with_context`, and `context_button` so `context_usage`
+/// runs once per frame rather than three times.
+#[derive(Clone, Copy)]
+pub(crate) struct ContextSnapshot {
+    pub(crate) stamp: u64,
+    usage: Option<ContextUsage>,
+    spacing: UsageSpacing,
+    open: bool,
+}
+
+/// Computes [`ContextSnapshot`] without subscribing to raw `Tracked<Vec<SessionInfo>>`.
+/// Unrelated background `session.usage.updated` ticks leave `stamp` invariant.
+pub(crate) fn context_snapshot(s: &App, sid: &str, t: Option<&Transcript>) -> ContextSnapshot {
     if !native_enabled(s, "context") {
-        return 0;
+        return ContextSnapshot { stamp: 0, usage: None, spacing: UsageSpacing::Dot, open: false };
     }
     let Some(info) = s.session_untracked(sid) else {
-        return 1;
+        return ContextSnapshot { stamp: 1, usage: None, spacing: UsageSpacing::Dot, open: false };
     };
     if info.id.is_empty() {
-        return 1;
+        return ContextSnapshot { stamp: 1, usage: None, spacing: UsageSpacing::Dot, open: false };
     }
     let usage = context_usage(s, info, t);
-    let spacing = rune::Tracked::untracked(&s.diag.knobs)
+    let raw_spacing = rune::Tracked::untracked(&s.diag.knobs)
         .get(&session_view::knobs::USAGE_SPACING)
         .round() as u8;
+    let spacing = UsageSpacing::from_knob(raw_spacing);
     let open = rune::Tracked::untracked(&s.plugins).overlay.popover_open("context", "usage");
     let mut h = std::hash::DefaultHasher::new();
     (
@@ -231,11 +244,11 @@ pub(crate) fn context_stamp(s: &App, sid: &str, t: Option<&Transcript>) -> u64 {
         usage.percent,
         usage.cost.to_bits(),
         usage.show_cost,
-        spacing,
+        raw_spacing,
         open,
     )
         .hash(&mut h);
-    h.finish()
+    ContextSnapshot { stamp: h.finish(), usage: Some(usage), spacing, open }
 }
 
 fn context_usage(s: &App, info: &SessionInfo, t: Option<&Transcript>) -> ContextUsage {
@@ -252,7 +265,7 @@ fn context_usage(s: &App, info: &SessionInfo, t: Option<&Transcript>) -> Context
     let usage_provider_id = usage_model.map(|m| m.provider.as_str()).filter(|v| !v.is_empty());
     let usage_model_id = usage_model.map(|m| m.id.as_str()).filter(|v| !v.is_empty());
 
-    // Read catalog untracked; `plugins::version(s)` and `context_stamp` carry `cat_stamp` / derived metrics.
+    // Read catalog untracked; `plugins::version(s)` and `context_snapshot` carry `cat_stamp` / derived metrics.
     let catalog = s.composer_ext.pickers.catalog_untracked();
     let percent = match (last, usage_provider_id, usage_model_id) {
         (Some(_), Some(prov), Some(model)) => {
@@ -295,6 +308,7 @@ fn context_button(
     t: Option<&Transcript>,
     compact: bool,
     scope: &str,
+    precomputed: Option<ContextSnapshot>,
 ) -> Option<El> {
     // Match `Sessions.Get(sid)`: hidden for offline tab-saved placeholder sessions not in `s.sessions`.
     let info = s.session_untracked(info.id.as_str())?;
@@ -303,14 +317,15 @@ fn context_button(
         return None;
     }
 
-    let usage = context_usage(s, info, t);
-    let spacing = UsageSpacing::from_knob(
-        rune::Tracked::untracked(&s.diag.knobs)
-            .get(&session_view::knobs::USAGE_SPACING)
-            .round() as u8,
-    );
+    let (usage, spacing, popover_open) = match precomputed {
+        Some(snap) => (snap.usage?, snap.spacing, snap.open),
+        None => {
+            let snap = context_snapshot(s, sid, t);
+            (snap.usage?, snap.spacing, snap.open)
+        }
+    };
     let lang = opencode_i18n::locale().id();
-    let open = compact && rune::Tracked::untracked(&s.plugins).overlay.popover_open("context", "usage");
+    let open = compact && popover_open;
     let region_key = scoped(scope, "session-header-context");
     let inputs = (
         (p.theme, p.generation, p.dark, p.forced),
