@@ -10,7 +10,7 @@ use rune::{Align, Color, El, KeyPlatform, Spring, TextStyle, Transition, Tx, col
 use super::actions::set_view;
 use super::state::{
     Entry, PresetView, active_row, catalog_offers_speeds, current_model, current_preset,
-    effective_view, entries,
+    effective_view, entries, model_account_name,
 };
 use super::{BOLT, CLOCK, Offer, Speed, bolts_of, maker_of, offer_label, speed_name};
 use crate::palette::{Elevate as _, Pal};
@@ -110,6 +110,15 @@ pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
         let offered = pk.speeds_for(&item.key);
         words = words.child(speed_mark(p, sp, &offered));
     }
+    // Who serves it, last: every Claude model wears the same spark, so the account is what tells
+    // Claude Agent's Fable (the local Claude Code login) from a Claude on OpenCode Go or Console.
+    // Desktop's `ModelPresetControl` shows only the name (`packages/app/src/providers/models/
+    // preset-menu.tsx`); without the account, two different bills look the same.
+    if let Some(item) = item {
+        words = words
+            .child(text("·").key("preset-account-dot").font(BUTTON).color(p.faint))
+            .child(text(model_account_name(pk, item)).key("preset-account").font(BUTTON).color(p.faint).shrink().truncate_fade());
+    }
     let body = match item {
         Some(item) => row()
             .key("preset-trigger-body")
@@ -163,6 +172,9 @@ pub fn trigger_label_w<S: PickerHost>(s: &S, measure: impl Fn(&str) -> f32) -> [
     }
     if cur.as_ref().and_then(|c| c.speed.as_deref()).is_some() {
         w += 6.0 + 16.0;
+    }
+    if let Some(item) = item {
+        w += 6.0 + measure("·") + 6.0 + measure(&model_account_name(pk, item));
     }
     [w, w]
 }
