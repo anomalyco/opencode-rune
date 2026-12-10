@@ -32,11 +32,12 @@ static NEXT_ATTACHMENT_GEN: AtomicU64 = AtomicU64::new(1);
 mod captures;
 mod outbound;
 mod refs;
+pub(crate) use captures::trim_cold_captures;
 pub(super) use captures::{
     MAX_GLOBAL_IDLE_CAPTURE_BYTES, PreservedSessionCaptures, captures_estimated_bytes,
     drop_tab_from_preserved, has_stale_preserved, is_idle_evictable, offload_all_preserved,
     offload_files, offload_preserved, payload_bytes, prune_idle_captures, prune_preserved,
-    stash_preserved, trim_cold_captures,
+    stash_preserved,
 };
 pub(super) use outbound::outbound_results_version;
 use outbound::{OutboundMsg, OutboundWorker};

@@ -189,15 +189,23 @@ fn append_line(logs_dir: &Path, file: LogFile, line: &str) {
     }
 }
 
+fn try_reserve_slot() -> bool {
+    let mut cur = PENDING.load(Ordering::Acquire);
+    while cur < CHANNEL_CAP {
+        match PENDING.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 fn enqueue(persists: bool, file: LogFile, dedupe_key: Option<String>, line: String) {
     if !persists {
         return;
     }
     let Some(tx) = sender() else { return };
-    if PENDING
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < CHANNEL_CAP).then_some(n + 1))
-        .is_err()
-    {
+    if !try_reserve_slot() {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
