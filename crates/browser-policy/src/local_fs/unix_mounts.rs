@@ -90,10 +90,20 @@ fn parse_mountinfo_line(line: &str) -> Option<(&str, &str, &str, &str)> {
     let mut l = left.split(' ');
     let (mount_id, parent_id, dev, root, mountpoint, mount_opts) =
         (l.next()?, l.next()?, l.next()?, l.next()?, l.next()?, l.next()?);
-    if [mount_id, parent_id, dev, root, mountpoint, mount_opts]
-        .into_iter()
-        .chain(l)
-        .any(|f| f.is_empty() || f.as_bytes().iter().any(u8::is_ascii_whitespace))
+    if !matches!(mount_opts.split(',').next(), Some("ro" | "rw"))
+        || [mount_id, parent_id, dev, root, mountpoint, mount_opts]
+            .into_iter()
+            .any(|f| f.is_empty() || f.as_bytes().iter().any(u8::is_ascii_whitespace))
+        || l.any(|f| {
+            let (tag, val_empty) = match f.split_once(':') {
+                Some((tag, val)) => (tag, val.is_empty()),
+                None => (f, false),
+            };
+            tag.is_empty()
+                || val_empty
+                || f.as_bytes().iter().any(u8::is_ascii_whitespace)
+                || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
     {
         return None;
     }
