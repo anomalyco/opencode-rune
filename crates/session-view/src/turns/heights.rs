@@ -37,9 +37,10 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
                 let extra_after = crate::timeline::group_hash::extra_after_for(&steps, flat && *after_changes);
                 return tail_skip_for_steps(s, session, group_key, &steps, live, &extra_after, vh);
             }
+            let turn_live = proj.turn_bounds(*start, end, true).1;
             let slice = visible.get(*start..end.min(visible.len()))?;
             let entries = crate::timeline::entries_in(visible, slice, &detail);
-            let blocks = super::fold_with_flags((session, *start), &entries, live, &detail, script_diffs, flatten_cm);
+            let blocks = super::fold_with_flags((session, *start), &entries, turn_live, &detail, script_diffs, flatten_cm);
             let placement = super::script_output_for_blocks(&blocks, flat);
             let idx = Some(turn_row.block as usize)
                 .filter(|&bi| matches!(blocks.get(bi), Some(super::Block::Group { key, .. }) if key == group_key))

@@ -258,7 +258,12 @@ impl RowSpec {
                         );
                         let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_TEXT, ver);
                         if let Some(w) = cache && !streaming && !body_scan.has(FLAG_UI) && !body_scan.has(FLAG_MERMAID) && !body_scan.has(FLAG_SES) {
-                            stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, stamp_cache::turn_dep_end(t, *message), has_math, has_math, None, Box::new([]));
+                            let dep_end = if s.transcript_media() && body_scan.has(FLAG_TICK) {
+                                stamp_cache::turn_dep_end(t, *message)
+                            } else {
+                                *message + 1
+                            };
+                            stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, dep_end, has_math, has_math, None, Box::new([]));
                         }
                         return self.memo_row_hashed(p, shell, ver_hash, || {
                             if has_math {
@@ -347,9 +352,10 @@ impl RowSpec {
                                         let extra_after = extra_after_for(&steps, after);
                                         return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, group, *start..range.end, live, fade, &extra_after).pt(*pt));
                                     }
+                                    let turn_live = proj.turn_bounds(*start, end, true).1;
                                     let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-                                    let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
-                                    self.wrap_block(s, &t.session, &blocks, block, live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, live, fade, *pt, flat_exec))
+                                    let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), turn_live, &detail, script_diffs, flatten_cm);
+                                    self.wrap_block(s, &t.session, &blocks, block, turn_live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, turn_live, fade, *pt, flat_exec))
                                 });
                             }
                         }
@@ -500,7 +506,8 @@ impl RowSpec {
                                     );
                                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_CALLS, ver);
                                     if let Some(w) = cache && !live {
-                                        stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, range.end, false, false, Some(s.shell_output_version()), stamp_cache::collect_action_ids(&steps));
+                                        let dep_end = if s.transcript_media() { stamp_cache::turn_dep_end(t, *start) } else { range.end };
+                                        stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, dep_end, false, false, Some(s.shell_output_version()), stamp_cache::collect_action_ids(&steps));
                                     }
                                     return self.memo_row_hashed(p, shell, ver_hash, || {
                                         with_calls_output_after(eff_script, slice, script_diffs, &steps, |out_after| {
@@ -750,14 +757,15 @@ impl RowSpec {
                     }
                     TurnRowKind::Fallback { .. } => {}
                 }
+                let turn_live = proj.turn_bounds(*start, end, true).1;
                 let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-                let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
+                let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), turn_live, &detail, script_diffs, flatten_cm);
                 return match blocks.get(block) {
                     Some(Block::Text { body, live, msg, part, .. }) => {
                         let mi = start + msg;
                         self.text_row(s, p, t, mi, *part, body, fade, *live, *pt, footer_text(t, mi, *part), None)
                     }
-                    _ => self.wrap_block(s, &t.session, &blocks, block, live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, live, fade, *pt, flat_exec)),
+                    _ => self.wrap_block(s, &t.session, &blocks, block, turn_live, flat_exec, turns::block_row(s, p, &t.session, &blocks, block, *start..end, turn_live, fade, *pt, flat_exec)),
                 };
             }
         };

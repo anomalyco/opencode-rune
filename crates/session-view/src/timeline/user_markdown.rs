@@ -687,10 +687,12 @@ pub fn view<S: TimelineHost>(
         session: (!session.is_empty()).then(|| session.to_owned()),
         message: Some(Rc::from(id)),
     };
+    let has_fence = md_src.contains("```") || md_src.contains("~~~");
+    let tips = if tips.is_empty() { crate::style::empty_tips() } else { Rc::from(tips) };
     let md = configure_markdown::<S, _>(
         p,
         Markdown::new(md_src).dialect(DIALECT).copy_source(!rewritten),
-        MarkdownExtras { style, highlights, copied, tips, has_session_refs, code_links, code_wrap, link_opts },
+        MarkdownExtras { style, highlights, copied, tips, has_session_refs, has_fence, code_links, code_wrap, link_opts },
     );
     let media = crate::images::markdown::MdMedia {
         message: Some(Rc::from(id)),

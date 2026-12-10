@@ -423,7 +423,9 @@ pub(super) fn spec_sig<S: TimelineHost>(
             (TAG_USER, *message, *above, *below, top.to_bits(), s.user_status_version(id)).hash(&mut h);
         }
         RowContent::Turn { start, end, pt, detail: row } => {
-            if proj.turn_bounds(*start, *end, row.live).1 || row.shimmers { return None; }
+            if proj.turn_bounds(*start, *end, row.live).1 || (row.shimmers && proj.turn_bounds(*start, *end, true).1) {
+                return None;
+            }
             match &row.kind {
                 TurnRowKind::Group { after_changes, group, .. } if !group.is_empty() && !(ctx.tiles() && r.disclosure().contains(":events:")) => {
                     (TAG_GROUP, *start, pt.to_bits(), *after_changes, group.as_ref()).hash(&mut h);
