@@ -264,6 +264,7 @@ impl SessionFiles {
         doc.release_buffers_off_ui();
         drop(doc);
         self.evicted_docs.insert(path.to_owned());
+        self.docs_rev = self.docs_rev.wrapping_add(1);
         shrink_map_slack(&mut self.docs);
         crate::shrink_if_empty(&mut self.tables);
         crate::shrink_if_empty(&mut self.html);
@@ -282,6 +283,7 @@ impl SessionFiles {
         }
         self.doc_last_used.remove(path);
         self.evicted_docs.insert(path.to_owned());
+        self.docs_rev = self.docs_rev.wrapping_add(1);
         shrink_map_slack(&mut self.docs);
         crate::shrink_if_empty(&mut self.pdfs);
         crate::shrink_if_empty(&mut self.doc_last_used);

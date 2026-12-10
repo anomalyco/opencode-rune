@@ -285,6 +285,49 @@ impl TurnDiffs {
         }
     }
 
+    /// True when at least one finished turn in `session` has cached `State::Ready` diffs.
+    pub fn has_ready_for(&self, session: &str) -> bool {
+        self.states
+            .iter()
+            .any(|(k, st)| &*k.0 == session && matches!(st, State::Ready { .. }))
+    }
+
+    /// Read-only lookup of a patch-bearing [`TurnDiffFile`] matching `path` inside turn
+    /// `(session, from)` without touching `wanted` or triggering a network fetch.
+    pub fn file_in_turn(
+        &self,
+        session: &str,
+        from: &str,
+        path: &str,
+        directory: Option<&str>,
+    ) -> Option<&TurnDiffFile> {
+        let lookup: &dyn PromptKey = &KeyRef(session, from);
+        let State::Ready { diffs, .. } = self.states.get(lookup)? else {
+            return None;
+        };
+        let target_rel = directory
+            .filter(|d| !d.is_empty())
+            .and_then(|dir| crate::files::data::relative_path(path, dir));
+        diffs.iter().find(|tf| {
+            let Some(file) = tf.file.as_deref() else { return false };
+            if !tf.patch.as_deref().is_some_and(|p| !p.is_empty()) {
+                return false;
+            }
+            if opencode_kit::path::same(file, path) {
+                return true;
+            }
+            if let Some(want) = target_rel.as_deref() {
+                if let Some(dir) = directory.filter(|d| !d.is_empty())
+                    && let Some(got) = crate::files::data::relative_path(file, dir)
+                {
+                    return opencode_kit::path::same(&got, want);
+                }
+                return opencode_kit::path::same(&crate::files::data::normalize_path(file), want);
+            }
+            false
+        })
+    }
+
     pub fn set_waker(&mut self, waker: rune::Waker) {
         self.waker = Some(waker);
     }

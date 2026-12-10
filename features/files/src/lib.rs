@@ -123,6 +123,8 @@ pub struct SessionFiles {
     pub(crate) tree_refresh_gen: u64,
     /// Monotonic revision bumped whenever the rebuilt workspace tree changes.
     pub tree_rev: u64,
+    /// Monotonic revision bumped whenever a document read starts, lands, or invalidates.
+    pub docs_rev: u64,
     /// What the narrow window's Files view shows (`narrow`).
     pub narrow: narrow::NarrowFiles,
 }
@@ -219,6 +221,7 @@ impl Default for SessionFiles {
             tree_load_gen: 0,
             tree_refresh_gen: 0,
             tree_rev: 0,
+            docs_rev: 0,
             narrow: narrow::NarrowFiles::default(),
         }
     }
@@ -254,6 +257,7 @@ impl SessionFiles {
         let had_pdf = self.pdfs.remove(path).is_some();
         self.clear_derived_previews(path);
         self.md.remove(path);
+        self.docs_rev = self.docs_rev.wrapping_add(1);
         had_pdf || pdf::is_pdf(path)
     }
 
@@ -452,6 +456,8 @@ pub struct FilesPane {
     pub(crate) mounted_image_pins: VecDeque<(String, String)>,
     /// Evicted images rendered by a live pane and queued for reload on the next `poll_files`.
     pub(crate) pending_mounted_images: std::cell::RefCell<Vec<(String, String)>>,
+    /// Open patchless script file rows rendered unloaded and queued for read on the next `poll_files`.
+    pub(crate) pending_script_reads: std::cell::RefCell<Vec<(String, String)>>,
     pub(crate) waker: Option<Waker>,
     /// The zoom a picture's stage acts on while no picture is open.
     pub spare_zoom: rune_kit::StageZoom,
@@ -494,6 +500,7 @@ impl Default for FilesPane {
             doc_seq: 0,
             mounted_image_pins: VecDeque::new(),
             pending_mounted_images: Default::default(),
+            pending_script_reads: Default::default(),
             waker: None,
             spare_zoom: rune_kit::StageZoom::default(),
             stage_size: Default::default(),
@@ -504,6 +511,22 @@ impl Default for FilesPane {
 impl FilesPane {
     pub fn reply_version(&self, sid: &str) -> u64 {
         self.replies.version(sid)
+    }
+
+    pub fn docs_version(&self, sid: &str) -> u64 {
+        self.sessions.get(sid).map_or(0, |ws| ws.docs_rev)
+    }
+
+    /// Queues an asynchronous read for an expanded patchless script file row on the next
+    /// `poll_files` tick without mutating `Tracked` state during view construction.
+    pub fn queue_script_read(&self, sid: &str, path: String) {
+        let mut pending = self.pending_script_reads.borrow_mut();
+        if pending.len() < 32 && !pending.iter().any(|(s, p)| s == sid && p == &path) {
+            pending.push((sid.to_owned(), path));
+            if let Some(w) = &self.waker {
+                w();
+            }
+        }
     }
 
     pub fn retain_reply_links(&self, keep: impl Fn(&str) -> bool) {

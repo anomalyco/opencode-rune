@@ -45,6 +45,17 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     changed |= poll_tree_timers(host, tx);
     let mut should_trim_images = false;
     let mut should_trim_caches = false;
+    if !host.files().pending_script_reads.borrow().is_empty() {
+        let reqs: Vec<(String, String)> = host.files().pending_script_reads.borrow_mut().drain(..).collect();
+        for (sid, path) in reqs {
+            if host.is_live() {
+                ops::read_file(host, &sid, &path, false);
+            } else if host.fixture_root().is_some_and(|v| !v.is_null()) {
+                ops::ensure_file_loaded(host, &sid, &path);
+                changed = true;
+            }
+        }
+    }
     while let Some(landed) = host.files().reads.take() {
         let was_img = matches!(landed.body, content::Body::Image { .. } | content::Body::Svg { image: Some(_), .. });
         if land_read(host, landed, tx) {

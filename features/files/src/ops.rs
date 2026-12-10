@@ -295,6 +295,7 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
                 doc.set_missing();
             }
             ws.docs.insert(path.to_owned(), doc);
+            ws.docs_rev = ws.docs_rev.wrapping_add(1);
             ws.rebuild_tree();
             close_pdf
         };
@@ -420,6 +421,8 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
     };
     let Some(local_pdf) = crate::pdf::prepare_pdf_read(host, &server, sid, &directory, path) else { return };
     let pane = host.files_mut();
+    let ws = pane.sessions.entry(sid.to_owned()).or_default();
+    ws.docs_rev = ws.docs_rev.wrapping_add(1);
     let image_cache = need_image_cache.then(|| pane.image_cache());
     pane.reads
         .start(&server, &directory, sid, path, attempt, find, prior, image_cache, local_pdf);

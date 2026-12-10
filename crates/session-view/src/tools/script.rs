@@ -60,7 +60,7 @@ fn estimate_entries_height<'a, S: TimelineHost>(
         let shown = super::session_relative(s, session, path);
         if crate::disclosure::is_open(s, &sub_key(disc_id, format!("file:{shown}")), default_open) {
             let min_lines = if count > 1 && all_chain { add.abs_diff(del) } else { add.saturating_add(del) };
-            h += (min_lines.min(6) as f32 * 24.0 - 1.0).max(0.0);
+            h += if min_lines == 0 { 31.0 } else { (min_lines.min(6) as f32 * 24.0 - 1.0).max(0.0) };
         }
     }
     Some(h)
@@ -101,9 +101,9 @@ pub(crate) fn estimate_changes_height<S: TimelineHost>(
         let mut count_rows = 0usize;
         for i in block {
             let (m, sc, idx, file, _) = list[i];
-            if file.is_card() {
+            if is_expandable(s, session, m, file) {
                 diff_ids.push(change_id(m, sc, idx));
-                diff_meta.push((&file.file, file.additions, file.deletions, file.chainable_patch));
+                diff_meta.push((&file.file, file.additions, file.deletions, file.is_card() && file.chainable_patch));
             } else {
                 count_rows += 1;
             }
@@ -133,6 +133,100 @@ pub(crate) fn estimate_changes_height<S: TimelineHost>(
 /// card's call and disclosure key.
 pub fn change_id(msg: &str, script: &str, index: usize) -> String {
     format!("{msg}-{script}-file-{index}")
+}
+
+/// Whether a script file change renders as an expandable accordion row rather than a static
+/// `counts_row_summary`. Every inline-patch change, every patchless `Added` (`Created`) or
+/// `Modified` change (loaded lazily on expand), and any patchless `Deleted` change with a turn
+/// diff available is expandable.
+pub(crate) fn is_expandable<S: TimelineHost>(
+    s: &S,
+    session: &str,
+    msg: &str,
+    file: &ToolFileSummary,
+) -> bool {
+    if file.is_card() {
+        return true;
+    }
+    match file.status {
+        Some(opencode_kit::model::FileChangeStatus::Deleted) => matches!(
+            s.script_file_fallback(session, msg, &file.file, false),
+            crate::ScriptFileFallback::Diff(_)
+        ),
+        _ => true,
+    }
+}
+
+/// Whether `steps` contains an open patchless script file row (or a patchless `Deleted` row
+/// whose expandability can change once turn diffs arrive), so enclosing row memos subscribe to
+/// [`TimelineHost::script_file_version`] only when needed.
+pub(crate) fn has_open_fallback<S: TimelineHost>(
+    s: &S,
+    session: &str,
+    steps: &[crate::turns::Step<'_>],
+) -> bool {
+    let mut any_patchless = false;
+    for st in steps {
+        if let crate::turns::Step::Change { file, .. } = st
+            && !file.is_card()
+        {
+            if file.status == Some(opencode_kit::model::FileChangeStatus::Deleted) {
+                return true;
+            }
+            any_patchless = true;
+        }
+    }
+    if !any_patchless {
+        return false;
+    }
+    let default_open = s.timeline_detail().expanded(crate::detail::Category::Edit);
+    if !default_open && s.expanded().none_touched() {
+        return false;
+    }
+    for st in steps {
+        if let crate::turns::Step::Change { msg, script, index, file, .. } = st {
+            let shown = super::session_relative(s, session, &file.file);
+            let k = sub_key(&change_id(msg, script, *index), format!("file:{shown}"));
+            if crate::disclosure::is_open(s, &k, default_open)
+                && steps.iter().any(|other| matches!(other, crate::turns::Step::Change { file: f, .. } if f.file == file.file && !f.is_card()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn block_has_open_fallback<S: TimelineHost>(
+    s: &S,
+    session: &str,
+    list: &[(&str, &str, usize, &ToolFileSummary, &ToolPayload)],
+    expandable: &[usize],
+) -> bool {
+    if !expandable.iter().any(|&i| !list[i].3.is_card()) {
+        return false;
+    }
+    let default_open = s.timeline_detail().expanded(crate::detail::Category::Edit);
+    if !default_open && s.expanded().none_touched() {
+        return false;
+    }
+    let mut first_by_path: Vec<(&str, usize, bool)> = Vec::new();
+    for &i in expandable {
+        let file = list[i].3;
+        match first_by_path.iter_mut().find(|x| x.0 == &*file.file) {
+            Some(entry) => entry.2 |= !file.is_card(),
+            None => first_by_path.push((&file.file, i, !file.is_card())),
+        }
+    }
+    first_by_path.into_iter().any(|(path, first_i, has_lazy)| {
+        if !has_lazy {
+            return false;
+        }
+        let (m, sc, idx, ..) = list[first_i];
+        let shown = super::session_relative(s, session, path);
+        let k = sub_key(&change_id(m, sc, idx), format!("file:{shown}"));
+        crate::disclosure::is_open(s, &k, default_open)
+    })
 }
 
 /// The non-empty script `Output` placed after change `(msg, script, index)`. Builds the
@@ -207,7 +301,8 @@ pub fn changes<S: TimelineHost>(
         let first_change = list[block.start];
         let (last_msg, last_script, last_index, ..) = list[block.end - 1];
         let block_key = change_id(first_change.0, first_change.1, first_change.2);
-        let (diffs, counts): (Vec<usize>, Vec<usize>) = block.partition(|&i| list[i].3.is_card());
+        let (diffs, counts): (Vec<usize>, Vec<usize>) =
+            block.partition(|&i| is_expandable(s, cx.session, list[i].0, list[i].3));
         let has_diffs = !diffs.is_empty();
         let mut card = col().key(format!("change-{block_key}")).w_full();
         if has_diffs {
@@ -224,12 +319,17 @@ pub fn changes<S: TimelineHost>(
                 .map(|(&i, id)| Call::from_payload(id, "patch", &ToolStatus::Completed, list[i].4))
                 .collect();
             let last_in_card = counts.is_empty();
-            let tag = u8::from(last_in_card);
+            let file_ver = if block_has_open_fallback(s, cx.session, list, &diffs) {
+                s.script_file_version(cx.session)
+            } else {
+                0
+            };
+            let tag = (u8::from(last_in_card), file_ver);
             let drawn = super::cached_tag(s, p, cx, &probes, tag, || {
-                let items: Vec<(Call, &ToolFileSummary)> = diffs
+                let items: Vec<(Call, &str, &ToolFileSummary)> = diffs
                     .iter()
                     .zip(&probes)
-                    .map(|(&i, probe)| (*probe, list[i].3))
+                    .map(|(&i, probe)| (*probe, list[i].0, list[i].3))
                     .collect();
                 super::files::stacked_script_changes(s, p, cx, &items, (true, last_in_card))
             });
