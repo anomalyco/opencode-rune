@@ -48,7 +48,7 @@ impl<'a> ServerKeep<'a> {
         if self.sessions.len() < crate::session_catalog::THRESHOLD {
             return self.sessions.iter().find(|s| s.id == id)?.parent.as_deref();
         }
-        if let Some(hit) = self.catalog.and_then(|c| c.lookup_cached_index_with_lineage(self.sessions_tracked, id, self.lineage)) {
+        if let Some(hit) = self.catalog.and_then(|c| c.lookup_cached_index(self.sessions_tracked, id, self.lineage)) {
             return hit.and_then(|i| self.sessions[i].parent.as_deref());
         }
         let map = self.parents.get_or_init(|| {

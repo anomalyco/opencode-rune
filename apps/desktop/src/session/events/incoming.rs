@@ -271,7 +271,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                                             old_cost,
                                             new_cost,
                                             before_ver: before,
-                                            before_cost_epoch: Some(before_cost_epoch),
+                                            before_cost_epoch,
                                             after_epochs,
                                         },
                                     );

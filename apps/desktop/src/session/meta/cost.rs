@@ -23,10 +23,10 @@ impl BumpCounter {
             return;
         }
         let mut entries = self.0.borrow_mut();
-        if let Some((_, last_ver, bumps)) = entries.iter_mut().find(|(cid, _, _)| *cid == id) {
+        if let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) {
+            let (_, last_ver, bumps) = &mut entries[pos];
             if before < *last_ver {
-                *last_ver = after;
-                *bumps = delta;
+                entries.swap_remove(pos);
             } else {
                 *last_ver = after;
                 *bumps = bumps.wrapping_add(delta);
@@ -360,7 +360,7 @@ impl App {
                     old_cost,
                     new_cost: cost,
                     before_ver: before,
-                    before_cost_epoch: Some(before_cost_epoch),
+                    before_cost_epoch,
                     after_epochs,
                 },
             );

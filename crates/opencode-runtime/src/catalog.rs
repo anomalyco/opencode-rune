@@ -33,14 +33,8 @@ pub struct CostDelta {
     pub old_cost: f64,
     pub new_cost: f64,
     pub before_ver: u64,
-    pub before_cost_epoch: Option<(u64, u64)>,
+    pub before_cost_epoch: (u64, u64),
     pub after_epochs: CatalogEpochs,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CostsTag {
-    Raw(u64),
-    Epoch(u64),
 }
 
 #[derive(Default)]
@@ -51,7 +45,7 @@ struct Snapshot {
     key: (u64, u64),
     row_len: usize,
     lineage_key: Option<(u64, u64)>,
-    costs_key: Option<(u64, CostsTag)>,
+    costs_key: Option<(u64, u64)>,
     row: HashMap<Arc<str>, u32>,
     levels: HashMap<u32, Vec<f64>>,
     /// Only families with children need a sum, kept in the scalar path's depth/row order.
@@ -79,9 +73,6 @@ impl Snapshot {
             && self.row_len == sessions.len()
         {
             self.key = key;
-            if matches!(self.costs_key, Some((_, CostsTag::Raw(_)))) {
-                self.costs_key = None;
-            }
             return;
         }
         let same_ids = self.row.len() == sessions.len()
@@ -113,8 +104,8 @@ impl Snapshot {
         self.costs_key = None;
     }
 
-    fn sync_costs(&mut self, sessions: &[SessionInfo], key: (u64, CostsTag)) {
-        if self.costs_key == Some(key) {
+    fn sync_costs(&mut self, sessions: &[SessionInfo], cost_key: Option<(u64, u64)>) {
+        if cost_key.is_some() && self.costs_key == cost_key {
             return;
         }
         for v in self.levels.values_mut() {
@@ -141,16 +132,10 @@ impl Snapshot {
                 self.total.insert(i, depths.iter().fold(sessions[i as usize].cost, |sum, &v| sum + v));
             }
         }
-        self.costs_key = Some(key);
+        self.costs_key = cost_key;
     }
 
-    fn apply_cost_delta(
-        &mut self,
-        raw: &[SessionInfo],
-        cell_id: u64,
-        after_ver: u64,
-        change: CostDelta,
-    ) {
+    fn apply_cost_delta(&mut self, raw: &[SessionInfo], cell_id: u64, change: CostDelta) {
         let delta = change.new_cost - change.old_cost;
         if !change.old_cost.is_finite() || !change.new_cost.is_finite() || !delta.is_finite() {
             self.costs_key = None;
@@ -193,11 +178,7 @@ impl Snapshot {
                 }
             }
         }
-        self.costs_key = Some(if change.after_epochs.cost.0 == cell_id {
-            (cell_id, CostsTag::Epoch(change.after_epochs.cost.1))
-        } else {
-            (cell_id, CostsTag::Raw(after_ver))
-        });
+        self.costs_key = (change.after_epochs.cost.0 == cell_id).then_some(change.after_epochs.cost);
     }
 }
 
@@ -205,7 +186,7 @@ impl Catalog {
     fn with_snapshot_raw<R>(
         &self,
         sessions: &Tracked<Vec<SessionInfo>>,
-        epochs: Option<CatalogEpochs>,
+        epochs: CatalogEpochs,
         with_costs: bool,
         f: impl FnOnce(&[SessionInfo], &Snapshot) -> Option<R>,
     ) -> Option<R> {
@@ -215,13 +196,9 @@ impl Catalog {
             self.0.borrow_mut().retain(|s| s.key.0 != cell_id);
             return None;
         }
-        let raw_ver = Tracked::version(sessions);
-        let key = (cell_id, raw_ver);
-        let lineage = epochs.map(|e| e.lineage).filter(|&(id, _)| id == cell_id);
-        let cost_tag = match epochs {
-            Some(e) if e.cost.0 == cell_id => CostsTag::Epoch(e.cost.1),
-            _ => CostsTag::Raw(raw_ver),
-        };
+        let key = (cell_id, Tracked::version(sessions));
+        let lineage = (epochs.lineage.0 == cell_id).then_some(epochs.lineage);
+        let cost_key = (epochs.cost.0 == cell_id).then_some(epochs.cost);
         let mut slots = self.0.borrow_mut();
         let is_new = if let Some(pos) = slots.iter().rposition(|s| s.key.0 == cell_id) {
             if pos + 1 != slots.len() {
@@ -238,7 +215,7 @@ impl Catalog {
         let snap = slots.last_mut()?;
         snap.sync_rows(raw, key, lineage, is_new);
         if with_costs {
-            snap.sync_costs(raw, (cell_id, cost_tag));
+            snap.sync_costs(raw, cost_key);
         }
         f(raw, snap)
     }
@@ -258,28 +235,13 @@ impl Catalog {
         id: &str,
         epochs: CatalogEpochs,
     ) -> Option<usize> {
-        self.with_snapshot_raw(sessions, Some(epochs), false, |_, snap| snap.row.get(id).map(|&i| i as usize))
+        self.with_snapshot_raw(sessions, epochs, false, |_, snap| snap.row.get(id).map(|&i| i as usize))
     }
 
-    /// Untracked read-only lookup when the row index for `(id, version)` is already warm.
-    /// Returns `None` when cold, stale, or uninitialized `(0, 0)` so sweeps never rebuild `Catalog`.
-    pub fn lookup_cached_index(&self, sessions: &Tracked<Vec<SessionInfo>>, id: &str) -> Option<Option<usize>> {
-        let raw = Tracked::untracked(sessions);
-        if raw.len() < THRESHOLD {
-            return None;
-        }
-        let key = (Tracked::id(sessions), Tracked::version(sessions));
-        if key == (0, 0) {
-            return None;
-        }
-        let slots = self.0.borrow();
-        let snap = slots.iter().rev().find(|s| s.key == key)?;
-        Some(snap.row.get(id).map(|&i| i as usize))
-    }
-
-    /// Untracked read-only lookup that also hits when `lineage` and `sessions.len()` match a warm
-    /// snapshot across metadata-only or `.cost` writes.
-    pub fn lookup_cached_index_with_lineage(
+    /// Untracked read-only lookup when the row index for `(id, version)` or `(lineage, len)` is
+    /// already warm. Returns `None` when cold, stale, or uninitialized `(0, 0)` so sweeps never
+    /// rebuild `Catalog`.
+    pub fn lookup_cached_index(
         &self,
         sessions: &Tracked<Vec<SessionInfo>>,
         id: &str,
@@ -302,6 +264,8 @@ impl Catalog {
         Some(snap.row.get(id).map(|&i| i as usize))
     }
 
+    /// Looks up `id`'s row index and family cost sum using narrow lineage/cost epochs to avoid
+    /// O(N) rebuilds on metadata-only and incremental `.cost` writes (tracked read on `sessions`).
     pub fn lookup(&self, sessions: &Tracked<Vec<SessionInfo>>, id: &str, epochs: CatalogEpochs) -> Option<(usize, f64)> {
         // Small lists stay linear; once the 500-row index lands, lookups and family costs are O(1).
         // A tracked read is intentional: a memo that uses this result must depend on the sessions.
@@ -316,7 +280,7 @@ impl Catalog {
         id: &str,
         epochs: CatalogEpochs,
     ) -> Option<(usize, f64)> {
-        self.with_snapshot_raw(sessions, Some(epochs), true, |raw, snap| {
+        self.with_snapshot_raw(sessions, epochs, true, |raw, snap| {
             let i = *snap.row.get(id)?;
             Some((i as usize, snap.total.get(&i).copied().unwrap_or(raw[i as usize].cost)))
         })
@@ -350,14 +314,12 @@ impl Catalog {
         if change.after_epochs.lineage.0 == cell_id {
             snap.lineage_key = Some(change.after_epochs.lineage);
         }
-        let costs_warm = match snap.costs_key {
-            Some((cid, CostsTag::Raw(v))) => cid == cell_id && v == change.before_ver,
-            Some((cid, CostsTag::Epoch(e))) => cid == cell_id && change.before_cost_epoch == Some((cid, e)),
-            None => false,
-        };
+        let costs_warm = change.before_cost_epoch.0 == cell_id
+            && snap.costs_key == Some(change.before_cost_epoch);
         if !costs_warm {
+            snap.costs_key = None;
             return;
         }
-        snap.apply_cost_delta(raw, cell_id, after_ver, change);
+        snap.apply_cost_delta(raw, cell_id, change);
     }
 }

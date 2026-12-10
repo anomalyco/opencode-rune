@@ -108,6 +108,11 @@ pub(super) fn handle_frame(
                 return false;
             }
             *in_flight += 1;
+            // On wasm32, `rune_core::task::serve` drains channels only when pumped (there is no
+            // blocking OS thread on `rx.recv()`), so pump explicitly on incoming `tools/call`
+            // even when `waker` is a no-op for status transitions.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            rune_core::task::pump();
             waker();
         }
         _ => {

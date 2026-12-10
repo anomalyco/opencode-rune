@@ -124,10 +124,7 @@ impl RuneMcpHost for App {
             } else if t.server == *active {
                 busy_live && self.family_busy(&t.id)
             } else {
-                matches!(
-                    self.checkout.snap(&t.server, &t.id),
-                    Some(crate::TabStatus::Busy | crate::TabStatus::Attention)
-                )
+                self.checkout.snap_busy(&t.server, &t.id)
             };
             McpTab {
                 id: t.id.as_str(),
@@ -196,6 +193,10 @@ fn is_deferring_route_sync(s: &App) -> bool {
     }
 }
 
+/// Syncs MCP folder attachments and drains incoming routed calls. During `RapidRepeat` tab
+/// switching, `sync_window` defers while `PENDING_SIDE_EFFECTS` is armed; recovery relies on
+/// `tabs.navigation` (`INGEST_HYDRATE`) disarming `PENDING_SIDE_EFFECTS` on settle/cancel and the
+/// still-stale `RUNE_MCP_STAMP` route version re-triggering `sync_window` in `REACT_PANELS`.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if !is_deferring_route_sync(s) {
         let inputs = sync_inputs(s);
