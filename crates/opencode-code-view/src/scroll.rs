@@ -17,7 +17,7 @@ pub fn scroll_gutter(bar: &rune_kit::ScrollBarStyle, viewport: &str, rows: &str)
     }
 }
 
-/// Viewport and rows geometry tracked via `El::on_layout_tx` for [`DiffViewer`] and [`CodeViewer`].
+/// Viewport and rows geometry tracked via `El::on_layout_tx` for [`crate::DiffViewer`] and [`crate::CodeViewer`].
 ///
 /// Replaces raw `memo::layout_with` height/width reads so continuous `El::live_width` /
 /// `El::live_height` pane drags stay `Tx::live_only()` on every pixel except the exact crossing
@@ -25,14 +25,14 @@ pub fn scroll_gutter(bar: &rune_kit::ScrollBarStyle, viewport: &str, rows: &str)
 /// flips.
 #[derive(Clone)]
 pub(crate) struct ScrollMetrics {
-    view_w: std::cell::Cell<f32>,
-    view_h: std::cell::Cell<f32>,
-    rows_w: std::cell::Cell<f32>,
-    rows_h: std::cell::Cell<f32>,
-    content_w: std::cell::Cell<f32>,
-    pad_r: std::cell::Cell<f32>,
-    built_v_over: std::cell::Cell<bool>,
-    built_h_over: std::cell::Cell<bool>,
+    pub(crate) view_w: std::cell::Cell<f32>,
+    pub(crate) view_h: std::cell::Cell<f32>,
+    pub(crate) rows_w: std::cell::Cell<f32>,
+    pub(crate) rows_h: std::cell::Cell<f32>,
+    pub(crate) content_w: std::cell::Cell<f32>,
+    pub(crate) pad_r: std::cell::Cell<f32>,
+    pub(crate) built_v_over: std::cell::Cell<bool>,
+    pub(crate) built_h_over: std::cell::Cell<bool>,
 }
 
 impl Default for ScrollMetrics {

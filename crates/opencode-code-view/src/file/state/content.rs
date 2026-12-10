@@ -40,7 +40,7 @@ pub enum ContentEvent {
     Failed { what: String, why: String },
 }
 
-/// Effects returned by [`Content::step`] for [`CodeDocState`] to apply to its text buffers.
+/// Effects returned by [`Content::step`] for [`super::CodeDocState`] to apply to its text buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContentEffect {
     KeepText,
