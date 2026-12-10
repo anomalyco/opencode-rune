@@ -484,7 +484,7 @@ pub fn doc_version_stamp(app: &App, sid: &str, path: &str) -> u64 {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if !crate::files::pdf::is_pdf(path) {
+        if !opencode_feature_files::pdf::is_pdf(path) {
             return 0;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();

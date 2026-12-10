@@ -419,6 +419,7 @@ impl Default for SessionFiles {
             doc_last_used: HashMap::new(),
             tab_opened: HashSet::new(),
             videos: HashMap::new(),
+            pdfs: HashMap::new(),
             tree_load: TreeLoad::Idle,
             tree_refresh: TreeRefresh::Idle,
             tree_load_gen: 0,
@@ -432,7 +433,7 @@ impl Default for SessionFiles {
 impl SessionFiles {
     /// A reread starts with no rendered document. Drop the projection at the same time as the
     /// source: two revisions with the same path, dimensions and query can have different hits.
-    pub fn invalidate_document(&mut self, path: &str) {
+    pub fn invalidate_document(&mut self, path: &str) -> bool {
         self.close_preview(path);
         if let Some(mut doc) = self.docs.remove(path) {
             doc.release_buffers_off_ui();
@@ -441,7 +442,7 @@ impl SessionFiles {
         self.evicted_docs.remove(path);
         self.doc_last_used.remove(path);
         self.code_paths.remove(path);
-        self.pdfs.remove(path);
+        let had_pdf = self.pdfs.remove(path).is_some();
         if let Some(previous) = self.tables.remove(path) {
             self.table_find.forget(&previous);
             opencode_code_view::drop_off_ui(previous);
@@ -451,6 +452,7 @@ impl SessionFiles {
             opencode_code_view::drop_off_ui(previous);
         }
         self.md.remove(path);
+        had_pdf || pdf::is_pdf(path)
     }
 
     /// Only a loaded, shown table is a Find target. A table in the source view keeps CodeViewer's

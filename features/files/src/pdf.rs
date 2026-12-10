@@ -133,39 +133,49 @@ pub(crate) fn refuse_local_pdf(host: &mut dyn FilesHost, sid: &str, path: &str) 
     host.close_pdf_preview(sid, path);
 }
 
-/// Reads a confinement-verified local `.pdf` off the UI thread with an upfront size check so
-/// oversized PDFs never allocate unbounded RAM.
+/// Reads a confinement-verified local `.pdf` off the UI thread from a single open file descriptor
+/// with bounded reads so oversized or concurrently replaced files never allocate unbounded RAM.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_verified_local(path: &str) -> crate::data::FilePayload {
+    use std::io::Read as _;
+
     use opencode_kit::wire_error::{WireError, WireKind};
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return crate::data::FilePayload::Missing,
-        Err(e) => {
-            return crate::data::FilePayload::Failed(WireError {
+
+    let io_err = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            crate::data::FilePayload::Missing
+        } else {
+            crate::data::FilePayload::Failed(WireError {
                 method: "GET",
                 path: path.to_owned(),
                 kind: WireKind::Other(e.to_string()),
-            });
+            })
         }
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return io_err(e),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return io_err(e),
     };
     if !meta.is_file() {
         return crate::data::FilePayload::Missing;
     }
-    let len = meta.len();
-    if len > MAX_PDF_BYTES as u64 {
-        return crate::data::FilePayload::PdfTooLarge(usize::try_from(len).unwrap_or(usize::MAX));
+    let meta_len = meta.len();
+    if meta_len > MAX_PDF_BYTES as u64 {
+        return crate::data::FilePayload::PdfTooLarge(usize::try_from(meta_len).unwrap_or(usize::MAX));
     }
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.len() > MAX_PDF_BYTES => crate::data::FilePayload::PdfTooLarge(bytes.len()),
-        Ok(bytes) => crate::data::FilePayload::Pdf(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::data::FilePayload::Missing,
-        Err(e) => crate::data::FilePayload::Failed(WireError {
-            method: "GET",
-            path: path.to_owned(),
-            kind: WireKind::Other(e.to_string()),
-        }),
+    let cap = usize::try_from(meta_len).unwrap_or(0).min(MAX_PDF_BYTES);
+    let mut buf = Vec::with_capacity(cap);
+    if let Err(e) = std::io::Read::take(&file, (MAX_PDF_BYTES as u64) + 1).read_to_end(&mut buf) {
+        return io_err(e);
     }
+    if buf.len() > MAX_PDF_BYTES {
+        return crate::data::FilePayload::PdfTooLarge(buf.len());
+    }
+    crate::data::FilePayload::Pdf(buf)
 }
 
 /// Generic fallback stage rendered when the host cannot display an inline PDF preview (for

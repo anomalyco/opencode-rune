@@ -3,8 +3,11 @@
 //!
 //! Security properties:
 //! - Binds strictly to `127.0.0.1:0` (OS-assigned loopback port), lazily started on first PDF open.
-//! - Each preview receives a fresh 128-bit CSPRNG hex token revoked immediately on reload, tab
-//!   close, session forget, or window close (dropping its `Arc<[u8]>`).
+//! - Each preview receives a fresh 128-bit CSPRNG hex token bound to its exact `/{token}/{safe_name}`
+//!   path, verified in constant time and revoked immediately on reload, tab close, session forget,
+//!   or window close (dropping its `Arc<[u8]>`).
+//! - Validates `Host: 127.0.0.1:<port>` (blocking DNS rebinding) and rejects `Sec-Fetch-Site: cross-site`
+//!   or cross-origin `Origin` headers with `403 Forbidden`.
 //! - Serves `GET`/`HEAD` with RFC 7233 single byte ranges (`206`/`416`), `Content-Type: application/pdf`,
 //!   `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
 //!   `Referrer-Policy: no-referrer`, and `Cross-Origin-Resource-Policy: same-origin` so Chromium
@@ -21,9 +24,14 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct PdfEntry {
+    safe_name: String,
+    bytes: Arc<[u8]>,
+}
+
 pub(super) struct PdfHttpServer {
     port: u16,
-    entries: Arc<RwLock<HashMap<String, Arc<[u8]>>>>,
+    entries: Arc<RwLock<HashMap<String, PdfEntry>>>,
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -48,12 +56,12 @@ impl PdfHttpServer {
             .local_addr()
             .map_err(|e| format!("Failed to read local PDF preview port: {e}"))?
             .port();
-        let entries: Arc<RwLock<HashMap<String, Arc<[u8]>>>> = Arc::new(RwLock::new(HashMap::new()));
+        let entries: Arc<RwLock<HashMap<String, PdfEntry>>> = Arc::new(RwLock::new(HashMap::new()));
         let accept_entries = Arc::clone(&entries);
         let active_conns = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("files-pdf-http".into())
-            .spawn(move || accept_loop(listener, accept_entries, active_conns))
+            .spawn(move || accept_loop(listener, port, accept_entries, active_conns))
             .map_err(|e| format!("Failed to spawn PDF preview listener: {e}"))?;
         Ok(Arc::new(Self { port, entries }))
     }
@@ -61,12 +69,12 @@ impl PdfHttpServer {
     /// Registers `bytes` under a fresh 128-bit random token and returns `(token, loopback_url)`.
     pub(super) fn register(&self, bytes: Arc<[u8]>, path: &str) -> Result<(String, String), String> {
         let token = random_token()?;
-        let name = safe_url_filename(path);
-        let url = format!("http://127.0.0.1:{}/{token}/{name}", self.port);
+        let safe_name = safe_url_filename(path);
+        let url = format!("http://127.0.0.1:{}/{token}/{safe_name}", self.port);
         self.entries
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token.clone(), bytes);
+            .insert(token.clone(), PdfEntry { safe_name, bytes });
         Ok((token, url))
     }
 
@@ -84,7 +92,8 @@ impl PdfHttpServer {
 
 fn accept_loop(
     listener: TcpListener,
-    entries: Arc<RwLock<HashMap<String, Arc<[u8]>>>>,
+    port: u16,
+    entries: Arc<RwLock<HashMap<String, PdfEntry>>>,
     active_conns: Arc<AtomicUsize>,
 ) {
     for incoming in listener.incoming() {
@@ -102,13 +111,17 @@ fn accept_loop(
                 .name("files-pdf-conn".into())
                 .spawn(move || {
                     let _guard = guard;
-                    handle_connection(stream, &entries);
+                    handle_connection(stream, port, &entries);
                 }),
         );
     }
 }
 
-fn handle_connection(mut stream: TcpStream, entries: &RwLock<HashMap<String, Arc<[u8]>>>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    port: u16,
+    entries: &RwLock<HashMap<String, PdfEntry>>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let Some(req_bytes) = read_http_head(&mut stream) else {
@@ -136,25 +149,50 @@ fn handle_connection(mut stream: TcpStream, entries: &RwLock<HashMap<String, Arc
             return;
         }
     };
-    let path_only = target.split(['?', '#']).next().unwrap_or("");
-    let token = path_only.strip_prefix('/').and_then(|rest| rest.split('/').next()).unwrap_or("");
-    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        write_status(&mut stream, "404 Not Found", None);
+    let expected_host = format!("127.0.0.1:{port}");
+    let expected_origin = format!("http://127.0.0.1:{port}");
+    let mut host_count = 0usize;
+    let mut host_valid = true;
+    let mut forbidden = false;
+    let mut range_header: Option<&str> = None;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            host_valid &= val == expected_host;
+        } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+            forbidden |= val.eq_ignore_ascii_case("cross-site");
+        } else if key.eq_ignore_ascii_case("origin") {
+            forbidden |= !val.eq_ignore_ascii_case(&expected_origin);
+        } else if key.eq_ignore_ascii_case("range") && range_header.is_none() {
+            range_header = Some(val);
+        }
+    }
+    if host_count != 1 || !host_valid || forbidden {
+        write_status(&mut stream, "403 Forbidden", None);
         return;
     }
-    let Some(bytes) = entries
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(token)
-        .cloned()
-    else {
+    let path_only = target.split(['?', '#']).next().unwrap_or("");
+    let Some((req_token, req_name)) = path_only.strip_prefix('/').and_then(|rest| rest.split_once('/')) else {
         write_status(&mut stream, "404 Not Found", None);
         return;
     };
-    let range_header = lines.find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
-    });
+    if req_token.len() != 32
+        || !req_token.bytes().all(|b| b.is_ascii_hexdigit())
+        || req_name.is_empty()
+        || req_name.contains('/')
+    {
+        write_status(&mut stream, "404 Not Found", None);
+        return;
+    }
+    let Some(bytes) = lookup_entry(entries, req_token, req_name) else {
+        write_status(&mut stream, "404 Not Found", None);
+        return;
+    };
     let total = bytes.len();
     match parse_single_range(range_header, total) {
         RangeOutcome::Full => {
@@ -179,6 +217,34 @@ fn handle_connection(mut stream: TcpStream, entries: &RwLock<HashMap<String, Arc
     let _ = stream.flush();
 }
 
+fn lookup_entry(
+    entries: &RwLock<HashMap<String, PdfEntry>>,
+    req_token: &str,
+    req_name: &str,
+) -> Option<Arc<[u8]>> {
+    let map = entries
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut matched: Option<Arc<[u8]>> = None;
+    for (token, entry) in map.iter() {
+        if ct_eq(token.as_bytes(), req_token.as_bytes()) && entry.safe_name == req_name {
+            matched = Some(Arc::clone(&entry.bytes));
+        }
+    }
+    matched
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 enum RangeOutcome {
     Full,
     Partial(usize, usize),
@@ -189,7 +255,10 @@ fn parse_single_range(raw: Option<&str>, total: usize) -> RangeOutcome {
     let Some(header) = raw else {
         return RangeOutcome::Full;
     };
-    let Some(spec) = (header.len() >= 6 && header[..6].eq_ignore_ascii_case("bytes="))
+    let Some(spec) = header
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"bytes="))
         .then(|| header[6..].trim())
     else {
         return RangeOutcome::Full;
