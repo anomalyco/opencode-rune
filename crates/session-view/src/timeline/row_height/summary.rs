@@ -135,19 +135,34 @@ fn scan_markdown_summary(body: &str) -> Option<MarkdownSummary> {
     scan_markdown(body, &mut build).then(|| build.finish())
 }
 
+/// Retention state of a slot's width-independent [`MarkdownSummary`] payload.
+#[derive(Default)]
+enum SummaryState {
+    /// Width- and wrap-independent summary available for re-evaluation at any width/wrap.
+    Present(MarkdownSummary),
+    /// Scanner bailed out (`None` height at every width and code-wrap setting for this `part_gen`).
+    Bailout,
+    /// Summary payload was dropped (active trim or payload cap) while retaining `(part_gen, cfg,
+    /// height)` so same-width/wrap lookups still hit in O(1) without rescanning.
+    #[default]
+    Evicted,
+}
+
 #[derive(Default)]
 struct EstSlot {
     part_gen: u64,
     cfg: u32,
     height: f32,
-    /// `None` when `part_gen != 0` caches a scanner bailout (`None` height for all widths/wraps).
-    summary: Option<MarkdownSummary>,
+    summary: SummaryState,
 }
 
 impl EstSlot {
     #[inline]
     fn payload_bytes(&self) -> usize {
-        self.summary.as_ref().map_or(0, MarkdownSummary::heap_bytes)
+        match &self.summary {
+            SummaryState::Present(s) => s.heap_bytes(),
+            SummaryState::Bailout | SummaryState::Evicted => 0,
+        }
     }
 }
 
@@ -181,7 +196,11 @@ impl EstCache {
         if slot.cfg == cfg {
             return Some((slot.height >= MIN_ROW_ESTIMATE).then_some(slot.height));
         }
-        let est = slot.summary.as_ref().and_then(|s| s.eval(col_w_tenths, wrap_code));
+        let est = match &slot.summary {
+            SummaryState::Present(s) => s.eval(col_w_tenths, wrap_code),
+            SummaryState::Bailout => None,
+            SummaryState::Evicted => return None,
+        };
         slot.cfg = cfg;
         slot.height = est.unwrap_or(0.0);
         Some(est)
@@ -202,7 +221,7 @@ impl EstCache {
             }
             let freed = self.slots[i].payload_bytes();
             if freed > 0 {
-                self.slots[i] = EstSlot::default();
+                self.slots[i].summary = SummaryState::Evicted;
                 self.payload_bytes = self.payload_bytes.saturating_sub(freed);
             }
         }
@@ -223,11 +242,20 @@ impl EstCache {
         let old_bytes = self.slots[idx].payload_bytes();
         self.payload_bytes = self.payload_bytes.saturating_sub(old_bytes);
         self.slots[idx] = EstSlot::default();
-        let new_bytes = summary.as_ref().map_or(0, MarkdownSummary::heap_bytes);
-        if new_bytes > EST_SUMMARY_MAX_BYTES {
-            return need_hook;
+        let (summary, new_bytes) = match summary {
+            Some(s) => {
+                let bytes = s.heap_bytes();
+                if bytes > EST_SUMMARY_MAX_BYTES {
+                    (SummaryState::Evicted, 0)
+                } else {
+                    (SummaryState::Present(s), bytes)
+                }
+            }
+            None => (SummaryState::Bailout, 0),
+        };
+        if new_bytes > 0 {
+            self.evict_payload_to(EST_SUMMARY_MAX_BYTES - new_bytes, idx);
         }
-        self.evict_payload_to(EST_SUMMARY_MAX_BYTES - new_bytes, idx);
         self.slots[idx] = EstSlot {
             part_gen,
             cfg,
