@@ -3,23 +3,21 @@
 //! spawn_after}`), while all open non-blocking SSE sockets multiplex onto ONE lazily-started
 //! `1 MiB`-stack `polling::Poller` thread that exits cleanly when zero streams remain.
 
+mod schedule;
+
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, ErrorKind};
-use std::sync::mpsc::Sender;
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use rune_core::Waker;
 use rune_core::time::Instant;
 
+use self::schedule::{FailedStream, current_wake_epoch, handle_failure, notify_failures_isolated, prune_waiters};
+pub(super) use self::schedule::{start_epoch, start_events, wake_reconnects};
 use super::polled::{PolledSocket, PolledSseStream};
-use super::sse::{
-    ChunkState, ChunkStep, ConnectedSse, FrameAccumulator, FrameOutcome, SseLineBuffer, dial_sse, down,
-};
-use super::worker::{
-    FrameDelivery, StreamEffect, StreamEvent, StreamState, deliver_frame_effects, stream_step,
-};
-use super::{Incoming, Server, http, streams};
+use super::sse::{ChunkState, ChunkStep, ConnectedSse, FrameAccumulator, FrameOutcome, SseLineBuffer, down};
+use super::streams;
+use super::worker::{FrameDelivery, StreamEvent, StreamState, deliver_frame_effects, stream_step};
 use crate::wire_error::{WireError, WireKind, read_failure};
 
 /// Stack size for the single shared `opencode-events-rune` poller thread (`1 MiB`).
@@ -72,8 +70,8 @@ fn step_sse_idle(state: &mut SseIdle, event: SseIdleEvent) -> SseIdleStep {
 
 /// Explicit per-socket SSE deadline phase (`packages/client/src/solid/connection.ts:32,81-109`):
 /// `AwaitingConnected` clamps the total handshake window to `CONNECT_TIMEOUT` (2 s) even if
-/// comments or heartbeats arrive; `Open` resets the idle deadline (`EVENTS_IDLE`, 45 s) on each
-/// received wire line.
+/// comments or heartbeats arrive; `Open` resets the idle deadline (`EVENTS_IDLE`, 45 s) on any
+/// received decoded body bytes (`packages/client/src/solid/connection.ts:84-91`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SseSocketState {
     AwaitingConnected { deadline: Instant },
@@ -81,7 +79,7 @@ enum SseSocketState {
 }
 
 enum SseSocketEvent {
-    LineHeard { now: Instant },
+    BytesHeard { now: Instant },
     Connected { now: Instant, idle_limit: Duration },
     Tick { now: Instant },
 }
@@ -99,10 +97,10 @@ impl SseSocketState {
 
     fn step(&mut self, event: SseSocketEvent) -> SseSocketEffect {
         match (*self, event) {
-            (Self::AwaitingConnected { deadline }, SseSocketEvent::LineHeard { now }) => {
+            (Self::AwaitingConnected { deadline }, SseSocketEvent::BytesHeard { now }) => {
                 if now >= deadline { SseSocketEffect::TimedOut } else { SseSocketEffect::Continue }
             }
-            (Self::Open { idle_limit, .. }, SseSocketEvent::LineHeard { now }) => {
+            (Self::Open { idle_limit, .. }, SseSocketEvent::BytesHeard { now }) => {
                 *self = Self::Open { last_heard: now, idle_limit };
                 SseSocketEffect::Continue
             }
@@ -171,85 +169,19 @@ fn lock_reactor() -> MutexGuard<'static, ReactorState> {
 }
 
 /// Unwind-safe guard for `opencode-events-rune`: if `poller.wait` fails or a callback panics,
-/// resets `REACTOR` to `Stopped`, deregisters/closes every socket, and reschedules live streams.
+/// resets `REACTOR` to `Stopped`, deregisters/closes every active, pending, and stranded socket
+/// FD first, and reschedules live streams without risking double-panic aborts while unwinding.
 struct ReactorGuard {
     conns: HashMap<usize, ActiveSse>,
+    pending_attach: VecDeque<PendingAttach>,
     active: bool,
 }
 
 impl Drop for ReactorGuard {
     fn drop(&mut self) {
         if self.active {
-            teardown_reactor_on_error(&mut self.conns);
+            teardown_reactor_on_error(&mut self.conns, &mut self.pending_attach);
             rune_core::task::idle();
-        }
-    }
-}
-
-struct WaitingRetry {
-    stream: Arc<streams::Stream>,
-    epoch: u64,
-    state: StreamState,
-}
-
-struct Waiters {
-    wake_epoch: u64,
-    next_token: u64,
-    pending: HashMap<u64, WaitingRetry>,
-}
-
-static WAITERS: OnceLock<Mutex<Waiters>> = OnceLock::new();
-
-fn lock_waiters() -> MutexGuard<'static, Waiters> {
-    WAITERS
-        .get_or_init(|| Mutex::new(Waiters { wake_epoch: 0, next_token: 1, pending: HashMap::new() }))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-fn current_wake_epoch() -> u64 {
-    lock_waiters().wake_epoch
-}
-
-/// Starts a tracked native `/api/event` stream on Rune's shared task pool and shared poller.
-pub(super) fn start_events(
-    server: &Server,
-    idle: Duration,
-    inbox_tx: &Sender<Incoming>,
-    wake: &Waker,
-) -> io::Result<Arc<streams::Stream>> {
-    let stream = streams::Stream::new(server.clone(), idle, inbox_tx.clone(), wake.clone());
-    let epoch = stream.epoch();
-    if let Err(err) = spawn_dial(Arc::clone(&stream), epoch, StreamState::Initial) {
-        stream.close();
-        return Err(err);
-    }
-    Ok(stream)
-}
-
-/// Starts a specific `streams::Stream` epoch (used by `streams::verify` when replacing a stale stream).
-pub(super) fn start_epoch(stream: Arc<streams::Stream>, epoch: u64, resumed: bool) {
-    let state = if resumed { StreamState::Reconnecting { attempt: 1, last_error: None } } else { StreamState::Initial };
-    if spawn_dial(Arc::clone(&stream), epoch, state).is_err() {
-        stream.close();
-    }
-}
-
-/// Interrupts all sleeping SSE reconnect timers immediately via monotonic `wake_epoch`, leaving
-/// healthy open streams untouched.
-pub(super) fn wake_reconnects() {
-    let woken: Vec<WaitingRetry> = {
-        let mut waiters = lock_waiters();
-        waiters.wake_epoch = waiters.wake_epoch.wrapping_add(1);
-        let list = waiters.pending.drain().map(|(_, entry)| entry).collect();
-        if waiters.pending.capacity() > 32 { waiters.pending.shrink_to(16); }
-        list
-    };
-    for mut entry in woken {
-        if !entry.stream.live(entry.epoch) { continue; }
-        stream_step(&mut entry.state, StreamEvent::WaitElapsed);
-        if spawn_dial(Arc::clone(&entry.stream), entry.epoch, entry.state).is_err() {
-            entry.stream.close();
         }
     }
 }
@@ -257,13 +189,7 @@ pub(super) fn wake_reconnects() {
 /// Wakes `opencode-events-rune` and prunes superseded/closed retry timers so closed hubs and
 /// replaced `streams::verify` epochs deregister and close their FDs immediately.
 pub(super) fn on_stream_closed() {
-    {
-        let mut waiters = lock_waiters();
-        waiters.pending.retain(|_, entry| entry.stream.live(entry.epoch));
-        if waiters.pending.capacity() > 32 && waiters.pending.len() <= 8 {
-            waiters.pending.shrink_to(16);
-        }
-    }
+    prune_waiters();
     let poller = {
         let state = lock_reactor();
         match &*state {
@@ -276,122 +202,7 @@ pub(super) fn on_stream_closed() {
     }
 }
 
-fn spawn_dial(stream: Arc<streams::Stream>, epoch: u64, state: StreamState) -> io::Result<()> {
-    if !stream.live(epoch) { return Ok(()); }
-    rune_core::task::spawn("opencode-sse-dial", move || dial_once(stream, epoch, state))
-}
-
-fn dial_once(stream: Arc<streams::Stream>, epoch: u64, state: StreamState) {
-    if !stream.live(epoch) { return; }
-    let dial_wake_epoch = current_wake_epoch();
-    match dial_sse(&stream.server) {
-        Ok(connected) => {
-            if !stream.live(epoch) { drop(connected); return; }
-            attach_to_reactor(connected, stream, epoch, state, dial_wake_epoch);
-        }
-        Err(err) => {
-            if !stream.live(epoch) { return; }
-            handle_failure(stream, epoch, state, err, dial_wake_epoch);
-        }
-    }
-}
-
-fn handle_failure(
-    stream: Arc<streams::Stream>,
-    epoch: u64,
-    mut state: StreamState,
-    error: WireError,
-    dial_wake_epoch: u64,
-) {
-    if !stream.live(epoch) {
-        stream_step(&mut state, StreamEvent::Closed);
-        return;
-    }
-    let loopback = http::loopback(&stream.server.base);
-    let mut wait_ms: Option<u64> = None;
-    for effect in stream_step(&mut state, StreamEvent::Failed { error, loopback, now: Instant::now() }) {
-        match effect {
-            StreamEffect::ReportDown { error, wake: _ } => {
-                // Sent and woken on every retry: `EventHub` drains `inbox` inside `wake`, so
-                // skipping `wake` on identical retries would buffer `StreamDown` while offline.
-                if stream.inbox.send(Incoming::StreamDown(error)).is_err() {
-                    stream.close();
-                    stream_step(&mut state, StreamEvent::Closed);
-                    return;
-                }
-                (stream.wake)();
-            }
-            StreamEffect::Wait { delay_ms } => wait_ms = Some(delay_ms),
-            StreamEffect::DeliverHandshake(_) | StreamEffect::DeliverFrame | StreamEffect::RejectHandshake(_) => {}
-        }
-    }
-    if let Some(delay_ms) = wait_ms {
-        schedule_wait(stream, epoch, state, delay_ms, dial_wake_epoch);
-    }
-}
-
-enum WaitSlot {
-    Closed,
-    WakeNow(StreamState),
-    Scheduled(u64),
-}
-
-fn schedule_wait(
-    stream: Arc<streams::Stream>,
-    epoch: u64,
-    state: StreamState,
-    delay_ms: u64,
-    dial_wake_epoch: u64,
-) {
-    let slot = {
-        let mut waiters = lock_waiters();
-        if !stream.live(epoch) {
-            WaitSlot::Closed
-        } else if waiters.wake_epoch != dial_wake_epoch {
-            WaitSlot::WakeNow(state)
-        } else {
-            let token = waiters.next_token;
-            waiters.next_token = waiters.next_token.wrapping_add(1);
-            waiters.pending.insert(token, WaitingRetry { stream: Arc::clone(&stream), epoch, state });
-            WaitSlot::Scheduled(token)
-        }
-    };
-
-    match slot {
-        WaitSlot::Closed => {}
-        WaitSlot::WakeNow(mut state) => {
-            stream_step(&mut state, StreamEvent::WaitElapsed);
-            if spawn_dial(Arc::clone(&stream), epoch, state).is_err() { stream.close(); }
-        }
-        WaitSlot::Scheduled(token) => {
-            if rune_core::task::spawn_after("opencode-sse-dial", Duration::from_millis(delay_ms), move || {
-                fire_wait_token(token);
-            })
-            .is_err()
-                && let Some(entry) = lock_waiters().pending.remove(&token)
-            {
-                entry.stream.close();
-            }
-        }
-    }
-}
-
-fn fire_wait_token(token: u64) {
-    let entry = {
-        let mut waiters = lock_waiters();
-        let entry = waiters.pending.remove(&token);
-        if waiters.pending.capacity() > 32 && waiters.pending.len() <= 8 {
-            waiters.pending.shrink_to(16);
-        }
-        entry
-    };
-    let Some(mut entry) = entry else { return };
-    if !entry.stream.live(entry.epoch) { return; }
-    stream_step(&mut entry.state, StreamEvent::WaitElapsed);
-    dial_once(entry.stream, entry.epoch, entry.state);
-}
-
-fn attach_to_reactor(
+pub(super) fn attach_to_reactor(
     connected: ConnectedSse,
     stream: Arc<streams::Stream>,
     epoch: u64,
@@ -438,7 +249,7 @@ fn attach_to_reactor(
 }
 
 fn run_reactor(poller: Arc<polling::Poller>) {
-    let mut guard = ReactorGuard { conns: HashMap::new(), active: true };
+    let mut guard = ReactorGuard { conns: HashMap::new(), pending_attach: VecDeque::new(), active: true };
     let mut next_key: usize = 1;
     let mut events = std::num::NonZeroUsize::new(64).map_or_else(polling::Events::new, polling::Events::with_capacity);
     let mut idle = SseIdle::Clean { last: None };
@@ -447,17 +258,19 @@ fn run_reactor(poller: Arc<polling::Poller>) {
     let mut read_buf = vec![0u8; READ_BUF_BYTES];
 
     loop {
-        let attached: Vec<PendingAttach> = {
+        {
             let mut state = lock_reactor();
             match &mut *state {
-                ReactorState::Running { incoming, .. } if incoming.is_empty() && guard.conns.is_empty() => {
+                ReactorState::Running { incoming, .. }
+                    if incoming.is_empty() && guard.pending_attach.is_empty() && guard.conns.is_empty() =>
+                {
                     *state = ReactorState::Stopped;
                     guard.active = false;
                     drop(state);
                     rune_core::task::idle();
                     return;
                 }
-                ReactorState::Running { incoming, .. } => incoming.drain(..).collect(),
+                ReactorState::Running { incoming, .. } => guard.pending_attach.extend(incoming.drain(..)),
                 ReactorState::Stopped => {
                     guard.active = false;
                     drop(state);
@@ -465,9 +278,9 @@ fn run_reactor(poller: Arc<polling::Poller>) {
                     return;
                 }
             }
-        };
+        }
 
-        for pending in attached {
+        while let Some(pending) = guard.pending_attach.pop_front() {
             let _ = step_sse_idle(&mut idle, SseIdleEvent::Worked);
             if !pending.stream.live(pending.epoch) { continue; }
             // `polling` reserves `usize::MAX` as its internal `NOTIFY_KEY`.
@@ -630,7 +443,9 @@ fn flush_tls(conn: &mut ActiveSse) -> Result<(), WireError> {
 }
 
 fn wake_if_needed(conn: &ActiveSse, needs_wake: bool) {
-    if needs_wake && conn.stream.live(conn.epoch) {
+    // Gate on `!is_closed()` rather than `live(epoch)` so frames already enqueued into `inbox`
+    // before a mid-batch `streams::verify` epoch takeover still wake `EventHub` to drain them.
+    if needs_wake && !conn.stream.is_closed() {
         (conn.stream.wake)();
     }
 }
@@ -653,7 +468,10 @@ fn drive_reads(conn: &mut ActiveSse, read_buf: &mut [u8]) -> (bool, Option<SseEx
     }
 
     for _ in 0..MAX_READS_PER_TURN {
-        if !conn.stream.live(conn.epoch) { return (worked, Some(SseExit::Closed)); }
+        if !conn.stream.live(conn.epoch) {
+            wake_if_needed(conn, needs_wake);
+            return (worked, Some(SseExit::Closed));
+        }
         match conn.sock.read(read_buf) {
             Ok(0) => {
                 wake_if_needed(conn, needs_wake);
@@ -668,14 +486,14 @@ fn drive_reads(conn: &mut ActiveSse, read_buf: &mut [u8]) -> (bool, Option<SseEx
             }
             Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
-                if conn.sock.tls_wants_write() { conn.tls_write = TlsWriteState::WantWrite; }
+                conn.tls_write = if conn.sock.tls_wants_write() { TlsWriteState::WantWrite } else { TlsWriteState::Idle };
                 conn.read_budget = ReadBudget::Drained;
                 wake_if_needed(conn, needs_wake);
                 return (worked, None);
             }
             Err(err) => {
-                if !conn.stream.live(conn.epoch) { return (worked, Some(SseExit::Closed)); }
                 wake_if_needed(conn, needs_wake);
+                if !conn.stream.live(conn.epoch) { return (worked, Some(SseExit::Closed)); }
                 return (worked, Some(SseExit::Failed(down(read_failure(err)))));
             }
         }
@@ -692,14 +510,23 @@ fn feed_wire_bytes(conn: &mut ActiveSse, raw: &[u8], needs_wake: &mut bool) -> O
     let mut stop_exit: Option<SseExit> = None;
 
     let res = chunk_state.feed(raw, &mut |decoded| {
+        if !stream.live(epoch) {
+            stop_exit = Some(SseExit::Closed);
+            return Ok(false);
+        }
+        if !decoded.is_empty() {
+            let now = Instant::now();
+            stream.heard(epoch, now);
+            if socket_state.step(SseSocketEvent::BytesHeard { now }) == SseSocketEffect::TimedOut {
+                return Err(down(WireKind::TimedOut));
+            }
+        }
         line_buf.feed(decoded, &mut |line| {
             if !stream.live(epoch) {
                 stop_exit = Some(SseExit::Closed);
                 return Ok(false);
             }
-            let now = Instant::now();
-            stream.heard(epoch, now);
-            if socket_state.step(SseSocketEvent::LineHeard { now }) == SseSocketEffect::TimedOut {
+            if socket_state.step(SseSocketEvent::Tick { now: Instant::now() }) == SseSocketEffect::TimedOut {
                 return Err(down(WireKind::TimedOut));
             }
             let event = match accumulator.step(line) {
@@ -760,7 +587,7 @@ fn finish_conn(mut conn: ActiveSse, exit: SseExit) {
     }
 }
 
-fn teardown_reactor_on_error(conns: &mut HashMap<usize, ActiveSse>) {
+fn teardown_reactor_on_error(conns: &mut HashMap<usize, ActiveSse>, pending_attach: &mut VecDeque<PendingAttach>) {
     let stranded: Vec<PendingAttach> = {
         let mut state = lock_reactor();
         match std::mem::replace(&mut *state, ReactorState::Stopped) {
@@ -768,24 +595,50 @@ fn teardown_reactor_on_error(conns: &mut HashMap<usize, ActiveSse>) {
             ReactorState::Stopped => Vec::new(),
         }
     };
-    for (_, conn) in conns.drain() {
-        let exit = if conn.stream.live(conn.epoch) {
-            SseExit::Failed(down(WireKind::Dropped("SSE reactor restarted".into())))
+
+    // Deregister and close every active, pending, and stranded socket FD FIRST, before invoking
+    // any external callbacks or scheduling retries.
+    let mut failures = Vec::new();
+    for (_, mut conn) in conns.drain() {
+        conn.sock.delete();
+        drop(conn.sock);
+        if conn.stream.live(conn.epoch) {
+            let wake_epoch = match conn.socket_state {
+                SseSocketState::AwaitingConnected { .. } => conn.dial_wake_epoch,
+                SseSocketState::Open { .. } => current_wake_epoch(),
+            };
+            failures.push(FailedStream {
+                stream: conn.stream,
+                epoch: conn.epoch,
+                state: conn.stream_state,
+                error: down(WireKind::Dropped("SSE reactor restarted".into())),
+                dial_wake_epoch: wake_epoch,
+            });
         } else {
-            SseExit::Closed
-        };
-        finish_conn(conn, exit);
+            stream_step(&mut conn.stream_state, StreamEvent::Closed);
+        }
     }
-    for pending in stranded {
+    for pending in pending_attach.drain(..).chain(stranded) {
         drop(pending.connected);
         if pending.stream.live(pending.epoch) {
-            handle_failure(
-                pending.stream,
-                pending.epoch,
-                pending.stream_state,
-                down(WireKind::Dropped("SSE reactor restarted".into())),
-                pending.dial_wake_epoch,
-            );
+            failures.push(FailedStream {
+                stream: pending.stream,
+                epoch: pending.epoch,
+                state: pending.stream_state,
+                error: down(WireKind::Dropped("SSE reactor restarted".into())),
+                dial_wake_epoch: pending.dial_wake_epoch,
+            });
         }
+    }
+
+    if failures.is_empty() {
+        return;
+    }
+    if std::thread::panicking() {
+        // Never invoke external `Waker` callbacks synchronously during panic unwind (a second
+        // panic inside `Drop` would abort the whole process). Offload to the task pool instead.
+        rune_core::task::spawn("opencode-sse-recover", move || notify_failures_isolated(failures)).ok();
+    } else {
+        notify_failures_isolated(failures);
     }
 }

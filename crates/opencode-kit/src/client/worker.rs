@@ -1,5 +1,5 @@
 //! The connection's workers: the serial fetch queue answering `Request`s, the serial write queue
-//! running `Write`s, and the event stream thread, each waking the window when something lands.
+//! running `Write`s, and the shared event stream reactor, each waking the window when data lands.
 
 use std::ops::ControlFlow;
 use std::sync::mpsc::{Receiver, Sender, channel};

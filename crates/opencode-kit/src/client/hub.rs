@@ -39,7 +39,7 @@ enum Fan {
         #[cfg(not(target_arch = "wasm32"))]
         inbox: Receiver<Incoming>,
     },
-    /// Nowhere: the hub dropped, its inbox closed, and the stream thread ends on its next send.
+    /// Nowhere: the hub dropped, its inbox closed, and its socket closes on the shared poller.
     Closed,
 }
 

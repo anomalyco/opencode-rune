@@ -94,20 +94,16 @@ pub(super) struct Stream {
 static STREAMS: Mutex<Vec<Weak<Stream>>> = Mutex::new(Vec::new());
 
 impl Stream {
-    /// A stream to read, known to [`verify`] for as long as it remains open.
-    pub fn new(server: Server, idle: Duration, inbox: Sender<Incoming>, wake: Waker) -> Arc<Stream> {
-        let s = Arc::new(Stream { server, idle, inbox, wake, track: Mutex::new(Track::Silent { epoch: 0 }) });
+    /// A stream to read, known to [`verify`] for as long as it remains open. Returns its
+    /// initial epoch captured before publishing into `STREAMS` so a concurrent [`verify`] cannot
+    /// race and spawn a second reader for the same epoch.
+    pub fn new(server: Server, idle: Duration, inbox: Sender<Incoming>, wake: Waker) -> (Arc<Stream>, u64) {
+        const INITIAL_EPOCH: u64 = 0;
+        let s = Arc::new(Stream { server, idle, inbox, wake, track: Mutex::new(Track::Silent { epoch: INITIAL_EPOCH }) });
         let mut all = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&s));
-        s
-    }
-
-    pub fn epoch(&self) -> u64 {
-        match *self.track.lock().unwrap_or_else(|e| e.into_inner()) {
-            Track::Silent { epoch } | Track::Active { epoch, .. } => epoch,
-            Track::Closed => 0,
-        }
+        (s, INITIAL_EPOCH)
     }
 
     /// Whether `epoch` still speaks for the stream (false once superseded or closed).
