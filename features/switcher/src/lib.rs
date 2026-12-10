@@ -439,8 +439,15 @@ pub fn close(host: &mut dyn SwitcherHost, restore: bool) {
         sw.phase = SwitcherPhase::Closed;
         sw.search.focused = false;
         sw.search.cancel_composition();
+        sw.active.clear();
+        sw.loaded.clear();
+        sw.loaded.shrink_to_fit();
+        *sw.order.get_mut() = order::Order::Fresh;
+        sw.shown = shown::Shown::default();
+        *sw.prefetched.get_mut() = None;
         sw.reset_searches();
         sw.remotes.clear();
+        sw.remotes.shrink_to_fit();
     }
     host.after_switcher_close(restore && restore_composer);
     host.on_overlay_closed(OVERLAY_ID);
@@ -487,12 +494,16 @@ pub fn run_action(host: &mut dyn SwitcherHost, action: Action, tx: &mut Tx) {
         Action::Session(id) => found_message(host, id, &q),
         _ => None,
     };
-    close(host, false);
-    if let Action::Session(id) = &action
+    let pending_session = if let Action::Session(id) = &action
         && !restore
         && host.session(id).is_none()
-        && let Some(s) = host.switcher().loaded.iter().find(|s| s.id == *id).cloned()
     {
+        host.switcher().loaded.iter().find(|s| s.id == *id).cloned()
+    } else {
+        None
+    };
+    close(host, false);
+    if let Some(s) = pending_session {
         host.push_session(s);
     }
     match action {

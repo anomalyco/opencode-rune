@@ -8,12 +8,75 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune_psychoscript::{JsFn, JsVal};
+use opencode_plugin_spec::Manifest;
+use rune_psychoscript::{JsFn, JsVal, Script};
 
 pub use opencode_plugin_runtime::contribs::{Contrib, Contribs, Kind};
 pub use opencode_plugin_runtime::js::Resource;
 
 use crate::plugin_host::cx::Dep;
+use crate::plugin_host::{Hot, Life, Origin, Tier, Trust};
+
+/// Lead window (seconds) before an estimated JS timer deadline at which quiescent polling wakes,
+/// absorbing small `app.clock` vs `Sched::now()` jitter without delaying timer callbacks.
+const TIMER_EARLY_SECS: f64 = 0.025;
+/// Trailing grace window (seconds) past an estimated JS timer deadline before pruning it, so a
+/// timer that fires slightly after `app.clock` stays awake while cancelled timers self-prune.
+const TIMER_LATE_GRACE_SECS: f64 = 0.06;
+/// Defensive cap on tracked per-VM deadlines.
+const MAX_TRACKED_TIMERS: usize = 256;
+
+/// Tracks armed JS timer deadlines (`setTimeout`, `setInterval`, `task.delay`, `task.wait`,
+/// `task.defer`, `AbortSignal.timeout`) for one plugin half so `PluginPollState` wakes before
+/// any timer comes due.
+#[derive(Default)]
+pub(crate) struct VmTimers {
+    deadlines: Vec<(u64, f64)>,
+}
+
+impl VmTimers {
+    pub(crate) fn note(&mut self, vm_id: u64, now: f64, delay_secs: f64) {
+        if !now.is_finite() || !delay_secs.is_finite() {
+            return;
+        }
+        let due = now + delay_secs.max(0.0);
+        if self.deadlines.len() >= MAX_TRACKED_TIMERS {
+            if let Some(min) = self.deadlines.iter_mut().min_by(|a, b| a.1.total_cmp(&b.1))
+                && due < min.1
+            {
+                *min = (vm_id, due);
+            }
+            return;
+        }
+        self.deadlines.push((vm_id, due));
+    }
+
+    pub(crate) fn prune_for_vm(&mut self, active_vm: u64, now: f64) {
+        self.deadlines.retain(|&(vm, due)| vm == active_vm && due + TIMER_LATE_GRACE_SECS > now);
+        if self.deadlines.is_empty() && self.deadlines.capacity() > 8 {
+            self.deadlines.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn retain_vm(&mut self, active_vm: u64) {
+        self.deadlines.retain(|&(vm, _)| vm == active_vm);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.deadlines.clear();
+        if self.deadlines.capacity() > 8 {
+            self.deadlines.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn next_wake_at(&self, active_vm: u64) -> Option<f64> {
+        self.deadlines
+            .iter()
+            .filter(|&&(vm, _)| vm == active_vm)
+            .map(|&(_, due)| (due - TIMER_EARLY_SECS).max(0.0))
+            .min_by(f64::total_cmp)
+    }
+}
 
 pub struct Half {
     pub id: Rc<str>,
@@ -77,6 +140,8 @@ pub struct Half {
     pub failed: RefCell<std::collections::HashSet<String>>,
     /// Slot surfaces whose latest render returned `null` / `undefined` (so memo hits skip host wrappers).
     pub empty: RefCell<std::collections::HashSet<String>>,
+    /// Armed JS timer deadlines (`app.clock` seconds) for quiescent-poll wake scheduling.
+    pub(crate) timers: RefCell<VmTimers>,
 }
 
 impl Half {
@@ -158,6 +223,7 @@ impl Half {
             sessions_read: Cell::default(),
             failed: RefCell::default(),
             empty: RefCell::default(),
+            timers: RefCell::default(),
         })
     }
 
@@ -193,11 +259,91 @@ impl Half {
                 crate::plugin_host::services::timeline::invalidate_reader_cache();
                 self.failed.borrow_mut().clear();
                 self.empty.borrow_mut().clear();
+                self.timers.borrow_mut().retain_vm(vm);
                 self.epoch.set(self.epoch.get() + 1);
+                crate::plugin_host::bump_signal_epoch();
                 crate::plugin_host::contrib::bump();
                 true
             }
             _ => false,
         }
+    }
+}
+
+/// One plugin in this window.
+pub struct Plugin {
+    pub manifest: Manifest,
+    pub origin: Origin,
+    pub tier: Tier,
+    pub life: Life,
+    pub trust: Trust,
+    pub hot: Hot,
+    pub half: Rc<Half>,
+    /// Optional precompiled module bundle prepared by batch cold boot (`boot::adopt`), consumed
+    /// once on start and cleared on reload so disk reloads always recompile fresh.
+    pub precompiled: Option<rune_psychoscript::Compiled>,
+    /// Cached per-VM owned allocated bytes (excluding shared `BootImage`/`Arc<ProtoMeta>`),
+    /// refreshed lazily outside VM borrows so export-time accounting can still attribute a
+    /// currently entered calling VM (such as `perf` inside `Diagnostics.PerfExportAsync`).
+    pub(crate) last_allocated_bytes: Cell<usize>,
+}
+
+impl Plugin {
+    pub fn running(&self) -> bool {
+        self.life.running()
+    }
+
+    /// The window half's script, while it has one.
+    pub fn script(&self) -> Option<&Script> {
+        self.life.script()
+    }
+
+    /// Live VM heap usage in bytes split as `(window_half, app_half)`.
+    pub fn memory_bytes_split(&self) -> (usize, usize) {
+        let window = self.script().map_or(0, Script::memory);
+        let app: usize = super::app_half::each(|a| {
+            (&*a.half.id == self.manifest.id.as_str()).then(|| a.script.memory())
+        })
+        .into_iter()
+        .sum();
+        (window, app)
+    }
+
+    /// Live VM heap usage in bytes across this plugin's window half and app half (`0` when neither
+    /// half has a running script).
+    pub fn memory_bytes(&self) -> usize {
+        let (window, app) = self.memory_bytes_split();
+        window + app
+    }
+
+    /// Refreshes [`Self::last_allocated_bytes`] when this window-half VM is currently unborrowed,
+    /// excluding `protos_shared` so export-time fallback never double-counts the shared `BootImage`.
+    pub(crate) fn refresh_allocated_bytes(&self) {
+        if let Some(script) = self.script() {
+            let ab = script.allocated_bytes();
+            let owned = ab.total().saturating_sub(ab.protos_shared);
+            if owned > 0 {
+                self.last_allocated_bytes.set(owned);
+            }
+        } else {
+            self.last_allocated_bytes.set(0);
+        }
+    }
+
+    /// Cached fallback owned VM bytes for export-time memory accounting when this plugin's VM is
+    /// currently mutably entered (e.g. `perf` invoking `Diagnostics.PerfExportAsync`).
+    pub fn fallback_allocated_bytes(&self) -> usize {
+        if self.script().is_some() {
+            self.last_allocated_bytes.get()
+        } else {
+            0
+        }
+    }
+
+    /// The window half's script when `half.contribs` belongs to its current VM, preventing
+    /// cross-VM `JsFn` calls if a VM swap has not been adopted yet.
+    pub fn adopted_script(&self) -> Option<&Script> {
+        let script = self.script()?;
+        (self.half.adopted_vm.get() == script.vm_id()).then_some(script)
     }
 }

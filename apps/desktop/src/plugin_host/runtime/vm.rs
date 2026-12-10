@@ -113,6 +113,7 @@ fn setup(host: &mut Host<'_>, half: &Rc<Half>) -> JsResult<()> {
     let ctx = host.ctx();
     let script_signal = JsFn::pin(ctx, sig_val)
         .ok_or_else(|| JsError::runtime("script_signal is not callable"))?;
+    install_timer_tracker(ctx, half)?;
     let vmx = Rc::new(Vmx {
         half: half.clone(),
         vm: Cell::new(0),
@@ -121,6 +122,89 @@ fn setup(host: &mut Host<'_>, half: &Rc<Half>) -> JsResult<()> {
         warned: RefCell::default(),
     });
     ctx.set_user_data(vmx);
+    Ok(())
+}
+
+/// Wraps the VM's prelude timer entrypoints (`setTimeout`, `setInterval`, `AbortSignal.timeout`,
+/// `task.defer`, `task.delay`, `task.wait`) so every armed timer records its deadline on
+/// `half.timers` and bumps the quiescent poll timer epoch.
+fn install_timer_tracker(ctx: &mut HostCtx<'_>, half: &Rc<Half>) -> JsResult<()> {
+    let half_ref = Rc::clone(half);
+    let note = ctx.new_local_fn("__opencode_note_timer", move |ctx, args| {
+        let delay = args.get(0).as_f64().unwrap_or(0.0);
+        let now = cx::with_app(|app| *app.clock).unwrap_or_else(super::app_half::last_polled_clock);
+        half_ref.timers.borrow_mut().note(ctx.vm_id(), now, delay);
+        super::poll_state::note_timer_armed(half_ref.kind);
+        Ok(Val::UNDEFINED)
+    });
+    let wrap = opencode_plugin_runtime::chunk::eval(
+        ctx,
+        "=opencode.timers",
+        "return (function(note) {
+          const MAX_MS = 2147483647;
+          const origST = globalThis.setTimeout;
+          const origSI = globalThis.setInterval;
+          const origAT = globalThis.AbortSignal && globalThis.AbortSignal.timeout;
+          const t = globalThis.task;
+          const origDefer = t && t.defer;
+          const origDelay = t && t.delay;
+          const origWait = t && t.wait;
+          if (typeof origST === 'function') {
+            globalThis.setTimeout = function(fn, ms, ...args) {
+              if (typeof fn !== 'function') return origST(fn, ms, ...args);
+              const n = ms === undefined ? 0 : +ms;
+              const d = n > 0 && n <= MAX_MS ? n / 1000 : 0;
+              const id = origST(fn, n, ...args);
+              note(d);
+              return id;
+            };
+          }
+          if (typeof origSI === 'function') {
+            globalThis.setInterval = function(fn, ms, ...args) {
+              if (typeof fn !== 'function') return origSI(fn, ms, ...args);
+              const n = ms === undefined ? 0 : +ms;
+              const d = n > 0 && n <= MAX_MS ? n / 1000 : 0;
+              const id = origSI(function(...a) {
+                try { return fn.apply(this, a); } finally { note(d); }
+              }, n, ...args);
+              note(d);
+              return id;
+            };
+          }
+          if (typeof origAT === 'function') {
+            globalThis.AbortSignal.timeout = function(ms) {
+              const n = Number(ms);
+              const sig = origAT.call(this, n);
+              note(n / 1000);
+              return sig;
+            };
+          }
+          if (t) {
+            if (typeof origDefer === 'function') {
+              t.defer = function(fn, ...args) {
+                const h = origDefer.call(this, fn, ...args);
+                note(0);
+                return h;
+              };
+            }
+            if (typeof origDelay === 'function') {
+              t.delay = function(sec, fn, ...args) {
+                const h = origDelay.call(this, sec, fn, ...args);
+                note(typeof sec === 'number' && sec > 0 ? sec : 0);
+                return h;
+              };
+            }
+            if (typeof origWait === 'function') {
+              t.wait = function(sec) {
+                const p = origWait.call(this, sec);
+                note(typeof sec === 'number' && sec > 0 ? sec : 0);
+                return p;
+              };
+            }
+          }
+        });",
+    )?;
+    let _ = opencode_plugin_runtime::js::call_fn_val(ctx, wrap, Val::UNDEFINED, &[note])?;
     Ok(())
 }
 
@@ -196,6 +280,16 @@ fn fire_reload_disposing(old_vm: u64, half: &Rc<Half>) {
 /// asked for in the same transaction.
 fn around(state: &mut dyn Any, mut tx: Option<&mut Tx>, run: &mut dyn FnMut(Option<&mut Tx>), half: &Rc<Half>) {
     let Some(app) = state.downcast_mut::<App>() else { return run(tx) };
+    // Refresh the bundled `perf` window half's cached VM bytes right before entering its UI
+    // handler so `Diagnostics.PerfExportAsync` has a fresh fallback while the VM is borrowed.
+    if half.is_builtin("perf")
+        && let Some(plugin) = rune::Tracked::untracked(&app.plugins)
+            .list
+            .iter()
+            .find(|p| Rc::ptr_eq(&p.half, half))
+    {
+        plugin.refresh_allocated_bytes();
+    }
     cx::enter(app, || run(tx.as_deref_mut()));
     if crate::plugin_host::aux_windows::is_aux(app) {
         crate::plugin_host::aux_windows::forward_requests(app);

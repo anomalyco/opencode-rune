@@ -101,6 +101,9 @@ pub(super) fn render_opt_lazy(
             }))),
         );
         let ran = script.metrics().renders > before;
+        if ran && (perf_spans.is_some() || half.is_builtin("perf")) {
+            plugin.refresh_allocated_bytes();
+        }
         dnd_guard.finish(app, &id, surface, ran);
         embed_guard.finish(app, id, surface, ran);
         let logged_error = FAILED.get();
