@@ -565,12 +565,16 @@ impl DigestSet {
         self.spill = Some(set);
     }
     fn digest(&self) -> (u64, u64, usize) {
-        let fold = |it: &mut dyn Iterator<Item = u64>| it.fold((0u64, 0u64), |(x, s), v| (x ^ v, s.wrapping_add(v)));
         match &self.spill {
-            Some(set) => { let (x, s) = fold(&mut set.iter().copied()); (x, s, set.len()) }
-            None => { let (x, s) = fold(&mut self.inline[..self.len].iter().copied()); (x, s, self.len) }
+            Some(set) => { let (x, s) = fold_digest(set.iter().copied()); (x, s, set.len()) }
+            None => { let (x, s) = fold_digest(self.inline[..self.len].iter().copied()); (x, s, self.len) }
         }
     }
+}
+
+#[inline]
+fn fold_digest(it: impl Iterator<Item = u64>) -> (u64, u64) {
+    it.fold((0u64, 0u64), |(x, s), v| (x ^ v, s.wrapping_add(v)))
 }
 
 #[inline]
@@ -592,7 +596,9 @@ fn hash_clean_folder_key(raw: &str) -> Option<u64> {
 
 /// Hashes effective routed state (`active_folders`, `parked_busy`, `open_roots`, `keep_servers`,
 /// and `routed_exact`/`routed_root`) instead of raw per-tab `t.busy`, so a background tab in an
-/// already-attached folder starting/finishing never triggers `Publish::Update`.
+/// already-attached folder starting/finishing never triggers `Publish::Update`. Folders are hashed
+/// by normalized `folder_key` (so Windows casing/separator variants keep the existing display path
+/// on the shared `ClientMcp` connection, matching `reconcile_locked`'s normalized key dedup).
 fn routing_stamp(host: &dyn RuneMcpHost, server: &Server, tabs: &[McpTab<'_>]) -> u64 {
     let active = host.active_server();
     let (mut active_folders, mut parked_busy, mut open_roots, mut keep_servers) =

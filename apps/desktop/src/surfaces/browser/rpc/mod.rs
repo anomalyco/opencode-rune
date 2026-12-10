@@ -329,8 +329,11 @@ pub fn on_control_event(app: &mut App, server_key: &ServerKey, data: &Value) {
             }
         }
     }
-    apply_batch_effects(app, pending_effects, None);
-    app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    if !pending_effects.is_empty() {
+        apply_batch_effects(app, pending_effects, None);
+    } else {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
 }
 
 /// Called when `session.created`, `session.moved`, or `session.deleted` arrives over SSE.
@@ -367,10 +370,12 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
         let Some(att) = st.sessions.get_mut(&key) else { return };
         att.attach.step(event, now)
     };
-    if !effs.is_empty() {
+    let had_effects = !effs.is_empty();
+    if had_effects {
         apply_batch_effects(app, vec![(key.clone(), effs)], None);
     }
-    if ty == "session.deleted" {
+    let deleted = ty == "session.deleted";
+    if deleted {
         let removed = {
             let st = app.kernel.slots.get_mut(&BROWSER_RPC);
             st.routed_sessions.remove(&key);
@@ -384,7 +389,9 @@ pub fn on_session_lifecycle(app: &mut App, server_key: &ServerKey, ty: &str, ses
             att.dispose_cleanup(app);
         }
     }
-    app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    if !had_effects || deleted {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
 }
 
 fn min_wake(cur: &mut Option<Instant>, next: Instant) {

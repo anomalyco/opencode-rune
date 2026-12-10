@@ -157,6 +157,9 @@ fn console_shell(p: &Pal, stack: El) -> El {
 }
 
 const HIGHLIGHT_CACHE_CAP: usize = 4;
+const HIGHLIGHT_CACHE_MAX_BYTES: usize = 256 << 10;
+const HIGHLIGHT_CACHE_MAINT_CAP: usize = 2;
+const HIGHLIGHT_CACHE_MAINT_BYTES: usize = 128 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HighlightKey {
@@ -172,17 +175,42 @@ struct HighlightEntry {
     spans: Vec<Span>,
 }
 
+impl HighlightEntry {
+    fn retained_bytes(&self) -> usize {
+        self.spans.capacity().saturating_mul(std::mem::size_of::<Span>())
+    }
+}
+
 thread_local! {
     static HIGHLIGHT_CACHE: RefCell<Vec<HighlightEntry>> = const { RefCell::new(Vec::new()) };
     static HIGHLIGHT_REST_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
-fn rest_trim_highlight_cache() {
+pub(super) fn highlight_cache_bytes() -> usize {
     HIGHLIGHT_CACHE.with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
+        cell.try_borrow()
+            .map(|c| {
+                c.capacity()
+                    .saturating_mul(std::mem::size_of::<HighlightEntry>())
+                    .saturating_add(c.iter().map(HighlightEntry::retained_bytes).sum::<usize>())
+            })
+            .unwrap_or(0)
+    })
+}
+
+pub(super) fn rest_trim(full_rest: bool) {
+    HIGHLIGHT_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if full_rest {
             cache.clear();
-            cache.shrink_to_fit();
+        } else {
+            let mut total: usize = cache.iter().map(HighlightEntry::retained_bytes).sum();
+            while cache.len() > HIGHLIGHT_CACHE_MAINT_CAP || total > HIGHLIGHT_CACHE_MAINT_BYTES {
+                let evicted = cache.remove(0);
+                total = total.saturating_sub(evicted.retained_bytes());
+            }
         }
+        cache.shrink_to_fit();
     });
 }
 
@@ -190,7 +218,7 @@ fn ensure_highlight_rest_hook() {
     HIGHLIGHT_REST_HOOK.with(|done| {
         if !done.get() {
             done.set(true);
-            rune::register_thread_rest_hook(rest_trim_highlight_cache);
+            rune::register_thread_rest_hook(|| rest_trim(true));
         }
     });
 }
@@ -205,7 +233,7 @@ fn hash_color(c: Color, h: &mut impl Hasher) {
 
 fn syntax_theme_key(p: &Pal) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
-    p.dark.hash(&mut h);
+    (p.dark, p.theme, p.generation, p.readable, p.forced, rune::theme::blends_srgb()).hash(&mut h);
     let s = &p.syntax;
     for c in [
         s.comment, s.string, s.keyword, s.primitive, s.property, s.ty, s.constant,
@@ -250,15 +278,23 @@ fn cached_highlight_spans(p: &Pal, prefix: &str, lang: &'static str) -> Vec<Span
     let theme = super::diff::syntax(p);
     let hl = rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), prefix);
     let spans = theme.spans(&hl, 0);
-    HIGHLIGHT_CACHE.with(|cell| {
-        let Ok(mut cache) = cell.try_borrow_mut() else { return };
-        if let Some(idx) = cache.iter().position(|e| e.key == key) {
-            cache.remove(idx);
-        } else if cache.len() >= HIGHLIGHT_CACHE_CAP {
-            cache.remove(0);
-        }
-        cache.push(HighlightEntry { key, spans: spans.clone() });
-    });
+    let mut stored = spans.clone();
+    stored.shrink_to_fit();
+    let entry = HighlightEntry { key, spans: stored };
+    if entry.retained_bytes() <= HIGHLIGHT_CACHE_MAX_BYTES {
+        HIGHLIGHT_CACHE.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else { return };
+            if let Some(idx) = cache.iter().position(|e| e.key == key) {
+                cache.remove(idx);
+            }
+            cache.push(entry);
+            let mut total: usize = cache.iter().map(HighlightEntry::retained_bytes).sum();
+            while cache.len() > HIGHLIGHT_CACHE_CAP || (total > HIGHLIGHT_CACHE_MAX_BYTES && cache.len() > 1) {
+                let evicted = cache.remove(0);
+                total = total.saturating_sub(evicted.retained_bytes());
+            }
+        });
+    }
     spans
 }
 

@@ -181,22 +181,6 @@ impl BrowserHost {
         true
     }
 
-    /// Reclaims excess heap capacities and stale bfcache favicon maps on tabs that are already
-    /// in `TabResidency::Hibernated` (leaving live/hidden/frozen tabs untouched).
-    pub fn compact_hibernated_tabs(&mut self) {
-        let mut any_hibernated = false;
-        for t in &mut self.tabs {
-            if t.residency.is_hibernated() {
-                t.compact_hibernated();
-                self.tab_favicons.remove(&t.id);
-                any_hibernated = true;
-            }
-        }
-        if any_hibernated && self.tab_favicons.is_empty() && self.tab_favicons.capacity() > 0 {
-            self.tab_favicons.shrink_to_fit();
-        }
-    }
-
     /// Wakes a hibernated `tab_id` at its preserved URL and context.
     pub fn wake_tab(&mut self, tab_id: u64, focused: bool) -> bool {
         let Some((url, context)) = self.tab(tab_id).and_then(|t| {

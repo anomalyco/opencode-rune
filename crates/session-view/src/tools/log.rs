@@ -14,12 +14,7 @@ const ROW_KEY_COUNT: usize = 2048;
 /// Concatenated decimal digits for `"0"`..`"2047"` (10×1 + 90×2 + 900×3 + 1048×4 = 7082 B).
 const ROW_KEY_BUF_LEN: usize = 10 + 90 * 2 + 900 * 3 + (ROW_KEY_COUNT - 1000) * 4;
 
-struct RowKeyTable {
-    bytes: [u8; ROW_KEY_BUF_LEN],
-    ranges: [(u16, u8); ROW_KEY_COUNT],
-}
-
-const ROW_KEYS: RowKeyTable = {
+const fn build_row_key_table() -> ([u8; ROW_KEY_BUF_LEN], [(u16, u8); ROW_KEY_COUNT]) {
     let mut bytes = [0u8; ROW_KEY_BUF_LEN];
     let mut ranges = [(0u16, 0u8); ROW_KEY_COUNT];
     let mut pos = 0usize;
@@ -43,17 +38,21 @@ const ROW_KEYS: RowKeyTable = {
         ranges[i] = (start as u16, (pos - start) as u8);
         i += 1;
     }
-    RowKeyTable { bytes, ranges }
-};
+    (bytes, ranges)
+}
 
-const ROW_KEY_STR: &str = match std::str::from_utf8(&ROW_KEYS.bytes) {
-    Ok(s) => s,
-    Err(_) => panic!("ASCII row keys"),
+static ROW_KEY_RANGES: [(u16, u8); ROW_KEY_COUNT] = build_row_key_table().1;
+static ROW_KEY_STR: &str = {
+    const BYTES: [u8; ROW_KEY_BUF_LEN] = build_row_key_table().0;
+    match std::str::from_utf8(&BYTES) {
+        Ok(s) => s,
+        Err(_) => panic!("ASCII row keys"),
+    }
 };
 
 #[inline]
 fn row_key(i: usize) -> Cow<'static, str> {
-    if let Some(&(off, len)) = ROW_KEYS.ranges.get(i) {
+    if let Some(&(off, len)) = ROW_KEY_RANGES.get(i) {
         let off = off as usize;
         Cow::Borrowed(&ROW_KEY_STR[off..off + len as usize])
     } else {
@@ -63,6 +62,8 @@ fn row_key(i: usize) -> Cow<'static, str> {
 
 const LOG_CACHE_CAP: usize = 4;
 const LOG_CACHE_MAX_BYTES: usize = 4 << 20;
+const LOG_CACHE_MAINT_CAP: usize = 2;
+const LOG_CACHE_MAINT_BYTES: usize = 1 << 20;
 
 struct LogChunks {
     text: Arc<str>,
@@ -70,7 +71,6 @@ struct LogChunks {
 }
 
 struct LogCacheEntry {
-    ptr: usize,
     len: usize,
     head: [u8; 32],
     mid: [u8; 16],
@@ -110,12 +110,31 @@ thread_local! {
     static LOG_REST_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
-fn rest_trim_log_cache() {
+pub(super) fn cache_bytes() -> usize {
     LOG_CACHE.with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
+        cell.try_borrow()
+            .map(|c| {
+                c.capacity()
+                    .saturating_mul(std::mem::size_of::<LogCacheEntry>())
+                    .saturating_add(c.iter().map(LogCacheEntry::retained_bytes).sum::<usize>())
+            })
+            .unwrap_or(0)
+    })
+}
+
+pub(super) fn rest_trim(full_rest: bool) {
+    LOG_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if full_rest {
             cache.clear();
-            cache.shrink_to_fit();
+        } else {
+            let mut total: usize = cache.iter().map(LogCacheEntry::retained_bytes).sum();
+            while cache.len() > LOG_CACHE_MAINT_CAP || total > LOG_CACHE_MAINT_BYTES {
+                let evicted = cache.remove(0);
+                total = total.saturating_sub(evicted.retained_bytes());
+            }
         }
+        cache.shrink_to_fit();
     });
 }
 
@@ -123,7 +142,7 @@ fn ensure_log_rest_hook() {
     LOG_REST_HOOK.with(|done| {
         if !done.get() {
             done.set(true);
-            rune::register_thread_rest_hook(rest_trim_log_cache);
+            rune::register_thread_rest_hook(|| rest_trim(true));
         }
     });
 }
@@ -135,13 +154,13 @@ fn sample_bytes<const N: usize>(slice: &[u8]) -> [u8; N] {
     out
 }
 
-fn fingerprint(raw: &str) -> (usize, usize, [u8; 32], [u8; 16], [u8; 32]) {
+fn fingerprint(raw: &str) -> (usize, [u8; 32], [u8; 16], [u8; 32]) {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let head = sample_bytes::<32>(bytes);
     let mid = sample_bytes::<16>(&bytes[len / 2..]);
     let tail = sample_bytes::<32>(&bytes[len.saturating_sub(32)..]);
-    (raw.as_ptr().addr(), len, head, mid, tail)
+    (len, head, mid, tail)
 }
 
 fn scan_chunks_from(raw: &str, mut start: usize, ends: &mut Vec<u32>) {
@@ -178,7 +197,7 @@ fn push_log_entry(cache: &mut Vec<LogCacheEntry>, entry: LogCacheEntry) {
 
 fn resolve_chunks(raw: &str) -> Arc<LogChunks> {
     ensure_log_rest_hook();
-    let (ptr, len, head, mid, tail) = fingerprint(raw);
+    let (len, head, mid, tail) = fingerprint(raw);
     let bytes = raw.as_bytes();
     LOG_CACHE.with(|cell| {
         let Ok(mut cache) = cell.try_borrow_mut() else {
@@ -186,13 +205,13 @@ fn resolve_chunks(raw: &str) -> Arc<LogChunks> {
             scan_chunks_from(raw, 0, &mut ends);
             return Arc::new(LogChunks { text: Arc::from(raw), ends });
         };
-        // Exact hit: reuse shared `Arc<LogChunks>` with zero copy and zero scan.
+        // Exact hit: O(1) sample filter followed by full byte equality (immune to address reuse).
         if let Some(idx) = cache.iter().position(|e| {
             e.len == len
                 && e.head == head
                 && e.mid == mid
                 && e.tail == tail
-                && (e.ptr == ptr || &*e.chunks.text == raw)
+                && &*e.chunks.text == raw
         }) {
             let last = cache.len() - 1;
             if idx != last {
@@ -201,14 +220,15 @@ fn resolve_chunks(raw: &str) -> Arc<LogChunks> {
             }
             return Arc::clone(&cache[last].chunks);
         }
-        // Monotonic streaming append: reuse invariant prefix chunks and scan only the new tail.
+        // Monotonic streaming append: O(1) prefix filter + full prefix byte equality so reused
+        // heap addresses can never produce false matches or mid-codepoint resume offsets.
         let best_prefix = cache
             .iter()
             .enumerate()
             .filter(|(_, e)| {
                 len > e.len
                     && e.matches_prefix(bytes)
-                    && (e.ptr == ptr || e.chunks.text.as_bytes() == &bytes[..e.len])
+                    && e.chunks.text.as_bytes() == &bytes[..e.len]
             })
             .max_by_key(|(_, e)| e.len)
             .map(|(i, _)| i);
@@ -237,7 +257,7 @@ fn resolve_chunks(raw: &str) -> Arc<LogChunks> {
         let chunks = Arc::new(LogChunks { text: Arc::from(raw), ends });
         push_log_entry(
             &mut cache,
-            LogCacheEntry { ptr, len, head, mid, tail, chunks: Arc::clone(&chunks) },
+            LogCacheEntry { len, head, mid, tail, chunks: Arc::clone(&chunks) },
         );
         chunks
     })
