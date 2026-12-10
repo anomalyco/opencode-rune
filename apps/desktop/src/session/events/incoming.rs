@@ -18,7 +18,7 @@ const MAX_HEARD: usize = 16;
 const STREAM_SLICE: std::time::Duration = std::time::Duration::from_micros(800);
 
 /// Explicit per-server stream-drain phase so bursts of replies and SSE events share one tight
-/// frame budget without starving either lane or mixing items across peer replacements.
+/// frame budget without starving either lane or mixing items across server/peer switches.
 #[derive(Default)]
 enum DrainPhase {
     #[default]
@@ -29,6 +29,34 @@ enum DrainPhase {
     DrainingHeard { token: u64, queued: VecDeque<Rc<crate::events::Heard>> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainStop { Empty, Budget, Switched }
+
+enum DrainEvent {
+    HeardSettled { token: u64, remaining: VecDeque<Rc<crate::events::Heard>>, stop: DrainStop, more_in_peer: bool },
+    RepliesDeferred,
+    RepliesDone { more_in_peer: bool },
+}
+
+impl DrainPhase {
+    /// Transitions to the next drain phase and returns whether to wake the next frame immediately.
+    fn step(&mut self, event: DrainEvent) -> bool {
+        match event {
+            DrainEvent::HeardSettled { token, remaining, stop, more_in_peer } => {
+                if !remaining.is_empty() {
+                    *self = Self::DrainingHeard { token, queued: remaining };
+                    true
+                } else {
+                    *self = Self::Idle;
+                    more_in_peer || stop != DrainStop::Empty
+                }
+            }
+            DrainEvent::RepliesDeferred => { *self = Self::HeardFirst; true }
+            DrainEvent::RepliesDone { more_in_peer } => { *self = Self::Idle; more_in_peer }
+        }
+    }
+}
+
 #[derive(Default)]
 struct StreamBacklog(RefCell<HashMap<ServerKey, DrainPhase>>);
 
@@ -36,68 +64,63 @@ static STREAM_BACKLOG: opencode_kernel::Slot<StreamBacklog> = opencode_kernel::S
 
 struct DrainBudget {
     bounded: bool,
-    started: rune::time::Instant,
+    deadline: rune::time::Instant,
+    server_key: ServerKey,
+    peer_token: u64,
     touched: bool,
     changed: bool,
+    reacted: usize,
 }
 
 impl DrainBudget {
-    fn over_slice(&self) -> bool { self.bounded && self.started.elapsed() >= STREAM_SLICE }
+    fn over_slice(&self) -> bool { self.bounded && rune::time::Instant::now() >= self.deadline }
+    fn heard_exhausted(&self) -> bool { self.bounded && (self.reacted >= MAX_HEARD || self.over_slice()) }
+    fn switched(&self, s: &App) -> bool {
+        *crate::servers::runtime::active(s) != self.server_key || windows::peer::token(s) != self.peer_token
+    }
 
-    fn drain_replies(&mut self, s: &mut App, tx: &mut Tx) -> bool {
+    fn drain_replies(&mut self, s: &mut App, tx: &mut Tx) -> DrainStop {
         let mut replied = 0usize;
         loop {
-            if self.bounded && (replied >= MAX_REPLIES || (replied >= 1 && self.started.elapsed() >= STREAM_SLICE)) {
-                return true;
-            }
-            let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { return false };
-            if !self.touched {
-                // A reply only this window heard changes the data its server's windows share.
-                windows::peer::touch(s);
-                self.touched = true;
-            }
+            if self.bounded && (replied >= MAX_REPLIES || (replied >= 1 && self.over_slice())) { return DrainStop::Budget; }
+            let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { return DrainStop::Empty };
+            if !self.touched { windows::peer::touch(s); self.touched = true; }
             self.changed |= reply(s, m, tx);
             replied += 1;
+            if self.switched(s) { return DrainStop::Switched; }
         }
     }
 
-    fn drain_heard(&mut self, s: &mut App, tx: &mut Tx, queued: &mut VecDeque<Rc<crate::events::Heard>>) -> bool {
-        let mut reacted = 0usize;
+    fn drain_heard(&mut self, s: &mut App, tx: &mut Tx, queued: &mut VecDeque<Rc<crate::events::Heard>>) -> DrainStop {
         while let Some(h) = queued.pop_front() {
             self.changed |= react_heard(s, &h, tx);
-            reacted += 1;
-            if self.bounded && !queued.is_empty() && (reacted >= MAX_HEARD || self.started.elapsed() >= STREAM_SLICE) {
-                return true;
-            }
+            self.reacted += 1;
+            if self.switched(s) { return DrainStop::Switched; }
+            if self.heard_exhausted() { return DrainStop::Budget; }
         }
-        false
+        DrainStop::Empty
     }
 
-    fn pull_and_drain_heard(&mut self, s: &mut App, tx: &mut Tx, peer_token: u64) -> (DrainPhase, bool) {
-        let (heard, more_heard) = windows::peer::heard(s);
-        if heard.is_empty() { return (DrainPhase::Idle, more_heard); }
+    fn pull_and_drain_heard(&mut self, s: &mut App, tx: &mut Tx, phase: &mut DrainPhase) -> (DrainStop, bool) {
+        let (heard, more_in_peer) = windows::peer::heard(s, self.deadline, MAX_HEARD.saturating_sub(self.reacted));
         let mut queued: VecDeque<Rc<crate::events::Heard>> = heard.into();
-        let hit = self.drain_heard(s, tx, &mut queued);
-        if !queued.is_empty() { (DrainPhase::DrainingHeard { token: peer_token, queued }, true) }
-        else { (DrainPhase::Idle, more_heard || hit) }
+        let stop = self.drain_heard(s, tx, &mut queued);
+        let wake = phase.step(DrainEvent::HeardSettled { token: self.peer_token, remaining: queued, stop, more_in_peer });
+        (stop, wake)
     }
 
-    fn drain_replies_then_heard(&mut self, s: &mut App, tx: &mut Tx, peer_token: u64) -> (DrainPhase, bool) {
-        let replies_more = self.drain_replies(s, tx);
-        if replies_more || self.over_slice() { (DrainPhase::HeardFirst, true) }
-        else { self.pull_and_drain_heard(s, tx, peer_token) }
+    fn replies_then_heard(&mut self, s: &mut App, tx: &mut Tx, phase: &mut DrainPhase) -> bool {
+        match self.drain_replies(s, tx) {
+            DrainStop::Budget | DrainStop::Switched => phase.step(DrainEvent::RepliesDeferred),
+            DrainStop::Empty if self.heard_exhausted() => phase.step(DrainEvent::RepliesDeferred),
+            DrainStop::Empty => self.pull_and_drain_heard(s, tx, phase).1,
+        }
     }
 }
 
 /// Takes what came in since the last poll within a shared per-frame slice budget, waking the next
 /// frame immediately when more replies or stream events remain.
 pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    let mut b = DrainBudget {
-        bounded: !crate::headless() || crate::harness_writes(),
-        started: rune::time::Instant::now(),
-        touched: false,
-        changed: false,
-    };
     let server_key = crate::servers::runtime::active(s).clone();
     let peer_token = windows::peer::token(s);
     let prev = s
@@ -106,28 +129,42 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
         .try_untracked(&STREAM_BACKLOG)
         .and_then(|slot| slot.0.borrow_mut().remove(&server_key))
         .unwrap_or_default();
+    let mut b = DrainBudget {
+        bounded: !crate::headless() || crate::harness_writes(),
+        deadline: rune::time::Instant::now() + STREAM_SLICE,
+        server_key,
+        peer_token,
+        touched: false,
+        changed: false,
+        reacted: 0,
+    };
+    let mut phase = DrainPhase::Idle;
 
-    let (next_phase, wake_now) = match prev {
-        DrainPhase::DrainingHeard { token, mut queued } if token == peer_token => {
-            let hit = b.drain_heard(s, tx, &mut queued);
-            if !queued.is_empty() { (DrainPhase::DrainingHeard { token, queued }, true) }
-            else if hit || b.over_slice() { (DrainPhase::Idle, true) }
-            else { b.drain_replies_then_heard(s, tx, peer_token) }
-        }
-        DrainPhase::HeardFirst => {
-            let (phase, heard_more) = b.pull_and_drain_heard(s, tx, peer_token);
-            if !matches!(phase, DrainPhase::Idle) { (phase, true) }
-            else if b.over_slice() { (DrainPhase::Idle, true) }
-            else {
-                let replies_more = b.drain_replies(s, tx);
-                (if replies_more { DrainPhase::HeardFirst } else { DrainPhase::Idle }, replies_more || heard_more)
+    let wake_now = match prev {
+        DrainPhase::DrainingHeard { token, mut queued } if token == b.peer_token => {
+            let stop = b.drain_heard(s, tx, &mut queued);
+            if !queued.is_empty() || stop != DrainStop::Empty {
+                phase.step(DrainEvent::HeardSettled { token, remaining: queued, stop, more_in_peer: false })
+            } else {
+                b.replies_then_heard(s, tx, &mut phase)
             }
         }
-        DrainPhase::Idle | DrainPhase::DrainingHeard { .. } => b.drain_replies_then_heard(s, tx, peer_token),
+        DrainPhase::HeardFirst => {
+            let (stop, heard_wake) = b.pull_and_drain_heard(s, tx, &mut phase);
+            if !matches!(phase, DrainPhase::Idle) || stop != DrainStop::Empty || b.over_slice() {
+                heard_wake || stop != DrainStop::Empty || b.over_slice()
+            } else {
+                match b.drain_replies(s, tx) {
+                    DrainStop::Budget | DrainStop::Switched => phase.step(DrainEvent::RepliesDeferred),
+                    DrainStop::Empty => phase.step(DrainEvent::RepliesDone { more_in_peer: heard_wake }),
+                }
+            }
+        }
+        DrainPhase::Idle | DrainPhase::DrainingHeard { .. } => b.replies_then_heard(s, tx, &mut phase),
     };
 
-    if !matches!(next_phase, DrainPhase::Idle) {
-        s.kernel.slots.get_or_default_untracked(&STREAM_BACKLOG).0.borrow_mut().insert(server_key, next_phase);
+    if !matches!(phase, DrainPhase::Idle) {
+        s.kernel.slots.get_or_default_untracked(&STREAM_BACKLOG).0.borrow_mut().insert(b.server_key, phase);
     }
     if wake_now { tx.wake_after(std::time::Duration::ZERO); }
     s.poll_recent_reload(tx);
@@ -601,20 +638,25 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let next: std::collections::HashSet<String> = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
             if *Tracked::untracked(&s.running) != next {
                 let old = std::mem::replace(&mut *s.running, next);
-                if !old.is_empty() {
-                    opencode_ui::drop_off_ui(old);
-                }
+                if !old.is_empty() { opencode_ui::drop_off_ui(old); }
             }
         }
-        Incoming::Projects(projects) => {
+        Incoming::Projects(mut projects) => {
             s.stops.active_sync.projects_landed();
+            let latest: HashMap<&str, i64> = Tracked::untracked(&s.sessions).iter().fold(HashMap::new(), |mut m, info| {
+                let e = m.entry(info.project.as_str()).or_insert(0);
+                *e = (*e).max(Tracked::untracked(&s.recent_page).active_ms(info));
+                m
+            });
+            projects.sort_by_key(|p| std::cmp::Reverse(latest.get(p.id.as_str()).copied().unwrap_or(0).max(p.active)));
+            if projects_eq(Tracked::untracked(&s.projects), &projects) {
+                if !projects.is_empty() { opencode_ui::drop_off_ui(projects); }
+                return link_changed;
+            }
             s.session_search.invalidate();
             tx.animated();
             let old = std::mem::replace(&mut *s.projects, projects);
-            if !old.is_empty() {
-                opencode_ui::drop_off_ui(old);
-            }
-            s.sort_projects();
+            if !old.is_empty() { opencode_ui::drop_off_ui(old); }
         }
         Incoming::DefaultDirectory(directory) => crate::start_location::answered(s, directory),
         Incoming::Flags { directory, req, outcome } => crate::session::meta::flags::answered(s, req, directory, outcome, tx),
@@ -679,17 +721,13 @@ impl App {
         let mut removed = if Tracked::untracked(&self.sessions).iter().any(|s| gone.iter().any(|id| id == &s.id)) {
             let before = Tracked::untracked(&self.sessions).len();
             self.sessions.retain(|s| !gone.iter().any(|id| id == &s.id));
-            self.sessions.len() != before
+            Tracked::untracked(&self.sessions).len() != before
         } else {
             false
         };
         for id in &gone {
-            if Tracked::untracked(&self.running).contains(id) {
-                removed |= self.running.remove(id);
-            }
-            if Tracked::untracked(&self.inboxes).contains_key(id) {
-                removed |= self.inboxes.remove(id).is_some();
-            }
+            if Tracked::untracked(&self.running).contains(id) { removed |= self.running.remove(id); }
+            if Tracked::untracked(&self.inboxes).contains_key(id) { removed |= self.inboxes.remove(id).is_some(); }
         }
         (removed, gone)
     }
@@ -709,51 +747,32 @@ fn apply_pending_kind(s: &mut App, session: &str, directory: Option<&str>, epoch
                 _ => false,
             }
     };
-    let to_drop: Vec<String> = s
-        .requests
-        .iter()
-        .filter(|(sid, id)| {
-            sid == session
-                && !items.iter().any(|i| i.id() == id)
-                && !s.request_reads.arrived_after(id, epoch)
-                && match s.pending.iter().find(|p| p.id() == id) {
-                    Some(p) => matches_kind(p) && matches_dir(p),
-                    None => session != "global" && (!id.starts_with("per")) == is_form,
-                }
-        })
-        .map(|(_, id)| id.clone())
-        .collect();
+    let to_drop: Vec<String> = s.requests.iter().filter(|(sid, id)| {
+        sid == session
+            && !items.iter().any(|i| i.id() == id)
+            && !s.request_reads.arrived_after(id, epoch)
+            && match s.pending.iter().find(|p| p.id() == id) {
+                Some(p) => matches_kind(p) && matches_dir(p),
+                None => session != "global" && (!id.starts_with("per")) == is_form,
+            }
+    }).map(|(_, id)| id.clone()).collect();
     let mut changed = false;
-    let mut dropped: Vec<String> = s
-        .pending
-        .iter()
-        .filter(|p| {
-            p.session() == session
-                && matches_kind(p)
-                && matches_dir(p)
-                && !items.iter().any(|i| i.id() == p.id())
-                && !s.request_reads.arrived_after(p.id(), epoch)
-        })
-        .map(|p| p.id().to_owned())
-        .collect();
+    let mut dropped: Vec<String> = s.pending.iter().filter(|p| {
+        p.session() == session && matches_kind(p) && matches_dir(p)
+            && !items.iter().any(|i| i.id() == p.id())
+            && !s.request_reads.arrived_after(p.id(), epoch)
+    }).map(|p| p.id().to_owned()).collect();
     if !dropped.is_empty() {
         let reads = &s.request_reads;
         s.pending.retain(|p| {
-            p.session() != session
-                || !matches_kind(p)
-                || !matches_dir(p)
-                || items.iter().any(|i| i.id() == p.id())
-                || reads.arrived_after(p.id(), epoch)
+            p.session() != session || !matches_kind(p) || !matches_dir(p)
+                || items.iter().any(|i| i.id() == p.id()) || reads.arrived_after(p.id(), epoch)
         });
         changed = true;
     }
     if !to_drop.is_empty() {
         s.requests.retain(|(sid, id)| sid != session || !to_drop.iter().any(|d| d == id));
-        for id in to_drop {
-            if !dropped.iter().any(|d| d == &id) {
-                dropped.push(id);
-            }
-        }
+        for id in to_drop { if !dropped.iter().any(|d| d == &id) { dropped.push(id); } }
         changed = true;
     }
     for id in &dropped {
@@ -762,8 +781,13 @@ fn apply_pending_kind(s: &mut App, session: &str, directory: Option<&str>, epoch
         s.kernel.slots.get_mut(&crate::permission::PERMISSION_SENT).0.remove(id);
         crate::notifications::answered(s, id);
     }
-    for p in items {
-        changed |= s.add_pending(p);
-    }
+    for p in items { changed |= s.add_pending(p); }
     changed
+}
+
+fn projects_eq(a: &[opencode_kit::model::Project], b: &[opencode_kit::model::Project]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.id == y.id && x.name == y.name && x.directory == y.directory && x.active == y.active && x.icon == y.icon
+        })
 }

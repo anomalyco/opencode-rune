@@ -6,7 +6,6 @@
 //! client. Reconnects with exponential backoff (`500 ms`..`10 s`, reset on
 //! `notifications/initialized`) and backs off quietly when the server lacks the experimental route.
 
-use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,7 +22,7 @@ mod protocol;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(target_arch = "wasm32")]
-use protocol::{handle_frame, outbound_message};
+use protocol::{FrameAction, SendOutcome, handle_frame, outbound_message};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SESSION_ID_META_KEY: &str = "ai.opencode/sessionID";
@@ -253,9 +252,9 @@ pub(super) enum Conn {
     Dialing,
     /// Waiting out a backoff before the next dial; `unsupported`: the server lacks the route.
     Waiting { unsupported: bool },
-    /// The socket is open; `ready` once `tools/list` was answered on it, `list_changed` when the
-    /// client's `initialize` negotiated an MCP version with `notifications/tools/list_changed`.
-    Open { tcp: Option<TcpStream>, out: Outbox, ready: Option<Instant>, list_changed: bool },
+    /// The socket is open; `ready` once `tools/list` was answered and flushed on it,
+    /// `list_changed` when the client's `initialize` negotiated `notifications/tools/list_changed`.
+    Open { out: Outbox, ready: Option<Instant>, list_changed: bool },
     /// Closed for good (`close`, or the call receiver went away).
     Closed,
 }
@@ -309,10 +308,7 @@ impl ClientMcp {
     /// Closes the WebSocket cleanly (`1000 Normal`) and stops reconnecting without blocking on slow dials.
     pub fn close(&mut self) {
         let mut st = lock(&self.shared.state);
-        if let Conn::Open { tcp, out, .. } = std::mem::replace(&mut st.conn, Conn::Closed) {
-            if let Some(tcp) = tcp {
-                tcp.shutdown(Shutdown::Read).ok();
-            }
+        if let Conn::Open { out, .. } = std::mem::replace(&mut st.conn, Conn::Closed) {
             // The shared reactor may be asleep on the poller; it sees `Closed` once woken.
             #[cfg(not(target_arch = "wasm32"))]
             out.wake.notify();
@@ -402,19 +398,25 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Moves the socket's state to `next` unless it was closed; false when it was. Wakes the app when
-/// the status changed.
-pub(super) fn transition(shared: &Shared, next: impl FnOnce(&mut Conn) -> Option<Conn>, waker: &Waker) -> bool {
+/// Moves the socket's state to `next` unless it was closed; returns `None` when closed or
+/// `Some(status_changed)` so callers holding outer locks can invoke `waker` after dropping them.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn transition_no_wake(shared: &Shared, next: impl FnOnce(&mut Conn) -> Option<Conn>) -> Option<bool> {
     let mut st = lock(&shared.state);
     if st.conn.closed() {
-        return false;
+        return None;
     }
     let before = st.conn.status();
     if let Some(next) = next(&mut st.conn) {
         st.conn = next;
     }
-    let changed = st.conn.status() != before;
-    drop(st);
+    Some(st.conn.status() != before)
+}
+
+/// Moves the socket's state to `next` unless it was closed; false when it was. Wakes the app when
+/// the status changed.
+pub(super) fn transition(shared: &Shared, next: impl FnOnce(&mut Conn) -> Option<Conn>, waker: &Waker) -> bool {
+    let Some(changed) = transition_no_wake(shared, next) else { return false };
     if changed {
         waker();
     }
