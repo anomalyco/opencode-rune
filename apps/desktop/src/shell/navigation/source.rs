@@ -1,6 +1,7 @@
 //! Live `App` source collector and per-window `NavSession` memo cache for New navigation
 //! (`packages/app/src/shell/navigation/source.ts`, `opencode#67793`).
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use opencode_kit::model::{Pending, Project, SessionInfo};
@@ -33,7 +34,7 @@ pub(crate) struct SessionCache {
 impl SessionCache {
     /// Approximate owned heap bytes retained by this window's navigation session/project cache
     /// (excluding shared `ServerKey` `Arc<str>` backing bytes owned by the server registry).
-    pub(crate) fn estimated_bytes(&self, seen_bytes: &mut HashSet<usize>) -> usize {
+    pub(crate) fn estimated_bytes(&self, seen_bytes: &mut std::collections::HashSet<usize>) -> usize {
         let projects_bytes = self.projects.as_deref().map_or(0, |list| {
             list.iter().fold(
                 list.len().saturating_mul(std::mem::size_of::<NavProject>()),
