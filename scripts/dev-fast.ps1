@@ -36,9 +36,10 @@ $hadVerbatim = Test-Path Env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS
 $prevVerbatim = if ($hadVerbatim) { $env:SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS } else { $null }
 $touchedEnv = $false
 
-# Parse simple [build] and [env] entries from a Cargo config.toml while stripping trailing TOML
-# comments outside quotes. If an inspected key uses an inline table or unsupported TOML form, mark
-# Unparseable so the launcher skips injection rather than silently dropping user settings.
+# Parse simple [build] and [env] entries from the user Cargo config file Cargo selects (`config`
+# takes precedence over `config.toml`), supporting bare and quoted TOML keys and stripping trailing
+# comments outside quotes. Inline tables, dotted keys, or unsupported forms mark Unparseable so the
+# launcher skips injection rather than silently dropping user settings.
 function Read-CargoUserConfig {
   $res = @{
     HasBuildRustflags = $false
@@ -49,8 +50,10 @@ function Read-CargoUserConfig {
     Unparseable       = $false
   }
   $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-  $cfgPath = Join-Path $cargoHome 'config.toml'
-  if (-not (Test-Path -LiteralPath $cfgPath)) { return $res }
+  $legacyPath = Join-Path $cargoHome 'config'
+  $tomlPath = Join-Path $cargoHome 'config.toml'
+  $cfgPath = if (Test-Path -LiteralPath $legacyPath) { $legacyPath } elseif (Test-Path -LiteralPath $tomlPath) { $tomlPath } else { $null }
+  if (-not $cfgPath) { return $res }
 
   $section = ''
   foreach ($rawLine in (Get-Content -LiteralPath $cfgPath)) {
@@ -69,12 +72,13 @@ function Read-CargoUserConfig {
     $line = $sb.ToString().Trim()
     if (-not $line) { continue }
     if ($line -match '^\[([^\[\]]+)\]$') {
-      $section = $Matches[1].Trim()
+      $hdr = $Matches[1].Trim()
+      if ($hdr -match '^["'']?([^"''\.]+)["'']?$') { $section = $Matches[1].Trim() } else { $section = $hdr }
       continue
     }
-    if ($section -eq 'build' -and $line -match '^rustflags\s*=') {
+    if ($section -eq 'build' -and $line -match '^["'']?rustflags["'']?\s*=') {
       $res.HasBuildRustflags = $true
-    } elseif ($section -eq 'env' -and $line -match '^(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)\s*=\s*(.+)$') {
+    } elseif ($section -eq 'env' -and $line -match '^["'']?(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)["'']?\s*=\s*(.+)$') {
       $key = $Matches[1]
       $val = $Matches[2].Trim()
       $parsed = $null
@@ -83,7 +87,6 @@ function Read-CargoUserConfig {
       } elseif ($val -match '^"((?:[^"\\]|\\.)*)"$') {
         try { $parsed = ($val | ConvertFrom-Json) } catch { $res.Unparseable = $true }
       } else {
-        # Inline table (e.g. { value = "...", force = true }) or multiline string: refuse to guess.
         $res.Unparseable = $true
       }
       if ($null -ne $parsed) {
@@ -93,7 +96,7 @@ function Read-CargoUserConfig {
           $res.HasVerbatim = $true; $res.Verbatim = [string]$parsed
         }
       }
-    } elseif ($line -match '^env\.(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS)\s*=' -or $line -match '^build\.rustflags\s*=') {
+    } elseif ($line -match '(SCCACHE_BASEDIRS|SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS|build["'']?\s*\.\s*["'']?rustflags)') {
       $res.Unparseable = $true
     }
   }
@@ -107,7 +110,7 @@ try {
     $explicitEmptyBasedirs = ($hadBasedirs -and $prevBasedirs.Length -eq 0) -or
                              (-not $hadBasedirs -and $cfg.HasBasedirs -and $cfg.Basedirs.Length -eq 0)
     if ($cfg.Unparseable) {
-      Write-Warning 'dev-fast: user Cargo config uses an inline table or dotted form for sccache/rustflags; skipping -Sccache injection to preserve settings.'
+      Write-Warning 'dev-fast: user Cargo config uses an inline table or unsupported TOML form for sccache/rustflags; skipping -Sccache injection to preserve settings.'
     } elseif ($explicitEmptyBasedirs) {
       Write-Warning 'dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection.'
     } else {
