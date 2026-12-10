@@ -181,11 +181,10 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             should_trim_caches = true;
         }
         if active_file != host.files().shown_watched {
-            let settled = match active_file.as_ref() {
-                None => true,
-                Some((_, path)) if !host.is_live() || !watch::watchable_path(path) => true,
-                Some((sid, path)) => watch::watch(host, sid, path),
-            };
+            let prev = host.files().shown_watched.clone();
+            let settled = active_file
+                .as_ref()
+                .is_none_or(|(sid, path)| watch::watch_shown(host, prev.as_ref(), sid, path));
             if settled { host.files_mut().shown_watched = active_file.clone(); }
         }
         let track_visible = host.files().has_tracked_files();

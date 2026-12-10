@@ -98,11 +98,12 @@ pub fn is_outside(path: &str) -> bool {
     is_virtual(path) || opencode_kit::path::is_absolute(path)
 }
 
-/// The `directory` argument for reading `path` in `sid`: an outside absolute file carries its own
-/// parent folder (`""` suffices when `sid`'s folder isn't loaded yet), whereas workspace-relative
-/// and virtual skill reads require `sid`'s non-empty session folder.
+/// The `directory` argument for reading `path` in `sid` on the active server: an outside absolute
+/// file carries its own parent folder (`""` suffices while `sid`'s folder is still empty), whereas
+/// workspace-relative and virtual skill reads require `sid`'s non-empty session folder.
 pub fn read_directory(host: &dyn crate::FilesHost, sid: &str, path: &str) -> Option<String> {
-    if let Some(dir) = host.session_directory(sid).filter(|d| !d.is_empty()) {
+    let dir = host.session_directory(sid)?;
+    if !dir.is_empty() {
         return Some(dir.to_owned());
     }
     (!is_virtual(path) && opencode_kit::path::is_absolute(path)).then(String::new)
