@@ -13,6 +13,7 @@
 use opencode_kit::client::Request;
 use opencode_kit::model::{Pending, SessionInfo};
 use rune::Tx;
+use rustc_hash::FxHashMap;
 
 use crate::layout_state::TabLayout;
 use crate::{App, Route, Source};
@@ -332,7 +333,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         )
     };
     let rr = rune::Tracked::untracked(&s.request_reads);
-    if !(settled && rr.has_timers()) && rr.poll_stamp.get() == Some(stamp_of(s, settled)) {
+    if !(settled && rr.has_due_timer(now)) && rr.poll_stamp.get() == Some(stamp_of(s, settled)) {
         return false;
     }
     let active_srv = crate::servers::runtime::active(s).clone();
@@ -356,8 +357,6 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // then stagger strictly in priority order: visible split -> MRU -> rest.
     let after_settled = !deferring && active_tab_settled(s, active_open.as_deref());
     if after_settled {
-        let shown = active_open.as_deref().map(|id| s.root_of(id).to_owned());
-        let ordered = crate::shell::tab_hibernate::ordered_tabs(s, &active_srv);
         let mut keys: Vec<ReadKey> = Vec::new();
         let mut push = |key: ReadKey| {
             if !keys.contains(&key) {
@@ -365,43 +364,57 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             }
         };
         if layout != TabLayout::Inbox {
-            for tab_id in ordered.iter().filter(|id| shown.as_deref() != Some(id.as_str())) {
-                for sid in s.family_request_ids(tab_id, false) {
-                    if !s.request_reads.is_read_or_active(&sid) {
-                        push((sid, None));
+            let rr = rune::Tracked::untracked(&s.request_reads);
+            let mut by_root: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+            for sid in s.request_candidates() {
+                if !rr.is_read_or_active(sid) {
+                    by_root.entry(s.root_of(sid)).or_default().push(sid);
+                }
+            }
+            if !by_root.is_empty() {
+                let shown = active_open.as_deref().map(|id| s.root_of(id));
+                let ordered = crate::shell::tab_hibernate::ordered_tabs(s, &active_srv);
+                for tab_id in ordered.iter().filter(|id| shown != Some(id.as_str())) {
+                    if let Some(cands) = by_root.remove(tab_id.as_str()) {
+                        for sid in owned_unique(cands) {
+                            push((sid, None));
+                        }
                     }
                 }
             }
         }
         if layout == TabLayout::Inbox || s.settings_open() {
+            let rr = rune::Tracked::untracked(&s.request_reads);
             for sid in s.inbox_request_ids() {
-                if !s.request_reads.is_read_or_active(&sid) {
+                if !rr.is_read_or_active(&sid) {
                     push((sid, None));
                 }
             }
         }
+        let rr = rune::Tracked::untracked(&s.request_reads);
         for key in s
             .pending
             .iter()
             .map(|p| read_key(p.session(), p.directory()))
             .chain(s.requests.iter().filter(|(sid, _)| sid != "global").map(|(sid, _)| (sid.clone(), None)))
         {
-            if !s.request_reads.is_key_read_or_active(&key) {
+            if !rr.is_key_read_or_active(&key) {
                 push(key);
             }
         }
-        if !keys.is_empty() || s.request_reads.has_timers() {
+        if !keys.is_empty() || rune::Tracked::untracked(&s.request_reads).has_due_timer(now) {
             let effects = s.request_reads.step(ReadEvent::SyncTabs { keys, now });
             apply_effects(s, effects, Some(tx));
         } else {
-            rune::Tracked::untracked(&s.request_reads).sync_wake(now, None, tx);
+            let rr = rune::Tracked::untracked(&s.request_reads);
+            rr.sync_wake(now, rr.next_wake_due(now), tx);
         }
     } else {
         rune::Tracked::untracked(&s.request_reads).sync_wake(now, None, tx);
     }
     let rr = rune::Tracked::untracked(&s.request_reads);
-    let final_settled = active_tab_settled(s, active_open.as_deref());
-    rr.poll_stamp.set((!(final_settled && rr.has_timers())).then(|| stamp_of(s, final_settled)));
+    let final_settled = !deferring && active_tab_settled(s, active_open.as_deref());
+    rr.poll_stamp.set((!(final_settled && rr.has_due_timer(now))).then(|| stamp_of(s, final_settled)));
     false
 }
 

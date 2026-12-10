@@ -154,7 +154,7 @@ impl RequestReads {
     }
 
     pub(super) fn is_read_or_active(&self, id: &str) -> bool {
-        self.is_key_read_or_active(&(id.to_owned(), None))
+        !self.sessions.is_empty() && self.is_key_read_or_active(&(id.to_owned(), None))
     }
 
     pub(super) fn is_settled(&self, id: &str) -> bool {
@@ -165,10 +165,16 @@ impl RequestReads {
         self.is_key_read_or_active(&read_key("global", directory))
     }
 
-    pub(super) fn has_timers(&self) -> bool {
-        self.sessions.values().any(|s| matches!(s, SessionRead::Retry { .. }))
-            || (matches!(self.pacer, BgPacer::Pause { .. })
-                && self.sessions.values().any(|s| matches!(s, SessionRead::Queued { .. })))
+    /// True iff any retry backoff deadline is due now, or the pacer pause has elapsed with at
+    /// least one queued background read waiting to run. Future deadlines stay armed in
+    /// `ReadWakeState` without forcing `status::poll` to bypass `poll_stamp` on every frame.
+    pub(super) fn has_due_timer(&self, now: f64) -> bool {
+        let pause_due = matches!(self.pacer, BgPacer::Pause { until } if until <= now + 1e-9);
+        self.sessions.values().any(|s| match *s {
+            SessionRead::Retry { at, .. } => at <= now + 1e-9,
+            SessionRead::Queued { .. } => pause_due,
+            SessionRead::InFlight { .. } | SessionRead::Read => false,
+        })
     }
 
     fn earliest_timer(&self, due_cutoff: Option<f64>) -> Option<f64> {
@@ -191,7 +197,7 @@ impl RequestReads {
     /// Earliest pending retry backoff or pacer pause deadline (`None` when no timers are armed).
     pub(crate) fn next_timer_due(&self) -> Option<f64> { self.earliest_timer(None) }
 
-    fn next_wake_due(&self, now: f64) -> Option<f64> { self.earliest_timer(Some(now)) }
+    pub(super) fn next_wake_due(&self, now: f64) -> Option<f64> { self.earliest_timer(Some(now)) }
 
     pub(super) fn sync_wake(&self, app_now: f64, want_at: Option<f64>, tx: &mut Tx) {
         let now_clock = tx.clock();
