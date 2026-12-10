@@ -633,6 +633,7 @@ pub fn apply_control(app: &mut App, control: Control, tx: &mut Tx) {
     if matches!(control, Control::Clear) {
         slot.cached_spans.borrow_mut().clear();
         slot.timeline_veto.reset_live();
+        crate::plugin_host::ui::dep_stamps::reset();
     }
     let changed = slot.apply_outcome(outcome, tx);
     slot.sync_plugin_live(matches!(control, Control::Clear));
