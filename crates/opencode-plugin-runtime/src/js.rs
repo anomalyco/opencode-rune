@@ -419,12 +419,14 @@ pub fn snapshot(
         None
     };
     match pinned {
-        Some(pinned) => ctx.with_user_data_or_default::<Snapshots, _>(|s| {
-            if s.0.len() >= 256 {
-                s.0.clear();
-            }
-            s.0.insert(slot.to_owned(), (stamp, pinned));
-        }),
+        Some(pinned) => {
+            ctx.with_user_data_or_default::<Snapshots, _>(|s| {
+                if s.0.len() >= 256 {
+                    s.0.clear();
+                }
+                s.0.insert(slot.to_owned(), (stamp, pinned));
+            });
+        }
         None => {
             ctx.with_user_data_mut::<Snapshots, _>(|s| {
                 s.0.remove(slot);
