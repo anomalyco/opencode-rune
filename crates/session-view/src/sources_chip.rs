@@ -95,18 +95,8 @@ pub(crate) fn hash_assistant_sources(a: &opencode_kit::model::Assistant, h: &mut
             "websearch" => {
                 1u8.hash(h);
                 std::mem::discriminant(status).hash(h);
-                if matches!(status, ToolStatus::Completed)
-                    && let Some(out) = payload.output(status)
-                {
-                    for url in results(&out) {
-                        match page_parts(url) {
-                            Some(parts) => {
-                                true.hash(h);
-                                hash_page_parts(parts, h);
-                            }
-                            None => false.hash(h),
-                        }
-                    }
+                if matches!(status, ToolStatus::Completed) {
+                    payload.summary().websearch_sources_hash().hash(h);
                 }
             }
             "webfetch" => {

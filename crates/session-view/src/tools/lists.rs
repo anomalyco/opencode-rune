@@ -236,7 +236,7 @@ pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     // Very large search reports use the same virtual result reader as a shell, with links
     // recognised on mounted lines only. Never scan or allocate their URLs in a shut row.
     let large = out_len > 8192;
-    let opens = !busy(c.status, cx.live) && (large || !super::plain::urls(&output(c)).is_empty());
+    let opens = !busy(c.status, cx.live) && (large || super::websearch_has_urls(c));
     let d = Display::of(s, cx, c, opens);
     // Named by what it did rather than the provider (`WebSearchTool`).
     let t = Trigger { title: opencode_i18n::t!("ui.tool.searchWeb").into(), subtitle: c.summary().query().map(str::to_owned), ..Default::default() };

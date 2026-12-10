@@ -43,7 +43,7 @@ pub(crate) use console::{MAX_H as CONSOLE_MAX_H, current_output, current_output_
 pub use console::{console_open, follow as shell_follow};
 pub use details::{is_open as details_open, on_key as details_key, overlay as details_overlay};
 pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files};
-pub(crate) use execute::{flat_output_prefix, has_error as execute_has_error, shown_calls};
+pub(crate) use execute::{flat_output_prefix, has_error as execute_has_error, has_script_output, is_output_open as is_execute_output_open, shown_calls};
 pub use execute::script_output_text;
 pub(crate) use log::INLINE as LOG_INLINE;
 
@@ -242,7 +242,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
         "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::draws_card(c),
         "websearch" => {
             let opens = !busy(c.status, cx.live)
-                && (output_len(c) > 8192 || !plain::urls(&output(c)).is_empty());
+                && (output_len(c) > 8192 || websearch_has_urls(c));
             Display::of(s, cx, c, opens).open()
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
@@ -540,10 +540,26 @@ pub fn output<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
     c.payload.output(c.status).unwrap_or(std::borrow::Cow::Borrowed(""))
 }
 
+/// Bounded UTF-8 prefix of [`output`] (at most `max_bytes` bytes), streaming only the leading
+/// bytes when compressed instead of inflating multi-MB payloads.
+pub fn output_prefix<'a>(c: &Call<'a>, max_bytes: usize) -> std::borrow::Cow<'a, str> {
+    c.payload.output_prefix(c.status, max_bytes).unwrap_or(std::borrow::Cow::Borrowed(""))
+}
+
 /// Uncompressed byte length of [`output`] in O(1) without decompressing.
 #[inline]
 pub fn output_len(c: &Call<'_>) -> usize {
     c.payload.output_len(c.status)
+}
+
+/// Whether a `websearch` call's `<= 8192 B` output contains any URL, using the precomputed
+/// summary bit for settled payloads so collapsed/offscreen rows decompress 0 bytes.
+pub(super) fn websearch_has_urls(c: &Call) -> bool {
+    if *c.status == ToolStatus::Running {
+        !plain::urls(&output(c)).is_empty()
+    } else {
+        c.summary().output_has_urls()
+    }
 }
 
 /// The last part of a path.

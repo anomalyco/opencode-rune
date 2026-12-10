@@ -347,7 +347,18 @@ pub(crate) fn scan_metadata_with_input(
         wire_error.as_deref(),
         wire_ran,
     ));
-    let summary = meta.finish(input, metadata_hash);
+    let count_lines = input.has_code
+        || meta.f.execute.is_some()
+        || !matches!(meta.f.job_id, JobIdField::Absent)
+        || cleaned_meta == "{}"
+        || cleaned_meta == "null";
+    let settled_output = content_out.as_deref().or(meta_out.as_deref());
+    let out_facts = super::output_scan::scan_output_facts(
+        settled_output,
+        meta.f.job_id.as_str(),
+        count_lines,
+    );
+    let summary = meta.finish(input, metadata_hash, out_facts);
 
     let metadata = if compress {
         ColdStr::compress_raw_json(&cleaned_meta)
@@ -356,7 +367,7 @@ pub(crate) fn scan_metadata_with_input(
     };
     let pack_opt = |opt: Option<Box<str>>| -> Option<ColdStr> {
         opt.map(|b| {
-            if compress { ColdStr::compress_str(&b) } else { ColdStr::from_boxed_plain(b) }
+            if compress { ColdStr::compress_str(&b) } else { ColdStr::from_str_plain(&b) }
         })
     };
     let tail = PayloadTail::pack(pack_opt(content_out), pack_opt(meta_out), wire_error);

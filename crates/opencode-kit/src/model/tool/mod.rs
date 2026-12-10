@@ -7,6 +7,7 @@ pub(crate) mod calls_scan;
 pub mod codemode;
 mod cold_str;
 mod input;
+mod output_scan;
 pub mod summary;
 pub(crate) mod wire_scan;
 
@@ -415,6 +416,16 @@ impl ToolPayload {
         slot.map(ColdStr::as_cow)
     }
 
+    /// Bounded UTF-8 prefix of [`Self::output`] (at most `max_bytes` bytes), streaming only the
+    /// leading bytes when compressed instead of inflating multi-MB payloads.
+    pub fn output_prefix(&self, status: &ToolStatus, max_bytes: usize) -> Option<Cow<'_, str>> {
+        let slot = match status {
+            ToolStatus::Running => self.0.tail.meta_output(),
+            _ => self.0.tail.content_output().or_else(|| self.0.tail.meta_output()),
+        };
+        slot.map(|s| s.prefix(max_bytes))
+    }
+
     /// Uncompressed byte length of [`Self::output`] in O(1) without decompressing.
     #[inline]
     pub fn output_len(&self, status: &ToolStatus) -> usize {
@@ -448,6 +459,7 @@ impl ToolPayload {
             let mut input = self.0.input.clone();
             let mut metadata = self.0.metadata.clone();
             let mut tail = self.0.tail.clone();
+            // Bitwise `|` avoids short-circuiting so every field is compressed in one pass.
             let changed = input.compress_in_place()
                 | metadata.compress_in_place()
                 | tail.compress_in_place();
@@ -515,9 +527,10 @@ impl ToolPayload {
                 has_meta_output,
             };
         }
-        let output_bytes = content
-            .map_or(0, |c| c.resident_bytes_dedup(seen))
-            .saturating_add(meta_out.map_or(0, |m| m.resident_bytes_dedup(seen)));
+        let (c_res, c_raw) = content.map_or((0, 0), |c| c.resident_and_raw_bytes_dedup(seen));
+        let (m_res, m_raw) = meta_out.map_or((0, 0), |m| m.resident_and_raw_bytes_dedup(seen));
+        let output_bytes = c_res.saturating_add(m_res);
+        let raw_output_bytes = c_raw.saturating_add(m_raw);
         let input_len = i.input.resident_bytes_dedup(seen);
         let meta_len_raw = i.metadata.resident_bytes_dedup(seen);
         let other_bytes = std::mem::size_of::<ToolPayloadInner>()
@@ -535,7 +548,7 @@ impl ToolPayload {
             output_bytes,
             other_bytes,
             total_output_bytes,
-            raw_output_bytes: content_raw.saturating_add(meta_raw),
+            raw_output_bytes,
             compressed_fields,
             has_content_output,
             has_meta_output,
@@ -559,14 +572,11 @@ impl ToolPayload {
     }
 
     pub(super) fn write_preview(&self, w: &mut super::preview::W) {
-        let input = self.0.input.as_cow();
-        let metadata = self.0.metadata.as_cow();
-        let content_out = self.0.tail.content_output().map(ColdStr::as_cow);
-        let meta_out = self.0.tail.meta_output().map(ColdStr::as_cow);
-        w.s(&input);
-        w.s(&metadata);
-        w.os(content_out.as_deref());
-        w.os(meta_out.as_deref());
+        // Encode and drop each field sequentially so peak transient decode memory is 1 field.
+        w.s(&self.0.input.as_cow());
+        w.s(&self.0.metadata.as_cow());
+        w.os(self.0.tail.content_output().map(ColdStr::as_cow).as_deref());
+        w.os(self.0.tail.meta_output().map(ColdStr::as_cow).as_deref());
         w.os(self.0.tail.wire_error());
         w.oi(self.0.wire_ran());
     }
@@ -585,6 +595,9 @@ impl ToolPayload {
         let mut input = self.0.input.clone();
         if compress {
             input.compress_in_place();
+        } else {
+            // Preserve the unsettled/running plain invariant if a payload re-enters mutation.
+            input.ensure_plain();
         }
         let inner = wire_scan::scan_metadata_with_input(
             input,
