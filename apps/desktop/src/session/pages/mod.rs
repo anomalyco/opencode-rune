@@ -161,7 +161,7 @@ impl State {
     pub fn loading_older(&self, id: &str) -> bool { matches!(self.histories.get(self.server(), id), Some(History::Loading { slow: true, .. })) }
     /// Whether a page before `id`'s oldest loaded message is still to read.
     pub fn more_above(&self, id: &str) -> bool {
-        matches!(self.histories.get(self.server(), id), Some(History::Idle { .. } | History::Loading { .. } | History::Failed { .. }))
+        self.histories.get(self.server(), id).and_then(History::cursor).is_some()
     }
     /// Whether session `id`'s history state is awaiting a `Before(cursor)` page.
     pub(super) fn awaits_history(&self, id: &str, cursor: &str) -> bool { self.histories.awaits(self.server(), id, cursor) }
@@ -499,12 +499,12 @@ impl crate::App {
         // A page this window read goes into the server's copy, for its other windows too.
         crate::windows::peer::touch(self);
         if let Some(o) = &mut *self.opening && o.id == page.key.id && !page.history { o.step(OpenEvent::Received); }
-        if self.queue.starts.has(&page.key.id) { self.promote_start(&page.key.id, None, tx); }
         crate::session_state::known(self, &page.key.id, tx);
         self.composer_ext.attach.adopt(&page.images);
         let id = &page.key.id;
         let stale = self.page_key(id).updated > page.key.updated;
         let mut messages = owned.unwrap_or_else(|| page.messages.clone());
+        self.note_start_page(id, messages.iter().any(|m| !matches!(m, Message::User { .. })), tx);
         let raw_len = messages.len();
         let added = messages.iter().filter(|m| !self.transcripts.get(id).is_some_and(|t| t.contains_id(m.id()))).count();
         let cold = self.launch.cold_transcripts.contains_key(id);
@@ -563,6 +563,10 @@ impl crate::App {
         let active_srv = crate::servers::runtime::active(self).clone();
         crate::restore::clear_boot_preview(self, &active_srv, id);
         if cold { self.launch.cold_transcripts.remove(id); }
+        // Seed `History::Expanding` before `land_place` projects rows so `more_above` stays
+        // true across boot preview -> `LATEST` -> `Filling` -> `Idle` without flipping the
+        // `"above"` spacer or row 0's top spacing.
+        self.schedule_history(page, tx);
         // A timeline read up from its end (a place kept from the last run) isn't carried to it.
         if (first || cold) && self.route == crate::Route::here(id.clone()) { session_view::jump::settle(self, tx); }
         // A place coming back whose row this page brought lands in this commit
@@ -585,7 +589,6 @@ impl crate::App {
             self.context_window_landed(&id);
         }
         self.window_read(&page.key.id, &page.stubs, page.history, page.cursor.is_none() || page.stubs.len() < page.asked);
-        self.schedule_history(page, tx);
     }
 
     fn schedule_history(&mut self, page: &Page, tx: &mut rune::Tx) {
@@ -656,7 +659,7 @@ impl crate::App {
                     let is_404 = error.status() == Some(404);
                     if is_404 && (is_opening || is_routed || self.services.session_states.get(crate::servers::runtime::active(self).as_str(), &key.id).is_some()) {
                         if is_opening { *self.opening = None; }
-                        if self.queue.starts.has(&key.id) { changed |= is_opening; } else { changed |= crate::session_state::missing(self, &key.id, tx); }
+                        if rune::Tracked::untracked(&self.queue.starts).has_rollback(&key.id) { changed |= is_opening; } else { changed |= crate::session_state::missing(self, &key.id, tx); }
                     } else if is_opening {
                         *self.diag.status = error.to_string();
                         // What the timeline's loading row says: why, from the typed error (`crate::errors`).

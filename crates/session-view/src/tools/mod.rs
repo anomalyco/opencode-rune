@@ -40,11 +40,11 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 use crate::style::{HOVER_FADE, INSTANT, TOOL_CODE, UI, arrow, readable};
 
-pub(crate) use console::{MAX_H as CONSOLE_MAX_H, current_output, script_console};
+pub(crate) use console::{MAX_H as CONSOLE_MAX_H, current_output, current_output_len, script_console};
 pub use console::{console_open, follow as shell_follow};
 pub use details::{is_open as details_open, on_key as details_key, overlay as details_overlay};
 pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files};
-pub(crate) use execute::{flat_output_prefix, has_error as execute_has_error, shown_calls};
+pub(crate) use execute::{flat_output_prefix, has_error as execute_has_error, has_script_output, is_output_open as is_execute_output_open, shown_calls};
 pub use execute::script_output_text;
 pub(crate) use log::INLINE as LOG_INLINE;
 
@@ -74,7 +74,7 @@ pub use plain::strip_ansi;
 pub(crate) fn preview_words<S: TimelineHost>(p:&Pal, head:&str)->El {log::visible::<S>(p,head,TOOL_CODE,p.muted,true,20.0)}
 
 pub(crate) fn raw_output<S: TimelineHost>(s: &S, session: &str, id: &str) -> Option<String> {
-    console::with_call(s, session, id, |c| console::current_output(s, &c).to_owned())
+    console::with_call(s, session, id, |c| console::current_output(s, &c).into_owned())
 }
 
 /// Unchanged lines around each change in a diff of two texts: jsdiff's default, which Desktop's
@@ -233,17 +233,17 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             let (st, exit) = (c.summary().meta_status(), c.summary().exit());
             let has_err = matches!(st, Some("timeout" | "killed"))
                 || (st == Some("exited") && exit.is_some_and(|e| e != 0));
-            has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
+            has_err || console::current_output_len(s, c) > log::INLINE || Display::of(s, cx, c, true).open()
         }
-        "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
+        "shell" | "bash" => console::current_output_len(s, c) > log::INLINE || Display::of(s, cx, c, true).open(),
         "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
             execute::shows_flat_body(&as_flat_execute(c), after_changes)
         }
         "execute" => false,
         "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::draws_card(c),
         "websearch" => {
-            let out = output(c);
-            let opens = !busy(c.status, cx.live) && (out.len() > 8192 || !plain::urls(out).is_empty());
+            let opens = !busy(c.status, cx.live)
+                && (output_len(c) > 8192 || websearch_has_urls(c));
             Display::of(s, cx, c, opens).open()
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
@@ -256,8 +256,8 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
 }
 
 /// The row of call `c` inside its group, with what it shows open under it, built again only
-/// when what it shows changes. A shimmering title isn't cached, so its sweep keeps the run's
-/// rhythm.
+/// when what it shows changes. Shimmering titles stay cached because `working::shimmer` uses
+/// clock-free `LoopSpec::slide`, preserving smooth `LoopTrack` animation on memo hits.
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     view_with(s, p, cx, c, false)
 }
@@ -339,12 +339,10 @@ pub(super) fn cached_tag<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call
 
 fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_changes: bool, tag: u8, build: impl FnOnce() -> El) -> El {
     let Some(first) = calls.first() else { return col() };
-    // Busy tool shimmers stay animated under reduced motion (`opencode#67976`).
-    if calls.iter().any(|c| busy(c.status, cx.live)) {
-        return build();
-    }
     let mut h = std::hash::DefaultHasher::new();
+    let shimmer_knobs = cx.live.then(|| crate::knobs::working_shimmer_knobs(s.knobs()));
     (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none(), s.reduced_motion(), s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
+    shimmer_knobs.hash(&mut h);
     let flatten = s.flatten_code_mode();
     let flat = s.full_codemode(cx.session) && !flatten;
     (s.full_codemode(cx.session), flatten, after_changes, tag).hash(&mut h);
@@ -537,8 +535,30 @@ pub fn disclosure<S: TimelineHost>(s: &S, line: El, d: Display, content: impl Fn
 }
 
 /// The call's text result: what it streams while running, else what it returned.
-pub fn output<'a>(c: &Call<'a>) -> &'a str {
-    c.payload.output(c.status).unwrap_or("")
+pub fn output<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
+    c.payload.output(c.status).unwrap_or(std::borrow::Cow::Borrowed(""))
+}
+
+/// Bounded UTF-8 prefix of [`output`] (at most `max_bytes` bytes), streaming only the leading
+/// bytes when compressed instead of inflating multi-MB payloads.
+pub fn output_prefix<'a>(c: &Call<'a>, max_bytes: usize) -> std::borrow::Cow<'a, str> {
+    c.payload.output_prefix(c.status, max_bytes).unwrap_or(std::borrow::Cow::Borrowed(""))
+}
+
+/// Uncompressed byte length of [`output`] in O(1) without decompressing.
+#[inline]
+pub fn output_len(c: &Call<'_>) -> usize {
+    c.payload.output_len(c.status)
+}
+
+/// Whether a `websearch` call's `<= 8192 B` output contains any URL, using the precomputed
+/// summary bit for settled payloads so collapsed/offscreen rows decompress 0 bytes.
+pub(super) fn websearch_has_urls(c: &Call) -> bool {
+    if *c.status == ToolStatus::Running {
+        !plain::urls(&output(c)).is_empty()
+    } else {
+        c.summary().output_has_urls()
+    }
 }
 
 /// The last part of a path.
