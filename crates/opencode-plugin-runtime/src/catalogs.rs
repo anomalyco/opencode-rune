@@ -21,12 +21,14 @@ impl Default for Catalogs {
     }
 }
 
+type Catalog = Arc<BTreeMap<String, String>>;
+
 /// A folder plugin's files (shared zero-copy with `Origin::Dir`), and the languages parsed so
-/// far (shared with the hot-reload thread, which prepares them).
+/// far (including `None` for missing languages so repeated lookups never rescan `files`).
 #[derive(Default)]
 pub struct Folder {
     files: Arc<[(String, String)]>,
-    parsed: Mutex<BTreeMap<String, Arc<BTreeMap<String, String>>>>,
+    parsed: Mutex<BTreeMap<String, Option<Catalog>>>,
 }
 
 impl Catalogs {
@@ -57,10 +59,10 @@ impl Catalogs {
 
 impl Folder {
     /// Language `lang`'s strings, parsed on first use; None when the plugin has no file for it.
-    fn language(&self, lang: &str) -> Option<Arc<BTreeMap<String, String>>> {
+    fn language(&self, lang: &str) -> Option<Catalog> {
         let cached = self.parsed.lock().unwrap_or_else(|e| e.into_inner()).get(lang).cloned();
         if let Some(found) = cached {
-            return Some(found);
+            return found;
         }
         // `fill/<lang>`: machine translations of what the plugin's own file lacks, under it.
         let mut own_text = None;
@@ -77,15 +79,20 @@ impl Folder {
         }
         let own = own_text.and_then(parse_string_map);
         let fill = fill_text.and_then(parse_string_map);
-        if own.is_none() && fill.is_none() {
-            return None;
-        }
-        let mut strings = fill.unwrap_or_default();
-        strings.extend(own.unwrap_or_default());
-        let map = Arc::new(strings);
-        let prev = self.parsed.lock().unwrap_or_else(|e| e.into_inner()).insert(lang.to_owned(), map.clone());
+        let entry = if own.is_none() && fill.is_none() {
+            None
+        } else {
+            let mut strings = fill.unwrap_or_default();
+            strings.extend(own.unwrap_or_default());
+            Some(Arc::new(strings))
+        };
+        let prev = self
+            .parsed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(lang.to_owned(), entry.clone());
         drop(prev);
-        Some(map)
+        entry
     }
 }
 

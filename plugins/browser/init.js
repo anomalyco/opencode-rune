@@ -319,9 +319,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const Images = ctx.GetService("Images");
     const Workspace = ctx.GetService("Workspace");
 
-    // The window's address field and find field.
+    // The window's address field, find field, extension store link field, and import site search
+    // field — allocated in fixed setup order so `(plugin, index)` editor handles stay stable across
+    // hot reloads regardless of which dialog opens first.
     const editor = ctx.CreateEditor("");
     const findEditor = ctx.CreateEditor("");
+    const extLinkEditor = ctx.CreateEditor("");
+    const siteSearch = ctx.CreateEditor("");
     const stored = Store.Value("history", { visits: [] });
     const prefsStore = Store.Value("preferences", { links: true, agentPages: true, advanced: false, welcomed: false });
     const sitePermsStore = Store.Value("rune.sitePermissions", []);
@@ -1967,12 +1971,12 @@ module.exports = plugin.defineWindow((ctx) => {
     let _extDialogs = null;
     function getExtDialogs() {
         return _extDialogs || (_extDialogs = require("./dialogs_ext.js").create({
-            ctx,
             I18n,
             Browser,
             Popover,
             Dialog,
             Toast,
+            extLinkEditor,
             extensionsStore,
             storedExtensions,
             getExtensions,
@@ -1985,7 +1989,6 @@ module.exports = plugin.defineWindow((ctx) => {
     let _importDialogs = null;
     function getImportDialogs() {
         return _importDialogs || (_importDialogs = require("./dialogs_import.js").create({
-            ctx,
             I18n,
             Browser,
             Layout,
@@ -1993,6 +1996,7 @@ module.exports = plugin.defineWindow((ctx) => {
             Dialog,
             Menu,
             Images,
+            siteSearch,
             profileContract,
             preferences,
             updatePreferences,

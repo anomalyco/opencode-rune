@@ -5,7 +5,7 @@ pub(crate) use opencode_plugin_runtime::boot::{Boot, BootEffect, BootEvent, Doze
 use opencode_plugin_spec::Manifest;
 use rune::{Tx, Waker};
 
-use super::{app_half, dormant, first_screen, hot, plugin, sources};
+use super::{app_half, dormant, event_wakes, first_screen, hot, plugin, sources};
 use crate::App;
 use crate::plugin_host::{
     Half, Hot, Life, LifeEvent, Plugin, Tier, Trust, contrib, drive, process, servers, services, stores, tasks,
@@ -199,43 +199,33 @@ fn start_later(app: &mut App) {
         }
         if app.settings_open() {
             dormant::wake_settings(app);
-        }
-        if let Some(sid) = app.active_session_id().map(str::to_owned) {
-            // Wake only plugins owning tabs in currently visible side/split or bottom panes (plus
-            // matching file viewers for visible `file://` tabs); closed panes stay dormant until
-            // opened (`wake_for_pane` / `wake_shown_pane_plugins`).
+        } else if let Some(sid) = app.active_session_id().map(str::to_owned) {
+            // Wake only plugins owning tabs currently visible on screen (the active narrow-view tab
+            // on narrow windows, or visible side/split/bottom pane tabs on desktop) plus matching
+            // file viewers for visible `file://` tabs; hidden panes stay dormant until opened
+            // (`wake_for_pane` / `wake_shown_pane_plugins`).
             let mut tab_plugins: Vec<String> = Vec::new();
             let mut file_instances: Vec<String> = Vec::new();
-            for (owner, inst) in first_screen::shown_panel_tabs(app, &sid) {
+            let mut push_tab = |owner: &str, inst: &str| {
                 if !tab_plugins.iter().any(|p| p == owner) {
                     tab_plugins.push(owner.to_owned());
                 }
                 if owner == "file" {
                     file_instances.push(inst.to_owned());
                 }
+            };
+            if app.narrow() {
+                if let Some((owner, inst)) = crate::panels::tabs::split_panel_key(app.narrow_view()) {
+                    push_tab(owner, inst);
+                }
+            } else {
+                for (owner, inst) in first_screen::shown_panel_tabs(app, &sid) {
+                    push_tab(owner, inst);
+                }
             }
             if !file_instances.is_empty() {
                 let refs: Vec<&str> = file_instances.iter().map(String::as_str).collect();
-                let host = rune::Tracked::untracked(&app.plugins);
-                for (id, a) in &host.dormant.asleep {
-                    if first_screen::needs_file_viewer(&a.record, &refs) && !tab_plugins.contains(id) {
-                        tab_plugins.push(id.clone());
-                    }
-                }
-                if refs.iter().any(|inst| inst.starts_with("//") && inst.len() > 2) {
-                    for f in host.boot.later() {
-                        let id = &f.manifest.id;
-                        if !sources::contributions(id).contains(&"FileViewer") || tab_plugins.contains(id) {
-                            continue;
-                        }
-                        let matches = sources::files_hash(id, &f.origin, f.tier)
-                            .and_then(|h| host.dormant.kept(id, &h))
-                            .is_none_or(|rec| first_screen::needs_file_viewer(rec, &refs));
-                        if matches {
-                            tab_plugins.push(id.clone());
-                        }
-                    }
-                }
+                event_wakes::collect_file_viewers(app, &refs, &mut tab_plugins);
             }
             for id in tab_plugins {
                 adopt_later_id(app, &id);

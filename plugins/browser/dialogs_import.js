@@ -1,6 +1,6 @@
 // Lazily loaded controller for Settings > Browser, Clear browsing data confirmation, Cookie/History/
 // Sign-in import dialogs, the site chooser, and the pane's sign-in offer. Keeping this cold UI
-// logic out of `init.js` avoids parsing it and allocating `siteSearch` until needed.
+// logic out of `init.js` avoids parsing it until needed.
 
 let _settings = null;
 function getSettings() {
@@ -59,7 +59,6 @@ function matchSites(sites, query) {
 
 function create(deps) {
     const {
-        ctx,
         I18n,
         Browser,
         Layout,
@@ -67,6 +66,7 @@ function create(deps) {
         Dialog,
         Menu,
         Images,
+        siteSearch,
         profileContract,
         preferences,
         updatePreferences,
@@ -111,7 +111,6 @@ function create(deps) {
     let siteFailures = {};
     let siteLoading = {};
     let siteChoice = { scope: "all", profile: "", chosen: {}, query: "", version: 0 };
-    const siteSearch = ctx.CreateEditor("");
     const importResults = {};
     const importIcons = {};
 

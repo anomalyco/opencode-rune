@@ -1,15 +1,15 @@
 // Lazily loaded controller for Settings > Browser's Extensions section, the Add Extension dialog,
 // and its Chromium browser-profile selector popover. Keeping these cold handlers out of `init.js`
-// avoids parsing them and allocating `extLinkEditor` until the user opens Extensions UI.
+// avoids parsing them until the user opens Extensions UI.
 
 function create(deps) {
     const {
-        ctx,
         I18n,
         Browser,
         Popover,
         Dialog,
         Toast,
+        extLinkEditor,
         extensionsStore,
         storedExtensions,
         getExtensions,
@@ -17,8 +17,6 @@ function create(deps) {
         refreshSettings,
         refreshExtDialog,
     } = deps;
-
-    const extLinkEditor = ctx.CreateEditor("");
     let extDialogState = {
         busy: null,
         installingId: null,
