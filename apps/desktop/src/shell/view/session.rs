@@ -18,11 +18,13 @@ pub(crate) fn markdown_tinted(p: &Pal, src: &str, fade: f32, streaming: bool, co
 fn running_shells_stamp(s: &App) -> (bool, u64) {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let on = s.settings.timeline_tiles();
-    if !on {
-        return (false, 0);
-    }
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
-    let mut sum = 0u64;
+    // The capsule's settled counts move when a held drop expires, with no shell event behind it,
+    // so the page region holding the pill (and the timeline's pill lane) must rebuild then too.
+    let mut sum = shells.capsule_stamp();
+    if !on {
+        return (false, sum);
+    }
     for sh in shells.running() {
         let mut h = DefaultHasher::new();
         sh.id.hash(&mut h);

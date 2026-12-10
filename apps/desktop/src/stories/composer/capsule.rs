@@ -115,6 +115,56 @@ pub fn run_thirty(s: &mut App) {
     }
 }
 
+/// The capsule jitter Kit hit: a running turn shells out every 400 ms or so, each exit
+/// briefly leaving the script alone and some starts overlapping for a second shell. Without a
+/// hold the pill shrank, unmounted and dropped the timeline at every event; B runs the burst
+/// again.
+const BURST_KEYS: &[Trigger] = &[replay(burst_open), Trigger { key: 'b', label: "Run the burst again", run: burst }];
+
+fn burst_open(s: &mut App, tx: &mut Play<App>) {
+    crate::stories::scenes::open_scene(s);
+    s.finish_stream();
+    burst(s, tx);
+}
+
+fn burst(s: &mut App, tx: &mut Play<App>) {
+    let parent = sid(s);
+    // The turn runs throughout, so a gap between shells is work that may return at once.
+    s.running.insert(parent.clone());
+    // One Code Mode script runs throughout, so each gap reads "1 script" between "1 script ·
+    // 1 shell" and "1 script · 2 shells".
+    let job = "cm_story_burst";
+    let info = serde_json::json!({
+        "id": job,
+        "kind": "codemode",
+        "status": "running",
+        "sessionID": &parent,
+        "time": { "started": *s.now_ms - 4_000 },
+    });
+    crate::subagents::jobs::event(s, "experimental.job.updated", &serde_json::json!({ "info": info }));
+    name_script(s, &parent, job, "await audit(workspace)");
+    let mut at = 0.12;
+    for k in 0..8 {
+        let start = parent.clone();
+        let id = format!("sh_story_burst_{k}");
+        let created = serde_json::json!({
+            "info": { "id": &id, "status": "running", "command": "curl -sS https://api.example.com/items",
+                "metadata": { "sessionID": start }, "time": { "started": 1 } },
+        });
+        tx.after(at, move |s, tx| {
+            tx.animated();
+            crate::subagents::shells::event(s, "shell.created", &created);
+        });
+        let ended = serde_json::json!({ "id": &id });
+        tx.after(at + 0.5, move |s, tx| {
+            tx.animated();
+            crate::subagents::shells::event(s, "shell.exited", &ended);
+        });
+        at += 0.4;
+    }
+}
+
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
     crate::stories::Story::session("Composer/Subagents capsule, 30 running", KEYS),
+    crate::stories::Story::session("Composer/Activity capsule, rapid shells", BURST_KEYS),
 ]);

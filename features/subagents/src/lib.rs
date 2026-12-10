@@ -275,6 +275,30 @@ pub fn has_capsule(host: &dyn SubagentsHost, id: &str) -> bool {
     subs + scr + sh > 0
 }
 
+/// The counts the capsule shows: the session's live counts, kept steady across the rapid
+/// back-to-back shells of a running turn (see `shells::capsule`), or the live ones at once
+/// while its list is open, which always tells the truth.
+pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
+    let live = live_counts(host, id);
+    if host.shells().activity.is_open() {
+        return live;
+    }
+    host.shells().capsule_counts(id).unwrap_or(live)
+}
+
+/// The session's counts as the shells, scripts and subagents stand right now.
+pub(crate) fn live_counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
+    let subs = running_subagents(host, id);
+    let scr = jobs::scripts(host, id);
+    let sh = shells::running_for(host, id);
+    let (extra_scr, extra_sh) = match &host.shells().activity.panel {
+        activity::Panel::Script { script, .. } if script.session == id && !scr.iter().any(|s| s.id == script.id) => (1, 0),
+        activity::Panel::Shell { shell, .. } if shell.session == id && !sh.iter().any(|r| r.id == shell.id) => (0, 1),
+        _ => (0, 0),
+    };
+    (subs.len(), scr.len() + extra_scr, sh.len() + extra_sh)
+}
+
 /// "2 subagents · 1 script · 1 shell" over the composer while anything below the session or one
 /// of its background scripts or shells runs; it opens a list. Desktop's capsule
 /// (`activity-chips.tsx`): a 28pt hairline capsule filled like the composer (layer 1 in dark,
@@ -288,19 +312,9 @@ pub fn capsule<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Optio
     Some(build_capsule_shell(host, p, id, subs, scr, sh).on_press(|s: &mut H, tx: &mut Tx| toggle_activity(s, tx)))
 }
 
-/// The capsule's counts: running subagents, background scripts, and background shells with the
-/// one its list shows.
-pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
-    let subs = running_subagents(host, id);
-    let scr = jobs::scripts(host, id);
-    let sh = shells::running_for(host, id);
-    let (extra_scr, extra_sh) = match &host.shells().activity.panel {
-        activity::Panel::Script { script, .. } if script.session == id && !scr.iter().any(|s| s.id == script.id) => (1, 0),
-        activity::Panel::Shell { shell, .. } if shell.session == id && !sh.iter().any(|r| r.id == shell.id) => (0, 1),
-        _ => (0, 0),
-    };
-    (subs.len(), scr.len() + extra_scr, sh.len() + extra_sh)
-}
+/// How fast an outgoing activity group (and the separator before it) fades, ahead of the
+/// pill's `SLIDE` width shrink so its clipped right edge never cuts through the words.
+const CAPSULE_EXIT: rune::Spring = rune::Spring::new(0.1, 0.0);
 
 struct CapsuleStyle<'a> {
     p: &'a Pal,
@@ -347,7 +361,7 @@ fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, traili
             } else {
                 sep_el.transition(
                     Transition::opacity()
-                        .springs(SpringPair::new(SLIDE, SLIDE))
+                        .springs(SpringPair::new(SLIDE, CAPSULE_EXIT))
                         .hold_layout(),
                 )
             };
@@ -366,9 +380,13 @@ fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, traili
                 ..Effect::IDENTITY
             };
             let effect = if is_trailing { fade } else { wipe };
+            // A trailing group fades out on `CAPSULE_EXIT`, well before the pill's width glide
+            // (`SLIDE`) brings its clipped right edge in: at the same speed the clip sliced
+            // "1 script · 1 she" mid-frame while the words were still leaving.
+            let exit = if is_trailing { CAPSULE_EXIT } else { SLIDE };
             grp = grp.transition(
                 Transition { insertion: effect, removal: effect, ..Transition::identity() }
-                    .springs(SpringPair::new(SLIDE, SLIDE))
+                    .springs(SpringPair::new(SLIDE, exit))
                     .hold_layout(),
             );
         }
