@@ -38,6 +38,8 @@ fn toolbar_button(host: &dyn DictationHost, p: &Pal) -> Option<(El, bool)> {
     let still = Spring::NONE;
     let mut b = el()
         .key("mic")
+        // The mic, stop and spinner swap in one frame; only the outer slot rides the toolbar spring.
+        .instant_changes()
         .role("button")
         .size(28.0, 28.0)
         .radius(6.0)
@@ -95,6 +97,9 @@ fn status_view(host: &dyn DictationHost, p: &Pal) -> Option<StatusView> {
     let line = row()
         .key("dictation-status")
         .transition(Transition::none())
+        // Phase swaps cut over: no exit ghosts, and None -> Some mounts whole under Reduce Motion.
+        .child_exit(Transition::none())
+        .instant_entrances()
         .px(16.0)
         .pb(12.0)
         .gap(8.0)

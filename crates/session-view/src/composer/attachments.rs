@@ -460,6 +460,8 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     Some(
         el().key("attachments")
             .transition(Transition::none())
+            // The first chip mounts whole on frame 0, with no 180 ms fade under Reduce Motion.
+            .instant_entrances()
             .w_full()
             // The fades keep to the composer's rounded top corners.
             .clip_corners([10.0, 10.0, 0.0, 0.0])
