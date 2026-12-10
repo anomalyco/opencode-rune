@@ -16,6 +16,8 @@
 mod card;
 mod floating;
 #[cfg(not(target_arch = "wasm32"))]
+mod host;
+#[cfg(not(target_arch = "wasm32"))]
 mod machine;
 mod scroll;
 
@@ -51,7 +53,7 @@ pub const TAB_PREVIEW_SURFACE: Knob = Knob::choice(
 pub const TAB_PREVIEW_KNOBS: Group = Group::new("Tab preview", "window", &[TAB_PREVIEW_SURFACE]);
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(self) fn wants_native_popup(s: &App) -> bool {
+fn wants_native_popup(s: &App) -> bool {
     !crate::headless()
         && s.fixture_run.stage.is_none()
         && rune::Tracked::untracked(&s.diag.knobs).get(&TAB_PREVIEW_SURFACE) < 0.5
@@ -62,7 +64,7 @@ const OPEN_DELAY: f64 = 0.75;
 /// After a card closes, the next tab's opens at once within this (`TAB_PREVIEW_SKIP_WINDOW_MS`).
 const SKIP_WINDOW: f64 = 0.5;
 /// Settle delay after the last tab-strip scroll tick before opening a warm preview card.
-pub(self) const SCROLL_SETTLE_SECS: f64 = 0.14;
+const SCROLL_SETTLE_SECS: f64 = 0.14;
 const PREVIEW_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x7461_6270_7265_7673);
 
 /// `TabPreviewState`: `cold` waits the full open delay; `open` and `warm` (just closed) open the
@@ -455,7 +457,7 @@ impl App {
             .then_some((tab.as_str(), anchor.as_str()))
     }
 
-    pub(self) fn resolved_previewed(&self) -> Option<(&str, String, bool)> {
+    fn resolved_previewed(&self) -> Option<(&str, String, bool)> {
         let (id, raw_anchor) = self.previewed()?;
         let vertical = self.tab_layout().has_sidebar();
         Some((id, resolved_anchor_key(id, raw_anchor, vertical), vertical))
