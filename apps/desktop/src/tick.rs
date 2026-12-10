@@ -216,6 +216,14 @@ fn select_poll_cadence(s: &mut App, now: f64, tx: &mut Tx) -> (PollCadenceDecisi
     (decision, stamp, slash_stamp)
 }
 
+/// Records the untracked slash-command input stamp immediately after `composer_input.commands`
+/// executes so later systems in the same tick (e.g. `plugin_host.poll` opening a draft) cannot
+/// falsely stamp their mutated directory as already processed.
+pub(crate) fn record_slash_poll_stamp(s: &mut App) {
+    let (stamp, pending) = capture_slash_stamp(s);
+    ensure_tick_frame(s).slash_stamp.set((!pending).then_some(stamp));
+}
+
 fn finish_poll_cadence(
     s: &mut App, now: f64, mode: PollMode, skipped_mask: u16,
     pre_stamp: QuietStamp, pre_slash: SlashPollStamp, tx: &mut Tx,
@@ -223,13 +231,22 @@ fn finish_poll_cadence(
     let post_stamp = capture_quiet_stamp(s, tx);
     let mut post_active_mask = capture_idle_activity(s).active_gate_mask();
     let (post_slash, post_slash_pending) = capture_slash_stamp(s);
-    let tf = ensure_tick_frame(s);
-    if (skipped_mask & SKIP_SLASH_IDLE) == 0 {
-        tf.slash_stamp.set((!post_slash_pending).then_some(post_slash));
-    } else if post_slash_pending || post_slash != pre_slash {
-        post_active_mask |= SKIP_SLASH_IDLE;
+    let mut recheck_now = false;
+    if (skipped_mask & SKIP_SLASH_IDLE) != 0 {
+        if post_slash_pending || post_slash != pre_slash {
+            post_active_mask |= SKIP_SLASH_IDLE;
+        }
+    } else if !post_slash_pending && ensure_tick_frame(s).slash_stamp.get() != Some(post_slash) {
+        // A later system mutated slash inputs after `composer_input.commands` ran: invalidate the
+        // cached stamp and wake once so the next tick runs on the updated workspace/popover state.
+        ensure_tick_frame(s).slash_stamp.set(None);
+        recheck_now = can_throttle(s);
     }
-    step_cadence(s, PollCadenceEvent::Finished { now, mode, skipped_mask, pre_stamp, post_stamp, post_active_mask }, tx);
+    step_cadence(
+        s,
+        PollCadenceEvent::Finished { now, mode, skipped_mask, pre_stamp, post_stamp, post_active_mask, recheck_now },
+        tx,
+    );
 }
 
 fn take_skip_plan(s: &mut App, scheduler: &LifecycleScheduler<App>) -> SkipPlan {
@@ -357,7 +374,9 @@ impl<'a> SpanBatch<'a> {
     #[inline]
     fn flush_top(&mut self) {
         if let TopSystem::Pending { name, dur } = self.top {
-            self.spans.record_system_sample(name, dur);
+            if self.spans.is_enabled() {
+                self.spans.record_system_sample(name, dur);
+            }
             self.top = TopSystem::Flushed { dur };
         }
     }
@@ -429,27 +448,11 @@ impl<'a> SpanBatch<'a> {
         crate::shell::perf::spans::run_scheduled(self.spans, stage, name, run)
     }
 
-    fn run_tail<R>(&mut self, tail_span: HostSpanId, name: &'static str, run: impl FnOnce() -> R) -> R {
-        let start = self.ensure_open(tail_span);
-        let out = run();
-        if let SpanPhase::Open { token, .. } = std::mem::replace(&mut self.phase, SpanPhase::Inactive)
-            && self.spans.is_enabled()
-        {
-            let end = rune::time::now();
-            self.spans.exit_span_at(token, end);
-            if let Some(start) = start {
-                self.top.record(name, end.saturating_duration_since(start));
-            }
-        }
-        self.flush_top();
-        out
-    }
-
     fn finish(&mut self) {
-        if let SpanPhase::Open { token, .. } = std::mem::replace(&mut self.phase, SpanPhase::Inactive)
+        if let SpanPhase::Open { token, cursor, .. } = std::mem::replace(&mut self.phase, SpanPhase::Inactive)
             && self.spans.is_enabled()
         {
-            self.spans.exit_span_at(token, rune::time::now());
+            self.spans.exit_span_at(token, cursor.last_active());
         }
         self.flush_top();
     }
@@ -462,6 +465,22 @@ fn run_poll_tail(s: &mut App, tx: &mut Tx, app_changed: bool) -> bool {
     let pc = crate::shell::perf::poll(s, app_changed, tx);
     s.finish_tail_change(tx);
     crate::panels::state::flight::end_poll(s, tx);
+    pc
+}
+
+fn run_poll_tail_profiled(batch: &mut SpanBatch<'_>, s: &mut App, tx: &mut Tx, app_changed: bool) -> bool {
+    let tail_span = crate::shell::perf::spans::POLL_PERSIST_TAIL;
+    batch.run_regular(tail_span, "memory_reclaim.poll", || {
+        crate::shell::memory_reclaim::poll(s, tx, app_changed);
+    });
+    let pc = batch.run_regular(tail_span, "perf.poll", || {
+        crate::shell::perf::poll(s, app_changed, tx)
+    });
+    batch.run_regular(tail_span, "poll.tail", || {
+        s.finish_tail_change(tx);
+        crate::panels::state::flight::end_poll(s, tx);
+    });
+    batch.finish();
     pc
 }
 
@@ -648,9 +667,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 None => run(s, now, tx),
             }
         });
-        let perf_changed = batch.run_tail(crate::shell::perf::spans::POLL_PERSIST_TAIL, "perf.poll", || {
-            run_poll_tail(s, tx, app_changed)
-        });
+        let perf_changed = run_poll_tail_profiled(&mut batch, s, tx, app_changed);
         if spans.is_enabled() { ensure_tick_frame(s).span_plan.set(Some(span_plan)); }
         (app_changed, perf_changed)
     } else {

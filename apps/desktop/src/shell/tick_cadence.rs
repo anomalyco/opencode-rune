@@ -334,6 +334,7 @@ pub(crate) enum PollCadenceEvent {
         pre_stamp: QuietStamp,
         post_stamp: QuietStamp,
         post_active_mask: u16,
+        recheck_now: bool,
     },
 }
 
@@ -349,8 +350,8 @@ pub(crate) fn step_poll_cadence(
     event: PollCadenceEvent,
 ) -> PollCadenceDecision {
     match event {
-        PollCadenceEvent::Finished { now, mode, skipped_mask, pre_stamp, post_stamp, post_active_mask } => {
-            let reopened = (skipped_mask & post_active_mask) != 0;
+        PollCadenceEvent::Finished { now, mode, skipped_mask, pre_stamp, post_stamp, post_active_mask, recheck_now } => {
+            let reopened = recheck_now || (skipped_mask & post_active_mask) != 0;
             let want = if reopened
                 || (matches!(mode, PollMode::Quiet | PollMode::SameFrame) && post_stamp != pre_stamp)
             {

@@ -170,8 +170,14 @@ impl PopoverState {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 struct SlotKey(ServerKey, String);
+
+impl Hash for SlotKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
 
 trait SlotKeyRef {
     fn parts(&self) -> (&ServerKey, &str);
@@ -209,6 +215,28 @@ impl Hash for dyn SlotKeyRef + '_ {
     }
 }
 
+/// Explicit state machine tracking whether `Slash::fetch` may still be running or holding an
+/// untaken answer so idle ticks skip `Latest::take()` without losing completions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FetchGate {
+    #[default]
+    Idle,
+    InFlight,
+}
+
+enum FetchGateEvent {
+    Armed,
+    Settled,
+    Reset,
+}
+
+fn step_fetch_gate(state: &mut FetchGate, event: FetchGateEvent) {
+    *state = match event {
+        FetchGateEvent::Armed => FetchGate::InFlight,
+        FetchGateEvent::Settled | FetchGateEvent::Reset => FetchGate::Idle,
+    };
+}
+
 #[derive(Default)]
 pub struct Slash {
     /// Offline/fixture commands used when no live server is connected.
@@ -219,20 +247,25 @@ pub struct Slash {
     seq: Seq,
     popover: PopoverState,
     fetch: Latest<(ServerKey, String, Attempt, Option<Vec<Command>>)>,
-    /// True while a `fetch` request may still be in flight or holding an untaken answer.
-    fetch_armed: Cell<bool>,
+    fetch_gate: Cell<FetchGate>,
     projection: RefCell<Option<(Vec<Item>, opencode_search::SearchArena)>>,
 }
 
 impl Slash {
+    fn step_gate(&self, event: FetchGateEvent) {
+        let mut gate = self.fetch_gate.get();
+        step_fetch_gate(&mut gate, event);
+        self.fetch_gate.set(gate);
+    }
+
     pub fn set_waker(&mut self, waker: Waker) {
         self.fetch = Latest::new(waker);
-        self.fetch_armed.set(false);
+        self.step_gate(FetchGateEvent::Reset);
     }
 
     /// True while a `/api/command` fetch is in flight or waiting to be taken.
     pub fn has_pending_fetch(&self) -> bool {
-        self.fetch_armed.get()
+        self.fetch_gate.get() == FetchGate::InFlight
     }
 
     /// Loads offline/fixture commands (used when no live server is connected).
@@ -480,14 +513,21 @@ pub fn run_slash(host: &mut dyn SlashHost, text: &str, tx: &mut Tx) -> bool {
 pub fn poll_commands(host: &mut dyn SlashHost, tx: &mut Tx) -> bool {
     let mut changed = false;
     let open = host.slash_suggest().state.commands().is_some();
-    let landed = if host.slash().fetch_armed.get() {
-        let got = host.slash().fetch.take();
-        if got.is_some() || !host.slash().fetch.is_pending() {
-            host.slash().fetch_armed.set(false);
+    let landed = match host.slash().fetch_gate.get() {
+        FetchGate::Idle => None,
+        FetchGate::InFlight => {
+            let slash = host.slash();
+            let mut got = slash.fetch.take();
+            if got.is_some() {
+                slash.step_gate(FetchGateEvent::Settled);
+            } else if !slash.fetch.is_pending() {
+                // Re-check `take()` after observing `!is_pending()` so a worker completing between
+                // the first `take()` and `is_pending()` is never dropped in `SlotState::Loading`.
+                got = slash.fetch.take();
+                slash.step_gate(FetchGateEvent::Settled);
+            }
+            got
         }
-        got
-    } else {
-        None
     };
     let mut active_key: Option<(ServerKey, String)> = None;
     if let Some((srv, directory, attempt, result)) = landed {
@@ -547,7 +587,7 @@ pub fn poll_commands(host: &mut dyn SlashHost, tx: &mut Tx) -> bool {
     let Some(attempt) = step_slot(&mut slash.seq, slot, SlotEvent::Ensure { retry_failed: just_opened }) else {
         return changed;
     };
-    slash.fetch_armed.set(true);
+    slash.step_gate(FetchGateEvent::Armed);
     slash.fetch.request(active_dir, move |directory| {
         let path = format!("/api/command{}", location_query((!directory.is_empty()).then_some(directory.as_str())));
         let result = server.get(&path).ok().map(|v| commands(&v));

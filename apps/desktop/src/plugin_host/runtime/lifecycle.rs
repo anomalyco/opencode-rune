@@ -424,33 +424,39 @@ pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>,
     }
 }
 
-thread_local! {
-    #[cfg(not(feature = "alloc-sites"))]
-    static IDLE_MENUBAR_STAMP: std::cell::Cell<Option<(u64, u64, u64, bool)>> = const { std::cell::Cell::new(None) };
-    static BADGE_SCOPE_STAMP: std::cell::Cell<Option<(u64, u64, u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BadgeScopeKey {
+    route: (u64, u64),
+    tabs: (u64, u64),
+    default_dir: (u64, u64),
+    source: (u64, u64),
+    sessions: (u64, u64),
+    checkout: (u64, u64),
 }
 
-#[cfg(not(feature = "alloc-sites"))]
-fn no_app_halves_running(app: &App) -> bool {
-    let plugins = rune::Tracked::untracked(&app.plugins);
-    if plugins.list.iter().any(|p| p.manifest.app.is_some() && app_half::runs(&p.manifest.id)) { return false; }
-    let mut any = false;
-    let _ = app_half::each(|_| { any = true; None::<()> });
-    !any
-}
+/// Per-window untracked badge-scope stamp (registered in `PluginHostFeature::register`).
+#[derive(Default)]
+pub(crate) struct BadgeScopeStamp(std::cell::Cell<Option<BadgeScopeKey>>);
+
+pub(crate) static BADGE_SCOPE_STAMP: opencode_kernel::Slot<BadgeScopeStamp> = opencode_kernel::Slot::new();
 
 #[cfg(not(feature = "alloc-sites"))]
 fn can_fast_exit_idle(app: &App, entry_epoch: u64, entry_store_gen: u64) -> bool {
     let plugins = rune::Tracked::untracked(&app.plugins);
+    // `precompile::evict_loaded` only evicts loaded (non-dormant) plugins, which requires running VMs.
+    // `shared.images.has_pending()` covers `decoding_count > 0`, including headless SVG `pending_decodes()`.
     if plugins.list.iter().any(|p| p.script().and_then(Script::vm_id).is_some())
         || entry_epoch != epoch() || plugins.last_store_gen.get() != entry_store_gen
-        || IDLE_MENUBAR_STAMP.get() != Some((entry_epoch, entry_store_gen, crate::updater::revision_untracked(app), crate::updater::shared_enabled()))
-        || !no_app_halves_running(app) || dormant::has_work(app)
+        || !app_half::is_idle_clean(app, entry_epoch, entry_store_gen)
+        || dormant::has_work(app)
         || !plugins.restarts.due.is_empty() || plugins.dormant.records.is_dirty()
         || matches!(plugins.project, project_request::State::Waiting { .. })
         || matches!(&plugins.overlay, Overlay::Popover { flyout, .. } if flyout.due().is_some())
         || plugins.watcher.is_some() || !plugins.events.borrow().is_empty()
         || !plugins.pending_requests.borrow().is_empty()
+        || plugins.shared.images.borrow().has_pending()
+        || plugins.shared.videos.borrow().has_pending()
+        || plugins.shared.audio.borrow().has_pending()
         || crate::plugin_host::aux_windows::has_open(app)
         || (plugins.boot.is_started() && plugins.synced.get() != crate::plugin_host::contrib::epoch())
     {
@@ -478,14 +484,20 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     let entry_epoch = epoch();
     let entry_store_gen = services::store::generation();
     if fresh {
+        if let Some(slot) = app.kernel.slots.try_untracked(&BADGE_SCOPE_STAMP) { slot.0.set(None); }
         dormant::prune_mismatched_badges(app);
     } else if !rune::Tracked::untracked(&app.plugins).dormant.active.badge_scopes.borrow().is_empty() {
-        let scope = (
-            rune::Tracked::id(&app.route), rune::Tracked::version(&app.route),
-            rune::Tracked::version(&app.default_dir), rune::Tracked::version(&app.source),
-            rune::Tracked::version(&app.sessions),
-        );
-        if BADGE_SCOPE_STAMP.replace(Some(scope)) != Some(scope) { dormant::prune_mismatched_badges(app); }
+        let scope = BadgeScopeKey {
+            route: (rune::Tracked::id(&app.route), rune::Tracked::version(&app.route)),
+            tabs: (rune::Tracked::id(&app.tabs), rune::Tracked::version(&app.tabs)),
+            default_dir: (rune::Tracked::id(&app.default_dir), rune::Tracked::version(&app.default_dir)),
+            source: (rune::Tracked::id(&app.source), rune::Tracked::version(&app.source)),
+            sessions: (rune::Tracked::id(&app.sessions), rune::Tracked::version(&app.sessions)),
+            checkout: (rune::Tracked::id(app.checkout.tracked()), app.checkout.version()),
+        };
+        let changed = app.kernel.slots.try_untracked(&BADGE_SCOPE_STAMP)
+            .is_none_or(|slot| slot.0.replace(Some(scope)) != Some(scope));
+        if changed { dormant::prune_mismatched_badges(app); }
     }
     servers::poll_actions(app, tx);
     let now = *app.clock;
@@ -514,10 +526,6 @@ pub fn poll(app: &mut App, fresh: bool, transcript_fresh: bool, tx: &mut Tx) -> 
     changed |= dormant_woke | poll_restarts(app, tx);
     if app.plugins.boot.later().is_empty() { dormant::save(app); }
     changed |= spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_VM, Some("plugin:app_half"), || app_half::poll(app, now, tx));
-    #[cfg(not(feature = "alloc-sites"))]
-    IDLE_MENUBAR_STAMP.set(no_app_halves_running(app).then(|| {
-        (epoch(), services::store::generation(), crate::updater::revision_untracked(app), crate::updater::shared_enabled())
-    }));
     #[cfg(feature = "alloc-sites")]
     super::memory::publish_vms(app);
     project_request::poll(app, tx);
