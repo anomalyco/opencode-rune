@@ -459,7 +459,7 @@ mod enabled {
             ]).knobs(&[Group::new("Images", "stage", &[IMAGE_FLIGHT, ROW_GROWTH])]),
             Story::session("Timeline/Turn actions", &[replay(|s, tx| { finish_running(s); tx.after(1.0, finish); }), Trigger::key('w', "Start working", start), Trigger::key('f', "Finish", finish)])
                 .knobs(&[Group::new("Turn actions", "stage", &[ACTIONS_TAIL])]),
-            Story::session("Timeline/Copy tick", &[replay(copy_last)]).knobs(&[crate::copied::GROUP]),
+            Story::session("Timeline/Copy tick", &[replay(copy_last)]),
         ]);
 
         const SEND_TEXT: &str = "Can you also check the reconnect jitter?";

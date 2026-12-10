@@ -9,7 +9,6 @@ use opencode_i18n::t;
 use opencode_kit::path::{self, SEPARATORS};
 use opencode_ui::palette::Pal;
 use rune::{El, col, icon, row, text};
-use rune_knobs::{Group, Knob};
 use rune_theme_opencode::icons as ic;
 use session_view::dock::compact::{self, Look, Press, SMALL, STRONG};
 
@@ -17,25 +16,19 @@ use super::card::{Card, Failure, Source, State};
 use super::{CANCEL, CHOOSE, ROOT, Subject, WORKTREE};
 use crate::App;
 
-pub const LOCATION_DOCK: Knob = Knob::choice("Location dock", &["Today", "Amber edge", "One line"], 0)
-    .about("How a missing session folder asks")
-    .hints(&["Two-tone card over a footer tray", "Amber mark, two lines, compact buttons", "Glyph, ask and buttons on one row"]);
-
-pub const GROUP: Group = Group::new("Location dock", "composer", &[LOCATION_DOCK]).under("Question dock");
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
     Today,
+    #[allow(dead_code)]
     Edge,
+    #[allow(dead_code)]
     OneLine,
 }
 
-pub fn style(s: &App) -> Style {
-    match s.diag.knobs.get(&LOCATION_DOCK).round() as usize {
-        1 => Style::Edge,
-        2 => Style::OneLine,
-        _ => Style::Today,
-    }
+pub const LOCATION_DOCK: Style = Style::Today;
+
+pub const fn style(_: &App) -> Style {
+    LOCATION_DOCK
 }
 
 /// `~/code/…/last` (or `/tmp/…/last`, `C:\Users\…\last`) once deeper than three folders past the

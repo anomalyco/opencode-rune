@@ -20,5 +20,5 @@ const KEYS: &[Trigger] = &[
 const VARIANTS: &[(&str, usize)] = &[("Idle", 0), ("Moving", 1), ("Failed", 2)];
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story::session("Composer/Location unavailable", KEYS).knobs(&[crate::location_missing::faces::GROUP]).variants(VARIANTS),
+    Story::session("Composer/Location unavailable", KEYS).variants(VARIANTS),
 ]);

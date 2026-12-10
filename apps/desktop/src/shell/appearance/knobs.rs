@@ -16,8 +16,6 @@ use crate::settings::{Choice as _, Organize, Settings};
 pub(crate) mod agent;
 
 #[allow(unused_imports)]
-pub use session_view::dock::knobs::{ARRIVE, ARRIVE_SLIDE, FACE_IN, FACE_RISE, FADE_OUT, MORPH_BOUNCE, MORPH_CURVE, MORPH_DURATION, QUESTION_DOCK, QUESTION_MAX};
-#[allow(unused_imports)]
 pub use session_view::knobs::*;
 
 #[allow(unused_imports)]
@@ -240,37 +238,21 @@ pub fn time_scale(s: &App) -> f32 {
     s.diag.knobs.get(&SPEED) * if s.diag.knobs.get(&SLOW) > 0.5 { 0.25 } else { 1.0 }
 }
 
-/// Every knob group in canonical panel order. Each group stays defined in the module it tunes;
-/// listing them explicitly instead of using `rune_register` keeps the registry populated on
-/// `wasm32` too, where `linkme` falls back to an empty slice.
+const TABLES_GROUP: Group =
+    Group::new("Tables", "timeline", &[TABLE_SURFACE, TABLE_WIDTH]).under(EXPERIMENTAL_GROUP);
+const TILES_GROUP: Group =
+    Group::new("Tiles", "timeline", &[TILE_STYLE, TILE_RUNNING]).under(EXPERIMENTAL_GROUP);
+
+/// Every knob group in canonical panel order. Listing them explicitly instead of using
+/// `rune_register` keeps the registry populated on `wasm32` too, where `linkme` falls back to an
+/// empty slice.
 const GROUPS: &[Group] = &[
     Group::new("Global", "window", &[SPEED, SLOW]),
-    Group::new("Composer", "composer", &[CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING, COMPOSER_FADE]),
-    session_view::knobs::CHROME,
-    QUESTION_DOCK,
-    TIMELINE_GROUP,
     session_view::jump::GROUP,
-    TILES,
-    TABLES,
-    crate::disclosure::GROUP,
-    WORKING,
-    crate::terminal::TERMINAL_GROUP,
-    crate::title_change::TITLE,
-    crate::compaction::GROUP,
-    crate::copied::GROUP,
-    crate::popover::motion::GROUP,
-    crate::stream_pace::GROUP,
-    crate::todos::GROUP,
-    crate::plugin_host::ui::titlebar_pill::GROUP,
-    crate::location_missing::faces::GROUP,
-    crate::quote::place::GROUP,
+    TABLES_GROUP,
+    TILES_GROUP,
     session_view::media::knobs::GROUP,
-    session_view::experiments::GROUP,
-    crate::icons::GROUP,
-    crate::view::sidebar::PEEK_KNOBS,
-    crate::view::sidebar::tab_groups::look::SIDE_TABS,
     crate::view::tab_preview::TAB_PREVIEW_KNOBS,
-    crate::panels::PANELS_KNOB_GROUP,
 ];
 
 fn build_groups(legacy_sidebar: bool) -> Vec<Group> {
@@ -299,8 +281,6 @@ fn visible_groups(s: &App) -> &'static [Group] {
 
 fn persists_knob(group: &Group, knob: &Knob) -> bool {
     group.name != "Global"
-        && knob.name != crate::terminal::TERM_FONT.name
-        && knob.name != crate::panels::LAUNCHER_POSE_SCROLL.name
         && knob.name != crate::view::tab_preview::TAB_PREVIEW_SURFACE.name
         && find_mirror(knob.name).is_none()
 }
@@ -608,17 +588,13 @@ pub fn apply_table_look(s: &mut App, name: &str) {
             return;
         }
     };
-    set_cli_knob(s, &TABLES, &TABLE_SURFACE, idx);
+    set_cli_knob(s, &TABLES_GROUP, &TABLE_SURFACE, idx);
 }
 
-/// Applies a Question dock preset by name (`--preset` on the command line); "Desktop" is
-/// the defaults.
+/// Applies a preset by name (`--preset` on the command line) when an active group declares one.
 pub fn apply_preset(s: &mut App, name: &str) {
-    let Some(g) = groups().iter().find(|g| g.name == "Question dock") else { return };
     let name = if name.eq_ignore_ascii_case("desktop") { "Default" } else { name };
-    if s.diag.knobs.preset(g, name).is_none() {
-        return;
-    }
+    let Some(g) = groups().iter().find(|g| s.diag.knobs.preset(g, name).is_some()) else { return };
     s.diag.knobs.apply(g, name);
     for knob in g.knobs {
         note_cli_override(s, g, knob);
