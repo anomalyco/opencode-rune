@@ -69,7 +69,7 @@ pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
             tx.instant();
             // The ranges waiting on this file's text open as asked, or fold again without it.
             match content {
-                Some(text) => sr.diffs.attach_file_text(&path, &text),
+                Some(text) => { sr.diffs.attach_file_text(&path, &text); }
                 None => sr.diffs.text_failed(&path),
             }
             sr.stamp += 1;
