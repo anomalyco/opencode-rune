@@ -587,7 +587,12 @@ pub fn pill_views(app: &App, p: &Pal, session: &str) -> Vec<El> {
         // (`first_screen`), so the pill comes as soon as its plugin can answer.
         if !pl.running() {
             drop(c);
-            dormant::want_now(app, &pl.manifest.id);
+            if pl.tier != crate::plugin_host::Tier::Bundled
+                || pl.manifest.id != "goal"
+                || dormant::goal_needs_wake(app, session)
+            {
+                dormant::want_now(app, &pl.manifest.id);
+            }
             continue;
         }
         let Some(script) = pl.adopted_script() else { continue };

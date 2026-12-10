@@ -628,6 +628,7 @@ pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
     if dormant_hit {
         dormant::buffer_event(app, &srv, ty, data);
     }
+    dormant::on_server_event(app, &srv, ty, data);
     if !has_prefix_listener {
         return;
     }

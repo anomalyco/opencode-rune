@@ -35,6 +35,7 @@ use rune::Tx;
 
 pub(crate) use super::dormant_sweep::poll_active_sleep;
 pub use super::dormant_sweep::{note_in_use, sleep_unused};
+pub(crate) use super::event_wakes::{goal_needs_wake, invalidate_goal_server, on_server_event};
 use super::dormant_sweep::ActiveSleep;
 use super::plugin::Contribs;
 use crate::App;
@@ -202,6 +203,7 @@ pub fn note_started(app: &mut App, i: usize) {
         events: p.half.events.borrow().iter().map(|(_, prefix, _, _)| prefix.clone()).collect(),
         signals,
     };
+    if id == "goal" { super::event_wakes::note_goal_woke(app); }
     let now = *app.clock;
     let d = &mut app.plugins.dormant;
     d.active.note_started(&id, now);
@@ -398,7 +400,10 @@ pub fn wake_kind(app: &mut App, kind: &str, fns: &[&str]) -> bool {
         "menu_items" => super::boot::adopt_later_kinds(app, &["MenuItem"]),
         _ => false,
     };
-    let ids: Vec<String> = app.plugins.dormant.asleep.iter().filter(|(_, a)| a.record.window.get(kind).is_some_and(|es| es.iter().any(|e| e.fns.iter().any(|f| fns.contains(&f.as_str()))))).map(|(id, _)| id.clone()).collect();
+    let ids: Vec<String> = app.plugins.dormant.asleep.iter().filter(|(id, a)| {
+        let bundled = app.plugins.find(id).is_some_and(|i| app.plugins.list[i].tier == Tier::Bundled);
+        crate::plugin_host::bridge::command_flags::record_needs_wake(id, bundled, kind, &a.record, fns)
+    }).map(|(id, _)| id.clone()).collect();
     let mut woke = false;
     for id in ids {
         woke |= wake(app, &id, Why::Use);
@@ -567,7 +572,8 @@ fn for_session(app: &App, session: &str) -> Vec<String> {
             let slot = non_new_tab_slot && (id.as_str() != "debug" || super::first_screen::debug_bar_shown());
             let launcher = on_new_tab && launcher_needs(&a.record);
             let mobile_panel = mobile && a.record.window.get("panels").is_some_and(|es| es.iter().any(|e| e.spec.get("mobile").is_some_and(|v| !v.is_null())));
-            slot || has(a, "composer_pills") || with_tabs.contains(&id.as_str()) || needs_file_viewer(&a.record, &file_instances) || launcher || mobile_panel
+            let pills = has(a, "composer_pills") && (id.as_str() != "goal" || super::event_wakes::goal_needs_wake(app, session));
+            slot || pills || with_tabs.contains(&id.as_str()) || needs_file_viewer(&a.record, &file_instances) || launcher || mobile_panel
         })
         .map(|(id, _)| id.clone())
         .collect()
@@ -596,7 +602,8 @@ pub fn near_session(app: &App, session: &str) {
 /// leaves them out of its first frame (`first_screen`). True when one was asked for.
 pub fn want_pills(app: &App) -> bool {
     let mut asked = app.plugins.dormant.asked.borrow_mut();
-    let ids: Vec<&String> = app.plugins.dormant.asleep.iter().filter(|(_, a)| a.wait < Wait::Next && a.record.window.get("composer_pills").is_some_and(|es| !es.is_empty())).map(|(id, _)| id).collect();
+    let session = app.active_session_id();
+    let ids: Vec<&String> = app.plugins.dormant.asleep.iter().filter(|(id, a)| a.wait < Wait::Next && a.record.window.get("composer_pills").is_some_and(|es| !es.is_empty()) && (id.as_str() != "goal" || session.is_some_and(|s| super::event_wakes::goal_needs_wake(app, s)))).map(|(id, _)| id).collect();
     for id in &ids {
         push_once(&mut asked, id, Wait::Next);
     }

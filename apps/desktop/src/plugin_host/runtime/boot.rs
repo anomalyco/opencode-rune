@@ -82,7 +82,7 @@ pub fn setup(app: &mut App, waker: Waker) {
         adopt(app, adopt_now);
     }
     if start_now && let Some(plan) = first {
-        first_screen::boot_server_app_halves(app, plan.app_only);
+        first_screen::boot_app_halves(app, plan.app_only);
     }
     // A side panel open on New tab lists the sleeping built-ins' entries from their records
     // (`first_screen`): those go to sleep before this frame, not after it.
@@ -177,7 +177,7 @@ fn start_later(app: &mut App) {
         // Stage B is in: what the record couldn't say about overrides and trust, it does now.
         refresh_records(app);
         settle_later(app);
-        first_screen::start_dormant_server_app_halves(app);
+        first_screen::start_dormant_app_halves(app);
         if first_screen::debug_bar_shown() {
             adopt_later_id(app, "debug");
             dormant::wake(app, "debug", dormant::Why::Use);
@@ -349,16 +349,14 @@ pub(in crate::plugin_host) fn adopt_later_id(app: &mut App, id: &str) -> bool {
     true
 }
 
-/// Whether built-in `id` has work of its own to do from launch, without a use: the updater's
-/// What's New check on a new version, and Pairing while Keep screen active holds the display.
-/// Those start in idle time rather than waiting for a use.
+/// Whether built-in `id` has window-half work of its own to do from launch without a use (the
+/// updater's What's New check on a new version). Pairing's `Power.KeepAwake` lives in `app.js`
+/// and boots `app_half`-only via `first_screen`.
 pub(super) fn background(id: &str) -> bool {
-    match id {
-        "updater" => crate::updater::needs_whats_new(),
-        "pairing" => stores::text("pairing", "plugin.pairing", "keepScreenActive").is_some_and(|v| &*v == "true"),
-        _ => false,
-    }
+    id == "updater" && crate::updater::needs_whats_new()
 }
+
+
 
 /// In a page, how long after the first frame its other built-ins start: a key typed in that time
 /// isn't held behind their JS start-up on the page's one thread (about 200 ms in all).
@@ -389,7 +387,7 @@ pub fn doze_owed(app: &mut App) {
     }
     rune::marks::mark("plugins.doze");
     settle_later(app);
-    first_screen::start_dormant_server_app_halves(app);
+    first_screen::start_dormant_app_halves(app);
     if app.settings_open() {
         dormant::wake_settings(app);
     }
