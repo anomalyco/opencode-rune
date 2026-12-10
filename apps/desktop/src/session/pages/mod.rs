@@ -139,7 +139,7 @@ impl State {
         let Some(pool) = &self.pool else { return };
         let mut last = self.last_active_session.borrow_mut();
         if last.as_deref() == id { return; }
-        match (last.as_mut(), id) {
+        match (&mut *last, id) {
             (Some(buf), Some(next)) => { buf.clear(); buf.push_str(next); }
             (slot, Some(next)) => *slot = Some(next.to_owned()),
             (slot, None) => *slot = None,
