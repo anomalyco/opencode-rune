@@ -284,3 +284,55 @@ pub(super) fn trim_session_view_tls_active(s: &App, kept_ids: &HashSet<String>) 
     let kept_open_refs: Vec<&str> = kept_open.iter().map(String::as_str).collect();
     session_view::trim_caches_active(&kept_open_refs);
 }
+
+/// Runs bounded post-sweep trims for `Restore` (`Copies::deferred` + stale `boot_previews`),
+/// parked `session_catalog::CATALOG` snapshots (`Maintenance` / `FullRest`), and off-Home stale
+/// `HomeProjectSessions` — each gated by an untracked pre-check so clean windows never bump
+/// tracked slots.
+pub(super) fn trim_caches_post_sweep(s: &mut App, mode: SweepMode) {
+    trim_restore(s, mode);
+    trim_catalog(s, mode);
+    trim_home_project_sessions(s);
+}
+
+fn trim_restore(s: &mut App, mode: SweepMode) {
+    let clock = *s.clock;
+    let force_deferred = mode == SweepMode::FullRest;
+    let has_work = s.kernel.slots.try_untracked(&crate::restore::RESTORE).is_some_and(|r| {
+        let current = match Tracked::untracked(&s.route) {
+            Route::Session { server, id } => Some((server, id.as_str())),
+            _ => None,
+        };
+        r.has_trimmable(current, clock, force_deferred)
+    });
+    if has_work {
+        crate::restore::trim_restore(s, force_deferred);
+    }
+}
+
+fn trim_catalog(s: &mut App, mode: SweepMode) {
+    if !matches!(mode, SweepMode::Maintenance | SweepMode::FullRest) {
+        return;
+    }
+    let keep = [Tracked::id(&s.sessions)];
+    if s.kernel
+        .slots
+        .try_untracked(&crate::session_catalog::CATALOG)
+        .is_some_and(|c| c.has_inactive(&keep))
+    {
+        let _ = s.kernel.slots.get_mut(&crate::session_catalog::CATALOG).prune_inactive(&keep);
+    }
+}
+
+fn trim_home_project_sessions(s: &mut App) {
+    if matches!(Tracked::untracked(&s.route), Route::Home) {
+        return;
+    }
+    if s.kernel
+        .slots
+        .try_untracked(&crate::home_search::HOME_SEARCH)
+        .is_some_and(|hs| hs.project_sessions.has_stale_sessions())
+    {
+        let _ = s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).project_sessions.sweep_off_home();
+    }
+}
