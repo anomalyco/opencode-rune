@@ -210,7 +210,7 @@ impl RowSpec {
                     {
                         let hold = s.line_hold();
                         let paced = (!hold.is_empty()).then(|| hold.paced(&t.session, &a.id, *part)).flatten();
-                        let shown_body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
+                        let shown_body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body.as_str(), |n| &body[..n]);
                         let streaming = *live || paced.is_some();
                         let proof = t.text_append_proof(*message, *part);
                         let body_scan = if shown_body.len() < body.len() {
