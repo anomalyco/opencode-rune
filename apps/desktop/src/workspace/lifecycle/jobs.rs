@@ -15,10 +15,18 @@ use rune::time::Instant;
 
 use crate::{App, Source};
 
-/// Per-frame live job-drain caps (always runs at least 1 job per non-empty queue, waking with
-/// `Duration::ZERO` whenever queued items carry over to the next frame).
-const MAX_JOBS_PER_FRAME: usize = 32;
-const JOB_SLICE_BUDGET: Duration = Duration::from_millis(4);
+/// Per-frame live job-drain caps shared across window and server queues (always runs at least
+/// 1 job when non-empty, waking with `Duration::ZERO` whenever queued items carry over).
+const MAX_JOBS_PER_FRAME: usize = 16;
+const JOB_SLICE_BUDGET: Duration = Duration::from_millis(2);
+const PENDING_SHRINK_THRESHOLD: usize = 64;
+const PENDING_SHRINK_TO: usize = 16;
+
+fn shrink_pending_if_empty(q: &mut VecDeque<Apply>) {
+    if q.is_empty() && q.capacity() > PENDING_SHRINK_THRESHOLD {
+        q.shrink_to(PENDING_SHRINK_TO);
+    }
+}
 
 /// What a finished job does to the app.
 pub type Apply = Box<dyn FnOnce(&mut App, &mut Tx) + Send>;
@@ -138,17 +146,40 @@ impl App {
         matches!(*self.source, Source::Live { allow_send: true, .. }) && self.fixture_run.stage.is_none()
     }
 
-    fn drain_server_jobs(&mut self, tx: &mut Tx, bounded: bool, started: Instant) -> (bool, bool) {
+    fn snapshot_server_pending(&self) -> bool {
+        let srv = &self.jobs.server;
+        if let Ok(first) = srv.rx.try_recv() {
+            let mut q = srv.server_pending.borrow_mut();
+            q.push_back(first);
+            q.extend(srv.rx.try_iter());
+            true
+        } else {
+            !srv.server_pending.borrow().is_empty()
+        }
+    }
+
+    fn snapshot_window_pending(&self) -> bool {
+        let jobs = &self.jobs;
+        if let Ok(first) = jobs.window_rx.try_recv() {
+            let mut q = jobs.window_pending.borrow_mut();
+            q.push_back(first);
+            q.extend(jobs.window_rx.try_iter());
+            true
+        } else {
+            !jobs.window_pending.borrow().is_empty()
+        }
+    }
+
+    fn drain_server_jobs(
+        &mut self,
+        tx: &mut Tx,
+        bounded: bool,
+        max_jobs: usize,
+        started: Instant,
+    ) -> (usize, bool) {
         // Snapshot channel before executing so newly enqueued work preserves strict next-poll FIFO.
-        {
-            let srv = &self.jobs.server;
-            if let Ok(first) = srv.rx.try_recv() {
-                let mut q = srv.server_pending.borrow_mut();
-                q.push_back(first);
-                q.extend(srv.rx.try_iter());
-            } else if srv.server_pending.borrow().is_empty() {
-                return (false, false);
-            }
+        if !self.snapshot_server_pending() {
+            return (0, false);
         }
         let mut ran = 0usize;
         let mut switched_with_more = false;
@@ -166,32 +197,32 @@ impl App {
             {
                 switched_with_more = true;
             }
-            if bounded && (ran >= MAX_JOBS_PER_FRAME || started.elapsed() >= JOB_SLICE_BUDGET) {
+            if bounded && (ran >= max_jobs || started.elapsed() >= JOB_SLICE_BUDGET) {
                 break;
             }
         }
-        let more = switched_with_more || !self.jobs.server.server_pending.borrow().is_empty();
+        let empty = {
+            let mut q = self.jobs.server.server_pending.borrow_mut();
+            shrink_pending_if_empty(&mut q);
+            q.is_empty()
+        };
+        let more = switched_with_more || !empty;
         if more {
             tx.wake_after(Duration::ZERO);
         }
-        (ran > 0, more)
+        (ran, more)
     }
 
-    fn drain_window_jobs(&mut self, tx: &mut Tx, bounded: bool, started: Instant) -> (bool, bool) {
+    fn drain_window_jobs(
+        &mut self,
+        tx: &mut Tx,
+        bounded: bool,
+        max_jobs: usize,
+        started: Instant,
+    ) -> (usize, bool) {
         // Snapshot before executing so callbacks invoking `self.later(...)` always land next poll.
-        let has_win = {
-            let jobs = &self.jobs;
-            if let Ok(first) = jobs.window_rx.try_recv() {
-                let mut q = jobs.window_pending.borrow_mut();
-                q.push_back(first);
-                q.extend(jobs.window_rx.try_iter());
-                true
-            } else {
-                !jobs.window_pending.borrow().is_empty()
-            }
-        };
-        if !has_win {
-            return (false, false);
+        if !self.snapshot_window_pending() {
+            return (0, false);
         }
         let mut ran = 0usize;
         loop {
@@ -199,24 +230,29 @@ impl App {
             let Some(apply) = next else { break };
             apply(self, tx);
             ran += 1;
-            if bounded && (ran >= MAX_JOBS_PER_FRAME || started.elapsed() >= JOB_SLICE_BUDGET) {
+            if bounded && (ran >= max_jobs || started.elapsed() >= JOB_SLICE_BUDGET) {
                 break;
             }
         }
-        let more = !self.jobs.window_pending.borrow().is_empty();
+        let empty = {
+            let mut q = self.jobs.window_pending.borrow_mut();
+            shrink_pending_if_empty(&mut q);
+            q.is_empty()
+        };
+        let more = !empty;
         if more {
             tx.wake_after(Duration::ZERO);
         }
-        (ran > 0, more)
+        (ran, more)
     }
 
     /// Lands finished server jobs on the checked-out server half (`servers::runtime::background`).
     pub(crate) fn poll_server_jobs(&mut self, tx: &mut Tx) -> bool {
         let bounded = !crate::headless() || crate::harness_writes();
-        let (any, _) = self.drain_server_jobs(tx, bounded, Instant::now());
+        let (ran, _) = self.drain_server_jobs(tx, bounded, MAX_JOBS_PER_FRAME, Instant::now());
         let now = *self.clock;
         crate::connect::picker_reads::poll(self, now, tx);
-        any
+        ran > 0
     }
 
     /// Lands finished window and active-server jobs, bounded by a per-frame slice in live mode.
@@ -225,30 +261,59 @@ impl App {
         let started = Instant::now();
         let prioritize_server = bounded && self.jobs.server_next.replace(false);
         let mut any = if prioritize_server {
-            let (srv_any, srv_more) = self.drain_server_jobs(tx, bounded, started);
+            let (srv_ran, srv_more) = self.drain_server_jobs(tx, bounded, MAX_JOBS_PER_FRAME, started);
             if srv_more {
                 // `server_next` was cleared above, so window jobs run first on the next tick.
-                srv_any
+                srv_ran > 0
             } else {
-                let (win_any, win_more) = self.drain_window_jobs(tx, bounded, started);
-                if win_more {
-                    self.jobs.server_next.set(true);
+                let rem = MAX_JOBS_PER_FRAME.saturating_sub(srv_ran);
+                if bounded && srv_ran > 0 && (rem == 0 || started.elapsed() >= JOB_SLICE_BUDGET) {
+                    if self.snapshot_window_pending() {
+                        tx.wake_after(Duration::ZERO);
+                    }
+                    true
+                } else {
+                    let (win_ran, win_more) = self.drain_window_jobs(tx, bounded, rem.max(1), started);
+                    if win_more {
+                        self.jobs.server_next.set(true);
+                    }
+                    srv_ran > 0 || win_ran > 0
                 }
-                srv_any || win_any
             }
         } else {
-            let (win_any, win_more) = self.drain_window_jobs(tx, bounded, started);
+            let (win_ran, win_more) = self.drain_window_jobs(tx, bounded, MAX_JOBS_PER_FRAME, started);
             if win_more {
                 self.jobs.server_next.set(true);
-                win_any
+                win_ran > 0
             } else {
-                let (srv_any, _) = self.drain_server_jobs(tx, bounded, started);
-                win_any || srv_any
+                let rem = MAX_JOBS_PER_FRAME.saturating_sub(win_ran);
+                if bounded && win_ran > 0 && (rem == 0 || started.elapsed() >= JOB_SLICE_BUDGET) {
+                    if self.snapshot_server_pending() {
+                        self.jobs.server_next.set(true);
+                        tx.wake_after(Duration::ZERO);
+                    }
+                    true
+                } else {
+                    let (srv_ran, _) = self.drain_server_jobs(tx, bounded, rem.max(1), started);
+                    win_ran > 0 || srv_ran > 0
+                }
             }
         };
         let now = *self.clock;
         crate::connect::picker_reads::poll(self, now, tx);
-        any |= crate::connect::picker_reads::sync_active(self, tx);
+        // Defer per-directory picker catalog fan-out while held-key navigation repeats are armed;
+        // `tabs.navigation` (`stage::INGEST_HYDRATE`) disarms before `jobs.poll` (`stage::INGEST_PAGES`)
+        // on the settle tick so the final resting tab syncs immediately without an extra frame.
+        let active_srv = crate::servers::runtime::active(self);
+        let deferring_picker = match rune::Tracked::untracked(&self.route) {
+            crate::Route::Session { id, server } if server == active_srv => {
+                crate::session::meta::open::is_side_effects_armed(self, server, id)
+            }
+            _ => false,
+        };
+        if !deferring_picker {
+            any |= crate::connect::picker_reads::sync_active(self, tx);
+        }
         // In headless mode (`!harness_writes()`), `job_after(Duration::ZERO, ...)` runs inline
         // and pushes its reply straight into `self.jobs.server.rx`. Drain it once so the active
         // directory's agents land in the same tick.

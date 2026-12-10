@@ -164,8 +164,10 @@ pub fn ask_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str) {
 /// Arms at most one future wake for the earliest buffered cooldown deadline (`until > now`).
 /// Keeps idle wakeup count at zero once all deferred copies have flushed.
 fn arm_cooldown_wake(host: &dyn RestoreHost, tx: &mut Tx) {
-    let copies = &host.restore().copies;
-    if copies.deferred.is_empty() {
+    let r = host.restore();
+    let copies = &r.copies;
+    let preview_due = r.preview_debounce.get().due();
+    if copies.deferred.is_empty() && preview_due.is_none() {
         copies.armed_wake.set(None);
         return;
     }
@@ -174,6 +176,7 @@ fn arm_cooldown_wake(host: &dyn RestoreHost, tx: &mut Tx) {
         .deferred
         .values()
         .map(|d| d.until)
+        .chain(preview_due)
         .filter(|&until| until.is_finite() && until > now + 1e-9)
         .reduce(f64::min);
     let Some(at) = next else {

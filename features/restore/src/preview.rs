@@ -19,6 +19,7 @@ use std::sync::Arc;
 use opencode_kit::model::{CompactionStatus, Message, Part, ToolStatus, Transcript, preview};
 use opencode_kit::servers::ServerKey;
 
+use crate::state::{PreviewDebounceEffect, PreviewDebounceEvent};
 use crate::{RestoreHost, RestoreRoute};
 
 /// A preview stays inside the boot record's first read (64 KiB pages).
@@ -388,18 +389,34 @@ fn active_superseding_deferred<'a>(
 /// buffered bytes directly on tab switch/close, cross-server switch, or `now`.
 pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
     crate::copies::flush_encoded(host, now);
+    let route_ver = host.restore_versions().map(|v| v.route);
+    let clock = host.clock();
+    let mut pd = host.restore().preview_debounce.get();
+    let effect = pd.step(PreviewDebounceEvent::Poll { route_ver, now: clock, force: now });
+    host.restore().preview_debounce.set(pd);
     let current_route = match host.route() {
         RestoreRoute::Session { server, id } => Some((server, id)),
         _ => None,
     };
-    if let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref()) {
+    let (defer_incoming, flush_departed_live) = match effect {
+        PreviewDebounceEffect::Run { flush_departed_live } => (false, flush_departed_live),
+        PreviewDebounceEffect::DeferIncoming { flush_departed_live } => (true, flush_departed_live),
+    };
+    if (!defer_incoming || flush_departed_live || !host.restore().copies.deferred.is_empty())
+        && let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref())
+    {
         // Flush any pre-encoded `v7` copy directly (survives tab-close eviction & server swap).
         crate::copies::flush_deferred_session(host, &prev_server, &prev_id);
         // Catch a turn that settled on the exact tick of switching away (if transcript is live).
-        flush_live_session_copy(host, &prev_server, &prev_id, now);
+        if flush_departed_live {
+            flush_live_session_copy(host, &prev_server, &prev_id, now);
+        }
     }
     let skip_id = if now { active_superseding_deferred(host, current_route.as_ref()) } else { None };
     crate::copies::flush_due_deferred(host, current_route.as_ref(), now, skip_id);
+    if defer_incoming {
+        return;
+    }
     if now {
         let active = host.active_session_id().map(str::to_owned);
         if host.restore().copies.has_pending() {

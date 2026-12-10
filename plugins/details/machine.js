@@ -48,6 +48,57 @@ machine.config = function (state, event) {
     return [idle, [{ type: "toast-timed-out" }]];
 };
 
+// Leading-edge cooldown and trailing debounce (seconds) when cycling sessions rapidly.
+machine.ROUTE_DEBOUNCE_S = 0.15;
+
+// Explicit route-directory pacing machine for open popovers and drawers: leading-edge instant
+// (0 ms) on single clicks / fresh opens, 150 ms trailing debounce on rapid held-key switches.
+machine.routeInitial = function () {
+    return { issued: 0, target: null, shown: null, pace: { kind: "idle" } };
+};
+
+machine.route = function (state, event) {
+    if (event.type === "route.seen") {
+        const dir = event.directory;
+        if (state.target === dir) {
+            return [state, []];
+        }
+        const issued = state.issued + 1;
+        if (state.pace.kind === "idle" || state.shown == null || state.shown === dir) {
+            return [
+                { issued, target: dir, shown: dir, pace: { kind: "cooldown", token: issued } },
+                [{ type: "schedule-route", token: issued, delay: machine.ROUTE_DEBOUNCE_S }],
+            ];
+        }
+        return [
+            { issued, target: dir, shown: state.shown, pace: { kind: "debouncing", token: issued, directory: dir } },
+            [{ type: "schedule-route", token: issued, delay: machine.ROUTE_DEBOUNCE_S }],
+        ];
+    }
+    if (event.type === "route.due") {
+        if (state.pace.kind === "cooldown" && state.pace.token === event.token) {
+            return [{ issued: state.issued, target: state.target, shown: state.shown, pace: { kind: "idle" } }, []];
+        }
+        if (state.pace.kind === "debouncing" && state.pace.token === event.token) {
+            const dir = state.pace.directory;
+            const issued = state.issued + 1;
+            return [
+                { issued, target: state.target, shown: dir, pace: { kind: "cooldown", token: issued } },
+                [
+                    { type: "schedule-route", token: issued, delay: machine.ROUTE_DEBOUNCE_S },
+                    { type: "redraw" },
+                ],
+            ];
+        }
+        return [state, []];
+    }
+    if (event.type === "route.reset" || event.type === "route.clear") {
+        const effects = state.pace.kind !== "idle" ? [{ type: "cancel-route" }] : [];
+        return [{ issued: state.issued, target: null, shown: null, pace: { kind: "idle" } }, effects];
+    }
+    return [state, []];
+};
+
 // How long one connect, disconnect or sign-in may run before it gives up with an error.
 machine.MCP_TOGGLE_TIMEOUT = 60;
 
