@@ -125,7 +125,7 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
     let recent_page_ver = (Tracked::id(&s.recent_page), Tracked::version(&s.recent_page));
     let now_min = match *s.kernel.slots.untracked(&crate::tick::NOW_MINUTE) {
         Some(min) => min * 60_000,
-        None => Tracked::untracked(&s.now_ms).div_euclid(60_000) * 60_000,
+        None => s.now_ms.div_euclid(60_000) * 60_000,
     };
     let settings = Tracked::untracked(&s.settings);
     let include_subagents = match surface {

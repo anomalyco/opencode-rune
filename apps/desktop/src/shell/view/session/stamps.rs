@@ -33,7 +33,7 @@ pub(super) fn running_shells_stamp(s: &App) -> (bool, u64) {
 /// `timeline-fade`, `composer-dock`, and non-cost `session-header` chrome for `id`, explicitly
 /// excluding `SessionInfo.cost` and token usage (and excluding `updated` for root sessions) so
 /// `session.usage.updated` ticks invalidate only `session-header-context`.
-pub(super) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
+pub(crate) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     let info = s.session_untracked(id);
