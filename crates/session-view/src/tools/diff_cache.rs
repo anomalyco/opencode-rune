@@ -362,11 +362,13 @@ fn rest_diff_cache() {
 }
 
 fn trim_to_budget(cache: &mut Vec<Arc<PreparedDiff>>, cap: usize, max_bytes: usize) {
+    // Unlink any entry that exceeds `max_bytes` on its own first so an oversized entry never
+    // evicts smaller healthy entries before being evicted itself.
+    cache.retain(|entry| entry.retained_bytes() <= max_bytes);
     let mut total = cache
         .iter()
         .fold(0usize, |acc, entry| acc.saturating_add(entry.retained_bytes()));
-    let min_keep = usize::from(cap > 0);
-    while cache.len() > min_keep && (cache.len() > cap || total > max_bytes) {
+    while !cache.is_empty() && (cache.len() > cap || total > max_bytes) {
         let evicted = cache.remove(0);
         total = total.saturating_sub(evicted.retained_bytes());
     }
@@ -400,6 +402,9 @@ pub(super) fn prepare(fd: &FileDiff, lang: Option<&'static str>) -> Arc<Prepared
             return Arc::clone(&cache[pos]);
         }
         let prepared = Arc::new(PreparedDiff::new(key, fd));
+        if prepared.retained_bytes() > DIFF_PREP_MAX_BYTES {
+            return prepared;
+        }
         cache.push(Arc::clone(&prepared));
         trim_to_budget(cache, DIFF_PREP_CAP, DIFF_PREP_MAX_BYTES);
         prepared
