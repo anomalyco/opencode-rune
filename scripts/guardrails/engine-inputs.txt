@@ -42,7 +42,7 @@ b635b32ad3cff961704368d285a02aaa8df7af27 apps/browser-engine/src/engine/extensio
 a71754abdb56dcbad7c25396b853c0e28e08aafc apps/browser-engine/src/engine/frames.rs
 bb70849b8188c4f3a3b37b2b5fe5226b177ffba2 apps/browser-engine/src/engine/lifecycle.rs
 8d2367171056769e004b00fbc16d66badf411819 apps/browser-engine/src/engine/nav.rs
-b904207ba26750291164ee64ac0d6b686267323c apps/browser-engine/src/engine/open_tab.rs
+1d22189fcc6fe0764f0c700731d3a859b98f9393 apps/browser-engine/src/engine/open_tab.rs
 bd5d0d1ad07e484a066198278ec24d8bdaf6d40b apps/browser-engine/src/engine/picks.rs
 1604a21152716638b4244818eb53a88593f2025d apps/browser-engine/src/engine/profile_cookies.rs
 22fc50b715114f1debd374d59e68b26925e94401 apps/browser-engine/src/engine/sign_in_gate.rs

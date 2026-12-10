@@ -3,11 +3,13 @@
 mod answers;
 #[cfg(not(target_os = "linux"))]
 mod line;
+#[allow(unsafe_code)]
+mod os_proc;
 mod paint;
 mod proc;
 
 pub(crate) use paint::{PaintEvent, paint_event};
-pub(crate) use proc::{kill_pid, spawn_and_attach};
+pub(crate) use proc::{kill_pid, spawn_and_attach, wait_exit_or_kill};
 
 use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
@@ -26,7 +28,7 @@ use rune::time::Instant;
 use crate::engine_log;
 use crate::frame::TabSurface;
 use crate::installer::{Ended, EngineStatus, Fault};
-use crate::machine::{ConnectOrigin, EarlyOpensMap, EngineEffect, EngineEvent, SharedEngine};
+use crate::machine::{ConnectOrigin, EarlyOpensMap, EngineEffect, EngineEvent, SharedEngine, TxState};
 use crate::protocol::{EngineMsg, HostMsg};
 
 use answers::{Answers, expects_answer};
@@ -167,7 +169,13 @@ pub(super) fn lost(link: &Link, ended: Option<Ended>) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireResult { Attached, Stale, Failed }
 
-pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link: &Link, origin: ConnectOrigin) -> WireResult {
+pub(crate) fn wire_stream(
+    stream: UnixStream,
+    mach_service: Option<String>,
+    link: &Link,
+    origin: ConnectOrigin,
+    pid: Option<u32>,
+) -> WireResult {
     let Ok(reader_stream) = stream.try_clone() else {
         drop(stream);
         return if lost(link, None) { WireResult::Failed } else { WireResult::Stale };
@@ -195,13 +203,14 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
     }
     #[cfg(target_os = "linux")]
     let frames_tx = tx.clone();
-    let tx_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let tx_done = Arc::new((Mutex::new(TxState::Running), Condvar::new()));
     let attached = link.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Attach {
         generation: link.generation,
         origin,
         sock: link.sock.clone(),
         outbox: tx,
         tx_done: tx_done.clone(),
+        pid,
         early,
     });
     if matches!(attached, EngineEffect::Rejected) {
@@ -215,11 +224,15 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
 
     let asked = answers.clone();
     let chunk_budget = link.preview_chunk_budget.clone();
-    struct TxDoneGuard(crate::machine::TxDone);
+    struct TxDoneGuard {
+        done: crate::machine::TxDone,
+        shutdown_sent: bool,
+    }
     impl Drop for TxDoneGuard {
         fn drop(&mut self) {
-            let (lock, cvar) = &*self.0;
-            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            let (lock, cvar) = &*self.done;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) =
+                if self.shutdown_sent { TxState::ShutdownSent } else { TxState::Ended };
             cvar.notify_all();
         }
     }
@@ -227,7 +240,7 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
     let tx_spawn = std::thread::Builder::new()
         .name("rune-browser-tx".into())
         .spawn(move || {
-            let _tx_done = TxDoneGuard(tx_done);
+            let mut tx_guard = TxDoneGuard { done: tx_done, shutdown_sent: false };
             const MAX_TX_BATCH: usize = 64;
             const TX_BATCH_INIT_CAP: usize = 16;
             const TX_BUF_CAP: usize = 8 * 1024;
@@ -269,10 +282,9 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
                     batch.shrink_to(TX_BATCH_INIT_CAP);
                 }
                 if !raw_buf.is_empty() {
-                    if writer.write_all(&raw_buf).is_err() {
+                    if writer.write_all(&raw_buf).is_err() || writer.flush().is_err() {
                         break;
                     }
-                    writer.flush().ok();
                     if needs_answer {
                         asked.ask();
                     }
@@ -282,6 +294,7 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
                     raw_buf.shrink_to(TX_BUF_CAP);
                 }
                 if is_shutdown {
+                    tx_guard.shutdown_sent = true;
                     break;
                 }
             }
@@ -290,7 +303,7 @@ pub(crate) fn wire_stream(stream: UnixStream, mach_service: Option<String>, link
         });
     if tx_spawn.is_err() {
         let (lock, cvar) = &*tx_done_err;
-        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = TxState::Ended;
         cvar.notify_all();
     }
 

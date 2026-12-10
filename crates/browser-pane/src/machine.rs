@@ -64,9 +64,15 @@ impl EngineProbe {
 #[cfg(feature = "engine")]
 pub(crate) type EarlyOpensMap = HashMap<u64, (String, (f32, f32, f32))>;
 
-/// Signaled by `rune-browser-tx` once the writer thread finishes flushing and exits.
+/// Final write outcome of `rune-browser-tx` so `shutdown_sidecar` knows whether `Shutdown`
+/// reached the socket or failed/stalled.
 #[cfg(feature = "engine")]
-pub(crate) type TxDone = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TxState { #[default] Running, ShutdownSent, Ended }
+
+/// Signaled by `rune-browser-tx` once the writer thread finishes flushing or exits.
+#[cfg(feature = "engine")]
+pub(crate) type TxDone = Arc<(std::sync::Mutex<TxState>, std::sync::Condvar)>;
 
 /// Stage a connected engine was in before it stopped answering (`LiveStage::Hung`).
 #[cfg(feature = "engine")]
@@ -171,9 +177,7 @@ pub(crate) enum EngineEvent {
     #[cfg(feature = "engine")]
     Unprepare,
     #[cfg(feature = "engine")]
-    Attach { generation: u64, origin: ConnectOrigin, sock: PathBuf, outbox: Sender<HostMsg>, tx_done: TxDone, early: EarlyOpensMap },
-    #[cfg(feature = "engine")]
-    ProcessSpawned { generation: u64, pid: u32 },
+    Attach { generation: u64, origin: ConnectOrigin, sock: PathBuf, outbox: Sender<HostMsg>, tx_done: TxDone, pid: Option<u32>, early: EarlyOpensMap },
     #[cfg(feature = "engine")]
     ProcessExited { generation: u64, pid: u32 },
     #[cfg(feature = "engine")]
@@ -211,6 +215,7 @@ pub(crate) enum EngineEffect {
         #[cfg(feature = "engine")] sock: Option<PathBuf>,
         #[cfg(feature = "engine")] unlink_default: bool,
         #[cfg(feature = "engine")] tx_done: Option<TxDone>,
+        #[cfg(feature = "engine")] pid: Option<u32>,
     },
     #[cfg(feature = "engine")]
     Generation(u64),
@@ -375,11 +380,12 @@ impl SharedEngine {
         self.generation = self.generation.wrapping_add(1);
         let prev = std::mem::replace(&mut self.phase, EnginePhase::Disconnected(EngineStatus::Unsupported));
         #[cfg(feature = "engine")]
-        let (mut active_sock, mut unlink_default, mut active_done) = (None::<PathBuf>, false, None::<TxDone>);
+        let (mut active_sock, mut unlink_default, mut active_done, mut active_pid) =
+            (None::<PathBuf>, false, None::<TxDone>, None::<u32>);
         let (next_phase, outbox) = match prev {
             #[cfg(feature = "engine")]
             EnginePhase::Connected { stage: LiveStage::Hung { .. }, sock, outbox, tx_done, pid: Some(pid), .. } => {
-                (active_sock, active_done) = (Some(sock.clone()), Some(tx_done));
+                (active_sock, active_done, active_pid) = (Some(sock.clone()), Some(tx_done), Some(pid));
                 (EnginePhase::HungDetached { spawn_gen: prev_gen, pid, sock }, Some(outbox))
             }
             #[cfg(feature = "engine")]
@@ -388,8 +394,8 @@ impl SharedEngine {
                 (EnginePhase::Disconnected(EngineStatus::Failed(crate::installer::Fault::Hung.into())), Some(outbox))
             }
             #[cfg(feature = "engine")]
-            EnginePhase::Connected { sock, outbox, tx_done, .. } => {
-                (active_sock, active_done) = (Some(sock), Some(tx_done));
+            EnginePhase::Connected { sock, outbox, tx_done, pid, .. } => {
+                (active_sock, active_done, active_pid) = (Some(sock), Some(tx_done), pid);
                 (EnginePhase::Disconnected(EngineStatus::Installed), Some(outbox))
             }
             #[cfg(feature = "engine")]
@@ -399,7 +405,7 @@ impl SharedEngine {
             }
             #[cfg(feature = "engine")]
             EnginePhase::HungDetached { spawn_gen, pid, sock } => {
-                active_sock = Some(sock.clone());
+                (active_sock, active_pid) = (Some(sock.clone()), Some(pid));
                 (EnginePhase::HungDetached { spawn_gen, pid, sock }, None)
             }
             EnginePhase::Captured { status, outbox } => {
@@ -417,6 +423,7 @@ impl SharedEngine {
             #[cfg(feature = "engine")] sock: active_sock,
             #[cfg(feature = "engine")] unlink_default,
             #[cfg(feature = "engine")] tx_done: active_done,
+            #[cfg(feature = "engine")] pid: active_pid,
         }
     }
 
@@ -508,22 +515,13 @@ impl SharedEngine {
                 }
             }
             #[cfg(feature = "engine")]
-            EngineEvent::Attach { generation, origin, sock, outbox, tx_done, early } => {
+            EngineEvent::Attach { generation, origin, sock, outbox, tx_done, pid, early } => {
                 if self.generation != generation {
                     return EngineEffect::Rejected;
                 }
                 self.idle_ready = false;
-                self.phase = EnginePhase::Connected { stage: LiveStage::Connecting, origin, sock, outbox, tx_done, pid: None, early };
+                self.phase = EnginePhase::Connected { stage: LiveStage::Connecting, origin, sock, outbox, tx_done, pid, early };
                 EngineEffect::Wake
-            }
-            #[cfg(feature = "engine")]
-            EngineEvent::ProcessSpawned { generation, pid } => {
-                if self.generation == generation
-                    && let EnginePhase::Connected { pid: slot, .. } = &mut self.phase
-                {
-                    *slot = Some(pid);
-                }
-                EngineEffect::None
             }
             #[cfg(feature = "engine")]
             EngineEvent::ProcessExited { generation, pid } => {

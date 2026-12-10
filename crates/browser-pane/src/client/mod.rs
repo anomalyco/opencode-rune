@@ -537,21 +537,34 @@ impl BrowserHost {
         self.close_extension_popup_inner(false, false);
         let effect = self.lock_shared().step(EngineEvent::Shutdown);
         #[cfg(feature = "engine")]
-        {
-            if let EngineEffect::Shutdown { sock, unlink_default, .. } = &effect {
-                let target = sock.clone().or_else(|| unlink_default.then(|| self.engine_socket().ok()).flatten());
-                if let Some(sock) = target {
-                    std::fs::remove_file(sock).ok();
-                }
+        if let EngineEffect::Shutdown { outbox, sock, unlink_default, tx_done, pid } = effect {
+            let target = sock.or_else(|| unlink_default.then(|| self.engine_socket().ok()).flatten());
+            if let Some(sock) = target {
+                std::fs::remove_file(sock).ok();
             }
-            if let EngineEffect::Shutdown { outbox: Some(tx), tx_done, .. } = effect {
-                tx.send(HostMsg::Shutdown).ok();
+            const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+            let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+            let mut shutdown_sent = false;
+            if let Some(tx) = outbox {
+                let queued = tx.send(HostMsg::Shutdown).is_ok();
                 drop(tx);
-                if let Some(done) = tx_done {
+                if queued && let Some(done) = tx_done {
                     let (lock, cvar) = &*done;
                     let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = cvar.wait_timeout_while(guard, std::time::Duration::from_millis(150), |flushed| !*flushed);
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    let (state, _) = cvar
+                        .wait_timeout_while(guard, remaining, |s| *s == crate::machine::TxState::Running)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    shutdown_sent = *state == crate::machine::TxState::ShutdownSent;
                 }
+            }
+            if let Some(pid) = pid {
+                let wait = if shutdown_sent {
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                } else {
+                    std::time::Duration::ZERO
+                };
+                crate::transport::wait_exit_or_kill(pid, wait);
             }
         }
         #[cfg(not(feature = "engine"))]

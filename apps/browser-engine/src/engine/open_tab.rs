@@ -17,6 +17,7 @@ use crate::wire::{CursorKind, EngineMsg, PreviewSpec, TabSnapshot};
 
 impl EngineManager {
     fn refuse_fatal_open(&mut self, tab_id: u64, fatal: crate::context::ProxyFatal) {
+        crate::input_fps::remove_pane(tab_id);
         for tid in fatal.close_tabs {
             self.close_and_refuse_tab(tid, fatal.reason);
         }
@@ -85,6 +86,7 @@ impl EngineManager {
                 Ok(v) => v,
                 Err(code) => {
                     // Fail closed immediately — never fall through to `Default` context!
+                    crate::input_fps::remove_pane(tab_id);
                     self.send_refused(tab_id, code);
                     return;
                 }
@@ -120,6 +122,7 @@ impl EngineManager {
                 .filter(|id| loaded_ext_list.iter().any(|allowed| allowed == id))
                 .map(str::to_owned);
             if is_popup && (!is_popup_valid || matched_ext.is_none()) {
+                crate::input_fps::remove_pane(tab_id);
                 self.send_refused(tab_id, browser_policy::Refusal::Blocked.code());
                 return;
             }

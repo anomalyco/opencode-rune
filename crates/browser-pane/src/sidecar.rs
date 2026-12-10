@@ -216,7 +216,7 @@ impl BrowserHost {
                     link.profile.as_deref(),
                     &format!("gen={generation} attach-existing sock={}", sock.display()),
                 );
-                let _ = wire_stream(stream, mach_service, &link, ConnectOrigin::Reused);
+                let _ = wire_stream(stream, mach_service, &link, ConnectOrigin::Reused, None);
                 return;
             }
             let Some(profile) = profile else {
