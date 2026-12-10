@@ -355,7 +355,7 @@ fn collect_plugins(app: &App, seen_bytes: &mut HashSet<usize>) -> PluginBreakdow
         None::<()>
     });
 
-    let boot_image = if vm_window == 0 && vm_app == 0 {
+    let boot_image = if vm_window == 0 && vm_app == 0 && host_tables == 0 {
         rune_psychoscript::boot_image_retained_bytes()
     } else {
         0
