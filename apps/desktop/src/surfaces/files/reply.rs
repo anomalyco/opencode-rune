@@ -19,9 +19,10 @@ enum TargetMode {
     /// pinned roots (falling back to pure lexical root safety when uncached) and never runs
     /// physical `file_url_within`.
     Display,
-    /// Play-click resolution (`try_load_media`): pins the local workspace root on disk and defers
-    /// symlink-aware physical verification of the file (including `file://` links inside the
-    /// workspace) to `verify_local_regular_file` / `verify_local_regular_file_within_root`.
+    /// Play-click resolution (`try_load_media`): uses any cached pinned root or resolves an
+    /// uncached workspace root through pre-probe mount-protected `resolve_local_media_workspace_root`
+    /// before any `openat`, then verifies the file (including `file://` links inside the workspace)
+    /// via `verify_local_regular_file` / `verify_local_regular_file_within_root`.
     MediaClick,
     /// Strict right-click context menu (`menu`): pins the local workspace root and enforces
     /// non-symlink `file_url_within` on `file://` URLs.
@@ -55,7 +56,15 @@ fn target(app: &App, session: Option<&str>, href: &str, mode: TargetMode) -> Opt
                         .then(|| raw_dir.clone())
                 }
             },
-            TargetMode::MediaClick | TargetMode::StrictMenu => app.pinned_local_root(&raw_dir),
+            TargetMode::MediaClick => match app.cached_pinned_local_root_status(&raw_dir) {
+                Some(browser_policy::LocalWorkspaceRoot::Safe(phys)) => Some(phys),
+                Some(_) => None,
+                None => {
+                    let home_opt = (!home.is_empty()).then_some(&*home);
+                    browser_policy::resolve_local_media_workspace_root(&raw_dir, home_opt)
+                }
+            },
+            TargetMode::StrictMenu => app.pinned_local_root(&raw_dir),
         }
     } else {
         Some(raw_dir.clone())

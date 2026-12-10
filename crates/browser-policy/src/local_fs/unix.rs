@@ -288,11 +288,19 @@ fn join_unix_media_symlink(
     join_unix_symlink(prefix_segs, link_target, rest).ok_or(LocalPathError::NonLocalDrive)
 }
 
-/// Component-wise local directory walk for confined media verification: enforces the same
-/// pre-probe mount checks (`getfsstat(..., MNT_NOWAIT)` on macOS, `/proc/self/mountinfo` on
-/// Linux) and `fstatat(AT_SYMLINK_NOFOLLOW [| AT_NO_AUTOMOUNT])` BEFORE calling `openat`,
-/// while strictly refusing symlinks along the already-pinned physical workspace root.
-fn walk_local_media_dir(clean: &str) -> Result<(VerifiedLocalPath, OwnedFd), LocalPathError> {
+/// Component-wise local directory walk for confined media verification and uncached Play-click
+/// root pinning: enforces pre-probe mount checks (`getfsstat(..., MNT_NOWAIT)` on macOS,
+/// `/proc/self/mountinfo` on Linux) and `fstatat(AT_SYMLINK_NOFOLLOW [| AT_NO_AUTOMOUNT])`
+/// BEFORE calling `openat`. When `alias_hops` is `None`, strictly refuses symlinks along an
+/// already-pinned physical root; when `Some(hops)`, permits local root symlink aliases up to
+/// [`MAX_ROOT_ALIAS_HOPS`] while applying pre-probe mount protection to every resolved component.
+fn walk_local_media_dir(
+    clean: &str,
+    alias_hops: Option<u8>,
+) -> Result<(VerifiedLocalPath, OwnedFd), LocalPathError> {
+    if alias_hops.is_some_and(|h| h >= MAX_ROOT_ALIAS_HOPS) {
+        return Err(LocalPathError::SymlinkOrReparse);
+    }
     if is_unix_autofs_path(clean) {
         return Err(LocalPathError::NonLocalDrive);
     }
@@ -335,16 +343,34 @@ fn walk_local_media_dir(clean: &str) -> Result<(VerifiedLocalPath, OwnedFd), Loc
         }
         let pre_kind = pre.st_mode & libc::S_IFMT;
         if pre_kind == libc::S_IFLNK {
-            return Err(LocalPathError::SymlinkOrReparse);
+            let Some(hops) = alias_hops else {
+                return Err(LocalPathError::SymlinkOrReparse);
+            };
+            let link_target = readlink_at(held.0, &c_seg).ok_or(LocalPathError::UnsafePath)?;
+            let next_clean = join_unix_media_symlink(&segs[..idx], &link_target, &segs[idx + 1..])?;
+            drop(held);
+            return walk_local_media_dir(&next_clean, Some(hops + 1));
         }
         if pre_kind != libc::S_IFDIR {
-            return Err(if is_last { LocalPathError::UnsafePath } else { LocalPathError::NotFound });
+            return Err(if is_last || alias_hops.is_some() {
+                LocalPathError::UnsafePath
+            } else {
+                LocalPathError::NotFound
+            });
         }
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
         // SAFETY: `held.0` is an open directory fd and `c_seg` is a NUL-terminated component.
         let next = unsafe { libc::openat(held.0, c_seg.as_ptr(), flags) };
         if next < 0 {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if let Some(hops) = alias_hops
+                && (err == libc::ELOOP || err == libc::ENOTDIR)
+                && let Some(link_target) = readlink_at(held.0, &c_seg)
+            {
+                let next_clean = join_unix_media_symlink(&segs[..idx], &link_target, &segs[idx + 1..])?;
+                drop(held);
+                return walk_local_media_dir(&next_clean, Some(hops + 1));
+            }
             return Err(match err {
                 libc::ENOENT => LocalPathError::NotFound,
                 libc::ELOOP => LocalPathError::SymlinkOrReparse,
@@ -362,7 +388,11 @@ fn walk_local_media_dir(clean: &str) -> Result<(VerifiedLocalPath, OwnedFd), Loc
         }
         let kind = st.st_mode & libc::S_IFMT;
         if kind != libc::S_IFDIR {
-            return Err(if is_last { LocalPathError::UnsafePath } else { LocalPathError::NotFound });
+            return Err(if is_last || alias_hops.is_some() {
+                LocalPathError::UnsafePath
+            } else {
+                LocalPathError::NotFound
+            });
         }
         if is_last {
             #[cfg(target_os = "macos")]
@@ -378,6 +408,10 @@ fn walk_local_media_dir(clean: &str) -> Result<(VerifiedLocalPath, OwnedFd), Loc
         cur_path.push_str(seg);
     }
     Err(LocalPathError::UnsafePath)
+}
+
+pub(super) fn resolve_media_root_open(clean: &str, hops: u8) -> Result<(VerifiedLocalPath, OwnedFd), LocalPathError> {
+    walk_local_media_dir(clean, Some(hops))
 }
 
 /// Media-only component-wise local regular-file walk from `/`: verifies `fstatfs` on `dirfd` and
@@ -516,7 +550,7 @@ pub(super) fn verify_regular_file_within_root(
     clean_target: &str,
     clean_root: &str,
 ) -> Result<VerifiedLocalPath, LocalPathError> {
-    let (verified_root, held_root) = walk_local_media_dir(clean_root)?;
+    let (verified_root, held_root) = walk_local_media_dir(clean_root, None)?;
     let target_norm = normalize_unix_root(clean_target);
     let root_trim = verified_root.path.trim_end_matches('/');
     let ci = is_case_insensitive_volume(held_root.0);

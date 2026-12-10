@@ -158,6 +158,24 @@ pub fn resolve_local_root(raw: &str) -> Result<VerifiedLocalPath, LocalPathError
     }
 }
 
+/// Resolves a local workspace root for uncached Play-click media playback, permitting local
+/// symlink/junction aliases up to the root-alias hop cap while validating every directory
+/// component through pre-probe mount protection BEFORE `openat`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_local_media_root(raw: &str) -> Result<VerifiedLocalPath, LocalPathError> {
+    let Some(clean) = safe_local_reveal_path(raw) else {
+        return Err(LocalPathError::UnsafePath);
+    };
+    #[cfg(windows)]
+    {
+        windows::resolve_root(&clean, 0)
+    }
+    #[cfg(unix)]
+    {
+        unix::resolve_media_root_open(&clean, 0).map(|(verified, _)| verified)
+    }
+}
+
 /// Verifies that `target_lex` stays strictly inside local directory `root` with zero symlinks,
 /// junctions, or disallowed reparse points along every existing component (including `root`).
 ///

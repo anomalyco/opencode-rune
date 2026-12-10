@@ -88,10 +88,32 @@ fn macos_child_mount_is_local(child_path: &str) -> Result<(), LocalPathError> {
 fn parse_mountinfo_line(line: &str) -> Option<(&str, &str, &str, &str)> {
     let (left, right) = line.split_once(" - ")?;
     let mut l = left.split(' ');
-    let (dev, mountpoint) = (l.nth(2)?, l.nth(1)?);
+    let (mount_id, parent_id, dev, root, mountpoint, mount_opts) =
+        (l.next()?, l.next()?, l.next()?, l.next()?, l.next()?, l.next()?);
+    if [mount_id, parent_id, dev, root, mountpoint, mount_opts]
+        .into_iter()
+        .chain(l)
+        .any(|f| f.is_empty() || f.as_bytes().iter().any(u8::is_ascii_whitespace))
+    {
+        return None;
+    }
+    let (maj, min) = dev.split_once(':')?;
+    if !mount_id.as_bytes().iter().all(u8::is_ascii_digit)
+        || !parent_id.as_bytes().iter().all(u8::is_ascii_digit)
+        || maj.is_empty()
+        || min.is_empty()
+        || !maj.as_bytes().iter().all(u8::is_ascii_digit)
+        || !min.as_bytes().iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
     let mut r = right.split(' ');
-    let (fstype, source) = (r.next()?, r.next()?);
-    if dev.is_empty() || mountpoint.is_empty() || fstype.is_empty() {
+    let (fstype, source, super_opts) = (r.next()?, r.next()?, r.next()?);
+    if r.next().is_some()
+        || [fstype, source, super_opts]
+            .into_iter()
+            .any(|f| f.is_empty() || f.as_bytes().iter().any(u8::is_ascii_whitespace))
+    {
         return None;
     }
     Some((dev, mountpoint, fstype, source))
@@ -159,19 +181,19 @@ fn linux_mount_prefix_len(mountpoint: &str, path: &str) -> Option<usize> {
 }
 
 /// Checks `/proc/self/mountinfo` fail-closed: returns `false` if `mountinfo` cannot be read,
-/// contains any unparseable non-empty line, does not classify the target mount/path, or classifies
-/// it outside the positive local-filesystem allowlist.
+/// is empty or truncated, contains any malformed line, does not classify the target mount/path, or
+/// classifies it outside the positive local-filesystem allowlist.
 #[cfg(target_os = "linux")]
 fn linux_mountinfo_allows(dev: Option<libc::dev_t>, child_path: Option<&str>) -> bool {
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
+    if text.is_empty() || !text.ends_with('\n') {
+        return false;
+    }
     let dev_key = dev.map(|d| format!("{}:{}", libc::major(d), libc::minor(d)));
     let (mut matched_exact, mut best_len, mut best_local) = (false, 0usize, false);
     for line in text.lines() {
-        if line.is_empty() {
-            continue;
-        }
         let Some((m_dev, m_point, fstype, source)) = parse_mountinfo_line(line) else {
             return false;
         };
