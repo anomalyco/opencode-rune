@@ -140,7 +140,7 @@ pub fn plan(node: Option<String>) -> Option<String> {
     }
     let chosen = node.filter(|_| matches!(ozone, Ozone::X11));
     if let Some(ref render_node) = chosen {
-        let _ = RENDER_NODE.set(render_node.clone());
+        drop(RENDER_NODE.set(render_node.clone()));
     }
     chosen
 }

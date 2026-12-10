@@ -484,8 +484,8 @@ impl Buffers {
 
     /// One-time probe on the first copied dmabuf frame: every engine browser paints over opaque
     /// `BASE_COLOR`, so all-zero sampled pixels (alpha 0 everywhere) mean the GPU blit did not
-    /// receive Chromium's pixels. Once a non-zero pixel is observed on this `Gpu`, subsequent
-    /// frames skip the probe with zero readback cost.
+    /// receive Chromium's pixels. Once a non-zero pixel is observed (or the driver rejects the
+    /// readback probe), subsequent frames skip the probe with zero readback cost.
     fn verify_copy(&self, slot: usize) -> Result<(), String> {
         if self.gpu.verified_copy.load(Ordering::Acquire) {
             return Ok(());
@@ -499,7 +499,11 @@ impl Buffers {
         // SAFETY: GLES 3 `READ_FRAMEBUFFER` + 1x1 `GL_RGBA/GL_UNSIGNED_BYTE` read on the current
         // context over `self.slots[slot].framebuffer`, which is live for this call.
         unsafe {
-            while (api.get_error)() != egl::NO_ERROR {}
+            for _ in 0..16 {
+                if (api.get_error)() == egl::NO_ERROR {
+                    break;
+                }
+            }
             (api.bind_framebuffer)(egl::READ_FRAMEBUFFER, self.slots[slot].framebuffer);
             for (px, py) in points {
                 let mut rgba = [0u8; 4];
@@ -515,12 +519,14 @@ impl Buffers {
             }
             (api.bind_framebuffer)(egl::READ_FRAMEBUFFER, 0);
         }
-        if gl_err == egl::NO_ERROR {
-            if !any_nonzero {
-                return Err("GL dmabuf copy returned an empty frame".into());
-            }
+        if gl_err != egl::NO_ERROR {
             self.gpu.verified_copy.store(true, Ordering::Release);
+            return Ok(());
         }
+        if !any_nonzero {
+            return Err("GL dmabuf copy returned an empty frame".into());
+        }
+        self.gpu.verified_copy.store(true, Ordering::Release);
         Ok(())
     }
 
