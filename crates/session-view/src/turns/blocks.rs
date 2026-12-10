@@ -192,7 +192,7 @@ pub fn block_row<S: TimelineHost>(
 ) -> El {
     let placement = super::script_output_for_blocks(blocks, flat);
     match blocks.get(block) {
-        Some(super::Block::Group { key, steps, at }) => group(s, p, session, key, steps, at.as_slice(), turn, live, fade, &placement.after_changes).pt(pt),
+        Some(super::Block::Group { key, steps, at }) => group(s, p, session, key, steps, at, turn, live, fade, &placement.after_changes).pt(pt),
         Some(super::Block::Events { key, steps, .. }) => events(s, p, session, key, steps).pt(pt),
         Some(super::Block::Subagent { step, .. }) => subagent(s, p, session, step, block).pt(pt),
         Some(super::Block::Question { id, status, payload, .. }) => crate::question_row::view(s, p, session, id, status, payload).pt(pt),

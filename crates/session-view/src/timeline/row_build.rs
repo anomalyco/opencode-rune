@@ -332,7 +332,7 @@ impl RowSpec {
                                         && let Some(steps) = cached_steps.or_else(|| steps_from_locs(group, &t.messages[*start..range.end], script_diffs))
                                     {
                                         let extra_after = extra_after_for(&steps, after);
-                                        return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, group.clone(), *start..range.end, live, fade, &extra_after).pt(*pt));
+                                        return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, group, *start..range.end, live, fade, &extra_after).pt(*pt));
                                     }
                                     let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
                                     let blocks = turns::fold_with_flags((&t.session, *start), &entries_in(visible, &t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
@@ -651,7 +651,7 @@ impl RowSpec {
                             let extra_after = extra_after_for(&steps, flat_exec && *after_changes);
                             return self.wrap(
                                 s,
-                                turns::group(s, p, &t.session, &self.key, &steps, group.clone(), *start..grp_end, live, fade, &extra_after).pt(*pt),
+                                turns::group(s, p, &t.session, &self.key, &steps, group, *start..grp_end, live, fade, &extra_after).pt(*pt),
                             );
                         }
                     }

@@ -6,11 +6,12 @@
 //! sticky header mid-screen and jump upward when earlier rows prepend on `SettleTail`).
 
 use super::view::{ROW_MIN_H, is_work, plan, run_events, work_key};
-use super::{Loc, Step, call, file_like, grouped_read, named_skill, script_change};
+use super::{Step, call, file_like, grouped_read, named_skill, script_change};
 use crate::TimelineHost;
 
 /// Toggles tool group `group_key` in `session` as a press on its header trigger does, walking
-/// trailing row heights lazily from the transcript only when opening at the pinned end.
+/// trailing row heights lazily from the cached [`crate::timeline::Projection`] only when opening
+/// at the pinned end.
 pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str, group_key: &str) {
     crate::disclosure::press_group_lazy(s, tx, group_key, 0.0, |s, vh| {
         if s.active_session_id() != Some(session) {
@@ -21,63 +22,35 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
         let flatten_cm = s.flatten_code_mode();
         let flat = script_diffs && !flatten_cm;
         s.with_transcript(session, |t| {
+            let proj = crate::timeline::rows(s, t);
+            let row = (0..proj.len()).rev().filter_map(|i| proj.get(i)).find(|r| r.key == group_key)?;
+            let crate::timeline::RowContent::Turn { start, end, detail: turn_row, .. } = &row.content else {
+                return None;
+            };
+            let (end, live) = proj.turn_bounds(*start, *end, turn_row.live);
             let visible = &t.messages[..t.visible_len(s.session_revert(session))];
-            let mut end = visible.len();
-            while end > 0 {
-                let start = visible[..end]
-                    .iter()
-                    .rposition(|m| matches!(m, opencode_kit::model::Message::User { .. }))
-                    .map_or(0, |u| u + 1);
-                if start < end {
-                    let live = end == visible.len() && s.is_session_executing(session);
-                    let entries = crate::timeline::entries_in(visible, &visible[start..end], &detail);
-                    let blocks = super::fold_with_flags((session, start), &entries, live, &detail, script_diffs, flatten_cm);
-                    let script_links = super::script_placement_locs(&blocks);
-                    for (bi, b) in blocks.iter().enumerate() {
-                        if let super::Block::Group { key, steps, .. } = b
-                            && key == group_key
-                        {
-                            let after = flat && script_links.get(bi).is_some_and(|&(a, _)| a);
-                            let extra: Vec<Box<str>> = steps
-                                .last()
-                                .and_then(Step::tool_ref)
-                                .filter(|_| after)
-                                .map(|t| Box::<str>::from(t.id))
-                                .into_iter()
-                                .collect();
-                            return tail_skip_for_steps(s, session, group_key, steps, live, Some(&extra), vh);
-                        }
-                    }
-                }
-                end = start.saturating_sub(1);
+            if let crate::timeline::TurnRowKind::Group { after_changes, group, .. } = &turn_row.kind
+                && let Some(last) = group.last()
+                && let Some(slice) = visible.get(*start..*start + last.entry as usize + 1)
+                && let Some(steps) = crate::timeline::group_hash::steps_from_locs(group, slice, script_diffs)
+            {
+                let extra_after = crate::timeline::group_hash::extra_after_for(&steps, flat && *after_changes);
+                return tail_skip_for_steps(s, session, group_key, &steps, live, &extra_after, vh);
             }
-            None
+            let slice = visible.get(*start..end.min(visible.len()))?;
+            let entries = crate::timeline::entries_in(visible, slice, &detail);
+            let blocks = super::fold_with_flags((session, *start), &entries, live, &detail, script_diffs, flatten_cm);
+            let placement = super::script_output_for_blocks(&blocks, flat);
+            let idx = Some(turn_row.block as usize)
+                .filter(|&bi| matches!(blocks.get(bi), Some(super::Block::Group { key, .. }) if key == group_key))
+                .or_else(|| blocks.iter().position(|b| matches!(b, super::Block::Group { key, .. } if key == group_key)))?;
+            let Some(super::Block::Group { steps, .. }) = blocks.get(idx) else {
+                return None;
+            };
+            tail_skip_for_steps(s, session, group_key, steps, live, &placement.after_changes, vh)
         })
         .flatten()
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn tail_skip_for_locs<S: TimelineHost>(
-    s: &S,
-    session: &str,
-    group_key: &str,
-    at: &[Loc],
-    turn: std::ops::Range<usize>,
-    live: bool,
-    extra_after: Option<&[Box<str>]>,
-    vh: f32,
-) -> Option<usize> {
-    if s.active_session_id() != Some(session) || at.is_empty() {
-        return None;
-    }
-    let script_diffs = s.full_codemode(session);
-    s.with_transcript(session, |t| {
-        let messages = t.messages.get(turn)?;
-        let steps: Vec<Step> = at.iter().map(|l| l.step(messages, script_diffs)).collect::<Option<_>>()?;
-        tail_skip_for_steps(s, session, group_key, &steps, live, extra_after, vh)
-    })
-    .flatten()
 }
 
 fn tail_skip_for_steps<S: TimelineHost>(
@@ -86,7 +59,7 @@ fn tail_skip_for_steps<S: TimelineHost>(
     group_key: &str,
     steps: &[Step],
     live: bool,
-    extra_after: Option<&[Box<str>]>,
+    extra_after: &std::collections::HashSet<&str>,
     vh: f32,
 ) -> Option<usize> {
     let runs = plan(steps);
@@ -109,7 +82,7 @@ fn row_height<S: TimelineHost>(
     steps: &[Step],
     live: bool,
     placement: &crate::tools::script::OutputPlacement<'_>,
-    extra_after: Option<&[Box<str>]>,
+    extra_after: &std::collections::HashSet<&str>,
 ) -> f32 {
     let Some(first) = steps.first() else { return ROW_MIN_H };
     match first {
@@ -133,8 +106,7 @@ fn row_height<S: TimelineHost>(
         st if st.tool_ref().is_some() => {
             let Some(t) = st.tool_ref() else { return ROW_MIN_H };
             let c = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
-            let after_changes = placement.after_changes.contains(t.id)
-                || extra_after.is_some_and(|xs| xs.iter().any(|x| x.as_ref() == t.id));
+            let after_changes = placement.after_changes.contains(t.id) || extra_after.contains(t.id);
             let is_shell_msg = c.summary().shell_message;
             let cx = crate::tools::Ctx { session, live: live || is_shell_msg, sticky: 0.0 };
             if crate::tools::shows_body_with(s, cx, &c, after_changes) {

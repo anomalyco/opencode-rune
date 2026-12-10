@@ -52,7 +52,7 @@ pub fn group<S: TimelineHost>(
     session: &str,
     key: &str,
     steps: &[Step],
-    at: impl Into<std::rc::Rc<[Loc]>>,
+    at: &[Loc],
     turn: std::ops::Range<usize>,
     live: bool,
     fade: f32,
@@ -96,7 +96,6 @@ pub fn group<S: TimelineHost>(
     let words_text = named.as_ref().map_or_else(|| label(steps).text(), activity::Activity::text);
     // Keep the trigger bounded by the timeline width so long multi-tool group labels truncate
     // instead of overflowing (`packages/session-ui/src/components/message-part.css:1431-1434`, `opencode#66821`).
-    let at: std::rc::Rc<[Loc]> = at.into();
     let mut trigger = row()
         .key("trigger")
         .role("button")
@@ -115,23 +114,8 @@ pub fn group<S: TimelineHost>(
         .on_press({
             let press_key = key.to_owned();
             let press_session = session.to_owned();
-            let press_at = at.clone();
-            let press_turn = turn.clone();
-            let press_extra: Option<Box<[Box<str>]>> = (!extra_after.is_empty())
-                .then(|| extra_after.iter().copied().map(Box::<str>::from).collect());
             move |s: &mut S, tx: &mut rune::Tx| {
-                crate::disclosure::press_group_lazy(s, tx, &press_key, 0.0, |s, vh| {
-                    super::heights::tail_skip_for_locs(
-                        s,
-                        &press_session,
-                        &press_key,
-                        &press_at,
-                        press_turn.clone(),
-                        live,
-                        press_extra.as_deref(),
-                        vh,
-                    )
-                });
+                super::heights::press_group(s, tx, &press_session, &press_key);
             }
         });
     if live && s.smooth_timeline() {
@@ -214,12 +198,13 @@ pub fn group<S: TimelineHost>(
         let output_after: std::rc::Rc<std::collections::HashMap<String, (String, String)>> = std::rc::Rc::new(
             placement.output_after.into_iter().map(|(k, (sid, text))| (k, (sid.to_owned(), text))).collect(),
         );
-        let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(items.iter().map(|&(i, _)| item_key(steps, &at, i)).collect());
+        let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(items.iter().map(|&(i, _)| item_key(steps, at, i)).collect());
         if skip > 0
             && let Some(first_key) = keys.first()
         {
             s.ends().recall.marks(session).set_tail_anchor(key, first_key);
         }
+        let at: std::rc::Rc<[Loc]> = at.into();
         let flatten = s.flatten_code_mode();
         let has_md_media = steps.iter().any(|st| matches!(st, Step::Text { body } if body.contains("![")));
         let has_diagram = steps.iter().any(|st| matches!(st, Step::Text { body } | Step::Thought { body, .. } if crate::timeline::group_hash::has_mermaid_fence(body)));
