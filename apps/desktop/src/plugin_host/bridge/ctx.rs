@@ -274,8 +274,10 @@ fn contribution(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, kind: ContributionKind, id
 
     let v = vmx.clone();
     method(ctx, handle, "Refresh", move |_, _| {
-        v.half.epoch.set(v.half.epoch.get() + 1);
-        crate::plugin_host::bump();
+        v.half.epoch.set(v.half.epoch.get().wrapping_add(1));
+        if v.half.kind != Kind::Window || !v.half.owns_redraw {
+            crate::plugin_host::bump();
+        }
         Ok(Val::UNDEFINED)
     });
 

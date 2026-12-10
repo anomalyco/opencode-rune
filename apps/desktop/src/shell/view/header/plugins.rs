@@ -311,8 +311,9 @@ fn context_usage(s: &App, info: &SessionInfo, t: Option<&Transcript>) -> Context
         false
     } else if let Some(model_id) = model.filter(|m| !m.is_empty()) {
         let prov = provider.unwrap_or("");
-        let listed = catalog.models.iter().any(|m| m.provider == prov && m.id == model_id);
-        !listed || with_colon_key(prov, model_id, |key| catalog.paid.contains(key))
+        with_colon_key(prov, model_id, |key| {
+            catalog.models.find_key(key).is_none() || catalog.paid.contains(key)
+        })
     } else {
         true
     };
