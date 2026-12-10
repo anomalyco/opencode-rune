@@ -112,7 +112,8 @@ impl PaintTracker {
         let mut rects = self.rects.borrow_mut();
         rects.retain(|k, _| keep(k.as_str()));
         if rects.len().saturating_mul(4) < rects.capacity() && rects.capacity() > 32 {
-            rects.shrink_to(rects.len().saturating_mul(2));
+            let target = rects.len().saturating_mul(2);
+            rects.shrink_to(target);
         }
     }
 
