@@ -95,11 +95,9 @@ impl App {
                     return Some(id.as_str());
                 }
                 Pending::Form { id, session, secret: Some(_), .. }
-                    if !is_child && session.as_str() != active =>
+                    if !is_child && session.as_str() != active && first_secret.is_none() =>
                 {
-                    if first_secret.is_none() {
-                        first_secret = Some(id.as_str());
-                    }
+                    first_secret = Some(id.as_str());
                 }
                 Pending::Permission { id, session, required, .. } => {
                     let (auto_accept, pinned) = *perm_ctx.get_or_insert_with(|| {
@@ -107,7 +105,7 @@ impl App {
                             session_view::dock::permission::QueueState::Showing {
                                 session: cur,
                                 request_id,
-                            } if cur == active => Some(request_id.as_str()),
+                            } if cur.as_str() == active => Some(request_id.as_str()),
                             _ => None,
                         };
                         (self.settings.auto_accept, pinned)

@@ -1,6 +1,7 @@
 //! Deterministic headless `--snap` scenes for native `rune_perf_monitor::ui::PerfPanel`
 //! visual verification across all four docked layouts (zero JS plugins booted).
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use rune::FrameStage;
@@ -18,7 +19,34 @@ use crate::{App, Route};
 
 use rune_psychoscript::Data;
 
-use super::{PERF, PanelMode, install_seeded};
+use super::{CacheBaseline, PERF, PanelMode, SelfDrawFilter, process};
+use crate::shell::tick_cadence::PerfPollClock;
+
+/// Installs a deterministic frozen [`PanelSnapshot`] and layout (used strictly by `--snap` scenes).
+fn install_seeded(
+    app: &mut App,
+    snap: PanelSnapshot,
+    layout: PerfLayout,
+    stage_mode: StageMode,
+) {
+    let slot = app.kernel.slots.get_or_default(&PERF);
+    slot.mode = PanelMode::Seeded;
+    slot.frozen_allocator = None;
+    slot.frozen_residency = None;
+    slot.cache_baseline = CacheBaseline::Unset;
+    slot.poll_clock.set(PerfPollClock::Unpolled);
+    slot.self_draw_filter.set(SelfDrawFilter::Normal);
+    slot.state.set_layout(layout);
+    slot.state.set_stage_mode(stage_mode);
+    process::with_feed(|shared| {
+        slot.state.install_seeded(Rc::new(snap));
+        slot.state.set_export_recording(false);
+        shared.sync_lease_state();
+    });
+    *slot.plugin_live.borrow_mut() = None;
+    slot.cached_spans.borrow_mut().clear();
+    slot.cached_residency.borrow_mut().clear();
+}
 
 /// Returns the deterministic headless `--snap` view override, or `Data::Nil` during live runs
 /// (retained for `Diagnostics.Get("perf.seed")` compatibility).

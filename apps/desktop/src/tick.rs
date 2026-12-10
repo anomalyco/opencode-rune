@@ -85,9 +85,9 @@ const HIDE_SNAPSHOT_COOLDOWN_SECS: f64 = 180.0;
 
 use crate::shell::tick_cadence::{
     BG_SRV_WAKE_KEY, BgServerCadence, BgServerEvent, CADENCE_WAKE_KEY, PollCadence,
-    PollCadenceDecision, PollCadenceEvent, PollCadenceInput, PollMode, QuietStamp, apply_wake,
-    capture_idle_activity, capture_quiet_stamp, step_bg_server_cadence, step_poll_cadence,
-    system_skip_flags,
+    PollCadenceDecision, PollCadenceEvent, PollCadenceInput, PollMode, QuietStamp,
+    SKIP_FILES_QUIET, apply_wake, capture_idle_activity, capture_quiet_stamp,
+    files_has_pending_work, step_bg_server_cadence, step_poll_cadence, system_skip_flags,
 };
 
 /// Precomputed per-system deferral bitmasks (`2 B` per system) keyed by resolved `schedule_id`.
@@ -109,12 +109,48 @@ struct SpanPlan {
     entries: Box<[SystemSpanPlan]>,
 }
 
-/// Reusable pre-stream dock face snapshot so active docks avoid allocating `Option<String>` twice
-/// per streaming frame.
+/// Explicit pre-stream dock face state paired with a reusable buffer so active docks avoid
+/// allocating `Option<String>` twice per streaming frame.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DockFacePresence {
+    #[default]
+    Empty,
+    Shown,
+}
+
 #[derive(Default)]
 struct DockFaceSnap {
-    present: bool,
-    id: String,
+    state: DockFacePresence,
+    buf: String,
+}
+
+impl DockFaceSnap {
+    fn capture(&mut self, current: Option<&str>) {
+        match current {
+            Some(id) => {
+                self.state = DockFacePresence::Shown;
+                if self.buf != id {
+                    self.buf.clear();
+                    self.buf.push_str(id);
+                }
+            }
+            None => {
+                self.state = DockFacePresence::Empty;
+                if self.buf.capacity() > 0 {
+                    self.buf = String::new();
+                }
+            }
+        }
+    }
+
+    fn take_changed(&mut self, current: Option<&str>) -> bool {
+        let asked = match self.state {
+            DockFacePresence::Shown => Some(self.buf.as_str()),
+            DockFacePresence::Empty => None,
+        };
+        self.state = DockFacePresence::Empty;
+        current != asked
+    }
 }
 
 /// Per-frame tick handoff slot carrying `asked_dock_face`, explicit cadence state machines, and
@@ -187,19 +223,37 @@ fn select_poll_cadence(s: &mut App, now: f64, tx: &mut Tx) -> (PollCadenceDecisi
     };
     let tf = ensure_tick_frame(s);
     let mut state = tf.cadence.get();
-    let decision = step_poll_cadence(&mut state, PollCadenceEvent::Begin(input));
+    let mut decision = step_poll_cadence(&mut state, PollCadenceEvent::Begin(input));
     tf.cadence.set(state);
     apply_wake(tx, CADENCE_WAKE_KEY, decision.wake);
+    if decision.mode == PollMode::Quiet && !files_has_pending_work(s) {
+        decision.skip_mask |= SKIP_FILES_QUIET;
+    }
     (decision, stamp)
 }
 
-fn finish_poll_cadence(s: &mut App, now: f64, mode: PollMode, pre_stamp: QuietStamp, tx: &mut Tx) {
+fn finish_poll_cadence(
+    s: &mut App,
+    now: f64,
+    mode: PollMode,
+    skipped_mask: u16,
+    pre_stamp: QuietStamp,
+    tx: &mut Tx,
+) {
     let post_stamp = capture_quiet_stamp(s, tx);
+    let post_active_mask = capture_idle_activity(s).active_gate_mask();
     let tf = ensure_tick_frame(s);
     let mut state = tf.cadence.get();
     let decision = step_poll_cadence(
         &mut state,
-        PollCadenceEvent::Finished { now, mode, pre_stamp, post_stamp },
+        PollCadenceEvent::Finished {
+            now,
+            mode,
+            skipped_mask,
+            pre_stamp,
+            post_stamp,
+            post_active_mask,
+        },
     );
     tf.cadence.set(state);
     apply_wake(tx, CADENCE_WAKE_KEY, decision.wake);
@@ -459,13 +513,7 @@ impl App {
     pub(crate) fn dock_face_changed_since_stream(&self) -> bool {
         let current = self.dock_face_str();
         match self.kernel.slots.try_untracked(&TICK_FRAME) {
-            Some(tf) => {
-                let mut snap = tf.asked_dock_face.borrow_mut();
-                let asked = snap.present.then_some(snap.id.as_str());
-                let diff = current != asked;
-                snap.present = false;
-                diff
-            }
+            Some(tf) => tf.asked_dock_face.borrow_mut().take_changed(current),
             None => current.is_some(),
         }
     }
@@ -478,22 +526,7 @@ pub(crate) fn poll_stream(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         ensure_tick_frame(s);
         let current = s.dock_face_str();
         if let Some(tf) = s.kernel.slots.try_untracked(&TICK_FRAME) {
-            let mut snap = tf.asked_dock_face.borrow_mut();
-            match current {
-                Some(id) => {
-                    snap.present = true;
-                    if snap.id != id {
-                        snap.id.clear();
-                        snap.id.push_str(id);
-                    }
-                }
-                None => {
-                    snap.present = false;
-                    if snap.id.capacity() > 0 {
-                        snap.id = String::new();
-                    }
-                }
-            }
+            tf.asked_dock_face.borrow_mut().capture(current);
         }
     }
     let mut changed = incoming::poll(s, tx);
@@ -690,7 +723,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         };
         (app_changed, run_poll_tail(s, tx, app_changed))
     };
-    finish_poll_cadence(s, now, decision.mode, pre_stamp, tx);
+    finish_poll_cadence(s, now, decision.mode, skip_mask, pre_stamp, tx);
     if app_changed || second_ticked {
         return true;
     }

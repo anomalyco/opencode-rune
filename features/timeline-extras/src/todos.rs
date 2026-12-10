@@ -207,13 +207,6 @@ pub struct Ticks {
     seen_ver: RefCell<Option<SeenVer>>,
 }
 
-impl Ticks {
-    /// True while any completed todo's strikethrough fill animation is stepping.
-    pub fn is_animating(&self) -> bool {
-        !self.growing.is_empty()
-    }
-}
-
 /// A todo finishing: its fill sweeps clockwise from the top, from the half it had round to a
 /// full disc, then springs out past full and back, all about its centre and drawn afresh each
 /// frame from `at`, the host's clock. From halfway through, a clip over its struck words opens
