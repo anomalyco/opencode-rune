@@ -129,7 +129,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn is_window_blurred(&self) -> bool {
-        self.plugins.window_blurred.get()
+        rune::Tracked::untracked(&self.plugins).window_blurred.get()
     }
 
     fn terminal_font(&self) -> (usize, &str) {
@@ -198,7 +198,7 @@ impl TerminalSurfaceHost for App {
             Some(sid),
             href,
             crate::surfaces::browser::links::LinkSource::Terminal,
-            Some(shift),
+            crate::surfaces::browser::links::LinkOpen::Shift(shift),
             tx,
         );
     }
