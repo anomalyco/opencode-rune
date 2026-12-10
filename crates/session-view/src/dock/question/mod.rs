@@ -22,8 +22,9 @@ pub use composer_fold::{
 
 const MAC: bool = cfg!(target_os = "macos");
 
-/// Newly arrived questions ignore submit keys for 800 ms unless the user first navigates or clicks
-/// inside the dock (`TYPING_PAUSE_MS`, `session-question-dock-classic.tsx:30,395-425`).
+/// Newly arrived questions ignore submit keys (`Enter`, `⌘↵` / `Ctrl+↵`, and single-choice `1–9`
+/// auto-submit in composer mode) for 800 ms unless the user first navigates or clicks inside the
+/// dock (`TYPING_PAUSE_MS`, `packages/app/src/session/requests/session-question-dock-classic.tsx:30,395-425`).
 pub const ARRIVAL_ENTER_GUARD_SECS: f64 = 0.8;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -78,10 +79,12 @@ impl ArrivalGuard {
     }
 }
 
+/// Whether the dock is Classic rather than the composer-integrated UI (`general.questionComposer`, `opencode#66825`).
 pub fn classic<S: DockHost>(s: &S) -> bool {
     !s.dock_question_composer()
 }
 
+/// The question's face, Classic or composer-integrated (`opencode#66825`).
 pub fn face<S: DockHost>(s: &S, p: &crate::palette::Pal) -> Option<Vec<rune::El>> {
     match asking(s) {
         Some(f) => {
@@ -175,6 +178,8 @@ impl Dock {
     }
 }
 
+/// Intentional divergence from official (where `onKeyDown` is scoped to the dock DOM node): Rune's
+/// `question_key` runs window-wide (`keys.rs:27`), so widgets outside the dock keep their own keys.
 pub(super) fn focus_in_dock(focused: Option<&str>) -> bool {
     focused.is_none_or(|k| k.starts_with("q-") || k.starts_with("question"))
 }
@@ -183,6 +188,7 @@ pub(super) fn focus_in_options(focused: Option<&str>) -> bool {
     matches!(focused, None | Some("q-custom" | "q-custom-mark")) || focused.is_some_and(|k| k.starts_with("q-opt-") || k.starts_with("q-options-"))
 }
 
+/// Element key taking focus when the dock opens (`land()`, `session-question-dock-classic.tsx:299-305`).
 pub fn initial_focus<S: DockHost>(s: &S) -> String {
     let Some(f) = asking(s) else { return "q-opt-0".to_owned() };
     if s.dock().is_minimized(&f.id) {
@@ -207,9 +213,11 @@ pub(super) fn focused_option(focused: Option<&str>, n: usize, has_custom: bool) 
     }
 }
 
+/// `question-custom-input` (`question-prompt.css:398-409`, `question-prompt-experimental.css`): 6 lines max.
 pub(super) const FIELD_LINE: f32 = 18.0;
 pub(super) const FIELD_MAX_H: f32 = 6.0 * FIELD_LINE;
 
+/// `QuestionSubmitKey` (`question-keys.ts:24`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubmitKey {
     #[default]
@@ -223,6 +231,7 @@ pub enum Enter {
     Select,
 }
 
+/// Desktop's `questionEnter` (`question-keys.ts:29-37`).
 pub fn enter(ev: &KeyEvent, submit: SubmitKey) -> Option<Enter> {
     let m = ev.mods;
     if ev.key != Key::Enter || m.alt {
@@ -234,6 +243,7 @@ pub fn enter(ev: &KeyEvent, submit: SubmitKey) -> Option<Enter> {
     Some(if submit == SubmitKey::ModEnter || m.shift { Enter::Select } else { Enter::Submit })
 }
 
+/// `questionSubmitShortcuts` (`question-submit.ts:4-8`).
 pub(super) fn submit_keys(submit: SubmitKey) -> Vec<String> {
     match submit {
         SubmitKey::Enter => vec!["⏎".to_owned()],
@@ -264,6 +274,7 @@ pub(super) fn field_prompt(f: &Field) -> &str {
     if f.description.is_empty() { &f.title } else { &f.description }
 }
 
+/// `questionProblem` (`packages/app/src/session/requests/question-machine.ts:21-25`, `opencode#67999`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Problem {
     Required,
@@ -343,6 +354,7 @@ pub(super) fn dock<'a, S: DockHost>(s: &'a mut S, f: &Form) -> &'a mut Dock {
     s.dock_mut()
 }
 
+/// Resting highlight index when the list takes focus (`session-question-dock-classic.tsx:287-292`).
 pub(super) fn resting_option<S: DockHost>(s: &S, f: &Form, tab: usize) -> usize {
     let picks = s.dock().picks.get(&f.key(tab));
     rows(&f.fields[tab]).iter().position(|(v, ..)| picks.is_some_and(|p| p.contains(v))).unwrap_or(0)
@@ -376,6 +388,7 @@ pub fn can_insert_text<S: DockHost>(s: &S) -> bool {
     asking(s).is_some_and(|f| editing(s, &f, place(s, &f).0) && !busy(s, &f))
 }
 
+/// Focused custom-answer field marked active for external insertion (`packages/app/src/session/requests/question-machine.ts:204-209`).
 pub fn active_input_mut<S: DockHost>(s: &mut S) -> Option<&mut TextEdit> {
     let f = asking(s)?;
     let (tab, _) = place(s, &f);
@@ -411,6 +424,7 @@ pub(super) fn activate_kept_draft<S: DockHost>(s: &mut S, f: &Form, tab: usize) 
     }
 }
 
+/// Focuses `q-input` without activating custom until typed (`session-question-dock-classic.tsx:730-735`).
 pub(super) fn enter_field<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
     s.composer_edit_mut().focused = false;
     s.dock_mut().typed_mut(&f.id, &f.fields[tab].key).focused = true;
@@ -615,6 +629,7 @@ pub(super) fn toggle_custom<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
     d.focus = rows(&f.fields[tab]).len();
 }
 
+/// Switches questions on `docks.morph` (`session-question-dock-classic.tsx`, `opencode#68559`).
 pub(super) fn jump<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     let (from, _) = place(s, f);
     if tab == from || tab >= f.fields.len() || busy(s, f) {
@@ -633,6 +648,7 @@ pub(super) fn jump<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     }
 }
 
+/// Advances or validates/submits (`session-question-dock-classic.tsx:677-700`, `opencode#67999`).
 pub(super) fn next<S: DockHost>(s: &mut S, f: &Form, tx: &mut Tx) {
     let (tab, _) = place(s, f);
     commit_typing(s, f, tab);

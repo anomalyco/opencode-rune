@@ -227,6 +227,7 @@ pub(super) fn header_tint<S: DockHost>(s: &S, form_id: &str, live: bool) -> bool
     live && s.dock().state.for_form(form_id).is_some_and(|a| a.header_pointer == HeaderPointer::Header)
 }
 
+/// Folds/restores the composer-mode question header (`session-question-dock-classic.tsx:813-835`, `opencode#68559`).
 fn set_fold<S: DockHost>(s: &mut S, f: &Form, minimized: bool, tx: &mut Tx) {
     if !busy(s, f) && s.dock().is_minimized(&f.id) != minimized {
         let (tab, _) = place(s, f);
@@ -237,6 +238,7 @@ fn set_fold<S: DockHost>(s: &mut S, f: &Form, minimized: bool, tx: &mut Tx) {
     }
 }
 
+/// Toggles fold on header click unless text is selected (`foldFromHeader`, `session-question-dock-classic.tsx:841-853`).
 fn fold_from_header<S: DockHost>(s: &mut S, tx: &mut Tx) {
     if tx.text_selection().is_none()
         && let Some(f) = asking(s)
@@ -264,6 +266,7 @@ fn dismiss_button<S: DockHost>(p: &Pal, live: bool, track_action_hover: bool) ->
     if track_action_hover { b.on_hover_change(track_actions_hover::<S>) } else { b }
 }
 
+/// `question-fold-toggle` (`question-answer-composer.css:320-355`).
 fn open_fold_button<S: DockHost>(p: &Pal, live: bool, shown: bool) -> El {
     let btn = el()
         .key("q-minimize")
@@ -295,6 +298,7 @@ fn open_fold_button<S: DockHost>(p: &Pal, live: bool, shown: bool) -> El {
         })
 }
 
+/// Folded restore button beside Dismiss (`session-question-dock-classic.tsx:1019-1035`).
 fn restore_button<S: DockHost>(p: &Pal, live: bool) -> El {
     let b = header_icon_btn(p, "q-minimize", opencode_i18n::t!("session.question.restore"), icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted).rotate(PI), live).expanded(false);
     if !live {

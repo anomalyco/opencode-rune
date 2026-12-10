@@ -17,6 +17,7 @@ const HEAD: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0);
 pub(super) const QUESTION: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
 const HINT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 pub(super) const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
+/// `option-description` (`packages/session-ui/src/components/question-prompt.css`) & `question-custom-input` (`question-prompt.css:397-420`).
 pub(super) const DESC: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(0.05);
 pub(super) const INPUT: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0);
 
@@ -38,6 +39,7 @@ pub(super) fn max_dock_h<S: DockHost>(s: &S) -> Option<f32> {
     s.dock_pane_h().map(|h| (h - PANE_GAP).max(MIN_H))
 }
 
+/// Hidden-bar details scroller (`question-prompt.css:77-85`).
 pub(super) fn details_scroll(tab: usize, max: Option<f32>, outer: El, inner: El) -> El {
     let d = crate::scroller::scroller(format!("q-details-{tab}")).hidden(outer, inner);
     match max {
@@ -87,6 +89,7 @@ pub(super) struct CustomInputSpec<S> {
     pub on_key: fn(&mut S, &KeyEvent, &mut Tx) -> bool,
 }
 
+/// Shared `dir="auto"` custom-answer `textarea` + scroller (`session-question-dock-classic.tsx:725`, `question-prompt.css:361-420`).
 pub(super) fn build_custom_input<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, live: bool, spec: CustomInputSpec<S>) -> El {
     let empty_edit = TextEdit::new("");
     let edit = s.dock().typed.get(&f.key(tab)).unwrap_or(&empty_edit);
@@ -217,14 +220,14 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .into_iter()
         .fold(0.0, f32::max)
         + 24.0;
-    let dismiss_btn = footer_btn(p, "q-dismiss", opencode_i18n::t!("ui.common.dismiss"), Variant::GhostMuted, vec![opencode_i18n::t!("common.key.esc").to_owned()], live, dismiss::<S>);
+    let dismiss_btn = footer_btn::<S>(p, "q-dismiss", opencode_i18n::t!("ui.common.dismiss"), Variant::GhostMuted, vec![opencode_i18n::t!("common.key.esc").to_owned()], live, dismiss::<S>);
     let back_btn = (tab > 0).then(|| {
-        footer_btn(p, "q-back", opencode_i18n::t!("ui.common.back"), Variant::Neutral, crate::keymap::Bind::QuestionBack.keycaps(), live, |s, f, tx| {
+        footer_btn::<S>(p, "q-back", opencode_i18n::t!("ui.common.back"), Variant::Neutral, crate::keymap::Bind::QuestionBack.keycaps(), live, |s: &mut S, f, tx| {
             jump(s, f, place(s, f).0.saturating_sub(1), tx)
         })
     });
     let next_lbl = if last { opencode_i18n::t!("ui.common.submit") } else { opencode_i18n::t!("ui.common.next") };
-    let next_btn = footer_btn(p, "q-next", next_lbl, if last { Variant::Contrast } else { Variant::Neutral }, submit_keys(s.dock_question_submit()), live, next::<S>)
+    let next_btn = footer_btn::<S>(p, "q-next", next_lbl, if last { Variant::Contrast } else { Variant::Neutral }, submit_keys(s.dock_question_submit()), live, next::<S>)
         .w(advance_w)
         .justify_center();
 
@@ -248,10 +251,12 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     Some(vec![body, footer])
 }
 
+/// `--question-feedback-duration: 120ms` (`question-prompt.css`, `[data-keyboard="true"]` = 0s).
 pub(super) fn feedback(keyboard: bool) -> Anim {
     if keyboard { Anim::INSTANT } else { Anim::new(Curve::tween(0.12, Easing::EASE)) }
 }
 
+/// `question-option` (`question-prompt.css:2,186-194,488`, `anomalyco/opencode#66169`).
 fn card(p: &Pal, picked: bool, ring: bool, keyboard: bool) -> El {
     let c = row().w_full().gap(8.0).radius(6.0).fill(p.bg_base).motion(Spring::NONE).hover_motion(crate::style::INSTANT, crate::style::INSTANT);
     let c = if picked {
@@ -301,6 +306,7 @@ fn chevron<S: DockHost>(p: &Pal, minimized: bool, live: bool) -> El {
     })
 }
 
+/// `question-option-check` (`question-prompt.css:255-317`, `question-answer-composer.css:145-147`).
 pub(super) fn mark(p: &Pal, multi: bool, picked: bool, keyboard: bool, unpicked: Option<Color>) -> El {
     let b = el().key("box").size(16.0, 16.0).center().radius(if multi { 4.0 } else { 8.0 }).motion(Spring::NONE);
     let b = if picked {
@@ -319,6 +325,7 @@ pub(super) fn mark(p: &Pal, multi: bool, picked: bool, keyboard: bool, unpicked:
     el().key("mark").size(16.0, 20.0).center().child(b.child(inner.opacity(if picked { 1.0 } else { 0.0 }).opacity_motion(feedback(keyboard))))
 }
 
+/// `keybind-v2` (`keybind.css` `--keybind-transition-duration`).
 pub(super) fn shortcut(p: &Pal, n: usize, picked: bool, keyboard: bool) -> El {
     use crate::keycap::{Size, Tone, fill as cap_fill, ink as cap_ink, optical_offset};
     let ease = feedback(keyboard);
@@ -332,9 +339,10 @@ pub(super) fn shortcut(p: &Pal, n: usize, picked: bool, keyboard: bool) -> El {
     row().key("shortcut").h(20.0).self_center().center_y().child(row().key("cap").w(side).h(side).center().radius(radius).child(fill).child(ring).child(glyph))
 }
 
+/// `question-option[data-custom]` (`question-prompt.css:361-420`, `anomalyco/opencode#66169`).
 fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editing: bool, ring: bool) -> El {
     let (live, i, on) = (!busy(s, f), rows(&f.fields[tab]).len(), s.dock().custom_on(&f.key(tab)));
-    let input = build_custom_input(
+    let input = build_custom_input::<S>(
         s,
         p,
         f,
@@ -409,6 +417,7 @@ fn custom<S: DockHost>(s: &S, p: &Pal, f: &Form, tab: usize, multi: bool, editin
     }
 }
 
+/// Classic dock keyboard navigation (`session-question-dock-classic.tsx:235-247,335-457`).
 pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(f) = asking(s) else { return false };
     if !focus_in_dock(tx.focused()) {
@@ -505,6 +514,7 @@ pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// Keys inside Classic's open custom-answer field (`session-question-dock-classic.tsx:738-771`).
 fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(f) = asking(s) else { return false };
     let (tab, _) = place(s, &f);

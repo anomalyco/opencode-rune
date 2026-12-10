@@ -36,12 +36,15 @@ struct SecretInfo {
     already_set: bool,
 }
 
+fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
 fn parse_info(input: &Value, metadata: &Value) -> SecretInfo {
-    let trimmed = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let name = trimmed(metadata, "name").or_else(|| trimmed(input, "name")).unwrap_or("SECRET").to_owned();
-    let reason = trimmed(input, "reason").map(str::to_owned);
-    let scope = trimmed(metadata, "scope").or_else(|| trimmed(input, "scope")).and_then(EnvSecretScope::parse);
-    let already_set = metadata.get("status").and_then(Value::as_str) == Some("already_set");
+    let name = str_field(metadata, "name").or_else(|| str_field(input, "name")).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("SECRET").to_owned();
+    let reason = str_field(input, "reason").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let scope = str_field(metadata, "scope").or_else(|| str_field(input, "scope")).and_then(EnvSecretScope::parse);
+    let already_set = str_field(metadata, "status") == Some("already_set");
     SecretInfo { name, reason, scope, already_set }
 }
 

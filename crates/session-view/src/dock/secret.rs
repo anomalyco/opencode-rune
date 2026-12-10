@@ -1,6 +1,6 @@
 //! Subagent environment secret request dock (`packages/app/src/session/requests/session-secret-dock.tsx`,
 //! `opencode#68325`) and shared per-form draft state + masked form builder for both the dock
-//! fallback and inline timeline `request_secret` cards.
+//! fallback and inline timeline `request_secret` cards (`crate::tools::secret`, `form.session != active_session`).
 
 use std::collections::HashMap;
 

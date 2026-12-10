@@ -12,6 +12,7 @@ use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 use crate::style::readable;
 
+/// Composer custom-answer input (`question-answer-composer.css:164`).
 const COMPOSER_INPUT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 const FOOTER_H: f32 = 52.0;
 
@@ -42,6 +43,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let header_tint = composer_fold::header_tint(s, &f.id, live);
 
     let text_of = field_prompt(field);
+    // Open prompts with Markdown render formatted; folded clamps to 2 lines (`session-question-dock-classic.tsx:1060`, `opencode#68559`).
     let has_md = !minimized && (text_of.contains('\n') || text_of.contains('`') || text_of.contains("**") || text_of.contains("- "));
     let question = if has_md {
         readable(p, col().key("q-text").w_full().child(crate::timeline::parts::markdown_view::<S>(p, text_of, 1.0, false)))
@@ -49,7 +51,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         let q = text(text_of.to_owned()).key("q-text").font(QUESTION).color(p.text).wrap_anywhere();
         readable(p, if minimized { q.max_lines(2) } else { q })
     };
-    let checked = s.dock().state.for_form(&f.id).filter(|a| !minimized).and_then(|a| a.checked);
+    let checked = (!minimized).then(|| s.dock().state.for_form(&f.id).and_then(|a| a.checked)).flatten();
     let prob = (checked == Some(tab)).then(|| problem(s, &f, tab)).flatten().map(|err| {
         let msg = match err {
             Problem::Required => opencode_i18n::t!("session.question.problem.required").to_owned(),
@@ -76,6 +78,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             let picked = picks.contains(value);
             let prev_picked = i > 0 && picks.contains(&list[i - 1].0);
             let next_picked = i + 1 < n && picks.contains(&list[i + 1].0);
+            // Hovered header steps back unpicked active highlight (`question-answer-composer.css:403-412`, `opencode#68559`).
             let is_active = active == Some(i) && !(header_tint && !picked);
             let base = option_row(p, picked, is_active, prev_picked, next_picked, desc.is_empty())
                 .key(format!("q-opt-{i}"))
@@ -83,6 +86,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .label(label.clone());
             let row_el = attach_option_content(base, p, OptionContent { multi, idx: i, label, desc, picked, instant: reduced, unpicked: Some(p.layer1), gap: 2.0 });
             let row_el = if live {
+                // Listbox `q-options-{tab}` is the single Tab stop (`session-question-dock-classic.tsx:81`); single-choice clicks advance (`opencode#68047`).
                 row_el
                     .focusable(false)
                     .on_hover_change(move |s: &mut S, inside: bool, _tx: &mut Tx| {
@@ -110,10 +114,12 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
             };
             answers = answers.child(row_el);
         }
+        // Negative inline margins reach 6 pt from card edges (`question-answer-composer.css:93-105`).
         crate::scroller::scroller(format!("q-scroll-{}-{tab}", f.id))
             .hidden(col().shrink().min_h(0.0).ml(-10.0).mr(-6.0).transition(dock_fade(s)), answers)
     });
 
+    // `question-body` (`question-answer-composer.css:21`, `packages/session-ui/src/components/question-prompt.css:23`).
     let body = col()
         .key("question")
         .w_full()
@@ -137,12 +143,14 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         return Some(vec![body]);
     }
 
+    // Bottom composer card & kept faint draft + custom mark (`question-answer-composer.css:70-75,139-171,216-262`,
+    // `session-question-dock-classic.tsx:195-200,689-700,1031-1047,1096-1120`, `opencode#67990`, `opencode#67999`, `opencode#68047`).
     let (allow_custom, on) = (has_custom(field), s.dock().custom_on(&k));
     let empty_edit = TextEdit::new("");
     let shown_edit = s.dock().typed.get(&k).unwrap_or(&empty_edit);
     let has_text = !shown_edit.text.trim().is_empty();
     let (unchosen, custom_chosen, mark_shown) = (!on && has_text, on && has_text, shown_edit.focused || has_text);
-    let input = build_custom_input(
+    let input = build_custom_input::<S>(
         s,
         p,
         &f,
@@ -255,6 +263,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     Some(vec![body, footer])
 }
 
+/// Composer option row (`question-answer-composer.css:50-137`).
 fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picked: bool, single_line: bool) -> El {
     let (top_r, bot_r) = (if picked && prev_picked { 0.0 } else { 6.0 }, if picked && next_picked { 0.0 } else { 6.0 });
     let bg = match (picked, active) {
@@ -267,6 +276,7 @@ fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picke
     if single_line { r.center_y() } else { r.items_start() }
 }
 
+/// Composer question dock keys (`listKeys` + `nav`, `packages/app/src/session/requests/session-question-dock-classic.tsx:346-465,524-530`, `opencode#67989`, `opencode#68047`).
 pub fn key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(f) = asking(s) else { return false };
     let (tab, _) = place(s, &f);
@@ -406,6 +416,7 @@ fn jump_to_field<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     tx.focus("q-input", false);
 }
 
+/// Escapes `q-input` back to listbox/Dismiss while keeping draft (`packages/app/src/session/requests/session-question-dock-classic.tsx:891-900`).
 fn leave_composer_field<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     blur_typing(s, f, tab);
     let n = rows(&f.fields[tab]).len();
@@ -432,6 +443,7 @@ fn enter_answer<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     next(s, f, tx);
 }
 
+/// Composer focus landing on arrival/tab switch (`session-question-dock-classic.tsx:274-284,337-343,392`).
 pub(super) fn land<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     let n = rows(&f.fields[tab]).len();
     if has_custom(&f.fields[tab]) && (n == 0 || (s.dock().custom_on(&f.key(tab)) && has_typed_text(s, f, tab, false))) {
@@ -444,6 +456,7 @@ pub(super) fn land<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     }
 }
 
+/// Composer custom-field keys (`session-question-dock-classic.tsx:880-942`).
 fn typed_key<S: DockHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(f) = asking(s) else { return false };
     let (tab, _) = place(s, &f);
