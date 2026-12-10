@@ -8,8 +8,7 @@
 
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_core::Waker;
@@ -167,7 +166,7 @@ pub(super) enum Outbound {
 pub(super) struct Outbox {
     tx: Sender<Outbound>,
     #[cfg(not(target_arch = "wasm32"))]
-    wake: Arc<polling::Poller>,
+    wake: native::ReactorWake,
     #[cfg(target_arch = "wasm32")]
     bell: u64,
 }
@@ -176,7 +175,7 @@ impl Outbox {
     fn send(&self, out: Outbound) {
         if self.tx.send(out).is_ok() {
             #[cfg(not(target_arch = "wasm32"))]
-            self.wake.notify().ok();
+            self.wake.notify();
             #[cfg(target_arch = "wasm32")]
             web::ring(self.bell);
         }
@@ -238,7 +237,6 @@ impl CallSink {
 
 pub(super) struct Shared {
     state: Mutex<InnerState>,
-    cv: Condvar,
 }
 
 pub(super) struct InnerState {
@@ -279,7 +277,6 @@ impl Conn {
 /// Handle to a background client MCP WebSocket worker. Closes cleanly when dropped.
 pub struct ClientMcp {
     shared: Arc<Shared>,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl ClientMcp {
@@ -311,27 +308,16 @@ impl ClientMcp {
 
     /// Closes the WebSocket cleanly (`1000 Normal`) and stops reconnecting without blocking on slow dials.
     pub fn close(&mut self) {
-        let can_join = {
-            let mut st = lock(&self.shared.state);
-            // A dial in flight can take its whole timeout: don't wait for it.
-            let dialing = matches!(st.conn, Conn::Dialing);
-            if let Conn::Open { tcp, out, .. } = std::mem::replace(&mut st.conn, Conn::Closed) {
-                if let Some(tcp) = tcp {
-                    tcp.shutdown(Shutdown::Read).ok();
-                }
-                // The worker may be asleep on the socket; it sees `Closed` once woken.
-                #[cfg(not(target_arch = "wasm32"))]
-                out.wake.notify().ok();
-                #[cfg(target_arch = "wasm32")]
-                web::ring(out.bell);
+        let mut st = lock(&self.shared.state);
+        if let Conn::Open { tcp, out, .. } = std::mem::replace(&mut st.conn, Conn::Closed) {
+            if let Some(tcp) = tcp {
+                tcp.shutdown(Shutdown::Read).ok();
             }
-            !dialing
-        };
-        self.shared.cv.notify_all();
-        if let Some(h) = self.handle.take()
-            && can_join
-        {
-            drop(h.join());
+            // The shared reactor may be asleep on the poller; it sees `Closed` once woken.
+            #[cfg(not(target_arch = "wasm32"))]
+            out.wake.notify();
+            #[cfg(target_arch = "wasm32")]
+            web::ring(out.bell);
         }
     }
 }
@@ -382,25 +368,15 @@ impl Server {
     fn connect_client_mcp_sink(&self, options: ClientMcpOptions, calls: CallSink, waker: Waker) -> ClientMcp {
         let shared = Arc::new(Shared {
             state: Mutex::new(InnerState { conn: Conn::Dialing, tools: options.tools.clone(), tools_gen: 0 }),
-            cv: Condvar::new(),
         });
         let worker_shared = shared.clone();
         let server = self.clone();
         // A page's own WebSocket, on a task of the page's event loop (`client_mcp_web.rs`).
         #[cfg(target_arch = "wasm32")]
-        {
-            web::start(server, options, calls, waker, worker_shared);
-            return ClientMcp { shared, handle: None };
-        }
+        web::start(server, options, calls, waker, worker_shared);
         #[cfg(not(target_arch = "wasm32"))]
-        let thread_name = format!("opencode-mcp-{}", options.name);
-        #[cfg(not(target_arch = "wasm32"))]
-        let handle = std::thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || native::run_worker(server, options, calls, waker, worker_shared))
-            .ok();
-        #[cfg(not(target_arch = "wasm32"))]
-        ClientMcp { shared, handle }
+        native::start(server, options, calls, waker, worker_shared);
+        ClientMcp { shared }
     }
 
     /// True when both [`Server`] handles point at the same base URL with the same auth credentials.

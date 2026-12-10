@@ -2,107 +2,202 @@
 //! its server's stream events, which the server's copy took once and each window reacts to
 //! (`windows::peer`, `events`).
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
 use opencode_kit::client::{Incoming, Ticket, TicketKind};
 use opencode_kit::model::{Pending, SessionInfo};
+use opencode_kit::servers::ServerKey;
 use rune::{Tracked, Tx};
 
 use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, stop, windows};
 
-/// Takes what came in since the last poll. A delivered prompt has no entrance: no snapshot of
-/// the old transcript or queues is needed to render the new state.
-pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    const MAX_REPLIES: usize = 32;
-    const REPLY_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
-    let mut changed = false;
-    let bounded = !crate::headless() || crate::harness_writes();
-    let started = rune::time::Instant::now();
-    let mut replied = 0usize;
-    let mut touched = false;
-    let mut has_more = false;
-    loop {
-        if bounded && (replied >= MAX_REPLIES || (replied >= 1 && started.elapsed() >= REPLY_SLICE)) {
-            has_more = true;
-            break;
-        }
-        let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { break };
-        if !touched {
-            // A reply only this window heard changes the data its server's windows share.
-            windows::peer::touch(s);
-            touched = true;
-        }
-        changed |= reply(s, m, tx);
-        replied += 1;
-    }
-    let (heard, more_heard) = windows::peer::heard(s);
-    if has_more || more_heard {
-        tx.wake_after(std::time::Duration::ZERO);
-    }
-    for h in heard {
-        let is_status = matches!(
-            &*h,
-            crate::events::Heard::Message(m)
-                if matches!(**m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_))
-        );
-        if !is_status {
-            changed |= reconnect::heard(s);
-        }
-        changed |= match &*h {
-            crate::events::Heard::Event(e) => {
-                if crate::motion_log::wanted() { s.diag.motion_events.note(&e.ty); }
-                // Snapshot pre-removal inbox order before `react_live` mutates `sessions`, then
-                // let Inbox layout open the successor on server-pushed `session.deleted` / `session.archived`
-                // (`packages/app/src/shell/tabs/tabs.tsx:739-810`, `opencode#66558`).
-                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") {
-                    s.record_inbox_shown();
-                }
-                let open_deleted = (e.ty == "session.deleted")
-                    .then(|| {
-                        let Route::Session { id: open, server } = &*s.route else { return None };
-                        if *server != crate::servers::runtime::current() {
-                            return None;
-                        }
-                        let sid = e.data["sessionID"].as_str()?;
-                        (open == sid || e.done.deleted.iter().any(|d| d == open)).then(|| open.clone())
-                    })
-                    .flatten();
-                let gone = open_deleted.is_some();
-                let reacted = s.react_live(e, tx);
-                let mut moved = false;
-                if e.ty == "session.deleted" && let Some(id) = e.data["sessionID"].as_str() {
-                    let server = crate::servers::runtime::active(s).clone();
-                    if let Some(archive) = s.sidebar_inbox.archives.get_mut(&server) {
-                        archive.list.retain(|a| a.id != id && !e.done.deleted.iter().any(|d| d == &a.id));
-                    }
-                    s.close_browser_tabs_for_session(id);
-                    crate::session_menu::unread::set(s, &server, id, false);
-                    crate::session_menu::preferences::forget(s, &server, id);
-                    crate::pickers::saved::forget(s, id);
-                    let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
-                    for del in &ids {
-                        crate::panels::width::forget_session_compact(s, del);
-                    }
-                    crate::tabs::snooze::forget(s, &server, &ids);
-                    moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
-                } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
-                    let server = crate::servers::runtime::active(s).clone();
-                    moved = s.on_server_inbox_removed(&server, id, &[], true, tx);
-                }
-                if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
-                    crate::session_state::missing(s, &open_id, tx);
-                }
-                // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
-                // archive here does (`tabs::strip_motion`), unless its page was showing: that
-                // page changes, and lands at once.
-                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
-                    tx.animated();
-                }
-                reacted | gone | moved
+const MAX_REPLIES: usize = 12;
+const MAX_HEARD: usize = 16;
+const STREAM_SLICE: std::time::Duration = std::time::Duration::from_micros(800);
+
+/// Explicit per-server stream-drain phase so bursts of replies and SSE events share one tight
+/// frame budget without starving either lane or mixing items across peer replacements.
+#[derive(Default)]
+enum DrainPhase {
+    #[default]
+    Idle,
+    /// Replies hit the slice budget before checking `peer::heard`; pull `heard` first next frame.
+    HeardFirst,
+    /// `peer::heard` yielded more events than fit in one frame; drain `queued` FIFO first.
+    DrainingHeard { token: u64, queued: VecDeque<Rc<crate::events::Heard>> },
+}
+
+#[derive(Default)]
+struct StreamBacklog(RefCell<HashMap<ServerKey, DrainPhase>>);
+
+static STREAM_BACKLOG: opencode_kernel::Slot<StreamBacklog> = opencode_kernel::Slot::new();
+
+struct DrainBudget {
+    bounded: bool,
+    started: rune::time::Instant,
+    touched: bool,
+    changed: bool,
+}
+
+impl DrainBudget {
+    fn over_slice(&self) -> bool { self.bounded && self.started.elapsed() >= STREAM_SLICE }
+
+    fn drain_replies(&mut self, s: &mut App, tx: &mut Tx) -> bool {
+        let mut replied = 0usize;
+        loop {
+            if self.bounded && (replied >= MAX_REPLIES || (replied >= 1 && self.started.elapsed() >= STREAM_SLICE)) {
+                return true;
             }
-            crate::events::Heard::Message(m) => message(s, (**m).clone(), tx),
-        };
+            let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { return false };
+            if !self.touched {
+                // A reply only this window heard changes the data its server's windows share.
+                windows::peer::touch(s);
+                self.touched = true;
+            }
+            self.changed |= reply(s, m, tx);
+            replied += 1;
+        }
     }
+
+    fn drain_heard(&mut self, s: &mut App, tx: &mut Tx, queued: &mut VecDeque<Rc<crate::events::Heard>>) -> bool {
+        let mut reacted = 0usize;
+        while let Some(h) = queued.pop_front() {
+            self.changed |= react_heard(s, &h, tx);
+            reacted += 1;
+            if self.bounded && !queued.is_empty() && (reacted >= MAX_HEARD || self.started.elapsed() >= STREAM_SLICE) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pull_and_drain_heard(&mut self, s: &mut App, tx: &mut Tx, peer_token: u64) -> (DrainPhase, bool) {
+        let (heard, more_heard) = windows::peer::heard(s);
+        if heard.is_empty() { return (DrainPhase::Idle, more_heard); }
+        let mut queued: VecDeque<Rc<crate::events::Heard>> = heard.into();
+        let hit = self.drain_heard(s, tx, &mut queued);
+        if !queued.is_empty() { (DrainPhase::DrainingHeard { token: peer_token, queued }, true) }
+        else { (DrainPhase::Idle, more_heard || hit) }
+    }
+
+    fn drain_replies_then_heard(&mut self, s: &mut App, tx: &mut Tx, peer_token: u64) -> (DrainPhase, bool) {
+        let replies_more = self.drain_replies(s, tx);
+        if replies_more || self.over_slice() { (DrainPhase::HeardFirst, true) }
+        else { self.pull_and_drain_heard(s, tx, peer_token) }
+    }
+}
+
+/// Takes what came in since the last poll within a shared per-frame slice budget, waking the next
+/// frame immediately when more replies or stream events remain.
+pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    let mut b = DrainBudget {
+        bounded: !crate::headless() || crate::harness_writes(),
+        started: rune::time::Instant::now(),
+        touched: false,
+        changed: false,
+    };
+    let server_key = crate::servers::runtime::active(s).clone();
+    let peer_token = windows::peer::token(s);
+    let prev = s
+        .kernel
+        .slots
+        .try_untracked(&STREAM_BACKLOG)
+        .and_then(|slot| slot.0.borrow_mut().remove(&server_key))
+        .unwrap_or_default();
+
+    let (next_phase, wake_now) = match prev {
+        DrainPhase::DrainingHeard { token, mut queued } if token == peer_token => {
+            let hit = b.drain_heard(s, tx, &mut queued);
+            if !queued.is_empty() { (DrainPhase::DrainingHeard { token, queued }, true) }
+            else if hit || b.over_slice() { (DrainPhase::Idle, true) }
+            else { b.drain_replies_then_heard(s, tx, peer_token) }
+        }
+        DrainPhase::HeardFirst => {
+            let (phase, heard_more) = b.pull_and_drain_heard(s, tx, peer_token);
+            if !matches!(phase, DrainPhase::Idle) { (phase, true) }
+            else if b.over_slice() { (DrainPhase::Idle, true) }
+            else {
+                let replies_more = b.drain_replies(s, tx);
+                (if replies_more { DrainPhase::HeardFirst } else { DrainPhase::Idle }, replies_more || heard_more)
+            }
+        }
+        DrainPhase::Idle | DrainPhase::DrainingHeard { .. } => b.drain_replies_then_heard(s, tx, peer_token),
+    };
+
+    if !matches!(next_phase, DrainPhase::Idle) {
+        s.kernel.slots.get_or_default_untracked(&STREAM_BACKLOG).0.borrow_mut().insert(server_key, next_phase);
+    }
+    if wake_now { tx.wake_after(std::time::Duration::ZERO); }
     s.poll_recent_reload(tx);
-    changed |= s.settle_picks();
+    b.changed | s.settle_picks()
+}
+
+fn react_heard(s: &mut App, h: &crate::events::Heard, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let is_status = matches!(
+        h,
+        crate::events::Heard::Message(m)
+            if matches!(**m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_))
+    );
+    if !is_status {
+        changed |= reconnect::heard(s);
+    }
+    changed |= match h {
+        crate::events::Heard::Event(e) => {
+            if crate::motion_log::wanted() { s.diag.motion_events.note(&e.ty); }
+            // Snapshot pre-removal inbox order before `react_live` mutates `sessions`, then
+            // let Inbox layout open the successor on server-pushed `session.deleted` / `session.archived`
+            // (`packages/app/src/shell/tabs/tabs.tsx:739-810`, `opencode#66558`).
+            if matches!(e.ty.as_str(), "session.deleted" | "session.archived") {
+                s.record_inbox_shown();
+            }
+            let open_deleted = (e.ty == "session.deleted")
+                .then(|| {
+                    let Route::Session { id: open, server } = &*s.route else { return None };
+                    if *server != crate::servers::runtime::current() {
+                        return None;
+                    }
+                    let sid = e.data["sessionID"].as_str()?;
+                    (open == sid || e.done.deleted.iter().any(|d| d == open)).then(|| open.clone())
+                })
+                .flatten();
+            let gone = open_deleted.is_some();
+            let reacted = s.react_live(e, tx);
+            let mut moved = false;
+            if e.ty == "session.deleted" && let Some(id) = e.data["sessionID"].as_str() {
+                let server = crate::servers::runtime::active(s).clone();
+                if let Some(archive) = s.sidebar_inbox.archives.get_mut(&server) {
+                    archive.list.retain(|a| a.id != id && !e.done.deleted.iter().any(|d| d == &a.id));
+                }
+                s.close_browser_tabs_for_session(id);
+                crate::session_menu::unread::set(s, &server, id, false);
+                crate::session_menu::preferences::forget(s, &server, id);
+                crate::pickers::saved::forget(s, id);
+                let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
+                for del in &ids {
+                    crate::panels::width::forget_session_compact(s, del);
+                }
+                crate::tabs::snooze::forget(s, &server, &ids);
+                moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
+            } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
+                let server = crate::servers::runtime::active(s).clone();
+                moved = s.on_server_inbox_removed(&server, id, &[], true, tx);
+            }
+            if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
+                crate::session_state::missing(s, &open_id, tx);
+            }
+            // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
+            // archive here does (`tabs::strip_motion`), unless its page was showing: that
+            // page changes, and lands at once.
+            if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+                tx.animated();
+            }
+            reacted | gone | moved
+        }
+        crate::events::Heard::Message(m) => message(s, (**m).clone(), tx),
+    };
     changed
 }
 
@@ -230,9 +325,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             let parent = info.parent.clone();
             let revert_sid = info.revert().map(|b| (info.id.clone(), b.to_owned()));
-            let root = s.root_of(&info.id).to_owned();
-            let tab_before = s.tab_status(&root);
-            let (changed, visible_meta) = match s.session_index(&info.id) {
+            let (visible_meta, root_and_tab) = match s.session_index(&info.id) {
                 Some(idx) => {
                     let old = &rune::Tracked::untracked(&s.sessions)[idx];
                     info.viewed = info.viewed.max(old.viewed);
@@ -252,6 +345,8 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                         let new_cost = info.cost;
                         let same_cost = old_cost.to_bits() == new_cost.to_bits();
                         info.id = old.id.clone();
+                        let root = s.root_of(&info.id).to_owned();
+                        let tab_before = s.tab_status(&root);
                         let cell_id = rune::Tracked::id(&s.sessions);
                         let before = rune::Tracked::version(&s.sessions);
                         let before_cost_epoch = crate::session_cost::sessions_cost_version(s);
@@ -278,39 +373,53 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                                 }
                             }
                         }
+                        (meta, Some((root, tab_before)))
+                    } else {
+                        (false, None)
                     }
-                    (any, meta)
                 }
                 None => {
+                    let root = s.root_of(&info.id).to_owned();
+                    let tab_before = s.tab_status(&root);
                     s.sessions.push(info);
-                    (true, true)
+                    (true, Some((root, tab_before)))
                 }
             };
             if let Some((sid, boundary)) = revert_sid {
                 s.unpack_cold_for_revert(&sid, &boundary);
             }
-            if changed {
+            if root_and_tab.is_some() {
                 s.session_search.invalidate();
             }
             if let Some(missing) = parent.and_then(|p| s.missing_ancestor(&p)) {
                 s.fetch_info(&missing);
             }
-            if let crate::Route::Session { id, server } = (*s.route).clone()
-                && server == *crate::servers::runtime::active(s)
-                && (id == sid || s.root_of(&id) == root)
-            {
+            let worktree_id = match &*s.route {
+                Route::Session { id, server }
+                    if server == crate::servers::runtime::active(s)
+                        && (id.as_str() == sid.as_str()
+                            || s.root_of(id) == root_and_tab.as_ref().map_or_else(|| s.root_of(&sid), |(r, _)| r.as_str())) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            };
+            if let Some(id) = worktree_id {
                 s.ensure_session_worktrees(&id, false);
             }
             crate::rewind::read_sessions(s);
             if visible_meta {
                 s.note_tab_titles();
             }
+            let Some((root, tab_before)) = root_and_tab else {
+                return promoted || recent_changed;
+            };
             let tab_after = s.tab_status(&root);
             let shown_here = matches!(&*s.route, crate::Route::Home)
                 || s.tab_layout() == crate::layout_state::TabLayout::Inbox
                 || s.kernel.slots.get(&crate::switcher::SWITCHER).is_open()
                 || matches!(&*s.route, crate::Route::Session { id, .. } if s.root_of(id) == root);
-            return promoted || recent_changed || visible_meta || tab_before != tab_after || (changed && shown_here);
+            return promoted || recent_changed || visible_meta || tab_before != tab_after || shown_here;
         }
         Incoming::Children { sessions, .. } => return s.children_listed(sessions) || link_changed,
         Incoming::Messages { session, messages } => {
@@ -327,6 +436,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if cold {
                 s.launch.cold_transcripts.remove(&session);
             }
+            let has_inbox = Tracked::untracked(&s.inboxes).contains_key(&session);
             let echoes = &mut s.composer_ext.attach.echoes;
             let has_gap = s.kernel.slots.untracked(&crate::events::STREAM_GAPS).0.contains_key(&session);
             let gaps_slot = &mut s.kernel.slots;
@@ -334,7 +444,11 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 let before_reconcile = t.messages.len();
                 attachments::reconcile(echoes, t, &messages);
                 let echo_dropped = t.messages.len() != before_reconcile;
-                let delivered: Vec<String> = messages.iter().map(|m| m.id().to_owned()).collect();
+                let delivered: Vec<String> = if has_inbox {
+                    messages.iter().map(|m| m.id().to_owned()).collect()
+                } else {
+                    Vec::new()
+                };
                 let dirty = if has_gap
                     && let Some(gapped) = gaps_slot.get_mut(&crate::events::STREAM_GAPS).0.get_mut(&session)
                 {
@@ -348,7 +462,9 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             });
             crate::subagents::marks::note_transcript(s, &session);
             reconnect::page_in(s, &session);
-            s.settle_inbox(&session, &delivered);
+            if has_inbox {
+                s.settle_inbox(&session, &delivered);
+            }
             if (first || cold) && s.route == Route::here(session.clone()) {
                 // Guarantee 8: the first load of the open session lands, nothing grows in. One
                 // read up from its end (a place kept from the last run) stays where it is: landing
@@ -482,13 +598,22 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.stops.reconcile(&reconciled);
             reconnect::active(s, &reconciled);
             // A stop the server hasn't confirmed yet stays stopped, whichever window pressed it.
-            *s.running = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
+            let next: std::collections::HashSet<String> = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
+            if *Tracked::untracked(&s.running) != next {
+                let old = std::mem::replace(&mut *s.running, next);
+                if !old.is_empty() {
+                    opencode_ui::drop_off_ui(old);
+                }
+            }
         }
         Incoming::Projects(projects) => {
             s.stops.active_sync.projects_landed();
             s.session_search.invalidate();
             tx.animated();
-            *s.projects = projects;
+            let old = std::mem::replace(&mut *s.projects, projects);
+            if !old.is_empty() {
+                opencode_ui::drop_off_ui(old);
+            }
             s.sort_projects();
         }
         Incoming::DefaultDirectory(directory) => crate::start_location::answered(s, directory),
@@ -539,17 +664,32 @@ impl App {
     pub(super) fn apply_deleted(&mut self, sid: &str) -> (bool, Vec<String>) {
         let mut gone = vec![sid.to_owned()];
         let mut at = 0;
-        while at < gone.len() {
-            let parent = gone[at].clone();
-            gone.extend(self.sessions.iter().filter(|s| s.parent.as_deref() == Some(parent.as_str())).map(|s| s.id.to_string()));
-            at += 1;
+        {
+            let sessions = Tracked::untracked(&self.sessions);
+            while at < gone.len() {
+                let children: Vec<String> = sessions
+                    .iter()
+                    .filter(|s| s.parent.as_deref() == Some(gone[at].as_str()))
+                    .map(|s| s.id.to_string())
+                    .collect();
+                gone.extend(children);
+                at += 1;
+            }
         }
-        let before = self.sessions.len();
-        self.sessions.retain(|s| !gone.iter().any(|id| id == &s.id));
-        let mut removed = self.sessions.len() != before;
+        let mut removed = if Tracked::untracked(&self.sessions).iter().any(|s| gone.iter().any(|id| id == &s.id)) {
+            let before = Tracked::untracked(&self.sessions).len();
+            self.sessions.retain(|s| !gone.iter().any(|id| id == &s.id));
+            self.sessions.len() != before
+        } else {
+            false
+        };
         for id in &gone {
-            removed |= self.running.remove(id);
-            removed |= self.inboxes.remove(id).is_some();
+            if Tracked::untracked(&self.running).contains(id) {
+                removed |= self.running.remove(id);
+            }
+            if Tracked::untracked(&self.inboxes).contains_key(id) {
+                removed |= self.inboxes.remove(id).is_some();
+            }
         }
         (removed, gone)
     }
