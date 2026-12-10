@@ -77,6 +77,7 @@ fn setup(s: &mut App) {
     st.selection = select::Selection::Empty;
     st.naming = Default::default();
     st.drag = Default::default();
+    st.history = Default::default();
 }
 
 fn pick(s: &mut App) {

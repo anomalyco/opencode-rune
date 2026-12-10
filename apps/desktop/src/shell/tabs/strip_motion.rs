@@ -106,6 +106,9 @@ pub(crate) fn mark_coming(s: &mut App, uid: &str, tx: &mut Tx) {
 /// If ⇧⌘T is pressed before a pending interactive tab close finishes leaving the strip, cancels
 /// that pending close and focuses the tab back immediately.
 pub(crate) fn cancel_closing_tab(s: &mut App, tx: &mut Tx) -> bool {
+    if !s.kernel.slots.untracked(&STRIP_MOTION).close.iter().any(|c| !c.archived_only) {
+        return false;
+    }
     let uid = {
         let pending = s.kernel.slots.get_mut(&STRIP_MOTION);
         let Some(pos) = pending.close.iter().rposition(|c| !c.archived_only) else {
@@ -115,6 +118,24 @@ pub(crate) fn cancel_closing_tab(s: &mut App, tx: &mut Tx) -> bool {
     };
     s.select_tab(&uid, tx);
     true
+}
+
+/// Drops any pending interactive (`!archived_only`) close for `uid` when the user re-selects or
+/// re-opens the tab before its 50 ms page-settle window elapses.
+pub(crate) fn cancel_user_close(s: &mut App, uid: &str) {
+    if s.kernel.slots.untracked(&STRIP_MOTION).close.iter().any(|c| !c.archived_only && c.uid == uid) {
+        s.kernel.slots.get_mut(&STRIP_MOTION).close.retain(|c| c.archived_only || c.uid != uid);
+    }
+}
+
+/// Strips tabs waiting to close from `order` so ⌘1–9 and adjacent tab stepping skip them during
+/// the 50 ms page-settle window.
+pub(crate) fn without_closing(s: &App, mut order: Vec<String>) -> Vec<String> {
+    let close = &s.kernel.slots.get(&STRIP_MOTION).close;
+    if !close.is_empty() {
+        order.retain(|u| !close.iter().any(|c| c.uid == *u));
+    }
+    order
 }
 
 /// Shows session `id` on `server` again as it showed before its archive (`was`), as Undo and
@@ -205,6 +226,7 @@ fn poll(s: &mut App, tx: &mut Tx) -> bool {
         let Some((server, id)) = s.tabs.iter().find(|t| t.uid() == entry.uid).map(|t| (t.server.clone(), t.id.clone())) else {
             continue;
         };
+        let was_shown = s.current_tab().as_deref() == Some(entry.uid.as_str());
         if entry.archived_only {
             // Its archive refused and put back meanwhile, on whichever server it lives: it stays.
             let kept = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.archived.is_none())).unwrap_or(false);
@@ -213,10 +235,13 @@ fn poll(s: &mut App, tx: &mut Tx) -> bool {
             }
             saw_archive_close = true;
         } else {
+            // Re-focused meanwhile during the 50 ms settle window: keep the tab open.
+            if was_shown {
+                continue;
+            }
             saw_user_close = true;
         }
         // Shown again meanwhile, it closes as a tab does: its page changes and lands at once.
-        let was_shown = s.current_tab().as_deref() == Some(entry.uid.as_str());
         settled |= was_shown;
         moved |= !was_shown && !coming.contains(&entry.uid);
         s.close_tab(&entry.uid, tx);
@@ -262,45 +287,63 @@ impl App {
         }
     }
 
-    /// Captures a tab's sidebar section or manual tab group before it closes.
+    /// Captures a tab's active sidebar section or manual tab group before it closes, matching
+    /// `App::nav_surface` precedence (`TabGroups` over `Sections`).
     pub(crate) fn closed_tab_group(&self, tab: &Tab) -> Option<ClosedGroup> {
-        crate::tabs::sections::closed_membership(self, &tab.uid())
-            .or_else(|| crate::tabs::groups::closed_membership(self, tab))
+        use crate::tabs::actions::NavSurface;
+        match self.nav_surface() {
+            NavSurface::TabGroups => crate::tabs::groups::closed_membership(self, tab),
+            NavSurface::Sections | NavSurface::ConsolidatedSections => {
+                crate::tabs::sections::closed_membership(self, &tab.uid())
+            }
+            _ => None,
+        }
     }
 
-    /// Updates sidebar sections and manual tab groups immediately after `tab` is removed.
+    /// Updates enabled sidebar sections / manual tab groups immediately after `tab` is removed;
+    /// allocates nothing and dirties neither slot when both experiments are off.
     pub(crate) fn notify_tab_closed_groups(&mut self, tab: &Tab) {
-        crate::tabs::sections::on_tab_closed(self, &tab.uid());
-        crate::tabs::groups::on_tab_closed(self, tab);
+        if self.settings.sidebar_sections() {
+            crate::tabs::sections::on_tab_closed(self, tab);
+        }
+        if self.settings.tab_groups() {
+            crate::tabs::groups::on_tab_closed(self, tab);
+        }
     }
 
-    /// Insertion index in `self.tabs` when reopening `entry`, keeping existing sidebar sections
-    /// anchored where they currently stand.
+    /// Insertion index in `self.tabs` when reopening `entry` onto the active grouping surface.
     pub(crate) fn reopen_insert_index(&self, entry: &ClosedTab, append: bool) -> usize {
+        use crate::tabs::actions::NavSurface;
         if append {
             return self.tabs.len();
         }
-        match &entry.group {
-            Some(ClosedGroup::Section { id, member_index, .. }) => {
-                crate::tabs::sections::reopen_tab_index(self, id, *member_index, entry.index)
+        match (self.nav_surface(), &entry.group) {
+            (NavSurface::TabGroups, Some(ClosedGroup::ManualGroup { id, member_index, .. })) => {
+                crate::tabs::groups::reopen_tab_index(self, id, *member_index, entry.index)
             }
-            Some(ClosedGroup::ManualGroup { id, .. }) => {
-                crate::tabs::groups::reopen_tab_index(self, id, entry.index)
-            }
-            None => entry.index.min(self.tabs.len()),
+            (
+                NavSurface::Sections | NavSurface::ConsolidatedSections,
+                Some(ClosedGroup::Section { id, member_index, .. }),
+            ) => crate::tabs::sections::reopen_tab_index(self, id, *member_index, entry.index),
+            _ => entry.index.min(self.tabs.len()),
         }
     }
 
-    /// Restores a reopened tab's sidebar section or manual tab group membership.
+    /// Restores a reopened tab's sidebar section or manual tab group membership when that grouping
+    /// surface is currently active.
     pub(crate) fn restore_closed_tab_group(&mut self, tab: &Tab, group: Option<&ClosedGroup>, activate: bool) {
-        match group {
-            Some(ClosedGroup::Section { id, name, member_index, collapsed }) => {
+        use crate::tabs::actions::NavSurface;
+        match (self.nav_surface(), group) {
+            (NavSurface::TabGroups, Some(ClosedGroup::ManualGroup { id, name, color, member_index })) => {
+                crate::tabs::groups::restore_closed(self, tab, id, name, color, *member_index, activate);
+            }
+            (
+                NavSurface::Sections | NavSurface::ConsolidatedSections,
+                Some(ClosedGroup::Section { id, name, member_index, collapsed }),
+            ) => {
                 crate::tabs::sections::restore_closed(self, &tab.uid(), id, name, *member_index, *collapsed, activate);
             }
-            Some(ClosedGroup::ManualGroup { id, name, color }) => {
-                crate::tabs::groups::restore_closed(self, tab, id, name, color, activate);
-            }
-            None => {}
+            _ => {}
         }
     }
 

@@ -379,6 +379,7 @@ impl App {
         #[cfg(feature = "frame-profile")]
         let _profile = crate::tab_profile::scope("select_tab");
         let Some(tab) = self.tab(key).cloned() else { return self.open_mode(key, mode, tx) };
+        crate::tabs::strip_motion::cancel_user_close(self, &tab.uid());
         let changing = self.current_tab().as_deref() != Some(tab.uid().as_str());
         if changing && (tab.is_draft() || tab.server != *crate::servers::runtime::active(self)) {
             crate::shell::memory_reclaim::on_tab_switched(self);
@@ -509,38 +510,23 @@ impl App {
     /// right-to-left so successive ⇧⌘T reopens restore original positions, removes them in one
     /// pass, and navigates once to a surviving tab (or Home) if the active tab was among them.
     pub fn close_tabs_bulk(&mut self, keys: &[String], tx: &mut Tx) {
-        if keys.is_empty() {
-            return;
-        }
+        if keys.is_empty() { return; }
         tx.instant();
         let removed: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
-        let indices: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| removed.contains(t.uid().as_str()))
-            .map(|(i, _)| i)
-            .collect();
-        if indices.is_empty() {
-            return;
-        }
+        let indices: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| removed.contains(t.uid().as_str())).map(|(i, _)| i).collect();
+        if indices.is_empty() { return; }
         crate::tabs::groups::remember_auto(self);
-        let first_idx = indices[0];
-        let current = self.current_tab();
+        let (first_idx, current) = (indices[0], self.current_tab());
         let shown = current.as_deref().is_some_and(|c| indices.iter().any(|&i| self.tabs[i].uid() == c));
-        let remaining_uids: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| !removed.contains(t.uid().as_str()))
-            .map(Tab::uid)
-            .collect();
-        let next = (!remaining_uids.is_empty())
-            .then(|| remaining_uids[first_idx.min(remaining_uids.len() - 1)].clone());
+        let remaining_uids: Vec<String> = self.tabs.iter().filter(|t| !removed.contains(t.uid().as_str())).map(Tab::uid).collect();
+        let next = (!remaining_uids.is_empty()).then(|| remaining_uids[first_idx.min(remaining_uids.len() - 1)].clone());
 
         if !shown && self.animate_sidebar_tabs() { tx.animated(); }
-        let groups: Vec<_> = indices.iter().map(|&i| self.closed_tab_group(&self.tabs[i])).collect();
+        let has_groups = self.settings.tab_groups() || self.settings.sidebar_sections();
+        let mut groups = if has_groups { indices.iter().map(|&i| self.closed_tab_group(&self.tabs[i])).collect() } else { Vec::new() };
         let mut closed_sessions: Vec<(opencode_kit::servers::ServerKey, String)> = Vec::new();
-        for (i, group) in indices.into_iter().zip(groups).rev() {
+        for i in indices.into_iter().rev() {
+            let group = groups.pop().flatten();
             let tab = self.tabs.remove(i);
             self.notify_tab_closed_groups(&tab);
             let uid = tab.uid();
@@ -598,21 +584,19 @@ impl App {
         self.save_tabs();
     }
 
-    /// ⇧⌘T: the newest closed tab back in its place.
+    /// ⇧⌘T: cancels a pending interactive close first, else reopens the newest closed tab.
     pub(crate) fn reopen_tab(&mut self, tx: &mut Tx) {
+        let inbox = self.tab_layout() == crate::layout_state::TabLayout::Inbox;
+        if !inbox && crate::tabs::strip_motion::cancel_closing_tab(self, tx) {
+            return;
+        }
         // The side panel's tab when it closed since the last titlebar tab (`reopensSideTab`,
         // `use-session-commands.tsx:129-136`), wherever focus is.
         let side = self.panel_session_id().and_then(|sid| self.kernel.slots.get(&crate::panels::SIDE).sessions.get(sid)).and_then(|s| s.closed.first()).map(|c| c.closed_ms);
         if side.is_some_and(|side| self.gestures.tab_closed_ms.is_none_or(|tab| side >= tab)) && self.reopen_closed_side_tab(None, tx) {
             return;
         }
-        if self.tab_layout() == crate::layout_state::TabLayout::Inbox {
-            return;
-        }
-        if crate::tabs::strip_motion::cancel_closing_tab(self, tx) {
-            return;
-        }
-        self.reopen_closed(None, false, tx);
+        if !inbox { self.reopen_closed(None, false, tx); }
     }
 
     /// Reopens closed tab `target` (or the newest), at its old index or, with `append`, at the
@@ -720,7 +704,7 @@ impl App {
     /// the active sidebar or titlebar layout, read from the same helpers each view renders.
     pub(crate) fn nav_order(&self) -> Vec<String> {
         let plain = || self.tabs.iter().filter(|t| self.tab_in_strip(t)).map(Tab::uid).collect::<Vec<_>>();
-        match self.nav_surface() {
+        let order = match self.nav_surface() {
             NavSurface::Inbox => {
                 let ui = self.kernel.slots.get(&crate::restore::RESTORE).inbox;
                 let drafts = crate::view::inbox::draft_ids(self);
@@ -757,7 +741,8 @@ impl App {
             NavSurface::NewNavSessions => crate::shell::navigation::list::visible_uids(self),
             NavSurface::NewNavTabs => crate::shell::navigation::tabs::visible_uids(self),
             NavSurface::Narrow | NavSurface::PlainTabs => plain(),
-        }
+        };
+        crate::tabs::strip_motion::without_closing(self, order)
     }
 
     /// The tab, pinned session, recent/customize row, or inbox row the open page belongs to.

@@ -19,6 +19,7 @@ pub mod recently_closed;
 pub mod sections;
 pub mod snooze;
 pub mod strip_motion;
+pub(crate) mod undo_history;
 
 use opencode_servers::tabs as doc;
 use opencode_kit::servers::{ServerKey, TabKey};
@@ -217,7 +218,7 @@ pub const CLOSED_LIMIT: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClosedGroup {
     Section { id: String, name: String, member_index: usize, collapsed: bool },
-    ManualGroup { id: String, name: String, color: &'static str },
+    ManualGroup { id: String, name: String, color: &'static str, member_index: usize },
 }
 
 /// A closed session tab and the place it had (`TabStorage.ClosedTab`). `prompted`: its session

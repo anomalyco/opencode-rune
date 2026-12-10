@@ -20,24 +20,6 @@ const MENU_TRIGGER: &str = "tab-groups-menu";
 const FADE: f32 = 16.0;
 const GLIDE: Spring = Spring::new(0.22, 0.0);
 
-fn tab_transition(reduced_motion: bool) -> rune::Transition {
-    if reduced_motion {
-        rune::Transition::none()
-    } else {
-        rune::Transition::scale(0.96)
-            .springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.20, 0.0)))
-            .hold_layout()
-    }
-}
-
-fn section_transition(reduced_motion: bool) -> rune::Transition {
-    if reduced_motion {
-        rune::Transition::none()
-    } else {
-        rune::Transition::opacity().springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.18, 0.0)))
-    }
-}
-
 /// Filter field and automatic grouping menu above the side tabs (`VerticalTabGroupsControls`).
 pub(super) fn controls(s: &App, p: &Pal) -> El {
     let st = tg::state(s);
@@ -134,7 +116,7 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
         Some(groups) => {
             // Share the exact visible-order helper with `App::nav_order()` without recomputing `metas`
             // and `groups` a second time.
-            let shortcuts = tg::visible_uids_from(s, &groups);
+            let shortcuts = crate::tabs::strip_motion::without_closing(s, tg::visible_uids_from(s, &groups));
             let show_hints = crate::tab_hints::shown(s);
             let st = tg::state(s);
             let mut sections = col()
@@ -180,7 +162,7 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
         .w_full()
         .gap(2.0)
         .motion(GLIDE)
-        .transition(section_transition(*s.appearance_state.reduced_motion))
+        .transition(block_transition(*s.appearance_state.reduced_motion))
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
             tx.live_only();
             s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(layout_key.clone(), r);
