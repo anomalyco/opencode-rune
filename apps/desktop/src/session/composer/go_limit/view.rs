@@ -1,7 +1,7 @@
 //! View rendering for the OpenCode Go usage-limit & subscription-standing composer tray.
 
 use opencode_i18n::t;
-use opencode_kit::model::{GoActionKind, GoWindow};
+use opencode_kit::model::{GoActionKind, GoProduct, GoWindow};
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED, dock_w};
@@ -44,8 +44,8 @@ fn window_label(window: GoWindow) -> &'static str {
     }
 }
 
-fn action_label(kind: GoActionKind, product_teams: bool) -> String {
-    let product = if product_teams { "Go Teams" } else { "Go" };
+fn action_label(kind: GoActionKind, product: GoProduct) -> String {
+    let product = product.plan_name();
     match kind {
         GoActionKind::Renew => t!("session.goAction.renew", product = product),
         GoActionKind::Pay => t!("session.goAction.pay").to_owned(),
@@ -58,8 +58,8 @@ fn action_label(kind: GoActionKind, product_teams: bool) -> String {
 }
 
 fn next_title_and_body(next: &GoNext) -> (String, Option<String>) {
-    // Titles name OpenCode, as the TUI's notices do; action labels keep short `Go` / `Go Teams`.
-    let plan = if next.product_teams { "OpenCode Go Teams" } else { "OpenCode Go" };
+    // Titles name OpenCode, as the TUI's notices do; action labels keep short `Go` / `Go Plus` / `Go Teams`.
+    let plan = next.product.opencode_name();
     match next.kind {
         GoNextKind::EmptyBalance { go_balance, admin_only } => {
             let title = if go_balance {
@@ -144,7 +144,7 @@ pub(crate) fn tray(s: &App, p: &Pal, session_id: &str) -> Option<El> {
     match &current.next {
         Some(next) => {
             for (index, action) in next.actions.iter().enumerate() {
-                let label = action_label(action.kind, next.product_teams);
+                let label = action_label(action.kind, next.product);
                 action_els.push(link_btn(format!("session-go-next-{index}"), label, action.url.clone(), index == 0 && !has_free));
             }
         }

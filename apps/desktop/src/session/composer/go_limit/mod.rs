@@ -16,8 +16,8 @@ use std::collections::HashSet;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
 use opencode_kit::model::{
-    GoAction, GoActionKind, GoFundingSource, GoReason, GoWindow, Message, ModelRef, NoticeKind,
-    decode_go_limit_legacy, decode_go_refusal, has_raw_go_action, legacy_go_link,
+    GoAction, GoActionKind, GoFundingSource, GoProduct, GoReason, GoWindow, Message, ModelRef,
+    NoticeKind, decode_go_limit_legacy, decode_go_refusal, has_raw_go_action, legacy_go_link,
 };
 use rune::{Tracked, Tx};
 use serde_json::Value;
@@ -54,7 +54,7 @@ pub enum GoNextKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoNext {
     pub kind: GoNextKind,
-    pub product_teams: bool,
+    pub product: GoProduct,
     pub actions: Vec<GoAction>,
 }
 
@@ -193,7 +193,7 @@ fn model_key_for(s: &App, session_id: &str) -> Option<String> {
 /// (`next()` in `packages/app/src/session/composer/go-limit-tray.tsx:136-216`).
 fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNext> {
     let refusal = decode_go_refusal(body)?;
-    let product_teams = refusal.product.as_deref() == Some("go-teams");
+    let product = GoProduct::from_product(refusal.product.as_deref());
     let raw_action = has_raw_go_action(body);
     let actions: Vec<GoAction> = [refusal.action, refusal.secondary].into_iter().flatten().collect();
 
@@ -207,7 +207,7 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
                 go_balance: source == GoFundingSource::GoBalance,
                 admin_only: actions.is_empty(),
             },
-            product_teams,
+            product,
             actions,
         });
     }
@@ -218,7 +218,7 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
         if admin_only && (refusal.workspace.is_none() || raw_action) {
             return None;
         }
-        return Some(GoNext { kind: GoNextKind::Limit { window, admin_only }, product_teams, actions });
+        return Some(GoNext { kind: GoNextKind::Limit { window, admin_only }, product, actions });
     }
 
     if actions.is_empty() {
@@ -226,18 +226,18 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
     }
 
     match refusal.reason? {
-        GoReason::Ended => Some(GoNext { kind: GoNextKind::AccessEnded, product_teams, actions }),
+        GoReason::Ended => Some(GoNext { kind: GoNextKind::AccessEnded, product, actions }),
         GoReason::Lapsed => {
             let body_kind = match actions.first().map(|a| a.kind) {
                 Some(GoActionKind::Pay) => LapsedBody::Pay,
                 Some(GoActionKind::UpdatePayment) => LapsedBody::UpdatePayment,
                 _ => LapsedBody::None,
             };
-            Some(GoNext { kind: GoNextKind::AccessLapsed { body_kind }, product_teams, actions })
+            Some(GoNext { kind: GoNextKind::AccessLapsed { body_kind }, product, actions })
         }
         GoReason::Paused => Some(GoNext {
             kind: GoNextKind::AccessPaused { resumes_at: refusal.resumes_at },
-            product_teams,
+            product,
             actions,
         }),
         GoReason::None | GoReason::Upcoming => None,
