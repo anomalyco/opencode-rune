@@ -326,6 +326,23 @@ fn flush_open_tab_previews(host: &mut dyn RestoreHost, skip_id: Option<&str>) {
     }
 }
 
+/// Cheap O(1) check whether a live settled session has an unpersisted copy waiting to encode.
+fn live_copy_due(host: &dyn RestoreHost, server: &ServerKey, id: &str) -> bool {
+    if *server != host.active_server() {
+        return false;
+    }
+    let Some(t) = host.transcript(id) else { return false };
+    if t.messages.is_empty() || host.has_pages_gap(id) || is_busy(host, id, &t.messages) {
+        return false;
+    }
+    let cold = host.is_cold_transcript(id) || (t.has_cold() && t.messages.len() < crate::copies::MESSAGES);
+    if cold {
+        return false;
+    }
+    let msg_stamp = stamp(&t.messages, host.transcript_version(id));
+    crate::copies::copy_due(host, server, id, msg_stamp, false)
+}
+
 /// Encodes and stores/queues a live settled session when leaving it on the exact tick it settled
 /// (before a worker populated `deferred`) or when flushing an unlanded worker on close/quit.
 fn flush_live_session_copy(host: &mut dyn RestoreHost, server: &ServerKey, id: &str, sync: bool) {
@@ -402,20 +419,29 @@ pub fn poll_preview(host: &mut dyn RestoreHost, now: bool) {
         PreviewDebounceEffect::Run { flush_departed_live } => (false, flush_departed_live),
         PreviewDebounceEffect::DeferIncoming { flush_departed_live } => (true, flush_departed_live),
     };
-    if (!defer_incoming || flush_departed_live || host.restore().copies.has_deferred())
-        && let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref())
-    {
+    if let Some((prev_server, prev_id)) = crate::copies::track_shown(host, current_route.as_ref()) {
         // Flush any pre-encoded `v7` copy directly (survives tab-close eviction & server swap).
-        crate::copies::flush_deferred_session(host, &prev_server, &prev_id);
+        if host.restore().copies.has_deferred() {
+            crate::copies::flush_deferred_session(host, &prev_server, &prev_id);
+        }
         // Catch a turn that settled on the exact tick of switching away (if transcript is live).
+        // During rapid tab switching (`!flush_departed_live`), record dirty departed sessions
+        // without cloning messages so they encode once the route settles or on urgent close/quit.
         if flush_departed_live {
             flush_live_session_copy(host, &prev_server, &prev_id, now);
+        } else if live_copy_due(host, &prev_server, &prev_id) {
+            host.restore().copies.note_dirty_departed(prev_server, prev_id);
         }
     }
     let skip_id = if now { active_superseding_deferred(host, current_route.as_ref()) } else { None };
     crate::copies::flush_due_deferred(host, current_route.as_ref(), now, skip_id);
     if defer_incoming {
         return;
+    }
+    for (srv, id) in host.restore().copies.take_dirty_departed() {
+        if current_route.as_ref().is_none_or(|(cs, ci)| *cs != srv || *ci != id) {
+            flush_live_session_copy(host, &srv, &id, now);
+        }
     }
     if now {
         let active = host.active_session_id().map(str::to_owned);

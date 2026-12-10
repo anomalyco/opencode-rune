@@ -580,6 +580,8 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: b
     let r = host.restore();
     r.versions.set(after);
     r.full_drafts_ver.set(after.map(full_drafts_key));
+    r.last_seen_route.set(after.map(|a| a.route));
+    RouteDraftDebounce::reset(&r.route_draft_debounce);
 }
 
 /// Journals typed composer draft edits and deletions immediately while layout/tab/side rows wait
@@ -591,6 +593,7 @@ fn flush_drafts_immediate(
     now: f64,
     tx: &mut rune::Tx,
 ) {
+    let prev_seen_route = host.restore().last_seen_route.replace(Some(v.route));
     let Some(mut prev) = *persisted else { return };
     if prev.hydrated != v.hydrated {
         return;
@@ -601,7 +604,9 @@ fn flush_drafts_immediate(
         RouteDraftDebounce::reset(&host.restore().route_draft_debounce);
         return;
     }
-    if full_dirty && prev.route != v.route {
+    let route_moved = prev_seen_route.is_some_and(|r| r != v.route);
+    let route_pending = host.restore().route_draft_debounce.get().is_pending();
+    if full_dirty && (route_moved || route_pending) {
         let mut d = host.restore().route_draft_debounce.get();
         let effect = d.step(RouteDraftDebounceEvent::RouteDirty {
             route: v.route,
@@ -611,7 +616,10 @@ fn flush_drafts_immediate(
         host.restore().route_draft_debounce.set(d);
         match effect {
             RouteDraftDebounceEffect::Skip => return,
-            RouteDraftDebounceEffect::WakeAt(at) => { tx.wake_at(at); return; }
+            RouteDraftDebounceEffect::WakeAt(at) => {
+                tx.wake_at(at);
+                return;
+            }
             RouteDraftDebounceEffect::FlushNow => {}
         }
     } else {
@@ -655,6 +663,7 @@ pub fn poll_restore_debounced(host: &mut dyn RestoreHost, now: f64, tx: &mut run
     if !persists {
         let r = host.restore();
         r.versions.set(Some(v));
+        r.last_seen_route.set(Some(v.route));
         mark_debounce_flushed(r);
         return;
     }

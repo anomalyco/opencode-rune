@@ -92,6 +92,31 @@ module.exports = plugin.defineWindow((ctx) => {
         cancelRouteTimer();
     });
 
+    function isSurfaceOpen() {
+        return (
+            Popover.IsOpen("main") ||
+            Popover.IsOpen("list") ||
+            Layout.PanelState("main") === "visible" ||
+            Layout.Narrow()
+        );
+    }
+
+    function isRouteSettled() {
+        return routeState === null || routeState.pace.kind !== "debouncing";
+    }
+
+    function clearRouteIfActive() {
+        if (
+            routeState !== null &&
+            (routeState.pace.kind !== "idle" ||
+                routeState.server !== null ||
+                routeState.target !== null ||
+                routeState.shown !== null)
+        ) {
+            dispatchRoute({ type: "route.clear" });
+        }
+    }
+
     function dispatchRoute(event) {
         if (disposed) {
             return;
@@ -108,6 +133,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 const token = effect.token;
                 routeTimer = task.delay(effect.delay, () => {
                     routeTimer = null;
+                    if (!isSurfaceOpen()) {
+                        clearRouteIfActive();
+                        return;
+                    }
                     dispatchRoute({ type: "route.due", token });
                 });
             } else if (effect.type === "cancel-route") {
@@ -119,7 +148,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function resolveDirectory(directory) {
-        dispatchRoute({ type: "route.seen", directory });
+        dispatchRoute({ type: "route.seen", server: Servers.Current() || "", directory });
         return routeState != null && routeState.shown != null ? routeState.shown : directory;
     }
     let env = null;
@@ -136,6 +165,7 @@ module.exports = plugin.defineWindow((ctx) => {
         servers: (json) => getLists().servers(json),
         // Every location's `/api/mcp`, keeping what the lists show until it reads again.
         invalidate: () => getLists().invalidate(env, "mcp", null),
+        isRouteSettled,
         redraw,
     };
     env = {
@@ -150,6 +180,7 @@ module.exports = plugin.defineWindow((ctx) => {
         Toast,
         state,
         mcp: mcpEnv,
+        isRouteSettled,
         redraw,
     };
 
@@ -213,9 +244,7 @@ module.exports = plugin.defineWindow((ctx) => {
     // Each open reads the lists afresh, and a copied path's mark goes with the popover.
     function toggle() {
         if (!Popover.IsOpen("main")) {
-            if (routeState !== null) {
-                dispatchRoute({ type: "route.reset" });
-            }
+            clearRouteIfActive();
             state.opens += 1;
             for (const [key, action] of Object.entries(state.actions)) {
                 if (action.status === "copied") {
@@ -223,6 +252,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
             }
             redraw();
+        } else {
+            clearRouteIfActive();
         }
         Popover.Toggle({
             id: "main",
@@ -277,9 +308,7 @@ module.exports = plugin.defineWindow((ctx) => {
         render: (_view, _props) => {
             const session = Sessions.Routed();
             if (session == null) {
-                if (routeState !== null) {
-                    dispatchRoute({ type: "route.clear" });
-                }
+                clearRouteIfActive();
                 return null;
             }
             const directory = resolveDirectory(session.directory);
@@ -327,8 +356,8 @@ module.exports = plugin.defineWindow((ctx) => {
             const session = Sessions.Routed();
             const data = props.data;
             if (session == null || data == null) {
-                if (session == null && routeState !== null) {
-                    dispatchRoute({ type: "route.clear" });
+                if (session == null) {
+                    clearRouteIfActive();
                 }
                 return null;
             }
@@ -395,9 +424,7 @@ module.exports = plugin.defineWindow((ctx) => {
         render: (view, props) => {
             const session = Sessions.Get(props.sessionId);
             if (session == null || !ofProject(session)) {
-                if (routeState !== null) {
-                    dispatchRoute({ type: "route.clear" });
-                }
+                clearRouteIfActive();
                 return null;
             }
             const lists = getLists();
@@ -427,9 +454,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             hover: "surface-hover",
                             hoverTransition: "instant",
                             onPress: () => {
-                                if (routeState !== null) {
-                                    dispatchRoute({ type: "route.reset" });
-                                }
+                                clearRouteIfActive();
                                 state.opens += 1;
                                 redraw();
                                 Layout.OpenDrawerView(I18n.T(service), { service });

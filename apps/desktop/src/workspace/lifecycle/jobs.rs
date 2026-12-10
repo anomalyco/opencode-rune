@@ -31,6 +31,32 @@ fn shrink_pending_if_empty(q: &mut VecDeque<Apply>) {
 /// What a finished job does to the app.
 pub type Apply = Box<dyn FnOnce(&mut App, &mut Tx) + Send>;
 
+/// Explicit fairness turn state machine preventing starvation between window and server job queues
+/// when the per-frame slice budget expires mid-drain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QueueTurn {
+    #[default]
+    WindowFirst,
+    ServerFirst,
+}
+
+enum QueueTurnEvent {
+    BeginPoll,
+    DeferServer,
+    DeferWindow,
+}
+
+impl QueueTurn {
+    fn step(&mut self, event: QueueTurnEvent) -> Self {
+        let prev = *self;
+        *self = match event {
+            QueueTurnEvent::BeginPoll | QueueTurnEvent::DeferWindow => Self::WindowFirst,
+            QueueTurnEvent::DeferServer => Self::ServerFirst,
+        };
+        prev
+    }
+}
+
 /// Server-scoped half of [`Jobs`] (`picker_reads` and off-thread `job` reply channel/overflow),
 /// parked directly on each server [`crate::servers::runtime::Half`] without allocating unused
 /// window-scoped channels.
@@ -68,9 +94,9 @@ pub struct Jobs {
     window_rx: Receiver<Apply>,
     /// FIFO overflow for window jobs snapshotted before execution so `later()` still lands next poll.
     window_pending: RefCell<VecDeque<Apply>>,
-    /// Window-scoped fairness toggle: when a window slice yields with pending items and skips
-    /// server jobs on this frame, the next live poll drains server jobs first to prevent starvation.
-    server_next: Cell<bool>,
+    /// Explicit fairness turn machine: alternates queue priority whenever a frame slice yields
+    /// with pending work so neither queue starves.
+    turn: Cell<QueueTurn>,
 }
 
 impl Default for Jobs {
@@ -81,7 +107,7 @@ impl Default for Jobs {
             window_tx,
             window_rx,
             window_pending: RefCell::new(VecDeque::new()),
-            server_next: Cell::new(false),
+            turn: Cell::new(QueueTurn::WindowFirst),
         }
     }
 }
@@ -146,28 +172,69 @@ impl App {
         matches!(*self.source, Source::Live { allow_send: true, .. }) && self.fixture_run.stage.is_none()
     }
 
-    fn snapshot_server_pending(&self) -> bool {
+    fn step_turn(&self, event: QueueTurnEvent) -> QueueTurn {
+        let mut turn = self.jobs.turn.get();
+        let prev = turn.step(event);
+        self.jobs.turn.set(turn);
+        prev
+    }
+
+    fn has_pending_server_jobs(&self) -> bool {
         let srv = &self.jobs.server;
+        if !srv.server_pending.borrow().is_empty() {
+            return true;
+        }
         if let Ok(first) = srv.rx.try_recv() {
-            let mut q = srv.server_pending.borrow_mut();
-            q.push_back(first);
-            q.extend(srv.rx.try_iter());
+            srv.server_pending.borrow_mut().push_back(first);
             true
         } else {
-            !srv.server_pending.borrow().is_empty()
+            false
         }
     }
 
-    fn snapshot_window_pending(&self) -> bool {
+    fn has_pending_window_jobs(&self) -> bool {
         let jobs = &self.jobs;
+        if !jobs.window_pending.borrow().is_empty() {
+            return true;
+        }
         if let Ok(first) = jobs.window_rx.try_recv() {
-            let mut q = jobs.window_pending.borrow_mut();
-            q.push_back(first);
-            q.extend(jobs.window_rx.try_iter());
+            jobs.window_pending.borrow_mut().push_back(first);
             true
         } else {
-            !jobs.window_pending.borrow().is_empty()
+            false
         }
+    }
+
+    fn snapshot_server_pending(&self, limit: Option<usize>) -> bool {
+        let srv = &self.jobs.server;
+        let mut q = srv.server_pending.borrow_mut();
+        match limit {
+            Some(cap) => {
+                // Pull at most `cap + 1` items so `!q.is_empty()` detects carryover in O(cap)
+                // without unboundedly draining a channel burst into `VecDeque` on one frame.
+                while q.len() <= cap {
+                    let Ok(item) = srv.rx.try_recv() else { break };
+                    q.push_back(item);
+                }
+            }
+            None => q.extend(srv.rx.try_iter()),
+        }
+        !q.is_empty()
+    }
+
+    fn snapshot_window_pending(&self, limit: Option<usize>) -> bool {
+        let jobs = &self.jobs;
+        let mut q = jobs.window_pending.borrow_mut();
+        match limit {
+            Some(cap) => {
+                while q.len() <= cap {
+                    let Ok(item) = jobs.window_rx.try_recv() else { break };
+                    q.push_back(item);
+                }
+            }
+            None => q.extend(jobs.window_rx.try_iter()),
+        }
+        !q.is_empty()
     }
 
     fn drain_server_jobs(
@@ -178,7 +245,7 @@ impl App {
         started: Instant,
     ) -> (usize, bool) {
         // Snapshot channel before executing so newly enqueued work preserves strict next-poll FIFO.
-        if !self.snapshot_server_pending() {
+        if !self.snapshot_server_pending(bounded.then_some(max_jobs)) {
             return (0, false);
         }
         let mut ran = 0usize;
@@ -221,7 +288,7 @@ impl App {
         started: Instant,
     ) -> (usize, bool) {
         // Snapshot before executing so callbacks invoking `self.later(...)` always land next poll.
-        if !self.snapshot_window_pending() {
+        if !self.snapshot_window_pending(bounded.then_some(max_jobs)) {
             return (0, false);
         }
         let mut ran = 0usize;
@@ -259,43 +326,47 @@ impl App {
     pub(crate) fn poll_jobs(&mut self, tx: &mut Tx) -> bool {
         let bounded = !crate::headless() || crate::harness_writes();
         let started = Instant::now();
-        let prioritize_server = bounded && self.jobs.server_next.replace(false);
-        let mut any = if prioritize_server {
-            let (srv_ran, srv_more) = self.drain_server_jobs(tx, bounded, MAX_JOBS_PER_FRAME, started);
-            if srv_more {
-                // `server_next` was cleared above, so window jobs run first on the next tick.
-                srv_ran > 0
-            } else {
-                let rem = MAX_JOBS_PER_FRAME.saturating_sub(srv_ran);
-                if bounded && srv_ran > 0 && (rem == 0 || started.elapsed() >= JOB_SLICE_BUDGET) {
-                    if self.snapshot_window_pending() {
-                        tx.wake_after(Duration::ZERO);
-                    }
-                    true
+        let turn = if bounded { self.step_turn(QueueTurnEvent::BeginPoll) } else { QueueTurn::WindowFirst };
+        let mut any = match turn {
+            QueueTurn::ServerFirst => {
+                let (srv_ran, srv_more) = self.drain_server_jobs(tx, bounded, MAX_JOBS_PER_FRAME, started);
+                if srv_more {
+                    self.step_turn(QueueTurnEvent::DeferWindow);
+                    srv_ran > 0
                 } else {
-                    let (win_ran, win_more) = self.drain_window_jobs(tx, bounded, rem.max(1), started);
-                    if win_more {
-                        self.jobs.server_next.set(true);
+                    let rem = MAX_JOBS_PER_FRAME.saturating_sub(srv_ran);
+                    if bounded && srv_ran > 0 && (rem == 0 || started.elapsed() >= JOB_SLICE_BUDGET) {
+                        if self.has_pending_window_jobs() {
+                            self.step_turn(QueueTurnEvent::DeferWindow);
+                            tx.wake_after(Duration::ZERO);
+                        }
+                        true
+                    } else {
+                        let (win_ran, win_more) = self.drain_window_jobs(tx, bounded, rem.max(1), started);
+                        if win_more {
+                            self.step_turn(QueueTurnEvent::DeferServer);
+                        }
+                        srv_ran > 0 || win_ran > 0
                     }
-                    srv_ran > 0 || win_ran > 0
                 }
             }
-        } else {
-            let (win_ran, win_more) = self.drain_window_jobs(tx, bounded, MAX_JOBS_PER_FRAME, started);
-            if win_more {
-                self.jobs.server_next.set(true);
-                win_ran > 0
-            } else {
-                let rem = MAX_JOBS_PER_FRAME.saturating_sub(win_ran);
-                if bounded && win_ran > 0 && (rem == 0 || started.elapsed() >= JOB_SLICE_BUDGET) {
-                    if self.snapshot_server_pending() {
-                        self.jobs.server_next.set(true);
-                        tx.wake_after(Duration::ZERO);
-                    }
-                    true
+            QueueTurn::WindowFirst => {
+                let (win_ran, win_more) = self.drain_window_jobs(tx, bounded, MAX_JOBS_PER_FRAME, started);
+                if win_more {
+                    self.step_turn(QueueTurnEvent::DeferServer);
+                    win_ran > 0
                 } else {
-                    let (srv_ran, _) = self.drain_server_jobs(tx, bounded, rem.max(1), started);
-                    win_ran > 0 || srv_ran > 0
+                    let rem = MAX_JOBS_PER_FRAME.saturating_sub(win_ran);
+                    if bounded && win_ran > 0 && (rem == 0 || started.elapsed() >= JOB_SLICE_BUDGET) {
+                        if self.has_pending_server_jobs() {
+                            self.step_turn(QueueTurnEvent::DeferServer);
+                            tx.wake_after(Duration::ZERO);
+                        }
+                        true
+                    } else {
+                        let (srv_ran, _) = self.drain_server_jobs(tx, bounded, rem.max(1), started);
+                        win_ran > 0 || srv_ran > 0
+                    }
                 }
             }
         };

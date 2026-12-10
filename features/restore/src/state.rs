@@ -239,6 +239,10 @@ pub(crate) enum RouteDraftDebounceEffect {
 }
 
 impl RouteDraftDebounce {
+    pub(crate) fn is_pending(self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
     pub(crate) fn reset(cell: &Cell<Self>) {
         let mut d = cell.get();
         let _ = d.step(RouteDraftDebounceEvent::Flushed);
@@ -513,6 +517,9 @@ pub struct Restore {
     pub(crate) debounce: Cell<PersistDebounce>,
     /// Debounce phase coalescing route-driven draft stamps during rapid tab switching (`Cell`).
     pub(crate) route_draft_debounce: Cell<RouteDraftDebounce>,
+    /// Last observed `route` version in `flush_drafts_immediate` (`Cell`), independent of
+    /// `versions` so same-route edits stay immediate even while `PersistDebounce` lags 1–2 s.
+    pub(crate) last_seen_route: Cell<Option<u64>>,
     /// Debounce phase coalescing non-urgent preview/copy encoding on rapid tab switches (`Cell`).
     pub(crate) preview_debounce: Cell<PreviewRouteDebounce>,
     /// Last `route` version forwarded to `set_active_exit_session` immediately on route switch.
@@ -569,6 +576,7 @@ impl Restore {
         self.versions.set(None);
         self.debounce.set(PersistDebounce::Clean);
         self.route_draft_debounce.set(RouteDraftDebounce::Clean);
+        self.last_seen_route.set(None);
         self.preview_debounce.set(PreviewRouteDebounce::Unseen);
         self.exit_route_ver.set(None);
         self.full_drafts_ver.set(None);
