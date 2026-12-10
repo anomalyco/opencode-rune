@@ -1,10 +1,10 @@
 //! Explicit per-window quiescent poll gate (`PluginPollState`) for awake plugin VMs.
 //!
 //! When all running window and app-half VMs are clean—no pending events, requests, media/embed/
-//! timeline/watcher/process/socket/dormant work, no changed watched/transcript stamps, no waker
-//! or script-version bumps, no newly armed earlier `Script::next_deadline()`, and `now` strictly
-//! before both `next_vm_timer_at` and `next_sleep_check_at`—`lifecycle::poll` skips `script.poll`
-//! FFI calls, media polls, and active-sleep sweeps.
+//! timeline/watcher/process/socket/dormant work, no changed watched/transcript/active_render_anchor
+//! stamps, no waker or script-version bumps, no newly armed earlier `Script::next_deadline()` or
+//! `next_dormant_at`, and `now` strictly before `next_vm_timer_at`, `next_dormant_at`, and
+//! `next_sleep_check_at`—`lifecycle::poll` skips `script.poll` FFI, media polls, and sleep sweeps.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,7 +80,7 @@ fn step_dormant_wake(state: &mut DormantWakeState, event: DormantWakeEvent) -> D
         // deadline arrived: prevents per-frame `TxCold` churn from `quiet_for()` jitter or active
         // input sliding `now + (AFTER - quiet)` forward.
         (DormantWakeState::Armed { due_clock: armed }, Some(due))
-            if armed > now + 1e-6 && due + 1e-2 >= armed =>
+            if due > now && armed > now + 1e-6 && due + 1e-2 >= armed =>
         {
             DormantWakeEffect::None
         }
@@ -630,7 +630,7 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap, tx: &mut Tx) -> bool {
     let cur_closed_seq = services::app_meta::host_window_closed_seq();
     let cur_removed_seq = services::app_meta::workspace_removed_seq();
     let scan = scan_vms(plugins, cur_closed_seq, cur_removed_seq);
-    let dormant_state = dormant::readiness(app);
+    let dormant_state = dormant::readiness(app, tx.input_waiting());
     let dormant_ready = matches!(dormant_state, dormant::DormantReadiness::ReadyNow);
     let (active_render_anchor, timeline_anchor_synced) = services::timeline::render_anchor_state(app);
     let host_idle_clean = scan.queues_clean
@@ -711,13 +711,17 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap, tx: &mut Tx) -> bool {
 /// waker, epoch, or store races, and syncs [`PLUGIN_TIMER_WAKE_KEY`] to the exact earliest
 /// `Script::next_deadline()` (with process-wide `AppHalf` deadlines translated onto this window's
 /// clock domain).
-pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, tx: &mut Tx) {
-    let Some(slot) = app.kernel.slots.try_untracked(&PLUGIN_POLL_STATE) else {
-        return;
-    };
+pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dormant_serviced: bool, tx: &mut Tx) {
+    let Some(slot) = app.kernel.slots.try_untracked(&PLUGIN_POLL_STATE) else { return; };
     let plugins = rune::Tracked::untracked(&app.plugins);
-    let dormant_state = dormant::readiness(app);
-    let next_dormant_at = dormant::sync_idle_wake(app, dormant_state, tx);
+    let dormant_state = dormant::readiness(app, tx.input_waiting());
+    // If `dormant::poll` was skipped this turn and work became ready mid-poll, arm an immediate
+    // next-frame wake instead of cancelling the key so the ready dormant plugin wakes next tick.
+    let wake_readiness = match dormant_state {
+        DormantReadiness::ReadyNow if !dormant_serviced => DormantReadiness::DueAfter(0.0),
+        other => other,
+    };
+    let next_dormant_at = dormant::sync_idle_wake(app, wake_readiness, tx);
     if !allow_quiesce() || changed || asked {
         let window_timer = earliest_window_timer_at(plugins);
         let app_timer = app_half::next_timer_at().map(|due| {

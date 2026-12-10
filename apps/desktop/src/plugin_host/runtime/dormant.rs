@@ -579,9 +579,9 @@ pub(super) fn peek_precompiled(app: &App, id: &str, origin: &crate::plugin_host:
 
 pub use super::poll_state::DormantReadiness;
 
-/// Untracked readiness query so `Wait::Idle` plugins waiting on `idle::AFTER` arm a single keyed
-/// wake without defeating `PluginPollState::Quiescent`.
-pub fn readiness(app: &App) -> DormantReadiness {
+/// Untracked readiness query so `Wait::Idle` plugins waiting on `idle::AFTER` (or deferred while
+/// `input_waiting`) arm a single keyed wake without defeating `PluginPollState::Quiescent`.
+pub fn readiness(app: &App, input_waiting: bool) -> DormantReadiness {
     let d = &rune::Tracked::untracked(&app.plugins).dormant;
     if !d.asked.borrow().is_empty() { return DormantReadiness::ReadyNow; }
     let needs_surface = super::dormant_sweep::has_shown_dormant_settings(app)
@@ -595,6 +595,7 @@ pub fn readiness(app: &App) -> DormantReadiness {
     if !needs_surface && !any_next && !any_idle { return DormantReadiness::Idle; }
     if let Some(left) = crate::launch::trace::held() { return DormantReadiness::DueAfter(left.as_secs_f64()); }
     if needs_surface || any_next { return DormantReadiness::ReadyNow; }
+    if input_waiting { return DormantReadiness::DueAfter(crate::idle::AFTER.as_secs_f64()); }
     let quiet = crate::idle::quiet_for();
     if quiet < crate::idle::AFTER { DormantReadiness::DueAfter((crate::idle::AFTER - quiet).as_secs_f64()) } else { DormantReadiness::ReadyNow }
 }
@@ -644,7 +645,7 @@ fn arm_next_wake(app: &App, tx: &mut Tx, now: rune::time::Instant, idle_delay: D
         }
     }
     let deferred_idle = !next_ready && min_wait.is_none() && idle_ready && !idle_delay.is_zero();
-    sync_idle_wake(app, if deferred_idle { DormantReadiness::DueAfter(idle_delay.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
+    let _ = sync_idle_wake(app, if deferred_idle { DormantReadiness::DueAfter(idle_delay.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
     if next_ready || (min_wait.is_none() && idle_ready && idle_delay.is_zero()) {
         tx.wake_after(Duration::ZERO);
     } else if let Some(rem) = min_wait {
@@ -721,7 +722,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
     let needs_settings = super::dormant_sweep::has_shown_dormant_settings(app);
     if rune::Tracked::untracked(&app.plugins).dormant.asleep.is_empty() && !needs_settings {
-        sync_idle_wake(app, DormantReadiness::Idle, tx);
+        let _ = sync_idle_wake(app, DormantReadiness::Idle, tx);
         return false;
     }
     // A launch trace's hold (`--launch-trace-hold`): nothing sleeping starts until it's over.
@@ -729,7 +730,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let held_work = needs_settings
             || super::event_wakes::has_shown_dormant_pane(app)
             || rune::Tracked::untracked(&app.plugins).dormant.asleep.iter().any(|(id, a)| a.wait > Wait::FirstUse && !debug_held(id));
-        sync_idle_wake(app, if held_work { DormantReadiness::DueAfter(left.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
+        let _ = sync_idle_wake(app, if held_work { DormantReadiness::DueAfter(left.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
         return false;
     }
     let now = rune::time::now();
@@ -758,15 +759,15 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         .iter()
         .any(|(id, a)| a.wait == Wait::Idle && !debug_held(id));
     if !any_idle {
-        sync_idle_wake(app, DormantReadiness::Idle, tx);
+        let _ = sync_idle_wake(app, DormantReadiness::Idle, tx);
         return false;
     }
     let quiet = crate::idle::quiet_for();
     if quiet < crate::idle::AFTER {
-        sync_idle_wake(app, DormantReadiness::DueAfter((crate::idle::AFTER - quiet).as_secs_f64()), tx);
+        let _ = sync_idle_wake(app, DormantReadiness::DueAfter((crate::idle::AFTER - quiet).as_secs_f64()), tx);
         return false;
     }
-    sync_idle_wake(app, DormantReadiness::Idle, tx);
+    let _ = sync_idle_wake(app, DormantReadiness::Idle, tx);
     step_wait(app, tx, Wait::Idle, Why::Idle, now).1
 }
 

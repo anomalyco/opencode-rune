@@ -512,8 +512,9 @@ pub fn poll(
         return ui_changed;
     }
     let perf_spans = crate::shell::perf::active_span_handle(app);
-    let dormant_state = dormant::readiness(app);
-    let dormant_woke = if matches!(dormant_state, dormant::DormantReadiness::ReadyNow) {
+    let dormant_state = dormant::readiness(app, tx.input_waiting());
+    let dormant_serviced = matches!(dormant_state, dormant::DormantReadiness::ReadyNow);
+    let dormant_woke = if dormant_serviced {
         spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.dormant"), || dormant::poll(app, tx))
     } else {
         let _ = dormant::sync_idle_wake(app, dormant_state, tx);
@@ -690,7 +691,7 @@ pub fn poll(
         app.plugins.synced.set(contrib_ep);
         spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_MEDIA_REQ, Some("plugin_host.contrib_sync"), || crate::plugin_host::contrib::sync(app));
     }
-    poll_state::settle(app, poll_snap, changed, asked, tx);
+    poll_state::settle(app, poll_snap, changed, asked, dormant_serviced, tx);
     changed || asked
 }
 

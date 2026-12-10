@@ -337,17 +337,18 @@ pub fn active_anchor_stamp(app: &App) -> u64 {
     if let Some((row_key, _)) = app.timeline_fx.ends.recall.place(sid) {
         (2u8, row_key).hash(&mut h);
         // Non-user row keys resolve via projected transcript rows in `active_message`; capture
-        // structural transcript version (invariant across intra-step streaming deltas) + revert.
+        // this session's structural summary version (invariant across open-step text/reasoning
+        // streaming deltas and other sessions' edits), revert, and queued steers for pending-footer.
         if !row_key.starts_with("u-") && !row_key.starts_with("ui-") {
             (
-                app.transcript_edits.session_signal_version(
-                    rune::Tracked::id(&app.transcripts),
-                    rune::Tracked::version(&app.transcripts),
-                ),
+                app.own_transcript_summary_version(sid),
                 app.session_untracked(sid)
                     .and_then(opencode_kit::model::SessionInfo::revert),
             )
                 .hash(&mut h);
+            if row_key.starts_with("pending-footer-") {
+                (rune::Tracked::id(&app.inboxes), rune::Tracked::version(&app.inboxes)).hash(&mut h);
+            }
         }
     }
     h.finish()
