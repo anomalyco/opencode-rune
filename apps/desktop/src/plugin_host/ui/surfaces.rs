@@ -72,7 +72,25 @@ pub(super) fn render_opt_lazy(
         reads.get(surface).map_or_else(|| stamp_surface_deps(app, plugins, &[]), |deps| stamp_surface_deps(app, plugins, deps))
     };
     let mut h = std::hash::DefaultHasher::new();
-    (half.surface_version(Some(script)), f.vm_id(), epoch(), p.theme, p.generation, p.dark, reduced_motion, dep_stamp, props_hash).hash(&mut h);
+    let settings_layout = settings_page.then(|| {
+        (
+            crate::settings::rows_wrap(),
+            crate::settings::compact(),
+            crate::settings::search::reveal_stamp(app),
+        )
+    });
+    (
+        (half.surface_version(Some(script)), f.vm_id(), epoch()),
+        (p.theme, p.generation, p.dark, reduced_motion),
+        (
+            opencode_ui::scroller::device_scale().to_bits(),
+            opencode_ui::style::touch_controls(),
+            opencode_ui::style::hover_none(),
+            settings_layout,
+        ),
+        (dep_stamp, props_hash),
+    )
+        .hash(&mut h);
     let version = h.finish();
     enum Miss { Hit, Present, Absent, LoggedError, Errored }
     let (mut executed, mut outcome, mut read) = (false, Miss::Hit, Vec::new());
@@ -490,10 +508,13 @@ pub fn settings_pages(app: &App, p: &Pal, page: &str) -> Vec<El> {
     want_asleep(app, &indices, true);
     let plugins = rune::Tracked::untracked(&app.plugins);
     let reduced_motion = *app.appearance_state.reduced_motion;
+    let scale_bits = opencode_ui::scroller::device_scale().to_bits();
+    let pointer = (opencode_ui::style::touch_controls(), opencode_ui::style::hover_none());
     let layout = (crate::settings::rows_wrap(), crate::settings::compact());
     let pal_key = (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp());
     let locale = opencode_i18n::locale().id();
     let target = crate::settings::search::revealed_target(app);
+    let reveal = crate::settings::search::reveal_stamp(app);
     found
         .into_iter()
         .filter_map(|(i, key, spec, f)| {
@@ -512,17 +533,10 @@ pub fn settings_pages(app: &App, p: &Pal, page: &str) -> Vec<El> {
             });
             let region_key = concat2("plugin-page-", key);
             let inputs = (
-                half.surface_version(plugin.adopted_script()),
-                f.vm_id(),
-                epoch(),
-                failed,
-                dep_stamp,
-                tooltip_ver,
-                pal_key,
-                reduced_motion,
-                locale,
-                layout,
-                target,
+                (half.surface_version(plugin.adopted_script()), f.vm_id(), epoch(), failed),
+                (dep_stamp, tooltip_ver),
+                (pal_key, reduced_motion, scale_bits, pointer),
+                (locale, layout, target, reveal),
             );
             Some(rune::region_with(region_key.clone(), inputs, || {
                 col().key(region_key).w_full().child(page_body(app, p, i, &spec, &f))

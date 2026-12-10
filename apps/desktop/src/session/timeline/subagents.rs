@@ -42,9 +42,9 @@ struct PollStampCell(std::cell::Cell<Option<PollStamp>>);
 
 static POLL_STAMP: Slot<PollStampCell> = Slot::new();
 
-/// Order-independent stamp of `(created, busy)` for currently running sessions and running
-/// background jobs' ancestor chains (the only non-lineage `SessionInfo` fields read by
-/// `shells::poll` / `shells::sync_capsule`); returns `0` in O(1) when nothing runs.
+/// Order-independent stamp of `(created, idle, busy)` for currently running sessions and running
+/// background jobs' ancestor chains (`App::run_started` reads `created` and `idle`); returns `0`
+/// in O(1) when nothing runs.
 fn running_started_stamp(s: &App) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let running = rune::Tracked::untracked(&s.running);
@@ -59,7 +59,7 @@ fn running_started_stamp(s: &App) -> u64 {
         let mut h = DefaultHasher::new();
         sid.hash(&mut h);
         if let Some(info) = s.session_untracked(sid) {
-            (info.created, info.busy).hash(&mut h);
+            (info.created, info.idle, info.busy).hash(&mut h);
         }
         sum = sum.wrapping_add(h.finish());
     };

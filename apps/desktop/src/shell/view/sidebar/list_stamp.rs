@@ -4,21 +4,24 @@
 //! Replaces raw `sessions_structural_version(s)` in `sidebar_sessions_stamp` so steady streaming
 //! `session.updated` bumps on an already-top working session within the same displayed relative-age
 //! bucket do not bust `"sidebar-contents"` (`~1.64 MiB` / `3,500` allocs per rebuild), while any
-//! reordering, title/badge/unread/archived/cutoff change, or relative-age boundary crossing
-//! invalidates immediately.
+//! reordering, tie change, cross-server overtake, pinned-child update, title/badge/unread/archived/
+//! cutoff change, or relative-age boundary crossing invalidates immediately.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use opencode_kit::model::SessionInfo;
+use opencode_kit::model::{Pending, SessionInfo};
 use rune::Tracked;
 
-use super::recent_view::{self, GroupBy, RECENT_VIEW};
+use super::recent_view::{self, Direction, GroupBy, RECENT_VIEW};
 use crate::App;
 use crate::tabs::actions::NavSurface;
+use crate::tabs::pins::{PINS, PinItem};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const CACHE_CAP: usize = 4;
 
 /// Displayed relative-age bucket for `ts` relative to `now_min`, matching `inbox_model::age`,
 /// `recent_view::meta_label`, and `switcher::relative_time` thresholds (`< 60 s` -> "now"/"Just now",
@@ -64,10 +67,14 @@ struct CacheKey {
     include_subagents: bool,
     cutoff_days: Option<i64>,
     inbox_cutoff: Option<i64>,
+    other_servers_hash: Option<u64>,
+    pins_ver: (u64, u64),
     running_ver: (u64, u64),
     requests_ver: (u64, u64),
     pending_ver: (u64, u64),
+    inboxes_ver: (u64, u64),
     recent_date_group: bool,
+    recent_asc: bool,
 }
 
 struct StampCache {
@@ -79,7 +86,7 @@ struct StampCache {
 }
 
 thread_local! {
-    static CACHE: RefCell<Option<StampCache>> = const { RefCell::new(None) };
+    static CACHE: RefCell<VecDeque<StampCache>> = const { RefCell::new(VecDeque::new()) };
 }
 
 #[inline]
@@ -92,7 +99,7 @@ fn rank_ts(surface: NavSurface, recent_page: &crate::recent_page::Page, info: &S
 }
 
 fn ensure_sorted(order: &mut [usize], cmp: impl Fn(usize, usize) -> Ordering) {
-    if !order.windows(2).all(|w| cmp(w[0], w[1]) != Ordering::Greater) {
+    if !order.is_sorted_by(|&a, &b| cmp(a, b) != Ordering::Greater) {
         order.sort_unstable_by(|&a, &b| cmp(a, b));
     }
 }
@@ -110,10 +117,35 @@ fn hash_updated_order(s: &App, ids: impl Iterator<Item = impl AsRef<str>>, h: &m
             }
         }
     }
+    if rows.len() <= 1 {
+        return;
+    }
     rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     rows.len().hash(h);
-    for (_, id) in rows {
-        id.hash(h);
+    let mut prev_ts: Option<i64> = None;
+    for (ts, id) in rows {
+        (id, prev_ts == Some(ts)).hash(h);
+        prev_ts = Some(ts);
+    }
+}
+
+fn hash_pinned_session(s: &App, sid: &str, h: &mut DefaultHasher) {
+    sid.hash(h);
+    if let Some(i) = s.session_untracked(sid) {
+        (
+            true,
+            i.project.as_str(),
+            &*i.title,
+            i.archived,
+            i.created,
+            i.busy,
+            i.idle,
+            i.unread(),
+            i.outcome_str(),
+        )
+            .hash(h);
+    } else {
+        false.hash(h);
     }
 }
 
@@ -128,8 +160,9 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
         None => s.now_ms.div_euclid(60_000) * 60_000,
     };
     let settings = Tracked::untracked(&s.settings);
+    let project_state = s.project_state.state_untracked();
     let include_subagents = match surface {
-        NavSurface::Customize => true,
+        NavSurface::Customize => project_state.customize.show.subagents,
         NavSurface::NewNavSessions => settings.new_navigation.subagents,
         _ => false,
     };
@@ -138,8 +171,8 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
     } else {
         None
     };
+    let here = crate::servers::runtime::active(s);
     let inbox_cutoff = if surface == NavSurface::Inbox {
-        let here = crate::servers::runtime::active(s);
         s.kernel
             .slots
             .untracked(&crate::restore::RESTORE)
@@ -149,8 +182,25 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
     } else {
         None
     };
-    let recent_date_group = surface == NavSurface::ConsolidatedList
-        && s.kernel.slots.untracked(&RECENT_VIEW).view.group_by == GroupBy::Date;
+    let inbox_state = s.sidebar_inbox.state_untracked();
+    let other_servers_hash = if surface == NavSurface::Inbox && inbox_state.has_other_servers() {
+        let mut oh = DefaultHasher::new();
+        inbox_state.other_servers_hash(&mut oh);
+        Some(oh.finish())
+    } else {
+        None
+    };
+    let pins_ver = match surface {
+        NavSurface::Recent => (s.project_state.state_id(), s.project_state.state_version()),
+        NavSurface::ConsolidatedList => (s.kernel.slots.cell_id(&PINS), s.kernel.slots.version(&PINS)),
+        _ => (0, 0),
+    };
+    let (recent_date_group, recent_asc) = if surface == NavSurface::ConsolidatedList {
+        let view = &s.kernel.slots.untracked(&RECENT_VIEW).view;
+        (view.group_by == GroupBy::Date, view.direction == Direction::Asc)
+    } else {
+        (false, false)
+    };
     let key = CacheKey {
         structural,
         recent_page: recent_page_ver,
@@ -159,27 +209,44 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
         include_subagents,
         cutoff_days,
         inbox_cutoff,
+        other_servers_hash,
+        pins_ver,
         running_ver: (Tracked::id(&s.running), Tracked::version(&s.running)),
         requests_ver: (Tracked::id(&s.requests), Tracked::version(&s.requests)),
         pending_ver: (Tracked::id(&s.pending), Tracked::version(&s.pending)),
+        inboxes_ver: (Tracked::id(&s.inboxes), Tracked::version(&s.inboxes)),
         recent_date_group,
+        recent_asc,
     };
 
-    let digest = CACHE.with_borrow_mut(|slot| {
-        if let Some(c) = slot.as_ref()
-            && c.key == key
+    let digest = CACHE.with_borrow_mut(|entries| {
+        let pos = entries
+            .iter()
+            .position(|c| c.lineage.0 == lineage.0 && c.key.surface == key.surface);
+        if let Some(i) = pos
+            && entries[i].key == key
         {
-            return c.digest;
+            return entries[i].digest;
         }
+        let idx = match pos {
+            Some(i) => i,
+            None => {
+                if entries.len() >= CACHE_CAP {
+                    entries.pop_front();
+                }
+                entries.push_back(StampCache {
+                    key,
+                    lineage: (0, 0),
+                    order: Vec::new(),
+                    settled_order: Vec::new(),
+                    digest: 0,
+                });
+                entries.len() - 1
+            }
+        };
+        let cache = &mut entries[idx];
         let sessions = Tracked::untracked(&s.sessions);
         let recent_page = Tracked::untracked(&s.recent_page);
-        let mut cache = slot.take().unwrap_or_else(|| StampCache {
-            key,
-            lineage: (0, 0),
-            order: Vec::new(),
-            settled_order: Vec::new(),
-            digest: 0,
-        });
         let same_shape = cache.lineage == lineage
             && cache.key.surface == key.surface
             && cache.key.include_subagents == key.include_subagents;
@@ -190,7 +257,7 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
                     .iter()
                     .enumerate()
                     .filter(|(_, i)| include_subagents || i.parent.is_none())
-                    .map(|(idx, _)| idx),
+                    .map(|(i, _)| i),
             );
             if cache.order.capacity() > cache.order.len().saturating_mul(2).saturating_add(64) {
                 cache.order.shrink_to(cache.order.len());
@@ -221,20 +288,29 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
                     .then_with(|| sa.id.as_str().cmp(sb.id.as_str()))
             });
         }
+        let (remote_active, remote_settled) = if other_servers_hash.is_some() {
+            inbox_state.other_server_rank_bounds()
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let mut h = DefaultHasher::new();
-        (lineage, key.surface, include_subagents, cache.order.len()).hash(&mut h);
+        (lineage, key.surface, include_subagents, recent_asc, other_servers_hash, cache.order.len()).hash(&mut h);
         let cutoff_1d = now_min.saturating_sub(DAY_MS);
         let cutoff_7d = now_min.saturating_sub(7 * DAY_MS);
         let cutoff_30d = now_min.saturating_sub(30 * DAY_MS);
         let cutoff_custom = cutoff_days.map(|d| now_min.saturating_sub(d.saturating_mul(DAY_MS)));
 
-        for &idx in &cache.order {
-            let i = &sessions[idx];
+        let mut prev_ts: Option<i64> = None;
+        for &row_idx in &cache.order {
+            let i = &sessions[row_idx];
             let ts = rank_ts(surface, recent_page, i);
+            let tied_with_prev = prev_ts == Some(ts);
+            prev_ts = Some(ts);
             let age = age_bucket(now_min, ts);
             (
-                idx,
+                row_idx,
+                tied_with_prev,
                 i.project.as_str(),
                 &*i.title,
                 i.archived,
@@ -253,6 +329,15 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
                         c <= 0 || settled_ts.max(i.updated).max(i.created) >= c
                     });
                     (age_bucket(now_min, settled_ts), age_bucket(now_min, i.updated), passes).hash(&mut h);
+                    if !remote_active.is_empty() {
+                        (
+                            remote_active.partition_point(|&t| t > ts),
+                            remote_active.partition_point(|&t| t >= ts),
+                            remote_settled.partition_point(|&t| t > settled_ts),
+                            remote_settled.partition_point(|&t| t >= settled_ts),
+                        )
+                            .hash(&mut h);
+                    }
                 }
                 NavSurface::Recent => {
                     (ts >= cutoff_7d).hash(&mut h);
@@ -272,13 +357,63 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
             }
         }
         if surface == NavSurface::Inbox {
-            cache.settled_order.hash(&mut h);
+            let mut prev_settled: Option<i64> = None;
+            for &row_idx in &cache.settled_order {
+                let i = &sessions[row_idx];
+                let settled_ts = i.idle.unwrap_or(i.updated);
+                (row_idx, prev_settled == Some(settled_ts)).hash(&mut h);
+                prev_settled = Some(settled_ts);
+            }
+        }
+        // Always include pinned sessions (even pinned subagents with `parent.is_some()`).
+        match surface {
+            NavSurface::Recent => {
+                for raw in &project_state.recent.pins {
+                    if let Some((srv, sid)) = super::state::split(raw)
+                        && srv == here.as_str()
+                    {
+                        hash_pinned_session(s, sid, &mut h);
+                    }
+                }
+            }
+            NavSurface::ConsolidatedList => {
+                let pins = s.kernel.slots.untracked(&PINS);
+                for item in &pins.doc.items {
+                    match item {
+                        PinItem::Session(r) if r.server == *here => hash_pinned_session(s, &r.session_id, &mut h),
+                        PinItem::Group(g) => {
+                            for r in &g.sessions {
+                                if r.server == *here {
+                                    hash_pinned_session(s, &r.session_id, &mut h);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
         if surface == NavSurface::NewNavSessions {
             let running = Tracked::untracked(&s.running);
-            if running.len() > 1 {
-                hash_updated_order(s, running.iter(), &mut h);
-            }
+            let inboxes = Tracked::untracked(&s.inboxes);
+            let pending = Tracked::untracked(&s.pending);
+            let working_iter = running
+                .iter()
+                .map(String::as_str)
+                .chain(
+                    inboxes
+                        .iter()
+                        .filter(|(_, ib)| !ib.items.is_empty() || ib.compaction.is_some())
+                        .map(|(id, _)| id.as_str()),
+                )
+                .chain(
+                    pending
+                        .iter()
+                        .filter(|p| matches!(p, Pending::Permission { .. }))
+                        .map(|p| p.session()),
+                );
+            hash_updated_order(s, working_iter, &mut h);
             let requests = Tracked::untracked(&s.requests);
             if requests.len() > 1 {
                 hash_updated_order(s, requests.iter().map(|(sid, _)| sid), &mut h);
@@ -307,7 +442,6 @@ pub(super) fn stamp(s: &App, surface: NavSurface) -> (u8, u64, u64) {
         cache.key = key;
         cache.lineage = lineage;
         cache.digest = digest;
-        *slot = Some(cache);
         digest
     });
     (3, lineage.0, digest)

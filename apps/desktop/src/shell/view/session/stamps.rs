@@ -185,12 +185,15 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
         static REF_CACHE: std::cell::RefCell<std::collections::VecDeque<RefCacheEntry>> =
             const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     }
-    fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-        idx = idx.min(s.len());
-        while idx > 0 && !s.is_char_boundary(idx) {
-            idx -= 1;
+    fn scan_window_start(text: &str, prev_len: usize) -> usize {
+        let mut win = text.floor_char_boundary(prev_len.saturating_sub(OVERLAP_BYTES));
+        // Walk back past any ASCII alphanumeric run and `@session:` / `ses_` prefix so an
+        // arbitrarily long `@session:ses_<alnum+>` mention is never split across a delta.
+        let bytes = text.as_bytes();
+        while win > 0 && bytes[win - 1].is_ascii_alphanumeric() {
+            win -= 1;
         }
-        idx
+        text.floor_char_boundary(win.saturating_sub(16))
     }
     fn push_id(ids: &mut Vec<String>, overflow: &mut bool, shown: &str, sid: &str) {
         if *overflow || sid.is_empty() || sid == shown || ids.iter().any(|x| x == sid) {
@@ -305,6 +308,7 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
                     let reuse_tail = last_mi.is_some_and(|tail| {
                         start == tail
                             && t.messages.len() == entry.msg_len
+                            && !entry.tail_msg_id.is_empty()
                             && t.messages[tail].id() == entry.tail_msg_id
                     });
                     if !reuse_tail && start < t.messages.len() {
@@ -341,12 +345,12 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
                                     let next_cursor = match part {
                                         Part::Text { text } => {
                                             let epoch = t.text_append_proof(mi, pi).map_or(0, |p| p.epoch.get());
-                                            let monotonic = prev.is_some_and(|c| {
-                                                epoch != 0 && c.append_epoch == epoch && text.len() >= c.scanned_bytes
-                                            });
-                                            if monotonic {
-                                                let prev_len = prev.map_or(0, |c| c.scanned_bytes);
-                                                let win = floor_char_boundary(text, prev_len.saturating_sub(OVERLAP_BYTES));
+                                            if let Some(c) = prev
+                                                && epoch != 0
+                                                && c.append_epoch == epoch
+                                                && text.len() >= c.scanned_bytes
+                                            {
+                                                let win = scan_window_start(text, c.scanned_bytes);
                                                 if text[win..].contains("ses_") {
                                                     scan_text(&mut entry.ids, &mut entry.overflow, shown, text);
                                                 }
@@ -358,12 +362,12 @@ pub(super) fn transcript_refs_stamp(s: &App, shown: &str) -> u64 {
                                         Part::Reasoning { text, .. } => {
                                             let epoch = t.reasoning_append_proof(mi, pi).map_or(0, |p| p.epoch.get());
                                             if let Some(live) = text.as_live_str() {
-                                                let monotonic = prev.is_some_and(|c| {
-                                                    epoch != 0 && c.append_epoch == epoch && live.len() >= c.scanned_bytes
-                                                });
-                                                if monotonic {
-                                                    let prev_len = prev.map_or(0, |c| c.scanned_bytes);
-                                                    let win = floor_char_boundary(live, prev_len.saturating_sub(OVERLAP_BYTES));
+                                                if let Some(c) = prev
+                                                    && epoch != 0
+                                                    && c.append_epoch == epoch
+                                                    && live.len() >= c.scanned_bytes
+                                                {
+                                                    let win = scan_window_start(live, c.scanned_bytes);
                                                     if live[win..].contains("ses_") {
                                                         scan_text(&mut entry.ids, &mut entry.overflow, shown, live);
                                                     }
