@@ -15,9 +15,8 @@ use super::dormant::{code_block_languages, doze, is_new_tab_slot, launcher_needs
 use super::first_screen::{CODE_BLOCK_SCAN_BUDGET_BYTES, messages_have_code_block, needs_file_viewer};
 use crate::App;
 use crate::plugin_host::{Life, LifeEvent, Overlay, Tier, drive};
-pub(in super::super) use settings::{
-    has_shown_dormant_settings, record_matches_active_settings_page, wake_settings,
-};
+pub use settings::wake_settings;
+pub(super) use settings::{has_shown_dormant_settings, record_matches_active_settings_page};
 pub(super) use warmth::ActiveSleep;
 use warmth::{
     SweepEffect, SweepEvent, WarmthEffect, WarmthEvent, btree_key_bytes, step_sweep, step_warmth,
@@ -219,7 +218,9 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
         if let Some(hash) = super::sources::files_hash(&id, &p.origin, p.tier)
             && let Some(record) = app.plugins.dormant.record(&id, &hash)
         {
-            if id == "goal" {
+            // Only mark the routed session confirmed empty when `goal` slept on a visible
+            // composer (never when Settings simply covered the composer).
+            if id == "goal" && !app.settings_open() {
                 super::event_wakes::note_goal_slept(app);
             }
             sleep_one(app, i, &id, record, now, "cold while active");
@@ -349,11 +350,14 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
     let slots = record.window.get("slots").map(Vec::as_slice).unwrap_or(&[]);
     let own_slot = id != "debug";
     if app.settings_open() {
-        // While Settings covers the main region, only window-level slots and plugins drawn on the
-        // active Settings page stay pinned; hidden session panels and inactive Settings pages can sleep.
+        // While Settings covers the main region, keep window-level slots, sidebar slots still
+        // drawn beside inline Settings (`!app.window.is_settings()`), and plugins drawn on the
+        // active Settings page pinned; hidden session panels and inactive Settings pages can sleep.
         if own_slot
-            && slots.iter().any(|e| {
-                matches!(slot_at(e), Some("window.bottom" | "window.right" | "window.overlay"))
+            && slots.iter().any(|e| match slot_at(e) {
+                Some("window.bottom" | "window.right" | "window.overlay") => true,
+                Some("sidebar.section" | "sidebar.header") => !app.window.is_settings(),
+                _ => false,
             })
         {
             return true;
@@ -594,6 +598,7 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
     let source_busy = !half.contribs.borrow().server_sources.is_empty()
         && if plugins.list[i].manifest.app.is_some() {
             (on_servers_page && source_active(id))
+                || crate::plugin_host::servers::authenticating_plugin(id)
                 || route_on_non_ready_server_cover(app, id, None)
                 || any_app_half(id, |a| a.half.has_in_flight_async())
                 || source_starting(id)

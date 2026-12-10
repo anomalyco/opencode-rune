@@ -19,14 +19,15 @@ module.exports = plugin.defineWindow((ctx) => {
     const Contracts = ctx.GetService("Contracts");
     const App = ctx.GetService("App");
     const Workspace = ctx.GetService("Workspace");
+    const initialRouted = Sessions.Routed();
     const env = {
         I18n,
-        Sessions,
         Diff: ctx.GetService("Diff"),
         Layout,
         Menu: ctx.GetService("Menu"),
         Theme: ctx.GetService("Theme"),
         menuTrigger: true,
+        routedId: initialRouted != null ? initialRouted.id : null,
         docs: {},
         docOrder: [],
         cache: {},
@@ -36,6 +37,13 @@ module.exports = plugin.defineWindow((ctx) => {
         expand: Store.Value("panel", { expandMode: "collapse" }),
         source: Store.SessionValue("session", {}),
     };
+
+    // Track the routed session id via signal instead of calling `Sessions.Routed()` inside
+    // `panel.doc` so per-session renders never acquire an unintended `Dep::Routed` subscription.
+    Sessions.RoutedChanged.Connect(() => {
+        const s = Sessions.Routed();
+        env.routedId = s != null ? s.id : null;
+    });
 
     env.Diff.SetMode(env.style.Get().diffStyle);
 

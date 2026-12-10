@@ -9,16 +9,31 @@ const kinds = require("./kinds");
 
 const panel = {};
 
-// Maximum inactive sessions retained in `env.docs` / `env.cache` (FIFO eviction).
+// Maximum inactive sessions retained in `env.docs` / `env.cache` (LRU eviction).
 const MAX_CACHED_SESSIONS = 8;
+
+function touchSessionOrder(env, sid) {
+    let order = env.docOrder;
+    if (order == null) {
+        order = [];
+        env.docOrder = order;
+    }
+    const idx = order.indexOf(sid);
+    if (idx !== -1) {
+        if (idx === order.length - 1) {
+            return;
+        }
+        order.splice(idx, 1);
+    }
+    order.push(sid);
+}
 
 function evictSessions(env, keepSid) {
     const order = env.docOrder;
     if (order == null || order.length <= MAX_CACHED_SESSIONS) {
         return;
     }
-    const routed = env.Sessions ? env.Sessions.Routed() : null;
-    const routedId = routed != null ? routed.id : null;
+    const routedId = env.routedId || null;
     for (let i = 0; i < order.length && order.length > MAX_CACHED_SESSIONS; ) {
         const oldSid = order[i];
         if (oldSid === keepSid || oldSid === routedId) {
@@ -44,15 +59,14 @@ panel.doc = function (env, sid) {
         const stored = env.source.Get(sid);
         doc = env.Diff.Open({ sessionId: sid, source: stored.mode || "git" });
         env.docs[sid] = doc;
-        if (env.docOrder == null) {
-            env.docOrder = [];
-        }
-        env.docOrder.push(sid);
+        touchSessionOrder(env, sid);
         evictSessions(env, sid);
         // The file picked last shows again while the changes still list it (`activeFile`).
         if (stored.file) {
             doc.Focus(stored.file);
         }
+    } else {
+        touchSessionOrder(env, sid);
     }
     return doc;
 };

@@ -91,13 +91,39 @@ function kindsOf(files) {
     return out;
 }
 
-// Single-session snapshot of `Diff.Files(sid)` path/status pairs: bumps `diffVer` only when the
-// changed-file path or status set actually changes, so line-only edits inside an already-modified
-// file keep the `files-tree-slot` memo warm.
+// Small bounded per-session snapshot cache of `Diff.Files(sid)` path/status pairs (prevents
+// thrashing when multiple Files panels for different sessions are open) and bumps `diffVer` only
+// when the changed-file path or status set actually changes.
+const MAX_DIFF_CACHE = 4;
+
+function touchDiffOrder(env, sid) {
+    let order = env.diffOrder;
+    if (order == null) {
+        order = [];
+        env.diffOrder = order;
+    }
+    const idx = order.indexOf(sid);
+    if (idx !== -1) {
+        order.splice(idx, 1);
+    }
+    order.push(sid);
+    while (order.length > MAX_DIFF_CACHE) {
+        const evicted = order.shift();
+        if (env.diffCache != null) {
+            delete env.diffCache[evicted];
+        }
+    }
+}
+
 function diffSnapshot(env, sid) {
     const files = env.Diff.Files(sid);
-    const prev = env.diffCache;
-    if (prev != null && prev.sid === sid && prev.files.length === files.length) {
+    let cache = env.diffCache;
+    if (cache == null) {
+        cache = {};
+        env.diffCache = cache;
+    }
+    const prev = cache[sid];
+    if (prev != null && prev.files.length === files.length) {
         let same = true;
         for (let i = 0; i < files.length; i++) {
             if (prev.files[i].path !== files[i].path || prev.files[i].status !== files[i].status) {
@@ -106,6 +132,7 @@ function diffSnapshot(env, sid) {
             }
         }
         if (same) {
+            touchDiffOrder(env, sid);
             return prev;
         }
     }
@@ -116,12 +143,12 @@ function diffSnapshot(env, sid) {
         compact.push({ path: f.path, status: f.status });
     }
     const snap = {
-        sid,
         ver,
         files: compact,
         kinds: compact.length > 0 ? kindsOf(compact) : null,
     };
-    env.diffCache = snap;
+    cache[sid] = snap;
+    touchDiffOrder(env, sid);
     return snap;
 }
 
@@ -133,6 +160,7 @@ function resolveKinds(env, sid) {
     const changes = env.changes.Get();
     if (changes != null) {
         env.diffCache = null;
+        env.diffOrder = null;
         const kv = changes.kindsVersion ? changes.kindsVersion(sid) : 0;
         return {
             version: `${gen}:${kv}`,
