@@ -3,9 +3,10 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use opencode_kit::client::Server;
-use opencode_kit::wire_error::{WireError, WireKind};
+use opencode_kit::wire_error::WireError;
 use rune_kit::diff::{DiffMode, FileDiff, FileStatus, parse, parse_folded};
 use rune_kit::{FileNode, FileTree, TreeModel};
 use serde_json::Value;
@@ -129,7 +130,7 @@ pub struct ChangeList {
 
 impl ChangeList {
     pub fn read(v: Value) -> Self {
-        read_value_rows(&v)
+        super::diff_json::read_value_rows(&v)
     }
 
     /// Streams `/api/vcs/diff` or `/api/session/:id/diff` JSON bytes directly into a
@@ -137,8 +138,7 @@ impl ChangeList {
     /// (such as raw `before`/`after` bodies) are skipped with zero heap allocations, and each
     /// row's decoded patch string is dropped as soon as its [`FileDiff`] is built.
     pub fn read_json_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let text = std::str::from_utf8(bytes).map_err(json_err)?;
-        DiffJsonScanner::new(text).read_root()
+        super::diff_json::read_json_bytes(bytes)
     }
 }
 
@@ -147,7 +147,7 @@ pub fn sort_review_paths(paths: &[String]) -> Vec<String> {
     opencode_search::file_rank::sort_review_paths_with(paths, rune::text::compare_names)
 }
 
-fn parse_diff_fields(raw_file: &str, status_str: &str, patch: &str) -> Option<FileDiff> {
+pub(super) fn parse_diff_fields(raw_file: &str, status_str: &str, patch: &str) -> Option<FileDiff> {
     let file = normalize_path(raw_file);
     if file.is_empty() {
         return None;
@@ -227,24 +227,8 @@ fn full_context_header(patch: &str) -> bool {
 }
 
 pub fn parse_diff_list(v: &Value) -> (Vec<FileDiff>, Vec<ReviewFileMeta>) {
-    let list = read_value_rows(v);
+    let list = super::diff_json::read_value_rows(v);
     (list.files, list.meta)
-}
-
-fn read_value_rows(v: &Value) -> ChangeList {
-    let rows = v["data"].as_array().or_else(|| v.as_array()).map_or(&[][..], Vec::as_slice);
-    let mut builder = ChangeListBuilder::default();
-    for item in rows {
-        builder.push_row(RawDiffRow {
-            file: item["file"].as_str().map(Cow::Borrowed),
-            status: item["status"].as_str().map(Cow::Borrowed),
-            patch: item["patch"].as_str().map(Cow::Borrowed),
-            additions: item["additions"].as_u64(),
-            deletions: item["deletions"].as_u64(),
-            more: item["more"] == true,
-        });
-    }
-    builder.finish()
 }
 
 /// The changed files' paths in the order the server listed them (newest change first).
@@ -379,6 +363,9 @@ pub fn fetch_live_vcs(server: &Server, directory: &str) -> Option<FetchedVcs> {
     Some(FetchedVcs { branch_current, branch_default, lacks_provider })
 }
 
+/// Matches `REVIEW_DIFF_TIMEOUT_MS = 30_000` (`packages/gui-plugins/src/review/model.ts`).
+const REVIEW_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Fetches and prepares only the diff list (`/api/vcs/diff` or `/api/session/:id/diff`),
 /// without blocking on `/api/vcs` or materializing an intermediate `serde_json::Value` DOM.
 pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDiffs {
@@ -388,10 +375,7 @@ pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDi
         ChangeMode::Branch => format!("/api/vcs/diff?{loc}&mode=branch&untracked=folders"),
         ChangeMode::Git => format!("/api/vcs/diff?{loc}&mode=working&untracked=folders"),
     };
-    let raw_diff = server.get_bytes(&url).and_then(|bytes| {
-        ChangeList::read_json_bytes(&bytes)
-            .map_err(|what| WireError::new("GET", &url, WireKind::NotOpenCode { status: 200, what }))
-    });
+    let raw_diff = server.get_json_within_with(&url, REVIEW_DIFF_TIMEOUT, ChangeList::read_json_bytes);
 
     let changes = raw_diff.map(|parsed| {
         let mut by_server: Vec<_> = parsed.meta.iter().collect();
@@ -491,287 +475,4 @@ pub fn load_fixture_diffs(
         }
     }
     (files, meta, listed, branch_cur, branch_def, texts)
-}
-
-const MAX_JSON_DEPTH: usize = 128;
-
-fn json_err(msg: impl std::fmt::Display) -> String {
-    format!("JSON that doesn't parse ({msg})")
-}
-
-#[derive(Default)]
-struct RawDiffRow<'a> {
-    file: Option<Cow<'a, str>>,
-    status: Option<Cow<'a, str>>,
-    patch: Option<Cow<'a, str>>,
-    additions: Option<u64>,
-    deletions: Option<u64>,
-    more: bool,
-}
-
-#[derive(Default)]
-struct ChangeListBuilder {
-    by_path: HashMap<String, (FileDiff, ReviewFileMeta)>,
-    raw_paths: Vec<String>,
-    folders: Vec<String>,
-    rows: usize,
-    more: bool,
-}
-
-impl ChangeListBuilder {
-    fn push_row(&mut self, row: RawDiffRow<'_>) {
-        self.rows += 1;
-        if row.more { self.more = true; return; }
-        let Some(raw_file) = row.file.as_deref() else { return };
-        if raw_file.ends_with('/') {
-            let folder = normalize_path(raw_file);
-            if !folder.is_empty() { self.folders.push(folder); }
-            return;
-        }
-        let Some(fd) = parse_diff_fields(raw_file, row.status.as_deref().unwrap_or("modified"), row.patch.as_deref().unwrap_or("")) else { return };
-        let path = fd.path().to_owned();
-        if path.is_empty() || self.by_path.contains_key(&path) { return; }
-        let meta = ReviewFileMeta {
-            path: path.clone(),
-            status: fd.status,
-            additions: row.additions.map_or_else(|| fd.additions() as u32, |n| n as u32),
-            deletions: row.deletions.map_or_else(|| fd.deletions() as u32, |n| n as u32),
-            listed: self.raw_paths.len(),
-        };
-        self.raw_paths.push(path.clone());
-        self.by_path.insert(path, (fd, meta));
-    }
-
-    fn finish(mut self) -> ChangeList {
-        let sorted = sort_review_paths(&self.raw_paths);
-        let (mut files, mut meta) = (Vec::with_capacity(sorted.len()), Vec::with_capacity(sorted.len()));
-        for p in sorted {
-            if let Some((fd, m)) = self.by_path.remove(&p) { files.push(fd); meta.push(m); }
-        }
-        ChangeList { files, meta, folders: self.folders, count: self.rows.saturating_sub(usize::from(self.more)), more: self.more }
-    }
-}
-
-/// Zero-DOM streaming RFC 8259 JSON scanner for `ChangeList` diff arrays (`[...]` or
-/// `{"data": [...]}`). Borrows unescaped strings directly from `src`, decodes escaped strings
-/// through `opencode_kit::json::from_str` (preserving lone-surrogate tolerance), and skips unused
-/// fields (such as `before`/`after` file bodies) with zero heap allocations.
-struct DiffJsonScanner<'a> {
-    src: &'a str,
-    pos: usize,
-}
-
-impl<'a> DiffJsonScanner<'a> {
-    fn new(src: &'a str) -> Self { Self { src, pos: 0 } }
-    #[inline] fn bytes(&self) -> &'a [u8] { self.src.as_bytes() }
-    #[inline] fn peek(&self) -> Option<u8> { self.bytes().get(self.pos).copied() }
-
-    fn skip_ws(&mut self) {
-        while self.bytes().get(self.pos).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn expect(&mut self, byte: u8) -> Result<(), String> {
-        self.skip_ws();
-        if self.peek() == Some(byte) { self.pos += 1; Ok(()) }
-        else { Err(json_err(format!("expected `{}` at byte {}", byte as char, self.pos))) }
-    }
-
-    /// Enters `open`..`close`; returns `Ok(false)` if the container is immediately empty.
-    fn enter_container(&mut self, open: u8, close: u8) -> Result<bool, String> {
-        self.expect(open)?;
-        self.skip_ws();
-        if self.peek() == Some(close) { self.pos += 1; Ok(false) } else { Ok(true) }
-    }
-
-    fn next_delim(&mut self, close: u8) -> Result<bool, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b',') => { self.pos += 1; Ok(true) }
-            Some(c) if c == close => { self.pos += 1; Ok(false) }
-            _ => Err(json_err(format!("expected `,` or `{}` at byte {}", close as char, self.pos))),
-        }
-    }
-
-    fn scan_string_end(&mut self) -> Result<(usize, usize, bool), String> {
-        self.expect(b'"')?;
-        let (start, bytes, mut escaped) = (self.pos, self.bytes(), false);
-        while self.pos < bytes.len() {
-            match bytes[self.pos] {
-                b'"' => { let end = self.pos; self.pos += 1; return Ok((start, end, escaped)); }
-                b'\\' => {
-                    escaped = true;
-                    let Some(&esc) = bytes.get(self.pos + 1) else { return Err(json_err("unterminated escape")); };
-                    self.pos += 2;
-                    match esc {
-                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                        b'u' => {
-                            let Some(hex) = self.pos.checked_add(4).and_then(|e| bytes.get(self.pos..e)) else {
-                                return Err(json_err("truncated \\u escape"));
-                            };
-                            if !hex.iter().all(u8::is_ascii_hexdigit) { return Err(json_err("invalid \\u escape")); }
-                            self.pos += 4;
-                        }
-                        _ => return Err(json_err("invalid string escape")),
-                    }
-                }
-                0x00..=0x1f => return Err(json_err(format!("control character at byte {}", self.pos))),
-                _ => self.pos += 1,
-            }
-        }
-        Err(json_err("unterminated string"))
-    }
-
-    fn read_string(&mut self) -> Result<Cow<'a, str>, String> {
-        let (start, end, escaped) = self.scan_string_end()?;
-        if !escaped { return Ok(Cow::Borrowed(&self.src[start..end])); }
-        opencode_kit::json::from_str::<String>(&self.src[start - 1..self.pos]).map(Cow::Owned).map_err(json_err)
-    }
-
-    fn consume_digits(&mut self) -> bool {
-        let start = self.pos;
-        while self.bytes().get(self.pos).is_some_and(u8::is_ascii_digit) { self.pos += 1; }
-        self.pos > start
-    }
-
-    fn scan_number(&mut self) -> Result<&'a str, String> {
-        self.skip_ws();
-        let start = self.pos;
-        if self.peek() == Some(b'-') { self.pos += 1; }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => { self.consume_digits(); }
-            _ => return Err(json_err(format!("invalid number at byte {start}"))),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !self.consume_digits() { return Err(json_err("invalid fraction")); }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
-            if !self.consume_digits() { return Err(json_err("invalid exponent")); }
-        }
-        Ok(&self.src[start..self.pos])
-    }
-
-    fn match_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.pos.checked_add(lit.len()).and_then(|e| self.bytes().get(self.pos..e)) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(json_err(format!("unexpected token at byte {}", self.pos)))
-        }
-    }
-
-    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
-        if depth >= MAX_JSON_DEPTH { return Err(json_err("nesting limit exceeded")); }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => self.scan_string_end().map(|_| ()),
-            Some(b'-' | b'0'..=b'9') => self.scan_number().map(|_| ()),
-            Some(b't') => self.match_literal(b"true"),
-            Some(b'f') => self.match_literal(b"false"),
-            Some(b'n') => self.match_literal(b"null"),
-            Some(b'[') => {
-                if self.enter_container(b'[', b']')? {
-                    loop { self.skip_value(depth + 1)?; if !self.next_delim(b']')? { break; } }
-                }
-                Ok(())
-            }
-            Some(b'{') => {
-                if self.enter_container(b'{', b'}')? {
-                    loop {
-                        self.scan_string_end()?;
-                        self.expect(b':')?;
-                        self.skip_value(depth + 1)?;
-                        if !self.next_delim(b'}')? { break; }
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(json_err(format!("unexpected byte at {}", self.pos))),
-        }
-    }
-
-    fn read_opt_string(&mut self) -> Result<Option<Cow<'a, str>>, String> {
-        self.skip_ws();
-        if self.peek() == Some(b'"') { self.read_string().map(Some) } else { self.skip_value(1)?; Ok(None) }
-    }
-
-    fn read_opt_u64(&mut self) -> Result<Option<u64>, String> {
-        self.skip_ws();
-        if self.peek().is_some_and(|b| b.is_ascii_digit()) { Ok(self.scan_number()?.parse::<u64>().ok()) }
-        else { self.skip_value(1)?; Ok(None) }
-    }
-
-    fn read_row_object(&mut self) -> Result<RawDiffRow<'a>, String> {
-        let mut row = RawDiffRow::default();
-        if !self.enter_container(b'{', b'}')? { return Ok(row); }
-        loop {
-            let key = self.read_string()?;
-            self.expect(b':')?;
-            match key.as_ref() {
-                "file" => row.file = self.read_opt_string()?,
-                "status" => row.status = self.read_opt_string()?,
-                "patch" => row.patch = self.read_opt_string()?,
-                "additions" => row.additions = self.read_opt_u64()?,
-                "deletions" => row.deletions = self.read_opt_u64()?,
-                "more" => {
-                    self.skip_ws();
-                    if self.peek() == Some(b't') { self.match_literal(b"true")?; row.more = true; }
-                    else { self.skip_value(1)?; row.more = false; }
-                }
-                _ => self.skip_value(1)?,
-            }
-            if !self.next_delim(b'}')? { return Ok(row); }
-        }
-    }
-
-    fn read_rows_array(&mut self) -> Result<ChangeList, String> {
-        let mut builder = ChangeListBuilder::default();
-        if !self.enter_container(b'[', b']')? { return Ok(builder.finish()); }
-        loop {
-            self.skip_ws();
-            if self.peek() == Some(b'{') {
-                let row = self.read_row_object()?;
-                builder.push_row(row);
-            } else {
-                self.skip_value(1)?;
-                builder.rows += 1;
-            }
-            if !self.next_delim(b']')? { return Ok(builder.finish()); }
-        }
-    }
-
-    fn read_root(&mut self) -> Result<ChangeList, String> {
-        self.skip_ws();
-        let out = match self.peek() {
-            None => return Ok(ChangeList::default()),
-            Some(b'[') => self.read_rows_array()?,
-            Some(b'{') => {
-                let mut found = None;
-                if self.enter_container(b'{', b'}')? {
-                    loop {
-                        let key = self.read_string()?;
-                        self.expect(b':')?;
-                        if key.as_ref() == "data" {
-                            self.skip_ws();
-                            if self.peek() == Some(b'[') { found = Some(self.read_rows_array()?); }
-                            else { self.skip_value(1)?; found = None; }
-                        } else {
-                            self.skip_value(1)?;
-                        }
-                        if !self.next_delim(b'}')? { break; }
-                    }
-                }
-                found.unwrap_or_default()
-            }
-            _ => { self.skip_value(0)?; ChangeList::default() }
-        };
-        self.skip_ws();
-        if self.pos != self.bytes().len() { return Err(json_err(format!("trailing data at byte {}", self.pos))); }
-        Ok(out)
-    }
 }

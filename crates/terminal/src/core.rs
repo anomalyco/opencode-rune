@@ -172,8 +172,7 @@ impl VtCore {
             } else {
                 None
             };
-            self.marks.step(&body, prompt_row);
-            if body.first() == Some(&b'D') {
+            if self.marks.step(&body, prompt_row) {
                 self.cache_bytes_dirty = true;
             }
             rest = &rest[end..];
@@ -283,17 +282,37 @@ impl VtCore {
         self.term.compress_incremental()
     }
 
-    /// Clears scrollback (`ED 3`), resets the high-water byte cap back to the current pane size,
-    /// drops stale OSC 133 command marks, and releases off-screen caches.
-    pub(crate) fn clear_scrollback(&mut self) {
-        self.feed(b"\x1b[3J");
-        let size = self.cb().size;
-        let target = scrollback_max_bytes(self.scrollback_lines, size.columns, size.rows);
-        if target != self.scrollback_max_bytes {
-            self.scrollback_max_bytes = target;
-            self.term.set_scrollback_max_bytes(target);
+    /// Row IDs currently visible in the viewport (used to preserve surviving screen marks on ED 3).
+    #[cold]
+    #[inline(never)]
+    fn viewport_row_ids(&mut self) -> Vec<u128> {
+        let mut frame = self.render.update(&self.term);
+        let mut rows = frame.rows_iter();
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next_row() {
+            ids.push(row.id_and_dirty().0);
         }
-        self.marks.clear_history();
+        ids
+    }
+
+    /// Clears scrollback (`ED 3`), and when on the primary screen resets the high-water byte cap
+    /// back to the current pane size and drops cleared scrollback OSC 133 marks while preserving
+    /// the in-flight prompt and surviving visible screen marks.
+    pub(crate) fn clear_scrollback(&mut self) {
+        let alt_screen = self.term.is_alt_screen();
+        self.feed(b"\x1b[3J");
+        if !alt_screen {
+            let size = self.cb().size;
+            let target = scrollback_max_bytes(self.scrollback_lines, size.columns, size.rows);
+            if target != self.scrollback_max_bytes {
+                self.scrollback_max_bytes = target;
+                self.term.set_scrollback_max_bytes(target);
+            }
+            if !self.marks.is_empty() {
+                let visible_ids = self.viewport_row_ids();
+                self.marks.clear_history(&visible_ids);
+            }
+        }
         self.trim_row_cache();
     }
 

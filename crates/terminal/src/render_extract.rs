@@ -355,12 +355,6 @@ fn extract_row(
     }
 
     mix(&mut hash, u64::from(header.wrapped));
-    if bg_spans.capacity() > bg_spans.len().saturating_add(4) {
-        bg_spans.shrink_to_fit();
-    }
-    if text.capacity() > text.len().saturating_add(64) {
-        text.shrink_to_fit();
-    }
 
     TerminalRow {
         id,

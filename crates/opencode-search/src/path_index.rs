@@ -70,7 +70,7 @@ impl PathIndex {
             data.push_str(&p);
             ends.push(end);
         }
-        // A first letter answers from a list made here, not by ranking every path on the key.
+        // Cache up to MOST top rows per first ASCII letter lazily on first single-letter query.
         arena.prepare_first_letters(MOST);
         arena.compact();
         let storage = PathStorage::Owned {

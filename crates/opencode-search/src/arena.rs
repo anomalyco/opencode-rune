@@ -12,6 +12,16 @@ pub const SUBSTRING: i32 = 5_000;
 
 const ASCII_LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 
+struct NonAsciiFold {
+    id: u32,
+    folded: Box<str>,
+    /// Matches `ArenaText::Owned`'s `originals` gate: `true` iff
+    /// `SearchFold::for_query(raw) != SearchFold::default()`, so marked queries re-fold only
+    /// rows that carry query-distinguishable marks (preserving exact NFKC parity and avoiding
+    /// redundant folding on CJK paths).
+    precise: bool,
+}
+
 enum ArenaText {
     Owned {
         data: String,
@@ -25,7 +35,7 @@ enum ArenaText {
     /// folded form in `non_ascii_folded` (sorted by row ID).
     SharedAscii {
         paths: Arc<PackedPaths>,
-        non_ascii_folded: Box<[(u32, Box<str>)]>,
+        non_ascii_folded: Box<[NonAsciiFold]>,
     },
 }
 
@@ -80,7 +90,7 @@ impl SearchArena {
     pub(crate) fn from_packed(paths: Arc<PackedPaths>) -> Self {
         let len = paths.len();
         let mut masks = vec![[0u64; 64]; len.div_ceil(64)];
-        let mut non_ascii_folded: Vec<(u32, Box<str>)> = Vec::new();
+        let mut non_ascii_folded: Vec<NonAsciiFold> = Vec::new();
         for (id, p) in paths.iter().enumerate() {
             let mut m = if p.is_ascii() {
                 mask_ascii_ci(p)
@@ -88,7 +98,11 @@ impl SearchArena {
                 let folded = SearchFold::default().fold(p);
                 let m = mask(&folded);
                 if let Ok(id32) = u32::try_from(id) {
-                    non_ascii_folded.push((id32, folded.into_boxed_str()));
+                    non_ascii_folded.push(NonAsciiFold {
+                        id: id32,
+                        folded: folded.into_boxed_str(),
+                        precise: SearchFold::for_query(p) != SearchFold::default(),
+                    });
                 }
                 m
             };
@@ -137,19 +151,19 @@ impl SearchArena {
             } else {
                 let cached = u32::try_from(id)
                     .ok()
-                    .and_then(|id32| non_ascii_folded.binary_search_by_key(&id32, |r| r.0).ok())
-                    .map(|i| non_ascii_folded[i].1.as_ref());
+                    .and_then(|id32| non_ascii_folded.binary_search_by_key(&id32, |r| r.id).ok())
+                    .map(|i| &non_ascii_folded[i]);
                 let owned;
-                let folded = match cached {
-                    Some(s) => s,
+                let (folded, precise) = match cached {
+                    Some(entry) => (entry.folded.as_ref(), entry.precise),
                     None => {
                         owned = SearchFold::default().fold(p);
-                        owned.as_str()
+                        (owned.as_str(), SearchFold::for_query(p) != SearchFold::default())
                     }
                 };
                 if let Some(end) = checked_packed_end(data.len(), folded.len()) {
                     data.push_str(folded);
-                    if SearchFold::for_query(p) != SearchFold::default() {
+                    if precise {
                         self.originals.push((id, p.into()));
                     }
                     ends.push(end);
@@ -234,11 +248,11 @@ impl SearchArena {
             }
             ArenaText::SharedAscii { non_ascii_folded, .. } => non_ascii_folded
                 .len()
-                .saturating_mul(size_of::<(u32, Box<str>)>())
+                .saturating_mul(size_of::<NonAsciiFold>())
                 .saturating_add(
                     non_ascii_folded
                         .iter()
-                        .map(|r| r.1.len())
+                        .map(|r| r.folded.len())
                         .fold(0usize, usize::saturating_add),
                 ),
         };
@@ -268,6 +282,9 @@ impl SearchArena {
     }
 
     pub fn query(&self, query: &str, limit: usize) -> Vec<usize> {
+        if limit == 0 {
+            return Vec::new();
+        }
         if let [b] = query.trim().as_bytes()
             && b.is_ascii_alphabetic()
             && let Some(first) = &self.first_letters
@@ -398,16 +415,24 @@ impl SearchArena {
                         let raw_hay = paths.at(id);
                         if !non_ascii_folded.is_empty()
                             && let Ok(id32) = u32::try_from(id)
-                            && let Ok(i) = non_ascii_folded.binary_search_by_key(&id32, |r| r.0)
+                            && let Ok(i) = non_ascii_folded.binary_search_by_key(&id32, |r| r.id)
                         {
-                            if mode != SearchFold::default() {
+                            let entry = &non_ascii_folded[i];
+                            if mode != SearchFold::default() && entry.precise {
                                 scratch = mode.fold(raw_hay);
                                 scratch.as_str()
                             } else {
-                                &non_ascii_folded[i].1
+                                &entry.folded
                             }
                         } else if !raw_hay.is_ascii() {
-                            scratch = mode.fold(raw_hay);
+                            let fold_mode = if mode != SearchFold::default()
+                                && SearchFold::for_query(raw_hay) != SearchFold::default()
+                            {
+                                mode
+                            } else {
+                                SearchFold::default()
+                            };
+                            scratch = fold_mode.fold(raw_hay);
                             scratch.as_str()
                         } else if raw_hay.bytes().any(|b| b.is_ascii_uppercase()) {
                             scratch.clear();
