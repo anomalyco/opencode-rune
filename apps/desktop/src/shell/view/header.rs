@@ -35,7 +35,7 @@ fn ancestors<'a>(s: &'a App, info: &'a SessionInfo) -> Vec<&'a SessionInfo> {
             break;
         }
         seen.push(pid);
-        let Some(parent) = s.session(pid) else { break };
+        let Some(parent) = s.session_untracked(pid) else { break };
         trail.push(parent);
         id = parent.parent.as_deref();
     }
@@ -44,7 +44,8 @@ fn ancestors<'a>(s: &'a App, info: &'a SessionInfo) -> Vec<&'a SessionInfo> {
 }
 
 /// Hashes session identity and ancestor crumb labels directly from borrowed `&str` slices so
-/// `session-header` avoids per-call `Vec<(String, String)>` and `String` clones on every build.
+/// `session-header` avoids per-call `Vec<(String, String)>` and `String` clones on every build,
+/// excluding `cost`, `usage`, and `updated` (scoped separately via `plugins::context_stamp`).
 fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
@@ -54,13 +55,18 @@ fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
         .slots
         .get(&crate::session_menu::MENUS)
         .generating(crate::servers::runtime::active(s), &i.id);
+    let listed = s.session_untracked(&i.id).is_some();
+    let proj_id = crate::plugin_host::services::session::session_project_id(s, i);
+    let subagent_running = i.parent.is_some() && s.subtree_running(&i.id);
     (
         i.id.as_str(),
         i.parent.as_deref(),
         &*i.title,
         dir,
         i.project.as_str(),
-        crate::plugin_host::services::session_version(s, &i.id),
+        proj_id,
+        listed,
+        subagent_running,
         generating,
     )
         .hash(&mut h);
@@ -80,7 +86,7 @@ fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
             } else {
                 overflow.push(pid);
             }
-            let Some(parent) = s.session(pid) else { break };
+            let Some(parent) = s.session_untracked(pid) else { break };
             (parent.id.as_str(), &*parent.title).hash(&mut h);
             count += 1;
             let Some(next) = parent.parent.as_deref() else { break };
@@ -97,6 +103,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
     // scrollable timeline (`.sticky_top(0.0)` + `below_sticky` fade); embedding a `RetainedRegion`
     // there propagates `has_retained` / `reusable = false` onto `timeline-fade`, `timeline-area`,
     // and `session`, defeating flattened-node reuse on composer keystrokes.
+    let ctx_stamp = info.map(|i| plugins::context_stamp(s, &i.id, t));
     let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
@@ -110,6 +117,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
         toggle_in_strip,
         (
             plugins::version(s),
+            ctx_stamp,
             crate::plugin_host::header_surfaces_version(s),
             crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
         ),

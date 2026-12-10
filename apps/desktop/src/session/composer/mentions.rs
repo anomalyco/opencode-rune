@@ -56,11 +56,11 @@ impl MentionsHost for App {
     }
 
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        self.session(id)
+        self.session_untracked(id)
     }
 
     fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
+        rune::Tracked::untracked(&self.sessions)
     }
 
     fn session_active_ms(&self, session: &SessionInfo) -> i64 {
@@ -84,11 +84,11 @@ impl MentionsHost for App {
     }
 
     fn sessions_stamp(&self) -> SessionsStamp {
+        let (sid, sver) = crate::session_cost::sessions_structural_version(self);
         SessionsStamp {
             sessions: (
-                rune::Tracked::id(&self.sessions),
-                rune::Tracked::version(&self.sessions)
-                    .wrapping_add(rune::Tracked::version(&self.recent_page)),
+                sid,
+                sver.wrapping_add(rune::Tracked::version(&self.recent_page)),
             ),
             projects: (rune::Tracked::id(&self.projects), rune::Tracked::version(&self.projects)),
             tabs_version: rune::Tracked::version(&self.tabs),

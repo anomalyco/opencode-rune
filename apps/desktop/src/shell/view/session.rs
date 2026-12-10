@@ -42,6 +42,67 @@ fn running_shells_stamp(s: &App) -> (bool, u64) {
     (true, sum)
 }
 
+/// Narrow structural session stamp covering everything rendered by `timeline-area`,
+/// `timeline-fade`, `composer-dock`, and non-cost `session-header` chrome for `id`, explicitly
+/// excluding `SessionInfo.cost`, `updated`, and token usage so `session.usage.updated` ticks
+/// invalidate only `session-header-context`.
+pub(super) fn session_chrome_stamp(s: &App, id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let info = s.session_untracked(id);
+    let busy = s.session_busy(id);
+    let executing = s.session_executing(id);
+    let dir = s.queue.starts.directory(id).or_else(|| info.map(|i| i.directory.as_str()));
+    let generating = s
+        .kernel
+        .slots
+        .get(&crate::session_menu::MENUS)
+        .generating(crate::servers::runtime::active(s), id);
+    (id, info.is_some(), dir, busy, executing, generating).hash(&mut h);
+    if let Some(i) = info {
+        let model = i.model.as_deref();
+        let subagent_running = i.parent.is_some() && s.subtree_running(&i.id);
+        let proj_id = crate::plugin_host::services::session::session_project_id(s, i);
+        (
+            &*i.title,
+            i.parent.as_deref(),
+            i.project.as_str(),
+            proj_id,
+            i.revert(),
+            i.archived,
+            i.agent.as_str(),
+            model.map(|m| (m.provider.as_str(), m.id.as_str(), m.variant.as_str())),
+            subagent_running,
+        )
+            .hash(&mut h);
+        if let Some(mut pid) = i.parent.as_deref() {
+            let mut seen: [&str; 8] = [""; 8];
+            let mut seen_len = 1usize;
+            seen[0] = i.id.as_str();
+            let mut overflow: Vec<&str> = Vec::new();
+            let mut count = 0usize;
+            loop {
+                if seen[..seen_len].contains(&pid) || overflow.contains(&pid) {
+                    break;
+                }
+                if seen_len < seen.len() {
+                    seen[seen_len] = pid;
+                    seen_len += 1;
+                } else {
+                    overflow.push(pid);
+                }
+                let Some(parent) = s.session_untracked(pid) else { break };
+                (parent.id.as_str(), &*parent.title).hash(&mut h);
+                count += 1;
+                let Some(next) = parent.parent.as_deref() else { break };
+                pid = next;
+            }
+            count.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Session
 
@@ -103,7 +164,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
     let shells_follow_ver = shells.follow.version();
     let capsule_seen = shells.capsule_seen(id);
-    let session_ver_id = crate::plugin_host::services::session_version(s, id);
+    let session_chrome_id = session_chrome_stamp(s, id);
+    let sessions_struct = crate::session_cost::sessions_structural_version(s);
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
     let shown_extras = displayed.map(|shown| {
         (
@@ -111,10 +173,15 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             running_shells_stamp(s),
             session_view::TimelineHost::more_above(s, shown),
             crate::plugin_host::services::timeline::highlighted_row(s, shown),
-            if shown == id { session_ver_id } else { crate::plugin_host::services::session_version(s, shown) },
+            if shown == id { session_chrome_id } else { session_chrome_stamp(s, shown) },
             s.session_executing(shown),
             s.kernel.slots.version(&crate::session::meta::flags::FLAGS),
         )
+    });
+    let header_ctx_stamp = with_header.then(|| {
+        let target = displayed.unwrap_or(id);
+        let t = rune::Tracked::untracked(&s.transcripts).get(target).filter(|_| !loading);
+        super::header::plugins::context_stamp(s, target, t)
     });
     let header_meta = (
         session_view::style::touch_controls(),
@@ -122,8 +189,9 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         opencode_kit::model::project_sandboxes_version(),
         s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::version(),
-        session_ver_id,
+        session_chrome_id,
         with_header.then(|| super::header::plugins::version(s)),
+        header_ctx_stamp,
     );
     let knobs_ref = rune::Tracked::untracked(&s.diag.knobs);
     let jump_knobs = session_view::knobs::jump_knobs_stamp(knobs_ref.as_ref());
@@ -139,16 +207,16 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         (content_w.to_bits(), session_view::style::dock_w().to_bits(), device_scale),
         (hover_none, permanent_cpu, speech_listening, session_view::timeline::projection_wanted()),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
-        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen),
+        (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, sessions_struct),
         (header_meta, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
     );
-    let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_ver_id)));
+    let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_chrome_id)));
     let page_inputs = (min_h_zero, timeline_area_inputs, composer_hash);
     let page = rune::region_with(page_key, page_inputs, || {
         let timeline = rune::region_with("timeline-area", timeline_area_inputs, || {
             let area = match displayed {
                 Some(shown) => {
-                    let child = s.session(id).is_some_and(|i| i.parent.is_some());
+                    let child = s.session_untracked(id).is_some_and(|i| i.parent.is_some());
                     // Pills sit outside `"timeline-fade"` so job updates and activity ticks never dirty
                     // the timeline region while `has_pills` stays the same (`ours.md` §3.2).
                     // Nor does a session whose folder is gone (`region.tsx`: `above` hides while `missing()`).
@@ -176,6 +244,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                             (has_pills, pill_lift_bits),
                             (loading, opening_err),
                             header_meta,
+                            sessions_struct,
                         ),
                     );
                     let lane = session_view::jump::lane(has_pills);
@@ -184,10 +253,10 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                         let t = rune::Tracked::untracked(&s.transcripts).get(shown).filter(|_| !loading);
                         // The header scrolls with the timeline and sticks over its top (`virtualizer.tsx:1175`).
                         // A session its server hasn't listed yet (a launch offline) is named by what its tab saved.
-                        let saved = s.session(shown).is_none().then(|| s.tabs.iter().find(|t| t.id == shown && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
+                        let saved = s.session_untracked(shown).is_none().then(|| s.tabs.iter().find(|t| t.id == shown && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                             opencode_kit::model::SessionInfo { id: opencode_kit::model::SharedStr::from(t.id.as_str()), title: Box::from(t.title.as_str()), directory: opencode_kit::model::intern_directory(&t.directory), ..Default::default() }
                         });
-                        let head = with_header.then(|| header(s, p, s.session(shown).or(saved.as_ref()), t, toggle_in_strip));
+                        let head = with_header.then(|| header(s, p, s.session_untracked(shown).or(saved.as_ref()), t, toggle_in_strip));
                         let scroll = session_view::timeline::timeline(s, p, shown, t, lane, head)
                             .on_focus_change(|s: &mut App, focused, _| {
                                 if focused { crate::panels::blur_side_focus(s); }
@@ -219,10 +288,10 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                 None => {
                     let head = with_header.then(|| {
                         let t = rune::Tracked::untracked(&s.transcripts).get(id).filter(|_| !loading);
-                        let saved = s.session(id).is_none().then(|| s.tabs.iter().find(|t| t.id == id && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
+                        let saved = s.session_untracked(id).is_none().then(|| s.tabs.iter().find(|t| t.id == id && t.kind == crate::tabs::TabKind::Session && !t.title.is_empty())).flatten().map(|t| {
                             opencode_kit::model::SessionInfo { id: opencode_kit::model::SharedStr::from(t.id.as_str()), title: Box::from(t.title.as_str()), directory: opencode_kit::model::intern_directory(&t.directory), ..Default::default() }
                         });
-                        header(s, p, s.session(id).or(saved.as_ref()), t, toggle_in_strip)
+                        header(s, p, s.session_untracked(id).or(saved.as_ref()), t, toggle_in_strip)
                     });
                     col().key("timeline-area").grow(1.0).w_full().children(head)
                 }
@@ -259,7 +328,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         if min_h_zero {
             wrap = wrap.min_h(0.0);
         }
-        wrap.child(page).child(status_bar(s, p, s.session(id)))
+        wrap.child(page).child(status_bar(s, p, s.session_untracked(id)))
     } else {
         page
     }
