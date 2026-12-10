@@ -28,22 +28,30 @@ pub fn visual_columns(line: &str) -> u32 {
 /// Zero-width Unicode combining marks (`Mn` / `Me`) do not increment the visual column counter, so
 /// decomposed sequences such as `e\u{0301}\tX` align with precomposed `é\tX` while preserving the
 /// byte-offset map for syntax and highlight spans.
+///
+/// Span endpoints map through one checkpoint per tab ([`TabStops`]) instead of a dense
+/// `line.len() + 1` offset table: `O(T)` auxiliary storage, held on the stack for up to
+/// [`INLINE_TAB_STOPS`] tabs, and `O(log(T + 1))` per endpoint. See [`map_offset`] for the
+/// exact endpoint semantics, which match the former dense table byte for byte.
 pub fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
     if !line.contains('\t') {
         return (line.to_owned(), spans);
     }
     let mut out = String::with_capacity(line.len() + 8);
-    let mut map = vec![0usize; line.len() + 1];
+    let mut stops = TabStops::new();
+    let mut extra = 0usize;
     let mut col = 0usize;
     let tab = TAB as usize;
     for (byte_i, ch) in line.char_indices() {
-        map[byte_i] = out.len();
         if ch == '\t' {
             let n = tab - (col % tab);
             for _ in 0..n {
                 out.push(' ');
             }
             col += n;
+            // A tab is one source byte expanded to `n >= 1` output bytes.
+            extra += n - 1;
+            stops.push((byte_i, extra));
         } else {
             out.push(ch);
             if !is_zero_width_combining(ch) {
@@ -51,12 +59,12 @@ pub fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
             }
         }
     }
-    map[line.len()] = out.len();
+    let stops = stops.as_slice();
     let shifted = spans
         .into_iter()
         .filter_map(|mut sp| {
-            let s = *map.get(sp.start as usize)?;
-            let e = *map.get(sp.end as usize)?;
+            let s = map_offset(line, stops, sp.start as usize)?;
+            let e = map_offset(line, stops, sp.end as usize)?;
             (s < e).then(|| {
                 sp.start = s as u32;
                 sp.end = e as u32;
@@ -65,6 +73,91 @@ pub fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
         })
         .collect();
     (out, shifted)
+}
+
+/// Tabs recorded on the stack before [`TabStops`] spills to the heap.
+const INLINE_TAB_STOPS: usize = 16;
+
+/// A tab's source byte offset and the cumulative extra output bytes (`spaces - 1`) added by that
+/// tab and every earlier tab on the line. Offsets are strictly increasing.
+type TabStop = (usize, usize);
+
+/// Tab checkpoints of one line: inline for up to [`INLINE_TAB_STOPS`] tabs, then every checkpoint
+/// (the first 16 included) moves to one `Vec`.
+enum TabStops {
+    Inline {
+        buf: [TabStop; INLINE_TAB_STOPS],
+        len: usize,
+    },
+    Spilled(Vec<TabStop>),
+}
+
+impl TabStops {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0); INLINE_TAB_STOPS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, stop: TabStop) {
+        let spilled = match self {
+            Self::Spilled(stops) => {
+                stops.push(stop);
+                return;
+            }
+            Self::Inline { buf, len } => {
+                if let Some(slot) = buf.get_mut(*len) {
+                    *slot = stop;
+                    *len += 1;
+                    return;
+                }
+                spill(buf, stop)
+            }
+        };
+        *self = Self::Spilled(spilled);
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[TabStop] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Spilled(stops) => stops,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn spill(inline: &[TabStop], stop: TabStop) -> Vec<TabStop> {
+    let mut stops = Vec::with_capacity(inline.len() * 2);
+    stops.extend_from_slice(inline);
+    stops.push(stop);
+    stops
+}
+
+/// Maps a source byte offset in `line` to its offset in the tab-expanded output.
+///
+/// Matches the former dense table (`vec![0; line.len() + 1]` filled at every char start and at
+/// `line.len()`) exactly, for any public span input:
+/// - `idx > line.len()`: `None` (the table had no cell).
+/// - `idx` inside a multi-byte char: `Some(0)` (the cell was never written). For `"é\tX"`, span
+///   `1..2` therefore still maps to `0..2`.
+/// - `idx` on a char boundary, `line.len()` included: `idx` plus the extra bytes of the tabs
+///   strictly before `idx`.
+#[inline]
+fn map_offset(line: &str, stops: &[TabStop], idx: usize) -> Option<usize> {
+    if idx > line.len() {
+        return None;
+    }
+    if !line.is_char_boundary(idx) {
+        return Some(0);
+    }
+    let before = stops.partition_point(|&(pos, _)| pos < idx);
+    let extra = stops[..before].last().map_or(0, |&(_, extra)| extra);
+    Some(idx + extra)
 }
 
 #[inline]
