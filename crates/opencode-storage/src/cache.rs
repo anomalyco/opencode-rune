@@ -7,25 +7,11 @@ use std::sync::Arc;
 
 use crate::model::{OutboxRow, WindowFrame};
 
-/// Whether `name` is a per-window state namespace (`opencode.window.<id>.dat`).
-pub(crate) fn is_window_namespace(name: &str) -> bool {
-    name.starts_with("opencode.window.") && name.ends_with(".dat")
-}
-
-/// Whether `(name, key)` is a large hydration-only boot row evictable to [`StateVal::Stored`]
-/// during `trim_cold` once clean, keeping its `(len, xxh3)` digest for write-behind dedup.
+/// Whether `(name, key)` is a large boot-only row evictable to [`StateVal::Stored`] during
+/// `trim_cold` once clean (keeping `opencode.window.*.dat` resident so window-close snapshots
+/// never block the UI thread).
 pub(crate) fn is_cold_boot_row(name: &str, key: &str) -> bool {
-    (is_window_namespace(name) && matches!(key, "side.rest" | "tabs.closed" | "rune.closedDrafts"))
-        || (name == "rune.dev" && key == "plugins.contributions")
-}
-
-/// Result of inspecting a namespace's rows in [`Cache::items_or_evicted`].
-pub(crate) enum ItemsLookup {
-    Ready(Vec<(String, Arc<str>)>),
-    /// Boot namespace with one or more cold rows evicted to [`StateVal::Stored`] that the caller
-    /// should transparently read back from backing storage after dropping the cache lock.
-    EvictedBoot { present: Vec<(String, Arc<str>)>, stored: Vec<String> },
-    Unavailable,
+    name == "rune.dev" && key == "plugins.contributions"
 }
 
 /// A `state` row's value in memory.
@@ -150,10 +136,10 @@ pub(crate) struct Cache {
     pub(crate) doc_guards: HashMap<String, DocGuard>,
     pub(crate) dirty_state: HashMap<String, HashMap<String, u64>>,
     pub(crate) state_guards: HashMap<String, StateGuard>,
-    /// `(len, xxh3)` digests of cold boot rows evicted to [`StateVal::Stored`], for write-behind dedup.
+    /// `(len, xxh3)` digests of cold boot rows evicted to [`StateVal::Stored`], for native
+    /// write-behind dedup (omitted on `wasm32` so cross-tab `localStorage` writes are never skipped).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) state_sums: HashMap<String, HashMap<String, (usize, u64)>>,
-    /// Window namespaces whose rows were consumed by `StateStore::items` (window hydration done).
-    pub(crate) hydrated_windows: HashSet<String>,
     /// Lazy namespaces with a `Cmd::LoadState` currently in flight (deduplicates reloads).
     pub(crate) loading_state: HashSet<String>,
     /// Every namespace is in memory: an in-memory store, or a fresh database.
@@ -242,7 +228,10 @@ impl Cache {
     }
 
     pub fn set(&mut self, name: &str, key: String, value: Option<Arc<str>>) -> u64 {
-        self.clear_state_sum(name, &key);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.state_sums.get_mut(name).is_some_and(|m| { m.remove(&key); m.is_empty() }) {
+            self.state_sums.remove(name);
+        }
         if let Some(ns) = self.state.get_mut(name) {
             ns.set(key, value);
             return ns.revision();
@@ -254,24 +243,22 @@ impl Cache {
         rev
     }
 
-    fn clear_state_sum(&mut self, name: &str, key: &str) {
-        if self.state_sums.get_mut(name).is_some_and(|m| { m.remove(key); m.is_empty() }) {
-            self.state_sums.remove(name);
-        }
-    }
-
-    /// Whether `(name, key)` is currently [`StateVal::Stored`] with a matching `(len, xxh3)` digest.
+    /// Whether `(name, key)` is currently [`StateVal::Stored`] with a matching `(len, xxh3)`
+    /// digest. Always `false` on `wasm32` so cross-tab `localStorage` updates are never skipped.
     pub fn is_stored_state_unchanged(&self, name: &str, key: &str, value: &str) -> bool {
-        let Some(Namespace::Loaded { rows, .. }) = self.state.get(name) else { return false };
-        matches!(rows.get(key), Some(StateVal::Stored))
-            && self.state_sums.get(name).and_then(|m| m.get(key)).is_some_and(|&(len, hash)| {
-                len == value.len() && hash == twox_hash::XxHash3_64::oneshot(value.as_bytes())
-            })
-    }
-
-    /// Records that window namespace `name` was read via `items()` so its clean cold rows can evict.
-    pub fn note_window_hydrated(&mut self, name: &str) {
-        if !self.hydrated_windows.contains(name) { self.hydrated_windows.insert(name.to_owned()); }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (name, key, value);
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(Namespace::Loaded { rows, .. }) = self.state.get(name) else { return false };
+            matches!(rows.get(key), Some(StateVal::Stored))
+                && self.state_sums.get(name).and_then(|m| m.get(key)).is_some_and(|&(len, hash)| {
+                    len == value.len() && hash == twox_hash::XxHash3_64::oneshot(value.as_bytes())
+                })
+        }
     }
 
     /// Marks document `key` as having an uncommitted write at a fresh monotonic generation.
@@ -372,27 +359,24 @@ impl Cache {
         }
     }
 
-    /// Evicts clean, delivered `Doc::Present` entries to `Doc::Stored` (when `evict_docs`) and
-    /// clean lazy plugin `StateVal::Present` entries (e.g. `plugin.terminal`) to `StateVal::Stored`
-    /// (when `evict_state`), keeping keys resident and preserving uncommitted dirty pins, active
-    /// load pins, `AwaitingItems` until first `items()` read, and one `JustLoaded` grace pass.
-    /// Caps `preview_sums` and `cache_sums` to `256` entries when `evict_docs` is true, prunes
-    /// empty forgotten `opencode.window.*` namespaces, and shrinks over-allocated maps. Loaded
-    /// `state` namespaces are never downgraded to `Unloaded`.
+    /// Evicts clean, delivered `Doc::Present` entries to `Doc::Stored` (when `evict_docs`), clean
+    /// lazy plugin `StateVal::Present` entries (e.g. `plugin.terminal`), and clean boot-only
+    /// `rune.dev`/`plugins.contributions` rows to `StateVal::Stored` (when `evict_state`), keeping
+    /// keys resident and preserving uncommitted dirty pins, active load pins, `AwaitingItems` until
+    /// first `items()` read, and one `JustLoaded` grace pass. Caps `preview_sums` and `cache_sums`
+    /// to `256` entries when `evict_docs` is true, prunes empty forgotten `opencode.window.*`
+    /// namespaces, and shrinks over-allocated maps. Loaded `state` namespaces are never downgraded
+    /// to `Unloaded`.
     pub fn trim_cold(&mut self, evict_docs: bool, evict_state: bool) -> usize {
         let mut freed = 0usize;
         // Drop empty cleared window namespaces whose window frame was already forgotten.
         let windows = &self.windows;
-        let hydrated_windows = &mut self.hydrated_windows;
-        let state_sums = &mut self.state_sums;
         self.state.retain(|name, ns| {
             if let Some(wid) = name.strip_prefix("opencode.window.").and_then(|s| s.strip_suffix(".dat"))
                 && !windows.contains_key(wid)
                 && matches!(ns, Namespace::Loaded { rows, .. } if rows.is_empty())
             {
                 freed = freed.saturating_add(name.capacity());
-                hydrated_windows.remove(name);
-                state_sums.remove(name);
                 return false;
             }
             true
@@ -408,7 +392,7 @@ impl Cache {
                         Some(StateGuard::JustLoaded) => { self.state_guards.remove(name); continue; }
                         None => {}
                     }
-                } else if !(name == "rune.dev" || (is_window_namespace(name) && self.hydrated_windows.contains(name))) {
+                } else if name != "rune.dev" {
                     continue;
                 }
                 let dirty = self.dirty_state.get(name);
@@ -417,6 +401,7 @@ impl Cache {
                         continue;
                     }
                     if let StateVal::Present(text) = val {
+                        #[cfg(not(target_arch = "wasm32"))]
                         if !lazy {
                             let sum = (text.len(), twox_hash::XxHash3_64::oneshot(text.as_bytes()));
                             self.state_sums.entry(name.clone()).or_default().insert(key.clone(), sum);
@@ -503,11 +488,13 @@ impl Cache {
         }
         shrink_map(&mut self.dirty_state);
         shrink_map(&mut self.state_guards);
-        for keys in self.state_sums.values_mut() {
-            shrink_map(keys);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for keys in self.state_sums.values_mut() {
+                shrink_map(keys);
+            }
+            shrink_map(&mut self.state_sums);
         }
-        shrink_map(&mut self.state_sums);
-        shrink_set(&mut self.hydrated_windows);
         shrink_set(&mut self.loading_state);
         shrink_map(&mut self.preview_sums);
         shrink_map(&mut self.cache_sums);
@@ -564,22 +551,15 @@ impl Cache {
     #[cfg(target_arch = "wasm32")]
     pub fn rehydrate_web(&mut self, name: &str, found: BTreeMap<String, Arc<str>>, absent: &[String]) {
         let Some(Namespace::Loaded { rows, .. }) = self.state.get_mut(name) else { return };
-        let mut sums = self.state_sums.get_mut(name);
         for (k, v) in found {
             if let Some(slot @ StateVal::Stored) = rows.get_mut(&k) {
-                if let Some(m) = sums.as_mut() { m.remove(&k); }
                 *slot = StateVal::Present(v);
             }
         }
         for k in absent {
             if matches!(rows.get(k), Some(StateVal::Stored)) {
-                if let Some(m) = sums.as_mut() { m.remove(k); }
                 rows.remove(k);
             }
-        }
-        let empty = sums.is_some_and(|m| m.is_empty());
-        if empty {
-            self.state_sums.remove(name);
         }
     }
 
@@ -636,44 +616,26 @@ impl Cache {
     /// Every row of `name` when all values are resident in memory; none if unloaded or if any
     /// cold row was evicted to [`StateVal::Stored`].
     pub fn items(&self, name: &str) -> Option<Vec<(String, Arc<str>)>> {
-        match self.items_or_evicted(name) {
-            ItemsLookup::Ready(out) => Some(out),
-            ItemsLookup::EvictedBoot { .. } | ItemsLookup::Unavailable => None,
-        }
-    }
-
-    /// Like [`Self::items`], returning evicted cold boot keys separately so `StateStore::items`
-    /// can transparently read them back from backing storage without holding the cache lock.
-    pub(crate) fn items_or_evicted(&self, name: &str) -> ItemsLookup {
         match self.state.get(name) {
             Some(Namespace::Loaded { rows, .. }) => {
-                let lazy = crate::is_lazy_plugin_namespace(name);
-                let mut present = Vec::with_capacity(rows.len());
-                let mut stored = Vec::new();
+                let mut out = Vec::with_capacity(rows.len());
                 for (k, v) in rows {
-                    match v {
-                        StateVal::Present(text) => present.push((k.clone(), text.clone())),
-                        StateVal::Stored if lazy => return ItemsLookup::Unavailable,
-                        StateVal::Stored => stored.push(k.clone()),
-                    }
+                    let StateVal::Present(text) = v else { return None };
+                    out.push((k.clone(), text.clone()));
                 }
-                if stored.is_empty() {
-                    ItemsLookup::Ready(present)
-                } else {
-                    ItemsLookup::EvictedBoot { present, stored }
-                }
+                Some(out)
             }
-            Some(Namespace::Unloaded { .. }) => ItemsLookup::Unavailable,
-            None if self.complete || crate::is_boot_namespace(name) => ItemsLookup::Ready(Vec::new()),
-            None => ItemsLookup::Unavailable,
+            Some(Namespace::Unloaded { .. }) => None,
+            None if self.complete || crate::is_boot_namespace(name) => Some(Vec::new()),
+            None => None,
         }
     }
 
     pub fn clear(&mut self, name: &str) -> u64 {
         self.dirty_state.remove(name);
         self.state_guards.remove(name);
+        #[cfg(not(target_arch = "wasm32"))]
         self.state_sums.remove(name);
-        self.hydrated_windows.remove(name);
         if let Some(ns) = self.state.get_mut(name) {
             let revision = ns.revision() + 1;
             *ns = Namespace::Loaded { rows: BTreeMap::new(), revision };
@@ -749,8 +711,12 @@ impl Cache {
             .saturating_add(str_map_bytes(&self.doc_guards))
             .saturating_add(nested_str_map_bytes(&self.dirty_state))
             .saturating_add(str_map_bytes(&self.state_guards))
-            .saturating_add(nested_str_map_bytes(&self.state_sums))
-            .saturating_add(str_set_bytes(&self.hydrated_windows))
+            .saturating_add({
+                #[cfg(not(target_arch = "wasm32"))]
+                { nested_str_map_bytes(&self.state_sums) }
+                #[cfg(target_arch = "wasm32")]
+                { 0 }
+            })
             .saturating_add(str_set_bytes(&self.loading_state))
     }
 }
