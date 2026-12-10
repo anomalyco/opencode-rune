@@ -70,11 +70,21 @@ pub enum Target {
 }
 
 /// Non-secret form fields; the password stays solely in the host's non-`Clone` `SecretInput` until submit.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub link: String,
     pub url: String,
     pub name: String,
+}
+
+impl fmt::Debug for Draft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Draft")
+            .field("link", &if self.link.is_empty() { "" } else { "[REDACTED]" })
+            .field("url", &opencode_kit::servers::redact_url_userinfo(&self.url))
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
