@@ -49,7 +49,7 @@ pub struct Window {
     older: u32,
     /// The server's messages Rune has read, oldest first, and each one's place.
     stubs: Vec<Stub>,
-    places: FxHashMap<SharedStr, u32>,
+    places: FxHashMap<SharedStr, usize>,
     start: Start,
     /// Rune has read back to the session's first message.
     first_read: bool,
@@ -102,7 +102,7 @@ impl Window {
     fn holds(&self, id: &str) -> bool {
         match self.start {
             Start::Unknown => true,
-            Start::At(from) => self.places.get(id).is_none_or(|&at| at as usize >= from),
+            Start::At(from) => self.places.get(id).is_none_or(|&at| at >= from),
         }
     }
 
@@ -123,11 +123,11 @@ impl Window {
         // duplicate string allocation). `fresh` holds no id already in `places`, so later
         // duplicates within it still win as in a rebuild.
         let added = fresh.len();
+        self.stubs.reserve_exact(added);
         let base = if older {
             self.stubs.splice(0..0, fresh);
-            let shift = u32::try_from(added).unwrap_or(u32::MAX);
             for at in self.places.values_mut() {
-                *at = at.saturating_add(shift);
+                *at += added;
             }
             0
         } else {
@@ -137,21 +137,7 @@ impl Window {
         };
         self.places.reserve(added);
         for (i, s) in self.stubs[base..base + added].iter().enumerate() {
-            if let Ok(idx) = u32::try_from(base + i) {
-                self.places.insert(s.id.clone(), idx);
-            }
-        }
-        self.shrink_slack();
-    }
-
-    fn shrink_slack(&mut self) {
-        let len = self.stubs.len();
-        if self.stubs.capacity() > len.saturating_add(16) {
-            self.stubs.shrink_to(len);
-        }
-        let plen = self.places.len();
-        if self.places.capacity() > plen.saturating_mul(2).max(16) {
-            self.places.shrink_to(plen);
+            self.places.insert(s.id.clone(), base + i);
         }
     }
 }
@@ -236,7 +222,7 @@ impl Windows {
                 let places = w
                     .places
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<SharedStr>() + std::mem::size_of::<u32>() + 1)
+                    .saturating_mul(std::mem::size_of::<(SharedStr, usize)>() + 1)
                     .saturating_add(w.places.keys().fold(0usize, |a, k| a.saturating_add(k.heap_bytes(&mut seen))));
                 total = total.saturating_add(sid.capacity()).saturating_add(stubs).saturating_add(places);
             }

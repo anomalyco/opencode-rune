@@ -13,7 +13,7 @@ use rune::time::Instant;
 use super::{Key, Page};
 
 /// Maximum metadata stubs (including `Loaded` + `Adopted`) retained on active servers so warm tab
-/// switches preserve `(epoch, key, explicit_open, cursor)` freshness without duplicating data.
+/// switches preserve `(epoch, key, explicit_open, cursor, oldest stub)` freshness without duplicating data.
 pub(super) const META_ENTRIES: usize = 32;
 /// Tighter metadata-stub cap enforced on parked servers during memory reclamation sweeps.
 const PARKED_META_ENTRIES: usize = 4;
@@ -55,13 +55,12 @@ pub(super) enum OpenCache {
     Miss,
 }
 
-/// Lightweight metadata-only copy of `page` with empty `messages`, empty `images`, empty `stubs`,
+/// Lightweight metadata-only copy of `page` with empty `messages`, empty `images`, at most the
+/// single oldest `MessageStub` (preserving `schedule_history`'s `oldest_position` progress guard),
 /// cleared `read.prepared` image handles and `read.thread`, and `bytes = 0`.
 ///
 /// `Adopted` entries are never passed to `show_page_with` / `telemetry::page` or `window_read`
-/// (both run on the original `Loaded` `Page` before adoption drops it). `schedule_history` only
-/// needs `key`, `history`, and `cursor`, and `History::step` handles `oldest: None` when seeded
-/// from an adopted stub.
+/// (both run on the original `Loaded` `Page` before adoption drops it).
 pub(super) fn meta_stub(page: &Page) -> Arc<Page> {
     let r = &page.read;
     let read = crate::telemetry::Read {
@@ -78,13 +77,21 @@ pub(super) fn meta_stub(page: &Page) -> Arc<Page> {
         prepared: Vec::new(),
         thread: String::new(),
     };
+    let stubs: Vec<_> = page
+        .stubs
+        .iter()
+        .filter(|s| !s.id.is_empty())
+        .min_by(|a, b| (a.created, a.id.as_str()).cmp(&(b.created, b.id.as_str())))
+        .cloned()
+        .into_iter()
+        .collect();
     Arc::new(Page {
         epoch: page.epoch,
         explicit_open: page.explicit_open,
         key: page.key.clone(),
         messages: Vec::new(),
         cursor: page.cursor.clone(),
-        stubs: Vec::new(),
+        stubs,
         asked: page.asked,
         history: page.history,
         read_of: page.read_of.clone(),
